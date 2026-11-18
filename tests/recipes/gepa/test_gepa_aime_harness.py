@@ -469,3 +469,34 @@ def test_driver_reports_each_problem_against_its_recorded_request(load, monkeypa
         assert service.training_step() == 0  # two of three reports: the batch is still open
     finally:
         service.stop()
+
+
+def test_a_zero_padded_gold_matches_a_bare_integer_answer(aime):
+    """The pinned train split stores 20 of 90 answers zero-padded (033, 004,
+    ...); a numerically-correct bare answer must still score (#1477)."""
+    aime.register([{"input": "problem", "answer": "### 072"}])
+
+    assert aime.evaluate("problem", pi_run("work\n### 72")) == 1.0
+    assert aime.evaluate("problem", pi_run("### 072")) == 1.0
+
+
+def test_a_prefix_number_does_not_match_a_shorter_gold(aime):
+    """### 0335 must not score a gold of ### 033 — the old substring mode
+    leaked it (#1477)."""
+    aime.register([{"input": "problem", "answer": "### 033"}])
+
+    assert aime.evaluate("problem", pi_run("### 0335")) == 0.0
+
+
+def test_a_response_without_the_marker_still_scores_zero(aime):
+    aime.register([{"input": "problem", "answer": "### 17"}])
+
+    assert aime.evaluate("problem", pi_run("The answer is 17")) == 0.0
+
+
+def test_the_last_answer_line_wins(aime):
+    """The skill seed asks for the final value on the last answer line."""
+    aime.register([{"input": "problem", "answer": "### 42"}])
+
+    assert aime.evaluate("problem", pi_run("### 16\nrethinking...\n### 42")) == 1.0
+    assert aime.evaluate("problem", pi_run("### 42\nrethinking...\n### 16")) == 0.0
