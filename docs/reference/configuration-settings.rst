@@ -543,7 +543,7 @@ Where tasks and agents run, one subsection for each purpose. Each subsection nam
        Where Harbor task trials run, for the evaluations and, without sandbox.recipe-rounds, for the rounds of a recipe run: docker, e2b or modal. An evaluation request that names no sandbox uses it.
 
    ``sandbox.harness-agent`` : object : unset
-       Where a harness method's own coding agent (harness.agent) runs: provider (host, none, e2b, modal or a package.module:ClassName) and its options. Unset runs the agent in the host's sandbox where the host has one, and runs no agent where it has none.
+       Where a harness method's own coding agent (harness.agent) runs: provider (host, none, e2b, modal, boxd or a package.module:ClassName) and its options. Unset runs the agent in the host's sandbox where the host has one, and runs no agent where it has none.
 
    ``sandbox.recipe-rounds`` : object : unset
        The cloud sandbox in which each recipe round runs, with a sandbox of its own: provider (e2b, or a package.module:ClassName that limits the network of a running sandbox) and its options, among them an image with Docker and Harbor (docker/Dockerfile.recipe-round). A recipe with src.secrets does not start then. Unset runs Harbor on the evaluation service's host, in sandbox.tasks.provider.

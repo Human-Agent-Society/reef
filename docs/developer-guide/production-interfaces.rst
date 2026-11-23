@@ -1345,13 +1345,13 @@ Each subsection names a ``provider``:
 
    sandbox:
      harness-runs:
-       # Where the runs of a harness job execute: none, host, e2b, modal, or a RemoteExecutor class.
+       # Where the runs of a harness job execute: none, host, e2b, modal, boxd, or a RemoteExecutor class.
        provider: tests.support.remote_sandbox_plugin:StandInRemoteExecutor
        # The provider's options: its from_config gets them.
        region: eu
 
 - ``sandbox.harness-agent`` selects the sandbox of the coding agent in the same way. It takes ``host``, ``none``,
-  ``e2b``, ``modal`` or a class reference. Unset, it is the host's sandbox, where the host has one.
+  ``e2b``, ``modal``, ``boxd`` or a class reference. Unset, it is the host's sandbox, where the host has one.
 
 - ``sandbox.recipe-rounds`` gives each recipe round a cloud sandbox of its own (`Run each round in a one-time sandbox
   <../user-guide/production.rst#run-each-round-in-a-one-time-sandbox>`__). It takes ``e2b`` or a class reference. The
@@ -1450,8 +1450,10 @@ One evaluation process holds ``evaluation.max-sandboxes`` sandboxes at once (4 b
 
 - An evaluation runs in Docker, E2B or Modal. Reef has no base class for another evaluation environment:
   ``RemoteExecutor`` plugs into the harness runs only.
-- The settings ``egress_hosts`` and ``limits`` of the local sandbox do not apply to a cloud sandbox: E2B and Modal
-  refuse them.
+- The settings ``egress_hosts`` and ``limits`` of the local sandbox do not apply to a cloud sandbox: E2B, Modal
+  and boxd refuse them.
+- A boxd machine is always isolated: it has no boxd credentials and joins no private network. Secrets scoped to the
+  machine still reach commands outside Reef's jail, so do not scope a secret there that a task may not read.
 - The tests of CI use stand-ins for Docker, E2B and Modal. Only the opt-in tests start a real sandbox.
 
 Harness adapter
