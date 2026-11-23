@@ -110,8 +110,8 @@ class EvolutionSettings(Settings):
     executor: str = config_option(
         "local",
         help=(
-            "Where tasks run: local, sandbox, e2b, modal, or the package.module:ClassName of another cloud sandbox "
-            "provider (a RemoteExecutor subclass)."
+            "Where tasks run: local, sandbox, e2b, modal, boxd, or the package.module:ClassName of another cloud "
+            "sandbox provider (a RemoteExecutor subclass)."
         ),
     )
     sandbox: Mapping[str, Any] | None = config_option(
@@ -125,8 +125,8 @@ class EvolutionSettings(Settings):
         None,
         help=(
             "The coding agent a method runs: adapter, binary, sandbox and timeout_s. sandbox is bwrap or "
-            "seatbelt (the host's local sandbox), none, e2b, modal or a package.module:ClassName as for executor. "
-            "Unset runs no agent, and startup refuses a method that needs one."
+            "seatbelt (the host's local sandbox), none, e2b, modal, boxd or a package.module:ClassName as for "
+            "executor. Unset runs no agent, and startup refuses a method that needs one."
         ),
     )
 

@@ -2,8 +2,8 @@ Sandboxes
 =========
 
 A sandbox runs an agent's programs and Harbor trials away from the Reef host.
-Program executors are ``local`` (no isolation), ``sandbox`` (bubblewrap on Linux, Seatbelt on macOS), ``e2b``, ``modal``
-and third-party cloud sandbox providers.
+Program executors are ``local`` (no isolation), ``sandbox`` (bubblewrap on Linux, Seatbelt on macOS), ``e2b``, ``modal``,
+``boxd`` and third-party cloud sandbox providers.
 Harbor runs trials in Docker, E2B or Modal.
 
 What you implement
@@ -23,7 +23,7 @@ Cloud sandbox provider
 
 - **Hook:** a ``RemoteExecutor`` subclass.
 - **Called by:** the training service, for harness evaluation runs (``evolution.executor``) and the coding agent (``evolution.agent.sandbox``).
-- **Selected by:** either setting, as ``e2b``, ``modal`` or ``package.module:ClassName``
+- **Selected by:** either setting, as ``e2b``, ``modal``, ``boxd`` or ``package.module:ClassName``
   (`Harness evolution settings <../reference/configuration-settings.rst#harness-evolution>`__). Startup refuses a
   reference that does not import or that names no concrete ``RemoteExecutor`` subclass.
 - **Contract:** `remote.py <../../reef/execution/sandbox/remote.py>`__.
