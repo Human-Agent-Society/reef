@@ -845,13 +845,13 @@ Each subsection names a ``provider``:
 
    sandbox:
      harness-runs:
-       # Where the runs of a harness recipe execute: none, host, e2b, modal, or a RemoteExecutor class.
+       # Where the runs of a harness recipe execute: none, host, e2b, modal, boxd, or a RemoteExecutor class.
        provider: tests.support.remote_sandbox_plugin:StandInRemoteExecutor
        # The provider's options: its from_config gets them.
        region: eu
 
 - ``sandbox.harness-agent`` selects the sandbox of the coding agent in the same way. It takes ``host``, ``none``,
-  ``e2b``, ``modal`` or a class reference. Unset, it is the host's sandbox, where the host has one.
+  ``e2b``, ``modal``, ``boxd`` or a class reference. Unset, it is the host's sandbox, where the host has one.
 
 One evaluation process holds ``evaluation.max-sandboxes`` sandboxes at once (4 by default), in any environment.
 
