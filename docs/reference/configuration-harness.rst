@@ -249,7 +249,7 @@ provider's options beside it:
    * - ``host``
      - In the host's sandbox: bubblewrap on Linux, Seatbelt on macOS.
      - None
-   * - ``e2b``, ``modal``, or ``package.module:ClassName``
+   * - ``e2b``, ``modal``, ``boxd``, or ``package.module:ClassName``
      - In a cloud sandbox
      - The provider's options
 
