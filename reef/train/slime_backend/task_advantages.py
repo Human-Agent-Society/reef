@@ -43,8 +43,10 @@ ADVANTAGE_RULE_KEY = "advantage_rule"
 class RewardRow:
     """One sample of a Slime rollout, as the reward step reads it.
 
-    Values: ``reward`` is the sample's raw reward, a float. ``group_index`` is its prompt group, or None.
-    ``rollout_id`` is the rollout the sample is a segment of (Slime's ``rollout_id``, else its ``index``), or None.
+    Values: ``reward`` is the sample's raw reward, a number (an int or a float, not a bool). ``group_index`` is its
+    prompt group, an int, or None.
+    ``rollout_id`` is the rollout the sample is a segment of (Slime's ``rollout_id``, else its ``index``), an int, or
+    None.
     ``rule`` is the rule stamped on its prompt, or None. ``delayed_advantage`` is the advantage of a delayed row, a
     finite float, or None for every other row; a delayed row has no rule. Purpose: ``post_process_rewards`` makes one
     row per Slime sample, and ``rollout_advantages`` reads them.
@@ -57,6 +59,15 @@ class RewardRow:
     delayed_advantage: float | None = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.reward, bool) or not isinstance(self.reward, (int, float)):
+            raise ValueError("a reward row's reward is a number")
+        if any(
+            value is not None and (isinstance(value, bool) or not isinstance(value, int))
+            for value in (self.group_index, self.rollout_id)
+        ):
+            raise ValueError("a reward row's group_index and rollout_id are ints or None")
+        if self.rule is not None and not isinstance(self.rule, GroupAdvantageRule):
+            raise ValueError("a reward row's rule is a GroupAdvantageRule or None")
         if self.delayed_advantage is not None and (self.rule is not None or not math.isfinite(self.delayed_advantage)):
             raise ValueError("a delayed row has a finite advantage and no rule")
 

@@ -107,6 +107,8 @@ def test_the_record_of_a_job_that_carries_samples_reads_back(tmp_path) -> None:
     assert TaskJobSource.from_record(json.loads(json.dumps(source.to_record()))) == source
     with pytest.raises(ValueError, match="carries samples"):
         TaskJobSource("j", "t", (("a", "/a"),), HarborSettings(), "/job", 1.0, 0, delayed_count=1)
+    with pytest.raises(ValueError, match="advantage_rule"):
+        TaskJobSource("j", "t", (("a", "/a"),), HarborSettings(), "/job", 1.0, 0, carries_samples=True)
 
 
 @pytest.mark.unit

@@ -229,7 +229,8 @@ class TaskJobSource:
     Slime rollouts that trained before this driver. ``carries_samples`` says whether the job's first rollout leads
     with its delayed groups, and ``delayed_count`` is a non-negative int, the delayed samples in the job directory's
     ``DELAYED_ROWS_FILE``; it is 0 unless ``carries_samples``. ``advantage_rule`` is the rule of the job's
-    objective, which each task prompt carries, or None for Slime's own reward step. Purpose: the driver makes it;
+    objective, which each task prompt carries, or None for Slime's own reward step; a job that carries samples has
+    one, as its objective does (``SlimeObjective``). Purpose: the driver makes it;
     ``ReefDatasetSource`` and ``task_session`` read it from the record in the rollout manager's process.
     """
 
@@ -258,6 +259,12 @@ class TaskJobSource:
             raise ValueError("TaskJobSource.skip_rollouts must not be negative")
         if self.delayed_count < 0 or (self.delayed_count and not self.carries_samples):
             raise ValueError("TaskJobSource.delayed_count is a non-negative count of a job that carries samples")
+        if not isinstance(self.carries_samples, bool):
+            raise ValueError("TaskJobSource.carries_samples must be a bool")
+        if self.advantage_rule is not None and not isinstance(self.advantage_rule, GroupAdvantageRule):
+            raise ValueError("TaskJobSource.advantage_rule must be a GroupAdvantageRule or None")
+        if self.carries_samples and self.advantage_rule is None:
+            raise ValueError("a TaskJobSource that carries samples has its objective's advantage_rule")
 
     def delayed_groups(self, group_size: int) -> int:
         """The prompt groups of ``group_size`` entries that lead the job's first rollout; 0 for a job that carries

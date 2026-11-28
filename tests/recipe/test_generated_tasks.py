@@ -50,6 +50,7 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.generated_tasks import GeneratedTaskJobData, GeneratedTaskRecipe
+from reef.recipe.generated_tasks import processor as processor_module
 from reef.recipe.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
@@ -59,7 +60,9 @@ from reef.recipe.generated_tasks.generator import (
     TaskValidationResult,
 )
 from reef.recipe.generated_tasks.processor import (
+    DELIVERY_RECEIPT,
     DeliveryJob,
+    DeliveryOutcome,
     GeneratedTaskSamples,
     GeneratedTaskSettings,
     GenerationJob,
@@ -1314,6 +1317,27 @@ def test_a_generation_outcome_that_is_incomplete_holds_no_task_and_names_its_err
         GenerationJob(receipt="generation-x", generation=-1)
 
 
+@pytest.mark.parametrize(
+    ("undelivered", "error", "match"),
+    [
+        ((2, 1), "failed", "strictly increasing"),
+        ((1, 1), "failed", "strictly increasing"),
+        ((1,), "", "names its error"),
+    ],
+)
+def test_an_outcome_holds_its_undelivered_generations_in_order_and_names_their_error(
+    undelivered: tuple[int, ...], error: str, match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        DeliveryOutcome(receipt=DELIVERY_RECEIPT, error=error, undelivered=undelivered)
+    with pytest.raises(ValueError, match=match):
+        GenerationOutcome(
+            receipt="generation-00000", generation=0, tasks=(), is_complete=True, error=error, undelivered=undelivered
+        )
+    with pytest.raises(ValueError, match="receipt"):
+        DeliveryOutcome(receipt="generation-00000", error="")
+
+
 # ------------------------------------------------------------------------------------------- Designer replies
 
 #: The sampling distribution of a served Designer call that kept its sample.
@@ -1811,6 +1835,26 @@ def test_a_generator_that_gives_no_advantages_trains_no_reply_of_the_generation(
     store = stage_of(p).task_store
     assert designer_replies(store, 0) == DesignerReplies({}) and 0 in delivered_generations(store)
     assert p.build_job_data(BATCH_SIZE).delayed == ()
+
+
+def test_a_designer_reply_store_that_fails_leaves_the_generation_for_a_later_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_generator = DesignerGenerator([designer_tasks(0, 0), designer_tasks(1, 0)], {0: {"designer-0-0": 1.0}})
+    p, _ = rounds(tmp_path, task_generator, rounds=2, designer_delay=1)
+    p.push(designer_call("designer-0-0"))
+    looked(p)
+
+    def unsaved(*args: object) -> None:
+        raise OSError("the task store is read-only")
+
+    monkeypatch.setattr(processor_module, "save_designer_replies", unsaved)
+    train_job(p)
+    looked(p)
+    store = stage_of(p).task_store
+    # The generator took the results, but the replies were not saved: the generation waits for a later delivery.
+    assert designer_replies(store, 0) is None and 0 not in delivered_generations(store)
+    assert stage_of(p).status()["task_generation"]["last_error"] == "the task store is read-only"
 
 
 def test_without_a_designer_delay_no_round_waits_and_no_job_carries_a_reply(tmp_path: Path) -> None:

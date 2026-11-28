@@ -29,12 +29,28 @@ class HeaderError(ReefError):
 
 @dataclass(frozen=True)
 class RequestHeaders:
+    """The x-reef-* headers of one request, as ``parse_request_headers`` reads them.
+
+    Values: ``scenario`` is the non-empty scenario name of ``SCENARIO_HEADER``. ``request_type`` is the kind of
+    request. ``tags`` maps each ``x-reef-tag-<name>`` header's lowercased name to its value. ``is_recording_training``
+    is a bool: whether the call asks its record to keep the call's exact sample (``RECORD_TRAINING_HEADER``).
+    Purpose: the service routes and records a request by these values.
+    """
+
     scenario: str
     request_type: RequestType
     #: ``x-reef-tag-<name>`` pairs, lowercased names, opaque values.
     tags: Mapping[str, str] = field(default_factory=dict)
     #: Whether the call asks to keep its exact sample in its record (``RECORD_TRAINING_HEADER``).
     is_recording_training: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.scenario, str) or not self.scenario:
+            raise ValueError("request headers name a scenario")
+        if not isinstance(self.request_type, RequestType):
+            raise ValueError("request headers name a RequestType")
+        if not isinstance(self.is_recording_training, bool):
+            raise ValueError("is_recording_training must be a bool")
 
 
 def scenario_header(headers: Mapping[str, str]) -> str:

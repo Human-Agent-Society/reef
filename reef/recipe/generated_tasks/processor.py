@@ -54,6 +54,7 @@ import tempfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Self
 
@@ -392,9 +393,10 @@ class GenerationOutcome(SupportsReceipt):
 
     Values: ``receipt`` and ``generation`` are those of the job. ``is_complete`` says whether the generation
     is complete in the task store. A complete generation holds in ``tasks`` its published train tasks, and its
-    ``error`` is empty or names a delivery to the generator that failed. An
+    ``error`` is empty or names the last failure of the job's deliveries, as in ``DeliveryOutcome``. An
     incomplete generation ran out of attempts: it holds no task, and ``error`` names the last failure.
-    ``undelivered`` holds the generations whose delivery failed in the job's last delivery, in increasing order.
+    ``undelivered`` holds the generations that the job's last delivery left undelivered, strictly increasing, as in
+    ``DeliveryOutcome``; ``error`` is not empty when ``undelivered`` is not.
     ``designer`` counts the Designer replies that the job's deliveries saved, and ``saved_record_ids`` names their
     held records, as in ``DeliveryOutcome``.
     Purpose: the worker hands it back from ``run``; ``GeneratedTaskSamples.finished_rounds`` turns it into a
@@ -412,6 +414,7 @@ class GenerationOutcome(SupportsReceipt):
     def __post_init__(self) -> None:
         if not self.is_complete and (self.tasks or not self.error):
             raise ValueError("an incomplete generation holds no task and names its error")
+        check_undelivered(self.undelivered, self.error)
 
 
 @dataclass(frozen=True)
@@ -430,10 +433,12 @@ class DeliveryJob(SupportsReceipt):
 class DeliveryOutcome(SupportsReceipt):
     """How a delivery job ended.
 
-    Values: ``receipt`` is ``DELIVERY_RECEIPT``. ``error`` is the error of the last generation whose delivery
-    failed, or empty when every deliverable generation reached the generator. ``undelivered`` holds the
-    generations whose delivery failed, in increasing order; it is empty when ``error`` is empty. ``designer`` counts
-    the Designer replies that the delivery saved. ``saved_record_ids`` names the held records of the replies that
+    Values: ``receipt`` is ``DELIVERY_RECEIPT``. ``undelivered`` holds the generations that the delivery did not
+    mark delivered, strictly increasing: the generator did not take their results, or their Designer replies were
+    not saved; a later delivery sends them again. ``error`` names the last failure: of a generation in
+    ``undelivered``, or of the Designer advantages of a generation that was delivered and so trains none of its
+    replies (``GenerationRunner.save_designer_replies``). It is empty when the delivery had no failure, and never
+    empty when ``undelivered`` is not. ``designer`` counts the Designer replies that the delivery saved. ``saved_record_ids`` names the held records of the replies that
     the delivery saved, with or without a delayed sample: the task store keeps what trains of them.
     Purpose: the worker hands it back; ``GeneratedTaskSamples.finished_rounds`` reads ``error`` into its status,
     ``undelivered`` into the rounds whose tasks stop waiting for Designer replies, ``designer`` into its
@@ -444,6 +449,24 @@ class DeliveryOutcome(SupportsReceipt):
     undelivered: tuple[int, ...] = ()
     designer: DesignerSampleCounts = DesignerSampleCounts()
     saved_record_ids: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        if self.receipt != DELIVERY_RECEIPT:
+            raise ValueError(f"a delivery outcome has the receipt {DELIVERY_RECEIPT!r}")
+        check_undelivered(self.undelivered, self.error)
+
+
+def check_undelivered(undelivered: tuple[int, ...], error: str) -> None:
+    """Refuse ``undelivered`` unless it holds generation numbers in strictly increasing order and ``error`` names
+    a failure when it holds any."""
+    if any(
+        isinstance(generation, bool) or not isinstance(generation, int) or generation < 0 for generation in undelivered
+    ):
+        raise ValueError("undelivered holds generation numbers")
+    if any(later <= earlier for earlier, later in pairwise(undelivered)):
+        raise ValueError("undelivered is strictly increasing")
+    if undelivered and not error:
+        raise ValueError("an outcome with undelivered generations names its error")
 
 
 def source_tag_of(setting: str) -> tuple[str, str] | None:
@@ -983,7 +1006,7 @@ class GenerationRunner(BackgroundJobRunner):
         A failed generation waits for the next job, and later generations still go out. With ``designer_delay``
         above 0, a generation that the generator took gets its Designer replies saved before its delivery marker
         (``save_designer_replies``), with delayed samples made of ``designer_records``. The outcome names the error
-        of the last failure, the generations that the generator did not take, the replies saved and their records.
+        of the last failure, the generations that it did not mark delivered, the replies saved and their records.
         """
         if self.task_generator is None or self.task_store is None:
             raise RuntimeError("delivering results needs a task generator and a task store")
@@ -993,20 +1016,28 @@ class GenerationRunner(BackgroundJobRunner):
         designer = DesignerSampleCounts()
         saved_record_ids: set[str] = set()
         for state in deliverable_generations(self.task_store):
+            # The generator is a deployment's plugin: whatever it raises leaves the generation for a later delivery.
             try:
                 await self.task_generator.record_results(
                     task_results(self.task_store, state), generation=state.generation
                 )
-                if self.designer_delay > 0:
-                    designer_error, counts, record_ids = self.save_designer_replies(state.generation, held)
-                    error = designer_error or error
-                    designer += counts
-                    saved_record_ids |= record_ids
             except Exception as exc:
                 logger.exception("the task generator did not take the results of generation %d", state.generation)
                 error = str(exc) or type(exc).__name__
                 undelivered.append(state.generation)
                 continue
+            if self.designer_delay > 0:
+                # A store that fails to save the replies also leaves the generation for a later delivery.
+                try:
+                    designer_error, counts, record_ids = self.save_designer_replies(state.generation, held)
+                except Exception as exc:
+                    logger.exception("the Designer replies of generation %d were not saved", state.generation)
+                    error = str(exc) or type(exc).__name__
+                    undelivered.append(state.generation)
+                    continue
+                error = designer_error or error
+                designer += counts
+                saved_record_ids |= record_ids
             mark_delivered(self.task_store, state.generation)
         return DeliveryOutcome(
             receipt=DELIVERY_RECEIPT,
