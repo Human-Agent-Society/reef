@@ -10,7 +10,7 @@ workspace access token with the scope ``generators:write``:
     GET  /api/v1/generation/runs/{id}                                            one run
     GET  /api/v1/generation/runs/{id}/items?stage=&state=&limit=&after=          the items of the run's generator
     POST /api/v1/generation/runs/{id}/cancel                                     cancel a run
-    GET  /api/v1/generation/tasks/{name}/archive                                 302 to the signed tar.gz of a task
+    GET  /api/v1/generation/tasks/{name}/archive                                 the tar.gz of a task, or 302 to it
 
 A read that fails for a reason that can pass (a 5xx answer, a lost connection, a timeout) is tried again, at most
 ``ATTEMPTS`` times with a growing, jittered wait. A start is not tried again: the caller finds the run that a lost
@@ -213,13 +213,18 @@ class PlatformGenerationService(GenerationService):
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 # The signed address needs no token: the token goes to the Platform only.
                 async with session.get(url, headers=self.headers, allow_redirects=False) as response:
-                    if response.status != 302:
+                    # The archive itself, or a redirect to its signed download.
+                    if response.status == 200:
+                        archive = await response.read()
+                    elif response.status == 302:
+                        signed = response.headers["Location"]
+                    else:
                         raise GenerationServiceError(f"the task {name} has no download: {response.status}")
-                    signed = response.headers["Location"]
-                async with session.get(signed) as response:
-                    if response.status != 200:
-                        raise GenerationServiceError(f"the download of the task {name} answered {response.status}")
-                    archive = await response.read()
+                if response.status == 302:
+                    async with session.get(signed) as response:
+                        if response.status != 200:
+                            raise GenerationServiceError(f"the download of the task {name} answered {response.status}")
+                        archive = await response.read()
         except (TimeoutError, aiohttp.ClientConnectionError) as error:
             raise GenerationServiceError(f"the task {name} did not download: {error!r}") from error
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
