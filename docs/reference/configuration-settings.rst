@@ -335,7 +335,7 @@ Training backend and teacher engine.
        Startup deadline in seconds of the inference component and the teacher engine; a positive integer. With Slime or serving engines, reef.ready-timeout is at least this value.
 
    ``training.options`` : object : {}
-       Options owned by the selected training backend. For Slime, they are its native flags without the leading dashes.
+       Options owned by the selected training backend. For Slime, they are its native flags without the leading dashes; a relative path in a path flag, such as save or save-hf, resolves against the working directory of the Reef process.
 
    ``training.timeout-s`` : number : unset
        Seconds that one call to Slime's training workers or to the Tinker service may take; a positive number. Unset: 14400 with Slime; Tinker waits as long as its SDK does.

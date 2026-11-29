@@ -65,6 +65,35 @@ def test_native_training_options_become_slime_flags_unread():
     ]
 
 
+def test_relative_paths_in_the_slime_options_resolve_against_the_working_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    settings = {
+        "checkpoints": "work/checkpoints",
+        "training_backend_options": {
+            "save-hf": "${reef.checkpoints}/hf/{rollout_id}",
+            "load": "~/megatron",
+            "ref-load": "/models/ref",
+            "eval-prompt-data": ["aime", "data/aime.jsonl", "gsm8k", "/data/gsm8k.jsonl"],
+            # A dotted reference and a value of another option stay as written.
+            "custom-rm-path": "recipes.demo.reward:score",
+            "lr": 1e-6,
+        },
+    }
+    assert slime_arguments(settings, loss_family="sao", environ={}) == [
+        f"--save-hf={tmp_path}/work/checkpoints/hf/{{rollout_id}}",
+        f"--load={tmp_path}/home/megatron",
+        "--ref-load=/models/ref",
+        "--eval-prompt-data",
+        "aime",
+        f"{tmp_path}/data/aime.jsonl",
+        "gsm8k",
+        "/data/gsm8k.jsonl",
+        "--custom-rm-path=recipes.demo.reward:score",
+        "--lr=1e-06",
+    ]
+
+
 def test_slime_trains_and_the_inference_section_serves_its_checkpoints_on_an_inference_component(tmp_path):
     config = deployment_config(tmp_path)
     assert [service["name"] for service in config["processes"]] == ["inference", "reef"]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from tests.support.config_helpers import connect_training_objects
 from tests.support.runtime_stubs import StubTrainingComponent
@@ -68,7 +70,8 @@ def test_slime_without_serving_builds_the_component_and_a_null_runtime(created):
         [(settings, built)] = created
         assert component is built
         assert isinstance(runtime, NullInferenceRuntime)
-        assert settings.arguments == ("--global-batch-size=8", "--hf-checkpoint=model")
+        # A relative model path reaches the drivers as an absolute path, against this process's working directory.
+        assert settings.arguments == ("--global-batch-size=8", f"--hf-checkpoint={Path.cwd() / 'model'}")
         # The recipe declares sao by name; each job's driver, a new process, gets its reference.
         assert (settings.loss_family, settings.recipe) == (
             "recipes.sao.slime:SaoAlgorithm",

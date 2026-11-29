@@ -237,7 +237,8 @@ class ServiceSettings:
         metadata=config_metadata(
             (
                 "Options owned by the selected training backend. For Slime, they are its native flags"
-                " without the leading dashes."
+                " without the leading dashes; a relative path in a path flag, such as save or save-hf, resolves"
+                " against the working directory of the Reef process."
             ),
             public_path=("training", "options"),
         ),
