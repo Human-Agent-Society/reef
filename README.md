@@ -312,6 +312,7 @@ The [documentation](https://reefinfra.ai/docs/) is organized in the following or
 - [Quickstart](https://reefinfra.ai/docs/getting-started/quickstart/): install Reef, connect a client, and inspect the version history
 - [HTTP API](https://reefinfra.ai/docs/reference/http-api/): use the HTTP API and report feedback
 - [Use or write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/): what a recipe adds to each Reef service, and how to deploy or write one
+- [Services](https://reefinfra.ai/docs/reference/services/): what each Reef service does, and the messages of the work queues between them
 - [Evolve your harness](https://reefinfra.ai/docs/user-guide/evolve-your-harness/): evolve a harness instead of model weights
 - [Evolve your model](https://reefinfra.ai/docs/user-guide/evolve-your-model/): configure and operate a training deployment
 - [Recipes](https://reefinfra.ai/docs/user-guide/recipes/): the catalog of cookbook
