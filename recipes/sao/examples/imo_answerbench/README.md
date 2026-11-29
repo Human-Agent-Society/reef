@@ -446,6 +446,8 @@ The GRPO(+DIS) collapse belongs to this setting; the proposed mechanism remains 
 
 Three of four runs ended in engine watchdog kills. Two followed publication pauses exceeding the SGLang scheduler's 300-second watchdog; seed 1 failed after a weight update at step 61, with cause unresolved. Checkpoints use shared storage with a retention cap. `serve-30b-multi.yaml` now sets `save-interval` and `critic-save-interval` very large. The component does not read `save-interval`: it saves and publishes the actor after every job. The large `critic-save-interval` keeps the critic from saving. The weight-update path in this configuration has not been hardened.
 
+Both 30B configurations keep `no-save-optim`. Each job's driver then rebuilds the fp32 master weights from the saved bf16 weights and starts Adam again. With one optimizer step per job at lr 1e-6, most actor weights do not change ([#1624](https://github.com/Human-Agent-Society/reef/issues/1624)). These configurations train as intended only when the optimizer state carries from job to job ([#1663](https://github.com/Human-Agent-Society/reef/issues/1663)).
+
 ### Attempts that produced no result
 
 **SWE-Bench Verified.** All three arms scored 0.0 on every rollout. The

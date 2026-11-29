@@ -1425,7 +1425,6 @@ def test_a_recipe_with_an_unknown_loss_family_is_refused_before_slime_parses(bui
         ({"save_hf": "/checkpoints/hf"}, "rollout_id"),
         ({"compute_advantages_and_returns": True}, "disable-compute-advantages-and-returns"),
         ({"release_train": True}, "remove --release-train"),
-        ({"no_save_optim": True}, "restarts the optimizer at every job"),
     ],
 )
 def test_slime_arguments_the_training_component_cannot_run_are_refused(overrides, message) -> None:

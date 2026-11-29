@@ -97,8 +97,9 @@ Slime retention preserves the next job's start. If a checkpoint cannot fit, the 
 fails and submitted samples remain consumed. Set ``training.options.reef-checkpoint-max-storage``
 and ``reef-checkpoint-min-free-space`` for absolute limits.
 A Megatron checkpoint holds the optimizer state, about 8 times the HF export without LoRA.
-``--no-save-optim`` keeps the weights only, about 2 times, but every job then restarts Adam,
-so it needs ``--reef-accept-optimizer-restart``.
+``--no-save-optim`` keeps the weights only, about 2 times. Each job's driver then
+rebuilds the fp32 master weights from the bf16 weights and starts Adam again.
+With one optimizer step per job, most weights then do not change at small learning rates.
 
 Restart and recovery
 --------------------

@@ -98,7 +98,6 @@ training:
     # those actor weights do not move.
     optimizer: "adam"
     no-save-optim: true
-    reef-accept-optimizer-restart: true
     use-dynamic-batch-size: true
     max-tokens-per-gpu: "32768"
     log-probs-max-tokens-per-gpu: "32768"

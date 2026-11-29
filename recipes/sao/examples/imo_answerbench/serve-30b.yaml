@@ -106,7 +106,6 @@ training:
     optimizer-offload-fraction: "1.0"
     use-precision-aware-optimizer: true
     no-save-optim: true
-    reef-accept-optimizer-restart: true
     reef-checkpoint-min-free-space-fraction: "0.03"
     lr: "1e-6"
     lr-decay-style: "constant"
