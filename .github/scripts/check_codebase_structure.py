@@ -1,7 +1,7 @@
-"""Check the codebase structure page against the packages of ``reef/``, and draw its layer diagram.
+"""Check the map of the code, ``reef/README.md``, against the packages of ``reef/``, and draw its layer diagram.
 
-``docs/contributing/codebase-structure.rst`` is the one map of the code. Its table gives each package under ``reef/``
-its layer and its responsibility, and names each direct subpackage of the package as ``name/``. The check fails when:
+The table of ``reef/README.md`` gives each package under ``reef/`` its layer and its responsibility, and names each
+direct subpackage of the package as ``name/``. The check fails when:
 
 - a package has no row, or a row names no package;
 - a row names a subpackage that does not exist, or leaves out one that does;
@@ -24,7 +24,7 @@ from html import escape
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-PAGE = Path("docs/contributing/codebase-structure.rst")
+PAGE = Path("reef/README.md")
 DIAGRAMS = {
     "light": Path("docs/assets/codebase-layers-light.svg"),
     "dark": Path("docs/assets/codebase-layers-dark.svg"),
@@ -35,8 +35,8 @@ COMMAND = ".venv/bin/python .github/scripts/check_codebase_structure.py --write"
 LAYERS = ("Entry", "Control", "Domain", "Foundation")
 
 LAYER_CAPTION = re.compile(r"^- \*\*(?P<layer>[A-Z][a-z]+)\*\*: (?P<caption>.+)$")
-PACKAGE_CELL = re.compile(r"^``(?P<name>[a-z][a-z0-9_]*)``$")
-SUBPACKAGE_NAME = re.compile(r"``(?P<name>[a-z][a-z0-9_]*)/``")
+PACKAGE_CELL = re.compile(r"^`(?P<name>[a-z][a-z0-9_]*)`$")
+SUBPACKAGE_NAME = re.compile(r"`(?P<name>[a-z][a-z0-9_]*)/`")
 
 
 @dataclass(frozen=True)
@@ -65,36 +65,28 @@ class PageFormatError(ValueError):
 
 
 def section_lines(text: str, title: str) -> list[str]:
-    """The lines of the section *title* of an RST page, without its title, up to the next section."""
+    """The lines of the section ``## title`` of a Markdown page, without its title, up to the next section."""
     lines = text.splitlines()
-    for index, line in enumerate(lines[:-1]):
-        if line == title and re.fullmatch(r"-+", lines[index + 1]) and len(lines[index + 1]) == len(title):
-            start = index + 2
-            break
-    else:
-        raise PageFormatError(f"{PAGE} has no section {title!r}")
-    for end in range(start, len(lines) - 1):
-        if lines[end] and re.fullmatch(r"-+", lines[end + 1]) and len(lines[end + 1]) == len(lines[end]):
-            return lines[start:end]
-    return lines[start:]
-
-
-def list_table_rows(lines: list[str]) -> list[list[str]]:
-    """The cells of the first ``list-table`` in *lines*, each cell's lines joined by one space."""
     try:
-        start = lines.index(".. list-table::")
+        start = lines.index(f"## {title}") + 1
     except ValueError:
-        raise PageFormatError(f"{PAGE} has no list-table in the section 'Packages'") from None
-    rows: list[list[str]] = []
-    for line in lines[start + 1 :]:
-        if line.startswith("   * - "):
-            rows.append([line.removeprefix("   * - ").strip()])
-        elif line.startswith("     - ") and rows:
-            rows[-1].append(line.removeprefix("     - ").strip())
-        elif line.startswith("       ") and rows:
-            rows[-1][-1] = f"{rows[-1][-1]} {line.strip()}"
-        elif line and not line.startswith("   "):
+        raise PageFormatError(f"{PAGE} has no section {title!r}") from None
+    end = next((index for index in range(start, len(lines)) if lines[index].startswith("## ")), len(lines))
+    return lines[start:end]
+
+
+def table_rows(lines: list[str]) -> list[list[str]]:
+    """The cells of the first Markdown table in *lines*, without its delimiter row."""
+    rows = []
+    for line in lines:
+        if line.startswith("|"):
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if not all(re.fullmatch(r":?-+:?", cell) for cell in cells):
+                rows.append(cells)
+        elif rows:
             break
+    if not rows:
+        raise PageFormatError(f"{PAGE} has no table in the section 'Packages'")
     return rows
 
 
@@ -109,14 +101,14 @@ def read_structure(text: str) -> Structure:
         raise PageFormatError(
             f"{PAGE}: the section 'Layers' must list {', '.join(LAYERS)} in this order, as '- **Layer**: ...'"
         )
-    table = list_table_rows(section_lines(text, "Packages"))
+    table = table_rows(section_lines(text, "Packages"))
     if not table or table[0] != ["Package", "Layer", "Responsibility"]:
         raise PageFormatError(f"{PAGE}: the package table must have the header Package, Layer, Responsibility")
     rows = []
     for cells in table[1:]:
         match = PACKAGE_CELL.match(cells[0])
         if len(cells) != 3 or match is None:
-            raise PageFormatError(f"{PAGE}: a row must be ``package``, its layer and its responsibility: {cells}")
+            raise PageFormatError(f"{PAGE}: a row must be `package`, its layer and its responsibility: {cells}")
         subpackages = tuple(dict.fromkeys(name["name"] for name in SUBPACKAGE_NAME.finditer(cells[2])))
         rows.append(PackageRow(match["name"], cells[1], subpackages))
     return Structure(tuple(captions.values()), tuple(rows))
