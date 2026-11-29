@@ -1,59 +1,46 @@
-Harness adapters
-================
+Write a harness adapter
+=======================
 
-Adapters define installation, configuration, headless execution and session formats.
+A harness adapter connects a coding agent to Reef: which files Reef may evolve, how the agent reaches a model,
+how a run starts it headless, and where it writes sessions.
+Reef ships ``claude``, ``codex``, ``dsh``, ``hermes``, ``native``, ``opencode``, ``pi`` and ``python``.
 
-Connect a new agent
--------------------
+What you implement
+------------------
 
-#. Adapt `pi's descriptor <../../reef/harness/adapters/pi/adapter.yaml>`__. Include model bindings and ``config.primary``. Unknown keys prevent loading.
-#. Pin package versions and stage packages before Harbor runs. Runs must not require registry access.
-#. Add a ``TrajectoryReader`` for new session formats and verifier trajectories (``to_atif``).
-#. Register in ``BUILTIN_ADAPTERS`` or ``reef.harness_adapters`` entry points.
-#. Test renders, routing and sessions. Run a real task in each supported mode.
+Descriptor
+~~~~~~~~~~
 
-Client installation needs ``run.layer`` and keeps user configuration separate.
-Pass ``{token}`` only through environment variables.
-Declare Harbor skills/MCP in ``run.task``. Unsupported capabilities fail.
-See the `descriptor contract <../../reef/harness/adapters/descriptor.py>`__ for rendering hooks.
+- **Hook:** an ``adapter.yaml``, with an optional ``renderer`` (``AdapterRenderer``) and ``execution_validator`` (``ExecutionValidator``).
+- **Called by:** the training and evaluation services, which render the tree and run the agent, and the harness service,
+  which gives the tree to clients (`Services <../reference/services.rst>`__).
+- **Selected by:** ``recipe.config.evolution.adapter``. Register the adapter in ``BUILTIN_ADAPTERS``
+  (`adapters/__init__.py <../../reef/harness/adapters/__init__.py>`__) or as a ``reef.harness_adapters`` entry point.
+- **Contract:** `descriptor.py <../../reef/harness/adapters/descriptor.py>`__. Start from
+  `pi's descriptor <../../reef/harness/adapters/pi/adapter.yaml>`__.
+
+Trajectory reader
+~~~~~~~~~~~~~~~~~
+
+- **Hook:** ``TrajectoryReader``: ``__call__`` reads the session log, and ``to_atif`` converts it to ATIF.
+- **Called by:** a run, after the agent exits.
+- **Selected by:** ``sessions.format`` in the descriptor.
+- **Contract:** `trajectory.py <../../reef/harness/runs/trajectory.py>`__.
 
 Tree parts
 ----------
 
-Declare only parts that work in every supported mode.
+Declare only parts that work in every mode the adapter supports (`parts.py <../../reef/harness/adapters/parts.py>`__):
 
-.. list-table::
-   :header-rows: 1
+- **Merged by line:** ``rules`` (``rules.md``), ``skill`` (``skills/{name}/SKILL.md``), ``command`` and ``memory``
+  (``commands/{name}.md``, ``memory/{name}.md``).
+- **Merged by file:** ``extension`` (``extensions/{name}`` and its suffix), ``native_*`` (``native/``) and ``program`` (``program/{name}.py``).
+- **Not synced:** ``config`` (``config/<target>.json``).
 
-   * - Kind
-     - Source
-     - Merge
-   * - ``rules``
-     - ``rules.md``
-     - By line
-   * - ``skill``
-     - ``skills/{name}/SKILL.md``
-     - By line
-   * - ``command``, ``memory``
-     - ``commands/{name}.md``, ``memory/{name}.md``
-     - By line
-   * - ``extension``
-     - ``extensions/{name}`` plus suffix
-     - By file
-   * - ``native_*``, ``program``
-     - ``native/`` subdirectories, ``program/{name}.py``
-     - By file
-   * - ``config``
-     - ``config/<target>.json``
-     - Not synced
+A minimal example
+-----------------
 
-Native loops and Python programs require ``review: true`` and manual activation.
-See `part contracts <../../reef/harness/adapters/parts.py>`__ for naming and validation rules.
-
-Config checks
--------------
-
-Reserve model-binding keys and block alternate model routes.
+A config check that keeps the model in Reef's binding (`matchers <../../reef/harness/adapters/matchers.py>`__):
 
 .. code:: yaml
 
@@ -62,31 +49,22 @@ Reserve model-binding keys and block alternate model routes.
        match: IsAbsent()
        reason: Reef's binding selects the model
 
-Errors identify keys, never values. Use ``AnyOf(IsAbsent(), X)`` for optional constrained values.
-See `matchers <../../reef/harness/adapters/matchers.py>`__.
-``AdapterRenderer`` methods must be stateless. Raise ``RenderError`` to refuse a tree.
+Rules
+-----
 
-Token limits
-~~~~~~~~~~~~
+- Pin the agent's version and stage its packages before Harbor runs. A run needs no package registry.
+- Reserve the keys of the model binding and block other model routes. An error names the key, never the value.
+- A renderer keeps no state, and raises ``RenderError`` to refuse a tree.
+- Pass ``{token}`` only in environment variables. A client install needs ``run.layer``.
+- Declare in ``run`` how the agent reads a Harbor task's skills and MCP servers; a task that needs an undeclared one fails.
+- Use ``{context_window}`` and ``{max_output_tokens}`` where the agent sets token limits.
+  A run's ``REEF_CONTEXT_WINDOW`` and ``REEF_MAX_OUTPUT_TOKENS`` override them
+  (`evaluation environment <../reference/http-api-evaluation.rst#the-harness-field>`__). Without them, pi and OpenCode use the model metadata,
+  else 128,000, and 32,000 output tokens; Codex uses the model metadata, else its defaults; the other adapters keep their defaults.
 
-Set ``REEF_CONTEXT_WINDOW`` or ``REEF_MAX_OUTPUT_TOKENS`` to a positive integer in the
-`evaluation environment <../reference/http-api-evaluation.rst#the-harness-field>`__.
-Each arrow points to the next fallback.
+Test it
+-------
 
-.. list-table::
-   :header-rows: 1
-
-   * - Adapter
-     - Context window
-     - Max output tokens
-   * - pi, OpenCode
-     - Override → model metadata → 128,000
-     - Override → 32,000
-   * - Codex
-     - Override → model metadata → agent default
-     - Agent default
-   * - Other built-in adapters
-     - Agent default
-     - Agent default
-
-Use ``{context_window}`` and ``{max_output_tokens}`` in templates that set these limits.
+Test the render, the model route and the session reader as `tests/harness/ <../../tests/harness>`__ does;
+``tests/harness/data/harness_goldens/`` holds exact render output. Run a real task in each supported mode
+(`tests/smoke/ <../../tests/smoke>`__ has one for each built-in agent).

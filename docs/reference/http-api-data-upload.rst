@@ -25,7 +25,7 @@ An identical retry changes nothing.
 Assigned scenarios must belong to the owner and accept uploaded trajectories.
 Reef checks nonexistent scenarios when they open. Content need not be
 trainable: recipes skip unusable trajectories with a warning. See
-`SFT trajectory training <../user-guide/recipes/sft.rst#train-on-whole-conversations>`__.
+`SFT trajectory training <../user-guide/recipes/sft.rst#configuration>`__.
 
 Errors store nothing:
 

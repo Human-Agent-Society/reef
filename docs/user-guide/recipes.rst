@@ -1,42 +1,68 @@
-Choose a recipe for agent learning
-==================================
+Recipes
+=======
 
-Choose a method for your feedback, then follow its example. Weight methods need
-`GPUs <evolve-your-model.rst>`__ or a supported `Tinker objective <tinker.rst>`__.
-Harness methods need a model endpoint.
+A recipe is a training method. A deployment selects one with ``recipe.implementation``, and all its scenarios use it.
 
 .. list-table::
    :header-rows: 1
 
-   * - Goal or feedback
-     - Method
-   * - Optimize one problem without a known answer
-     - `TTT-Discover <recipes/tttd.rst>`__ trains weights; `Guidance-TTT <recipes/guidance-ttt.rst>`__ trains a guide for a fixed executor.
-   * - Train from scored tasks
-     - `SAO <recipes/sao.rst>`__ uses one rollout; `SDPO <recipes/sdpo.rst>`__ uses correct attempts within a group.
-   * - Learn from demonstrations or a teacher
-     - `SFT <recipes/sft.rst>`__ fits target tokens; `SDFT <recipes/sdft.rst>`__ uses demonstrations; `OPD <recipes/opd.rst>`__ uses teacher scores.
-   * - Learn from later conversation turns
-     - `OpenClaw-RL <recipes/openclawrl.rst>`__ trains weights.
-   * - Improve harness files on fixed tasks
-     - `GEPA <recipes/gepa.rst>`__ revises files; `Meta-Harness <../../recipes/meta_harness/README.md>`__ revises complete trees.
-   * - Improve a harness from usage
-     - `ACE <../../recipes/ace/README.md>`__ maintains a playbook; `ReasoningBank <../../recipes/reasoning_bank/README.md>`__ maintains memory skills.
+   * - Recipe
+     - Trains
+     - Tasks and feedback
+     - Backend
+   * - `SFT <recipes/sft.rst>`__
+     - Weights
+     - Demonstrations, responses or conversations
+     - Slime, Tinker
+   * - `SAO <recipes/sao.rst>`__
+     - Weights
+     - One scored rollout per prompt
+     - Slime
+   * - `SDFT <recipes/sdft.rst>`__
+     - Weights
+     - Demonstrations
+     - Slime
+   * - `SDPO <recipes/sdpo.rst>`__
+     - Weights
+     - Several scored attempts per question
+     - Slime
+   * - `OPD <recipes/opd.rst>`__
+     - Weights
+     - Prompts, scored by a teacher model
+     - Slime
+   * - `TTT-Discover <recipes/tttd.rst>`__
+     - Weights (LoRA)
+     - One hard problem with a score
+     - Slime, Tinker
+   * - `Guidance-TTT <recipes/guidance-ttt.rst>`__
+     - Guide weights; frozen executor
+     - One hard problem with a judge
+     - Slime
+   * - `OpenClaw-RL <recipes/openclawrl.rst>`__
+     - Weights
+     - Conversations, judged by the next user turn
+     - Slime
+   * - `GEPA <recipes/gepa.rst>`__
+     - Harness text
+     - Fixed tasks with a scorer
+     - Model endpoint
+   * - `Meta-Harness <../../recipes/meta_harness/README.md>`__
+     - Whole harness tree
+     - Fixed tasks with a scorer
+     - Model endpoint, coding agent
+   * - `ACE <../../recipes/ace/README.md>`__
+     - Harness playbook
+     - Usage traces
+     - Model endpoint
+   * - `ReasoningBank <../../recipes/reasoning_bank/README.md>`__
+     - Harness memory skills
+     - Usage traces, judged
+     - Model endpoint
 
-Set ``recipe.implementation`` in your deployment. All scenarios use that recipe;
-do not share artifact repositories between recipes. Most methods need a checkout.
-Built-in SFT also ships in the wheel. See `recipe configuration
-<../reference/configuration-recipe.rst>`__ or `use or write a recipe
-<../developer-guide/write-a-recipe.rst>`__.
+Choose by what you train and the feedback you have: weights need `Slime with GPUs <evolve-your-model.rst>`__ or `Tinker <tinker.rst>`__,
+and a harness needs only a model endpoint. `Use or write a recipe <../developer-guide/write-a-recipe.rst>`__ shows how to deploy one or write your own.
 
-Beta recipes
-------------
-
-Beta methods lack complete, reproducible learning results:
-`CORAL TTT <../../recipes/beta/coral/README.md>`__,
-`SPADE <../../recipes/beta/spade/README.md>`__,
-`AutoEnvScaling <../../recipes/beta/autoenvscaling/README.md>`__,
-`continual environments <../../recipes/beta/continual_envs/README.md>`__ and
-`Reefine <../../recipes/beta/reefine/README.md>`__.
-Their READMEs contain setup, results and limits. Integration tests do not establish
-learning quality.
+``reef.recipe.sft:SFTRecipe`` ships in the wheel; the others are in ``recipes/`` of a checkout. Do not share an artifact repository between recipes.
+Beta recipes have no complete learning results yet: `CORAL TTT <../../recipes/beta/coral/README.md>`__,
+`SPADE <../../recipes/beta/spade/README.md>`__, `AutoEnvScaling <../../recipes/beta/autoenvscaling/README.md>`__,
+`continual environments <../../recipes/beta/continual_envs/README.md>`__ and `Reefine <../../recipes/beta/reefine/README.md>`__.

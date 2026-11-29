@@ -1,16 +1,26 @@
 Executors
 =========
 
-``Executor`` launches workers and provides ordered RPC, health checks and shutdown.
-Use `sandbox environments <sandboxes.rst>`__ for rollout isolation.
+An executor starts an ordered group of workers, calls their methods, checks their health and shuts them down.
+Reef runs Slime training workers, serving engines, the generator service and harness evaluation workers on executors.
+The built-in executors are ``uni`` (in process), ``mp`` (spawned processes) and ``ray`` (Ray actors);
+``auto`` runs locally unless cluster options or placement need Ray.
 
-Launch workers
---------------
+What you implement
+------------------
 
-- ``uni`` runs in the caller's process without resource reservation.
-- ``mp`` uses spawn processes; workers and arguments must be pickleable.
-- ``ray`` uses actors; automatic task retries are disabled.
-- ``auto`` chooses local execution unless cluster options or placement require Ray.
+Executor
+~~~~~~~~
+
+- **Hook:** an ``Executor`` subclass (``_init_executor``, ``rpc``, ``collective_rpc``, ``check_health``, ``shutdown``),
+  or a ``SubmittingExecutor`` subclass (``_submit``, ``_submit_all``). Report a terminal failure with ``_fail``.
+- **Called by:** the training and inference services and the generator service (`Services <../reference/services.rst>`__).
+- **Selected by:** ``execution.<role>.backend`` or an ``executors`` profile, as ``package.module:ClassName``
+  (`Executors <../reference/configuration-settings.rst#executors>`__). For Slime, also ``training.options.reef-executor-backend``.
+- **Contract:** `base.py <../../reef/execution/executor/base.py>`__.
+
+A minimal example
+-----------------
 
 .. code:: python
 
@@ -37,57 +47,22 @@ Launch workers
        finally:
            executor.shutdown()
 
-The main guard is required for spawn.
-GPU requests cannot exceed local capacity; use Ray for cluster or fractional GPUs.
-Local masks do not reserve GPUs against other programs.
+``mp`` spawns processes: keep the ``__main__`` guard, and make workers and arguments picklable.
 
-RPC and lifetime contracts
---------------------------
+Rules
+-----
 
-``collective_rpc`` submits every rank before waiting and returns rank-ordered results.
-``rpc`` addresses one rank. ``non_block=True`` returns ``ExecutorFuture``;
-``resolve`` handles nested futures under one deadline.
-Timeouts do not cancel or retry work.
+- Never retry a call. A timeout neither cancels nor retries the work.
+- A terminal failure refuses new work, fails waits with ``ExecutorFailedError`` and stops the owned workers; nothing is rebuilt or replayed.
+  A method error or a timeout is not terminal. A failure listener must not block or call ``shutdown``.
+- ``shutdown`` stops only owned workers. Never signal a remote process ID locally.
+- A local GPU request cannot exceed the host's GPUs, and a device mask reserves nothing. Use Ray for clusters and fractional GPUs.
+- A connection failure never falls back to local execution.
+- Service workers keep the ``ProcessWorker`` methods; inference workers keep the
+  `engine-control methods <../../reef/inference/engine_control.py>`__.
+- Slime needs Ray GPU workers: ``uni`` and ``mp`` are refused, and a custom executor keeps the rank order.
 
-Shutdown terminates owned workers only. Failed construction cleans partial allocations.
-Terminal worker failure rejects new work, fails waits with ``ExecutorFailedError``
-and retires owned workers. No group rebuild or request replay occurs.
-Ordinary method errors and timeouts are not terminal failures.
+Test it
+-------
 
-Failure listeners receive one ``on_executor_failure`` notification and must not block
-or call shutdown. Borrowed Ray actors need a listener for local monitoring.
-
-Implement a backend
--------------------
-
-Subclass ``Executor`` with ``_init_executor``, ``rpc``, ``collective_rpc``,
-``check_health`` and ``shutdown``. Alternatively, extend ``SubmittingExecutor``
-with ``_submit`` and ``_submit_all``. Report terminal failure through ``_fail``.
-Select custom classes as ``package.module:ExecutorSubclass``.
-See the `executor contract <../../reef/execution/executor/base.py>`__.
-
-Service workers must preserve ``ProcessWorker`` lifecycle, readiness and status methods.
-Inference workers preserve `engine-control methods <../../reef/inference/engine_control.py>`__;
-executor shutdown owns serving teardown.
-Never signal remote PIDs locally. Commands must remain foreground processes.
-
-Slime worker executors
-~~~~~~~~~~~~~~~~~~~~~~
-
-Slime requires Ray GPU workers. Custom executors selected through
-``training.options.reef-executor-backend`` must preserve rank order and reserved launch settings.
-``uni`` and ``mp`` are unsupported.
-
-Deployment configuration
-------------------------
-
-Use ``execution`` selectors and ``executors`` profiles for worker placement.
-Model settings determine training/rollout topology; see the
-`settings reference <../reference/configuration-settings.rst#executors>`__.
-Nodes need software, models, files and routable endpoints before launch.
-Connection failures never fall back locally.
-
-Harness scorers declare ``execution_requirements()`` and load models inside workers.
-Configured resources cannot reduce those requirements.
-Close pools in ``finally``; worker death permanently fails a pool.
-Run `executor tests <../../tests/execution>`__ and qualify remote/GPU behavior separately.
+Run `tests/execution/ <../../tests/execution>`__, then check remote and GPU behavior on the real cluster.

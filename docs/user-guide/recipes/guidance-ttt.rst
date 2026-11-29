@@ -1,16 +1,28 @@
 Guidance-TTT: train the guide, keep the executor frozen
 =======================================================
 
-Train a small guidance model while a frozen executor writes candidate
-programs. Only guidance tokens train. Use an existing executor while
-updating a smaller model.
+Guidance-TTT trains a small guidance model while a frozen executor writes the programs. It runs on the `TTT-Discover <tttd.rst>`__ recipe.
 
-Run an example
+What it trains
 --------------
 
-Use Linux, Docker, and the `Reef GPU environment
-<../../getting-started/installation.rst>`__. Allocate four GPUs for guidance
-and separately serve a GPT-OSS-120B executor. From the repository root:
+The guide's weights, as a LoRA adapter. The guide reads the task and the parent's summary and score; the executor turns the parent
+program and the guidance into a program; the judge scores it. Reef gets only the guidance receipt, in a `TTT-Discover report <tttd.rst#what-it-trains>`__.
+
+When to use it
+--------------
+
+To improve a search with a strong executor that you do not train.
+
+Requirements
+------------
+
+The `GPU environment <../../getting-started/installation.rst>`__ with four GPUs, two to train and two to serve; Docker;
+a GPT-OSS-120B executor that you serve, or GLM-5.2 through OpenRouter (``OPENROUTER_API_KEY``); and the task's
+`judge <../../../recipes/tttd/examples/guidance_ttt/judges/README.md>`__.
+
+Run the example
+---------------
 
 .. code:: shell
 
@@ -18,39 +30,32 @@ and separately serve a GPT-OSS-120B executor. From the repository root:
    cd recipes/tttd/examples/guidance_ttt
    export GUIDANCE_TASK=lasso_path
    python prepare.py "$GUIDANCE_TASK"
-
-Other tasks are ``polyomino_packing``, ``ahc058``, and ``trimul``.
-Start the selected `judge
-<../../../recipes/tttd/examples/guidance_ttt/judges/README.md>`__, then run:
-
-.. code:: shell
-
-   export GUIDANCE_EXECUTOR=local
-   export GUIDANCE_EXECUTOR_URL=http://127.0.0.1:8000/v1
+   # start the judge, then check it: python smoke.py
+   export GUIDANCE_EXECUTOR=local GUIDANCE_EXECUTOR_URL=http://127.0.0.1:8000/v1
    ./run.sh
 
-For GLM-5.2, set ``GUIDANCE_EXECUTOR=openrouter`` and supply
-``OPENROUTER_API_KEY``. The default downloads Qwen3-8B and commits one update
-with two groups of four rollouts. It verifies the bootstrap and best program;
-the final Harbor reward is evaluation-only.
+Tasks: ``polyomino_packing`` (default), ``lasso_path``, ``ahc058``, ``trimul``. ``GUIDANCE_EXECUTOR=openrouter`` selects GLM-5.2.
+The default run trains Qwen3-8B for one update of two groups of four.
 
-Training requirements
----------------------
+Configuration
+-------------
 
-The guide receives a parent summary; the executor receives parent code.
-Guidance must end with one nonempty ``<guidance>`` block.
-Malformed guidance earns zero reward without an executor call.
-Missing judges, malformed scores, and executor errors stop the step.
+- The grid is ``pipeline.record2sample.config`` in ``serve.yaml``; ``job_samples`` and ``global-batch-size`` are groups times rollouts.
+  The paper's budget: an 8 by 16 grid, ``global-batch-size`` 128, ``steps`` 30.
+- Guidance ends with one non-empty ``<guidance>`` block, or it scores 0 without an executor call.
+- A missing judge, a malformed score or an executor error stops the step.
+- Rank programs by the archive's raw metric: the training reward can use another scale.
 
-Keep ``job_samples`` and ``global-batch-size`` equal to groups times rollouts
-in ``serve.yaml``. Reports follow the
-`TTTD grid contract <tttd.rst#the-report-contract>`__.
-Training rewards and archive scores can differ; track the archive's raw
-metric for the best program.
+The `example README <../../../recipes/tttd/examples/guidance_ttt/README.md>`__ covers judge addresses, variables and restarts.
 
-The `example README <../../../recipes/tttd/examples/guidance_ttt/README.md>`__
-covers judge addresses, configuration, and restart requirements.
-The `paper results
-<../../../recipes/tttd/examples/guidance_ttt/results/paper/README.md>`__ use
-a larger historical budget and task-specific evaluations. The smoke run
-does not reproduce those results.
+Results
+-------
+
+See the `paper results <../../../recipes/tttd/examples/guidance_ttt/results/paper/README.md>`__ (a larger budget than the default run)
+and `earlier Reef runs <../../../recipes/tttd/examples/guidance_ttt/results/README.md>`__.
+
+Code
+----
+
+`recipes/tttd/examples/guidance_ttt/ <../../../recipes/tttd/examples/guidance_ttt/README.md>`__ and
+``tests/recipes/tttd/test_guidance_ttt*.py``.
