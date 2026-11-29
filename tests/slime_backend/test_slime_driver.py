@@ -34,6 +34,7 @@ from reef.train.slime_backend.component import (
     SlimeTrainingComponent,
     settings_to_json,
 )
+from reef.train.slime_backend.launch import slime_arguments
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 
 SETTINGS = SlimeSettings(
@@ -79,7 +80,12 @@ def parsed(tmp_path, monkeypatch):
 
     def prepare(arguments, **options):
         calls.append(tuple(arguments))
-        return worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint="/models/test"), None, None
+        # Slime keeps the checkpoint paths as written.
+        paths = dict(
+            argument[2:].split("=", 1) for argument in arguments if argument.startswith(("--save=", "--save-hf="))
+        )
+        roots = {"save": paths["save"], "save_hf": paths["save-hf"]} if paths else {}
+        return worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint="/models/test", **roots), None, None
 
     monkeypatch.setattr(slime_component, "prepare_slime_arguments", prepare)
     monkeypatch.setattr(slime_component, "prepare_checkpoint_storage", lambda args, retention: None)
@@ -135,6 +141,57 @@ def test_a_jobs_driver_reports_its_checkpoints_and_the_next_job_continues_them(t
         asking = replace(asking, parameters={**asking.parameters, "load_optimizer_state": True})
         with pytest.raises(ValueError, match="does not say that it holds one"):
             component.submit(asking)
+        component.submit(sft_job(component, "job-1", status.checkpoints[0].path))
+    finally:
+        component.close()
+
+
+#: A driver that saves rollout 0 in the save root and Megatron root that it parses from the deployment's arguments
+#: in its own working directory, the job's directory, as ``start_slime_runner`` does.
+PARSING_DRIVER = """
+import json, sys
+from pathlib import Path
+from reef.train.slime_backend.dataset import save_root
+directory = Path(sys.argv[1])
+paths = dict(a[2:].split("=", 1) for a in json.loads((directory / "driver.json").read_text())["arguments"])
+start = save_root(paths["save-hf"]) / "reef-starts" / "rollout_0"
+start.mkdir(parents=True)
+(start / "start.json").write_text(json.dumps(
+    {"rollout_id": 0, "objective": None, "algorithm_state": {}, "schedule_state": None}))
+megatron = Path(paths["save"]).resolve()
+(megatron / "iter_0000000").mkdir(parents=True)
+(megatron / "latest_checkpointed_iteration.txt").write_text("0")
+(directory / "checkpoints.json").write_text(json.dumps({"checkpoints": [
+    {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {}, "changed_kinds": []}]}))
+(directory / "driver-result.json").write_text(json.dumps({"metrics": {}}))
+"""
+
+
+@pytest.mark.unit
+def test_relative_checkpoint_paths_name_the_same_save_root_in_the_service_and_in_each_driver(
+    tmp_path, parsed, monkeypatch
+):
+    # The deployment's relative paths resolve against the Reef process's working directory; each driver runs in
+    # its job's directory.
+    served = tmp_path / "served"
+    served.mkdir()
+    monkeypatch.chdir(served)
+    options = {
+        "hf-checkpoint": "/models/test",
+        "save": "work/checkpoints/megatron",
+        "save-hf": "work/checkpoints/hf/{rollout_id}",
+    }
+    arguments = slime_arguments({"training_backend_options": options}, loss_family="sft", environ={})
+    component = Component(replace(SETTINGS, arguments=tuple(arguments)))
+    component.script = PARSING_DRIVER
+    component.start_jobs()
+    try:
+        assert component.root == served / "work" / "checkpoints"
+        component.submit(sft_job(component))
+        status = finished(component, "job-0")
+        assert status.state == "finished", status.error
+        # The next job continues the rollout that the driver saved in the component's own save root.
+        assert Path(status.checkpoints[0].path) == component.starts_root / "rollout_0"
         component.submit(sft_job(component, "job-1", status.checkpoints[0].path))
     finally:
         component.close()
