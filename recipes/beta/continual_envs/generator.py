@@ -32,7 +32,8 @@ generation:
     delivered/<task>        {generation}: the task went to that generation
     done/<generation>       {state}: the run ended, and each task that it published was delivered
 
-A start whose answer was lost leaves ``starting`` only. After a restart, the newest run of ``generator`` queued after
+A start that the service refuses because the workspace has its most queued and running runs (429) waits and tries
+again. A start whose answer was lost leaves ``starting`` only. After a restart, the newest run of ``generator`` queued after
 ``requested_at`` that no other generation names is the run of the generation; with none, the generation starts a run
 again.
 """
@@ -220,13 +221,22 @@ class TrafficTaskGenerator(TaskGenerator):
             "id": f"generation-{generation:05d}",
             "files": dict(files),
         }
-        run = await self.service.start(
-            spec=self.settings.spec,
-            generator=self.settings.generator,
-            sources=[source],
-            params=self.settings.params,
-            targets=self.settings.targets,
-        )
+        while True:
+            try:
+                run = await self.service.start(
+                    spec=self.settings.spec,
+                    generator=self.settings.generator,
+                    sources=[source],
+                    params=self.settings.params,
+                    targets=self.settings.targets,
+                )
+                break
+            except GenerationServiceError as error:
+                if "(429)" not in str(error):
+                    raise
+                # The workspace has its most queued and running runs: wait for one to end.
+                logger.info("generation %d waits for a free run of the workspace", generation)
+                await asyncio.sleep(self.settings.poll_seconds)
         self.state.write(f"run/{generation:05d}", json.dumps({"run_id": run.run_id}))
         logger.info(
             "generation %d: run %s of %s with %d sessions", generation, run.run_id, self.settings.spec, len(files)

@@ -186,3 +186,18 @@ def test_the_config_is_checked_and_the_token_comes_from_the_environment(tmp_path
     ):
         with pytest.raises(PluginConfigError, match=message):
             TrafficTaskGenerator.from_config(config, scenario="s", environ={}, state=state)
+
+
+def test_a_start_waits_while_the_workspace_has_its_most_runs(tmp_path: Path) -> None:
+    service = MemoryGenerationService()
+    refusals = iter([True, True, False])
+    started = service.start
+
+    async def start(**request):
+        if next(refusals):
+            raise generator_module.GenerationServiceError("POST /runs was refused (429): too many runs")
+        return await started(**request)
+
+    service.start = start
+    tasks = asyncio.run(traffic_generator(tmp_path, service).generate(request(*session("a", 0.0))))
+    assert len(service.started) == 1 and len(tasks) == 1
