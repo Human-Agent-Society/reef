@@ -799,3 +799,30 @@ def test_bound_request_keeps_its_target_during_activation(tmp_path: Path) -> Non
         coordination.close()
 
     asyncio.run(check())
+
+
+@pytest.mark.unit
+def test_a_deployment_replica_waits_the_runtimes_timeout_and_its_proxies_send_the_upstream_key(tmp_path):
+    from reef.api.inference_service import deployment_replica
+    from reef.inference.engine_clients import DeploymentEngineClients
+    from reef.inference.null import NullInferenceRuntime
+
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    coordination = memory_coordination()
+    try:
+        for runtime, timeout_seconds in ((None, 12.0), (NullInferenceRuntime(inference_timeout_s=7.0), 7.0)):
+            replica = deployment_replica(
+                coordination.served_models,
+                storage,
+                runtime,
+                upstream_api_key="upstream-key",
+                inference_timeout_s=12.0,
+                for_codex=False,
+            )
+            engines = replica.engines
+            assert isinstance(engines, DeploymentEngineClients)
+            assert replica.timeout_seconds == engines.timeout_seconds == timeout_seconds
+            assert engines.provider_key == "upstream-key"
+    finally:
+        coordination.close()
+        storage.close()

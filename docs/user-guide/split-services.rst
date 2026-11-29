@@ -27,10 +27,16 @@ To check it, ``curl -f`` each process's ``/healthz``.
 Route the requests
 ------------------
 
-Send each request to the service that lists its route (`Services <../reference/services.rst#the-services>`__). Point
-harness clients at the harness service, and set ``harness.inference-url`` to an inference address they reach. Keep
-engine addresses private. After 30 seconds without control, a data write returns ``synced: false`` and a harness
-import returns 503; both stay queued, and sending the same files again waits for the first import.
+Send each request to the service that lists its route (`Services <../reference/services.rst#the-services>`__). Only
+inference answers model requests:
+
+- Set ``harness.inference-url`` to an inference address that harness clients reach.
+- For a composite recipe, set ``reef.served-url`` to an inference address that the other services reach.
+
+``reef-client harness connect`` also lists and creates scenarios, so point it at control. Other harness clients can
+call the harness service. Keep engine addresses private. After 30 seconds without control, a data write returns
+``synced: false`` and a harness import returns 503; both stay queued, and sending the same files again waits for the
+first import.
 
 Restart a service
 -----------------

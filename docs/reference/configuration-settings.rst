@@ -32,7 +32,7 @@ The Reef server: its address, authentication and scenario limits.
        Serve without bearer tokens on an address that other machines can reach. When false, startup refuses a reef.host that is not loopback unless a token is set.
 
    ``reef.served-url`` : string : unset
-       URL at which a composite recipe's own evaluation calls reach this Reef server (default: the bind address, loopback for a wildcard). Set it when the tasks run on another host; other recipes ignore it.
+       URL at which a composite recipe's own evaluation calls reach the model routes (default: the bind address, loopback for a wildcard). Set it to the inference service's address in a split deployment, or when the tasks run on another host; other recipes ignore it.
 
    ``reef.console-origins`` : list : []
        Exact HTTP(S) origins of the browser consoles that may call the Reef server, as a JSON/YAML list, with no path or wildcard. Empty allows no console.

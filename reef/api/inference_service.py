@@ -77,12 +77,15 @@ from reef.core.messages import MessageError
 from reef.core.records_types import ROLLOUT_HEADER, AgentRecord, RequestType
 from reef.core.served_models import ACTIVE, CACHE_SECONDS, ServedArtifact
 from reef.core.values import JsonValue
+from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.interfaces import (
     EngineClients,
     EngineReplicas,
     EngineState,
+    FixedEngineClients,
     InferenceArtifact,
     InferenceHandler,
+    InferenceRuntime,
     RuntimeLoadMismatchError,
     StartupSteps,
 )
@@ -1022,6 +1025,33 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
     )
 
 
+def deployment_replica(
+    served_models: ServedModels,
+    storage: ScenarioStorage,
+    runtime: InferenceRuntime | None,
+    *,
+    upstream_api_key: str | None,
+    inference_timeout_s: float,
+    for_codex: bool,
+    inference_handler: InferenceHandler | None = None,
+) -> InferenceReplica:
+    """The replica that answers a deployment's model routes. The inference service and the one-process app both
+    build it here, so the routes behave the same in both layouts.
+
+    The replica waits ``runtime.inference_timeout_s`` for an engine, or ``inference_timeout_s``
+    (``inference.timeout_s``) without a runtime. It reaches each row's engine through ``runtime``, and an engine at
+    another URL through a proxy that sends ``upstream_api_key`` (``inference.upstream_api_key``).
+    ``inference_handler``, when given, answers every request instead.
+    """
+    timeout_seconds = inference_timeout_s if runtime is None else runtime.inference_timeout_s
+    engines: EngineClients = (
+        DeploymentEngineClients(runtime, provider_key=upstream_api_key or None, timeout_seconds=timeout_seconds)
+        if inference_handler is None
+        else FixedEngineClients(inference_handler)
+    )
+    return InferenceReplica(ServedModelsCache(served_models), storage, engines, timeout_seconds, for_codex)
+
+
 def build_inference_app(
     served_models: ServedModels,
     storage: ScenarioStorage,
@@ -1061,5 +1091,6 @@ __all__ = [
     "TrafficWeights",
     "add_inference_routes",
     "build_inference_app",
+    "deployment_replica",
     "provider_response",
 ]

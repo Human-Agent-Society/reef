@@ -52,7 +52,7 @@ control
 
 Owns the scenarios: it accepts records and reports, runs the trainers that turn samples into training jobs, commits new versions, decides which version serves, and queues work for the other services.
 
-- **HTTP:** The whole Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status (HTTP API reference). It also answers the model routes and the harness routes, and, when it runs in one process with the data service, the data routes.
+- **HTTP:** The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status (HTTP API reference), and the harness routes. In one process with other services, it also answers their routes.
 - **Takes work from:** `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
 - **Adds work to:** `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `scenario_deletes`_
 - **Stores:**
@@ -71,7 +71,7 @@ inference
 
 Starts the engines for the versions that each scenario serves, answers model requests, and appends a record for each request.
 
-- **HTTP:** The model routes: ``/v1/*``, ``/reef/scenarios/{scenario}/v1/*`` and the artifact and evaluation model routes (Inference API), and the inference status of each scenario.
+- **HTTP:** The model routes: ``/v1/*``, ``/reef/scenarios/{scenario}/v1/*`` and the artifact and evaluation model routes (Inference API), and the inference status and target of each scenario.
 - **Takes work from:** `serving`_, `inference-owner`_
 - **Adds work to:** `serving`_, `inference-owner`_
 - **Stores:**

@@ -74,9 +74,9 @@ class ServiceSettings:
         None,
         public_path=("reef", "served_url"),
         help=(
-            "URL at which a composite recipe's own evaluation calls reach this Reef server (default: the "
-            "bind address, loopback for a wildcard). Set it when the tasks run on another host; other"
-            " recipes ignore it."
+            "URL at which a composite recipe's own evaluation calls reach the model routes (default: the "
+            "bind address, loopback for a wildcard). Set it to the inference service's address in a split "
+            "deployment, or when the tasks run on another host; other recipes ignore it."
         ),
     )
     harness_inference_url: str | None = config_option(
