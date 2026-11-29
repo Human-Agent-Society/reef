@@ -172,7 +172,7 @@ the verifier reward back at trial end (`harness/`), the loop written out
 under `recipes/beta/coral/` until complete, reproducible learning results are
 published. Integration and smoke tests validate the wiring but do not
 establish learning performance. See the recipe's
-[validation instructions](beta/coral/README.md#verifying-without-gpus).
+[validation instructions](beta/coral/README.md#run-the-example).
 
 [CORAL TTT](beta/coral/README.md) runs a
 [CORAL](https://github.com/Human-Agent-Society/CORAL) discovery task — parallel
