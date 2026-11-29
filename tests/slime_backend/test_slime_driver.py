@@ -127,9 +127,8 @@ def test_a_jobs_driver_reports_its_checkpoints_and_the_next_job_continues_them(t
         assert status.metrics == {"arguments": list(SETTINGS.arguments)}
         directory = component.job_directory("job-0")
         assert read_json(directory / DRIVER_FILE) == settings_to_json(SETTINGS)
-        # The next job continues the rollout that the driver saved. The startup weights need a source that the
-        # workers can load again once the save root holds a checkpoint.
-        with pytest.raises(ValueError, match="only with --ref-load"):
+        # The next job continues the rollout that the driver saved; the startup weights load only on a first start.
+        with pytest.raises(ValueError, match="only before the first saved rollout"):
             component.submit(sft_job(component, "job-1"))
         # The checkpoint's record does not say that it holds the optimizer state, so a job cannot ask for it.
         asking = sft_job(component, "job-1", status.checkpoints[0].path)
@@ -285,7 +284,7 @@ def test_the_driver_uses_the_serving_session_for_a_task_job_and_while_one_runs(
 ):
     calls: dict[str, Any] = {}
     monkeypatch.setattr(
-        driver, "start_slime_runner", lambda settings, *, serving, job, directory: Runner(settings, calls, serving)
+        driver, "start_slime_runner", lambda settings, job, directory, *, serving: Runner(settings, calls, serving)
     )
     (tmp_path / "add").mkdir()
     data = JobData("tasks", (TaskSample(tmp_path / "add"),)) if task_job else batch_for(0)
@@ -314,7 +313,7 @@ def test_a_failed_job_still_closes_the_driver(tmp_path, monkeypatch):
             raise RuntimeError("the workers died")
 
     monkeypatch.setattr(
-        driver, "start_slime_runner", lambda settings, *, serving, job, directory: Failing(settings, calls)
+        driver, "start_slime_runner", lambda settings, job, directory, *, serving: Failing(settings, calls)
     )
     directory = job_directory(tmp_path, batch_for(0), False)
     with pytest.raises(RuntimeError, match="the workers died"):

@@ -125,7 +125,8 @@ The active serving selection stays unchanged.
 Tinker restores checkpoint/optimizer state; roots without it start a new optimizer.
 Harness trainers use the artifact's tree. Slime trains from an artifact of its own save root:
 the workers load that rollout's Megatron checkpoint, with its optimizer state when it holds one.
-Slime returns 400 for an artifact of another save root, or one whose checkpoint retention deleted.
+Slime returns 400 for an artifact that no Slime component published. The next job fails, with the reason, for an
+artifact of another save root, or one whose checkpoint retention deleted.
 
 Malformed requests, unsupported artifacts/components and missing durable bytes return 400.
 Unknown scenarios/artifacts return 404; pending training commits return 409.

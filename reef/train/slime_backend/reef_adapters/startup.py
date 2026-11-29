@@ -143,17 +143,6 @@ def validate_tracking_args(args: SlimeArguments) -> None:
         )
 
 
-def startup_weights_load(args: SlimeArguments) -> str | None:
-    """Where the workers load the startup weights from: what Slime's first start loads, or ``None`` for nothing.
-
-    Megatron Bridge loads ``--ref-load`` or the HF checkpoint (``use_megatron_bridge_first_start_load``); the raw
-    conversion loads ``--ref-load`` alone, Slime's own first start.
-    """
-    if args.megatron_to_hf_mode == "bridge":
-        return args.ref_load or args.hf_checkpoint
-    return args.ref_load
-
-
 def use_megatron_bridge_first_start_load(args: SlimeArguments) -> None:
     """Load the Hugging Face checkpoint on a Megatron Bridge first start, and the save directory after it.
 
@@ -166,7 +155,7 @@ def use_megatron_bridge_first_start_load(args: SlimeArguments) -> None:
     load = args.load
     if isinstance(load, str) and load.strip() and (Path(load) / MEGATRON_TRACKER).is_file():
         return
-    first_start_load = startup_weights_load(args)
+    first_start_load = args.ref_load or args.hf_checkpoint
     if not isinstance(first_start_load, str) or not first_start_load.strip():
         raise RuntimeError(
             "Megatron Bridge first start requires --ref-load or --hf-checkpoint when --load has no checkpoint"
@@ -181,17 +170,17 @@ def check_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_op
     ``rollout_id`` is a rollout that the save root of ``args.save`` saved, or ``None`` for the startup weights.
     ``load_optimizer_state`` is the job's parameter, which ``is_optimizer_state_loaded`` reads. Raise
     ``ValueError`` when the workers cannot continue the rollout: retention deleted its Megatron checkpoint, the
-    job asks for an optimizer state that the checkpoint does not hold, or the startup weights have no source once
-    the save root holds a checkpoint.
+    job asks for an optimizer state that the checkpoint does not hold, or the save root holds a checkpoint, after
+    which only Slime's first start loads the startup weights.
     """
     save = Path(args.save)
     if rollout_id is None:
         if load_optimizer_state:
             raise ValueError("the startup weights hold no optimizer state; set load_optimizer_state to false or null")
-        if latest_megatron_iteration(save) is not None and not startup_weights_load(args):
+        if latest_megatron_iteration(save) is not None:
             raise ValueError(
-                "a job starts from the startup weights after a rollout was saved only with --ref-load, or with "
-                "--megatron-to-hf-mode=bridge"
+                "the workers load the startup weights only before the first saved rollout; train from a saved "
+                "rollout, or create the scenario again"
             )
         return False
     if not megatron_iteration_path(save, rollout_id).is_dir():
@@ -206,23 +195,15 @@ def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_opt
 
     A saved rollout loads its Megatron iteration from ``args.save`` (``--ckpt-step``), with or without its
     optimizer state, so a job can continue any rollout that retention kept, not only the latest. The startup
-    weights on a first start keep what Slime's parse chose; after a saved rollout they load as Slime's first start
-    does, without optimizer state. Call it after ``prepare_checkpoint_storage``, which pins ``args.save`` to the
+    weights, on a first start, keep what Slime's parse chose. Call it after ``prepare_checkpoint_storage``, which pins ``args.save`` to the
     storage's Megatron root. ``ValueError``: ``check_start_checkpoint`` refuses.
     """
     is_loaded = check_start_checkpoint(args, rollout_id, load_optimizer_state)
     # The critic decides from its own checkpoint with the same choice (apply_critic_checkpoint_roots).
     args.reef_load_optimizer_state = load_optimizer_state
-    save = Path(args.save)
     if rollout_id is None:
-        if latest_megatron_iteration(save) is None:
-            return
-        args.load = startup_weights_load(args)
-        args.no_load_optim, args.no_load_rng, args.finetune = True, True, True
-        args.ckpt_step = args.ref_ckpt_step
-        args.start_rollout_id = 0
         return
-    args.load = str(save)
+    args.load = args.save
     args.ckpt_step = rollout_id
     args.no_load_optim = not is_loaded
     if not is_loaded:

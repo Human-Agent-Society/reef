@@ -68,10 +68,10 @@ from reef.train.local_jobs import LocalJobComponent, saved_checkpoints
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
 from reef.train.slime_backend.checkpoints import (
     START_STATE,
-    PublishedRollout,
     SlimeRound,
     SlimeStart,
     check_schedule_state,
+    published_start,
     write_rollout_start,
 )
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
@@ -125,8 +125,6 @@ from reef.train.task_rollouts import HarborSettings, task_name
 
 #: The rollout a job trains and the job's optimizer steps through it, written before the workers train it.
 ROLLOUT_FILE = "rollout.json"
-#: The ID of a save root, in its ``reef-starts/``: a published snapshot names it (``PublishedRollout``).
-SAVE_ROOT_FILE = "save-root.json"
 #: The settings a job's driver starts with, in the job's directory.
 DRIVER_FILE = "driver.json"
 #: The metrics of a job whose driver finished, in the job's directory.
@@ -171,9 +169,8 @@ class SlimeJobs(LocalJobComponent):
     holds the jobs (see ``LocalJobComponent``) and ``reef-starts/rollout_<id>/``
     the start of each saved rollout: its ``start.json`` and, with LoRA, the
     published snapshot in ``release/adapter/``; ``reef-starts/base/`` is the
-    start of the startup weights, which holds its ``start.json`` alone. ``reef-starts/save-root.json`` holds
-    ``save_root_id``, a random ID that the snapshots of this save root name (``PublishedRollout``), so a job trains
-    from a snapshot only in the save root that holds its checkpoint. ``SlimeTrainingComponent`` (the component
+    start of the startup weights, which holds its ``start.json`` alone. A job trains only from a start in
+    ``reef-starts/``, whose checkpoints this save root holds. ``SlimeTrainingComponent`` (the component
     Reef calls) and ``SlimeJobRunner`` (the driver that trains a job) are the
     two subclasses, over the same directories. A subclass says which starts a job may continue,
     ``check_start``. ``facts`` are the ``SlimeFacts`` of ``args``: the
@@ -191,11 +188,6 @@ class SlimeJobs(LocalJobComponent):
         self.base_start_dir = self.starts_root / "base"
         if not (self.base_start_dir / START_STATE).exists():
             SlimeStart(None, None, {}, None).write(self.base_start_dir)
-        save_root = read_json(self.starts_root / SAVE_ROOT_FILE)
-        if save_root is None:
-            save_root = {"save_root_id": uuid.uuid4().hex}
-            write_json(self.starts_root / SAVE_ROOT_FILE, save_root)
-        self.save_root_id: str = save_root["save_root_id"]
         super().__init__(root / "reef-jobs")
 
     @staticmethod
@@ -239,29 +231,25 @@ class SlimeJobs(LocalJobComponent):
         return self.base_start
 
     def import_start(self, artifact_dir: Path) -> str:
-        """The start of the rollout that the snapshot in ``artifact_dir`` came from (its ``PublishedRollout``).
+        """The start that the snapshot in ``artifact_dir`` came from (``published_start``); ``ValueError``, the
+        facts' refusal, for a snapshot that notes none.
 
-        The workers load the rollout's Megatron checkpoint, with its optimizer state when it holds one, not the
-        snapshot's weights. ``ValueError``: the snapshot holds no ``PublishedRollout`` (the facts' refusal),
-        another save root saved it, or this save root no longer holds its start. ``check_job`` checks that the
-        Megatron checkpoint is still there.
+        The workers load that start's Megatron checkpoint, with its optimizer state when it holds one, not the
+        snapshot's weights. ``check_job`` checks that the start is in this save root and that retention kept its
+        checkpoint.
         """
         self.facts.check_import_start(artifact_dir)
-        published = PublishedRollout.read(artifact_dir)
-        if published.save_root_id != self.save_root_id:
-            raise ValueError(
-                f"another Slime save root saved this snapshot (save root {published.save_root_id}); the workers "
-                "train only from checkpoints in their own save root"
-            )
-        start = self.starts_root / f"rollout_{published.rollout_id}"
-        if not (start / START_STATE).is_file():
-            raise ValueError(f"this save root holds no start of rollout {published.rollout_id}")
-        return str(start)
+        return published_start(artifact_dir)
 
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
         return self.facts.parameters_schema(kind)
 
     def check_job(self, job: TrainingJob) -> None:
+        if Path(job.start).parent != self.starts_root:
+            raise ValueError(
+                f"the start {job.start} is not in {self.starts_root}: the workers train only from the checkpoints "
+                "of their own save root"
+            )
         parameters = SlimeJobParameters.from_parameters(job.parameters)
         dataset_family = self.args.loss_family == SLIME_NATIVE_FAMILY
         if parameters.dataset is not None:
@@ -744,9 +732,7 @@ class SlimeJobRunner(SlimeJobs):
         if hf.is_symlink() or not hf.is_dir():
             raise RuntimeError(f"checkpoint is missing or unsafe: {hf}")
         self.next_rollout_id = max(self.next_rollout_id, rollout.rollout_id + 1)
-        start_dir, artifact_dir = write_rollout_start(
-            self.starts_root, hf, rollout, schedule_state, lora=self.lora, save_root_id=self.save_root_id
-        )
+        start_dir, artifact_dir = write_rollout_start(self.starts_root, hf, rollout, schedule_state, lora=self.lora)
         self.loaded_rollout_id = rollout.rollout_id
         self.save_checkpoint(directory, SavedCheckpoint(rollout.step, str(start_dir), str(artifact_dir), metrics))
 
@@ -994,17 +980,12 @@ def continued_rollout_id(job: TrainingJob, directory: Path, megatron_root: Path)
 
 
 def start_slime_runner(
-    settings: SlimeSettings,
-    *,
-    serving: bool = False,
-    job: TrainingJob | None = None,
-    directory: Path | None = None,
+    settings: SlimeSettings, job: TrainingJob, directory: Path, *, serving: bool = False
 ) -> SlimeJobRunner:
     """Prepare the arguments, place the job, start its workers (and engines) and return the runner.
 
     The workers load the checkpoint that ``job``, whose directory is ``directory``, continues
-    (``continued_rollout_id``), with its optimizer state as the job's ``load_optimizer_state`` decides. Without a
-    job they load the latest checkpoint, with its optimizer state when it holds one.
+    (``continued_rollout_id``), with its optimizer state as the job's ``load_optimizer_state`` decides.
 
     With ``serving``, and arguments that give the rollout engines GPUs, the driver creates or attaches to the
     component's Slime serving session (``SlimeRolloutGroup``), which holds the GPUs and the engines across jobs,
@@ -1016,13 +997,8 @@ def start_slime_runner(
         settings.arguments, loss_family=settings.loss_family, recipe=settings.recipe, execution=settings.execution
     )
     storage = prepare_checkpoint_storage(args, retention)
-    if (job is None) != (directory is None):
-        raise ValueError("start_slime_runner takes a job with its directory, or neither")
-    if job is None or directory is None:
-        load_start_checkpoint(args, latest_megatron_iteration(storage.megatron_root), None)
-    else:
-        load_optimizer_state = SlimeJobParameters.from_parameters(job.parameters).load_optimizer_state
-        load_start_checkpoint(args, continued_rollout_id(job, directory, storage.megatron_root), load_optimizer_state)
+    load_optimizer_state = SlimeJobParameters.from_parameters(job.parameters).load_optimizer_state
+    load_start_checkpoint(args, continued_rollout_id(job, directory, storage.megatron_root), load_optimizer_state)
     with_engines = serving and bool(args.rollout_num_gpus)
     runtime_env = job_runtime_env()
     if with_engines:

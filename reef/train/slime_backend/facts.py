@@ -18,7 +18,7 @@ from reef.artifact.repository import DefaultStart
 from reef.core.weight_layout import ArtifactFormat
 from reef.storage.data.job_data import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
-from reef.train.slime_backend.checkpoints import PUBLISHED_ROLLOUT, PublishedRollout
+from reef.train.slime_backend.checkpoints import PUBLISHED_START, published_start
 from reef.train.slime_backend.parameters import slime_parameters_schema
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 
@@ -189,8 +189,8 @@ class SlimeFacts(TrainingBackendFacts):
 
     @property
     def start_files(self) -> tuple[str, ...]:
-        """The published snapshot's ``PUBLISHED_ROLLOUT`` alone: a root is checked by its source."""
-        return (PUBLISHED_ROLLOUT,)
+        """The published snapshot's ``PUBLISHED_START`` alone: a root is checked by its source."""
+        return (PUBLISHED_START,)
 
     def check_root_start(self, root: ScenarioRoot) -> None:
         configured = dict(self.default_start_inputs)
@@ -206,12 +206,11 @@ class SlimeFacts(TrainingBackendFacts):
             )
 
     def check_import_start(self, artifact_dir: Path) -> None:
-        """Raise ``ValueError`` unless ``artifact_dir`` holds the ``PublishedRollout`` of a Slime save root.
+        """Raise ``ValueError`` unless ``artifact_dir`` notes the start that it came from (``published_start``).
 
-        The workers train from the rollout's Megatron checkpoint, not from the snapshot's weights, so only the
-        component of that save root starts from it (``SlimeJobs.import_start``).
+        The workers train from that start's Megatron checkpoint, not from the snapshot's weights.
         """
-        PublishedRollout.read(artifact_dir)
+        published_start(artifact_dir)
 
 
 __all__ = [

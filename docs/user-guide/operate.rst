@@ -83,7 +83,7 @@ For serving rollback, use `restore <../reference/http-api-serving.rst#restore-a-
 Slime trains from an artifact that the same deployment saved, while checkpoint retention keeps
 that rollout's Megatron checkpoint. The next job loads that checkpoint, with its optimizer state
 when the checkpoint holds one; set the job parameter ``load_optimizer_state`` to ``false`` to start Adam again.
-An artifact from another deployment, or one whose checkpoint retention deleted, returns 400.
+The next job fails, with the reason, for an artifact from another deployment, or one whose checkpoint retention deleted.
 To resume such a checkpoint, create a new deployment and scenario with new ``save``/``save-hf`` directories.
 Set ``training.options.load`` to the old directory and ``ckpt-step`` to the saved rollout.
 
