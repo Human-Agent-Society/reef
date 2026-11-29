@@ -2,8 +2,8 @@
 
 ## A new recipe
 
-Copy `recipes/minimal/`. [Use or write a recipe](../docs/developer-guide/write-a-recipe.rst)
-gives the hooks of a recipe and the layout of its package.
+Copy `recipes/minimal/`. [Write a recipe](../docs/developer-guide/write-a-recipe.rst)
+gives the parts of a recipe, how to test it, and the layout of its package.
 
 Give every recipe's `README.md` these headings, in this order. Keep each
 section to a few lines, and link to the docs and docstrings instead of

@@ -1,37 +1,22 @@
-"""The minimal recipe: its example deployment loads as ``reef serve`` loads it, and reported runs become one job.
+"""The minimal recipe: its example deployment loads as ``reef serve`` loads it, and the runs that pass become a job.
 
 The tests need no GPU and no Tinker account. They also keep the recipe guide's code blocks identical to the files.
 """
 
 from __future__ import annotations
 
-import os
 import re
 from pathlib import Path
-from typing import Any
-from unittest.mock import patch
 
 import pytest
 
-from recipes.minimal import MinimalRecipe
-from reef.api.assembly import _recipe_owned_settings
-from reef.api.training import training_recipe_config
+from recipes.minimal import MinimalRecipe, PassedRuns, RunReport
 from reef.cli import main as cli_main
-from reef.core import AgentRecord, RequestType
 from reef.core.job_data import TrajectorySample
+from reef.core.reports import ReportValidationError
 from reef.deploy import orchestrator
-from reef.deploy.config_utils import load_config
-from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
-from reef.recipe import Recipe, load_recipe
-from reef.recipe.registry import recipe_class_for
-from reef.samples import ReportSamples
-from reef.train import PipelineContext
-from reef.train.objectives import NO_RECIPE_OBJECTIVES
-from reef.train.pipeline import TrainingPipeline
+from reef.testing import OfflinePipeline
 from reef.train.sample2job import DistillJobData
-from reef.train.slime_backend import objectives as slime_objectives
-from reef.train.tinker_backend import objectives as tinker_objectives
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "minimal" / "recipe.py"
@@ -54,41 +39,20 @@ def code_blocks(source: str, language: str) -> list[str]:
     return blocks
 
 
-def example_recipe() -> Recipe:
-    """The recipe of the example deployment, loaded as ``reef serve`` loads a weight recipe (``_training_recipe``)."""
-    with patch.dict(os.environ, ENVIRONMENT):
-        config, _ = resolve_deployment_config(load_config(EXAMPLE, interpolate_env=False), None, EXAMPLE)
-        settings = service_config_from_mapping(config)
-        recipe_type = recipe_class_for(settings.recipe)
-        assert recipe_type is MinimalRecipe
-        assert settings.model_path is not None and settings.pipeline_settings is not None
-        recipe_config = training_recipe_config(
-            recipe_type, _recipe_owned_settings(settings), model_path=settings.model_path
-        )
-        recipe_config["pipeline"] = dict(settings.pipeline_settings)
-        return load_recipe(recipe_type, recipe_config, os.environ)
+@pytest.fixture
+def environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in ENVIRONMENT.items():
+        monkeypatch.setenv(name, value)
 
 
-def call(record_id: str, messages: list[dict[str, Any]], reply: str) -> AgentRecord:
-    """One served chat completion of the scenario ``demo``."""
-    payload = {
-        "model": "Qwen/Qwen3-8B",
-        "messages": messages,
-        "response": {"choices": [{"message": {"role": "assistant", "content": reply}}]},
-    }
-    return AgentRecord.create(
-        scenario="demo", request_type=RequestType.INFERENCE, payload=payload, agent_record_id=record_id
-    )
+def stripped_lines(text: str) -> list[str]:
+    """The lines of ``text`` without their indent, leaving out empty lines."""
+    return [line.strip() for line in text.splitlines() if line.strip()]
 
 
-def report(record_id: str, last_call: str) -> AgentRecord:
-    return AgentRecord.create(
-        scenario="demo",
-        request_type=RequestType.REPORT,
-        payload={"score": 1.0, "references": [last_call]},
-        agent_record_id=record_id,
-        references=(last_call,),
-    )
+def holds(lines: list[str], excerpt: list[str]) -> bool:
+    """Whether ``excerpt`` is a run of consecutive lines of ``lines``."""
+    return any(lines[start : start + len(excerpt)] == excerpt for start in range(len(lines) - len(excerpt) + 1))
 
 
 @pytest.mark.unit
@@ -99,67 +63,72 @@ def test_the_recipe_guide_shows_the_recipe_and_its_example_as_they_are() -> None
 
 
 @pytest.mark.unit
-def test_reef_serve_print_config_reads_the_example(monkeypatch, tmp_path, capsys) -> None:
+def test_each_code_excerpt_of_the_recipe_guide_is_code_of_the_repository() -> None:
+    sources = [
+        stripped_lines(path.read_text(encoding="utf-8"))
+        for path in [*(REPO_ROOT / "recipes").rglob("*.py"), *(REPO_ROOT / "tests" / "recipes").rglob("*.py")]
+    ]
+    for block in code_blocks(GUIDE.read_text(encoding="utf-8"), "python"):
+        # The client example is not a file: its calls are reef_client's, which its own tests cover.
+        if block.startswith("from reef_client import"):
+            continue
+        assert any(holds(lines, stripped_lines(block)) for lines in sources), block
+
+
+@pytest.mark.unit
+def test_reef_serve_print_config_reads_the_example(monkeypatch, tmp_path, capsys, environment) -> None:
     def must_not_run(*args: object, **kwargs: object) -> None:
-        pytest.fail("--print-config must not download models or start services")
+        pytest.fail("--print-config must not download models or start processes")
 
     monkeypatch.setattr(orchestrator, "resolve_model_paths", must_not_run)
     monkeypatch.setattr(orchestrator, "_Stack", must_not_run)
     monkeypatch.chdir(tmp_path)
-    for name, value in ENVIRONMENT.items():
-        monkeypatch.setenv(name, value)
     with pytest.raises(SystemExit) as result:
         cli_main(["serve", "-c", str(EXAMPLE), "--print-config"])
     assert result.value.code == 0
     lines = capsys.readouterr().out.splitlines()
     assert "  recipe.implementation = recipes.minimal.recipe:MinimalRecipe  (file)" in lines
-    assert '  pipeline = {"sample2job": {"config": {"job-samples": 4}}}  (file)' in lines
 
 
 @pytest.mark.unit
-def test_the_example_loads_the_built_in_stages_and_the_sft_objective() -> None:
-    recipe = example_recipe()
-
-    stages = recipe.stages()
-    assert stages.record2sample.plugin_class is ReportSamples
-    assert stages.sample2job.plugin_class is DistillJobData
-    assert recipe.report_type is None
-    assert recipe.parameters_by_kind()["trajectory"] == {"objective": "sft"}
-    # Both backends have the objective that the job parameters name.
-    assert type(recipe).objectives == {}
-    assert slime_objectives.resolve_objective("sft", NO_RECIPE_OBJECTIVES).loss_family == "sft"
-    assert tinker_objectives.resolve_objective("sft", NO_RECIPE_OBJECTIVES).loss_family == "sft"
+def test_the_example_loads_the_recipe_s_stages_and_the_sft_objective(environment) -> None:
+    pipeline = OfflinePipeline.from_deployment(EXAMPLE)
+    assert isinstance(pipeline.recipe, MinimalRecipe)
+    assert pipeline.recipe.report_type is RunReport
+    assert isinstance(pipeline.pipeline.record2sample, PassedRuns)
+    assert pipeline.pipeline.record2sample.min_score == 1.0
+    assert isinstance(pipeline.pipeline.sample2job, DistillJobData)
+    assert pipeline.pipeline.sample2job.job_samples == 4
 
 
 @pytest.mark.unit
-def test_each_reported_run_becomes_one_sample_of_an_sft_job() -> None:
-    recipe = example_recipe()
-    assert isinstance(recipe, MinimalRecipe)
-    context = PipelineContext("demo", recipe.report_type, job_parameters=recipe.parameters_by_kind())
-    pipeline: TrainingPipeline = recipe.stages().build(context)
-    job_samples = pipeline.sample2job.job_samples
-    assert job_samples == 4
+def test_a_run_trains_only_when_its_check_passes(environment) -> None:
+    pipeline = OfflinePipeline.from_deployment(EXAMPLE)
+    for run in range(5):
+        question = {"role": "user", "content": f"What is {run} + 2?"}
+        first = pipeline.call([question], "Let me add them.")
+        # The last run gives a wrong answer.
+        answer = str(run + 2) if run < 4 else "0"
+        last = pipeline.call(
+            [question, {"role": "assistant", "content": "Let me add them."}, {"role": "user", "content": "Go on."}],
+            answer,
+        )
+        # The client reports the last call of the run, with the score of its check.
+        pipeline.report([last], score=1.0 if answer == str(run + 2) else 0.0)
 
-    for run in range(job_samples):
-        question = {"role": "user", "content": f"What is {run} + {run}?"}
-        pipeline.push(call(f"run{run}-call1", [question], "Let me add them."))
-        follow_up = [
-            question,
-            {"role": "assistant", "content": "Let me add them."},
-            {"role": "user", "content": "Go on."},
-        ]
-        pipeline.push(call(f"run{run}-call2", follow_up, str(2 * run)))
-        if run < job_samples - 1:
-            assert not pipeline.ready(job_samples)
-        pipeline.push(report(f"run{run}-report", f"run{run}-call2"))
+    # The run that failed made no sample. Each sample holds both replies of one run.
+    samples = pipeline.samples()
+    assert len(samples) == 4
+    assert isinstance(samples[0], TrajectorySample)
+    replies = [step["message"] for step in samples[0].trajectory["steps"] if step["source"] == "agent"]
+    assert replies == ["Let me add them.", "2"]
 
-    data = pipeline.build_job_data(job_samples)
+    # Four samples make one job, which trains the built-in sft objective.
+    job = pipeline.next_job()
+    assert job is not None and len(job.data.samples) == 4
+    assert job.parameters == {"objective": "sft"}
+    assert pipeline.prepare(job, "tinker").action == "train"
 
-    assert len(data.samples) == job_samples
-    first = data.samples[0]
-    assert isinstance(first, TrajectorySample)
-    # The sample holds both calls of the run; each reply of the served model is an agent step.
-    assert first.source_agent_record_ids == ("run0-call1", "run0-call2", "run0-report")
-    replies = [step["message"] for step in first.trajectory["steps"] if step["source"] == "agent"]
-    assert replies == ["Let me add them.", "0"]
-    assert pipeline.sample2job.job_parameters(data) == {"objective": "sft"}
+    # Control refuses a report without a score, as RunReport requires one.
+    with pytest.raises(ReportValidationError, match="score is required"):
+        pipeline.report([first])

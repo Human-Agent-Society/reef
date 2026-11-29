@@ -10,9 +10,13 @@ inference:
 recipe:
   implementation: recipes.minimal.recipe:MinimalRecipe
 pipeline:
+  record2sample:
+    config:
+      # A run trains when its check scores it 1 or more.
+      min-score: 1.0
   sample2job:
     config:
-      # A job starts when four reported runs wait.
+      # A job starts when four runs that passed wait.
       job-samples: 4
 training:
   backend: tinker

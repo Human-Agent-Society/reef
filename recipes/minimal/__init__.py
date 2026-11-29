@@ -1,9 +1,9 @@
-"""The minimal weight recipe: the smallest complete recipe, made of Reef's built-in stages and objective.
+"""The minimal weight recipe: the smallest recipe that writes each part of a recipe once.
 
-``recipe`` holds ``MinimalRecipe``. The recipe uses the built-in ``sft`` objective, so it declares no
-``objectives``.
+``recipe`` holds ``MinimalRecipe`` and its parts: the report type ``RunReport``, the record-to-sample stage
+``PassedRuns``, and the built-in ``sft`` objective, so the recipe declares no ``objectives``.
 """
 
-from recipes.minimal.recipe import MinimalRecipe
+from recipes.minimal.recipe import MinimalRecipe, PassedRuns, RunReport
 
-__all__ = ["MinimalRecipe"]
+__all__ = ["MinimalRecipe", "PassedRuns", "RunReport"]

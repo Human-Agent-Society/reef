@@ -279,8 +279,8 @@ and trains on demonstrations or imported examples for every task type.
 The other implementations live in this repository's `recipes/` cookbook,
 selected by dotted class reference and not shipped in the Reef wheel.
 
-To use a recipe or write your own, see
-[Use or write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/).
+To write your own recipe, see
+[Write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/).
 [`recipes/minimal/`](recipes/minimal/) is the smallest complete recipe to start from.
 
 | Task type | Task shape | Evolves the model | Evolves the harness | Standard benchmarks |
@@ -313,7 +313,7 @@ The [documentation](https://reefinfra.ai/docs/) has one group for each thing you
 - **Understand it:** [The core loop](https://reefinfra.ai/docs/concepts/core-loop/): how Reef serves, records feedback, trains and publishes.
 - **Run it:** [Evolve your model](https://reefinfra.ai/docs/user-guide/evolve-your-model/) and [Evolve your harness](https://reefinfra.ai/docs/user-guide/evolve-your-harness/): set up and operate a deployment.
 - **Choose a recipe:** [Recipes](https://reefinfra.ai/docs/user-guide/recipes/): every recipe by task type, with its code, example and results.
-- **Use or write a recipe:** [Use or write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/): what a recipe adds to each Reef service.
+- **Write a recipe:** [Write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/): the three parts of a recipe, and how to test one without a GPU.
 - **Look it up:** [Services](https://reefinfra.ai/docs/reference/services/) (what each service does and the messages between them), the [HTTP API](https://reefinfra.ai/docs/reference/http-api/), the [configuration](https://reefinfra.ai/docs/reference/configuration/) and the [glossary](https://reefinfra.ai/docs/reference/glossary/).
 
 ## 🤝 Community & Contributing
