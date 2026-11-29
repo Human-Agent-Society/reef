@@ -1,60 +1,60 @@
 TTT-Discover: train a model at test time
 ========================================
 
-Use `TTT-Discover <https://arxiv.org/abs/2601.16175>`__ to specialize a model
-while searching for a high-scoring program. Each search step evaluates a
-rollout grid, trains a LoRA update, and commits the matching program archive.
+`TTT-Discover <https://arxiv.org/abs/2601.16175>`__ makes repeated attempts at one hard problem and trains the model while it searches.
+
+What it trains
+--------------
+
+The weights, as a LoRA adapter. Each step scores a grid of sibling rollouts, trains on the grid, and commits the program archive.
+Each report gives a score and the rollout's grid position:
+
+.. code:: json
+
+   {"references": ["<inference receipt>"], "score": 1.0,
+    "metadata": {"step": 0, "group": 0, "rollout": 0, "groups_per_step": 8, "rollouts_per_group": 64}}
+
+When to use it
+--------------
+
+For one problem with a score and no known answer. To train a guide for a frozen executor, use `Guidance-TTT <guidance-ttt.rst>`__.
+
+Requirements
+------------
+
+Linux, Docker and the `GPU environment <../../getting-started/installation.rst>`__ with four GPUs, two to train and two to serve.
+On `Tinker <../tinker.rst>`__, use ``serve-tinker.yaml`` after the `two-rollout smoke <../../../tutorials/tinker/README.md>`__.
 
 Run the example
 ---------------
-
-Use Linux, four NVIDIA GPUs, Docker, and the
-`Reef GPU environment <../../getting-started/installation.rst>`__.
-From the repository root:
 
 .. code:: bash
 
    cd recipes/tttd/examples/tttd
    ./run.sh
 
-The example downloads Qwen3-8B and runs Erdős minimum overlap with eight
-groups of 64 rollouts and one optimizer step. Two GPUs train; two serve.
-A successful exit confirms the requested commits.
+It runs one step of Erdős minimum overlap on Qwen3-8B with eight groups of 64, and exits successfully when the commits exist.
+``TTTD_TASK=circle_packing_26`` or ``circle_packing_32`` runs a packing problem; give each problem its own scenario and state directory.
+The `example README <../../../recipes/tttd/examples/tttd/README.md>`__ covers program contracts, memory and restarts.
 
-Set ``TTTD_TASK`` to ``circle_packing_26`` or ``circle_packing_32`` for
-packing problems. Each problem needs its own scenario and state directory.
-See the `example README <../../../recipes/tttd/examples/tttd/README.md>`__
-for program contracts, memory requirements, and restart instructions.
+Configuration
+-------------
 
-The report contract
--------------------
+- ``pipeline.record2sample.config.groups_per_step`` and ``rollouts_per_group``: the grid, at least one group of two.
+  Report positions are inside the grid, and ``step`` is at least 0.
+- ``pipeline.sample2job.config.job_samples`` and ``global-batch-size``: groups times rollouts. A job is one grid of one artifact;
+  sample the next after the new artifact serves.
 
-Report a finite score against each inference receipt:
+Track the best archived score; the mean reward can fall while it rises.
 
-.. code:: json
+Results
+-------
 
-   {
-     "references": ["<inference receipt>"],
-     "score": 1.0,
-     "metadata": {
-       "step": 0, "group": 0, "rollout": 0,
-       "groups_per_step": 8, "rollouts_per_group": 64
-     }
-   }
+One Slime run per task: Erdős reached 0.38094 in 25 steps against the paper's 0.38093
+(`Erdős <../../../recipes/tttd/examples/tttd/results/formal-8x64-v3-erdos/README.md>`__,
+`packing <../../../recipes/tttd/examples/tttd/results/formal-8x64-v3-packing/README.md>`__).
 
-``step`` must be nonnegative. Group and rollout indices start at 0 and
-must be below their dimensions. Dimensions must match the served grid,
-with at least one group and two rollouts. Two-rollout groups test the
-workflow only; use more to assess learning.
+Code
+----
 
-Configure the grid under ``pipeline.record2sample.config`` in ``serve.yaml``.
-Keep ``job_samples``, ``buffer_size``, and ``global-batch-size`` equal to
-groups times rollouts. Each job must contain one complete grid from one
-artifact. Wait for publication before sampling the next grid.
-
-The `Erdős results
-<../../../recipes/tttd/examples/tttd/results/formal-8x64-v3-erdos/README.md>`__
-and `packing results
-<../../../recipes/tttd/examples/tttd/results/formal-8x64-v3-packing/README.md>`__
-record one run per task, without seed-variance estimates.
-Track the best archived score; mean rollout reward can fall independently.
+`recipes/tttd/ <../../../recipes/tttd/README.md>`__ and `tests/recipes/tttd/ <../../../tests/recipes/tttd>`__.

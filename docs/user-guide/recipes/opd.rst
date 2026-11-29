@@ -1,17 +1,36 @@
-OPD: learn from a separate teacher on your own responses
-========================================================
+OPD: on-policy distillation
+===========================
 
-Use on-policy distillation (OPD) to train on the student's own responses,
-scored by a frozen teacher. It requires Slime and GPUs. See the
-`method description <https://thinkingmachines.ai/blog/on-policy-distillation/>`__.
+`On-policy distillation <https://thinkingmachines.ai/blog/on-policy-distillation/>`__ trains a student on its own responses, scored by a frozen teacher.
+
+What it trains
+--------------
+
+The student's weights. Each report references one receipt with an empty ``teacher_context``:
+
+.. code:: json
+
+   {"references": ["<inference receipt>"], "metadata": {"teacher_context": ""}}
+
+The teacher scores the student's exact token IDs; the ``opd`` loss is the sampled-token reverse KL, once per batch. Scores do not enter it.
+
+When to use it
+--------------
+
+When a better model can score the student and you have prompts without answers. For demonstrations, use `SDFT <sdft.rst>`__.
+
+Requirements
+------------
+
+- Slime (`Train model weights <../evolve-your-model.rst>`__); the example needs eight 80 GB GPUs.
+- A teacher engine (the ``teacher`` section: a frozen SGLang model on its own GPUs with the student's tokenizer, and ``rollout-temperature`` 1),
+  or a teacher checkpoint (``opd-teacher-checkpoint``) with the student's architecture, parallel layout and token IDs.
+- Sequences that fit the teacher's context. A scoring failure stops training before the step.
 
 Run the example
 ---------------
 
-The `math example <../../../recipes/opd/examples/math/README.md>`__ uses
-an OpenThoughts3-fine-tuned Qwen3-8B-Base student and Qwen3-32B teacher.
-Use its Slime image and eight 80 GB GPUs. Follow the README's model,
-chat-template, and dataset setup, then run:
+Prepare the models, chat template and dataset as the `math example <../../../recipes/opd/examples/math/README.md>`__ says, then:
 
 .. code:: bash
 
@@ -20,32 +39,22 @@ chat-template, and dataset setup, then run:
    export OPD_RUN_DIR=/work/opd
    recipes/opd/examples/math/run.sh
 
-The driver collects one job from one snapshot and waits for its committed
-update. Results go to ``$OPD_RUN_DIR/results``; the README defines the evaluation.
+It distils Qwen3-32B into a Qwen3-8B-Base student, and writes scores to ``$OPD_RUN_DIR/results``.
 
-Training requirements
----------------------
+Configuration
+-------------
 
-Reference one inference receipt with empty ``teacher_context``:
+- ``teacher.model-path`` and ``teacher.num-gpus`` (its tensor parallel size), with ``opd-teacher: separate``.
+- ``pipeline.sample2job.config.job_samples``: Slime's ``global-batch-size``. Sample after the new artifact serves.
+- ``training.options``: the ``opd-*`` flags; the `recipe README <../../../recipes/opd/README.md#the-teacher>`__ describes ``opd-advantage-clip``.
 
-.. code:: json
+Results
+-------
 
-   {"references": ["<inference receipt>"], "metadata": {"teacher_context": ""}}
+55 updates: AIME'24 accuracy goes from 41.0% to 52.1%; the teacher scores 80.2%
+(`results <../../../recipes/opd/examples/math/README.md#results>`__).
 
-Scores do not enter the loss; nonempty context is rejected.
-Match job size to the optimizer batch size. Wait for publication before
-sampling the next job. Responses from artifacts no longer serving do not train.
-Match serving and training chat templates, including thinking mode.
+Code
+----
 
-Teacher engine
---------------
-
-A teacher checkpoint must share the student's architecture, parallel layout,
-and token IDs. Otherwise, use a separate SGLang teacher with matching token IDs,
-as the example does. Set rollout temperature to 1 and fit every rendered
-sequence within the teacher's context limit. Scoring failure stops training
-before the step starts.
-
-See the `teacher configuration <../../../recipes/opd/README.md#teacher-engine>`__
-for engine settings and `advantage clipping
-<../../../recipes/opd/README.md#the-teacher>`__ for the optional gradient change.
+`recipes/opd/ <../../../recipes/opd/README.md>`__ and `tests/recipes/opd/ <../../../tests/recipes/opd>`__.
