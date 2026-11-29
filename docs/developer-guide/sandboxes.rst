@@ -1,69 +1,39 @@
-Sandbox environments
-====================
+Sandboxes
+=========
 
-Use ``ProgramExecutor`` to run programs and Harbor to run task trials.
-Program backends are ``local``, ``sandbox``, ``e2b`` and ``modal``.
+A sandbox runs an agent's programs and Harbor trials away from the Reef host.
+Program executors are ``local`` (no isolation), ``sandbox`` (bubblewrap on Linux, Seatbelt on macOS), ``e2b`` and ``modal``.
+Harbor runs trials in Docker, E2B or Modal.
 
-Run a command
--------------
+What you implement
+------------------
 
-``ExecutorEnvironment`` provides Harbor's async interface without building an image:
+Trial observer
+~~~~~~~~~~~~~~
 
-.. code:: python
+- **Hook:** ``TrialObserver.observe(trial)``.
+- **Called by:** the `evaluation service <../reference/services.rst#evaluation>`__, after each attempt of a rollout,
+  before it removes the trial directory.
+- **Selected by:** ``evaluation.trial-observer``.
+- **Contract:** `trials.py <../../reef/evaluation/trials.py>`__.
 
-   import asyncio
-   from pathlib import Path
-   from tempfile import TemporaryDirectory
+Cloud sandbox provider
+~~~~~~~~~~~~~~~~~~~~~~
 
-   from reef.execution.sandbox.environment import ExecutorEnvironment
-   from reef.execution.sandbox.process import LocalExecutor
-
-
-   async def example():
-       with TemporaryDirectory() as directory:
-           root = Path(directory)
-           workspace = root / "workspace"
-           workspace.mkdir()
-           environment = ExecutorEnvironment(LocalExecutor(), root=root, workspace=workspace)
-           try:
-               await environment.start(force_build=False)
-               result = await environment.exec("printf hello")
-               print(result.stdout, result.return_code)  # hello 0
-           finally:
-               await environment.stop(delete=True)
-
-
-   asyncio.run(example())
-
-``exec`` returns stdout, stderr and exit status.
-Launch failures raise ``ProgramLaunchError``; timeouts raise ``ProgramTimeoutError``.
-Use async methods inside event loops.
-
-The caller owns staged files. Transfers cannot escape the staged root.
-Owned sessions close at stop; supplied sessions are borrowed.
-Cancellation closes even borrowed sessions. Cleanup failures propagate.
-For shared state or forwarded ports, use ``open_session`` and close it in ``finally``.
-See the `environment contract <../../reef/execution/sandbox/environment.py>`__.
-
-Isolation
----------
-
-``local`` has no isolation. ``sandbox`` uses bubblewrap on Linux or Seatbelt on macOS.
-Seatbelt profiles cannot nest; LAN addresses remain reachable, and memory limits are unsupported.
-Cloud executors use image binaries and reject self-isolating programs.
-Configure evaluation and coding-agent isolation separately.
+- **Hook:** a ``RemoteExecutor`` subclass.
+- **Called by:** the training service, for harness evaluation runs (``evolution.executor``) and the coding agent (``evolution.agent.sandbox``).
+- **Selected by:** its name in ``REMOTE_EXECUTORS`` of `sandbox/config.py <../../reef/execution/sandbox/config.py>`__.
+- **Contract:** `remote.py <../../reef/execution/sandbox/remote.py>`__.
 
 Harbor task environments
 ------------------------
-
-Choose a provider and configure the host that runs the trial.
 
 .. list-table::
    :header-rows: 1
 
    * - Provider
      - Harbor environment
-     - Trial host setup
+     - Setup on the host that runs the trial
    * - Docker
      - ``docker``
      - A running Docker daemon
@@ -78,28 +48,24 @@ Choose a provider and configure the host that runs the trial.
      - ``modal``
      - ``reef-infra[modal]``, ``MODAL_TOKEN_ID`` and ``MODAL_TOKEN_SECRET``
 
-Harbor reads CPU, memory and time limits from the task's ``task.toml``. To build a trial's ``environment`` section,
-pass the Harbor environment value from the table, the task directory and the agent settings to
-`environment_config <../../reef/execution/sandbox/task_environment.py>`__.
-For template preparation, see the `evaluation settings <../reference/configuration-settings.rst#evaluation>`__.
+Harbor reads CPU, memory and time limits from ``task.toml``. `environment_config <../../reef/execution/sandbox/task_environment.py>`__
+builds a trial's ``environment`` section, and `ExecutorEnvironment <../../reef/execution/sandbox/environment.py>`__
+gives a program executor Harbor's environment interface without an image build.
 
-Keep the files of a trial
-~~~~~~~~~~~~~~~~~~~~~~~~~
+Rules
+-----
 
-To save agent or verifier logs from an evaluation, configure ``evaluation.trial-observer``.
-If ``trial.directory`` is available, copy the files you need in ``TrialObserver.observe(trial)``
-before returning. The worker removes the directory afterward.
+- Seatbelt profiles cannot nest; LAN addresses stay reachable and memory limits do not apply.
+- A cloud sandbox runs its image's binary and refuses a program that isolates itself.
+- A transfer cannot leave the staged root, which the caller owns. ``ExecutorEnvironment`` closes the sessions that it opened,
+  not borrowed ones; cancellation closes both.
+- A trial observer copies what it needs before it returns, and keeps no reference to the directory.
+- ``wait_closed`` returns true only after the work and its cleanup end. Do not block the thread or loop that cleanup needs.
+- ``ProcessScope`` owns local child processes; detached processes and remote resources need their own cleanup.
+  ``BackgroundJobWorker.close`` raises ``TimeoutError`` when cleanup takes more than 20 seconds.
 
-Cancellation and background work
---------------------------------
+Test it
+-------
 
-``Execution.request_stop`` is thread-safe, idempotent and nonblocking.
-``wait_closed`` succeeds only after work and owned cleanup finish;
-timeouts do not prove cleanup completed.
-Do not block the thread/event loop needed for cleanup.
-
-``ProcessScope`` owns local children; detached processes and remote resources need separate cleanup.
-``BackgroundJobWorker`` propagates its scope through async calls and ``asyncio.to_thread``.
-Each submission produces one result after cleanup, including failure and cancellation.
-Runners must join their own threads and tasks.
-``close`` raises ``TimeoutError`` if cleanup exceeds twenty seconds.
+Run `tests/sandbox/ <../../tests/sandbox>`__ and `tests/execution/ <../../tests/execution>`__.
+Cloud providers have opt-in tests in `tests/smoke/ <../../tests/smoke>`__.

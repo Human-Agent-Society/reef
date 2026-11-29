@@ -62,7 +62,7 @@ Owns the scenarios: it accepts records and reports, runs the trainers that turn 
 
 - **What a recipe adds:** The report type (``Recipe.report_type``), the sample-to-job stage (``Sample2Job``) and the activation rule that decides whether a new version serves.
 - **Control lease:** Needs the control lease. Standbys wait for it; an instance that loses it stops.
-- **Scaling:** One active instance and any number of standbys. A standby takes over within 10 seconds after a normal stop and within 30 seconds after a crash.
+- **Scaling:** One active instance and any number of standbys. A standby takes over within 10 seconds after a normal stop, and after a crash when the 30-second control lease runs out.
 
 inference
 ~~~~~~~~~
@@ -80,7 +80,7 @@ Starts the engines for the versions that each scenario serves, answers model req
 
 - **What a recipe adds:** The artifact components (``Recipe.build_components``): what a version holds and how to load it.
 - **Control lease:** No control lease. One replica holds the ``inference-owner`` item and starts the engines.
-- **Scaling:** Any number of replicas answer requests. One of them owns the engines; when it stops, another replica takes the ``inference-owner`` item and adopts the engines that still run.
+- **Scaling:** Any number of replicas answer requests. One of them owns the engines; when it stops, another replica takes the ``inference-owner`` item and starts the engines of each scenario again.
 
 samples
 ~~~~~~~

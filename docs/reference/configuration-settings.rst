@@ -849,7 +849,7 @@ Select a backend name, ``package.module:ClassName``, a profile under ``executors
 .. container:: config
 
    ``execution.<role>.backend`` : string : auto
-       Built-in executor (auto, uni, mp or ray) or package.module:ClassName. With Slime, execution.training accepts only auto or ray.
+       Built-in executor (auto, uni, mp or ray) or package.module:ClassName. With Slime, execution.training refuses uni and mp.
 
    ``execution.<role>.options`` : object : {}
        Backend-owned executor options.

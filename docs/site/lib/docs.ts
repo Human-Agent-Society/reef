@@ -54,27 +54,37 @@ const docsRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
 
 const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<string> }> = [
   {
-    // What Reef is, what to install, the loop every later page assumes, and
-    // what is underneath it. Architecture sits last because it spends the
-    // vocabulary quickstart.rst teaches. The first entry is where /docs lands.
     title: "Getting Started",
     files: [
       "getting-started/intro.rst",
       "getting-started/installation.rst",
       "getting-started/quickstart.rst",
       "getting-started/harness-tutorial.rst",
-      "getting-started/core-loop.rst",
     ],
   },
   {
-    // Operating Reef: pick a method, run the lane it belongs to, keep the
-    // deployment running, and find out why it did not.
-    title: "User Guide",
+    title: "Concepts",
+    files: [
+      "concepts/core-loop.rst",
+      "concepts/state-model.rst",
+    ],
+  },
+  {
+    title: "Guides",
+    files: [
+      "user-guide/evolve-your-model.rst",
+      "user-guide/evolve-your-harness.rst",
+      "user-guide/tinker.rst",
+      "user-guide/operate.rst",
+      "user-guide/split-services.rst",
+      "user-guide/storage.rst",
+      "user-guide/troubleshooting.rst",
+    ],
+  },
+  {
+    title: "Recipes",
     files: [
       "user-guide/recipes.rst",
-      "user-guide/evolve-your-harness.rst",
-      "user-guide/evolve-your-model.rst",
-      "user-guide/tinker.rst",
       "user-guide/recipes/sft.rst",
       "user-guide/recipes/sao.rst",
       "user-guide/recipes/sdft.rst",
@@ -84,32 +94,25 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "user-guide/recipes/guidance-ttt.rst",
       "user-guide/recipes/openclawrl.rst",
       "user-guide/recipes/gepa.rst",
-      "user-guide/operate.rst",
-      "user-guide/split-services.rst",
-      "user-guide/storage.rst",
-      "user-guide/troubleshooting.rst",
     ],
   },
   {
-    // Writing your own method against Reef's contracts.
-    title: "Developer Guide",
+    title: "Extend Reef",
     files: [
-      // The recipe guide: what a recipe adds to each service, then the deeper pages of its parts.
       "developer-guide/write-a-recipe.rst",
+      "developer-guide/write-a-harness-method.rst",
       "developer-guide/task-generators.rst",
       "developer-guide/loss-families.rst",
-      "developer-guide/write-a-harness-method.rst",
       "developer-guide/components.rst",
-      // Integrations beside a recipe.
       "developer-guide/training-backends.rst",
+      "developer-guide/serving-runtimes.rst",
       "developer-guide/harness-adapters.rst",
       "developer-guide/sandboxes.rst",
-      "developer-guide/serving-runtimes.rst",
       "developer-guide/executors.rst",
     ],
   },
   {
-    title: "CLI Reference",
+    title: "Configuration Reference",
     files: [
       "reference/cli.rst",
       "reference/configuration.rst",
@@ -129,28 +132,17 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "reference/services.rst",
       "reference/http-api.rst",
       "reference/http-api-inference.rst",
-      "reference/http-api-routing.rst",
       "reference/http-api-records.rst",
-      "reference/http-api-data-items.rst",
-      "reference/http-api-data-upload.rst",
-      "reference/http-api-data-sets.rst",
       "reference/http-api-scenarios.rst",
-      "reference/http-api-serving.rst",
       "reference/http-api-artifacts.rst",
       "reference/http-api-training.rst",
-      "reference/http-api-samples.rst",
       "reference/http-api-evaluation.rst",
-      "reference/http-api-evaluation-calls.rst",
       "reference/http-api-harness.rst",
+      "reference/http-api-data-items.rst",
+      "reference/http-api-data-upload.rst",
       "reference/http-api-status.rst",
       "reference/python-api.rst",
       "reference/glossary.rst",
-    ],
-  },
-  {
-    title: "Advanced Topics",
-    files: [
-      "advanced_topics/state-model.rst",
     ],
   },
   {
@@ -168,7 +160,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
 const navigated = new Set<string>(navigationSources.flatMap((group) => group.files));
 // Pages live in one directory per navigation section, so a page's path names
 // its section and the URL follows the path.
-const sectionDirectories = ["getting-started", "user-guide", "user-guide/recipes", "developer-guide", "reference", "advanced_topics", "contributing"];
+const sectionDirectories = ["getting-started", "user-guide", "user-guide/recipes", "developer-guide", "reference", "concepts", "contributing"];
 const navigableSources = [
   ...readdirSync(docsRoot),
   ...sectionDirectories.flatMap((directory) =>
@@ -355,13 +347,22 @@ function writeFlow(generatorState: RstGeneratorState, node: RstDirective, source
 // the key as a literal, with the default as an optional classifier
 // (``key`` : default). Each key gets an id, so rows are deep-linkable without
 // spending headings on them.
+// The row ids already written on each page. A key that repeats on one page, such as ``limit`` on two endpoints,
+// gets -2, -3 and so on, so that no two rows share an id and the first row keeps the plain one.
+const configIds = new WeakMap<RstGeneratorState, Map<string, number>>();
+
 function writeConfig(generatorState: RstGeneratorState, node: RstDirective, sourcePath: string) {
   const { items, fields } = containerParts(node, sourcePath);
   if (fields.length) throw new Error(`${sourcePath}: a config container takes no field`);
+  const used = configIds.get(generatorState) ?? new Map<string, number>();
+  configIds.set(generatorState, used);
   generatorState.writeLine('<div class="config-card">');
   for (const item of items) {
     const key = item.term.map((text) => text.textContent).join("");
-    const id = `cfg-${key.toLowerCase().replace(/[^a-z0-9_.-]+/g, "-")}`;
+    const base = `cfg-${key.toLowerCase().replace(/[^a-z0-9_.-]+/g, "-")}`;
+    const count = (used.get(base) ?? 0) + 1;
+    used.set(base, count);
+    const id = count === 1 ? base : `${base}-${count}`;
     generatorState.writeLine(
       `<div class="config-row" id="${escapeHtml(id)}"><code class="config-key">${escapeHtml(key)}</code>`,
     );

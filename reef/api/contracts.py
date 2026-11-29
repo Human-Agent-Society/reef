@@ -99,7 +99,7 @@ SERVICES: tuple[ServiceContract, ...] = (
         lease="Needs the control lease. Standbys wait for it; an instance that loses it stops.",
         scaling=(
             "One active instance and any number of standbys. A standby takes over within 10 seconds after a normal "
-            "stop and within 30 seconds after a crash."
+            "stop, and after a crash when the 30-second control lease runs out."
         ),
     ),
     ServiceContract(
@@ -121,7 +121,7 @@ SERVICES: tuple[ServiceContract, ...] = (
         lease="No control lease. One replica holds the ``inference-owner`` item and starts the engines.",
         scaling=(
             "Any number of replicas answer requests. One of them owns the engines; when it stops, another replica "
-            "takes the ``inference-owner`` item and adopts the engines that still run."
+            "takes the ``inference-owner`` item and starts the engines of each scenario again."
         ),
     ),
     ServiceContract(

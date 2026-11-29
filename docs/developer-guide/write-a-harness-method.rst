@@ -1,18 +1,50 @@
 Write a harness method
 ======================
 
-Implement ``Method.run(job)`` to edit an agent's source tree.
-Use ``HarnessEvolutionRecipe`` and select ``recipe.config.evolution.method``.
-Reef validates and evaluates the result; activation decides whether it serves.
+A harness method edits an agent's harness tree into a candidate, once for each job of the harness recipe
+(``reef.recipe.harness:HarnessEvolutionRecipe``). Reef checks and evaluates the candidate; the activation rule decides whether it serves.
+`Harness evolution settings <../reference/configuration-settings.rst#harness-evolution>`__ lists the keys below.
 
-An example: add a tool
-----------------------
+What you implement
+------------------
 
-This method proposes a pi extension from failed traces:
+Method
+~~~~~~
+
+- **Hook:** ``Method.run(job)``; set ``runs_agent = True`` to use the coding agent.
+- **Called by:** the `training service <../reference/services.rst#training>`__, once for each job, in a new workspace.
+- **Selected by:** ``recipe.config.evolution.method``.
+- **Contract:** `contract.py <../../reef/train/harness_backend/contract.py>`__ and
+  `workspace.py <../../reef/train/harness_backend/workspace.py>`__.
+  A method that is only prompts uses ``AgentMethod`` and its `agent protocol <../../reef/train/harness_backend/agent/protocol.md>`__.
+
+Task scorer
+~~~~~~~~~~~
+
+- **Hook:** ``TaskScorer.score(task, result)``; a model judge also overrides ``score_with_models``.
+- **Called by:** the training service, for each evaluation run.
+- **Selected by:** ``recipe.config.evolution.evaluation.scorer``.
+- **Contract:** `scoring.py <../../reef/evaluation/harness/scoring.py>`__.
+
+Task collector
+~~~~~~~~~~~~~~
+
+- **Hook:** ``TaskCollector.collect(samples)``: the trace prompts that become evaluation tasks.
+- **Called by:** the training service, in each job, when ``evolution.evaluation.collect_failures`` is true.
+  Without a collector, every trace prompt is a candidate.
+- **Selected by:** ``recipe.config.evolution.evaluation.collector``.
+- **Contract:** `tasks.py <../../reef/evaluation/harness/tasks.py>`__.
+
+A minimal example
+-----------------
+
+A method that asks the served model for a pi extension for failed traces, and a scorer for the task below:
 
 .. code:: python
 
    from reef.core.prompts import untrusted_text
+   from reef.evaluation.harness import TaskScorer
+   from reef.harness.runs.trajectory import final_assistant_text
    from reef.harness.tree import TreePatch
    from reef.train.harness_backend import Method, MethodJob
 
@@ -34,58 +66,13 @@ This method proposes a pi extension from failed traces:
            workspace.write_tree(workspace.tree().apply(TreePatch({name: code.strip() + "\n"})))
            workspace.write_output(f"Proposed {name}.")
 
-Read ``workspace.host()["parts"]`` before generating adapter-specific files.
-An unchanged or invalid tree skips the job. Exceptions fail it without
-publishing tree changes or method state.
-
-Workspace and services
-----------------------
-
-- ``workspace.tree()`` and ``write_tree`` read/write the candidate.
-- ``traces()``, ``tasks()`` and ``host()`` read job inputs; trace fields can be ``None``.
-- ``state/`` holds persistent UTF-8 files, at most 16 MiB. Failed jobs save no state.
-- ``scratch/`` holds temporary files; ``write_output(summary, notes)`` records diagnostics.
-- ``services.models.served.chat(messages)`` calls the model under test.
-  ``models[name]`` selects a configured model binding.
-- ``services.check(tree)`` validates; ``evaluate(tree, tasks, repeats=1)`` returns scored runs.
-- ``services.run_agent`` runs the coding agent through Reef's budgeted gateway.
-
-Model calls and evaluation obey ``max_model_calls_per_step`` and ``max_runs_per_step``.
-Reused runs are free. Failed evaluation admission runs no tasks.
-Constructors receive settings only; access models and credentials through ``job.services``.
-Set ``runs_agent=True`` when an agent is required.
-See the `method contract <../../reef/train/harness_backend/contract.py>`__.
-
-Evaluation
-----------
-
-Configure tasks, a scorer and publication policy.
-Runs are reused only with matching evaluation settings.
-A ``TaskScorer`` returns finite scores; higher is better:
-
-.. code:: python
-
-   from reef.evaluation.harness import TaskScorer
-   from reef.harness.runs.trajectory import final_assistant_text
-
 
    class ExactAnswer(TaskScorer):
        def score(self, task, result):
            text = final_assistant_text(result.trajectory) or ""
            return 1.0 if text.strip().endswith("2880067194370816120") else 0.0
 
-This scorer matches the Fibonacci task below.
-Model judges implement ``score_with_models`` as well as ``score``.
-Declare GPU requirements and load models lazily in workers.
-
-Collect traffic prompts
-~~~~~~~~~~~~~~~~~~~~~~~
-
-``collect_failures=true`` adds trace prompts to evaluation.
-Optional ``TaskCollector.collect(samples)`` filters them; otherwise every trace prompt is kept.
-
-Configure a deployment
-----------------------
+The deployment; ``review_kinds: [extension]`` makes a person activate each tree that changes an extension:
 
 .. code:: yaml
 
@@ -109,24 +96,18 @@ Configure a deployment
      upstream-url: ${REEF_UPSTREAM_URL}
      upstream-model: qwen3-8b
 
-Run ``reef serve -c CONFIG`` where ``methods`` is importable.
-The seed must pass validation. This configuration holds extension changes for manual activation.
-Invalid configuration raises ``RecipeConfigError`` or ``PluginConfigError``.
+Rules
+-----
 
-Optional method state
----------------------
+- Write only files that a part of the adapter takes; ``workspace.host()["parts"]`` lists them.
+- An unchanged or invalid tree skips the job. An exception fails it, and Reef keeps none of its changes.
+- ``workspace.step`` counts ended jobs, failed ones included, plus one. A retry keeps its step: ignore history at or after it.
+- Wrap trace text in ``untrusted_text``, and keep credentials out of tree files.
+- The per-client cap of collected prompts reads ``x-reef-tag-client``, a tag that clients set themselves.
+- Under ``always``, a change to a part with ``review: true`` (``native_loop``, ``program``) waits for a person.
 
-``workspace.history()`` reads prior trees, runs and decisions.
-``workspace.step`` counts ended jobs plus one, including failures.
-Ignore entries at or beyond the current step; an unsettled retry reuses its step.
+Test it
+-------
 
-For prompt-only methods, use ``AgentMethod`` with a required ``START.md`` and
-optional ``RESUME.md``. See its `agent protocol <../../reef/train/harness_backend/agent/protocol.md>`__.
-Custom settings use ``from_config`` and ``PluginSettings``.
-
-Untrusted input
----------------
-
-Wrap trace text in ``untrusted_text``. Keep credentials out of tree files.
-Require review for generated executable parts; native loops always require review.
-Client tags identify users only when a trusted gateway supplies them.
+Call ``run`` on a ``Workspace.create`` workspace with a fake model, as `ACE's tests <../../tests/recipes/ace/test_ace.py>`__ do.
+Then run ``reef serve -c CONFIG`` with the ``methods`` package importable.
