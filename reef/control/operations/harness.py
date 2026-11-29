@@ -119,20 +119,23 @@ def harness_manifest(
 
 @dataclass(frozen=True)
 class HarnessImportAnswer(Message):
-    """The answer of a harness sync (``harness_import``), the body of a ``POST /reef/harness/import`` response.
+    """The answer of a harness sync: the ``answer`` object of a ``HarnessSyncResult``, and the body of a
+    ``POST /reef/harness/import`` response.
 
-    Fields:
-        artifact_id (non-empty string): the active harness artifact after the sync.
-        parent_artifact_id (non-empty string): the active artifact that the sync merged the files onto.
-        changed (boolean): whether the sync published a new artifact; when false, ``artifact_id`` is
-            ``parent_artifact_id``.
-        merged (boolean): whether the active tree differs from the tree of the artifact that the client installed,
-            so that the sync merged the client's changes onto a newer tree.
-        files (list of non-empty strings): the paths of the tree after the sync, sorted.
-        ignored (list of strings): the client's paths that no part of the harness takes, sorted.
+    JSON keys:
 
-    Purpose: ``harness_import`` returns it; the harness routes send ``to_json()``, and the result of a
-    ``harness_sync`` item holds it (``reef.control.operations.harness_imports``).
+    - ``parent_artifact_id`` (string): the non-empty ID of the active artifact that the sync merged the files onto.
+    - ``merged`` (boolean): whether the active tree differs from the tree of the artifact that the client installed,
+      so that the sync merged the client's changes onto a newer tree.
+    - ``files`` (list of string): the non-empty paths of the tree after the sync, sorted.
+    - ``ignored`` (list of string): the client's paths that no part of the harness takes, sorted; a path can be empty.
+    - ``artifact_id`` (string): the non-empty ID of the active harness artifact after the sync.
+    - ``changed`` (boolean): whether the sync published a new artifact; when false, ``artifact_id`` is
+      ``parent_artifact_id``.
+
+    Purpose: control makes it in ``harness_import``, and its ``HarnessSyncWorker`` stores it in a
+    ``HarnessSyncResult``; the harness service's ``import_answer`` reads it, and the harness routes send it to the
+    client.
     """
 
     artifact_id: str

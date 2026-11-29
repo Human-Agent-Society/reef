@@ -31,7 +31,9 @@ def final(result: dict | None) -> WorkItem:
     """A final ``harness_sync`` item: finished with ``result``, or failed when it is None."""
     if result is None:
         return WorkItem("harness_sync", "s:1", "agent", HARNESS_SYNC_KIND, {}, state="failed", ended_at=1.0, error="x")
-    return WorkItem("harness_sync", "s:1", "agent", HARNESS_SYNC_KIND, {}, state="finished", ended_at=1.0, result=result)
+    return WorkItem(
+        "harness_sync", "s:1", "agent", HARNESS_SYNC_KIND, {}, state="finished", ended_at=1.0, result=result
+    )
 
 
 @pytest.mark.unit

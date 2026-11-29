@@ -42,15 +42,19 @@ ANSWER_POLL_SECONDS = 0.05
 
 @dataclass(frozen=True)
 class ScenarioCleanupResult(Message):
-    """What the cleanup of a deleted scenario did: the result of a ``scenario_delete`` item.
+    """The result of a ``scenario_delete`` item: what the cleanup of a deleted scenario did.
 
-    Fields:
-        deleted (boolean): whether the scenario was marked deleted, so that the cleanup removed it. False when the
-            delete stopped before its mark: the scenario is whole, and the cleanup removed nothing.
-        archived (list of non-empty strings): the archive locations of the scenario's storage. The key is present
-            exactly when ``deleted`` is true; the field is None otherwise.
+    ``archived`` is present exactly when ``deleted`` is true.
 
-    Purpose: ``DeletedScenarioCleanup.clean_up_scenario`` returns it, and ``clean_up`` stores ``to_json()``.
+    JSON keys:
+
+    - ``deleted`` (boolean): whether the scenario was marked deleted, so that the cleanup removed it. False when the
+      delete stopped before its mark: the scenario is whole, and the cleanup removed nothing.
+    - ``archived`` (list of string): the non-empty archive locations of the scenario's storage. Left out when
+      ``deleted`` is false.
+
+    Purpose: control's sweep makes it in ``DeletedScenarioCleanup.clean_up_scenario`` and stores it in ``clean_up``;
+    no service reads it.
     """
 
     deleted: bool
@@ -112,8 +116,8 @@ class DeletedScenarioFollower(ServiceWorker):
     process; ``interval_seconds`` is the positive time between two reads; ``after_sequence`` is the newest
     ``changed_sequence`` of a cleanup item that this follower handled, 0 before the first.
 
-    Purpose: the dispatcher of a process that does not run control runs one, such as the inference, samples or
-    harness service. Each cleanup item names a scenario that a delete marked, or tried to mark. The follower closes
+    Purpose: the dispatcher of a process that does not run control runs one: the samples, evaluation, data or
+    harness service. Inference and training build no dispatcher and run none. Each cleanup item names a scenario that a delete marked, or tried to mark. The follower closes
     the scenario's loaded instance and drops its backend, its clone and its cached snapshots
     (``ScenarioRegistry.drop_deleted``), which does nothing for a scenario that is not marked. When it starts, it
     first drops every deleted scenario that this process keeps something of

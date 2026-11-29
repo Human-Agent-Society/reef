@@ -64,14 +64,16 @@ def request_body(value: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
 
 @dataclass(frozen=True)
 class ItemCount(Message):
-    """A count of data items, ``{"items": n}``.
+    """A count of data items: the result of an ``artifact_copy`` or ``data_import`` item, or a progress entry of a
+    ``data_import`` item.
 
-    Fields:
-        items (integer from 0): the number of items.
+    JSON keys:
 
-    Purpose: the result of an ``artifact_copy`` item (the artifact items that the copy stored), the result of a
-    ``data_import`` item (the items that the import stored), and each progress entry of a trajectory import (the
-    items stored so far).
+    - ``items`` (integer): the number of items, from 0: the artifact items that a copy stored, the items that an
+      import stored, or, in a progress entry of a trajectory import, the items stored so far.
+
+    Purpose: the data service's ``ArtifactCopy`` and ``DataImport`` store it; the transfer status route
+    (``transfer_json``) shows the result and the last progress entry of an import.
     """
 
     items: int
@@ -89,18 +91,22 @@ class ItemCount(Message):
 
 @dataclass(frozen=True)
 class DataImportRequest(Message):
-    """An import of the files at a URI as items of one owner: the payload of a ``data_import`` item.
+    """The payload of a ``data_import`` item: an import of the files at a URI as items of one owner.
 
-    Fields:
-        owner (string): the owner whose items the import stores. The data routes check it as an owner name.
-        uri (string): where the files are, such as ``s3://bucket/prefix`` or ``file:///path``; it holds ``://``.
-        metadata (object): the metadata of each item that the import stores. Its ``kind`` is ``task`` (each Harbor
-            task directory becomes a task item) or ``trajectory`` (each line of a JSON Lines file becomes a
-            trajectory item).
+    The request body of ``POST /reef/namespaces/{owner}/data/imports`` is this object without ``owner``, and it holds
+    no other key.
 
-    The request body of ``POST /reef/namespaces/{owner}/data/imports`` is the payload without ``owner``
-    (``of_body``). Purpose: the data routes build it and store ``to_json()``; the data service's ``DataImport``
-    runs it, and the status route echoes its body.
+    JSON keys:
+
+    - ``owner`` (string): the non-empty name of the owner whose items the import stores; the item's scenario holds it
+      too. The data routes check it as an owner name.
+    - ``uri`` (string): where the files are, such as ``s3://bucket/prefix`` or ``file:///path``; it holds ``://``.
+    - ``metadata`` (object): the metadata of each item that the import stores. Its ``kind`` is ``"task"`` (each Harbor
+      task directory becomes a task item) or ``"trajectory"`` (each line of a JSON Lines file becomes a trajectory
+      item).
+
+    Purpose: the data service's routes make it in ``start_transfer`` (``of_body``); the data service's ``DataImport``
+    runs it, and the transfer status route (``transfer_json``) shows its body.
     """
 
     owner: str
@@ -147,24 +153,26 @@ class DataImportRequest(Message):
 
 @dataclass(frozen=True)
 class DataExportRequest(Message):
-    """An export of items of one owner to a tar.gz at a URI: the payload of a ``data_export`` item.
+    """The payload of a ``data_export`` item: an export of items of one owner to a tar.gz archive at a URI.
 
-    Fields:
-        owner (string): the owner whose items the export writes.
-        uri (string): where the archive goes, such as ``s3://bucket/key`` or ``file:///path``; it holds ``://``.
-        ids (list of non-empty strings, optional): the IDs of the items to write, 1 to ``MAX_QUERY_LIMIT``. A
-            request with ``ids`` has no ``kind`` and no ``scenario`` key.
-        kind (string or null, optional): without ``ids``, write only the items of this kind, one of
-            ``ITEM_KINDS``.
-        scenario (string or null, optional): without ``ids``, write only the items that this scenario uses.
+    The request body of ``POST /reef/namespaces/{owner}/data/exports`` is this object without ``owner``. A request
+    with ``ids`` has no ``kind`` and no ``scenario`` key. Without ``ids``, the export writes every item of the owner
+    that matches ``kind`` and ``scenario``.
 
-    Without ``ids``, the export writes every item of the owner that matches ``kind`` and ``scenario``. Each of
-    ``ids``, ``kind`` and ``scenario`` is missing, null, or a value; ``null_keys`` holds, sorted, those that the
-    request gave as null, so that ``to_json`` keeps them: their fields are None. The request body of
-    ``POST /reef/namespaces/{owner}/data/exports`` is the payload without ``owner`` (``of_body``).
+    JSON keys:
 
-    Purpose: the data routes build it and store ``to_json()``; the data service's ``DataExport`` runs it, and the
-    status route echoes its body.
+    - ``owner`` (string): the non-empty name of the owner whose items the export writes; the item's scenario holds it
+      too.
+    - ``uri`` (string): where the archive goes, such as ``s3://bucket/key`` or ``file:///path``; it holds ``://``.
+    - ``ids`` (list of string or null): the IDs of the items to write, 1 to ``MAX_QUERY_LIMIT`` non-empty IDs. Left
+      out when null, except that a null that the request gave stays.
+    - ``kind`` (string or null): without ``ids``, write only the items of this kind, one of ``ITEM_KINDS``. Left out
+      when null, except that a null that the request gave stays.
+    - ``scenario`` (string or null): without ``ids``, write only the items that this scenario uses. Left out when
+      null, except that a null that the request gave stays.
+
+    Purpose: the data service's routes make it in ``start_transfer`` (``of_body``); the data service's ``DataExport``
+    runs it, and the transfer status route (``transfer_json``) shows its body.
     """
 
     owner: str
@@ -249,13 +257,15 @@ class DataExportRequest(Message):
 
 @dataclass(frozen=True)
 class ExportResult(Message):
-    """What an export wrote: the result of a ``data_export`` item, ``{"items": n, "bytes": b}``.
+    """The result of a ``data_export`` item: what the export wrote.
 
-    Fields:
-        items (integer from 0): the number of items in the archive.
-        bytes (integer from 0): the size of the archive (``size_bytes``).
+    JSON keys:
 
-    Purpose: the data service's ``DataExport`` stores it; the status route echoes it.
+    - ``items`` (integer): the number of items in the archive, from 0.
+    - ``bytes`` (integer): the size of the archive in bytes, from 0.
+
+    Purpose: the data service's ``DataExport`` stores it (``run_export``); the transfer status route
+    (``transfer_json``) shows it.
     """
 
     items: int
@@ -275,13 +285,15 @@ class ExportResult(Message):
 
 @dataclass(frozen=True)
 class DataSyncRequest(Message):
-    """A sync of one scenario with the items of one owner: the payload of a ``data_sync`` item, ``{"owner"}``.
+    """The payload of a ``data_sync`` item: a sync of the item's scenario with the items of one owner.
 
-    Fields:
-        owner (string): the owner whose items the scenario of the item reads. A scenario of another owner does
-            not sync.
+    JSON keys:
 
-    Purpose: ``request_data_sync`` stores it after a data write; control's ``DataSyncWorker`` reads it.
+    - ``owner`` (string): the non-empty name of the owner whose items the scenario of the item reads. A scenario of
+      another owner does not sync.
+
+    Purpose: the data service stores it in ``request_data_sync`` after a data write; control's ``DataSyncWorker``
+    reads it.
     """
 
     owner: str

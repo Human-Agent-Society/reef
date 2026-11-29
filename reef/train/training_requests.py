@@ -46,12 +46,14 @@ def training_request_kind(scenario: str) -> str:
 
 @dataclass(frozen=True)
 class RequestConsumed(Message):
-    """The result of a training request that a commit consumed.
+    """The result of a ``training_requests`` item whose request a training commit consumed.
 
-    Values: the one message ``RequestConsumed()``. Its JSON is ``{"consumed": true}``: ``consumed`` (boolean) is
-    always true. No code reads it; the item's state ``finished`` says the same.
+    JSON keys:
 
-    Purpose: ``ScenarioTrainingRequests.settle`` stores it when it finishes the item of a consumed request.
+    - ``consumed`` (boolean): always true. No code reads it; the item's state ``finished`` says the same.
+
+    Purpose: control's ``ScenarioTrainingRequests.settle`` stores it when it finishes the item of a consumed request;
+    no code reads it.
     """
 
     def to_json(self) -> dict[str, JsonValue]:

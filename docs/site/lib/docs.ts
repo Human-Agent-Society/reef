@@ -129,6 +129,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
   {
     title: "API Reference",
     files: [
+      "reference/services.rst",
       "reference/http-api.rst",
       "reference/http-api-inference.rst",
       "reference/http-api-routing.rst",

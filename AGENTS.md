@@ -59,6 +59,15 @@ package, to find the owner of a change.
   draw the layer diagram again.
   `tests/contributing/test_codebase_structure.py` fails when the page, the
   diagram, the docstrings, or the imports disagree.
+- Services talk only through the work queues of the shared store. Each queue has
+  a `QueueContract` beside the code that runs its items, and each payload,
+  result and progress entry is a `Message` (`reef/core/messages.py`). Build and
+  read items only through the contract (`WorkKind.new_work`, `payload_of`,
+  `result_of`, `progress_of`); never read the keys of a stored item by hand. A
+  new queue is registered in `reef/api/contracts.py`. Document each message's
+  `JSON keys:` in its docstring, and run
+  `.venv/bin/python .github/scripts/check_service_reference.py --write` to
+  regenerate `docs/reference/services.rst`.
 - A package imports only from its own layer and from the layers below, at any
   scope. Fix an import that goes up by moving the shared code down, not by
   moving the import into a function.

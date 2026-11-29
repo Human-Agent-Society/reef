@@ -94,28 +94,27 @@ def read_selection(value: Mapping[str, JsonValue], key: str) -> ArtifactSelectio
 
 @dataclass(frozen=True)
 class ServeRequest(Message):
-    """What one scenario serves: a ``serve`` payload that is not a withdrawal.
+    """What one scenario serves: the JSON of a ``serve`` payload that is not a withdrawal.
 
-    Values: ``artifact_id`` is a non-empty artifact ID: the artifact of the scenario's ``active`` route.
-    ``selection`` is the ``ArtifactSelection`` that loads it. ``aliases`` are non-empty model names that also answer
-    with the active artifact. ``beside`` maps each artifact ID that the scenario serves at its own route to its
-    ``ServedBesideArtifact``, whose ``artifact_id`` is the key. ``serving_config`` is the override of the served
-    component (RFC #1097), a JSON object that is empty when the scenario sets no serving field. ``redeploy`` is None,
-    or an integer from 0 that makes the request new (RFC #1299).
+    Each key of ``beside`` is the artifact ID that its ``selection`` maps its ``component`` to.
 
-    Purpose: control builds it (``ServedModelsPublisher.desired``); the serving worker starts it and publishes its
-    routes, and the startup status reads the models that it serves.
+    JSON keys:
 
-    JSON fields:
+    - ``artifact_id`` (string): the non-empty ID of the artifact that the scenario's model name ``active`` serves.
+    - ``selection`` (object): the artifact selection that loads ``artifact_id``: each component name mapped to an
+      artifact ID (a string).
+    - ``aliases`` (list of string): more non-empty model names that serve ``artifact_id``; can be empty.
+    - ``beside`` (object): each artifact that the scenario serves at its own route, under its ID as model name. It maps
+      the artifact ID to an object with ``selection`` (an object of component name to artifact ID, the selection that
+      loads the artifact) and ``component`` (string, the component name of the artifact); can be empty.
+    - ``serving_config`` (object): the serving fields of the served component (RFC #1097); ``{}`` when the scenario
+      sets none. Missing or null reads as ``{}``.
+    - ``redeploy`` (integer): a number from 0, ``time.time_ns()``, that makes the request new when a person asked to
+      deploy the engines again (RFC #1299); the engines then start again for the same selection too. Left out when
+      null. Readers check only whether it is present; a comparison of payloads leaves it out.
 
-    - ``artifact_id`` (string): the artifact that the model name ``active`` serves.
-    - ``selection`` (object of strings): component name to artifact ID; the snapshot that loads ``artifact_id``.
-    - ``aliases`` (list of strings): more model names that serve ``artifact_id``.
-    - ``beside`` (object): artifact ID to ``{"selection": object of strings, "component": string}``; each artifact
-      that the scenario serves under its own ID as model name, from that selection and component.
-    - ``serving_config`` (object): the serving fields of the served component; ``{}`` when the key is missing.
-    - ``redeploy`` (integer, optional): present only when a person asked to deploy the engines again; then the
-      engines start again also for the same selection. Its value, ``time.time_ns()``, is not read.
+    Purpose: control makes it in ``ServedModelsPublisher.desired``; inference's ``ServingWorker`` starts it and
+    publishes its routes, and the startup status (``startup_status``) reads the models that it serves.
     """
 
     artifact_id: str
@@ -181,14 +180,29 @@ class ServeRequest(Message):
 
 @dataclass(frozen=True)
 class ServePayload(Message):
-    """The payload of a ``serve`` item: a request to serve, or a withdrawal.
+    """The payload of a ``serve`` item: what a scenario serves, or a withdrawal.
 
-    Values: ``request`` is a ``ServeRequest``, or None for a withdrawal: the scenario serves nothing.
+    The JSON is either the JSON of a ``ServeRequest`` or the empty object ``{}``, a withdrawal: the scenario serves
+    nothing. A reader parses any object that has a key as a ``ServeRequest``, which checks these keys.
 
-    Purpose: control stores it as the scenario's newest serving request (``ServedModelsWriter.request``); the serving
-    worker, recovery and the startup status read it.
+    JSON keys:
 
-    JSON: the JSON of ``request`` (``ServeRequest``), or the empty object ``{}`` for a withdrawal.
+    - ``artifact_id`` (string): the non-empty ID of the artifact that the scenario's model name ``active`` serves.
+    - ``selection`` (object): the artifact selection that loads ``artifact_id``: each component name mapped to an
+      artifact ID (a string).
+    - ``aliases`` (list of string): more non-empty model names that serve ``artifact_id``; can be empty.
+    - ``beside`` (object): each artifact that the scenario serves at its own route, under its ID as model name. It maps
+      the artifact ID to an object with ``selection`` (component name to artifact ID) and ``component`` (string);
+      can be empty.
+    - ``serving_config`` (object): the serving fields of the served component; ``{}`` when the scenario sets none.
+    - ``redeploy`` (integer): left out unless a person asked to deploy the engines again; then a number that makes
+      the request new, so that the engines start again for the same selection.
+
+    A withdrawal has none of these keys.
+
+    Purpose: control stores it as the scenario's newest serving request (``ServedModelsWriter.request``), and the
+    inference owner adds a copy when it takes over; inference's ``ServingWorker``, its recovery and the startup status
+    read it.
     """
 
     request: ServeRequest | None
@@ -220,16 +234,18 @@ WITHDRAWAL = ServePayload(None)
 
 @dataclass(frozen=True)
 class ServeResult(Message):
-    """The routes that a finished ``serve`` item published.
+    """The result of a finished ``serve`` item: the routes that it published.
 
-    Values: ``routes`` maps non-empty model names to ``ServedArtifact`` values. It is empty for a withdrawal and for a
-    request that a newer one replaced before it published.
+    The object is empty for a withdrawal and for a request that a newer one replaced before it published.
+
+    JSON keys:
+
+    - ``<model name>`` (object, a ``ServedArtifact``): the route of one non-empty model name (``active``, an alias, or
+      the ID of an artifact served beside): exactly the keys ``artifact_id``, ``url`` and ``model_name`` (non-empty
+      strings).
 
     Purpose: inference stores it when it publishes the request's routes (``ServedModelsWriter.complete_request``);
-    control reads whether it published any.
-
-    JSON: an object that maps each model name (``active``, an alias, or a beside artifact ID) to its served artifact,
-    ``{"artifact_id": string, "url": string, "model_name": string}``.
+    control's ``StoreChangesWatcher`` reads whether it published any.
     """
 
     routes: Mapping[str, ServedArtifact]
@@ -251,22 +267,20 @@ class ServeResult(Message):
 
 @dataclass(frozen=True)
 class StartupReport(Message):
-    """One report of an artifact's startup: a progress entry of a ``serve`` item (RFC #1283).
+    """A progress entry of a ``serve`` item: one report of an artifact's startup (RFC #1283).
 
-    Values: ``artifact_id`` is the non-empty ID of the artifact that starts. ``phase`` is one of ``PHASES``.
-    ``detail`` is a short note of what the startup does, or None. ``estimate_seconds`` is a finite guess of the seconds
-    until the engine is warm, or None. ``at`` is the finite time of the report, in seconds since the epoch.
+    JSON keys:
 
-    Purpose: a runtime reports it (``reef.inference.startup.report_startup``) and the serving worker adds it to the
-    item's progress; the startup status reads the reports back as phases (``reported_steps``).
+    - ``startup`` (object): the report. Its keys are ``artifact_id`` (string), the non-empty ID of the artifact that
+      starts, the selected one or one served beside it; ``phase`` (string), ``"prepare"``, ``"start"`` or ``"load"``
+      (``PHASES``); ``detail`` (string or null), a short note of what the phase does now, such as "Quantizing to
+      NVFP4"; ``estimate_seconds`` (number or null), a finite guess of the seconds until the engine is warm; and
+      ``at`` (number), the finite time of the report, in seconds since the epoch. A missing ``detail`` or
+      ``estimate_seconds`` reads as null.
 
-    JSON: ``{"startup": {...}}`` with these fields:
-
-    - ``artifact_id`` (string): the artifact that starts, the selected one or one served beside it.
-    - ``phase`` (string): ``prepare``, ``start`` or ``load``.
-    - ``detail`` (string or null): what the phase does now, such as "Quantizing to NVFP4".
-    - ``estimate_seconds`` (number or null): the guess of the seconds until the engine is warm.
-    - ``at`` (number): when the runtime made the report, in seconds since the epoch.
+    Purpose: an inference runtime reports it (``reef.inference.startup.report_startup``), and inference's
+    ``ServingWorker`` adds it to the item's progress; the startup status (``startup_status``) reads the reports back as
+    phases (``reported_steps``).
     """
 
     artifact_id: str
@@ -316,16 +330,14 @@ class StartupReport(Message):
 class ServeArtifactRequest(Message):
     """The payload of a ``serve_artifact`` item: an artifact to serve with no route, such as an evaluation candidate.
 
-    Values: ``selection`` is the ``ArtifactSelection`` that loads the artifact, and ``component`` the non-empty name of
-    its component.
+    JSON keys:
 
-    Purpose: an evaluation rollout adds it (``RolloutWorker.served_candidate``); the serving worker starts the
-    artifact.
+    - ``selection`` (object): the artifact selection that loads the artifact: each component name mapped to an
+      artifact ID (a string).
+    - ``component`` (string): the non-empty name of the component of the selection to serve.
 
-    JSON fields:
-
-    - ``selection`` (object of strings): component name to artifact ID; the snapshot to load.
-    - ``component`` (string): the component of the selection to serve.
+    Purpose: the evaluation service adds it in ``EvaluationRolloutWorker.served_candidate``; inference's
+    ``ServingWorker`` starts the artifact.
     """
 
     selection: ArtifactSelection
@@ -349,14 +361,14 @@ class ServeArtifactRequest(Message):
 class ServeArtifactResult(Message):
     """The result of a ``serve_artifact`` item: how to reach the served artifact.
 
-    Values: ``served`` is the ``ServedArtifact`` of the started artifact, or None for a runtime with no address that
-    another process can call.
+    JSON keys:
 
-    Purpose: the serving worker stores it; the evaluation rollout that asked reads it.
+    - ``served`` (object, a ``ServedArtifact``, or null): the route of the started artifact, with exactly the keys
+      ``artifact_id``, ``url`` and ``model_name`` (non-empty strings); null for a runtime with no address that another
+      process can call. The key must be present.
 
-    JSON fields:
-
-    - ``served`` (object or null): ``{"artifact_id": string, "url": string, "model_name": string}``, or null.
+    Purpose: inference's ``ServingWorker`` stores it (``serve_artifact``); the evaluation service's
+    ``EvaluationRolloutWorker.served_candidate`` that asked reads it.
     """
 
     served: ServedArtifact | None

@@ -67,40 +67,34 @@ def request_from_parameters(parameters: Mapping[str, Any]) -> TrainingRequest | 
 
 @dataclass(frozen=True)
 class TrainingRequest(Message):
-    """A training request, independent of inference batches and feedback.
+    """The payload of a ``training_requests`` item: what a person asks one training of the scenario to change.
 
-    ``id`` is the request ID (``reef.train.training_requests``), or empty when the caller gave none.
-    Session and artifact identify the request's source; they do not select an inference batch.
-    ``requires`` is what the change needs from the person's machine, at most
-    ``MAX_REQUIRES`` ``{name, kind, check}`` items of the shape
-    ``reef.core.requirements.parse_requires`` admits; default none.
-    ``client`` is the requesting client's report of its machine (see
-    :func:`reef.core.training_request.parse_client`); empty when it sent none.
-    ``parameters`` are the parameters of the request's training job, merged into the recipe's; empty when it sent none.
-    ``samples`` are the IDs of the samples that the request's job trains; empty when it named none.
-    ``train_from`` is the ID of the artifact that the request's job starts from, or None: the job then starts from
-    the scenario's training start.
+    The JSON holds every field but ``id``, the request ID, because the item ID is the request ID; ``request_of`` sets
+    it, and it is empty when the caller gave none. ``from_json`` also checks the body of ``POST /reef/train``: it
+    ignores keys that are not listed here, such as an ``id`` that a client sent.
 
-    As a message, a request is the payload of one item of the training request queue. Its JSON holds every field
-    but ``id``, because the item ID is the request ID:
+    JSON keys:
 
     - ``text`` (string): what the person asks the training to change; not blank, at most 4000 characters.
-    - ``session`` (string): the session that the request came from; can be empty.
+    - ``session`` (string): the session that the request came from; can be empty. With ``artifact_id`` it names the
+      request's source; it does not select an inference batch.
     - ``artifact_id`` (string): the artifact that the person used when they asked; can be empty.
-    - ``requires`` (list of objects): the ``{name, kind, check?, prompt?}`` items; can be empty.
-    - ``client`` (object, left out when empty): ``platform``, ``arch`` and ``release`` (strings) and ``commands``
-      (an object of booleans) that the client reported.
-    - ``parameters`` (object, left out when empty): at most ``MAX_PARAMETERS_BYTES`` bytes of JSON.
-    - ``samples`` (list of strings, left out when empty): distinct non-empty sample IDs.
-    - ``train_from`` (string, left out when None): a non-empty artifact ID.
+    - ``requires`` (list of object): what the change needs from the person's machine: at most ``MAX_REQUIRES``
+      ``{name, kind, check?, prompt?}`` items (``reef.core.requirements.parse_requires``); can be empty. Missing or
+      null reads as none.
+    - ``client`` (object): the requesting client's report of its machine (``parse_client``): ``platform``, ``arch``
+      and ``release`` (strings) and ``commands`` (an object of booleans). Left out when empty. A reader keeps only the
+      entries that fit this shape.
+    - ``parameters`` (object): the parameters of the request's training job, merged into the recipe's; at most
+      ``MAX_PARAMETERS_BYTES`` bytes of JSON. Left out when empty; missing reads as ``{}``.
+    - ``samples`` (list of string): the distinct non-empty IDs of the samples that the request's job trains; not empty
+      when present. Left out when empty; missing reads as none.
+    - ``train_from`` (string): the non-empty ID of the artifact that the request's job starts from. Left out when
+      null; when it is missing, the job starts from the scenario's training start.
 
-    So ``from_json(request.to_json(), request_id=request.id) == request``. For a request with an empty ID, this is
-    the round trip that ``Message`` states. A reader of a queue item sets the item ID (``request_of``).
-
-    Purpose: ``POST /reef/train`` and the training manager make one (``from_json``), control files it in the
-    training request queue (``ScenarioTrainingRequests.file``), and the trainers read the queued ones.
-    ``from_json`` checks a body, so it is the check of a new request as well as the reader of a stored one. The
-    constructor takes values that are already valid and does not check them again.
+    Purpose: control makes it in ``POST /reef/train`` (``reef.control.ingest.file_request``) and in the training
+    manager (``from_json``), and files it in the queue (``ScenarioTrainingRequests.file``); control's trainers read the
+    queued requests (``ScenarioTrainingRequests.queued``).
     """
 
     text: str

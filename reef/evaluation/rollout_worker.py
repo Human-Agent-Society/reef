@@ -279,36 +279,41 @@ class TreeHarness:
 
 @dataclass(frozen=True)
 class EvaluationRollout(Message):
-    """One rollout of an evaluation: the payload of an ``evaluation_rollout`` item, and of the
-    ``evaluation_task_template`` item of its task.
+    """The payload of an ``evaluation_rollout`` item, and of the ``evaluation_task_template`` item of its task: one
+    rollout of an evaluation.
 
-    Values: each field is one key of the stored JSON object.
+    Exactly one of ``agent`` and ``tree`` is not null, and both keys are always present. An item that an older Reef
+    queued has no ``log_probs``, ``owner``, ``requires_prepared_templates`` or ``task_digest``.
 
-    - ``scenario`` (string): the scenario of the evaluation.
-    - ``evaluation_id`` (string): the evaluation.
-    - ``artifact_id`` (string): the candidate artifact that the rollout evaluates.
-    - ``component`` (string): the component of the scenario's artifacts that the candidate is.
-    - ``task_index`` (integer from 0): the position of the task in the evaluation's task list.
-    - ``task_name`` (string): the name of the task.
-    - ``repeat`` (integer from 0): the number of this rollout among the rollouts of its task; 0 in a template item.
-    - ``model`` (object ``{name, adapter}``, ``PolicyModel``): the model that inference serves for the candidate.
+    JSON keys:
+
+    - ``scenario`` (string): the non-empty name of the scenario of the evaluation.
+    - ``evaluation_id`` (string): the non-empty ID of the evaluation.
+    - ``artifact_id`` (string): the non-empty ID of the candidate artifact that the rollout evaluates.
+    - ``component`` (string): the non-empty name of the component of the scenario's artifacts that the candidate is.
+    - ``task_index`` (integer): the position of the task in the evaluation's task list, from 0.
+    - ``task_name`` (string): the non-empty name of the task.
+    - ``repeat`` (integer): the number of this rollout among the rollouts of its task, from 0; 0 in a template item.
+    - ``model`` (object): the model that inference serves for the candidate (``PolicyModel``): ``name`` (non-empty
+      string) and ``adapter`` (a non-empty string, the location of a LoRA adapter, or null).
     - ``agent`` (object or null): the Harbor agent configuration; null when ``tree`` is the harness.
-    - ``environment`` (string): the Harbor environment type, such as ``docker`` or ``e2b``.
-    - ``selection`` (object, ``ArtifactSelection.to_dict``): the artifact selection that serves the candidate.
-    - ``tree`` (object or null, ``TreeHarness``): the harness tree; null when ``agent`` is the harness.
-    - ``log_probs`` (boolean; false when missing): whether the model calls ask for log probabilities.
-    - ``owner`` (string or null; null when missing): on ``e2b``, the owner that the scenario's record stored when
-      control accepted the evaluation; null when the record stored none, and on every other environment.
-    - ``requires_prepared_templates`` (boolean; false when missing): the rollout runs a trial only from its task's
-      prepared templates. Only a rollout on ``e2b`` has it.
-    - ``task_digest`` (string; the key is left out when null): the lowercase hex SHA-256 of the accepted task's
-      files; null for work that pins no task files.
+    - ``environment`` (string): the non-empty Harbor environment type, such as ``docker`` or ``e2b``.
+    - ``selection`` (object): the artifact selection that serves the candidate: each component name mapped to an
+      artifact ID (a string).
+    - ``tree`` (object or null): the harness tree (``TreeHarness``); null when ``agent`` is the harness. Its keys are
+      ``adapter`` and ``api`` (non-empty strings), ``files`` (an object of path to text) and ``env`` (an object of
+      variable name to text, left out when empty; missing reads as ``{}``).
+    - ``log_probs`` (boolean): whether the model calls ask for log probabilities. Missing reads as false.
+    - ``owner`` (string or null): on ``e2b``, the non-empty owner that the scenario's record stored when control
+      accepted the evaluation; null when the record stored none, and on every other environment. Missing reads as
+      null.
+    - ``requires_prepared_templates`` (boolean): whether the rollout runs a trial only from its task's prepared
+      templates; true only on ``e2b``. Missing reads as false.
+    - ``task_digest`` (string): the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work
+      that pins no task files.
 
-    The strings are not empty. Exactly one of ``agent`` and ``tree`` is not null. An item that an older Reef queued
-    has no ``log_probs``, ``owner``, ``requires_prepared_templates`` or ``task_digest``.
-
-    Purpose: control makes it when it adds the rollout and template items of an evaluation; the workers of the
-    evaluation service and control read it from an item (``rollout_of``).
+    Purpose: control makes it in ``ArtifactEvaluations.accept`` when it adds the rollout and template items of an
+    evaluation; the evaluation service's workers and control read it from an item (``rollout_of``).
     """
 
     scenario: str
@@ -454,19 +459,20 @@ def item_position(item_id: str) -> tuple[str, int, int]:
 class RolloutResult(Message):
     """The result of a finished ``evaluation_rollout`` item: the score of the rollout.
 
-    Values: each field is one key of the stored JSON object.
+    A result that an older Reef stored has no ``rewards`` and no ``error``.
 
-    - ``score`` (number, or the string ``"failed"``; ``RolloutScore``): the rollout's score, or ``"failed"`` when the
-      rollout ran and gave no score.
-    - ``rewards`` (object of reward name to number, or null; null when missing): the rewards of the task's verifier
-      (``verifier_rewards``), at most ``MAX_VERIFIER_REWARDS``; null when the verifier wrote none.
-    - ``error`` (string or null; null when missing): why a ``"failed"`` score has no value; null for a scored rollout.
+    JSON keys:
 
-    A result that an older Reef stored has no ``rewards`` and no ``error``. ``from_json`` checks that ``rewards`` is an
-    object, but not its values: nothing scores with them, and the rollout routes show them as they are stored.
+    - ``score`` (number or string): the rollout's score, a finite number, or ``"failed"`` when the rollout ran and
+      gave no score (``RolloutScore``).
+    - ``rewards`` (object or null): the rewards of the task's verifier (``verifier_rewards``), reward name to number,
+      at most ``MAX_VERIFIER_REWARDS``; null when the verifier wrote none. A reader checks that it is an object, but
+      not its values: nothing scores with them. Missing reads as null.
+    - ``error`` (string or null): why a ``"failed"`` score has no value; null for a scored rollout. Missing reads as
+      null.
 
-    Purpose: the ``EvaluationRolloutWorker`` stores it; control reads the score to end the evaluation, and the rollout
-    routes show all three keys.
+    Purpose: the evaluation service's ``EvaluationRolloutWorker`` stores it; control reads the score to end the
+    evaluation, and the rollout routes show all three keys as they are stored.
     """
 
     score: RolloutScore
@@ -502,17 +508,18 @@ class RolloutResult(Message):
 class TaskTemplateResult(Message):
     """The result of a finished ``evaluation_task_template`` item: the prepared images that its builder gave, if any.
 
-    Values: each field is one key of the stored JSON object.
+    The object is ``{}`` when the builder gave no images, as for an item that an older Reef finished.
+    ``task_digest`` is present exactly when ``prepared_images`` is.
 
-    - ``prepared_images`` (list of ``PreparedImage`` objects; the key is left out when null): the images that the
-      trials of the task can start. No two of them have the same directory and source image. Null when the builder
-      gave none.
-    - ``task_digest`` (string or null; written exactly when ``prepared_images`` is): the task digest that the builder
-      made the images for; null when the task resolver gave no digest.
+    JSON keys:
 
-    So the JSON is ``{}`` when the builder gave no images, as for an item that an older Reef finished.
+    - ``prepared_images`` (list of object): the images that the trials of the task can start (``PreparedImage``),
+      each with the keys ``directory``, ``source_image``, ``image``, ``template_id``, ``start`` and ``ready``. No two
+      of them have the same ``directory`` and ``source_image``. Left out when null, when the builder gave none.
+    - ``task_digest`` (string or null): the non-empty task digest that the builder made the images for; null when the
+      task resolver gave no digest. Missing reads as null.
 
-    Purpose: the ``TaskTemplateWorker`` stores it; a rollout of the task starts its images
+    Purpose: the evaluation service's ``TaskTemplateWorker`` stores it; a rollout of the task starts its images
     (``prepared_task_images``). Control reads only the item's state and error.
     """
 

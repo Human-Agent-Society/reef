@@ -38,7 +38,12 @@ class Message(ABC):
     ``to_json()``; each reader of the stored object calls ``from_json``.
 
     The two methods are inverse: ``from_json(m.to_json()) == m`` for every message ``m``, and ``to_json`` gives the
-    JSON that the store keeps, key for key, so that items stored before a message type existed still parse.
+    JSON that the store keeps, key for key, so that items stored before a message type existed still parse. A field
+    that the work item holds outside the stored object, such as a training request's ID (the item's ID), is not in
+    the JSON; the contract's reader sets it from the item, and ``from_json`` alone leaves it at its default.
+
+    The docstring of a subclass lists each key of the stored JSON object under ``JSON keys:`` as
+    ``- ``key`` (type): text``. The services reference is generated from these lists.
     """
 
     @abstractmethod

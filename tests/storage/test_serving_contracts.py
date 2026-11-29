@@ -73,9 +73,7 @@ def test_serve_results_and_startup_reports_keep_their_json() -> None:
     routes = {"active": SERVED.to_json(), "artifact-1": SERVED.to_json()}
     assert ServeResult({"active": SERVED, "artifact-1": SERVED}).to_json() == routes
     assert ServeResult({}).to_json() == {}
-    stored = {
-        "startup": {"artifact_id": "a", "phase": "start", "detail": None, "estimate_seconds": 4.5, "at": 12.0}
-    }
+    stored = {"startup": {"artifact_id": "a", "phase": "start", "detail": None, "estimate_seconds": 4.5, "at": 12.0}}
     finished = item(SERVING_KIND, OLD_SERVE, result=routes, progress=(stored,))
     assert SERVE_KIND_CONTRACT.result_of(finished) == ServeResult({"active": SERVED, "artifact-1": SERVED})
     assert SERVE_KIND_CONTRACT.progress_of(finished) == (StartupReport("a", "start", None, 4.5, 12.0),)

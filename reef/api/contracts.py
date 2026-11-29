@@ -16,9 +16,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from reef.control.operations.harness_imports import HARNESS_SYNC_CONTRACT
+from reef.control.workers.scenario_deletes import SCENARIO_DELETES_CONTRACT
 from reef.core.values import require_text
+from reef.evaluation.rollout_worker import EVALUATIONS_CONTRACT
 from reef.execution.workers import SERVICE_NAMES
+from reef.samples.service.worker import SAMPLES_CONTRACT
 from reef.storage.coordination.contracts import QueueContract
+from reef.storage.coordination.served_models import INFERENCE_OWNER_CONTRACT, SERVING_CONTRACT
+from reef.storage.data.queue import DATA_CONTRACT, DATA_SYNC_CONTRACT
+from reef.train.job_queue import CHECKS_CONTRACT, JOBS_CONTRACT
+from reef.train.training_requests import TRAINING_REQUESTS_CONTRACT
 
 
 @dataclass(frozen=True)
@@ -47,7 +55,12 @@ class ServiceContract:
     def __post_init__(self) -> None:
         if self.name not in SERVICE_NAMES:
             raise ValueError(f"{self.name!r} is not a service; the services are {SERVICE_NAMES}")
-        for text, name in ((self.summary, "summary"), (self.http, "http"), (self.lease, "lease"), (self.scaling, "scaling")):
+        for text, name in (
+            (self.summary, "summary"),
+            (self.http, "http"),
+            (self.lease, "lease"),
+            (self.scaling, "scaling"),
+        ):
             require_text(text, name)
         if not self.stores:
             raise ValueError(f"service {self.name} names the stores that it uses")
@@ -185,7 +198,20 @@ SERVICES: tuple[ServiceContract, ...] = (
     ),
 )
 
-#: The contract of every work queue. Each queue's module defines its contract.
-QUEUES: tuple[QueueContract, ...] = ()
+#: The contract of every work queue, in the order that work flows: serving, samples, training, evaluation, then the
+#: queues of the data and harness services and of scenario deletes. Each queue's module defines its contract.
+QUEUES: tuple[QueueContract, ...] = (
+    SERVING_CONTRACT,
+    INFERENCE_OWNER_CONTRACT,
+    SAMPLES_CONTRACT,
+    TRAINING_REQUESTS_CONTRACT,
+    JOBS_CONTRACT,
+    CHECKS_CONTRACT,
+    EVALUATIONS_CONTRACT,
+    DATA_CONTRACT,
+    DATA_SYNC_CONTRACT,
+    HARNESS_SYNC_CONTRACT,
+    SCENARIO_DELETES_CONTRACT,
+)
 
 __all__ = ["QUEUES", "SERVICES", "ServiceContract"]

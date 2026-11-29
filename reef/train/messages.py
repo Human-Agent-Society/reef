@@ -35,16 +35,16 @@ from reef.train.component import SavedCheckpoint, TrainingJob
 class JobRequestSummary(Message):
     """The training request that a job trains, as the job listing shows it.
 
-    Values and JSON keys:
+    JSON keys:
 
     - ``id`` (string): the non-empty ID of the training request (``POST /reef/train``).
     - ``text`` (string): the request's text; empty when the queue of training requests no longer held the request
       when control added the job.
-    - ``parameters`` (object): the training parameters that the request gave; ``{}`` when it gave none. A stored
-      summary without the key reads as ``{}``.
+    - ``parameters`` (object): the training parameters that the request gave; ``{}`` when it gave none. Missing or
+      null reads as ``{}``.
 
-    Purpose: ``JobQueueComponent.submit`` makes it from the request's item; the job listing (``job_json``) shows it,
-    and the training manager and ``cancel_request_jobs`` read its ``id``.
+    Purpose: control makes it in ``JobQueueComponent.submit`` from the request's item; the job listing (``job_json``)
+    shows it, and the training manager and ``cancel_request_jobs`` read its ``id``.
     """
 
     id: str
@@ -71,25 +71,29 @@ class JobRequestSummary(Message):
 class JobPayload(Message):
     """The payload of a ``jobs`` item: one training job for the training service to run.
 
-    Values and JSON keys:
+    JSON keys:
 
-    - ``backend`` (string): the non-empty name of the training component that runs the job; the item's kind names
-      it too.
-    - ``start`` (string): the non-empty start of the job: a start that the component made, or the name of a
-      snapshot of the scenario (``SnapshotStart.to_text``), which the training service replaces by the component's
+    - ``backend`` (string): the non-empty name of the training component that runs the job; the item's kind names it
+      too.
+    - ``start`` (string): the non-empty start of the job: a start that the component made, or the name of a snapshot
+      of the scenario (``SnapshotStart.to_text``). The training service replaces a snapshot name by the component's
       own start before the component reads the job.
-    - ``data`` (object): the job data directory in the data store, as ``JobDataRef.to_dict`` gives it:
-      ``data_id``, ``uri`` and ``key`` (non-empty strings), ``sample_count`` (integer from 0) and ``kind``
-      (``"trajectory"``, ``"task"`` or null for data without samples).
+    - ``data`` (object): the job data directory in the data store (``JobDataRef.to_dict``), with the keys ``data_id``,
+      ``uri`` and ``key`` (non-empty strings), ``sample_count`` (integer from 0) and ``kind`` (``"trajectory"``,
+      ``"task"``, or null for data without samples). Each of these keys must be present.
     - ``parameters`` (object): the job's training parameters.
-    - ``request`` (object or null): the training request that the job trains (``JobRequestSummary``); null for a
-      job that the training mode ``auto`` made without a request, and in a job check.
-    - ``component``, ``previous_job_id``, ``train_from_artifact_id`` (string or null): the scenario component that
-      the job trains, the last job whose end the trainer committed, and the artifact that the start came from.
-      Each is a non-empty string or null; a missing key reads as null.
+    - ``request`` (object, a ``JobRequestSummary``, or null): the training request that the job trains; null for a job
+      that the training mode ``auto`` made without a request, and in a job check. Missing reads as null.
+    - ``component`` (string or null): the non-empty name of the scenario component that the job trains. Missing reads
+      as null.
+    - ``previous_job_id`` (string or null): the non-empty ID of the last job whose end the trainer committed. Missing
+      reads as null.
+    - ``train_from_artifact_id`` (string or null): the non-empty ID of the artifact that the start came from. Missing
+      reads as null.
 
-    Purpose: ``JobQueueComponent`` makes it of a ``TrainingJob`` (``of``). The training workers make the
-    ``TrainingJob`` of it again (``training_job``), and the job listing (``job_json``) reads it.
+    Purpose: control makes it of a ``TrainingJob`` in ``JobQueueComponent.submit`` (``JobPayload.of``); the training
+    service's workers make the ``TrainingJob`` of it again (``training_job``), and the job listing (``job_json``) reads
+    it.
     """
 
     backend: str
@@ -195,23 +199,21 @@ class JobPayload(Message):
 class StoredCheckpoint(Message):
     """A progress entry of a ``jobs`` item: one checkpoint of the job, whose files the training service stored.
 
-    Values: ``checkpoint`` is a ``SavedCheckpoint`` whose ``content`` names the stored files (so its
-    ``artifact_path`` is None). JSON keys:
+    An entry that another release of Reef wrote with an ``artifact_path`` key and no ``content`` key does not parse.
 
-    - ``step`` (integer from 0): the step of the job that saved the checkpoint.
-    - ``path`` (string): the non-empty path of the checkpoint in the training service, which only the component
-      reads.
-    - ``content`` (string): the non-empty name of the stored content that holds the checkpoint's files in the
-      artifact store of the job's scenario.
+    JSON keys:
+
+    - ``step`` (integer): the step of the job that saved the checkpoint, from 0.
+    - ``path`` (string): the non-empty path of the checkpoint in the training service; only the component reads it.
+    - ``content`` (string): the non-empty name of the stored content that holds the checkpoint's files in the artifact
+      store of the job's scenario.
     - ``metrics`` (object): the training metrics that the component reported for the checkpoint.
-    - ``changed_parts`` (list of strings): the parts of the artifact that the checkpoint changed
+    - ``changed_parts`` (list of string): the parts of the artifact that the checkpoint changed
       (``TrainingComponent.changed_parts``), sorted, each non-empty.
 
-    A malformed entry raises ``MessageError`` with a text that starts with "a checkpoint's", such as an entry that
-    another release of Reef wrote with an ``artifact_path`` and no ``content``.
-
-    Purpose: ``TrainingJobWorker`` appends one for each checkpoint that it stored. ``JobQueueComponent.status``
-    reads the job's checkpoints of them, and the job listing (``job_json``) shows them.
+    Purpose: the training service's ``TrainingJobWorker`` appends one for each checkpoint that it stored;
+    ``JobQueueComponent.status`` in control reads the job's checkpoints of them, and the job listing (``job_json``)
+    shows them.
     """
 
     checkpoint: SavedCheckpoint
@@ -247,11 +249,14 @@ class StoredCheckpoint(Message):
 class JobResult(Message):
     """The result of a finished ``jobs`` item.
 
-    Values and JSON keys: ``state`` (string) is always ``"finished"``; ``metrics`` (object) holds the training
-    metrics that the component reported for the whole job. A stored result without ``metrics`` reads as ``{}``.
+    JSON keys:
 
-    Purpose: ``TrainingJobWorker`` stores it when the component reports the job finished;
-    ``JobQueueComponent.status`` reads the metrics, and the job listing (``job_json``) shows the result.
+    - ``state`` (string): always ``"finished"``.
+    - ``metrics`` (object): the training metrics that the component reported for the whole job. Missing or null reads
+      as ``{}``.
+
+    Purpose: the training service's ``TrainingJobWorker`` stores it when the component reports the job finished;
+    ``JobQueueComponent.status`` in control reads the metrics, and the job listing (``job_json``) shows the result.
     """
 
     metrics: Mapping[str, JsonValue] = field(default_factory=dict)
@@ -280,11 +285,14 @@ def check_tag(value: Mapping[str, JsonValue], tag: str) -> None:
 class JobCheckPayload(Message):
     """A training check that asks the component whether it can train a job (``TrainingComponent.check_job``).
 
-    Values and JSON keys: ``check`` (string) is ``"job"``; ``job_id`` (string) is the non-empty ID of the job, also
-    in the item's ID ``job:<job ID>``; ``job`` (object) is the job's ``JobPayload``, whose ``request`` control
-    leaves null.
+    JSON keys:
 
-    Purpose: ``JobQueueComponent.submit`` asks it before it adds the job; ``TrainingCheckWorker`` answers it.
+    - ``check`` (string): always ``"job"``.
+    - ``job_id`` (string): the non-empty ID of the job, also in the item's ID ``job:<job ID>``.
+    - ``job`` (object, a ``JobPayload``): the job, whose ``request`` control leaves null.
+
+    Purpose: control asks it in ``JobQueueComponent.submit`` before it adds the job; the training service's
+    ``TrainingCheckWorker`` answers it.
     """
 
     #: The value of the JSON key ``check``.
@@ -317,11 +325,13 @@ class ArtifactCheckPayload(Message):
     """A training check that asks the component whether it can read an artifact of a remote store
     (``TrainingComponent.check_remote_artifact``).
 
-    Values and JSON keys: ``check`` (string) is ``"artifact"``; ``names`` (object) holds the names of the artifact
-    as the import gave them.
+    JSON keys:
 
-    Purpose: ``JobQueueComponent.check_remote_artifact`` asks it and waits for the answer; ``TrainingCheckWorker``
-    answers it.
+    - ``check`` (string): always ``"artifact"``.
+    - ``names`` (object): the names of the artifact as the import gave them.
+
+    Purpose: control asks it in ``JobQueueComponent.check_remote_artifact`` and waits for the answer; the training
+    service's ``TrainingCheckWorker`` answers it.
     """
 
     #: The value of the JSON key ``check``.
@@ -343,13 +353,15 @@ class ArtifactCheckPayload(Message):
 
 @dataclass(frozen=True)
 class ArchiveCheckPayload(Message):
-    """A training check that asks the training service to move aside what its component keeps for the deleted
-    scenario of the item (``TrainingComponent.archive_scenario``).
+    """A training check that asks the training service to move aside what its component keeps for the deleted scenario
+    of the item (``TrainingComponent.archive_scenario``).
 
-    Values and JSON keys: ``check`` (string) is ``"archive"``; there is no other key.
+    JSON keys:
 
-    Purpose: ``JobQueueComponent.archive_scenario`` asks it when control deletes a scenario; ``TrainingCheckWorker``
-    runs it. Control's cleanup reads only the item's state, not its result.
+    - ``check`` (string): always ``"archive"``. There is no other key.
+
+    Purpose: control asks it in ``JobQueueComponent.archive_scenario`` when it deletes a scenario; the training
+    service's ``TrainingCheckWorker`` runs it. Control's cleanup reads only the item's state, not its result.
     """
 
     #: The value of the JSON key ``check``.
@@ -372,12 +384,18 @@ TrainingCheck = JobCheckPayload | ArtifactCheckPayload | ArchiveCheckPayload
 class CheckPayload(Message):
     """The payload of a ``training_checks`` item: one question that control asks the training service.
 
-    Values: ``check`` is a ``JobCheckPayload``, an ``ArtifactCheckPayload`` or an ``ArchiveCheckPayload``, and the
-    JSON is the JSON of ``check``. Its key ``check`` (string) names the type: ``"job"``, ``"artifact"`` or
-    ``"archive"``; the other keys depend on it. ``from_json`` reads the key ``check`` and parses the object as that
-    type; it raises ``MessageError`` for another ``check``.
+    The JSON is the JSON of one ``JobCheckPayload``, ``ArtifactCheckPayload`` or ``ArchiveCheckPayload``. Its key
+    ``check`` names which; an object with another ``check`` does not parse.
 
-    Purpose: ``JobQueueComponent`` adds the checks; ``TrainingCheckWorker`` answers them.
+    JSON keys:
+
+    - ``check`` (string): ``"job"``, ``"artifact"`` or ``"archive"``.
+    - ``job_id`` (string): only when ``check`` is ``"job"``; see ``JobCheckPayload``.
+    - ``job`` (object, a ``JobPayload``): only when ``check`` is ``"job"``; see ``JobCheckPayload``.
+    - ``names`` (object): only when ``check`` is ``"artifact"``; see ``ArtifactCheckPayload``.
+
+    Purpose: control adds the checks in ``JobQueueComponent`` (``submit``, ``check_remote_artifact``,
+    ``archive_scenario``); the training service's ``TrainingCheckWorker`` answers them.
     """
 
     check: TrainingCheck
@@ -405,12 +423,13 @@ class CheckPayload(Message):
 class CheckResult(Message):
     """The result of a ``training_checks`` item: the component's answer.
 
-    Values and JSON keys: ``refusal`` (string or null) is the message of the ``ValueError`` with which the component
-    refused, or null when it accepted. An archive always answers null. A stored result without the key reads as
-    null.
+    JSON keys:
 
-    Purpose: ``TrainingCheckWorker`` stores it; ``JobQueueComponent`` reads it and raises ``ValueError`` with the
-    refusal.
+    - ``refusal`` (string or null): the message of the ``ValueError`` with which the component refused; null when it
+      accepted. An archive always answers null. Missing reads as null.
+
+    Purpose: the training service's ``TrainingCheckWorker`` stores it; control's ``JobQueueComponent`` reads it and
+    raises ``ValueError`` with the refusal.
     """
 
     refusal: str | None

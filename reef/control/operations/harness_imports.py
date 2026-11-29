@@ -44,20 +44,22 @@ BASE_ARTIFACT_ERROR = "artifact_id must be a non-empty string"
 
 @dataclass(frozen=True)
 class HarnessSyncRequest(Message):
-    """A sync of a person's harness files: the body of ``POST /reef/harness/import``, and the payload of a
-    ``harness_sync`` item.
+    """The payload of a ``harness_sync`` item: a sync of a person's harness files, the body of
+    ``POST /reef/harness/import`` as the client sent it.
 
-    Fields:
-        files (object of strings): each file's path under the adapter's render roots, mapped to the file's text.
-        base_artifact_id (non-empty string, optional): the harness artifact that the client installed. Control
-            refuses a sync without it once it found the scenario.
-        extra (object): the other keys of the body, as the client sent them, and ``base_artifact_id`` when the
-            client sent it as null (the field is then None). No code reads them, but the item keeps them, because
-            the hash in the item's ID covers the whole body.
+    The item keeps every key of the body, because the hash in the item's ID covers the whole body.
 
-    ``to_json`` gives the body as the client sent it. Purpose: the harness routes parse the body with
-    ``from_json``; ``QueuedImports`` stores ``to_json()``, and ``HarnessSyncWorker`` and ``DirectImports`` commit it
-    with ``harness_import``.
+    JSON keys:
+
+    - ``files`` (object): each file's path under the adapter's render roots, mapped to the file's text (a string).
+    - ``base_artifact_id`` (string or null): the non-empty ID of the harness artifact that the client installed. Left
+      out when null, except that a null that the client sent stays. Control refuses a sync without it once it found
+      the scenario.
+    - ``<other key>`` (any JSON type): another key of the body, as the client sent it. It is written but not read.
+
+    Purpose: the harness service's routes parse the body (``from_json``) and its ``QueuedImports`` stores it;
+    control's ``HarnessSyncWorker`` reads it and commits it with ``harness_import``. Control's own app
+    (``DirectImports``) commits the body without the queue.
     """
 
     files: dict[str, str]
@@ -96,15 +98,17 @@ class HarnessSyncRequest(Message):
 
 @dataclass(frozen=True)
 class ImportRefusal(Message):
-    """Why control refused a harness sync: ``{"kind", "message"}``.
+    """Why control refused a harness sync: the ``refused`` object of a ``HarnessSyncResult``.
 
-    Fields:
-        kind (string): ``conflict`` (the active tree and the files both changed one file; HTTP 409),
-            ``not_found`` (no such scenario, harness component or artifact; 404) or ``invalid`` (the files or the
-            scenario refuse the sync; 400).
-        message (string): the error, for the person.
+    JSON keys:
 
-    Purpose: ``HarnessSyncWorker`` stores it in a ``HarnessSyncResult``; ``import_answer`` raises its error.
+    - ``kind`` (string): ``"conflict"`` (the active tree and the files both changed one file; HTTP 409),
+      ``"not_found"`` (no such scenario, harness component or artifact; 404) or ``"invalid"`` (the files or the
+      scenario refuse the sync; 400).
+    - ``message`` (string): the error, for the person.
+
+    Purpose: control's ``HarnessSyncWorker`` stores it in a ``HarnessSyncResult``; the harness service's
+    ``import_answer`` reads it and raises its error.
     """
 
     kind: RefusalKind
@@ -127,14 +131,16 @@ class ImportRefusal(Message):
 
 @dataclass(frozen=True)
 class HarnessSyncResult(Message):
-    """The result of a ``harness_sync`` item: ``{"answer": ...}`` or ``{"refused": ...}``.
+    """The result of a ``harness_sync`` item: control's answer to the sync, or why it refused the sync.
 
-    Fields:
-        answer (object): when control committed the sync, its answer (``HarnessImportAnswer``).
-        refused (object): when control refused the sync, why (``ImportRefusal``).
+    Exactly one of ``answer`` and ``refused`` is present. A reader that finds ``refused`` not null ignores ``answer``.
 
-    The result holds one of the two keys; ``outcome`` is its message. Purpose: ``HarnessSyncWorker`` stores it;
-    ``import_answer`` reads it.
+    JSON keys:
+
+    - ``answer`` (object, a ``HarnessImportAnswer``): present when control committed the sync; the answer of the sync.
+    - ``refused`` (object, an ``ImportRefusal``): present when control refused the sync; why it refused.
+
+    Purpose: control's ``HarnessSyncWorker`` stores it; the harness service's ``import_answer`` reads it.
     """
 
     outcome: HarnessImportAnswer | ImportRefusal

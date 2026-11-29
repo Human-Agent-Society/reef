@@ -13,12 +13,10 @@ Without ``--write``, the script fails when the page is stale.
 from __future__ import annotations
 
 import argparse
-import dataclasses
+import inspect
 import re
 import sys
-import types
 from pathlib import Path
-from typing import Any, Union, get_args, get_origin, get_type_hints
 
 from reef.api.contracts import QUEUES, SERVICES, ServiceContract
 from reef.core.messages import EmptyMessage, Message
@@ -28,76 +26,47 @@ ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "docs" / "reference" / "services.rst"
 COMMAND = "python .github/scripts/check_service_reference.py --write"
 
-#: A field line of a message docstring: ``- ``name``: text`` or ``name``: text.
-FIELD_LINE = re.compile(r"^\s*(?:[-*]\s+)?``(?P<name>\w+)``\s*(?:\([^)]*\))?\s*[:—-]\s*(?P<text>.+)$")
-
-TYPE_NAMES = {
-    "str": "string",
-    "int": "integer",
-    "float": "number",
-    "bool": "boolean",
-    "NoneType": "null",
-    "dict": "object",
-    "Mapping": "object",
-    "list": "list",
-    "tuple": "list",
-}
+#: A key line of the ``JSON keys:`` block of a message docstring: ``- ``key`` (type): text``.
+KEY_LINE = re.compile(r"^- ``(?P<key>[^`]+)`` \((?P<type>.+?)\): (?P<text>.+)$")
 
 
-def type_name(annotation: Any) -> str:
-    """A short JSON-minded name of a field's type, such as ``string or null`` or ``list of string``."""
-    origin = get_origin(annotation)
-    if origin in (Union, types.UnionType):
-        return " or ".join(type_name(argument) for argument in get_args(annotation))
-    if origin in (list, tuple) or getattr(origin, "__name__", "") in ("Sequence",):
-        arguments = [argument for argument in get_args(annotation) if argument is not Ellipsis]
-        return f"list of {type_name(arguments[0])}" if arguments else "list"
-    if origin is not None:
-        return TYPE_NAMES.get(getattr(origin, "__name__", ""), "object")
-    name = getattr(annotation, "__name__", str(annotation))
-    if isinstance(annotation, type) and issubclass(annotation, Message):
-        return "object"
-    return TYPE_NAMES.get(name, "object" if isinstance(annotation, type) else name)
+def json_keys(message: type[Message]) -> list[tuple[str, str, str]]:
+    """The (key, type, text) of each item of the ``JSON keys:`` block of the message's docstring.
 
-
-def field_texts(message: type[Message]) -> dict[str, str]:
-    """The text of each field that the message's docstring describes, by field name."""
-    texts = {}
-    for line in (message.__doc__ or "").splitlines():
-        match = FIELD_LINE.match(line)
+    An item's text continues on the following lines that are indented more than its ``-``.
+    """
+    lines = inspect.cleandoc(message.__doc__ or "").splitlines()
+    if "JSON keys:" not in lines:
+        return []
+    keys: list[tuple[str, str, str]] = []
+    for line in lines[lines.index("JSON keys:") + 1 :]:
+        match = KEY_LINE.match(line)
         if match:
-            texts.setdefault(match["name"], match["text"].strip())
-    return texts
+            keys.append((match["key"], match["type"], match["text"].strip()))
+        elif line.startswith("  ") and keys:
+            key, kind, text = keys[-1]
+            keys[-1] = (key, kind, f"{text} {line.strip()}")
+        elif line.strip() and keys:
+            break
+    return keys
 
 
 def message_rows(message: type[Message]) -> list[str]:
-    """The rows of a message's fields, or one line that says the object is empty."""
-    if message is EmptyMessage or not dataclasses.is_dataclass(message):
-        return ["   An empty object, ``{}``."]
-    hints = get_type_hints(message)
-    texts = field_texts(message)
-    rows = []
-    for item in dataclasses.fields(message):
-        text = texts.get(item.name, "")
-        rows.append(f"   ``{item.name}`` : {type_name(hints[item.name])}\n       {text}".rstrip())
-    return rows or ["   An empty object, ``{}``."]
-
-
-def first_paragraph(message: type[Message]) -> str:
-    """The first paragraph of a message's docstring, on one line."""
-    return " ".join((message.__doc__ or "").strip().split("\n\n")[0].split())
+    """The rows of a message's JSON keys, for a ``config`` container."""
+    return [f"   ``{key}`` : {kind}\n       {text}" for key, kind, text in json_keys(message)]
 
 
 def kind_section(kind: AnyWorkKind) -> list[str]:
-    """The text of one kind of item: its summary and its messages."""
-    lines = [f"``{kind.kind}``", "   " + kind.summary, ""]
+    """The subsection of one kind of item: its summary and the keys of its messages."""
+    title = f"``{kind.kind}`` items"
+    lines = [title, "^" * len(title), "", kind.summary, ""]
     for label, message in (("Payload", kind.payload), ("Result", kind.result), ("Progress entry", kind.progress)):
         if label == "Progress entry" and message is EmptyMessage:
             continue
-        lines.append(f"   **{label}** (``{message.__name__}``)")
-        lines.append("")
-        lines.append(".. container:: config")
-        lines.append("")
+        if message is EmptyMessage:
+            lines += [f"**{label}**: an empty object, ``{{}}``.", ""]
+            continue
+        lines += [f"**{label}**", "", ".. container:: config", ""]
         lines.extend(message_rows(message))
         lines.append("")
     return lines
@@ -186,17 +155,16 @@ def render() -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def missing_texts() -> list[str]:
-    """The message fields that no docstring line describes, as ``Message.field``."""
-    missing = []
-    for queue in QUEUES:
-        for kind in queue.kinds:
-            for message in (kind.payload, kind.result, kind.progress):
-                if message is EmptyMessage or not dataclasses.is_dataclass(message):
-                    continue
-                texts = field_texts(message)
-                missing.extend(f"{message.__name__}.{item.name}" for item in dataclasses.fields(message) if item.name not in texts)
-    return sorted(set(missing))
+def undocumented() -> list[str]:
+    """The message types of ``QUEUES`` whose docstring has no ``JSON keys:`` block with at least one key."""
+    messages = {
+        message
+        for queue in QUEUES
+        for kind in queue.kinds
+        for message in (kind.payload, kind.result, kind.progress)
+        if message is not EmptyMessage
+    }
+    return sorted(f"{message.__module__}.{message.__name__}" for message in messages if not json_keys(message))
 
 
 def main() -> int:
@@ -208,9 +176,9 @@ def main() -> int:
     elif not PAGE.exists() or PAGE.read_text(encoding="utf-8") != page:
         print(f"{PAGE.relative_to(ROOT)} is stale; run: {COMMAND}", file=sys.stderr)
         return 1
-    missing = missing_texts()
+    missing = undocumented()
     for name in missing:
-        print(f"no docstring line describes the field {name}", file=sys.stderr)
+        print(f"{name} has no 'JSON keys:' block in its docstring", file=sys.stderr)
     return 1 if missing else 0
 
 

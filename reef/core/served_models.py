@@ -126,18 +126,18 @@ class ServedBesideArtifact:
 
 @dataclass(frozen=True)
 class ScheduledStop(Message):
-    """A served artifact that inference stops serving at a time, and the payload of a ``stop_serving`` work item.
+    """The payload of a ``stop_serving`` item: a served artifact that inference stops serving from a time on.
 
-    Values: ``served`` is a ``ServedArtifact``; ``stop_after`` is a finite time in seconds since the epoch.
+    JSON keys:
 
-    Purpose: a route update adds one when it replaces or removes a ``served_models`` value that no row names any more, so
-    that requests that already read the old value end before it stops (``stop_delay_seconds``). Inference reads the
-    due ones, asks the runtime at ``served.url`` to stop serving the value when no row names it, and deletes them.
+    - ``served`` (object, a ``ServedArtifact``): the served artifact to stop, with exactly the keys ``artifact_id``,
+      ``url`` and ``model_name`` (non-empty strings).
+    - ``stop_after`` (number): the finite time in seconds since the epoch from which the stop is due.
 
-    JSON fields:
-
-    - ``served`` (object): the served artifact to stop, with ``artifact_id``, ``url`` and ``model_name`` (strings).
-    - ``stop_after`` (number): the time in seconds since the epoch from which the stop is due.
+    Purpose: a route update (``ServedModelsWriter``) schedules one when it replaces or removes a ``served_models``
+    value that no row names any more, so that requests that already read the old value end first
+    (``stop_delay_seconds``); inference's ``ServingWorker`` adds an item for each due stop (``due_stops``), reads it,
+    and asks the runtime at ``served.url`` to stop serving the value when no row names it, then deletes the stop.
     """
 
     served: ServedArtifact

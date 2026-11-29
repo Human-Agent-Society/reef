@@ -84,13 +84,14 @@ BACKGROUND_POLL_METADATA_KEY = "background_poll_seconds"
 class RecordSelection(Message):
     """The payload of a ``record_selection`` item: the trainer whose new records to make samples of.
 
-    Values: the JSON object of two keys:
+    JSON keys:
 
-    - ``scenario`` (string): the item's scenario. Readers use ``WorkItem.scenario``; the key stays so that the
-      stored JSON does not change.
-    - ``component`` (string): the component of the trainer; not empty.
+    - ``scenario`` (string): the non-empty name of the item's scenario. It is written but not read: readers use the
+      item's scenario, and the key stays so that the stored JSON does not change.
+    - ``component`` (string): the non-empty name of the trainer's component.
 
-    Purpose: ``request_selection`` stores it; the samples worker and control's readers of the queue parse it.
+    Purpose: control and the samples service store it in ``request_selection``; the samples service's
+    ``SamplesWorker`` and control's sample processing pages (``reef.control.operations.sample_processing``) read it.
     """
 
     scenario: str
@@ -110,16 +111,18 @@ class RecordSelection(Message):
 
 @dataclass(frozen=True)
 class SelectionProgress(Message):
-    """The counts so far of one attempt of a selection, in the item's ``metadata["progress"]``.
+    """The counts so far of one attempt of a selection: the object in a ``record_selection`` item's
+    ``metadata["progress"]``.
 
-    Values: the JSON object of four keys:
+    JSON keys:
 
     - ``attempt`` (integer): the attempt that wrote the counts, from 1.
     - ``records_read`` (integer): the records that the attempt read so far, from 0.
     - ``samples_created`` (integer): the samples that the attempt stored so far, from 0.
     - ``at`` (number): when the attempt wrote the counts, in seconds since the epoch.
 
-    Purpose: ``ItemSelection.progress`` writes it; ``running_progress`` reads it for the sample processing pages.
+    Purpose: the samples service writes it in ``ItemSelection.progress``; control's ``running_progress`` reads it for
+    the sample processing pages.
     """
 
     attempt: int
@@ -248,25 +251,29 @@ def running_progress(item: WorkItem) -> SelectionProgress | None:
 
 @dataclass(frozen=True)
 class ProducedSamples(Message):
-    """What one record selection did: the result of a ``record_selection`` item.
+    """The result of a ``record_selection`` item: what one record selection did.
 
-    Values: ``changed`` is whether it gave the trainer something new to build a job from: a new stored sample or a
-    new training request; ``background`` is whether background work of the stages still runs, so the samples
-    service looks again later. ``due_in_seconds`` is a non-negative finite number: the seconds until a set that waits
-    for time alone is due, such as a trajectory at the end of its idle time. None means that no set waits for time.
+    Every stored result has ``changed`` and ``background``. A result of an older release can lack the other four
+    keys, and a missing key reads as null. The counts describe this completed attempt only, not earlier failed
+    attempts.
 
-    Counts describe this completed attempt only, not earlier failed attempts. None means unavailable.
-    ``records_read`` counts replayed records, including ignored records; ``samples_created`` counts new inserts.
-    ``record_sequences`` is the first and last data sequence of the scenario's own records that the attempt read, or
-    None when it read none of them.
+    JSON keys:
 
-    The JSON holds the six fields: ``changed`` and ``background`` (booleans), ``records_read`` and
-    ``samples_created`` (integers or null), ``due_in_seconds`` (number or null) and ``record_sequences`` (a list of
-    two integers, or null). Every stored result has ``changed`` and ``background``. A result of an older release can
-    lack the other four keys; a missing key reads as null.
+    - ``changed`` (boolean): whether the selection gave the trainer something new to build a job from: a new stored
+      sample or a new training request. It is true when ``samples_created`` is more than 0.
+    - ``background`` (boolean): whether background work of the stages still runs, so that the samples service looks
+      again later.
+    - ``records_read`` (integer or null): the records that the attempt replayed, ignored records included, from 0;
+      null when unavailable.
+    - ``samples_created`` (integer or null): the samples that the attempt inserted, from 0; null when unavailable.
+    - ``due_in_seconds`` (number or null): the seconds, finite and from 0, until a set that waits for time alone is
+      due, such as a trajectory at the end of its idle time; null when no set waits for time.
+    - ``record_sequences`` (list of integer or null): ``[first, last]``, the first and last data sequence of the
+      scenario's own records that the attempt read, with ``1 <= first <= last``; null when it read none of them.
 
-    Purpose: ``SampleProducers.produce`` returns it; the samples worker writes it as the selection's result, and
-    control wakes the trainer's worker only when ``changed`` is true.
+    Purpose: the samples service makes it in ``SampleProducers.produce`` and its ``SamplesWorker`` stores it; control's
+    ``StoreChangesWatcher`` wakes the trainer's worker only when ``changed`` is true, and the sample processing pages
+    show it.
     """
 
     changed: bool
