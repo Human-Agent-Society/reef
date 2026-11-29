@@ -113,6 +113,8 @@ On the list, ``summary=true`` gives each evaluation without its large parts:
 ``policy_evaluation`` keeps only ``harness``. ``tasks_digest`` is the SHA-256 of the
 compact JSON of ``[task_names, collection name, collection benchmarks, collection average]``
 with sorted keys. Evaluations with the same digest ran the same tasks with the same averaging.
+``start_id`` is the ``start_id`` of the request that started the evaluation, or null. A client
+uses it to find the evaluation of a start whose answer it does not have yet.
 
 ``score_levels=true`` adds ``full`` (≥1), ``part`` (0 < score < 1), ``zero`` (≤0),
 ``failed`` and ``pending`` counts. Shared tasks count in every containing benchmark.
@@ -139,6 +141,8 @@ Given-back attempts increase ``stopped_attempt_count`` but do not consume the at
 
 Rate-limited calls retry up to five attempts in the same sandbox, honoring
 ``Retry-After``, within 60 seconds and the inference timeout.
+Calls that the provider answers with 502, 503 or 504, or whose answer ends
+before its first byte, retry up to four attempts under the same limits.
 Final rate/payment refusals leave null scores. Auxiliary title calls cannot
 mask main-loop refusals; a refused trailing auxiliary call fails only an errored trial.
 HTTP 5xx failures invalidate an attempt when the last call fails or failed calls
