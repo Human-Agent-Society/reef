@@ -1,6 +1,6 @@
 """Tinker and Spindle full-parameter deployment definitions and runtime factories; no SDK import at discovery.
 
-Tinker trains in the HTTP service's process: ``TinkerTrainingComponent`` runs
+Tinker trains in the Reef server's process: ``TinkerTrainingComponent`` runs
 each job. Serving is the deployment's ``inference`` section
 (``reef.api.serving``). By default Tinker samples too
 (``inference.serving: trainer``, ``reef.inference.tinker``). Reef's engines can
@@ -89,7 +89,7 @@ class TinkerObjectivesFactory(TrainingComponentFactory):
 
 
 class TinkerDeployment(TinkerObjectivesDeployment):
-    """Train with Tinker in the HTTP service; serve through Tinker's sampler unless the inference section says otherwise."""
+    """Train with Tinker in the Reef server; serve through Tinker's sampler unless the inference section says otherwise."""
 
     component_type = "reef.train.tinker_backend.launch:component_factory"
     requires_local_model = False
@@ -181,7 +181,7 @@ def spindle_full_settings(options: Mapping[str, Any]) -> SpindleFullSettings:
 
 
 class SpindleFullDeployment(TinkerObjectivesDeployment):
-    """Train all the parameters on a Spindle deployment in the HTTP service; serve through Spindle's sampler.
+    """Train all the parameters on a Spindle deployment in the Reef server; serve through Spindle's sampler.
 
     The deployment's model is the base's repo (``training.options.base``), which the Spindle deployment's
     full-parameter engine names as its ``model``.

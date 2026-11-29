@@ -40,13 +40,17 @@ class DeploymentSettings:
 
     run_dir: str = field(
         default=".reef/run",
-        metadata=config_metadata("Service log directory.", path=("run_dir",), public_path=("reef", "run_dir")),
+        metadata=config_metadata(
+            "Log directory of the processes that reef serve starts.",
+            path=("run_dir",),
+            public_path=("reef", "run_dir"),
+        ),
     )
     ready_timeout: int = field(
         default=30,
         metadata=config_metadata(
             (
-                "Readiness deadline of the HTTP service in seconds; with Slime or Reef's serving "
+                "Readiness deadline of the Reef server in seconds; with Slime or Reef's serving "
                 "engines it is at least training.ready-timeout. When set, it is also the deadline of "
                 "a standalone local engine."
             ),

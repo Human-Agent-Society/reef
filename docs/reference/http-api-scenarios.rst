@@ -4,7 +4,7 @@ HTTP API: scenarios
 A scenario is one workload: its records, trainers, artifacts and settings. Every scenario uses the deployment's
 recipe, components and runtime, and its settings survive restarts. Create it before inference, or let a report or a
 record import create it (``reef.allow-implicit-scenario-creation``). ``reef.max-scenarios`` and
-``reef.max-loaded-scenarios`` limit scenarios (`Service settings <configuration-settings.rst#service>`__).
+``reef.max-loaded-scenarios`` limit scenarios (`Server settings <configuration-settings.rst#server>`__).
 
 ``POST /reef/scenarios``
 ------------------------

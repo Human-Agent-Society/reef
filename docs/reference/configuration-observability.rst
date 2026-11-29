@@ -7,7 +7,7 @@ Use underscores in this section. Find all keys in the `settings reference <confi
 Experiment tracking
 -------------------
 
-Install ``reef-infra[wandb]`` and provide W&B credentials to the service.
+Install ``reef-infra[wandb]`` and provide W&B credentials to the Reef server.
 
 .. code:: yaml
 

@@ -1,4 +1,4 @@
-"""Slime's deployment and runtime factory: the flags Slime receives and the training component the HTTP service builds."""
+"""Slime's deployment and runtime factory: the flags Slime receives and the training component the Reef server builds."""
 
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ def test_native_training_options_become_slime_flags_unread():
 
 def test_slime_trains_and_the_inference_section_serves_its_checkpoints_on_an_inference_component(tmp_path):
     config = deployment_config(tmp_path)
-    assert [service["name"] for service in config["services"]] == ["inference", "reef"]
+    assert [service["name"] for service in config["processes"]] == ["inference", "reef"]
     settings = settings_of(config)
     assert SlimeDeployment().http_environment(settings) == {}
     runtime = SlimeDeployment().component_config(settings, default_parameters=SAO, objectives=SAO_OBJECTIVES)
@@ -92,7 +92,7 @@ def test_slime_trains_and_the_inference_section_serves_its_checkpoints_on_an_inf
     assert (serving["type"], serving["engine"], serving["num_gpus"]) == ("remote_serving", "sglang", 2)
 
     none = deployment_config(tmp_path, inference={"backend": "none", "num-gpus": None})
-    assert [service["name"] for service in none["services"]] == ["reef"]
+    assert [service["name"] for service in none["processes"]] == ["reef"]
     assert serving_runtime_config(service_config_from_mapping(none), SlimeDeployment(), None)["type"] == "none"
 
 

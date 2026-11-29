@@ -931,7 +931,7 @@ def test_deployment_preserves_remote_model_and_discovers_without_sdk(tmp_path, m
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert not local_model_required(config)
     assert config["reef"]["model_path"] == MODEL
-    assert [service["name"] for service in config["services"]] == ["reef"]
+    assert [service["name"] for service in config["processes"]] == ["reef"]
     assert not TinkerDeployment.requires_local_model
     result = subprocess.run(
         [
@@ -1004,7 +1004,7 @@ def test_bad_runtime_configuration_fails_without_api_key(tmp_path, options):
         component_factory.parse_config({"state_dir": str(tmp_path), **options}, {})
 
 
-# -- Through the dispatcher and the HTTP service
+# -- Through the dispatcher and the Reef server
 
 
 def test_tinker_serves_its_snapshots_with_the_training_options_as_cli_text_gives_them():

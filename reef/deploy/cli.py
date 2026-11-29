@@ -33,10 +33,10 @@ are not discovered by the launcher.
 
 ``reef serve -c <stack>.yaml`` assembles the configured components and starts
 their processes in dependency order. Each process's readiness probe must pass
-before its dependents start. After all services are up, Reef blocks until SIGTERM/SIGINT; a
+before its dependents start. After all processes are up, Reef blocks until SIGTERM/SIGINT; a
 watchdog thread detects unexpected exits and tears the stack down.
 
-The Reef HTTP child receives the effective configuration from the launcher.
+The Reef server process receives the effective configuration from the launcher.
 
 Config overrides:
   Public settings below share type conversion with YAML. Explicit CLI
@@ -243,7 +243,7 @@ def _apply_overrides(
 def build_serve_parser(
     *, service_arguments: bool = True, config: Mapping[str, Any] | None = None
 ) -> argparse.ArgumentParser:
-    """``reef serve``'s own arguments: the service child's parser plus the model flags.
+    """``reef serve``'s own arguments: the Reef server's parser plus the model flags.
 
     Only the launcher takes them."""
     parser = build_parser(service_arguments=service_arguments)
@@ -273,6 +273,6 @@ def build_serve_parser(
     parser.add_argument(
         "--print-config",
         action="store_true",
-        help="Print every resolved setting with its source and exit without downloading models or starting services.",
+        help="Print every resolved setting with its source and exit without downloading models or starting processes.",
     )
     return parser

@@ -1,4 +1,4 @@
-"""The HTTP service builds Slime's training component, then the runtime that serves its checkpoints."""
+"""The Reef server builds Slime's training component, then the runtime that serves its checkpoints."""
 
 from __future__ import annotations
 

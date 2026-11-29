@@ -11,7 +11,7 @@ import urllib.request
 
 import pytest
 
-from reef.deploy.execution import validate_services
+from reef.deploy.execution import validate_processes
 from reef.deploy.orchestrator import _Stack
 from reef.deploy.process import RayProcessWorker
 from reef.execution.executor import Executor, ExecutorFailedError, ExecutorLaunch, WorkerSpec
@@ -88,7 +88,7 @@ def test_ray_service_publishes_address_and_passes_it_to_local_consumer(tmp_path,
     port = _port()
     output = tmp_path / "seen-url"
     config = {
-        "services": [
+        "processes": [
             {
                 "name": "prm",
                 "executor": backend,
@@ -111,7 +111,7 @@ def test_ray_service_publishes_address_and_passes_it_to_local_consumer(tmp_path,
             },
         ]
     }
-    stack = _Stack(config, validate_services(config, "test.yaml"), tmp_path, 30, tmp_path / "input.yaml")
+    stack = _Stack(config, validate_processes(config, "test.yaml"), tmp_path, 30, tmp_path / "input.yaml")
     try:
         stack.start()
         assert isinstance(stack._executors["prm"], RayExecutor)

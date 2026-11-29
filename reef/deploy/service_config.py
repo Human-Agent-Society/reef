@@ -73,11 +73,11 @@ def parse_service_arguments(config: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def normalize_service_config(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate explicit public settings and pass the same values to children.
+    """Validate explicit public settings and pass the same values to the processes.
 
     Do not add defaults to the deployment mapping: recipes must still know
     which of their fields the operator supplied, and custom stacks may have
-    no Reef HTTP child at all.
+    no Reef server process at all.
     """
     values = parse_service_arguments(config)
     # Reject removed or invalid routing settings while loading, before any process starts.
@@ -94,7 +94,7 @@ def normalize_service_config(config: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
-    """Read HTTP service settings from a resolved deployment's ``reef`` section."""
+    """Read the Reef server settings from a resolved deployment's ``reef`` section."""
     values = parse_service_arguments(config)
     if not isinstance(values["recipe"], str) or not values["recipe"]:
         raise ValueError("config must declare a non-empty reef.recipe")

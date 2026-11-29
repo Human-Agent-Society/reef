@@ -303,7 +303,7 @@ def test_standalone_inference_capacity_is_one_engine(tmp_path, num_gpus, tp, val
             orchestrator.resolve_deployment_config(raw, None, tmp_path / "c")
         return
     config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "c")
-    command = config["services"][0]["command"]
+    command = config["processes"][0]["command"]
     assert command[command.index("--tp") + 1] == str(tp)
     assert config["reef"]["inference_num_gpus"] == num_gpus
 

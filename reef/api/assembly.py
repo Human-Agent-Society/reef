@@ -1,4 +1,4 @@
-"""Assemble the Reef HTTP service from settings: dispatcher, registry, app.
+"""Assemble the Reef server's app from settings: dispatcher, registry, app.
 
 This is the service's composition logic — a :class:`ServiceSettings` in, a
 running aiohttp application out. It knows nothing about the deployment config
@@ -753,7 +753,7 @@ def build_app(
     lifecycle: LifecycleSettings | None = None,
     components: frozenset[str] = frozenset(SERVICE_NAMES),
 ) -> web.Application:
-    """Build the complete HTTP service from settings: dispatcher, retention, retries, tokens and cleanup.
+    """Build the complete Reef server app from settings: dispatcher, retention, retries, tokens and cleanup.
 
     The app owns the dispatcher it builds and closes it on cleanup.
     ``inference_handler`` replaces the recipe runtime's handler for every

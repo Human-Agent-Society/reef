@@ -4,13 +4,13 @@ Quickstart: serve inference and report feedback
 You will
 --------
 
-Put a local Reef service in front of a hosted model, send one request and grade the answer.
+Put a local Reef server in front of a hosted model, send one request and grade the answer.
 At the end, Reef holds the exchange and your report on it.
 
 Before you start
 ----------------
 
-Reef `installed on a laptop <installation.rst#install-the-service-on-a-laptop>`__, and an OpenAI-compatible API key.
+Reef `installed on a laptop <installation.rst#install-reef-on-a-laptop>`__, and an OpenAI-compatible API key.
 
 Steps
 -----

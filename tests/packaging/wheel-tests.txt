@@ -86,7 +86,7 @@ tests/recipes/sdpo/test_sdpo_pipeline.py
 tests/recipes/tttd/test_tttd.py
 tests/samples/test_generator_designer.py
 tests/samples/test_generator_harbor.py
-tests/samples/test_generator_service.py
+tests/samples/test_generator_server.py
 tests/samples/test_record_sets.py
 tests/recipe/test_composite_recipe.py
 tests/recipe/test_generated_tasks.py
@@ -102,13 +102,13 @@ tests/deploy/test_generator_deploy.py
 tests/deploy/test_local_inference_startup.py
 tests/deploy/test_native_runtime_selection.py
 tests/deploy/test_orchestrator_overrides.py
-tests/deploy/test_parallel_service_startup.py
+tests/deploy/test_parallel_process_startup.py
+tests/deploy/test_process_executor_ray.py
+tests/deploy/test_process_executors.py
 tests/deploy/test_provider_startup.py
 tests/deploy/test_recipe_deployment.py
 tests/deploy/test_recipe_source_root.py
 tests/deploy/test_service_config_arguments.py
-tests/deploy/test_service_executor_ray.py
-tests/deploy/test_service_executors.py
 tests/deploy/test_startup_diagnostics.py
 tests/deploy/test_training_startup.py
 tests/deploy/test_worker_resource_config.py

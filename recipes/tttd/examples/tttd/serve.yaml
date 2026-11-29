@@ -126,7 +126,7 @@ storage:
   artifact-cache-dir: ${TTTD_STATE_DIR}/artifact-cache
   agent-record-dir: ${TTTD_STATE_DIR}/agent-record
 
-# Service processes launch locally; Slime's training workers and the engines run on Ray.
+# The processes reef serve starts launch locally; Slime's training workers and the engines run on Ray.
 execution:
   training: ray
   rollout: ray

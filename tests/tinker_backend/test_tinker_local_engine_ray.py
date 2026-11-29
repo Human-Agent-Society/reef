@@ -7,7 +7,7 @@ control actor and backend are those of a deployment. Only the serving executor
 is the CPU stand-in of ``tests.support.stub_engine``, which the deployment
 selects as its ``rollout`` executor. The test process is the control
 plane: it builds Tinker's training component and the serving runtime of its
-adapters as the HTTP service does and drives one
+adapters as the Reef server does and drives one
 TTTD step through the Dispatcher, then restarts. It sends generations through
 the runtime's request handler, as the inference service does, and checks which
 weights each published route reaches. The Tinker SDK and the
@@ -242,7 +242,7 @@ def inference_component(tmp_path):
 
 @contextmanager
 def control_plane(tmp_path, monkeypatch, url, repository):
-    """Build Tinker's component, its serving runtime and a Dispatcher over them, as the HTTP service does, and close both after.
+    """Build Tinker's component, its serving runtime and a Dispatcher over them, as the Reef server does, and close both after.
 
     ``repository`` is the artifact backend factory; a restart passes the same one, which holds the snapshots.
     """
@@ -285,7 +285,7 @@ def control_plane(tmp_path, monkeypatch, url, repository):
         },
     }
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
-    assert [service["name"] for service in config["services"]] == ["reef"]
+    assert [service["name"] for service in config["processes"]] == ["reef"]
     component, inference = connect_training_objects(
         service_config_from_mapping(config),
         model_path=MODEL,

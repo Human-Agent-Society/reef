@@ -66,7 +66,7 @@ class TrainingDeployment(ABC):
 
     @abstractmethod
     def prepare(self, config: dict[str, Any], settings: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
-        """Validate integration inputs and describe dependencies of the HTTP process.
+        """Validate integration inputs and describe the processes that the Reef server depends on.
 
         Bind derived component values in config, using existing process definitions
         for any children. Return an empty tuple for an in-process runtime.
@@ -91,11 +91,11 @@ class TrainingDeployment(ABC):
         """
 
     def http_environment(self, settings: Mapping[str, Any]) -> Mapping[str, str]:
-        """Variables the HTTP service process gets, where the training component runs.
+        """Variables the Reef server process gets, where the training component runs.
 
-        Values may name ``${endpoints.<service>}`` of a service that
+        Values may name ``${endpoints.<process>}`` of a process that
         :meth:`prepare` returned; ``reef serve`` resolves them before it starts
-        the HTTP service.
+        the Reef server.
         """
         return {}
 

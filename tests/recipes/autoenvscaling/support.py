@@ -1,6 +1,6 @@
 """Stand-ins for AutoEnvScaling's tests: sessions, a Designer, pi and Claude Code sandboxes, a Reef and a generator.
 
-The generator service itself is :class:`~tests.support.task_service_stubs.StandInGenerator`.
+The generator itself is :class:`~tests.support.task_service_stubs.StandInGenerator`.
 """
 
 from __future__ import annotations
@@ -339,7 +339,7 @@ def autoenvscaling(
     session_sources = load_sources(sources_file(tmp_path, source_count))
     return AutoEnvScalingGenerator(
         scenario="autoenvscaling",
-        service=service if service is not None else StandInGenerator(tmp_path / "tasks"),
+        generator_client=service if service is not None else StandInGenerator(tmp_path / "tasks"),
         designer=designer,
         sources=session_sources,
         state=state(tmp_path),
@@ -378,7 +378,7 @@ def run_tasks(generator: AutoEnvScalingGenerator, *training: tuple[float, ...]) 
         if not validation.is_valid:
             results.append(RejectedTask(item, "; ".join(validation.errors)))
             continue
-        asyncio.run(generator.service.write_task(item))
+        asyncio.run(generator.generator_client.write_task(item))
         results.append(RolledOutTask(item, rewards[len(results) % len(rewards)]))
     return tuple(results)
 
@@ -394,7 +394,7 @@ def cursor(tmp_path: Path) -> dict[str, int]:
 
 
 class ScriptedRollouts(StandInGenerator):
-    """A generator service whose rollouts take ``outcomes`` in turn: a reward, or None for a rollout that could not
+    """A generator whose rollouts take ``outcomes`` in turn: a reward, or None for a rollout that could not
     run (no reward, the error ``rollout_error``). With ``error``, each rollout request fails with it instead.
 
     Each request is recorded in ``rollout_requests``.

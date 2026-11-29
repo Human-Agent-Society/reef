@@ -12,7 +12,7 @@ Deployment
 ~~~~~~~~~~
 
 - **Hook:** ``TrainingDeployment``: ``prepare`` and ``component_config``. ``InProcessTrainingDeployment`` needs only ``component_type``.
-- **Called by:** ``reef serve``, before any service starts.
+- **Called by:** ``reef serve``, before it starts any process.
 - **Selected by:** ``training.backend``: a bundled name, a ``reef.training_backends`` entry point, or ``package.module:ClassName``.
 - **Contract:** `deployment.py <../../reef/train/deployment.py>`__.
 

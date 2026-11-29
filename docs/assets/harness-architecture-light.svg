@@ -16,7 +16,7 @@
 <rect x="1082" y="84" width="250" height="252" rx="14" fill="#8a847d" fill-opacity="0.06" stroke="#8a847d" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="5 5"/>
 <text x="1096" y="108" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="500" fill="#8a847d" text-anchor="start" letter-spacing="1.4000000000000001">OUTSIDE</text>
 <rect x="40" y="406" width="1292" height="678" rx="14" fill="#2f62c4" fill-opacity="0.06" stroke="#2f62c4" stroke-opacity="0.45" stroke-width="1"/>
-<text x="56" y="430" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="500" fill="#2f62c4" text-anchor="start" letter-spacing="1.4000000000000001">REEF SERVICE</text>
+<text x="56" y="430" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="500" fill="#2f62c4" text-anchor="start" letter-spacing="1.4000000000000001">REEF SERVER</text>
 <rect x="48" y="706" width="1276" height="260" rx="14" fill="#2f62c4" fill-opacity="0.11" stroke="#2f62c4" stroke-opacity="0.45" stroke-width="1"/>
 <text x="72" y="782" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="500" fill="#2f62c4" text-anchor="start" letter-spacing="1.4000000000000001">ONE TRAINING STEP</text>
 <rect x="56" y="124" width="220" height="76" rx="9" fill="#ffffff" stroke="#c2620a" stroke-width="1.4"/><text x="74" y="157" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="600" fill="#1c1917" text-anchor="start">Agent command</text><text x="74" y="181" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="500" fill="#6b645d" text-anchor="start">runs reef-client</text>

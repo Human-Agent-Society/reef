@@ -4,7 +4,7 @@
 scenario resolution. ``preview`` asks the router which target an automatic request selects. The other modules
 manage the Semantic Router of a managed deployment:
 
-    settings: Validated settings of the router, and the settings of the REEF service that its controller reads.
+    settings: Validated settings of the router, and the settings of the Reef server that its controller reads.
     renderer: The router configuration and Compose file of one generation.
     registry: Per-user deployment ownership and its lock.
     containers / command_runner: Docker Compose commands, events and bounded CLI processes.

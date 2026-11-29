@@ -11,7 +11,7 @@ Reference code: [spade-rl/spade](https://github.com/spade-rl/spade). The recipe 
 
 The served model's weights, on tasks that the served model writes. Each round of the built-in generated-task recipe
 is one SPADE generation: the Designer writes `count` tasks through the
-[generator service](../../../docs/reference/configuration-generated-tasks.rst), and Harbor's oracle and nop agents
+[generator](../../../docs/reference/configuration-generated-tasks.rst), and Harbor's oracle and nop agents
 check each one. The recipe trains the policy on the rollouts of the train tasks, with their verifier rewards, and the
 objective that the deployment names. Then the generator plays each task with its hint and reports each proposal's
 regret, the hint reward minus the plain reward (0 for a refused proposal), against the Designer's call. The next
@@ -34,7 +34,7 @@ Known limitations:
 
 - A Reef checkout with the Tinker extra: `uv pip install -e '.[tinker]' -e ./third_party/reef-client`.
 - A Tinker account with access to `Qwen/Qwen3-8B`, and its key in `TINKER_API_KEY`.
-- Docker and the `harbor` command line on the host of the generator service and on the training host. The tasks root
+- Docker and the `harbor` command line on the host of the generator and on the training host. The tasks root
   must be under a path that Docker shares with the host (on macOS, under the home directory).
 - A Tinker objective of your own for `recipe.config.job_parameters.objective`. The example names the placeholder
   `my_methods.objectives:MyObjective`; replace it.
@@ -65,7 +65,7 @@ Designer may read, then `validate`.
 
 The generator's keys, in `pipeline.record2sample.config.generator.config`:
 
-- `generator_url` (required): the generator service, `${endpoints.generator}`.
+- `generator_url` (required): the generator, `${endpoints.generator}`.
 - `count` (8): the Designer's proposals in each generation.
 - `skills` (none): the skills that the proposals cycle through.
 - `difficulty` (`medium`): `easy`, `medium` or `hard`, the difficulty that the Designer aims for.
@@ -93,7 +93,7 @@ spade/
   generator.py           SpadeTaskGenerator: the Designer's generations, the hint plays and the regret reports
   generation.py          the experience section of the prompt, and the records of one generation
   examples/tinker/
-    serve.yaml           a Tinker deployment with the generator service and the generated-task recipe
+    serve.yaml           a Tinker deployment with the generator and the generated-task recipe
 ```
 
 The tests are in [`tests/recipes/spade/`](../../../tests/recipes/spade/).

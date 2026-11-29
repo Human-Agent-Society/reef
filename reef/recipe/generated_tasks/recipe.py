@@ -17,7 +17,7 @@ class GeneratedTaskRecipe(WeightTrainingRecipe):
     The recipe binds the report contract and names no objective. Its stages are
     ``GeneratedTaskSamples`` and ``GeneratedTaskJobData``; the deployment's
     ``pipeline`` section gives their config: the rounds, their pace, the source
-    sessions, the task generator, and the generator service in
+    sessions, the task generator, and the generator in
     ``record2sample``, and the tasks of one job in ``sample2job``. Without
     ``rounds``, no round runs, and the recipe trains only the train tasks that
     earlier generations saved. Each job is a task job: the

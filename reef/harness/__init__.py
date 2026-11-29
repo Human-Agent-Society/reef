@@ -38,7 +38,7 @@ The map, one subpackage per job:
 
 This package depends on core values, runtime and artifact contracts, and
 sandbox execution, never on training, recipes, scenario coordination, or the
-HTTP service. The evolution loop is ``reef.train.harness_backend``; versioning
+Reef server. The evolution loop is ``reef.train.harness_backend``; versioning
 (staging, publishing, the commit history, recovery and activation) is Reef's
 artifact stack (``reef.artifact``, ``reef.control.scenario``).
 """

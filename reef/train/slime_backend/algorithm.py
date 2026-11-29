@@ -35,7 +35,7 @@ implementations — override only what your algorithm needs):
     6. **train step**  — ``train``: critic→actor orchestration in the training
        component; ``rollout_metrics`` for telemetry.
 
-Stages 1-4 and 6 run in the training component's process (the HTTP service).
+Stages 1-4 and 6 run in the training component's process (the Reef server).
 Stage 5 runs in Megatron workers that only receive a serialized ``args``
 Namespace. The component stamps
 ``args.loss_family``; the worker calls ``loss_families.resolve_objective_paths`` during
