@@ -347,13 +347,22 @@ function writeFlow(generatorState: RstGeneratorState, node: RstDirective, source
 // the key as a literal, with the default as an optional classifier
 // (``key`` : default). Each key gets an id, so rows are deep-linkable without
 // spending headings on them.
+// The row ids already written on each page. A key that repeats on one page, such as ``limit`` on two endpoints,
+// gets -2, -3 and so on, so that no two rows share an id and the first row keeps the plain one.
+const configIds = new WeakMap<RstGeneratorState, Map<string, number>>();
+
 function writeConfig(generatorState: RstGeneratorState, node: RstDirective, sourcePath: string) {
   const { items, fields } = containerParts(node, sourcePath);
   if (fields.length) throw new Error(`${sourcePath}: a config container takes no field`);
+  const used = configIds.get(generatorState) ?? new Map<string, number>();
+  configIds.set(generatorState, used);
   generatorState.writeLine('<div class="config-card">');
   for (const item of items) {
     const key = item.term.map((text) => text.textContent).join("");
-    const id = `cfg-${key.toLowerCase().replace(/[^a-z0-9_.-]+/g, "-")}`;
+    const base = `cfg-${key.toLowerCase().replace(/[^a-z0-9_.-]+/g, "-")}`;
+    const count = (used.get(base) ?? 0) + 1;
+    used.set(base, count);
+    const id = count === 1 ? base : `${base}-${count}`;
     generatorState.writeLine(
       `<div class="config-row" id="${escapeHtml(id)}"><code class="config-key">${escapeHtml(key)}</code>`,
     );
