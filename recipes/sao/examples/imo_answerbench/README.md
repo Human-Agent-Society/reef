@@ -10,8 +10,8 @@ recipe package (`recipes/sao/`). This directory holds the loop around it: three
 IMOAnswerBench problems as Harbor tasks, a Harbor agent that runs six scored
 rollouts per problem through Reef, and `run.py`, which runs the tasks in order.
 
-The [`sao` recipe page](../../../../docs/user-guide/recipes/sao.rst) documents
-the recipe's configuration and runtime metrics, and
+The [`sao` recipe README](../../README.md) documents
+the recipe's configuration, and
 [Evolve your model](../../../../docs/user-guide/evolve-your-model.rst) walks
 through the training stack this example starts. This README records the
 example's implementation details, its distance from the paper's protocol, and
@@ -174,7 +174,7 @@ loads the Hugging Face weights directly and writes the Megatron checkpoint
 that later starts load. Ray, Slime, Megatron, and SGLang take minutes to come
 up; `work/reef.log` has the service log if startup fails.
 
-The config omits `services`. Slime trains inside Reef's HTTP service, and
+The config omits `services`. Slime trains inside the Reef server, and
 `reef serve` starts a local inference component for the SGLang engine on the
 same Ray cluster. No manual wiring is needed. Serving records no tokens or
 log-probabilities: the training component renders each rollout with the

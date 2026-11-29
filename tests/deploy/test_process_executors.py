@@ -11,7 +11,7 @@ import pytest
 import yaml
 
 from reef.deploy.config_utils import DeployConfigError
-from reef.deploy.execution import service_executor_config, validate_services
+from reef.deploy.execution import process_executor_config, validate_processes
 from reef.deploy.orchestrator import _Stack
 from reef.deploy.process import ProcessWorker, RayProcessWorker
 from reef.execution.executor import ExecutorLaunch
@@ -51,7 +51,7 @@ def test_all_services_use_the_selected_executor_and_discover_endpoints(tmp_path)
         "executors": {"testing": {"backend": f"{__name__}:RecordingExecutor"}},
         "execution": {"services": "testing"},
         "reef": {"prm_url": "${endpoints.prm}"},
-        "services": [
+        "processes": [
             {
                 "name": "reef",
                 "command": [sys.executable, "-c", "import time; time.sleep(120)"],
@@ -60,7 +60,7 @@ def test_all_services_use_the_selected_executor_and_discover_endpoints(tmp_path)
             _server(port),
         ],
     }
-    stack = _Stack(config, validate_services(config, "test.yaml"), tmp_path, 20, tmp_path / "input.yaml")
+    stack = _Stack(config, validate_processes(config, "test.yaml"), tmp_path, 20, tmp_path / "input.yaml")
     try:
         stack.start()
         assert len(RecordingExecutor.created) == 2
@@ -84,12 +84,12 @@ def test_all_services_use_the_selected_executor_and_discover_endpoints(tmp_path)
 
 def test_startup_failure_rolls_back_healthy_dependencies(tmp_path):
     config = {
-        "services": [
+        "processes": [
             {"name": "prm", "command": [sys.executable, "-c", "import time; time.sleep(120)"]},
             {"name": "bad", "command": ["/no/such/reef-test-executable"], "depends_on": ["prm"]},
         ]
     }
-    stack = _Stack(config, validate_services(config, "test.yaml"), tmp_path, 5, tmp_path / "input.yaml")
+    stack = _Stack(config, validate_processes(config, "test.yaml"), tmp_path, 5, tmp_path / "input.yaml")
     with pytest.raises(FileNotFoundError):
         stack.start()
     info = json.loads((tmp_path / "prm.worker.json").read_text())
@@ -100,7 +100,7 @@ def test_startup_failure_rolls_back_healthy_dependencies(tmp_path):
 @pytest.mark.parametrize(
     "change, message",
     [
-        ({"name": "../escape"}, "invalid service name"),
+        ({"name": "../escape"}, "invalid process name"),
         ({"depends_on": ["missing"]}, "unknown dependency"),
         ({"executor": "missing"}, "unknown executor backend 'missing'"),
         ({"executor": "ray", "cuda": "0"}, "num_gpus"),
@@ -118,14 +118,14 @@ def test_startup_failure_rolls_back_healthy_dependencies(tmp_path):
 )
 def test_invalid_executor_and_placement_fail_before_launch(change, message):
     with pytest.raises(DeployConfigError, match=message):
-        validate_services({"services": [{"name": "worker", "command": "true", **change}]}, "test.yaml")
+        validate_processes({"processes": [{"name": "worker", "command": "true", **change}]}, "test.yaml")
 
 
 def test_service_dependency_cycles_are_rejected():
     with pytest.raises(DeployConfigError, match="cycle"):
-        validate_services(
+        validate_processes(
             {
-                "services": [
+                "processes": [
                     {"name": "a", "command": "true", "depends_on": ["b"]},
                     {"name": "b", "command": "true", "depends_on": ["a"]},
                 ]
@@ -137,7 +137,7 @@ def test_service_dependency_cycles_are_rejected():
 def test_ray_placement_is_carried_by_worker_options(tmp_path):
     config = {"executors": {"gpu": {"backend": "ray", "options": {"num_cpus": 2}}}}
     service = {"name": "prm", "command": "serve", "executor": "gpu", "resources": {"num_gpus": 2}}
-    selected = service_executor_config(config, service, tmp_path, 30, tmp_path / "config.yaml")
+    selected = process_executor_config(config, service, tmp_path, 30, tmp_path / "config.yaml")
     assert selected.workers[0].worker_cls is RayProcessWorker
     assert selected.options == {"num_cpus": 2}
     assert selected.workers[0].options == {"num_gpus": 2}

@@ -438,7 +438,7 @@ def test_service_connects_the_training_component_of_a_composite_weight_component
 @pytest.mark.unit
 def test_deployment_treats_a_composite_with_a_weight_component_as_training(tmp_path: Path, monkeypatch) -> None:
     from reef.deploy.deployment_config import selected_weight_training
-    from reef.deploy.execution import validate_services
+    from reef.deploy.execution import validate_processes
     from reef.deploy.orchestrator import resolve_deployment_config
 
     raw = {
@@ -451,7 +451,7 @@ def test_deployment_treats_a_composite_with_a_weight_component_as_training(tmp_p
     }
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert config["reef"]["training_backend"] == _LOCAL_TRAINING
-    assert [process["name"] for process in validate_services(config, "test")] == ["reef"]
+    assert [process["name"] for process in validate_processes(config, "test")] == ["reef"]
     assert config["reef"]["recipe"] == COMPOSITE
     from recipes.sao.recipe import SAORecipe
 

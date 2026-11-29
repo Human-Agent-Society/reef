@@ -102,7 +102,7 @@ INFERENCE_COMMANDS = {
 
 
 def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> dict[str, Any]:
-    """Resolve launch choices once, before model downloads or service creation."""
+    """Resolve launch choices once, before model downloads or process creation."""
     backend = settings.inference_backend or "sglang"
     definition = INFERENCE_COMMANDS.get(backend)
     if definition is None:
@@ -149,9 +149,9 @@ def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> dict
 
 
 def free_loopback_port(reserved: int) -> int:
-    """A free loopback port other than ``reserved``, the Reef HTTP service's port.
+    """A free loopback port other than ``reserved``, the Reef server's port.
 
-    The HTTP child and the process that listens on the port share one
+    The Reef server and the process that listens on the port share one
     resolved endpoint. The actual server bind remains authoritative if another
     process races it.
     """
@@ -165,8 +165,8 @@ def free_loopback_port(reserved: int) -> int:
     return port
 
 
-#: The service name of an inference component that ``reef serve`` starts on this host.
-INFERENCE_COMPONENT_SERVICE = "inference"
+#: The process name of an inference component that ``reef serve`` starts on this host.
+INFERENCE_COMPONENT_PROCESS = "inference"
 
 
 def local_inference_component(config: dict[str, Any], settings: ServiceSettings) -> dict[str, Any]:
@@ -175,7 +175,7 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
     The component (``python -m reef.inference.remote``) listens on a free
     loopback port and may start only ``inference.backend`` engines. Its two
     tokens are generated into this process's environment, unless set, so the
-    component and the HTTP service inherit them. It joins the Ray cluster of
+    component and the Reef server inherit them. It joins the Ray cluster of
     the deployment (``RAY_ADDRESS``, which ``reef serve`` sets when the
     training backend runs on Ray, or ``training.ray-address``), so its
     engines and the training workers reserve separate GPUs; otherwise it
@@ -199,12 +199,12 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
         "--port",
         str(port),
         "--work-dir",
-        str(Path(config.get("run_dir", ".reef/run")) / INFERENCE_COMPONENT_SERVICE),
+        str(Path(config.get("run_dir", ".reef/run")) / INFERENCE_COMPONENT_PROCESS),
     ]
     if settings.ray_address:
         command.extend(["--ray-address", settings.ray_address])
     return {
-        "name": INFERENCE_COMPONENT_SERVICE,
+        "name": INFERENCE_COMPONENT_PROCESS,
         "executor": "uni",
         "endpoint": remote.url,
         "command": command,
@@ -259,8 +259,8 @@ def command_line_config(environ: Mapping[str, str]) -> dict[str, Any]:
     return config
 
 
-def assemble_provider_services(config: dict[str, Any]) -> None:
-    """Validate typed inputs and add the owned HTTP process and readiness probe."""
+def assemble_provider_processes(config: dict[str, Any]) -> None:
+    """Validate typed inputs and add the Reef server process and its readiness probe."""
     unsupported = set(config.get("reef", {})) & _CONFIGURED_FIELDS
     # The pipeline and activation sections belong to any recipe; the recipe reads them.
     if unsupported or "training" in config:
@@ -271,14 +271,14 @@ def assemble_provider_services(config: dict[str, Any]) -> None:
     if config.get("reef", {}).get("runtime"):
         if not settings.host.strip() or not 1 <= settings.port <= 65535:
             raise DeployConfigError("invalid reef.host or reef.port")
-        config["services"] = [http_service(config, settings)]
+        config["processes"] = [reef_server_process(config, settings)]
         return
-    local_service = None
+    local_inference = None
     if settings.model_path:
         # Validate the public bind and timeout before checking GPU dependencies.
         if not 1 <= settings.port <= 65535 or settings.inference_timeout_s <= 0:
             raise DeployConfigError("local inference requires a valid --reef.port and positive --inference.timeout-s")
-        local_service = prepare_inference(config, settings)
+        local_inference = prepare_inference(config, settings)
         settings = service_config_from_mapping(config)
     elif (
         settings.inference_backend is not None
@@ -314,14 +314,14 @@ def assemble_provider_services(config: dict[str, Any]) -> None:
         raise DeployConfigError("--inference.upstream-api must be openai, responses, or anthropic")
     if settings.inference_timeout_s <= 0:
         raise DeployConfigError("--inference.timeout-s must be positive")
-    config["services"] = [http_service(config, settings)]
-    if local_service is not None:
-        config["services"][0]["depends_on"] = [local_service["name"]]
-        config["services"].insert(0, local_service)
+    config["processes"] = [reef_server_process(config, settings)]
+    if local_inference is not None:
+        config["processes"][0]["depends_on"] = [local_inference["name"]]
+        config["processes"].insert(0, local_inference)
 
 
-def local_service_url(settings: ServiceSettings) -> str:
-    """The Reef HTTP service's address on its own host: a wildcard bind is reached through loopback."""
+def local_server_url(settings: ServiceSettings) -> str:
+    """The Reef server's address on its own host: a wildcard bind is reached through loopback."""
     if settings.host == "0.0.0.0":
         host = "127.0.0.1"
     elif settings.host == "::":
@@ -332,10 +332,10 @@ def local_service_url(settings: ServiceSettings) -> str:
     return f"http://{host}:{settings.port}"
 
 
-def http_service(config: Mapping[str, Any], settings: ServiceSettings) -> dict[str, Any]:
-    """Build the standard local HTTP child and its readiness probe. Check authentication first."""
+def reef_server_process(config: Mapping[str, Any], settings: ServiceSettings) -> dict[str, Any]:
+    """Build the Reef server process and its readiness probe. Check authentication first."""
     require_authentication(settings)
-    endpoint = local_service_url(settings)
+    endpoint = local_server_url(settings)
     python = os.environ.get("REEF_PYTHON", sys.executable)
     return {
         "name": "reef",

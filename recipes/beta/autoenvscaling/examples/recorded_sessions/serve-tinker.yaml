@@ -4,7 +4,7 @@
 # Supply TINKER_API_KEY, E2B_API_KEY and REEF_AUTOENVSCALING_DESIGNER_TOKEN through the shell, never here.
 # REEF_AUTOENVSCALING_STATE_DIR is where this deployment keeps its state; REEF_AUTOENVSCALING_SOURCES_PATH lists the
 # recorded sessions; REEF_AUTOENVSCALING_DESIGNER_URL is the Reef that serves the agent's model and holds the sessions.
-# The generator service runs under the same interpreter as Reef.
+# The generator runs under the same interpreter as Reef.
 reef:
   host: 127.0.0.1
   port: 8900
@@ -16,7 +16,7 @@ inference:
   model-path: Qwen/Qwen3.5-9B
   # How long Reef's inference route waits for one reply; a reply may be 16384 tokens.
   timeout-s: 1800
-# The generator service: checks the agent's tasks and runs the calibration rollouts, with the harbor command line.
+# The generator: checks the agent's tasks and runs the calibration rollouts, with the harbor command line.
 generator:
   tasks-root: ${REEF_AUTOENVSCALING_STATE_DIR}/tasks
   # The checks and the calibration rollouts run in E2B, so the host needs no Docker.
@@ -77,7 +77,7 @@ recipe:
                   enable_thinking: false
 # The config of the generated-task recipe's two stages. Each config is the stage's own, keyed as the stage reads it.
 pipeline:
-  # The rounds: one generation of tasks each, run through the generator service.
+  # The rounds: one generation of tasks each, run through the generator.
   record2sample:
     config:
       # One generation fills one job (count 8, buffer_size 8), so each round follows one trained job.

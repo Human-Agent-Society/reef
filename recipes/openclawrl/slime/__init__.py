@@ -13,7 +13,6 @@ from typing import Any
 from reef.core.job_data import TrajectorySample
 from reef.core.trajectories import source_record_id, trajectory_reward
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.loss_families import register_loss_family
 from reef.train.slime_backend.objectives import SlimeObjective
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
 from reef.train.slime_backend.schedule import next_steps
@@ -132,7 +131,6 @@ def build_openclawrl_rollout_data(
     return data
 
 
-@register_loss_family
 class OpenclawrlAlgorithm(SlimeAlgorithm):
     loss_family = "openclawrl"
     loss_type = "custom_loss"

@@ -46,6 +46,7 @@ What a recipe adds to each service
 
 A recipe that evolves a harness has a method, a task scorer and a task collector
 in place of the job parameters and the objective. See `Harness recipes <#harness-recipes>`__.
+`Services <../reference/services.rst>`__ says what each service does and which work queues connect them.
 
 Use a recipe
 ------------
@@ -103,7 +104,7 @@ Use a recipe
 
       reef serve -c serve.yaml --print-config
 
-   The command imports the recipe class and prints each setting with its source. It starts no service.
+   The command imports the recipe class and prints each setting with its source. It starts no process.
    The services check the recipe's own settings when they start.
 
 Write a recipe
@@ -246,8 +247,9 @@ Training objective
   and the class attributes ``name``, ``loss_family``, ``supports_multiple_epochs`` and ``rollout_unit``.
 - **Called by:** the training service, once for each job, with all the data of the job.
   It calls ``prepare`` before it cuts the data into optimizer steps.
-- **Selected by:** the job parameter ``objective``: a registered name, or ``package.module:ClassName``.
-  A recipe package registers its objectives when it is imported (see `Package and ship <#package-and-ship>`__).
+- **Selected by:** the job parameter ``objective``. The training component resolves it in this order:
+  a name in the recipe's ``objectives``, a built-in name (``sft``; on Slime also ``slime_dataset``),
+  then a ``package.module:ClassName`` reference.
 - **Minimal recipe:** the built-in ``sft``: cross-entropy on the trained turns, with the same weight for each sample.
 - **Contract:** `SlimeObjective <../../reef/train/slime_backend/objectives.py>`__ and
   `TinkerObjective <../../reef/train/tinker_backend/objectives.py>`__.
@@ -263,6 +265,24 @@ An objective obeys these rules:
 - The training component renders trajectory samples with the model's chat template.
   Match the `serving template arguments <../reference/configuration-inference.rst#chat-template-arguments>`__.
   On Slime, the ``sft`` family needs ``training.options.loss-type: sft_loss``.
+
+A recipe class declares the objectives and loss families that it provides, for each backend
+(``slime``, or ``tinker`` for Tinker and Spindle), by reference:
+
+.. code:: python
+
+   from reef.train.objectives import RecipeObjectives
+
+
+   class SDFTRecipe(WeightTrainingRecipe):
+       objectives: ClassVar[Mapping[str, RecipeObjectives]] = {
+           "slime": RecipeObjectives(
+               {"sdft": "recipes.sdft.slime:SdftObjective"}, {"sdft": "recipes.sdft.slime:SdftAlgorithm"}
+           ),
+       }
+
+The backend imports a referenced module when a job first uses its name.
+A recipe can name the classes of another recipe, as ``CoralRecipe`` names those of ``recipes.tttd``.
 
 Activation rule
 ~~~~~~~~~~~~~~~
@@ -340,7 +360,7 @@ A recipe is a package with this layout. Only ``README.md``, ``__init__.py`` and 
 
    recipes/<name>/
      README.md          what the recipe trains and how to run it (template: recipes/AGENTS.md)
-     __init__.py        exports the recipe class and registers its objectives
+     __init__.py        exports the recipe class
      recipe.py          the recipe class
      stages.py          the recipe's own stages
      report.py          the recipe's own report type
@@ -352,18 +372,6 @@ A recipe is a package with this layout. Only ``README.md``, ``__init__.py`` and 
 
 A harness recipe has ``method.py``, the ``Method``, in place of ``recipe.py``.
 A beta recipe is under ``recipes/beta/<name>/``.
-
-Register each objective by reference in ``__init__.py``, with the backend's ``register_objective``:
-
-.. code:: python
-
-   from reef.train.slime_backend.objectives import register_objective
-
-   register_objective("sdft", "recipes.sdft.slime:SdftObjective")
-
-The import of the recipe class imports the package, so each service has the names.
-The backend imports the referenced module when a job first names the objective.
-That module registers the loss family.
 
 Put the tests in ``tests/recipes/<name>/``. They run without a GPU:
 build the stages with ``recipe.stages().build(context)`` and push fake records, as

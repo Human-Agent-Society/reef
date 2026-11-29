@@ -31,6 +31,7 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers import serving
 from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ScenarioDeletedError
+from reef.core.messages import MessageError
 from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
 from reef.inference.checkpoint_slots import CheckpointSlotsRuntime
 from reef.inference.engine_clients import DeploymentEngineClients
@@ -48,6 +49,7 @@ from reef.recipe.base import Recipe
 from reef.recipe.composite import CompositeRecipe
 from reef.storage.coordination.served_models import (
     REDEPLOY,
+    REPLACED,
     SERVE_ARTIFACT_KIND,
     SERVING_KIND,
     SERVING_QUEUE,
@@ -551,6 +553,24 @@ def test_a_fresh_owner_opens_the_runtime_before_cleanup(startup, tmp_path):
 
 
 @pytest.mark.unit
+def test_a_stop_item_whose_stop_after_is_no_number_fails_before_it_stops_an_engine(startup):
+    # A stored true once equalled the due stop's 1.0: the worker stopped the engine and then failed the item.
+    control, worker, runtime, _ = startup
+    control.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    [served] = set(control.coordination.served_models.read_scenario("math").values())
+    control.delete_scenario("math")
+    routes = control.coordination.served_models
+    routes.schedule_stop(ScheduledStop(served, 1.0), control_lease_number=control.publisher.lease_number)
+    payload = {"served": served.to_json(), "stop_after": True}
+    item = worker.queue.append(NewWork(SERVING_QUEUE, "stop:bad", "serving", STOP_SERVING_KIND, payload))
+    with pytest.raises(MessageError, match="stop_after must be a finite number"):
+        worker.run_item(item, threading.Event())
+    assert runtime.stops == []
+
+
+@pytest.mark.unit
 def test_owner_lease_loss_stops_the_runtime_and_prevents_reacquisition(startup):
     control, worker, runtime, _ = startup
     # The owner renews its lease every third of it, so it sees the takeover within a second. A shorter lease can
@@ -886,7 +906,7 @@ def test_a_redeploy_stops_the_held_start_and_the_next_control_round_keeps_it(sto
     held.join(5)
     assert not held.is_alive()
     stopped = control.coordination.work_queue.read(SERVING_QUEUE, first.id)
-    assert (stopped.state, stopped.error) == ("failed", serving.REPLACED)
+    assert (stopped.state, stopped.error) == ("failed", REPLACED)
     # A control round compares the payloads without the redeploy number, so it keeps the redeploy request.
     control.publisher.run_once()
     assert routes.current_request("math").id == redeploy.id

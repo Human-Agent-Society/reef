@@ -137,8 +137,8 @@ class TinkerLoss(ABC):
     nonzero, and is empty otherwise. ``loss_fn_config`` goes with every
     ``forward_backward`` call; rows carry ``sampler_topk`` sampler log
     probabilities per response token when it is positive. ``loss_family`` is
-    the name that the family registers under (``register_loss_family``), or is
-    empty for a loss that is no family.
+    the name that an objective's ``loss_family`` gives (``resolve_loss_family``),
+    or is empty for a loss that is no family.
     """
 
     loss_family = ""

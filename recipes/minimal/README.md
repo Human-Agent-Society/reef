@@ -1,4 +1,4 @@
-# minimal
+# Minimal recipe
 
 The smallest complete weight recipe. Copy it to start a new recipe:
 [Use or write a recipe](../../docs/developer-guide/write-a-recipe.rst) explains it hook by hook.

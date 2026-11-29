@@ -25,6 +25,7 @@ from reef.recipe.sft import SFTJobData, SFTRecipe, SFTSamples, SFTSettings
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.store import NewItem
 from reef.train import PipelineContext
+from reef.train.objectives import NO_RECIPE_OBJECTIVES
 from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import DistillJobData
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
@@ -342,7 +343,7 @@ def test_sft_recipe_resolves_by_dotted_reference_and_builds_its_stages() -> None
     assert recipe.name == "sft"
     assert recipe.report_type is TeacherContextReport
     assert SFTRecipe.default_parameters() == {"trajectory": {"objective": "sft"}}
-    assert resolve_objective("sft").loss_family == "sft"
+    assert resolve_objective("sft", NO_RECIPE_OBJECTIVES).loss_family == "sft"
     assert SftObjective.rollout_unit == "sample"
     pipeline = recipe.stages().build(PipelineContext("science", TeacherContextReport))
     assert isinstance(pipeline.record2sample, SFTSamples)
@@ -378,7 +379,7 @@ def test_objective_trains_every_batch_without_advantages_and_allows_several_epoc
     assert signal.metrics == {"steps": 3, "samples": 1}
     SftObjective().validate_scheduling(StepScheduling(epochs=3))
     # Another recipe selects the objective for a job by its name.
-    assert isinstance(resolve_objective("sft"), SftObjective)
+    assert isinstance(resolve_objective("sft", NO_RECIPE_OBJECTIVES), SftObjective)
 
 
 @pytest.mark.unit
@@ -389,12 +390,13 @@ def test_slime_payload_trains_the_target_tokens_without_log_probs(tokenizer: Tur
         {},
         StepScheduling(),
         step_size=1,
+        objectives=NO_RECIPE_OBJECTIVES,
     ).payload
 
     assert payload is not None
     assert payload["loss"] == "sft"
     assert "advantages" not in payload
-    data = to_slime_rollout_data(payload)
+    data = to_slime_rollout_data(payload, NO_RECIPE_OBJECTIVES)
     target_length = len("100 C") + 1
     assert data["response_lengths"] == [target_length]
     assert data["loss_masks"] == [[1] * target_length]

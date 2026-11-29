@@ -10,7 +10,7 @@ import pytest
 from tests.support.samples import sample_store
 
 from reef.core.errors import ScenarioDeletedError
-from reef.storage.data.queue import DATA_SYNC_KIND, DATA_SYNC_QUEUE
+from reef.storage.data.queue import DATA_SYNC_KIND, DATA_SYNC_KIND_CONTRACT, DATA_SYNC_QUEUE, DataSyncRequest
 from reef.storage.data.store import NewItem
 from reef.storage.data.sync import data_sync_key, request_data_sync
 from reef.storage.data.tasks import LocalTaskFileStore
@@ -73,16 +73,30 @@ def test_an_archive_releases_the_items_and_the_name_is_not_opened_again(stores):
         opened.open("math")
 
 
-def test_one_queued_sync_covers_each_request_of_its_scenario():
+def test_one_queued_sync_covers_each_request_of_its_scenario_and_owner():
     with closing(SQLiteCoordinationDatabase(None)) as database:
         queue = SQLWorkQueue(database)
         first = request_data_sync(queue, "acme", "math")
         assert request_data_sync(queue, "acme", "math").id == first.id
         other = request_data_sync(queue, "acme", "code")
-        assert other.id != first.id and other.serial_key == data_sync_key("code") != data_sync_key("math")
-        assert (first.queue, first.kind, first.scenario, dict(first.payload)) == (
+        assert other.id != first.id
+        assert other.serial_key == data_sync_key("code", "acme") != data_sync_key("math", "acme")
+        assert (first.queue, first.kind, first.scenario, dict(first.payload), first.serial_key) == (
             DATA_SYNC_QUEUE,
             DATA_SYNC_KIND,
             "math",
             {"owner": "acme"},
+            "data_sync:math/acme",
         )
+
+
+def test_a_sync_request_of_a_second_owner_gets_its_own_item():
+    # Before the owner was part of the serial key, the second request got the first owner's queued item, so the
+    # sync ran with the first owner.
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database)
+        first = request_data_sync(queue, "acme", "math")
+        second = request_data_sync(queue, "beta", "math")
+        assert second.id != first.id
+        assert DATA_SYNC_KIND_CONTRACT.payload_of(second) == DataSyncRequest("beta")
+        assert request_data_sync(queue, "beta", "math").id == second.id

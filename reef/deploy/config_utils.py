@@ -3,7 +3,7 @@
 ``reef serve`` configs are YAML with two interpolation passes: ``${VAR}``
 against the process environment at load time (with ``REEF_PYTHON`` defaulting
 to the current interpreter and ``${VAR:?}`` requiring a non-empty value), and
-``${dotted.path}`` against the config itself when a service command or setting
+``${dotted.path}`` against the config itself when a process command or setting
 is materialized.
 """
 
@@ -142,10 +142,10 @@ def recipe_source_root(config: Mapping[str, Any], config_path: str | Path) -> Pa
     the source checkout, next to the ``serve.yaml`` that selects it. Walk up
     from the config file to the nearest directory holding that top-level
     package and return it, so ``reef serve`` can put it on the import path
-    of every service instead of each launcher exporting ``PYTHONPATH`` by
+    of every process instead of each launcher exporting ``PYTHONPATH`` by
     hand. ``None`` when the recipe is a bare name (core or preset) or when no
     ancestor of the config holds the package; the import then fails in the
-    service exactly as it does today.
+    process exactly as it does today.
     """
     reference = config_value(config, "reef", "recipe")
     if not isinstance(reference, str) or ":" not in reference:

@@ -159,7 +159,7 @@ def test_startup_stop_joins_slow_create_before_cleanup_and_second_signal_is_forc
             released.set()
 
     class RoutingOnlyStack(orchestrator._Stack):
-        """The real stack with its routing controller but no native services."""
+        """The real stack with its routing controller but no processes."""
 
         def __init__(
             self,

@@ -160,7 +160,7 @@ def test_in_manual_mode_a_client_chooses_the_generated_tasks_that_train(tmp_path
         "artifact_id": "r-1",
         "samples": [stage_item_id("tasks", "generated-tasks/harbor-00000-001")],
     }
-    p.queue_requests([TrainingRequest.from_dict(payload, request_id="train-1")])
+    p.queue_requests([TrainingRequest.from_json(payload, request_id="train-1")])
     assert p.ready(BATCH_SIZE) and handed_out_names(p) == ["harbor-00000-001"]
     assert train_job(p) == ["harbor-00000-001"]
     assert set(rollout_results(p.record2sample.task_store)) == {"harbor-00000-001"}
@@ -536,7 +536,7 @@ class FailingGenerator(ScriptedGenerator):
 
     async def generate(self, request: TaskGenerationRequest) -> tuple[HarborTask, ...]:
         self.requests.append(request)
-        raise RuntimeError("the generator service is down")
+        raise RuntimeError("the generator is down")
 
 
 def test_a_generator_that_always_fails_stops_at_the_round_limit(tmp_path: Path) -> None:
@@ -748,7 +748,7 @@ def test_a_processor_configuration_that_cannot_train_is_refused(config: dict[str
         processor(**config)
 
 
-def test_rounds_need_a_description_the_generator_service_and_task_storage() -> None:
+def test_rounds_need_a_description_the_generator_and_task_storage() -> None:
     def built(**config: object) -> GeneratedTaskSamples:
         context = PipelineContext("tasks")
         sample_settings, _ = stage_settings({"rounds": 1, **config})

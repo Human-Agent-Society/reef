@@ -1,19 +1,22 @@
 Install Reef on a laptop or GPU server
 ======================================
 
-The Reef service requires Python 3.12 or newer and Git LFS.
+Install Reef on a laptop, build the GPU image to train weights, or install only the client.
 
-Laptop, no GPU
---------------
+Before you start
+----------------
 
-For inference through a hosted model or harness evolution, install the release.
+You need Python 3.12 or newer. The Reef server also needs Git LFS for its default artifact repository.
+
+Install Reef on a laptop
+------------------------
 
 .. code:: bash
 
    git lfs install
    pip install reef-infra
 
-To use the bundled recipes and tutorials, install from a checkout instead.
+For the bundled recipes and tutorials, install a checkout:
 
 .. code:: bash
 
@@ -21,28 +24,30 @@ To use the bundled recipes and tutorials, install from a checkout instead.
    cd reef
    pip install -e .
 
-GPU image, for weight training
-------------------------------
+To check it, run ``reef serve --help``.
 
-For local Slime training, build the supported image from the checkout root.
+Build the GPU image for weight training
+---------------------------------------
+
+The image holds Slime and SGLang. From the checkout root:
 
 .. code:: bash
 
    docker build -f docker/Dockerfile.reef -t reef .
 
-See the `GPU setup <../../docker/README.md>`__ for prerequisites and startup.
-The `development guide <../contributing/development.rst#setup>`__ covers reinstalling from source inside the container.
+To check it, run ``docker image ls reef``. To start it, see the `GPU setup <../../docker/README.md>`__; to reinstall
+from source inside it, the `development guide <../contributing/development.rst#setup>`__.
 
-Client only
------------
-
-To connect to an existing deployment, install the client in your agent's environment.
+Install the client only
+-----------------------
 
 .. code:: bash
 
    pip install reef-client
 
-Run your first request
-----------------------
+To check it, run ``reef-client harness --help``.
 
-Follow the `inference and feedback quickstart <quickstart.rst>`__.
+Related
+-------
+
+`Quickstart <quickstart.rst>`__.

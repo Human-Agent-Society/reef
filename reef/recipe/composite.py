@@ -9,7 +9,7 @@ start keeps each component's seed under that component's directory
 (``reef.control.scenario.live_objects.default_start``), and its trainers are
 the components' trainers, run as independent workers that meet at the
 scenario's commit boundary (``reef.control.scenario.factory.read_trainer_specs``; see
-``docs/advanced_topics/state-model.rst``).
+``docs/concepts/state-model.rst``).
 
 Configured by a dotted ``implementation`` whose config carries a
 ``components`` object. Each component has the shape of a file's ``recipe``

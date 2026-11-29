@@ -11,12 +11,16 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from reef.train.objectives import RecipeObjectives
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
 from reef.train.slime_backend.loss_families import UnknownLossFamilyError, resolve_loss_family
 
 
-def to_slime_rollout_data(payload: Mapping[str, Any]) -> dict:
-    """Validate and convert Reef rows into Slime's external rollout payload."""
+def to_slime_rollout_data(payload: Mapping[str, Any], objectives: RecipeObjectives) -> dict:
+    """Validate and convert Reef rows into Slime's external rollout payload.
+
+    The payload's ``loss`` resolves through ``objectives``, the recipe's declaration, first.
+    """
     if not isinstance(payload, Mapping):
         raise ValueError("Reef training payload must be an object")
 
@@ -30,8 +34,7 @@ def to_slime_rollout_data(payload: Mapping[str, Any]) -> dict:
     if not isinstance(loss, str):
         raise ValueError(f"unsupported Reef training loss: {loss!r}")
     try:
-        # Registered names and dotted "package.module:SPEC" references alike.
-        spec = resolve_loss_family(loss)
+        spec = resolve_loss_family(loss, objectives)
     except UnknownLossFamilyError as exc:
         raise ValueError(f"unsupported Reef training loss: {loss!r} ({exc})") from exc
 

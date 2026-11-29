@@ -21,7 +21,7 @@ look AI-written (natural prose, no bold, no lists) but still show every step
 of a correct solution. It never states this preference, so the agent has to
 learn it from the reactions.
 
-The [`openclawrl` recipe page](../../../../docs/user-guide/recipes/openclawrl.rst)
+The [`openclawrl` recipe README](../../README.md)
 documents the recipe's configuration. This README records the stream's
 implementation details and the learning curve of a completed run.
 

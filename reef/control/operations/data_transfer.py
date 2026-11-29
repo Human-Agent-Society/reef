@@ -35,26 +35,33 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from reef.artifact.sources import ArtifactSources
 from reef.control.operations.data import (
-    KINDS,
     MAX_ITEMS_PER_CREATE,
     DataAccess,
     create_task_directories,
     create_trajectory_items,
     jsonl_trajectories,
 )
-from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem
-from reef.storage.data.queue import DATA_EXPORT_KIND, DATA_IMPORT_KIND, DATA_QUEUE
+from reef.storage.coordination.work_queue import JsonValue, WorkItem
+from reef.storage.data.queue import (
+    DATA_EXPORT_KIND,
+    DATA_EXPORT_KIND_CONTRACT,
+    DATA_IMPORT_KIND,
+    DATA_IMPORT_KIND_CONTRACT,
+    DATA_QUEUE,
+    DataExportRequest,
+    DataImportRequest,
+    ExportResult,
+    ItemCount,
+)
 from reef.storage.data.store import MAX_QUERY_LIMIT, ItemNotFoundError, StoredItem, check_owner
 
 #: The transfer kinds by the route segment that names them.
 TRANSFER_KINDS = {"imports": DATA_IMPORT_KIND, "exports": DATA_EXPORT_KIND}
-#: The item kinds that an import creates.
-IMPORT_ITEM_KINDS = ("task", "trajectory")
 #: The files of trajectories that an import reads at the root of its URI: JSON Lines, and gzip JSON Lines.
 TRAJECTORY_FILE_SUFFIXES = (".jsonl", ".jsonl.gz")
 #: An import ends a transaction at ``MAX_ITEMS_PER_CREATE`` items, or at the line that brings its lines to this
@@ -62,68 +69,69 @@ TRAJECTORY_FILE_SUFFIXES = (".jsonl", ".jsonl.gz")
 MAX_IMPORT_BATCH_CHARACTERS = 32 * 1024 * 1024
 
 
-def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str, Any]) -> dict[str, Any]:
+def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     """Check the request ``body`` of an import or an export of ``owner`` and queue it; return its status.
 
-    An import body is ``{uri, metadata}``, whose ``metadata.kind`` is one of ``IMPORT_ITEM_KINDS``. An export body
-    is ``{uri}`` with either ``ids``, 1 to ``MAX_QUERY_LIMIT`` item IDs, or the query fields ``kind`` and
-    ``scenario``. Raise ``ValueError`` for another body.
+    An import body is ``{uri, metadata}`` (``DataImportRequest``); an export body is ``{uri}`` with either ``ids``
+    or the query fields ``kind`` and ``scenario`` (``DataExportRequest``). Raise ``ValueError`` for another owner
+    name or body.
     """
     check_owner(owner)
     kind = TRANSFER_KINDS[segment]
-    uri = body.get("uri")
-    if not isinstance(uri, str) or "://" not in uri:
-        raise ValueError("a transfer names a uri such as s3://bucket/prefix or file:///path")
+    item_id = f"{kind}:{uuid.uuid4().hex}"
     if kind == DATA_IMPORT_KIND:
-        if body.keys() != {"uri", "metadata"} or not isinstance(body["metadata"], Mapping):
-            raise ValueError("an import holds only 'uri' and 'metadata', an object")
-        if body["metadata"].get("kind") not in IMPORT_ITEM_KINDS:
-            raise ValueError(f"an import's metadata.kind is one of {', '.join(IMPORT_ITEM_KINDS)}")
+        work = DATA_IMPORT_KIND_CONTRACT.new_work(
+            DATA_QUEUE, item_id, owner, kind, DataImportRequest.of_body(owner, body)
+        )
     else:
-        if not body.keys() <= {"uri", "ids", "kind", "scenario"}:
-            raise ValueError("an export holds 'uri', and 'ids' or the query fields 'kind' and 'scenario'")
-        ids = body.get("ids")
-        if ids is not None and (
-            not isinstance(ids, list)
-            or not 1 <= len(ids) <= MAX_QUERY_LIMIT
-            or not all(isinstance(item_id, str) and item_id for item_id in ids)
-            or body.keys() & {"kind", "scenario"}
-        ):
-            raise ValueError(f"an export's ids are 1 to {MAX_QUERY_LIMIT} item IDs, without query fields")
-        if body.get("kind") is not None and body["kind"] not in KINDS:
-            raise ValueError(f"an export's kind is one of {', '.join(KINDS)}")
-    payload = cast(dict[str, JsonValue], {"owner": owner, **body})
-    item = data.queue.append(NewWork(DATA_QUEUE, f"{kind}:{uuid.uuid4().hex}", owner, kind, payload))
-    return transfer_json(item)
+        work = DATA_EXPORT_KIND_CONTRACT.new_work(
+            DATA_QUEUE, item_id, owner, kind, DataExportRequest.of_body(owner, body)
+        )
+    return transfer_json(data.queue.append(work))
 
 
-def transfer_status(data: DataAccess, owner: str, segment: str, transfer_id: str) -> dict[str, Any]:
+def transfer_status(data: DataAccess, owner: str, segment: str, transfer_id: str) -> dict[str, JsonValue]:
     """The status of the import or export ``transfer_id`` of ``owner``; ``ItemNotFoundError`` for another ID."""
     item = data.queue.read(DATA_QUEUE, transfer_id)
-    if item is None or item.kind != TRANSFER_KINDS[segment] or item.payload.get("owner") != owner:
+    if item is None or item.kind != TRANSFER_KINDS[segment] or transfer_request(item).owner != owner:
         raise ItemNotFoundError(f"{owner!r} has no {segment[:-1]} {transfer_id!r}")
     return transfer_json(item)
 
 
-def transfer_json(item: WorkItem) -> dict[str, Any]:
-    """A transfer as JSON: ``{id, kind, state, request, progress, result, error}``. ``progress`` is the last progress
-    entry of the item, or None when it has none."""
-    request = {key: value for key, value in item.payload.items() if key != "owner"}
+def transfer_request(item: WorkItem) -> DataImportRequest | DataExportRequest:
+    """The request of the import or export ``item``."""
+    if item.kind == DATA_IMPORT_KIND:
+        return DATA_IMPORT_KIND_CONTRACT.payload_of(item)
+    return DATA_EXPORT_KIND_CONTRACT.payload_of(item)
+
+
+def transfer_json(item: WorkItem) -> dict[str, JsonValue]:
+    """A transfer as JSON: ``{id, kind, state, request, progress, result, error}``. ``request`` is the request
+    body; ``progress`` is the last progress entry of the item, or None when it has none."""
+    result: ItemCount | ExportResult | None
+    if item.kind == DATA_IMPORT_KIND:
+        progress = DATA_IMPORT_KIND_CONTRACT.progress_of(item)
+        last: JsonValue = progress[-1].to_json() if progress else None
+        result = DATA_IMPORT_KIND_CONTRACT.result_of(item)
+    else:
+        # An export adds no progress entry.
+        last = None
+        result = DATA_EXPORT_KIND_CONTRACT.result_of(item)
     return {
         "id": item.id,
         "kind": item.kind,
         "state": item.state,
-        "request": request,
-        "progress": dict(item.progress[-1]) if item.progress else None,
-        "result": None if item.result is None else dict(item.result),
+        "request": transfer_request(item).body(),
+        "progress": last,
+        "result": None if result is None else result.to_json(),
         "error": item.error,
     }
 
 
 def run_import(
-    data: DataAccess, sources: ArtifactSources, payload: Mapping[str, Any], report_stored: Callable[[int], None]
-) -> dict[str, JsonValue]:
-    """Import the files at ``payload["uri"]`` as items of ``payload["owner"]``; return ``{items}``, the count.
+    data: DataAccess, sources: ArtifactSources, request: DataImportRequest, report_stored: Callable[[int], None]
+) -> ItemCount:
+    """Import the files at ``request.uri`` as items of ``request.owner``; return the count of items it stored.
 
     A trajectory import checks every line before it stores an item: it raises ``ValueError`` as
     ``trajectory_batches`` and stores nothing. Then it stores the items one transaction at a time, and calls
@@ -132,12 +140,12 @@ def run_import(
     the items of the earlier transactions. The batches are the same in each run over the same files, and storing an
     item again with the same content changes nothing, so a run again stores only what an earlier run did not.
     """
-    owner, uri, metadata = payload["owner"], payload["uri"], payload["metadata"]
+    owner, uri, metadata = request.owner, request.uri, request.metadata
     with tempfile.TemporaryDirectory(prefix="reef-data-import-") as work:
         root = Path(work) / "files"
         root.mkdir()
         sources.open(uri).copy_into(root)
-        if metadata["kind"] == "task":
+        if request.kind == "task":
             directories = (
                 [root]
                 if (root / "task.toml").is_file()
@@ -152,7 +160,7 @@ def run_import(
                     raise ValueError(f"{uri} holds one task, and its path names no directory to name it after")
                 directories = [root.rename(Path(work) / name)]
             create_task_directories(data, owner, directories, metadata, wait=False)
-            return {"items": len(directories)}
+            return ItemCount(len(directories))
         files = sorted(path for path in root.iterdir() if path.name.endswith(TRAJECTORY_FILE_SUFFIXES))
         if not files:
             raise ValueError(f"{uri} holds no *.jsonl or *.jsonl.gz file of trajectories at its root")
@@ -163,7 +171,7 @@ def run_import(
             create_trajectory_items(data, owner, batch, metadata, wait=False)
             stored += len(batch)
             report_stored(stored)
-        return {"items": stored}
+        return ItemCount(stored)
 
 
 def trajectory_batches(files: Sequence[Path]) -> Iterator[list[tuple[str, Mapping[str, Any]]]]:
@@ -199,23 +207,21 @@ def trajectory_file_lines(path: Path) -> Iterator[str]:
         raise ValueError(f"{path.name} is not UTF-8 text or not complete gzip: {exc}") from exc
 
 
-def run_export(data: DataAccess, writers: ArchiveWriters, payload: Mapping[str, Any]) -> dict[str, JsonValue]:
-    """Write the items that ``payload`` selects to a tar.gz at ``payload["uri"]``; return ``{items, bytes}``."""
+def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportRequest) -> ExportResult:
+    """Write the items that ``request`` selects to a tar.gz at ``request.uri``; return what it wrote."""
     store = data.require_store()
-    owner = payload["owner"]
-    ids = payload.get("ids")
+    owner = request.owner
     items: list[StoredItem] = []
-    if ids is not None:
-        for item_id in ids:
+    if request.ids is not None:
+        for item_id in request.ids:
             item = store.read(owner, item_id)
             if item is None:
                 raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
             items.append(item)
     else:
         after = 0
-        kind = None if payload.get("kind") is None else KINDS[payload["kind"]]
         while page := store.query(
-            owner, kind=kind, scenario=payload.get("scenario"), after=after, limit=MAX_QUERY_LIMIT
+            owner, kind=request.kind, scenario=request.scenario, after=after, limit=MAX_QUERY_LIMIT
         ):
             items.extend(page)
             after = page[-1].sequence
@@ -238,8 +244,8 @@ def run_export(data: DataAccess, writers: ArchiveWriters, payload: Mapping[str, 
                 )
             add_bytes(tar, "manifest.jsonl", ("\n".join(lines) + "\n" if lines else "").encode())
         size = archive.stat().st_size
-        writers.write(payload["uri"], archive)
-    return {"items": len(items), "bytes": size}
+        writers.write(request.uri, archive)
+    return ExportResult(len(items), size)
 
 
 def item_archive(data: DataAccess, owner: str, item_id: str, directory: Path) -> tuple[Path, str]:
@@ -362,5 +368,6 @@ __all__ = [
     "trajectory_batches",
     "trajectory_file_lines",
     "transfer_json",
+    "transfer_request",
     "transfer_status",
 ]

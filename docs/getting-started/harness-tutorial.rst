@@ -1,88 +1,92 @@
 Tutorial: evolve your agent's harness
 =====================================
 
-Use feedback from a pi session to improve its rules. You need a
-`Reef checkout <installation.rst#laptop-no-gpu>`__, Node.js with npm,
-``jq`` and a model API key with tool-call support.
+You will
+--------
 
-Start Reef
-----------
+Run the coding agent pi through Reef, grade a session, and let Reef rewrite pi's ``rules.md`` from the grade.
+At the end, pi runs with the rules that Reef kept.
 
-From the repository root, set your model credentials and start the example:
+Before you start
+----------------
 
-.. code:: bash
+- A `Reef checkout <installation.rst#install-reef-on-a-laptop>`__, Node.js with npm, and ``jq``.
+- An API key for a model with tool-call support.
 
-   export REEF_UPSTREAM_URL=https://api.moonshot.ai   # without /v1
-   export REEF_UPSTREAM_MODEL=kimi-k2.6
-   export REEF_UPSTREAM_API_KEY=sk-...
-   reef serve -c tutorials/evolve-your-harness/configs/deployment.yaml
+Steps
+-----
 
-Check readiness with ``curl http://127.0.0.1:8901/healthz``.
-The expected response is ``{"ok": true}``.
+.. container:: steps
 
-Connect your machine
---------------------
+   #. **Start Reef.** From the repository root, run:
 
-Choose a scenario name. Clients that connect to the same scenario share its harness.
+      .. code:: bash
 
-.. code:: bash
+         export REEF_UPSTREAM_URL=https://api.moonshot.ai   # without /v1
+         export REEF_UPSTREAM_MODEL=kimi-k2.6
+         export REEF_UPSTREAM_API_KEY=sk-...
+         reef serve -c tutorials/evolve-your-harness/configs/deployment.yaml
 
-   export SCENARIO=my-agent
-   reef-client harness connect $SCENARIO --reef http://127.0.0.1:8901
+      When Reef is ready, ``curl http://127.0.0.1:8901/healthz`` answers ``{"ok": true}``.
 
-``connect`` installs pi if needed and configures its launcher. For authentication,
-set ``REEF_TOKEN`` or enter the token when prompted.
+   #. **Connect your machine.** Clients of one scenario share one harness.
 
-Open a new terminal and run ``pi``. Give it a task, then exit. The launcher sends model calls to Reef and syncs your file changes.
+      .. code:: bash
 
-Tell Reef how it went
----------------------
+         export SCENARIO=my-agent
+         reef-client harness connect $SCENARIO --reef http://127.0.0.1:8901
 
-Return to the terminal where you set ``SCENARIO``. Grade the session using its last inference receipt.
-Use 0 for failure or 1 for success. This example finds the latest receipt in the scenario.
-Run it immediately after your session, with no other clients active.
+      ``connect`` installs pi if it is missing and makes ``pi`` run through Reef.
+      For a token, it reads ``REEF_TOKEN`` or asks.
 
-.. code:: bash
+   #. **Run a session.** In a new terminal, run ``pi``, give it a task, then exit.
+      Reef records each model call. The client sends file changes back to Reef.
 
-   (
-     set -e
-     RECORDS="http://127.0.0.1:8901/reef/scenarios/$SCENARIO/records?request_type=inference&limit=100"
-     AFTER=0
-     while [ "$AFTER" != null ]; do
-       PAGE=$(curl -fsS "$RECORDS&after_sequence=$AFTER")
-       AFTER=$(jq '.next_after_sequence' <<< "$PAGE")
-     done
-     LAST=$(jq -er '.records[-1].agent_record_id' <<< "$PAGE")
-     curl -fsS -X POST http://127.0.0.1:8901/reef/report \
-       -H "x-reef-scenario: $SCENARIO" -H "Content-Type: application/json" \
-       -d "$(jq -n --arg id "$LAST" '{references: [$id], score: 0, feedback: "the test did not run"}')"
-   )
+   #. **Grade the session.** In the terminal with ``SCENARIO``, report 0 (failure) or 1 (success)
+      on the last recorded call. Run it right after the session, with no other client active.
 
-For an authenticated deployment, add
-``-H "Authorization: Bearer $REEF_TOKEN"`` to each ``curl`` command.
-An API client can read the receipt directly from ``x-reef-agent-record-id``.
+      .. code:: bash
 
-What Reef does next
--------------------
+         (
+           set -e
+           RECORDS="http://127.0.0.1:8901/reef/scenarios/$SCENARIO/records?request_type=inference&limit=100"
+           AFTER=0
+           while [ "$AFTER" != null ]; do
+             PAGE=$(curl -fsS "$RECORDS&after_sequence=$AFTER")
+             AFTER=$(jq '.next_after_sequence' <<< "$PAGE")
+           done
+           LAST=$(jq -er '.records[-1].agent_record_id' <<< "$PAGE")
+           curl -fsS -X POST http://127.0.0.1:8901/reef/report \
+             -H "x-reef-scenario: $SCENARIO" -H "Content-Type: application/json" \
+             -d "$(jq -n --arg id "$LAST" '{references: [$id], score: 0, feedback: "the test did not run"}')"
+         )
 
-A score below 1 prompts the method to revise ``rules.md``. Reef tests the revision against the current rules.
-It keeps the revision if it wins more comparisons than it loses. A score of 1 skips the revision.
+      With a token, add ``-H "Authorization: Bearer $REEF_TOKEN"`` to each ``curl``.
+      An API client reads the receipt from the ``x-reef-agent-record-id`` response header.
 
-Inspect the results:
+   #. **See what Reef did.** A score below 1 makes the method rewrite ``rules.md``. Reef runs the new and
+      the current rules on the evaluation tasks, and keeps the new rules if they win more task pairs than they lose.
+      A score of 1 changes nothing.
 
-.. code:: bash
+      .. code:: bash
 
-   curl -s -H "x-reef-scenario: $SCENARIO" http://127.0.0.1:8901/reef/harness/artifacts
+         curl -s -H "x-reef-scenario: $SCENARIO" http://127.0.0.1:8901/reef/harness/artifacts
 
-Each step has a page at ``/reef/harness/artifacts/<step>/page``.
-A code change, such as a pi extension, waits until you `activate it
-<../user-guide/evolve-your-harness.rst#activate-an-inactive-artifact>`__.
+      Each step has a page at ``/reef/harness/artifacts/<step>/page``. The next ``pi`` session uses the kept rules.
+      A code change, such as a pi extension, serves only after you
+      `activate it <../user-guide/evolve-your-harness.rst#activate-an-inactive-artifact>`__.
 
-When you and Reef change the same file
---------------------------------------
+   #. **Edit the rules yourself.** Edit ``~/.local/share/reef-client/harness/my-agent/plugin/rules.md``,
+      then run ``reef-client harness sync``. Sync merges edits to different lines. It refuses when you and Reef
+      changed the same lines, or the same code file: fix the file and sync again, or drop your edits with ``sync --discard``.
 
-Edit ``~/.local/share/reef-client/harness/my-agent/plugin/rules.md`` locally.
-Sync merges edits to different lines. Conflicting lines or concurrent code-file changes require manual resolution.
+What you built
+--------------
 
-Resolve the conflict and run ``reef-client harness sync``, or use ``--discard`` to discard local edits.
-Run ``reef-client harness disconnect`` to remove Reef's package.
+A pi install on a harness that Reef evolves from your grades. ``reef-client harness disconnect`` removes it.
+
+Next
+----
+
+- `Evolve your harness <../user-guide/evolve-your-harness.rst>`__: other agents, offline tasks and publication policies.
+- `How the loop works <../concepts/core-loop.rst>`__.

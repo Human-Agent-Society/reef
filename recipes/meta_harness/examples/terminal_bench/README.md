@@ -110,7 +110,7 @@ The proposer URL and key default to the target's; the target URL defaults to
 Runs time out after 9,000 seconds, including setup and verification.
 Model keys stay in temporary run configs, not published harnesses.
 Sandbox `egress_hosts` enables networking, not hostname filtering; see the
-[sandbox configuration](../../README.md#terminus-2-code-evolution).
+[sandbox configuration](#docker-or-a-remote-environment).
 
 ## Implementation
 

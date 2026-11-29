@@ -236,7 +236,7 @@ def test_cookbook_configs_launch_internal_service_from_reef_settings(
 
     monkeypatch.setenv("REEF_TOKEN", "test-token")
     config = load_deployment(config_path)
-    service = next(item for item in config["services"] if item["name"] == "reef")
+    service = next(item for item in config["processes"] if item["name"] == "reef")
     args = deploy.service_config_from_mapping(config)
 
     assert service["command"] == [sys.executable, "-m", "reef.deploy.service_process"]
@@ -444,7 +444,7 @@ def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured
     )
     backend = training_deployment_for("slime")
 
-    config = backend.component_config(dataclasses.asdict(settings), default_parameters={})
+    config = backend.component_config(dataclasses.asdict(settings), default_parameters={}, objectives={})
     assert (config["ray_address"], config["namespace"]) == ("ray-head:6379", "reef")
     assert config["settings"]["model_path"] == "/models/demo"
     serving = serving_runtime_config(settings, backend, ArtifactFormat("full"))
@@ -617,7 +617,7 @@ def test_stack_service_env_names_the_config_and_interpolates_service_values(tmp_
     config = {"reef": {"port": 8900}}
     stack = _Stack(config, [{"name": "ray-head"}], tmp_path / "stack", 60, tmp_path / "serve.yaml")
 
-    env = stack._service_env({"name": "ray-head", "env": {"RAY_ADDRESS": "127.0.0.1:${reef.port}"}})
+    env = stack._process_env({"name": "ray-head", "env": {"RAY_ADDRESS": "127.0.0.1:${reef.port}"}})
 
     assert env["RAY_ADDRESS"] == "127.0.0.1:8900"
     assert env["REEF_CONFIG"] == str(tmp_path / "serve.yaml")

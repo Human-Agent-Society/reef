@@ -22,7 +22,7 @@ from reef.train.component import TrainingJob
 from reef.train.slime_backend import rollout_group as rollout_group_module
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.harbor_rollouts import TASK_ROLLOUTS_FILE, TaskJobSource
-from reef.train.slime_backend.objectives import SlimeObjective, register_objective, unregister_objective
+from reef.train.slime_backend.objectives import SlimeObjective
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
 
 OBJECTIVE = "slime_dataset"
@@ -253,6 +253,16 @@ class ImportanceSamplingObjective(SlimeObjective):
         raise AssertionError("a checked job prepares nothing")
 
 
+class ElsewhereObjective(SlimeObjective):
+    """A method whose loss family only another backend trains."""
+
+    name = "elsewhere"
+    loss_family = "only-on-another-backend"
+
+    def prepare(self, data, state):
+        raise AssertionError("a refused job prepares nothing")
+
+
 @pytest.mark.unit
 def test_a_job_names_an_objective_whose_loss_family_slime_trains(tmp_path) -> None:
     stack = Stack(tmp_path)
@@ -268,29 +278,17 @@ def test_a_job_names_an_objective_whose_loss_family_slime_trains(tmp_path) -> No
                 scenario="s",
             )
         )
-
-        class Elsewhere(SlimeObjective):
-            name = "elsewhere"
-            loss_family = "only-on-another-backend"
-
-            def prepare(self, data, state):
-                raise AssertionError("a refused job prepares nothing")
-
-        register_objective(Elsewhere.name, Elsewhere())
-        try:
-            with pytest.raises(ValueError, match="no loss family 'only-on-another-backend'"):
-                stack.component.submit(
-                    TrainingJob(
-                        "j",
-                        "slime",
-                        stack.component.base_start,
-                        job_data_ref(batch_for(0)),
-                        parameters("elsewhere"),
-                        scenario="s",
-                    )
+        with pytest.raises(ValueError, match="no loss family 'only-on-another-backend'"):
+            stack.component.submit(
+                TrainingJob(
+                    "j",
+                    "slime",
+                    stack.component.base_start,
+                    job_data_ref(batch_for(0)),
+                    parameters(f"{__name__}:ElsewhereObjective"),
+                    scenario="s",
                 )
-        finally:
-            unregister_objective("elsewhere")
+            )
     finally:
         stack.component.close()
 

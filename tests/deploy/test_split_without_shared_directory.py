@@ -644,14 +644,10 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         synced = harness_import(
             control,
             "agent",
-            {
-                "base_artifact_id": manifest["artifact_id"],
-                "files": {
-                    path: text.replace("marker rules", "synced rules") for path, text in manifest["files"].items()
-                },
-            },
+            {path: text.replace("marker rules", "synced rules") for path, text in manifest["files"].items()},
+            manifest["artifact_id"],
         )
-        assert synced["changed"]
+        assert synced.changed
         checked("harness sync")
         given = tmp_path / "given"
         given.mkdir()

@@ -7,9 +7,19 @@
   its owner, after the data service wrote them.
 
 Each queue has one service that takes its items, so a worker of one service never waits behind the other's work.
+``DATA_CONTRACT`` and ``DATA_SYNC_CONTRACT`` give the messages of their items.
 """
 
 from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Self
+
+from reef.core.messages import EmptyMessage, Message, MessageError, read_int, read_text
+from reef.core.values import JsonValue
+from reef.storage.coordination.contracts import QueueContract, WorkKind
+from reef.storage.data.store import ITEM_KINDS, MAX_QUERY_LIMIT, ItemKind
 
 #: The queue of the data service.
 DATA_QUEUE = "data"
@@ -25,11 +35,348 @@ DATA_EXPORT_KIND = "data_export"
 #: The ``DATA_SYNC_QUEUE`` kind that syncs one scenario with the items of its owner.
 DATA_SYNC_KIND = "data_sync"
 
+#: The item kinds that an import creates.
+IMPORT_ITEM_KINDS = ("task", "trajectory")
+#: The keys of an export request that can be missing or null.
+EXPORT_OPTIONAL_KEYS = ("ids", "kind", "scenario")
+
+URI_ERROR = "a transfer names a uri such as s3://bucket/prefix or file:///path"
+IMPORT_KEYS_ERROR = "an import holds only 'uri' and 'metadata', an object"
+IMPORT_KIND_ERROR = f"an import's metadata.kind is one of {', '.join(IMPORT_ITEM_KINDS)}"
+EXPORT_KEYS_ERROR = "an export holds 'uri', and 'ids' or the query fields 'kind' and 'scenario'"
+EXPORT_IDS_ERROR = f"an export's ids are 1 to {MAX_QUERY_LIMIT} item IDs, without query fields"
+EXPORT_KIND_ERROR = f"an export's kind is one of {', '.join(ITEM_KINDS)}"
+EXPORT_SCENARIO_ERROR = "an export's scenario is a string or null"
+
+
+def transfer_uri(body: Mapping[str, JsonValue]) -> str:
+    """The ``uri`` of a transfer request ``body``: a string that holds ``://``; else ``MessageError``."""
+    uri = body.get("uri")
+    if not isinstance(uri, str) or "://" not in uri:
+        raise MessageError(URI_ERROR)
+    return uri
+
+
+def request_body(value: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    """The stored payload ``value`` of a transfer without its ``owner``: the request body that the client sent."""
+    return {key: item for key, item in value.items() if key != "owner"}
+
+
+@dataclass(frozen=True)
+class ItemCount(Message):
+    """A count of data items: the result of an ``artifact_copy`` or ``data_import`` item, or a progress entry of a
+    ``data_import`` item.
+
+    JSON keys:
+
+    - ``items`` (integer): the number of items, from 0: the artifact items that a copy stored, the items that an
+      import stored, or, in a progress entry of a trajectory import, the items stored so far.
+
+    Purpose: the data service's ``ArtifactCopy`` and ``DataImport`` store it; the transfer status route
+    (``transfer_json``) shows the result and the last progress entry of an import.
+    """
+
+    items: int
+
+    def __post_init__(self) -> None:
+        read_int({"items": self.items}, "items")
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {"items": self.items}
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        return cls(read_int(value, "items"))
+
+
+@dataclass(frozen=True)
+class DataImportRequest(Message):
+    """The payload of a ``data_import`` item: an import of the files at a URI as items of one owner.
+
+    The request body of ``POST /reef/namespaces/{owner}/data/imports`` is this object without ``owner``, and it holds
+    no other key.
+
+    JSON keys:
+
+    - ``owner`` (string): the non-empty name of the owner whose items the import stores; the item's scenario holds it
+      too. The data routes check it as an owner name.
+    - ``uri`` (string): where the files are, such as ``s3://bucket/prefix`` or ``file:///path``; it holds ``://``.
+    - ``metadata`` (object): the metadata of each item that the import stores. Its ``kind`` is ``"task"`` (each Harbor
+      task directory becomes a task item) or ``"trajectory"`` (each line of a JSON Lines file becomes a trajectory
+      item).
+
+    Purpose: the data service's routes make it in ``start_transfer`` (``of_body``); the data service's ``DataImport``
+    runs it, and the transfer status route (``transfer_json``) shows its body.
+    """
+
+    owner: str
+    uri: str
+    metadata: dict[str, JsonValue]
+
+    def __post_init__(self) -> None:
+        read_text({"owner": self.owner}, "owner")
+        if "://" not in self.uri:
+            raise MessageError(URI_ERROR)
+        if self.metadata.get("kind") not in IMPORT_ITEM_KINDS:
+            raise MessageError(IMPORT_KIND_ERROR)
+
+    @property
+    def kind(self) -> str:
+        """The kind of the items that the import stores: ``task`` or ``trajectory``."""
+        return str(self.metadata["kind"])
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {"owner": self.owner, "uri": self.uri, "metadata": dict(self.metadata)}
+
+    def body(self) -> dict[str, JsonValue]:
+        """The request body: ``to_json()`` without ``owner``."""
+        return request_body(self.to_json())
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        return cls.of_body(read_text(value, "owner"), request_body(value))
+
+    @classmethod
+    def of_body(cls, owner: str, body: Mapping[str, JsonValue]) -> Self:
+        """The import of ``owner`` that the request ``body`` asks for.
+
+        Raises:
+            MessageError: ``body`` is not ``{uri, metadata}`` as the class docstring defines them. The message
+                names the first check that fails: the ``uri``, the keys, then ``metadata.kind``.
+        """
+        uri = transfer_uri(body)
+        metadata = body.get("metadata")
+        if body.keys() != {"uri", "metadata"} or not isinstance(metadata, Mapping):
+            raise MessageError(IMPORT_KEYS_ERROR)
+        return cls(owner, uri, dict(metadata))
+
+
+@dataclass(frozen=True)
+class DataExportRequest(Message):
+    """The payload of a ``data_export`` item: an export of items of one owner to a tar.gz archive at a URI.
+
+    The request body of ``POST /reef/namespaces/{owner}/data/exports`` is this object without ``owner``. A request
+    with ``ids`` has no ``kind`` and no ``scenario`` key. Without ``ids``, the export writes every item of the owner
+    that matches ``kind`` and ``scenario``.
+
+    JSON keys:
+
+    - ``owner`` (string): the non-empty name of the owner whose items the export writes; the item's scenario holds it
+      too.
+    - ``uri`` (string): where the archive goes, such as ``s3://bucket/key`` or ``file:///path``; it holds ``://``.
+    - ``ids`` (list of string or null): the IDs of the items to write, 1 to ``MAX_QUERY_LIMIT`` non-empty IDs. Left
+      out when null, except that a null that the request gave stays.
+    - ``kind`` (string or null): without ``ids``, write only the items of this kind, one of ``ITEM_KINDS``. Left out
+      when null, except that a null that the request gave stays.
+    - ``scenario`` (string or null): without ``ids``, write only the items that this scenario uses. Left out when
+      null, except that a null that the request gave stays.
+
+    Purpose: the data service's routes make it in ``start_transfer`` (``of_body``); the data service's ``DataExport``
+    runs it, and the transfer status route (``transfer_json``) shows its body.
+    """
+
+    owner: str
+    uri: str
+    ids: tuple[str, ...] | None = None
+    kind: ItemKind | None = None
+    scenario: str | None = None
+    null_keys: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        read_text({"owner": self.owner}, "owner")
+        if "://" not in self.uri:
+            raise MessageError(URI_ERROR)
+        if self.null_keys != tuple(sorted(set(self.null_keys))) or not set(self.null_keys) <= set(
+            EXPORT_OPTIONAL_KEYS
+        ):
+            raise MessageError(f"null_keys are sorted keys among {', '.join(EXPORT_OPTIONAL_KEYS)}")
+        if any(self.optional_values()[key] is not None for key in self.null_keys):
+            raise MessageError("the fields of null_keys are None")
+        if self.ids is not None and (
+            not 1 <= len(self.ids) <= MAX_QUERY_LIMIT
+            or not all(self.ids)
+            or self.kind is not None
+            or self.scenario is not None
+            or {"kind", "scenario"} & set(self.null_keys)
+        ):
+            raise MessageError(EXPORT_IDS_ERROR)
+        if self.kind is not None and self.kind not in ITEM_KINDS:
+            raise MessageError(EXPORT_KIND_ERROR)
+
+    def optional_values(self) -> dict[str, JsonValue]:
+        """Each key of ``EXPORT_OPTIONAL_KEYS`` with its JSON value; None for a key that is missing or null."""
+        return {"ids": None if self.ids is None else list(self.ids), "kind": self.kind, "scenario": self.scenario}
+
+    def to_json(self) -> dict[str, JsonValue]:
+        optional = {
+            key: value for key, value in self.optional_values().items() if value is not None or key in self.null_keys
+        }
+        return {"owner": self.owner, "uri": self.uri, **optional}
+
+    def body(self) -> dict[str, JsonValue]:
+        """The request body: ``to_json()`` without ``owner``."""
+        return request_body(self.to_json())
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        return cls.of_body(read_text(value, "owner"), request_body(value))
+
+    @classmethod
+    def of_body(cls, owner: str, body: Mapping[str, JsonValue]) -> Self:
+        """The export of ``owner`` that the request ``body`` asks for.
+
+        Raises:
+            MessageError: ``body`` is not an export request as the class docstring defines it. The message names
+                the first check that fails: the ``uri``, the keys, ``ids``, ``kind``, then ``scenario``.
+        """
+        uri = transfer_uri(body)
+        if not body.keys() <= {"uri", *EXPORT_OPTIONAL_KEYS}:
+            raise MessageError(EXPORT_KEYS_ERROR)
+        listed = body.get("ids")
+        ids: tuple[str, ...] | None = None
+        if listed is not None:
+            items = listed if isinstance(listed, list) else []
+            ids = tuple(item_id for item_id in items if isinstance(item_id, str) and item_id)
+            if (
+                not isinstance(listed, list)
+                or len(ids) != len(listed)
+                or not 1 <= len(ids) <= MAX_QUERY_LIMIT
+                or body.keys() & {"kind", "scenario"}
+            ):
+                raise MessageError(EXPORT_IDS_ERROR)
+        named_kind = body.get("kind")
+        kind = next((item_kind for item_kind in ITEM_KINDS if item_kind == named_kind), None)
+        if named_kind is not None and kind is None:
+            raise MessageError(EXPORT_KIND_ERROR)
+        scenario = body.get("scenario")
+        if scenario is not None and not isinstance(scenario, str):
+            raise MessageError(EXPORT_SCENARIO_ERROR)
+        null_keys = tuple(key for key in EXPORT_OPTIONAL_KEYS if key in body and body[key] is None)
+        return cls(owner, uri, ids, kind, scenario, null_keys)
+
+
+@dataclass(frozen=True)
+class ExportResult(Message):
+    """The result of a ``data_export`` item: what the export wrote.
+
+    JSON keys:
+
+    - ``items`` (integer): the number of items in the archive, from 0.
+    - ``bytes`` (integer): the size of the archive in bytes, from 0.
+
+    Purpose: the data service's ``DataExport`` stores it (``run_export``); the transfer status route
+    (``transfer_json``) shows it.
+    """
+
+    items: int
+    size_bytes: int
+
+    def __post_init__(self) -> None:
+        read_int({"items": self.items}, "items")
+        read_int({"bytes": self.size_bytes}, "bytes")
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {"items": self.items, "bytes": self.size_bytes}
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        return cls(read_int(value, "items"), read_int(value, "bytes"))
+
+
+@dataclass(frozen=True)
+class DataSyncRequest(Message):
+    """The payload of a ``data_sync`` item: a sync of the item's scenario with the items of one owner.
+
+    JSON keys:
+
+    - ``owner`` (string): the non-empty name of the owner whose items the scenario of the item reads. A scenario of
+      another owner does not sync.
+
+    Purpose: the data service stores it in ``request_data_sync`` after a data write; control's ``DataSyncWorker``
+    reads it.
+    """
+
+    owner: str
+
+    def __post_init__(self) -> None:
+        read_text({"owner": self.owner}, "owner")
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {"owner": self.owner}
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        return cls(read_text(value, "owner"))
+
+
+#: An ``artifact_copy`` item: its payload is ``{}``, because the item's scenario names the copy.
+ARTIFACT_COPY_KIND_CONTRACT = WorkKind(
+    ARTIFACT_COPY_KIND,
+    "Store an artifact item in the owner's data store for each artifact that the item's scenario lists.",
+    EmptyMessage,
+    ItemCount,
+    EmptyMessage,
+)
+#: A ``data_import`` item. Its ``scenario`` field holds the owner, not a scenario.
+DATA_IMPORT_KIND_CONTRACT = WorkKind(
+    DATA_IMPORT_KIND,
+    "Import the files at a URI as task or trajectory items of one owner; each progress entry of a trajectory import "
+    "counts the items stored so far.",
+    DataImportRequest,
+    ItemCount,
+    ItemCount,
+)
+#: A ``data_export`` item. Its ``scenario`` field holds the owner, not a scenario.
+DATA_EXPORT_KIND_CONTRACT = WorkKind(
+    DATA_EXPORT_KIND,
+    "Write items of one owner, by ID or by kind and scenario, to a tar.gz archive at a URI.",
+    DataExportRequest,
+    ExportResult,
+    EmptyMessage,
+)
+#: The queue of the data service.
+DATA_CONTRACT = QueueContract(
+    DATA_QUEUE,
+    "Work on the data store that runs apart from control: artifact copies after a commit, imports and exports.",
+    ("control", "data"),
+    ("data",),
+    (ARTIFACT_COPY_KIND_CONTRACT, DATA_IMPORT_KIND_CONTRACT, DATA_EXPORT_KIND_CONTRACT),
+)
+#: A ``data_sync`` item; its result is ``{}``.
+DATA_SYNC_KIND_CONTRACT = WorkKind(
+    DATA_SYNC_KIND,
+    "Sync the item's scenario, when it is loaded and has the owner, with the owner's items: wake its trainers and "
+    "its samples service.",
+    DataSyncRequest,
+    EmptyMessage,
+    EmptyMessage,
+)
+#: The queue of control's data syncs.
+DATA_SYNC_CONTRACT = QueueContract(
+    DATA_SYNC_QUEUE,
+    "The syncs that the data service asks control for after each data write, one for each scenario and owner.",
+    ("data",),
+    ("control",),
+    (DATA_SYNC_KIND_CONTRACT,),
+)
+
 __all__ = [
     "ARTIFACT_COPY_KIND",
+    "ARTIFACT_COPY_KIND_CONTRACT",
+    "DATA_CONTRACT",
     "DATA_EXPORT_KIND",
+    "DATA_EXPORT_KIND_CONTRACT",
     "DATA_IMPORT_KIND",
+    "DATA_IMPORT_KIND_CONTRACT",
     "DATA_QUEUE",
+    "DATA_SYNC_CONTRACT",
     "DATA_SYNC_KIND",
+    "DATA_SYNC_KIND_CONTRACT",
     "DATA_SYNC_QUEUE",
+    "IMPORT_ITEM_KINDS",
+    "DataExportRequest",
+    "DataImportRequest",
+    "DataSyncRequest",
+    "ExportResult",
+    "ItemCount",
 ]

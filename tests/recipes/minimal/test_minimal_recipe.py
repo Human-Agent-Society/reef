@@ -27,6 +27,7 @@ from reef.recipe import Recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.samples import ReportSamples
 from reef.train import PipelineContext
+from reef.train.objectives import NO_RECIPE_OBJECTIVES
 from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import DistillJobData
 from reef.train.slime_backend import objectives as slime_objectives
@@ -125,8 +126,9 @@ def test_the_example_loads_the_built_in_stages_and_the_sft_objective() -> None:
     assert recipe.report_type is None
     assert recipe.parameters_by_kind()["trajectory"] == {"objective": "sft"}
     # Both backends have the objective that the job parameters name.
-    assert slime_objectives.resolve_objective("sft").loss_family == "sft"
-    assert tinker_objectives.resolve_objective("sft").loss_family == "sft"
+    assert type(recipe).objectives == {}
+    assert slime_objectives.resolve_objective("sft", NO_RECIPE_OBJECTIVES).loss_family == "sft"
+    assert tinker_objectives.resolve_objective("sft", NO_RECIPE_OBJECTIVES).loss_family == "sft"
 
 
 @pytest.mark.unit
