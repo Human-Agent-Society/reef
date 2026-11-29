@@ -96,8 +96,11 @@ Reads what the recipe needs from clients.
 **Request:** no body.
 
 **Response:** 200 with ``Cache-Control: no-store`` and ``{scenario, sample2job, required_request_types,
-training_mode, status, parameters_schema}``. ``sample2job`` names the sample-to-job stage; ``processor``, its older
-name, holds the same value. ``parameters_schema`` is the JSON Schema of the job parameters by sample kind.
+training_mode, status, parameters_schema, report_schema}``. ``sample2job`` names the sample-to-job stage;
+``processor``, its older name, holds the same value. ``parameters_schema`` is the JSON Schema of the job parameters by
+sample kind. ``report_schema`` is the JSON Schema of the `POST /reef/report
+<http-api-records.rst#post-reef-report>`__ body that the recipe's report type takes, or null when the recipe has no
+report type. Reef can still refuse a valid body, for a rule between fields or for a reference.
 
 ``POST /reef/scenarios/{scenario}/update``
 ------------------------------------------

@@ -35,7 +35,8 @@ Stores a report about earlier inference records.
        Data for the recipe, such as ``task`` or ``harbor.task_name`` of a Harbor task.
 
 The recipe's `report type <../developer-guide/write-a-recipe.rst#part-1-the-report-type>`__ checks ``score`` and its
-``metadata`` fields.
+``metadata`` fields. ``report_schema`` of `GET .../contract
+<http-api-scenarios.rst#get-reef-scenarios-scenario-contract>`__ is the JSON Schema of the bodies that it takes.
 
 **Response:** 200 with ``{agent_record_id, scenario, request_type: "report"}``.
 
