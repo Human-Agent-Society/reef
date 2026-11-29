@@ -775,7 +775,7 @@ def test_complete_sends_once_so_artifact_endpoint_owns_retries(
 ) -> None:
     import urllib.error
 
-    from reef.harness.tasks.model_binding import ModelBindingError
+    from reef.harness.runs.model_binding import ModelBindingError
 
     attempts = 0
 
