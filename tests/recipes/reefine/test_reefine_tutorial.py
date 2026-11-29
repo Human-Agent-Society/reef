@@ -86,7 +86,7 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     # The serve config's agent works in a step's directory, and pi reads every AGENTS.md above it: not this checkout's.
     assert not Path(serve["state_dir"]).expanduser().resolve().is_relative_to(REPO_ROOT)
     assert grade_text(HEALTH_TASK, "$ echo reef-ok\nreef-ok") == 1.0
-    assert [service["name"] for service in config["services"]] == ["reef"]
+    assert [service["name"] for service in config["processes"]] == ["reef"]
     module_name = section["evaluation"]["scorer"].partition(":")[0]
     spec = importlib.util.find_spec(module_name)
     assert spec is not None

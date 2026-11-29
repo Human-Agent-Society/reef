@@ -74,6 +74,7 @@ from reef.samples.context import PipelineContext
 from reef.samples.generator import DuplicateTaskError, GeneratorError, WrittenTask
 from reef.samples.generator.harbor import ORACLE_TIMEOUT_S
 from reef.samples.generator.inputs import TaskGenerationRequest
+from reef.train.objectives import NO_RECIPE_OBJECTIVES
 from reef.train.tinker_backend.objectives import resolve_objective
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "recipes/beta/autoenvscaling/examples"
@@ -870,7 +871,7 @@ def test_a_round_of_the_generated_task_recipe_runs_autoenvscaling_end_to_end(tmp
         context,
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
-        generator_service=service,
+        generator_client=service,
     )
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
@@ -897,7 +898,7 @@ def test_an_outage_that_makes_no_task_leaves_the_round_incomplete_so_a_restart_g
         context,
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION, generation_attempts=2),
         task_generator=generator,
-        generator_service=service,
+        generator_client=service,
     )
     outcome = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     generation.close()
@@ -926,7 +927,7 @@ def test_a_task_whose_calibration_rollouts_cannot_run_leaves_the_generation_comp
         context,
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
-        generator_service=service,
+        generator_client=service,
     )
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
@@ -978,7 +979,7 @@ def test_an_examples_calibration_and_training_agents_match_and_cap_each_reply(na
     # A training rollout that fills the context ends and is scored.
     assert rollout_agent["import_path"] == "reef.samples.generator.terminus:VerifiedTerminus2"
     # Each rollout's advantage is its reward minus its task's mean reward.
-    objective = resolve_objective(config["recipe"]["config"]["job_parameters"]["objective"])
+    objective = resolve_objective(config["recipe"]["config"]["job_parameters"]["objective"], NO_RECIPE_OBJECTIVES)
     assert isinstance(objective, AutoEnvScalingTinkerObjective)
     # The official solver's cap of one reply; on chat completions, model_info caps nothing.
     assert kwargs["llm_kwargs"]["max_tokens"] == 16384

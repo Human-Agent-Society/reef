@@ -28,7 +28,7 @@ inference:
     # A 64K window: a rollout ends at a history of 65536 - 16384 tokens, since SGLang refuses a longer prompt.
     context-length: 65536
     attention-backend: flashinfer
-# The generator service: checks the seeds and the variants and runs the calibration rollouts, with the harbor command line.
+# The generator: checks the seeds and the variants and runs the calibration rollouts, with the harbor command line.
 generator:
   tasks-root: ${REEF_AUTOENVSCALING_STATE_DIR}/tasks
   # The checks and the calibration rollouts run in E2B, so the host needs no Docker for the tasks.
@@ -86,7 +86,7 @@ recipe:
                   enable_thinking: false
 # The config of the generated-task recipe's two stages. Each config is the stage's own, keyed as the stage reads it.
 pipeline:
-  # The rounds: one generation of tasks each, run through the generator service.
+  # The rounds: one generation of tasks each, run through the generator.
   record2sample:
     config:
       # The next round starts when the last one ends, while fewer than refill_tasks saved tasks wait to train, so

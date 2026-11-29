@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 from reef.deploy import orchestrator
-from reef.deploy.execution import validate_services
+from reef.deploy.execution import validate_processes
 from reef.deploy.orchestrator import _Stack
 from reef.deploy.process import ProcessWorker
 from reef.execution.executor import Executor
@@ -35,10 +35,10 @@ def service(name, marker, **options):
 
 
 def stack_for(tmp_path, services, backend="uni"):
-    config = {"execution": {"services": backend}, "services": services}
+    config = {"execution": {"services": backend}, "processes": services}
     run_dir = tmp_path / "stack"
     run_dir.mkdir()
-    return _Stack(config, validate_services(config, "test.yaml"), run_dir, 10, tmp_path / "input.yaml")
+    return _Stack(config, validate_processes(config, "test.yaml"), run_dir, 10, tmp_path / "input.yaml")
 
 
 def assert_processes_stopped(tmp_path):
@@ -49,7 +49,7 @@ def assert_processes_stopped(tmp_path):
 
 
 @pytest.mark.parametrize("backend", ["uni", "mp"])
-def test_independent_services_publish_all_endpoints_then_start_before_waiting(tmp_path, backend):
+def test_independent_processes_publish_all_endpoints_then_start_before_waiting(tmp_path, backend):
     left, right = tmp_path / "left-started", tmp_path / "right-started"
     stack = stack_for(
         tmp_path,
@@ -99,7 +99,7 @@ def test_start_rpcs_are_dispatched_concurrently(tmp_path, monkeypatch):
         stack.shutdown(grace=1)
 
 
-def test_ready_branch_unlocks_dependents_without_waiting_for_unrelated_service(tmp_path):
+def test_ready_branch_unlocks_dependents_without_waiting_for_unrelated_process(tmp_path):
     first, slow, child = (tmp_path / name for name in ("first", "slow", "child"))
     stack = stack_for(
         tmp_path,
@@ -135,7 +135,7 @@ def test_failed_peer_cancels_other_readiness_waits_and_never_launches_dependents
     assert_processes_stopped(tmp_path)
 
 
-def test_deadline_is_per_service_and_timeout_cleans_up_all_peers(tmp_path):
+def test_deadline_is_per_process_and_timeout_cleans_up_all_peers(tmp_path):
     stack = stack_for(
         tmp_path,
         [
@@ -150,7 +150,7 @@ def test_deadline_is_per_service_and_timeout_cleans_up_all_peers(tmp_path):
     assert_processes_stopped(tmp_path)
 
 
-def test_previously_ready_service_is_monitored_while_other_services_initialize(tmp_path, monkeypatch):
+def test_previously_ready_process_is_monitored_while_other_processes_initialize(tmp_path, monkeypatch):
     stack = stack_for(
         tmp_path,
         [service("ready", tmp_path / "ready"), service("slow", tmp_path / "slow", ready="false", ready_timeout=30)],
@@ -174,7 +174,7 @@ def test_preparation_failure_releases_workers_before_any_process_is_started(tmp_
     starts = []
 
     def describe(self):
-        if self.services[0]["name"] == "bad":
+        if self.processes[0]["name"] == "bad":
             raise RuntimeError("cannot describe placement")
         return original(self)
 
@@ -195,7 +195,7 @@ def test_in_flight_launch_finishes_before_failure_cleanup(tmp_path, monkeypatch)
 
     def start(self):
         rendezvous.wait(timeout=5)
-        if self.services[0]["name"] == "bad":
+        if self.processes[0]["name"] == "bad":
             raise RuntimeError("launch failed")
         assert stack._stopping.wait(5)
         # Simulate a start RPC completing after another worker failed.

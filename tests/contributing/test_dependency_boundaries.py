@@ -311,9 +311,8 @@ def test_backend_agnostic_core_never_imports_slime_backend_at_module_scope() -> 
     # registry / named Ray actors — it never imports reef.train.slime or
     # reef.train.slime_backend at module scope. A lazy import inside a
     # function (an adapter reaching for the backend it was configured with)
-    # is the allowed escape hatch. A method package's public half imports one
-    # name of the backend: ``register_objective``, which records the reference
-    # of the method's objective without importing it.
+    # is the allowed escape hatch. A method package's public half imports
+    # none of the backend: its recipe names its objective by reference.
     core_packages = (
         "reef/core",
         "reef/control",
@@ -340,15 +339,8 @@ def test_backend_agnostic_core_never_imports_slime_backend_at_module_scope() -> 
         package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
         tree = ast.parse(path.read_text(encoding="utf-8"))
         imported = _imported_modules(tree, package=package, module_scope_only=True)
-        allowed = (
-            {"reef.train.slime_backend.objectives.register_objective"} if package.startswith("recipes") else set()
-        )
         for prefix in ("reef.train.slime", "reef.train.slime_backend"):
-            offenders.extend(
-                f"{path.relative_to(REPO_ROOT)}: {target}"
-                for target in _imports_of(imported, prefix)
-                if target not in allowed
-            )
+            offenders.extend(f"{path.relative_to(REPO_ROOT)}: {target}" for target in _imports_of(imported, prefix))
     assert offenders == []
 
 
@@ -702,7 +694,7 @@ def test_the_tinker_pieces_that_training_shares_never_import_inference_or_traini
 
 
 def test_task_generation_contracts_do_not_depend_on_their_consumers() -> None:
-    # The generator service owns the request; the generated-task recipe owns the generator contract.
+    # The generator owns the request; the generated-task recipe owns the generator contract.
     for module_name, package, consumers in (
         (
             "reef.samples.generator.inputs",
@@ -750,7 +742,7 @@ def test_processes_depend_only_on_the_standard_library_lifecycle_and_the_base_er
 
 
 def test_record_to_sample_stage_depends_only_on_contracts_below_training() -> None:
-    # The trainer and the recipes import the stage, so it never imports them or the generator service.
+    # The trainer and the recipes import the stage, so it never imports them or the generator.
     allowed = (
         "reef.core",
         "reef.execution.jobs",
@@ -763,7 +755,7 @@ def test_record_to_sample_stage_depends_only_on_contracts_below_training() -> No
             continue
         for target in _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package="reef.samples"):
             if target.startswith("reef.samples.generator"):
-                raise AssertionError(f"{path.relative_to(REPO_ROOT)} imports the generator service: {target}")
+                raise AssertionError(f"{path.relative_to(REPO_ROOT)} imports the generator: {target}")
             if target == "reef" or target.startswith("reef."):
                 assert any(
                     target == prefix or target.startswith(prefix + ".") for prefix in allowed

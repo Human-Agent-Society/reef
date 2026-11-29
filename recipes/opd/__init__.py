@@ -6,8 +6,5 @@ and Slime backend, and trains only on the student's recorded samples.
 
 from recipes.opd.recipe import OPDRecipe
 from recipes.opd.stages import OPDSamples, OPDSettings
-from reef.train.slime_backend.objectives import register_objective
-
-register_objective("opd", "recipes.opd.slime:OpdObjective")
 
 __all__ = ["OPDRecipe", "OPDSamples", "OPDSettings"]

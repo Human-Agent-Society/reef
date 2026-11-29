@@ -10,22 +10,21 @@ family rather than duplicating either. The recipe's only method setting is the
 group barrier, ``group_size`` in ``pipeline.record2sample.config``.
 
 Deployment reference: ``recipes.beta.coral.recipe:CoralRecipe``. Run from
-the repository checkout, which also provides the ``tttd`` registrations this
-recipe reuses; ``reef serve`` finds it beside the example config.
+the repository checkout, which also holds the ``recipes.tttd`` objective and
+loss family classes that ``CoralRecipe.objectives`` names; ``reef serve`` finds
+it beside the example config.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
-# The tttd training objective lives in the repository cookbook; importing the
-# package registers the objective that this recipe binds, on each backend.
-import recipes.tttd  # noqa: F401  (registration side effect)
 from recipes.beta.coral.stages import CoralJobData, CoralSamples
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.recipe.base import WeightTrainingRecipe
+from reef.train.objectives import RecipeObjectives
 from reef.train.pipeline import PipelineSpec
 
 
@@ -37,6 +36,14 @@ class CoralRecipe(WeightTrainingRecipe):
     """
 
     name: str = "coral"
+    objectives: ClassVar[Mapping[str, RecipeObjectives]] = {
+        "slime": RecipeObjectives(
+            {"tttd": "recipes.tttd.slime:TttdObjective"}, {"tttd": "recipes.tttd.slime:TttdAlgorithm"}
+        ),
+        "tinker": RecipeObjectives(
+            {"tttd": "recipes.tttd.tinker:TttdTinkerObjective"}, {"tttd": "recipes.tttd.tinker:TttdTinkerLoss"}
+        ),
+    }
 
     @classmethod
     def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:

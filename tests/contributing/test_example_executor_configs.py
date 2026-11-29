@@ -7,8 +7,8 @@ import pytest
 import yaml
 from tests.support.config_helpers import deployment_layout
 
-from reef.deploy.execution import service_executor_selection, validate_services
-from reef.deploy.inference import INFERENCE_COMPONENT_SERVICE
+from reef.deploy.execution import process_executor_selection, validate_processes
+from reef.deploy.inference import INFERENCE_COMPONENT_PROCESS
 from reef.deploy.service_config import service_config_from_mapping
 from reef.execution.executor.config import role_executor_settings, select_executor
 from reef.recipe.config import recipe_config_from_file_layout
@@ -44,9 +44,9 @@ TRAINING_CONFIGS = (
 
 
 def slime_flags(config):
-    """The ``--name=value`` arguments the HTTP service gives Slime for a resolved example."""
+    """The ``--name=value`` arguments the Reef server gives Slime for a resolved example."""
     settings = asdict(service_config_from_mapping(config))
-    runtime = SlimeDeployment().component_config(settings, default_parameters={})
+    runtime = SlimeDeployment().component_config(settings, default_parameters={}, objectives={})
     arguments = slime_arguments(runtime["settings"], loss_family="", environ={})
     return dict(argument.removeprefix("--").split("=", 1) for argument in arguments if "=" in argument)
 
@@ -55,8 +55,8 @@ def slime_flags(config):
 def test_training_examples_start_an_inference_component_without_reserving_gpus(relative):
     path = ROOT / relative
     config = deployment_layout(yaml.safe_load(path.read_text()))
-    services = validate_services(config, relative)
-    assert [service["name"] for service in services] == [INFERENCE_COMPONENT_SERVICE, "reef"]
+    services = validate_processes(config, relative)
+    assert [service["name"] for service in services] == [INFERENCE_COMPONENT_PROCESS, "reef"]
     assert "ray_address" not in config["reef"]
     assert not {"cuda_visible_devices", "ray_port", "ray_dashboard_port"} & config["training"].keys()
     for service in services:
@@ -64,9 +64,9 @@ def test_training_examples_start_an_inference_component_without_reserving_gpus(r
         assert "RAY_ADDRESS" not in service.get("env", {})
         assert "CUDA_VISIBLE_DEVICES" not in service.get("env", {})
         assert not service.get("resources")
-        assert service_executor_selection(config, service).settings.backend == "uni"
+        assert process_executor_selection(config, service).settings.backend == "uni"
     assert not services[0].get("depends_on")
-    assert services[1]["depends_on"] == [INFERENCE_COMPONENT_SERVICE]
+    assert services[1]["depends_on"] == [INFERENCE_COMPONENT_PROCESS]
     assert not config["reef"].get("colocate")
     # Training and serving use separate GPUs of one node.
     flags = slime_flags(config)
@@ -96,10 +96,10 @@ def test_examples_select_service_executors_from_resources_and_slime_workers_on_r
     assert "services" not in config.get("execution", {})
     assert "execution" not in config or config["execution"]
     assert role_executor_settings(config, "services").backend == "auto"
-    services = validate_services(config, relative)
+    services = validate_processes(config, relative)
     for service in services:
         expected = "ray" if service.get("resources") else "uni"
-        assert service_executor_selection(config, service).settings.backend == expected
+        assert process_executor_selection(config, service).settings.backend == expected
     if config["reef"].get("training_backend") == "slime":
         assert config["execution"]["training"] == "ray"
         assert select_executor(role_executor_settings(config, "training"), role="training").settings.backend == "ray"
@@ -131,10 +131,10 @@ def test_openclawrl_isolates_external_models_from_reef_training():
     root = ROOT / "recipes/openclawrl/examples/openclawrl"
     config = deployment_layout(yaml.safe_load((root / "serve.yaml").read_text()))
     compose = yaml.safe_load((root / "docker-compose.yaml").read_text())["services"]
-    component, http = validate_services(config, "serve.yaml")
-    assert [component["name"], http["name"]] == [INFERENCE_COMPONENT_SERVICE, "reef"]
+    component, http = validate_processes(config, "serve.yaml")
+    assert [component["name"], http["name"]] == [INFERENCE_COMPONENT_PROCESS, "reef"]
     assert not component.get("resources") and not component.get("depends_on")
-    assert http["depends_on"] == [INFERENCE_COMPONENT_SERVICE]
+    assert http["depends_on"] == [INFERENCE_COMPONENT_PROCESS]
     assert compose["reef"]["environment"]["RAY_ADDRESS"] == "${RAY_ADDRESS:-}"
     pools = {
         name: set(service["deploy"]["resources"]["reservations"]["devices"][0]["device_ids"])

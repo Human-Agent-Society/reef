@@ -147,7 +147,7 @@ reef serve -c recipes/sao/examples/imo_answerbench/serve.yaml \
   --inference.model-path "$MODEL_PATH" \
   --reef.port "8900"
 
-curl -f http://127.0.0.1:8900/healthz          # the service is up
+curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
 ```
 
 #### Send an inference request and report feedback

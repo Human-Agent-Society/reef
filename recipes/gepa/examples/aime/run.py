@@ -1,7 +1,7 @@
-"""The AIME driver: one embedded Reef service, GEPA's search, two sealed test passes.
+"""The AIME driver: one embedded Reef server, GEPA's search, two sealed test passes.
 
 The method is the recipe (``gepa.yaml``); this file is only the benchmark
-around it. It owns the Reef service in process, so every problem it
+around it. It owns the Reef server in process, so every problem it
 solves is real recorded traffic against the served tree and the method
 reflects on transcripts it actually produced.
 
@@ -223,7 +223,7 @@ def default_headers_middleware(scenario: str) -> Any:
 
 
 class RunService:
-    """The in-process Reef service one AIME run owns."""
+    """The in-process Reef server one AIME run owns."""
 
     def __init__(
         self,

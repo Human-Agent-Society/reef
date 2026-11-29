@@ -1,6 +1,6 @@
 """Slime's deployment definition and its runtime factory, without GPU imports at discovery.
 
-Slime trains in the HTTP service's process: the runtime factory builds a
+Slime trains in the Reef server's process: the runtime factory builds a
 ``SlimeTrainingComponent`` that owns its Ray session and training workers.
 Serving is not Slime's: the deployment's ``inference`` section configures it
 (``reef.api.serving``), and an activated checkpoint reaches the
@@ -9,7 +9,7 @@ places. Slime's native options in ``training.options`` reach it unread,
 including those of the rollout engines that a task job's rollouts call
 (``rollout-num-gpus``, ``colocate``, ``sglang-*``); only their relative paths
 become absolute (``slime_options``). A distillation teacher runs as its own
-service.
+process.
 """
 
 from __future__ import annotations
@@ -27,9 +27,10 @@ from reef.execution.processes import http_readiness_command
 from reef.storage.data.job_data import JobDataKind
 from reef.train.component import TrainingBackendFacts, TrainingComponent, TrainingComponentFactory
 from reef.train.deployment import TrainingDeployment
+from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.loss_families import loss_family_reference
-from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend.objectives import OBJECTIVES_KEY, resolve_objective
 
 
 def require_ray_roles(config: dict[str, Any], *roles: str, backend: str) -> None:
@@ -124,7 +125,7 @@ def slime_options(settings: Mapping[str, Any]) -> dict[str, OptionValue]:
 
     References such as ``${reef.model_path}`` resolve against ``settings``. Each non-empty path of a path option
     (``SLIME_PATH_OPTIONS``, and the paths of ``SLIME_NAMED_PATHS_OPTION``) becomes ``absolute_path`` of it. This
-    process is the HTTP service, whose working directory is also the base of the relative ``storage`` paths. Each
+    process is the Reef server, whose working directory is also the base of the relative ``storage`` paths. Each
     job's driver and Slime's workers run in other working directories, so they get only absolute paths.
     """
     options = expand_option_references({"reef": dict(settings)}, settings.get("training_backend_options") or {})
@@ -139,7 +140,7 @@ def slime_options(settings: Mapping[str, Any]) -> dict[str, OptionValue]:
     return options
 
 
-#: The variable that carries the teacher engine's URL to the HTTP service, where Slime trains.
+#: The variable that carries the teacher engine's URL to the Reef server, where Slime trains.
 TEACHER_URL_ENV = "REEF_DISTILL_TEACHER_URL"
 
 
@@ -166,9 +167,9 @@ def slime_arguments(settings: Mapping[str, Any], *, loss_family: str, environ: M
     return native_arguments(training_options)
 
 
-#: The teacher engine's service name; the HTTP service, where Slime trains, reads its endpoint as
+#: The teacher engine's process name; the Reef server, where Slime trains, reads its endpoint as
 #: ``${endpoints.distill-teacher}``.
-TEACHER_SERVICE = "distill-teacher"
+TEACHER_PROCESS = "distill-teacher"
 #: SGLang options the teacher section sets itself or that would change which model it serves.
 TEACHER_RESERVED_OPTIONS = MANAGED_ENGINE_OPTIONS | {
     "tokenizer-path",
@@ -183,8 +184,8 @@ TEACHER_RESERVED_OPTIONS = MANAGED_ENGINE_OPTIONS | {
 }
 
 
-def teacher_service(settings: Mapping[str, Any]) -> dict[str, Any] | None:
-    """The teacher engine as a Ray service with its own GPUs, stopped with its deployment."""
+def teacher_process(settings: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The teacher engine as a process on Ray with its own GPUs, stopped with its deployment."""
     if not settings.get("teacher_model_path"):
         if settings.get("teacher_options"):
             raise DeployConfigError("teacher.options requires teacher.model-path")
@@ -199,7 +200,7 @@ def teacher_service(settings: Mapping[str, Any]) -> dict[str, Any] | None:
     arguments = native_arguments(options, reserved=set(TEACHER_RESERVED_OPTIONS))
     python = os.environ.get("REEF_PYTHON", sys.executable)
     return {
-        "name": TEACHER_SERVICE,
+        "name": TEACHER_PROCESS,
         "executor": "ray",
         "resources": {"num_gpus": size, "num_cpus": 1},
         "endpoint": f"http://{{host}}:{port}",
@@ -217,7 +218,7 @@ def teacher_service(settings: Mapping[str, Any]) -> dict[str, Any] | None:
             str(size),
             *arguments,
         ],
-        "ready": http_readiness_command(python, f"${{endpoints.{TEACHER_SERVICE}}}/health"),
+        "ready": http_readiness_command(python, f"${{endpoints.{TEACHER_PROCESS}}}/health"),
         "ready_timeout": settings["training_ready_timeout"],
     }
 
@@ -233,7 +234,7 @@ class SlimeDeployment(TrainingDeployment):
         require_ray_roles(config, "training", backend="Slime")
         options = normalize_native_options(settings["training_backend_options"])
         native_arguments(options)
-        # Refuse a missing batch size at deploy time; the HTTP service reads it again, resolved.
+        # Refuse a missing batch size at deploy time; the Reef server reads it again, resolved.
         global_batch_size(expand_option_references(config, {"global-batch-size": options.get("global-batch-size")}))
         if options.get("use-rollout-routing-replay"):
             raise DeployConfigError(
@@ -249,30 +250,37 @@ class SlimeDeployment(TrainingDeployment):
         # Resolve/download the model once; Slime and the serving engines read that same path.
         options["hf-checkpoint"] = "${reef.model_path}"
         config["reef"].update(training_backend_options=options)
-        # The HTTP service parses Slime's arguments, with Megatron's parser, before it serves its first request.
+        # The Reef server parses Slime's arguments, with Megatron's parser, before it serves its first request.
         config["ready_timeout"] = max(int(config.get("ready_timeout", 30)), int(settings["training_ready_timeout"]))
-        teacher = teacher_service(settings)
+        teacher = teacher_process(settings)
         return () if teacher is None else (teacher,)
 
     def http_environment(self, settings: Mapping[str, Any]) -> Mapping[str, str]:
         if not settings.get("teacher_model_path"):
             return {}
-        return {TEACHER_URL_ENV: f"${{endpoints.{TEACHER_SERVICE}}}"}
+        return {TEACHER_URL_ENV: f"${{endpoints.{TEACHER_PROCESS}}}"}
 
     def component_config(
-        self, settings: Mapping[str, Any], *, default_parameters: Mapping[JobDataKind, Mapping[str, Any]]
+        self,
+        settings: Mapping[str, Any],
+        *,
+        default_parameters: Mapping[JobDataKind, Mapping[str, Any]],
+        objectives: Mapping[str, RecipeObjectives],
     ) -> dict[str, Any]:
         """The component config, whose startup loss family is that of the recipe's first default objective.
 
         The trajectory kind comes first, then the task kind. No default objective leaves the family empty, which
-        the factory refuses, so a deployment can be checked without a recipe.
+        the factory refuses, so a deployment can be checked without a recipe. The config holds the recipe's Slime
+        objectives (``objectives["slime"]``), through which the component resolves each job's objective.
         """
+        recipe = objectives.get(OBJECTIVES_KEY, NO_RECIPE_OBJECTIVES)
         kinds: tuple[JobDataKind, ...] = ("trajectory", "task")
-        objectives = [default_parameters.get(kind, {}).get("objective") for kind in kinds]
-        objective = next((name for name in objectives if name), None)
+        names = [default_parameters.get(kind, {}).get("objective") for kind in kinds]
+        objective = next((name for name in names if name), None)
         return {
             "type": self.component_type,
-            "loss_family": "" if objective is None else resolve_objective(objective).loss_family,
+            "loss_family": "" if objective is None else resolve_objective(objective, recipe).loss_family,
+            "objectives": recipe.to_json(),
             "recipe": settings["recipe"],
             "ray_address": settings["ray_address"] or os.environ.get("RAY_ADDRESS", ""),
             "namespace": settings["ray_namespace"],
@@ -314,12 +322,13 @@ class SlimeComponentFactory(TrainingComponentFactory):
             raise RuntimeConfigError("Slime trains on a Ray cluster: set training.ray-address or RAY_ADDRESS")
         # SlimeSettings checks that the timeout is positive.
         train_timeout_s = config["train_timeout_s"]
+        objectives = RecipeObjectives.from_json(config["objectives"])
         return SlimeTrainingComponent(
             SlimeSettings(
                 arguments=tuple(slime_arguments(settings, loss_family=loss_family, environ=environ)),
-                # A job's driver is a new process, which knows no family that a method registered: it imports
-                # the family's reference.
-                loss_family=loss_family_reference(loss_family) or loss_family,
+                # A job's driver and its workers import the family by its reference.
+                loss_family=loss_family_reference(loss_family, objectives) or loss_family,
+                objectives=objectives,
                 recipe=config["recipe"],
                 execution=config["execution"],
                 ray_address=ray_address,

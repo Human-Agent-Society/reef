@@ -1,4 +1,4 @@
-"""The HTTP service builds Slime's training component, then the runtime that serves its checkpoints."""
+"""The Reef server builds Slime's training component, then the runtime that serves its checkpoints."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import pytest
 from tests.support.config_helpers import connect_training_objects
 from tests.support.runtime_stubs import StubTrainingComponent
 
+from recipes.sao.recipe import SAORecipe
 from reef.api.settings import ServiceSettings
 from reef.core.errors import RuntimeConfigError
 from reef.inference.null import NullInferenceRuntime
@@ -63,7 +64,7 @@ def training_settings(**changes) -> ServiceSettings:
 
 def test_slime_without_serving_builds_the_component_and_a_null_runtime(created):
     component, runtime = connect_training_objects(
-        training_settings(), model_path="model", default_parameters=SAO_PARAMETERS
+        training_settings(), model_path="model", default_parameters=SAO_PARAMETERS, objectives=SAORecipe.objectives
     )
     try:
         [(settings, built)] = created
@@ -71,7 +72,7 @@ def test_slime_without_serving_builds_the_component_and_a_null_runtime(created):
         assert isinstance(runtime, NullInferenceRuntime)
         # A relative model path reaches the drivers as an absolute path, against this process's working directory.
         assert settings.arguments == ("--global-batch-size=8", f"--hf-checkpoint={Path.cwd() / 'model'}")
-        # The recipe registered sao by name; each job's driver, a new process, gets its reference.
+        # The recipe declares sao by name; each job's driver, a new process, gets its reference.
         assert (settings.loss_family, settings.recipe) == (
             "recipes.sao.slime:SaoAlgorithm",
             "recipes.sao.recipe:SAORecipe",
@@ -89,7 +90,10 @@ def test_slime_requires_a_ray_cluster_before_creating_the_component(created, mon
     monkeypatch.delenv("RAY_ADDRESS", raising=False)
     with pytest.raises(RuntimeConfigError, match=r"training\.ray-address or RAY_ADDRESS"):
         connect_training_objects(
-            training_settings(ray_address=None), model_path="model", default_parameters=SAO_PARAMETERS
+            training_settings(ray_address=None),
+            model_path="model",
+            default_parameters=SAO_PARAMETERS,
+            objectives=SAORecipe.objectives,
         )
     assert created == []
 
@@ -106,6 +110,8 @@ def test_a_serving_factory_that_builds_no_inference_runtime_releases_the_trainin
 
     monkeypatch.setitem(BUILTIN_FACTORIES, "none", WrongServingFactory)
     with pytest.raises(TypeError, match="must build an InferenceRuntime, not ClosingComponent: a runtime serves"):
-        connect_training_objects(training_settings(), model_path="model", default_parameters=SAO_PARAMETERS)
+        connect_training_objects(
+            training_settings(), model_path="model", default_parameters=SAO_PARAMETERS, objectives=SAORecipe.objectives
+        )
     [(_, component)] = created
     assert component.closed

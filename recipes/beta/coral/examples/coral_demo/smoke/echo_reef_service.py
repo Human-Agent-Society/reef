@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Reef service for the no-GPU smoke run: real service, canned model.
+"""The Reef server for the no-GPU smoke run: real server, canned model.
 
 Everything above the inference backend is the production code path —
 ``reef.api.app.create_app`` with the default dispatcher, token auth,

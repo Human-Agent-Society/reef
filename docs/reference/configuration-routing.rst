@@ -16,7 +16,7 @@ In the manifest:
 Managed routing lifecycle
 -------------------------
 
-Use Linux, Docker Compose and the local ``uni`` service executor. Bind Reef to loopback.
+Use Linux, Docker Compose and the local ``uni`` executor for every process. Bind Reef to loopback.
 Give each deployment a unique ``reef.routing-deployment.deployment-id`` per user and host.
 
 .. code:: bash

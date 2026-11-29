@@ -46,14 +46,13 @@ from reef.api.assembly import (
     with_harness_components,
 )
 from reef.api.auth import evaluation_token_for
-from reef.api.inference_service import ServedModelsCache, build_inference_app
+from reef.api.inference_service import ServedModelsCache, add_inference_routes, deployment_replica
 from reef.api.routed_replica import ReplicaRecords, add_replica_routing
 from reef.api.settings import ServiceSettings
 from reef.api.web import service_application
 from reef.control.scenario.live_objects import RecipeChecks, ServedEndpoint, close_runtimes
 from reef.control.workers.serving import ServingWorker
 from reef.execution.workers import SERVICE_NAMES
-from reef.inference.engine_clients import DeploymentEngineClients
 from reef.observability import build_record_observer
 from reef.recipe.composite import CompositeRecipe
 from reef.recipe.deployment import harness_adapter
@@ -76,7 +75,7 @@ class ServiceApp(ABC):
 
 
 class ControlApp(ServiceApp):
-    """Control: the Reef HTTP API except the data routes."""
+    """Control: the Reef HTTP API except the model routes and the data routes."""
 
     def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
         return build_app(settings, environ=environ, components=frozenset({"control"}))
@@ -104,17 +103,17 @@ class InferenceApp(ServiceApp):
             coordination.close()
             close_runtimes(live.job_components(), runtime)
             raise
-        timeout_seconds = settings.inference_timeout_s if runtime is None else runtime.inference_timeout_s
-        app = build_inference_app(
-            coordination.served_models,
-            storage,
-            DeploymentEngineClients(
-                runtime, provider_key=settings.upstream_api_key or None, timeout_seconds=timeout_seconds
+        app = service_application(settings.tokens, evaluation_tokens=evaluation_token_for(settings.tokens))
+        add_inference_routes(
+            app,
+            deployment_replica(
+                coordination.served_models,
+                storage,
+                runtime,
+                upstream_api_key=settings.upstream_api_key,
+                inference_timeout_s=settings.inference_timeout_s,
+                for_codex=harness_adapter(recipe) == "codex",
             ),
-            tokens=settings.tokens,
-            evaluation_tokens=evaluation_token_for(settings.tokens),
-            timeout_seconds=timeout_seconds,
-            for_codex=harness_adapter(recipe) == "codex",
         )
         if settings.routing_manifest is not None:
             try:

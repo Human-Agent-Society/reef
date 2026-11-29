@@ -1,6 +1,6 @@
 """CoralRecipe: deployment wiring for the CORAL example.
 
-Requires the reef checkout (recipe base + cookbook registrations); skipped
+Requires the reef checkout (recipe base + the tttd objective classes); skipped
 otherwise.
 """
 
@@ -17,7 +17,10 @@ from reef.core.plugins import PluginConfigError
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import load_recipe
 from reef.samples.context import PipelineContext
-from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend import loss_families as slime_loss_families
+from reef.train.slime_backend import objectives as slime_objectives
+from reef.train.tinker_backend import loss_families as tinker_loss_families
+from reef.train.tinker_backend import objectives as tinker_objectives
 
 
 def _recipe_cls():
@@ -42,9 +45,19 @@ def test_the_recipe_binds_processor_and_grouped_machinery():
     assert recipe_cls.default_parameters()["trajectory"] == {"objective": "tttd"}
 
 
-def test_importing_the_recipe_registers_the_reused_objective():
-    _recipe_cls()
-    assert resolve_objective("tttd").loss_family == "tttd"
+def test_the_recipe_declares_the_reused_tttd_objective_and_family_on_both_backends():
+    from recipes.tttd.recipe import TTTDRecipe
+    from recipes.tttd.slime import TttdAlgorithm, TttdObjective
+    from recipes.tttd.tinker import TttdTinkerLoss, TttdTinkerObjective
+
+    objectives = _recipe_cls().objectives
+    # CORAL names TTTD's classes, as TTTD's own recipe does.
+    assert objectives == TTTDRecipe.objectives
+    slime, tinker = objectives["slime"], objectives["tinker"]
+    assert isinstance(slime_objectives.resolve_objective("tttd", slime), TttdObjective)
+    assert isinstance(slime_loss_families.resolve_loss_family("tttd", slime), TttdAlgorithm)
+    assert isinstance(tinker_objectives.resolve_objective("tttd", tinker), TttdTinkerObjective)
+    assert isinstance(tinker_loss_families.resolve_loss_family("tttd", tinker), TttdTinkerLoss)
 
 
 def test_example_pipeline_section_builds_the_coral_stages():

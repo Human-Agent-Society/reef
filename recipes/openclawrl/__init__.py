@@ -18,9 +18,6 @@
 from recipes.openclawrl.judging import OpenClawRLJudgingSettings
 from recipes.openclawrl.recipe import OpenClawRLRecipe
 from recipes.openclawrl.stages import OpenClawRLJobData, OpenClawRLJobSettings, OpenClawRLSamples
-from reef.train.slime_backend.objectives import register_objective
-
-register_objective("openclawrl", "recipes.openclawrl.slime:OpenClawRLObjective")
 
 __all__ = [
     "OpenClawRLJobData",

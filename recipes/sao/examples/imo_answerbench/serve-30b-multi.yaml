@@ -101,7 +101,7 @@ training:
     use-dynamic-batch-size: true
     max-tokens-per-gpu: "32768"
     log-probs-max-tokens-per-gpu: "32768"
-    # The Reef service reads the exports that the training nodes write, so
+    # The Reef server reads the exports that the training nodes write, so
     # the README runs kept SAO_CKPT_DIR on shared storage; keep its footprint
     # bounded by pruning old exports.
     reef-checkpoint-max-storage: "1500GB"

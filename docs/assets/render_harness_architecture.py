@@ -201,7 +201,7 @@ def render(theme: str, fonts) -> str:
     o.append(zone(p, X[4] - 14, MACHINE_TOP, W - 40, MACHINE_BOTTOM, "store", p["tint"], dashed=True))
     o.append(cap(X[4], MACHINE_TOP + 24, "outside", p["store"]))
     o.append(zone(p, 40, REEF_TOP, W - 40, REEF_BOTTOM, "reef", p["tint"]))
-    o.append(cap(56, REEF_TOP + 24, "reef service", p["reef"]))
+    o.append(cap(56, REEF_TOP + 24, "reef server", p["reef"]))
     o.append(zone(p, 48, BAND_TOP, W - 48, BAND_BOTTOM, "reef", p["band"]))
     o.append(cap(72, B3 + 44, "one training step", p["reef"]))
 

@@ -30,7 +30,7 @@ inference:
     # A 64K window: a session ends at a history of 65536 - 16384 tokens, since SGLang refuses a longer prompt.
     context-length: 65536
     attention-backend: flashinfer
-# The generator service of the generated-task stage. The tasks come from the generation service of the Platform, and
+# The generator of the generated-task stage. The tasks come from the generation service of the Platform, and
 # the generator checks them itself on this host.
 generator:
   tasks-root: ${REEF_CONTINUAL_ENVS_STATE_DIR}/tasks

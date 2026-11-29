@@ -1,4 +1,4 @@
-"""The HTTP child that the orchestrator of ``reef serve`` starts: ``python -m reef.deploy.service_process``.
+"""The Reef server process that the orchestrator of ``reef serve`` starts: ``python -m reef.deploy.service_process``.
 
 It reads REEF_CONFIG, translates the YAML into service settings, and starts the app that
 ``reef.api.assembly`` builds from them.

@@ -8,7 +8,7 @@
 # stream.py, which keeps that many rollouts in flight. The paper's 128 per
 # step is out of reach on this budget; 8 is what fits the generation budget.
 # Checkpoints and artifacts go to SAO_CKPT_DIR. The training node writes the
-# checkpoints and the Reef service reads them, so both must see that directory.
+# checkpoints and the Reef server reads them, so both must see that directory.
 #
 # Started by run.sh with SAO_SERVE_YAML=serve-30b.yaml SAO_DRIVER=stream.py.
 

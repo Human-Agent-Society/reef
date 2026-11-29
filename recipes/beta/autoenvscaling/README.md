@@ -38,7 +38,7 @@ Known limitations:
 ## Requirements
 
 - The `e2b` extra and `E2B_API_KEY`, or with `agent_sandbox: modal` the `modal` extra and Modal's credentials.
-- `git` on the Reef host. The `harbor` command line on the generator service's host, and Docker there unless
+- `git` on the Reef host. The `harbor` command line on the generator's host, and Docker there unless
   `generator.environment` is `e2b`, as in the examples.
 - With pi: a Reef that serves `agent_model`, records its calls and holds the sessions, such as a record-only
   [`external-provider.yaml`](../../basic/external-provider.yaml) on another port. Its `inference.timeout-s` must
@@ -110,7 +110,7 @@ The generator's keys, in `pipeline.record2sample.config.generator.config`; a mod
 - `contamination` (`off`), `contamination_tasks_path`, `contamination_ngram` (13): the n-gram check against the
   instructions of reference tasks.
 - `calibration` (`off`, `measure` or `refuse`), `calibration_rollouts` (4), `calibration_max_rollouts` (8),
-  `calibration_margin` (0.15), `calibration_min_std` (0.1), `calibration_model` (the generator service's model): the
+  `calibration_margin` (0.15), `calibration_min_std` (0.1), `calibration_model` (the generator's model): the
   solver's rollouts in `validate`.
 - `adaptive` (false), `variant_share` (0.5): vary tasks outside the band, in at most this share of the slots.
 

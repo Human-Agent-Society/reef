@@ -3,6 +3,8 @@ Services
 
 A Reef deployment runs seven services. ``reef serve`` runs all of them in one process, and ``reef serve --service NAME`` runs one (`Run the services in separate processes <../user-guide/split-services.rst>`__). The services never call each other. They share one store, and a service asks another for work by adding an item to a work queue in that store. The other service runs the item and stores a result.
 
+``reef serve`` also starts processes that are not services: a local inference engine, the processes of a training backend, and the generator of a ``generator`` section. They have no contract here.
+
 This page is generated from ``reef/api/contracts.py`` (``python .github/scripts/check_service_reference.py --write``). Each queue's messages are typed in the code (``reef.core.messages``), so a producer and a reader of a queue use the same fields.
 
 .. list-table::
@@ -50,7 +52,7 @@ control
 
 Owns the scenarios: it accepts records and reports, runs the trainers that turn samples into training jobs, commits new versions, decides which version serves, and queues work for the other services.
 
-- **HTTP:** The whole Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status (HTTP API reference). It also answers the model routes and the harness routes, and, when it runs in one process with the data service, the data routes.
+- **HTTP:** The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status (HTTP API reference), and the harness routes. In one process with other services, it also answers their routes.
 - **Takes work from:** `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
 - **Adds work to:** `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `scenario_deletes`_
 - **Stores:**
@@ -69,7 +71,7 @@ inference
 
 Starts the engines for the versions that each scenario serves, answers model requests, and appends a record for each request.
 
-- **HTTP:** The model routes: ``/v1/*``, ``/reef/scenarios/{scenario}/v1/*`` and the artifact and evaluation model routes (Inference API), and the inference status of each scenario.
+- **HTTP:** The model routes: ``/v1/*``, ``/reef/scenarios/{scenario}/v1/*`` and the artifact and evaluation model routes (Inference API), and the inference status and target of each scenario.
 - **Takes work from:** `serving`_, `inference-owner`_
 - **Adds work to:** `serving`_, `inference-owner`_
 - **Stores:**
@@ -113,7 +115,7 @@ Runs training jobs and the checks before them on the training backend, and saves
   - task files: the tasks of task jobs
   - artifact repository: reads the start snapshot and writes checkpoint files
 
-- **What a recipe adds:** The job parameters (``WeightTrainingRecipe.default_parameters``) with the objective and loss family that they name, or, for harness evolution, the method (``Method``), the task scorer and the task collector.
+- **What a recipe adds:** The job parameters (``WeightTrainingRecipe.default_parameters``) and the objectives and loss families that the recipe provides (``WeightTrainingRecipe.objectives``), or, for harness evolution, the method (``Method``), the task scorer and the task collector.
 - **Control lease:** No control lease.
 - **Scaling:** ``training.max-jobs`` jobs at once for each training component in each process. When a worker stops, the next one continues the job from its checkpoints.
 

@@ -1,4 +1,4 @@
-"""The generator service and its client: proposals, written tasks, checks and rollouts over HTTP."""
+"""The generator and its client: proposals, written tasks, checks and rollouts over HTTP."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ from reef.samples.generator import (
     DuplicateTaskError,
     GeneratorError,
     GeneratorRollouts,
-    GeneratorService,
+    GeneratorServer,
     HarborChecks,
     HttpGenerator,
     OracleResult,
@@ -56,7 +56,7 @@ from reef.samples.generator import (
     readiness_probes,
 )
 from reef.samples.generator.inputs import TaskGenerationRequest
-from reef.samples.generator.service import HarborProbe
+from reef.samples.generator.server import HarborProbe
 from reef.samples.generator.wire import (
     WireError,
     designer_request_document,
@@ -188,11 +188,11 @@ class StandInProbe(ReadinessProbe):
 
 def service(
     tmp_path: Path, **parts: object
-) -> tuple[GeneratorService, StandInDesigner, StandInChecks, StandInRollouts]:
+) -> tuple[GeneratorServer, StandInDesigner, StandInChecks, StandInRollouts]:
     designer = parts.get("designer") or StandInDesigner()
     checks = parts.get("checks") or StandInChecks()
     rollouts = parts.get("rollouts") or StandInRollouts()
-    built = GeneratorService(
+    built = GeneratorServer(
         tasks_root=tmp_path / "tasks",
         designer=designer,  # type: ignore[arg-type]
         checks=checks,  # type: ignore[arg-type]
@@ -205,7 +205,7 @@ def service(
     return built, designer, checks, rollouts  # type: ignore[return-value]
 
 
-def run_with(built: GeneratorService, body: Callable[[HttpGenerator], Awaitable[object]]) -> object:
+def run_with(built: GeneratorServer, body: Callable[[HttpGenerator], Awaitable[object]]) -> object:
     async def run() -> object:
         async with TestServer(built.app()) as server:
             return await body(HttpGenerator(str(server.make_url("")), poll_s=0.01))
@@ -257,7 +257,7 @@ def test_a_reply_that_is_no_task_is_a_refusal_with_the_record_id(tmp_path: Path)
     assert proposed.refusal.startswith("reply refused: the reply holds no ```json block")
 
 
-def test_a_proposal_without_a_model_uses_the_services_default_and_none_is_refused(tmp_path: Path) -> None:
+def test_a_proposal_without_a_model_uses_the_generators_default_and_none_is_refused(tmp_path: Path) -> None:
     built, designer, _, _ = service(tmp_path)
 
     async def body(generator: HttpGenerator) -> object:
@@ -270,7 +270,7 @@ def test_a_proposal_without_a_model_uses_the_services_default_and_none_is_refuse
         run_with(built, body)
 
 
-def test_a_service_with_a_designer_model_asks_the_designer_for_it_whatever_the_body_says(tmp_path: Path) -> None:
+def test_a_generator_with_a_designer_model_asks_the_designer_for_it_whatever_the_body_says(tmp_path: Path) -> None:
     built, designer, _, rollouts = service(tmp_path, designer_model="strong")
 
     async def body(generator: HttpGenerator) -> object:
@@ -637,7 +637,7 @@ def test_healthz_is_503_naming_what_is_missing_and_200_once_every_probe_passes(
     async def body(generator: HttpGenerator) -> object:
         return [await generator.request("GET", "/healthz") for _ in range(2)]
 
-    with caplog.at_level(logging.WARNING, logger="reef.samples.generator.service"):
+    with caplog.at_level(logging.WARNING, logger="reef.samples.generator.server"):
         first, second = run_with(built, body)
     assert (
         first
@@ -855,7 +855,7 @@ def source_records() -> tuple[AgentRecord, ...]:
 
 def spade(generator: HttpGenerator, tmp_path: Path) -> SpadeTaskGenerator:
     return SpadeTaskGenerator(
-        scenario="spade", service=generator, state=generator_state(tmp_path / "state", "spade"), count=1
+        scenario="spade", generator_client=generator, state=generator_state(tmp_path / "state", "spade"), count=1
     )
 
 

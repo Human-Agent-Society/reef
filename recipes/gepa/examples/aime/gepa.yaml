@@ -1,6 +1,6 @@
 # The recipe the AIME driver boots: run.py loads this file, fills
 # evolution.evaluation.tasks with the pinned validation split, builds the
-# implementation below, and serves it from its own embedded Reef service. The
+# implementation below, and serves it from its own embedded Reef server. The
 # Pi runs the driver runs point at that service, so the problems it solves
 # are recorded traffic and the method reflects on the served tree's own
 # transcripts.

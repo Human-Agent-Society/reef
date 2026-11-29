@@ -7,7 +7,7 @@ import copy
 from collections.abc import Sequence
 
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.loss_families import loss_family_reference, resolve_loss_family
+from reef.train.slime_backend.loss_families import resolve_args_loss_family
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.megatron.lora import validate_megatron_lora_args
 from reef.train.slime_backend.reef_adapters.preflight import validate_advantage_computation
@@ -161,10 +161,9 @@ def configure_reef_loss_args(args: SlimeArguments) -> None:
     ``args`` for the adapter layer to consume, then ``configure_backend_args``
     runs — so this module never names an individual family.
     """
-    family = args.loss_family
-    if not family:
+    if not args.loss_family:
         return
-    spec = resolve_loss_family(family)
+    spec = resolve_args_loss_family(args)
     configured = tuple(args.custom_rollout_data_keys or ())
     args.custom_rollout_data_keys = tuple(dict.fromkeys((*configured, *spec.rollout_data_keys)))
     args.reef_rollout_tensor_dtypes = dict(spec.rollout_tensor_dtypes)
@@ -184,10 +183,11 @@ def configure_reef_loss_args(args: SlimeArguments) -> None:
         args.advantage_estimator = "cispo"
 
 
-def loss_family_job_args(args: SlimeArguments, spec: SlimeAlgorithm) -> SlimeArguments:
+def loss_family_job_args(args: SlimeArguments, spec: SlimeAlgorithm, reference: str) -> SlimeArguments:
     """The workers' arguments for a job of ``spec``, a loss family they did not start with.
 
-    ``args`` are the arguments the workers started with. The family brings
+    ``args`` are the arguments the workers started with, and ``reference`` the ``package.module:SPEC`` reference of
+    ``spec``, which the workers import. The family brings
     its loss type, its advantage routing, its wire keys and its default driver
     options; every other option keeps its startup value, and the family is
     validated against it. A family that needs driver options, or configures
@@ -208,7 +208,7 @@ def loss_family_job_args(args: SlimeArguments, spec: SlimeAlgorithm) -> SlimeArg
             "default objective"
         )
     job_args = copy.copy(args)
-    job_args.loss_family_ref = loss_family_reference(spec.loss_family)
+    job_args.loss_family_ref = reference
     job_args.loss_type = spec.loss_type
     if args.reef_configured_advantage_estimator is not None:
         job_args.advantage_estimator = args.reef_configured_advantage_estimator

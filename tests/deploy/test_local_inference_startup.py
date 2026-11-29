@@ -74,7 +74,7 @@ def test_model_is_resolved_once_and_shared_with_the_children(tmp_path, monkeypat
         )
     assert result.value.code == 0
     config = captured["config"]
-    engine, http = config["services"]
+    engine, http = config["processes"]
     command = _command_argv(config, engine["command"])
     assert config["reef"]["tensor_parallel_size"] == 2 and captured["original"] == "org/model"
     assert command[command.index("--model-path") + 1] == str(model)

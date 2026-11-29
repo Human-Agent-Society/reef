@@ -24,6 +24,7 @@ pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
 from tests.support.chat_templates import CharTemplate
 from tests.support.job_data import job_data_ref
+from tests.support.objectives import SLIME_OBJECTIVES
 from tests.support.slime_component import FakeTrainGroup, RecordingBatchProcessor, checkpoint_storage, finished
 from tests.support.trajectories import policy_trajectory
 
@@ -38,6 +39,7 @@ from reef.storage.durable_files import write_json
 from reef.train.component import JobStatus, ScenarioRoot, TrainingJob
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE
+from reef.train.objectives import RecipeObjectives
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend.algorithm import SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.checkpoints import PUBLISHED_START, published_start, write_published_start
@@ -52,7 +54,7 @@ from reef.train.slime_backend.component import (
     continued_rollout_id,
     start_slime_runner,
 )
-from reef.train.slime_backend.loss_families import register_loss_family, resolve_loss_family, unregister_loss_family
+from reef.train.slime_backend.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives import SlimeObjective
 from reef.train.slime_backend.reef_adapters import startup
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
@@ -141,6 +143,17 @@ class CriticWarmupObjective(SlimeObjective):
 
     def prepare(self, batch: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         return TrainingSignal("train", {"steps": next_steps(state)}, {})
+
+
+#: The suite's families and this module's two test families, as one recipe declaration.
+OBJECTIVES = RecipeObjectives(
+    SLIME_OBJECTIVES.objectives,
+    {
+        **SLIME_OBJECTIVES.loss_families,
+        "test-needs-options": "tests.slime_backend.test_slime_component:OptionsFamily",
+        "test-critic-warmup": "tests.slime_backend.test_slime_component:CriticWarmupFamily",
+    },
+)
 
 
 def worker_args(tmp_path: Path, **overrides: object) -> SlimeArguments:
@@ -254,6 +267,7 @@ class Stack:
             storage=self.storage,
             lora=lora,
             loss_family=loss_family,
+            objectives=OBJECTIVES,
             train_timeout_s=train_timeout_s,
             rollout_group=rollout_group,
         )
@@ -668,11 +682,7 @@ def test_a_trainer_starts_from_the_startup_weights_only_for_a_root_of_the_config
 def test_a_job_of_another_objective_starts_with_an_empty_objective_state(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     stack.run("sft", step=0)
-    register_loss_family(CriticWarmupFamily())
-    try:
-        second = stack.run(CRITIC_WARMUP_OBJECTIVE, step=1)
-    finally:
-        unregister_loss_family("test-critic-warmup")
+    second = stack.run(CRITIC_WARMUP_OBJECTIVE, step=1)
     state = SlimeStart.read(Path(second.checkpoints[0].path))
     assert (state.objective, state.algorithm_state) == (CRITIC_WARMUP_OBJECTIVE, {"steps": 1})
 
@@ -869,21 +879,27 @@ def test_a_job_of_another_family_switches_the_actor_workers_and_back(tmp_path, s
 
 
 @pytest.mark.unit
+def test_a_jobs_objective_resolves_through_the_recipe_and_accepts_the_jobs_schedule(tmp_path, stacks) -> None:
+    stack = stacks(tmp_path)
+    assert stack.component.job_parameters({"objective": "sao", "scheduling": {"epochs": 2}}).objective == "sao"
+    with pytest.raises(ValueError, match="'tttd' does not support 2 epochs per job"):
+        stack.component.job_parameters({"objective": "tttd", "scheduling": {"epochs": 2}})
+    with pytest.raises(ValueError, match="unknown Slime objective 'nothing'"):
+        stack.component.job_parameters({"objective": "nothing"})
+
+
+@pytest.mark.unit
 def test_a_family_the_workers_cannot_train_is_refused(tmp_path, stacks) -> None:
-    register_loss_family(OptionsFamily())
-    try:
-        stack = stacks(tmp_path)
-        with pytest.raises(RuntimeError, match="requires driver options"):
-            stack.component.algorithm_for_loss_family("test-needs-options")
-        # A family that configures the critic started with the workers or not at all.
-        with pytest.raises(RuntimeError, match="configures the critic"):
-            stack.component.algorithm_for_loss_family("sao")
-        # A worker keeps one teacher, built from the first distillation family's settings.
-        stack.component.algorithm_for_loss_family("sdft")
-        with pytest.raises(RuntimeError, match="second distillation family"):
-            stack.component.algorithm_for_loss_family("sdpo")
-    finally:
-        unregister_loss_family("test-needs-options")
+    stack = stacks(tmp_path)
+    with pytest.raises(RuntimeError, match="requires driver options"):
+        stack.component.algorithm_for_loss_family("test-needs-options")
+    # A family that configures the critic started with the workers or not at all.
+    with pytest.raises(RuntimeError, match="configures the critic"):
+        stack.component.algorithm_for_loss_family("sao")
+    # A worker keeps one teacher, built from the first distillation family's settings.
+    stack.component.algorithm_for_loss_family("sdft")
+    with pytest.raises(RuntimeError, match="second distillation family"):
+        stack.component.algorithm_for_loss_family("sdpo")
 
 
 @pytest.mark.unit
@@ -923,17 +939,13 @@ def test_a_schedule_with_decoupled_lr_fails_the_job_before_training(tmp_path, st
 
 @pytest.mark.unit
 def test_a_critic_only_step_leaves_the_actor_schedule_where_it_was(tmp_path, stacks) -> None:
-    register_loss_family(CriticWarmupFamily())
-    try:
-        stack = stacks(tmp_path, loss_family="test-critic-warmup")
-        first = stack.run(CRITIC_WARMUP_OBJECTIVE, step=0, schedule=WARMUP)
-        assert "learning_rate" not in first.checkpoints[0].metrics
-        assert SlimeStart.read(Path(first.checkpoints[0].path)).schedule_state == LearningRateScheduleState(WARMUP, 0)
-        # The actor never fetched the job's data, so the next job carries the worker switch again.
-        stack.run(CRITIC_WARMUP_OBJECTIVE, step=1, schedule=WARMUP)
-        assert stack.worker_switch(1) == stack.worker_switch(0)
-    finally:
-        unregister_loss_family("test-critic-warmup")
+    stack = stacks(tmp_path, loss_family="test-critic-warmup")
+    first = stack.run(CRITIC_WARMUP_OBJECTIVE, step=0, schedule=WARMUP)
+    assert "learning_rate" not in first.checkpoints[0].metrics
+    assert SlimeStart.read(Path(first.checkpoints[0].path)).schedule_state == LearningRateScheduleState(WARMUP, 0)
+    # The actor never fetched the job's data, so the next job carries the worker switch again.
+    stack.run(CRITIC_WARMUP_OBJECTIVE, step=1, schedule=WARMUP)
+    assert stack.worker_switch(1) == stack.worker_switch(0)
 
 
 @pytest.mark.unit
@@ -944,15 +956,21 @@ def test_a_job_family_brings_its_loss_type_and_advantage_routing_and_keeps_the_s
     startup = worker_args(
         tmp_path, advantage_estimator="cispo", reef_configured_advantage_estimator="grpo", kl_coef=0.1
     )
-    policy = loss_family_job_args(startup, resolve_loss_family("pg"))
+    policy = loss_family_job_args(
+        startup, resolve_loss_family("pg", OBJECTIVES), "tests.support.grouped_pg:PgAlgorithm"
+    )
     assert (policy.loss_family, policy.loss_type, policy.advantage_estimator) == ("pg", "policy_loss", "grpo")
     assert policy.compute_advantages_and_returns is False
     # TTTD keeps Slime's pre-train advantage pass for its frozen-base KL, and validates the startup --kl-coef.
-    tttd = loss_family_job_args(startup, resolve_loss_family("tttd"))
+    tttd = loss_family_job_args(startup, resolve_loss_family("tttd", OBJECTIVES), "recipes.tttd.slime:TttdAlgorithm")
     assert (tttd.loss_type, tttd.compute_advantages_and_returns) == ("custom_loss", True)
     assert tttd.loss_family_ref == "recipes.tttd.slime:TttdAlgorithm"
     with pytest.raises(RuntimeError, match="positive finite --kl-coef"):
-        loss_family_job_args(worker_args(tmp_path, kl_coef=0.0), resolve_loss_family("tttd"))
+        loss_family_job_args(
+            worker_args(tmp_path, kl_coef=0.0),
+            resolve_loss_family("tttd", OBJECTIVES),
+            "recipes.tttd.slime:TttdAlgorithm",
+        )
     # The startup arguments are the workers' own and stay as they are.
     assert (startup.loss_family, startup.loss_type, startup.advantage_estimator) == ("sft", "sft_loss", "cispo")
 
@@ -1536,9 +1554,9 @@ def test_slime_arguments_the_training_component_cannot_run_are_refused(overrides
         "actor_num_nodes": 1,
         "actor_num_gpus_per_node": 4,
     }
-    validate_slime_args(SlimeArguments(**values), resolve_loss_family("sft"))
+    validate_slime_args(SlimeArguments(**values), resolve_loss_family("sft", OBJECTIVES))
     with pytest.raises(ValueError, match=message):
-        validate_slime_args(SlimeArguments(**{**values, **overrides}), resolve_loss_family("sft"))
+        validate_slime_args(SlimeArguments(**{**values, **overrides}), resolve_loss_family("sft", OBJECTIVES))
 
 
 @pytest.mark.unit
@@ -1601,13 +1619,14 @@ def test_the_component_stamps_a_dotted_family_reference_for_the_workers() -> Non
     startup.stamp_loss_family_reference(dotted, "toy_pkg.family:ToyAlgorithm")
     assert dotted.loss_family_ref == "toy_pkg.family:ToyAlgorithm"
 
-    cookbook = SimpleNamespace(loss_family="sao")
-    startup.stamp_loss_family_reference(cookbook, "sao")
-    assert cookbook.loss_family_ref == "recipes.sao.slime:SaoAlgorithm"
+    builtin = SimpleNamespace(loss_family="sft")
+    startup.stamp_loss_family_reference(builtin, "sft")
+    assert builtin.loss_family_ref == "reef.train.slime_backend.sft:SftAlgorithm"
 
-    unreferenced = SimpleNamespace(loss_family="pg")
-    startup.stamp_loss_family_reference(unreferenced, "pg")
-    assert vars(unreferenced) == {"loss_family": "pg"}
+    # A recipe's family name gets no reference: the factory hands the driver the family's reference instead.
+    unreferenced = SimpleNamespace(loss_family="sao")
+    startup.stamp_loss_family_reference(unreferenced, "sao")
+    assert vars(unreferenced) == {"loss_family": "sao"}
 
 
 @pytest.mark.unit
@@ -1759,15 +1778,15 @@ def test_the_next_driver_loads_the_optimizer_state_only_when_its_checkpoint_hold
 def test_reef_and_slime_objectives_must_match(loss_family, loss_type, use_rollout_logprobs, message) -> None:
     args = SimpleNamespace(loss_type=loss_type, use_rollout_logprobs=use_rollout_logprobs)
     if message is None:
-        resolve_loss_family(loss_family).validate_backend_args(args)
+        resolve_loss_family(loss_family, OBJECTIVES).validate_backend_args(args)
         return
     with pytest.raises(RuntimeError, match=message):
-        resolve_loss_family(loss_family).validate_backend_args(args)
+        resolve_loss_family(loss_family, OBJECTIVES).validate_backend_args(args)
 
 
 @pytest.mark.unit
 def test_the_tttd_custom_objective_is_accepted() -> None:
-    resolve_loss_family("tttd").validate_backend_args(
+    resolve_loss_family("tttd", OBJECTIVES).validate_backend_args(
         SimpleNamespace(
             loss_type="custom_loss", use_rollout_logprobs=False, compute_advantages_and_returns=True, kl_coef=0.1
         ),
@@ -1806,9 +1825,9 @@ def sao_backend_args(**overrides) -> SimpleNamespace:
     ],
 )
 def test_the_sao_backend_contract_is_checked(field, value, message) -> None:
-    resolve_loss_family("sao").validate_backend_args(sao_backend_args())
+    resolve_loss_family("sao", OBJECTIVES).validate_backend_args(sao_backend_args())
     with pytest.raises(RuntimeError, match=message):
-        resolve_loss_family("sao").validate_backend_args(sao_backend_args(**{field: value}))
+        resolve_loss_family("sao", OBJECTIVES).validate_backend_args(sao_backend_args(**{field: value}))
 
 
 @pytest.mark.unit
@@ -1818,7 +1837,7 @@ def test_sao_options_are_stripped_from_slimes_arguments_and_projected_onto_args(
     # args so the Megatron-side advantage function can observe them.
     from recipes.sao.slime import SaoSettings
 
-    spec = resolve_loss_family("sao")
+    spec = resolve_loss_family("sao", OBJECTIVES)
     settings_value, remaining = spec.parse_specific_options(
         ["--sao-length-adaptive-lambda", "--sao-lambda-alpha", "2.0", "--loss-type", "policy_loss"]
     )

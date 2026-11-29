@@ -11,7 +11,6 @@ from reef.storage.data.job_data import JobDataKind
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
 from reef.train.task_rollouts import RolloutSettings
 from reef.train.tinker_backend.config import TinkerServiceSettings
-from reef.train.tinker_backend.objectives import resolve_objective
 from reef.train.tinker_backend.schedule import StepScheduling
 
 
@@ -33,9 +32,9 @@ def rollout_settings(parameters: Mapping[str, Any]) -> RolloutSettings:
 class TinkerJobParameters:
     """The parameters of one Tinker job, with the component's defaults for those the job leaves out.
 
-    Values: ``objective`` is a non-empty name or dotted reference that ``resolve_objective`` resolves.
-    ``learning_rate_schedule`` is the schedule that the job selects, or None to keep the active one. ``scheduling``
-    is the cut of the job's data into optimizer steps, which the objective accepts. ``batch_size`` is a positive int,
+    Values: ``objective`` is a non-empty name or ``package.module:Objective`` reference; the component resolves it
+    (``TinkerJobComponent.job_parameters``). ``learning_rate_schedule`` is the schedule that the job selects, or None
+    to keep the active one. ``scheduling`` is the cut of the job's data into optimizer steps. ``batch_size`` is a positive int,
     the rollouts of one optimizer step; ``learning_rate`` is finite and positive; ``kl_coef`` is finite and
     non-negative; ``save_interval`` is a positive int, the optimizer steps between two saved checkpoints, or None for
     one checkpoint when the job ends; ``rollout`` is the rollouts of a task job, or None for a job of trajectories.
@@ -64,7 +63,6 @@ class TinkerJobParameters:
                 raise ValueError(f"{name} must be a finite number")
         if self.learning_rate <= 0 or self.kl_coef < 0:
             raise ValueError("learning_rate must be positive and kl_coef non-negative")
-        resolve_objective(self.objective).validate_scheduling(self.scheduling)
 
     @classmethod
     def from_parameters(cls, parameters: Mapping[str, Any], config: TinkerServiceSettings) -> TinkerJobParameters:
@@ -119,7 +117,9 @@ def tinker_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
             "objective": {
                 "type": "string",
                 "minLength": 1,
-                "description": "A registered Tinker objective, or a 'package.module:Objective' reference.",
+                "description": (
+                    "An objective that the recipe provides, a built-in one, or a 'package.module:Objective' reference."
+                ),
             },
             "learning_rate_schedule": {
                 "type": ["object", "null"],

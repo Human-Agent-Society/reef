@@ -5,7 +5,7 @@ Slime's argparse choices while the SAO config still passed it — the deployment
 could not boot, and nothing in CI noticed because no test ever
 re-parsed a cookbook YAML's flags. These tests close that hole: for each Slime
 deployment they build the Slime arguments exactly as ``reef serve`` and the
-HTTP service do (``SlimeDeployment.runtime_config`` and ``slime_arguments``),
+Reef server do (``SlimeDeployment.runtime_config`` and ``slime_arguments``),
 strip the retention and loss-family options exactly as
 ``start_slime_runner`` does, and then feed the remaining flags to the
 actual Slime argparse surface plus the recipe's ``validate_backend_args`` and
@@ -53,6 +53,7 @@ from unittest.mock import patch
 import pytest
 import yaml
 from tests.support.config_helpers import load_deployment
+from tests.support.objectives import SLIME_OBJECTIVES
 
 pytest.importorskip("torch")
 
@@ -104,7 +105,7 @@ def _config_id(path: Path) -> str:
 def _set_test_endpoints(config: dict) -> None:
     """Simulate endpoint publication after Ray chooses each service's host."""
     endpoints = config.setdefault("endpoints", {})
-    for service in config.get("services", []):
+    for service in config.get("processes", []):
         if service.get("endpoint"):
             endpoints[service["name"]] = service["endpoint"].format(host="127.0.0.1")
 
@@ -290,7 +291,7 @@ def _build_slime_parser() -> argparse.ArgumentParser:
 
 
 def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
-    """The Slime arguments the HTTP service builds, the recipe reference and its loss family."""
+    """The Slime arguments the Reef server builds, the recipe reference and its loss family."""
     from reef.deploy.deployment_config import selected_weight_training
     from reef.deploy.service_config import service_config_from_mapping
     from reef.recipe.registry import recipe_class_for
@@ -303,11 +304,13 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     # As the service does: the recipe's defaults with the deployment's job_parameters over them.
     default_parameters = weight_type.configured_parameters(config["reef"].get("job_parameters"))
     runtime = SlimeDeployment().component_config(
-        asdict(service_config_from_mapping(config)), default_parameters=default_parameters
+        asdict(service_config_from_mapping(config)),
+        default_parameters=default_parameters,
+        objectives=weight_type.objectives,
     )
     loss_family = runtime["loss_family"]
     assert runtime["recipe"] == recipe
-    # The teacher's address reaches the HTTP service as an environment variable once its service is up.
+    # The teacher's address reaches the Reef server as an environment variable once its service is up.
     environ = {TEACHER_URL_ENV: "http://127.0.0.1:30010"}
     return slime_arguments(runtime["settings"], loss_family=loss_family, environ=environ), recipe, loss_family
 
@@ -340,7 +343,7 @@ def _parse_config(config_path: Path):
         config = load_deployment(config_path)
     _set_test_endpoints(config)
     tokens, recipe, loss_family = _slime_tokens(config)
-    spec = resolve_loss_family(loss_family)
+    spec = resolve_loss_family(loss_family, SLIME_OBJECTIVES)
 
     _, tokens = retention_options(tokens)
     options, tokens = spec.parse_driver_options(tokens)
@@ -477,7 +480,7 @@ def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
     from reef.api.assembly import _recipe_owned_settings
     from reef.api.serving import inference_handler_factory_for
     from reef.api.training import training_recipe_config
-    from reef.deploy.execution import validate_services
+    from reef.deploy.execution import validate_processes
     from reef.deploy.service_config import service_config_from_mapping
     from reef.recipe import WeightTrainingRecipe, load_recipe_config
     from reef.recipe.registry import recipe_class_for
@@ -489,7 +492,7 @@ def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
     settings = service_config_from_mapping(config)
     if settings.inference_handler_factory is not None:
         assert callable(inference_handler_factory_for(settings.inference_handler_factory))
-    services = validate_services(config, config_path)
+    services = validate_processes(config, config_path)
     names = [service.get("name") for service in services]
     assert all(isinstance(name, str) and name for name in names)
     assert len(names) == len(set(names))
@@ -542,6 +545,7 @@ def test_tttd_deployment_anchors_git_and_checkpoint_state_to_absolute_root() -> 
 @pytest.mark.unit
 @pytest.mark.parametrize("config_path", TRAINING_CONFIGS, ids=_config_id)
 def test_cookbook_training_config_parses_and_validates(config_path: Path) -> None:
+    from reef.train.slime_backend.loss_families import loss_family_reference
     from reef.train.slime_backend.reef_adapters.preflight import (
         validate_slime_args,
         validate_training_worker_environment,
@@ -551,6 +555,8 @@ def test_cookbook_training_config_parses_and_validates(config_path: Path) -> Non
     args, spec, options, recipe = _parse_config(config_path)
     _apply_validation_derivations(args)
     spec.apply_driver_options(args, options)
+    # As prepare_slime_arguments does: the driver stamps the family's reference.
+    args.loss_family_ref = loss_family_reference(spec.loss_family, SLIME_OBJECTIVES)
     # Match start_slime_runner: family projection can intentionally re-enable
     # the Slime pre-train pass after the YAML's initial --disable flag.
     configure_reef_loss_args(args)
@@ -648,7 +654,7 @@ def test_critic_steps_per_actor_defaults_to_the_paper_k() -> None:
     args, _ = parser.parse_known_args(_REQUIRED_BASELINE)
 
     assert args.critic_steps_per_actor is None
-    bound = resolve_loss_family("sao").bind(critic_steps_per_actor=args.critic_steps_per_actor)
+    bound = resolve_loss_family("sao", SLIME_OBJECTIVES).bind(critic_steps_per_actor=args.critic_steps_per_actor)
     assert bound._schedule.critic_steps_per_actor == 2
 
 

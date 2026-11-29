@@ -18,6 +18,7 @@ from tests.slime_backend.test_slime_component import batch_for, parameters, work
 from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
 
+from recipes.tttd.recipe import TTTDRecipe
 from reef.core.job_data import JobData, TaskSample
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import TrainingJob
@@ -44,6 +45,7 @@ SETTINGS = SlimeSettings(
     execution={"execution": {"training": "ray"}},
     ray_address="ray://head:10001",
     namespace="test",
+    objectives=TTTDRecipe.objectives["slime"],
 )
 #: A driver that records one checkpoint of rollout 0 and the job's metrics, as ``SlimeJobRunner`` does.
 SAVING_DRIVER = """
@@ -351,6 +353,8 @@ def test_the_driver_uses_the_serving_session_for_a_task_job_and_while_one_runs(
 
     driver.main([str(directory)])
 
+    # The driver resolves the job's names through the recipe's declaration, which it reads from the job's directory.
+    assert calls["settings"].objectives == SETTINGS.objectives
     arguments = calls["settings"].arguments
     # A trajectory job without a session starts no rollout engines; a job on the session keeps the
     # deployment's options, which the session's engines started with.

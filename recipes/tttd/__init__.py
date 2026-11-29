@@ -22,11 +22,6 @@ Everything Reef-side that decides what TTT-Discover trains lives here:
 from recipes.tttd.recipe import TTTDRecipe
 from recipes.tttd.report import TTTDGroupedRolloutReport
 from recipes.tttd.stages import TTTDJobData, TTTDSamples, TTTDSettings
-from reef.train.slime_backend.objectives import register_objective as register_slime_objective
-from reef.train.tinker_backend.objectives import register_objective as register_tinker_objective
-
-register_slime_objective("tttd", "recipes.tttd.slime:TttdObjective")
-register_tinker_objective("tttd", "recipes.tttd.tinker:TttdTinkerObjective")
 
 __all__ = [
     "TTTDGroupedRolloutReport",
