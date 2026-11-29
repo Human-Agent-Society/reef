@@ -1,9 +1,9 @@
 Codebase structure
 ==================
 
-The map of the code is `reef/README.md <https://github.com/Human-Agent-Society/reef/blob/main/reef/README.md>`__, beside the code that it describes. It gives the four layers, the layer and the responsibility of each package of ``reef/``, its subpackages, and the import rule between layers. A change to the structure updates it in the same pull request, and ``tests/contributing/test_codebase_structure.py`` checks it against the code.
+`reef/README.md <https://github.com/Human-Agent-Society/reef/blob/main/reef/README.md>`__ shows how the code is organized: four layers, the packages in each layer, and what each package does. Update it in the same pull request when you change the code structure. ``tests/contributing/test_codebase_structure.py`` checks it against the code.
 
-The ``__init__.py`` docstring of each package states its contract. Put method-specific code in ``recipes/<name>/``.
+Each package's ``__init__.py`` explains how to use and extend the package. Put the code of one training method in ``recipes/<name>/``.
 
 Extending Reef
 --------------
