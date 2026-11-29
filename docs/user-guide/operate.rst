@@ -36,7 +36,7 @@ Set what a scenario serves
      "$REEF_URL/reef/scenarios/code-repair/update"
 
 Add ``component`` for composite scenarios. Nonempty weights sum to 100.
-``{}`` stops serving. See `traffic splits <../reference/http-api-serving.rst>`__.
+``{}`` stops serving. See `traffic splits <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
 
 Poll ``GET /reef/scenarios/{scenario}/inference/status`` before requests.
 Resend ``served`` to retry failed startup.
@@ -77,8 +77,8 @@ Train from an artifact
 
 Add ``component`` for composite scenarios. This cancels training from the previous
 default start. Serving stays unchanged.
-For one job, use `manual train_from <../reference/http-api-training.rst#manual-training>`__.
-For serving rollback, use `restore <../reference/http-api-serving.rst#restore-a-scenario-selection>`__.
+For one job, use `manual train_from <../reference/http-api-training.rst#post-reef-train>`__.
+For serving rollback, use `restore <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-restore>`__.
 
 Slime trains from an artifact that the same deployment saved, while checkpoint retention keeps
 that rollout's Megatron checkpoint. The next job loads that checkpoint, with its optimizer state

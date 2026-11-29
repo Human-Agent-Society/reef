@@ -45,7 +45,7 @@ Save one inference record and referencing report per example in
 Training starts at ``job_samples`` ready reports. An incomplete batch waits.
 To repeat the dataset, import it with new record IDs.
 See `Record imports
-<../../reference/http-api-records.rst#import-records-for-cold-start-learning>`__
+<../../reference/http-api-records.rst#post-reef-records>`__
 for the envelope format.
 
 Training requirements
@@ -65,7 +65,7 @@ Train on whole conversations
 ----------------------------
 
 `Upload ATIF trajectories
-<../../reference/http-api-data-upload.rst#create-trajectory-items>`__ to train
+<../../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__ to train
 multiple turns. Each trajectory counts as one stored sample but can produce
 several optimizer samples. Agent turns train unless marked
 ``is_copied_context: true``; other roles receive no loss.

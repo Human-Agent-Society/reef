@@ -34,7 +34,7 @@ Clients install the active tree before a session and upload changed files afterw
 Automatic steps need ``pipeline.sample2job.config.job_samples`` scored reports
 (default 1). For unscored traffic, use ``reef.samples.traces:InferenceSamples``
 as ``pipeline.record2sample.module``. For explicit instructions, use
-`manual training <../reference/http-api-training.rst#manual-training>`__.
+`manual training <../reference/http-api-training.rst#post-reef-train>`__.
 
 Offline: learn from uploaded tasks
 ----------------------------------
@@ -55,7 +55,7 @@ Use this configuration to train and evaluate on Harbor tasks:
        module: reef.train.sample2job.traces:TrainTaskJobData
        config: {buffer_size: 4}
 
-`Upload task directories <../reference/http-api-data-upload.rst#create-task-items>`__
+`Upload task directories <../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__
 with scenario and ``train`` or ``eval`` assignments. Upload evaluation tasks first;
 the first train task can start a run. Each train task runs once, in upload order.
 
@@ -114,7 +114,7 @@ new artifacts before `activating them <operate.rst#set-what-a-scenario-serves>`_
 Inactive artifacts can still become training starts.
 
 Read ``GET /reef/harness/artifacts`` for patches, scores and
-`step pages <../reference/http-api-harness.rst#version-page>`__.
+`step pages <../reference/http-api-harness.rst#get-reef-harness-artifacts-step-page>`__.
 ``evolution.state_dir`` retains runs and client traffic without pruning; protect it.
 
 Choose or write a method

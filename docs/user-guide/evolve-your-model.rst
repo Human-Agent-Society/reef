@@ -70,4 +70,4 @@ serves full weights only.
 replacement. A second slot lets the new adapter load beside the old one.
 Imported adapters must declare ``peft_type``, contain weights and match the
 serving base model. See `artifact imports
-<../reference/http-api-artifacts.rst#import-an-artifact>`__.
+<../reference/http-api-artifacts.rst#post-reef-scenarios-scenario-artifacts>`__.

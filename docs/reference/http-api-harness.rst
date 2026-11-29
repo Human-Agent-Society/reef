@@ -1,99 +1,201 @@
-HTTP API: harness trees and pages
-=================================
+HTTP API: harness
+=================
 
-Pull a harness tree, merge local changes, and inspect evolution results.
-Use the service token and ``x-reef-scenario``. Unknown scenarios or missing trees
-return 404; reads never create scenarios.
+A harness client pulls the scenario's harness tree, runs it, and sends back the files that a person changed. The two
+pages show a step of harness evolution or a training request in a browser. Every route needs ``x-reef-scenario``;
+the pages also take ``?scenario=``. A read never creates a scenario.
 
-Harness artifacts
------------------
+``GET /reef/harness``
+---------------------
 
-``GET /reef/harness`` returns ``{artifact_id, parent_artifact_id, files,
-evaluation, requires}``, plus component IDs for composed scenarios.
-``x-reef-artifact-id`` identifies the returned tree.
+Returns a harness tree: the active one by default.
 
-- ``?form=rendered`` (default): agent paths with adapter defaults.
-- ``?form=source``: stored paths for patches.
-- ``?form=client``: a layer over local configuration. Requires ``service_url``
-  and ``root`` queries. Replace ``REEF_TOKEN_PLACEHOLDER`` with the client's token.
-  Returns ``run`` (binary/args/env), ``register``, ``unregister``, ``install``
-  and ``synced`` path templates. Unsupported adapters return 400.
+**Served by:** `harness <services.rst#harness>`__, `control <services.rst#control>`__
 
-For rendered/source forms, replace ``{root}`` and supply your model binding;
-these forms contain no endpoint or credentials. Unsupported forms return 400.
-``?artifact_id=`` selects a restorable artifact, including an inactive one.
-Unknown/unrestorable IDs return 404. Empty seeds return 404 until publication.
+**Request:** query parameters:
 
-``GET /reef/harness/artifacts`` returns ``{scenario, artifacts}``, oldest first.
-Rows include artifact/component IDs, ``active``, ``activated``, metrics and
-``page_path``. Unpublished training steps have ``checkpoint: false``.
-To activate a tree, update the scenario with ``{"served": {"<id>": 100}}``.
+.. container:: config
 
-``GET /reef/harness/adapters`` lists resolved adapters: name, binary,
-trajectory format, model bindings, pinned install spec, render roots and file paths.
-``requires`` combines historical requirements by name; newest definitions win.
-Clients check them before execution.
+   ``form`` : string : rendered
+       ``rendered``: the agent's paths with the adapter's defaults. ``source``: the stored paths, for patches. Both
+       hold no endpoint or credential: replace ``{root}`` and add your model binding. ``client``: a layer over the
+       client's own configuration.
 
-Importing a harness
--------------------
+   ``service_url``, ``root`` : string
+       For ``form=client``: the address of the layer's model calls (``harness.inference-url`` when set) and the
+       install root.
 
-``POST /reef/harness/import`` merges installed files into the active tree,
-then makes the result active and the trainer's start:
+   ``artifact_id`` : string
+       Another artifact of the harness, also an inactive one.
+
+**Response:** 200 with ``x-reef-artifact-id``:
+
+.. container:: config
+
+   ``artifact_id``, ``parent_artifact_id`` : string
+       The tree and its parent.
+
+   ``files`` : object
+       Path to text.
+
+   ``evaluation`` : object or null
+       The metrics of the step that made the tree.
+
+   ``requires`` : list
+       What the tree needs where it runs, from all its ancestors; the newest definition of a name wins. Clients check
+       it before they run the tree.
+
+   ``components`` : object
+       The artifacts of a composed scenario.
+
+   ``run``, ``synced`` : object, list
+       ``form=client``: ``{binary, args, env, register, unregister, install}`` and the path templates to send back.
+       Replace ``REEF_TOKEN_PLACEHOLDER`` with the client's token.
+
+**Errors:**
+
+- 400: another form, ``form=client`` without its queries or for an adapter without a layer, or an artifact that
+  cannot be restored.
+- 404: an unknown artifact, no harness component, a seed that stays empty until the first publication, or for
+  ``form=client`` a harness that calls no served model.
+
+**Example:**
 
 .. code:: bash
 
-   curl -sS -X POST -H "Authorization: Bearer $REEF_TOKEN" \
-     -H "x-reef-scenario: code-repair" -H "Content-Type: application/json" \
-     -d '{"files": {"plugin/rules.md": "Run the tests first.\n"},
-          "base_artifact_id": "artifact-12"}' \
-     "$REEF_URL/reef/harness/import"
+   curl -sS "http://127.0.0.1:8900/reef/harness?form=source" \
+     -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: code-repair"
 
-Send every installed render path, including unchanged files. Missing base files
-mean deletion; empty files count as absent. Unknown paths and model-binding
-config appear in ``ignored``. ``base_artifact_id`` is the installed artifact.
+.. code:: json
 
-The response is ``{artifact_id, parent_artifact_id, changed, merged, files, ignored}``.
-``merged`` means the active tree advanced beyond the base. No changes create no commit.
-One-sided edits survive; conflicts follow the part's line/file merge policy.
-Unmergeable paths or concurrent commits return 409. Invalid merged trees return 400.
-Sync bypasses evaluation and activation rules.
+   {"artifact_id": "artifact-12", "parent_artifact_id": "artifact-11",
+    "files": {"plugin/rules.md": "Run the tests first.\n"}, "evaluation": null, "requires": []}
 
-Submit later changes with `training requests <http-api-training.rst#manual-training>`__.
-Normal evaluation/publication rules apply to those requests.
+``POST /reef/harness/import``
+-----------------------------
 
-Version page
-------------
+Merges the client's installed files into the active tree, and makes the result active and the trainer's start,
+without evaluation or the activation rule. Later changes go through `training requests
+<http-api-training.rst#post-reef-train>`__.
 
-``GET /reef/harness/artifacts/{step}/page`` returns self-contained HTML with
-the request, patch, metrics and result. ``step`` indexes the catalog from 0;
-rejected steps also have pages. Unknown steps return 404.
+**Served by:** `harness <services.rst#harness>`__, which queues it for control and waits 30 seconds;
+`control <services.rst#control>`__.
 
-``GET /reef/harness/artifacts/{step}/records`` lists retained JSON/JSONL files.
-``?path=`` reads one as ``{status, path, text}``. Missing directories report
-``missing``; steps without records report ``not_recorded``. Missing files return 404.
-Paths must remain inside the step directory; symlinks are rejected.
-Inventories exceeding 1000 entries or files exceeding 4 MiB return 400.
-Reads use ``Cache-Control: no-store`` and do not change retention.
+**Request:** JSON body:
 
-Request page
-------------
+.. container:: config
 
-``GET /reef/harness/requests/{record_id}/page`` shows a training request's
-state, recent activity and final result. Use ``agent_record_id`` from the
-training response; unknown/non-training IDs return 404.
+   ``files`` : object : required
+       Every installed render path to its text, unchanged files too. A missing part file is a deletion; an empty
+       file counts as missing. Base files of configuration parts stay.
 
-``GET /reef/harness/requests/{record_id}/progress`` returns JSON:
-``request_id``, ``settled``, ``step``, ``state``, ``meaning`` and activity.
-Unsettled states include ``queued``, ``proposing``, ``evaluating`` and ``running``.
-Both routes use ``Cache-Control: no-store``. Progress requires headers;
-``?key=`` returns 401.
+   ``base_artifact_id`` : string : required
+       The artifact that the client installed.
 
-Page links
-----------
+**Response:** 200 with ``x-reef-artifact-id`` and ``{artifact_id, parent_artifact_id, changed, merged, files,
+ignored}``. ``changed`` is false when nothing changed (no commit); ``merged`` is true when the active tree had moved
+past the base; ``ignored`` lists unknown paths and model-binding configuration. A change on one side stays; changes
+on both sides follow the part's line or file merge rule.
 
-Use the returned ``page_path`` for browser access. The two HTML pages accept
-``?scenario=<name>&key=<page key>``; headers take precedence.
-Keys permit only those pages in one scenario and reveal no service token.
-A different scenario header returns 401. Evaluation tokens receive no page key.
-With authentication disabled, links need only the scenario.
-``?token=`` is always rejected; ``?key=`` is rejected outside the two HTML pages.
+**Errors:**
+
+- 400: an invalid body, or a merged tree that is not valid.
+- 404: an unknown component or base artifact.
+- 409: a path that cannot merge, or another commit at the same time.
+- 503: control did not commit within 30 seconds.
+
+``GET /reef/harness/artifacts``
+-------------------------------
+
+Lists the harness artifacts, oldest first. Update the scenario with ``{"served": {"<id>": 100}}`` to activate one.
+
+**Served by:** `harness <services.rst#harness>`__, `control <services.rst#control>`__
+
+**Request:** no body.
+
+**Response:** 200 with ``{scenario, artifacts}``. A row has ``artifact_id``, ``parent_artifact_id``, ``component``,
+``operation``, ``active``, ``activated``, ``metrics``, ``checkpoint`` (false for a step that published nothing) and
+``page_path`` of its version page.
+
+``GET /reef/harness/adapters``
+------------------------------
+
+Lists the harness adapters that load. It needs no scenario.
+
+**Served by:** `harness <services.rst#harness>`__, `control <services.rst#control>`__
+
+**Request:** no body.
+
+**Response:** 200 with ``{adapters}``; an adapter is ``{name, binary, trajectory_format, model_bindings, install}``,
+``install`` ``{kind, package, version}`` or null.
+
+``GET /reef/harness/artifacts/{step}/page``
+-------------------------------------------
+
+Returns a self-contained HTML page of one catalog step, from 0: request, patch, metrics and result. Rejected steps
+have pages; the step after the last shows the running step.
+
+**Served by:** `control <services.rst#control>`__
+
+**Request:** open the ``page_path`` that Reef returns: ``?scenario=<name>&key=<page key>``, or the headers, which win.
+A key opens the two pages of its scenario and does not reveal the token; without authentication, the link needs only
+the scenario.
+
+**Response:** 200 with ``text/html``.
+
+**Errors:**
+
+- 401: a key with an ``x-reef-scenario`` header of another scenario.
+- 404: a step out of range.
+
+``GET /reef/harness/artifacts/{step}/records``
+----------------------------------------------
+
+Lists or reads the JSON and JSON Lines files that a step kept, without a change to retention.
+
+**Served by:** `control <services.rst#control>`__
+
+**Request:** header ``x-reef-scenario``; query ``path`` reads one file.
+
+**Response:** 200 with ``Cache-Control: no-store``: ``{status: "retained", files: [{path, bytes}]}``, or ``{status,
+path, text}`` with secret-like text redacted. ``status`` is ``missing`` for a removed directory and ``not_recorded``
+for a step without records. Symbolic links are not listed.
+
+**Errors:**
+
+- 400: an absolute ``path``, ``..`` or a symbolic link in it, more than 1000 entries, or a file over 4 MiB.
+- 404: an unknown step, or a missing file or one that is not JSON or JSON Lines.
+
+``GET /reef/harness/requests/{record_id}/page``
+-----------------------------------------------
+
+Returns an HTML page of a training request: state, recent activity and result. ``record_id`` is the
+``agent_record_id`` of ``POST /reef/train``.
+
+**Served by:** `control <services.rst#control>`__
+
+**Request:** as for the version page.
+
+**Response:** 200 with ``text/html`` and ``Cache-Control: no-store``.
+
+**Errors:**
+
+- 404: an ID that is not a training request.
+
+``GET /reef/harness/requests/{record_id}/progress``
+---------------------------------------------------
+
+Returns the state of a training request as JSON.
+
+**Served by:** `control <services.rst#control>`__
+
+**Request:** header ``x-reef-scenario`` and the token; ``?key=`` returns 401.
+
+**Response:** 200 with ``Cache-Control: no-store`` and ``{request_id, settled, step, state, meaning, started_at,
+runs_total, step_record, activity}``. An unsettled request is ``queued``, ``running`` or in a backend phase, such as
+``proposing`` or ``evaluating``; a settled one is ``rejected``, ``inactive``, ``selected``, ``failed``, ``skipped``,
+an operation name or ``unknown``.
+
+**Errors:**
+
+- 404: as for the request page.

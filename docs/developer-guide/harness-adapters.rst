@@ -70,7 +70,7 @@ Token limits
 ~~~~~~~~~~~~
 
 Set ``REEF_CONTEXT_WINDOW`` or ``REEF_MAX_OUTPUT_TOKENS`` to a positive integer in the
-`evaluation environment <../reference/http-api-evaluation.rst#the-harness-field>`__.
+`evaluation environment <../reference/http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__.
 Each arrow points to the next fallback.
 
 .. list-table::

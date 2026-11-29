@@ -47,7 +47,7 @@ Inference
 ---------
 
 On takeover, local engines restart and may interrupt requests. Remote routes survive if the new owner confirms them.
-Poll `startup status <../reference/http-api-inference.rst#startup-status>`__ before sending traffic.
+Poll `startup status <../reference/http-api-inference.rst#get-reef-scenarios-scenario-inference-status>`__ before sending traffic.
 Keep engine addresses private. Restart inference after resetting coordination storage.
 
 Training and evaluation

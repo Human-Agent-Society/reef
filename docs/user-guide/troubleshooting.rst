@@ -21,7 +21,7 @@ Requests
 
 Check the Bearer token for 401 and the scenario and served selection for 404.
 During startup, poll ``/reef/scenarios/{scenario}/inference/status`` for 503 errors.
-Read other `inference errors <../reference/http-api-inference.rst#request>`__
+Read other `inference errors <../reference/http-api-inference.rst#post-v1-chat-completions>`__
 before retrying; provider 4xx responses keep their status.
 
 Reports and training
