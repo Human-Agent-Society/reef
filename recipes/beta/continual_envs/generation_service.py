@@ -54,15 +54,18 @@ class GenerationRun:
     """One run of the generation service.
 
     Values: ``run_id`` is the run's non-empty ID, ``state`` one of ``RUN_STATES``, ``error`` the run's error text
-    ("" for none), and ``created_at`` the time the run was queued, in seconds since the epoch.
-    Purpose: the service makes it from the API's answer; the generator waits until ``ended`` and then reads the tasks
-    of a ``finished`` run.
+    ("" for none), and ``created_at`` the time the run was queued, in seconds since the epoch. ``progress`` is the
+    run's stage counts as text (``kept``, ``active``, ``rejected``, ``dropped`` and ``running`` of each stage): it
+    changes while the run's sessions start, end and keep items.
+    Purpose: the service makes it from the API's answer; the generator reads the tasks that the run published so far,
+    and takes a run whose ``progress`` stays the same for long as stuck.
     """
 
     run_id: str
     state: str
     error: str
     created_at: float
+    progress: str = ""
 
     def __post_init__(self) -> None:
         if not self.run_id:
@@ -104,7 +107,8 @@ class GenerationService(ABC):
 
     @abstractmethod
     async def published_tasks(self, run_id: str, stage: str) -> tuple[str, ...]:
-        """The names of the tasks that the run ``run_id`` published from its build stage ``stage``, by name."""
+        """The names of the tasks that the run ``run_id`` published so far from its build stage ``stage``, by name. A
+        run publishes each task when it passes, while the run goes on."""
 
     @abstractmethod
     async def download_task(self, name: str, directory: Path) -> Path:
@@ -249,6 +253,13 @@ def generation_run(document: JsonValue) -> GenerationRun:
             state=str(document.get("state") or ""),
             error=str(document.get("error") or ""),
             created_at=float(created_at) if isinstance(created_at, (int, float)) else 0.0,
+            progress=json.dumps(
+                [
+                    [stage.get(key) for key in ("name", "kept", "active", "rejected", "dropped", "running")]
+                    for stage in document.get("stages") or []
+                    if isinstance(stage, dict)
+                ]
+            ),
         )
     except ValueError as error:
         raise GenerationServiceError(f"the answer is not a run: {error}") from error

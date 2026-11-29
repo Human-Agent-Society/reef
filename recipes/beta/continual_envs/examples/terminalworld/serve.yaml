@@ -82,7 +82,7 @@ pipeline:
       # earlier windows train.
       jobs_per_round: 0
       rounds: 1000
-      # A generation run mines, builds and reviews tasks for hours; its timeout is the generator's run_timeout_seconds.
+      # One generation waits for one task job's tasks of the runs that work (the generator's min_tasks).
       generation_deadline_seconds: 28800
       generation_attempts: 2
       # The candidates of one generation are checked at the same time, each in its own Docker containers.
@@ -108,7 +108,10 @@ pipeline:
           # Each failure gives two environments, and each environment the tasks of its task types.
           params:
             per_failure: 2
-          run_timeout_seconds: 27000
+          # A generation returns once one task job's tasks passed; the runs go on, and their later tasks train in
+          # later rounds. A run whose stage counts do not change for 2 hours is stuck and is cancelled.
+          min_tasks: 8
+          stall_seconds: 7200
   # One task job holds exactly 8 tasks: one Slime rollout, one optimizer step. A job of fewer tasks than
   # rollout-batch-size would fill its rollout with its first tasks again, and they would train more than once.
   sample2job:

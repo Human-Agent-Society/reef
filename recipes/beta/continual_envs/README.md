@@ -32,18 +32,21 @@ A round starts when `min_source_records_per_round` sessions wait, and takes at m
 
 `TrafficTaskGenerator` implements `reef.recipe.generated_tasks.TaskGenerator`. One generation of it:
 
-1. `generate` makes one session of each report of the round and its calls. The sessions with a score of at most `max_score` are failures. A session with no score is not a failure. The failures go to one generation run of `spec`, as one run source of kind `records` named `traffic`: one record folder for each session, `<report ID>/session.json`. The file holds the session's last request, which carries the whole conversation and each tool result, the last reply, the score, the feedback and the number of calls. The generator waits until the run ends, then downloads each task that the run published from its build stage `stage`. Each task gets the record IDs of the session that it names as its source, so the tasks of one session share a train/eval split.
+1. `generate` makes one session of each report of the round and its calls. The sessions with a score of at most `max_score` are failures. A session with no score is not a failure. The failures go to a new generation run of `spec`, as one run source of kind `records` named `traffic`: one record folder for each session, `<report ID>/session.json`. The file holds the session's last request, which carries the whole conversation and each tool result, the last reply, the score, the feedback and the number of calls. Then the generator collects: it reads every run of the scenario that still works, this round's and those of earlier rounds, and downloads each task that a run published from its build stage `stage` since the last collection. A run publishes each task when it passes. The generation returns as soon as `min_tasks` new tasks are there, or when no run still works. So a run goes on across rounds, and a task that one round's training does not wait for trains in a later round. Each task gets the record IDs of the session that it names as its source, so the tasks of one session share a train/eval split.
 2. `validate` runs Harbor's oracle and nop agents on each task in this host's Docker: the reference solution must score 1, and doing nothing must score below 1. The training rollouts run on this host, so a task whose environment does not build here does not train. The generation service ran the same check in its own sandboxes.
 3. When each train task of the generation has a first rollout, `record_results` keeps the rewards of each task in the state document `results/<generation>`.
 
-A run that ends `failed` or `cancelled` stops the round, and the stage tries the generation again up to `generation_attempts` times. A run that has not ended after `run_timeout_seconds` is cancelled. Set `generation_deadline_seconds` of the stage above `run_timeout_seconds`, so that the generator cancels the run before the stage stops the generation.
+A run has no time limit. A run that is stuck, whose stage counts have not changed for `stall_seconds` while it runs, is cancelled. A run that ended `failed` or `cancelled` gives the tasks that it published, like one that finished.
 
-The generator keeps the run of each generation in its state, so a restart waits for that run and starts no second run. A run that ended `failed` or `cancelled` ends one attempt, and the next attempt of the generation starts a new run:
+The generator keeps every run in its state, so a restart goes on collecting from the runs that work, and a generation has one run, also over its attempts:
 
 | Document | Content |
 | --- | --- |
 | `starting/<generation>` | `{requested_at}`: written before the run starts |
 | `run/<generation>` | `{run_id}`: written when the service queued the run |
+| `sessions/<generation>` | `{report ID: [record ID]}`: the sessions of the run, for the tasks' source records |
+| `delivered/<task>` | `{generation}`: the generation that took the task |
+| `done/<generation>` | `{state}`: the run ended, and each task that it published was delivered |
 | `results/<generation>` | the result of each task of the generation |
 
 When the answer of a start is lost, only `starting` is there. After a restart, the newest run of `generator` that was queued after `requested_at` and that no other generation names is the run of the generation. When there is none, the generation starts a run again.
@@ -61,8 +64,9 @@ The generator's `config` keys:
 | `targets` | `{}` | the run's targets of each stage |
 | `max_score` | 0.5 | the highest score of a failure; 1 sends every scored session |
 | `max_source_bytes` | 15 MiB | the most bytes of the session files of one run; a session that does not fit is left out and logged |
-| `run_timeout_seconds` | 21600 | the longest time of one run |
-| `poll_seconds` | 30 | how often the generator reads the state of a run |
+| `min_tasks` | 8 | a generation returns once so many new tasks passed, or when no run works |
+| `stall_seconds` | 7200 | a running run whose stage counts do not change for so long is stuck, and is cancelled |
+| `poll_seconds` | 30 | how often the generator reads the runs |
 | `oracle_check` | true | run Harbor's oracle and nop agents on each task on this host |
 | `oracle_environment` | `docker` | the Harbor environment of that check |
 
@@ -104,7 +108,7 @@ Settings the example depends on:
 - **Whole windows.** `source_records_per_round` and `min_source_records_per_round` are both 64, so each round is one window of 64 sessions.
 - **Generation runs ahead.** `jobs_per_round: 0` starts the next round when the last one ends, so the next window's run builds tasks while the earlier tasks train.
 - **The training pool.** `pool_capacity: 256` trains each task again until a review finds its pass rate over its last 32 rewards below 2/32 or above 30/32.
-- **The deadline.** `generation_deadline_seconds` (28800) is above `run_timeout_seconds` (27000).
+- **Runs across rounds.** `min_tasks: 8` returns a generation with one task job's tasks; the runs go on, and their later tasks come in later rounds. `generation_deadline_seconds` (28800) bounds one generation's wait for them.
 - **No recording.** `record_terminal_session: false`: the tasks have no network, so the recorder cannot install.
 
 ## Requirements
