@@ -218,8 +218,14 @@ class Answer:
     Values: ``patch`` changes the head tree, or is the empty patch when the
     job changes nothing. ``requires`` are the requires items the change
     adds, each through the screens of ``screened_requires``; the empty patch
-    adds none. ``notes`` are what the job records: the design, the review,
-    what was refused or left undeclared. They hold ``failure`` (or
+    adds none. ``notes`` are what the job records (``metrics.method_notes``,
+    shown on the job page): ``design``, as ``kept_design`` cuts it;
+    ``review``, or ``review_failure`` when the review did not run;
+    ``refused_requires`` and ``undeclared_env``, the ``requires``
+    items refused and the variables an extension reads that no item names;
+    ``attempts``, ``kept_attempt`` and ``dropped_attempts`` of the request
+    loop; and, for the agent, ``agent`` (its run) and ``unread`` (the files
+    it left that the candidate leaves out). They hold ``failure`` (or
     ``declined``, for a design that says no file can deliver the request),
     why nothing changes, exactly when the patch is empty.
     Purpose: ``answer_request`` and the agent make it; ``ReefineMethod``
