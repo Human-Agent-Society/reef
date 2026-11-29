@@ -80,10 +80,12 @@ default start. Serving stays unchanged.
 For one job, use `manual train_from <../reference/http-api-training.rst#manual-training>`__.
 For serving rollback, use `restore <../reference/http-api-serving.rst#restore-a-scenario-selection>`__.
 
-Slime rejects train-from with 400. To resume an earlier checkpoint, create a new
-deployment and scenario. Use new ``save``/``save-hf`` directories.
+Slime trains from an artifact that the same deployment saved, while checkpoint retention keeps
+that rollout's Megatron checkpoint. The next job loads that checkpoint, with its optimizer state
+when the checkpoint holds one; set the job parameter ``load_optimizer_state`` to ``false`` to start Adam again.
+The next job fails, with the reason, for an artifact from another deployment, or one whose checkpoint retention deleted.
+To resume such a checkpoint, create a new deployment and scenario with new ``save``/``save-hf`` directories.
 Set ``training.options.load`` to the old directory and ``ckpt-step`` to the saved rollout.
-Keep the existing scenario in its original deployment.
 
 Set the checkpoint cadence
 --------------------------
@@ -96,6 +98,10 @@ Megatron requires native ``save-interval`` when ``save`` is configured.
 Slime retention preserves the next job's start. If a checkpoint cannot fit, the job
 fails and submitted samples remain consumed. Set ``training.options.reef-checkpoint-max-storage``
 and ``reef-checkpoint-min-free-space`` for absolute limits.
+A Megatron checkpoint holds the optimizer state, about 8 times the HF export without LoRA.
+``--no-save-optim`` keeps the weights only, about 2 times. Each job's driver then
+rebuilds the fp32 master weights from the bf16 weights and starts Adam again.
+With one optimizer step per job, most weights then do not change at small learning rates.
 
 Restart and recovery
 --------------------

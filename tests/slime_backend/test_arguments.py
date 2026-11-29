@@ -156,6 +156,8 @@ def component_args(**overrides):
         {"rollout_num_gpus": 2},
         {"colocate": True, "offload_train": True, "offload_rollout": True, "rollout_num_gpus": 4},
         {"colocate": True, "offload_train": True, "offload_rollout": True, "rollout_num_gpus": 2},
+        # Weight-only checkpoints: each job then starts Adam again, and its driver logs that.
+        {"no_save_optim": True},
     ],
 )
 def test_slime_args_accept_a_run_the_training_component_can_run(overrides) -> None:
@@ -310,6 +312,13 @@ def test_a_critic_refuses_expandable_segments_only_when_slime_turns_off_the_cpu_
 def test_finalize_arguments_rejects_nonpositive_critic_save_interval(interval: int) -> None:
     with pytest.raises(ValueError, match="critic-save-interval"):
         finalize_reef_slime_args(slime_args(critic_save_interval=interval), [])
+
+
+@pytest.mark.unit
+def test_finalize_arguments_refuses_no_load_optim() -> None:
+    # Each job's driver loads the latest checkpoint, so the flag would restart Adam at every job.
+    with pytest.raises(ValueError, match="remove --no-load-optim"):
+        finalize_reef_slime_args(slime_args(), ["--no-load-optim"])
 
 
 @pytest.mark.unit

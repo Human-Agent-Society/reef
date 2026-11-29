@@ -36,8 +36,8 @@ Reports and training
   <operate.rst#set-the-checkpoint-cadence>`__. Move unrelated checkpoint files elsewhere.
 - **Repeated work after restart:** only saved checkpoints preserve progress.
   See `recovery <operate.rst#restart-and-recovery>`__.
-- **Slime rejects train-from:** use a `new deployment
-  <operate.rst#train-from-an-artifact>`__ from the desired checkpoint.
+- **Slime refuses a train-from artifact:** the artifact comes from another deployment, or retention deleted
+  its checkpoint. Use a `new deployment <operate.rst#train-from-an-artifact>`__ from the desired checkpoint.
 
 Harness evolution
 -----------------

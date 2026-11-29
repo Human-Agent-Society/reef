@@ -35,7 +35,9 @@ class SlimeJobParameters:
     int: the optimizer steps between two saved checkpoints, in rollouts for a dataset job, or None for one checkpoint
     when the job ends. ``dataset`` is the prompt dataset of a dataset job, or None. ``harbor`` says how to run the
     Harbor rollouts of a task job's tasks, or is None. It reads nothing of ``objective``, which says only how the
-    samples train. Purpose: ``from_parameters`` makes it from a job's parameters; ``SlimeJobs.check_job`` and
+    samples train. ``load_optimizer_state`` says whether the workers load the optimizer state of the checkpoint that
+    the job continues: True loads it (the checkpoint must hold it), False starts Adam again, and None loads it when
+    the checkpoint holds it (``check_start_checkpoint``). Purpose: ``from_parameters`` makes it from a job's parameters; ``SlimeJobs.check_job`` and
     ``SlimeJobRunner.run`` read it.
     """
 
@@ -45,8 +47,11 @@ class SlimeJobParameters:
     save_interval: int | None
     dataset: DatasetSettings | None
     harbor: HarborSettings | None
+    load_optimizer_state: bool | None = None
 
     def __post_init__(self) -> None:
+        if self.load_optimizer_state is not None and not isinstance(self.load_optimizer_state, bool):
+            raise ValueError("load_optimizer_state must be true, false or null")
         interval = self.save_interval
         if interval is not None and (isinstance(interval, bool) or not isinstance(interval, int) or interval <= 0):
             raise ValueError("save_interval must be a positive int")
@@ -74,6 +79,7 @@ class SlimeJobParameters:
             parameters.get("save_interval"),
             DatasetSettings.from_parameters(parameters) if "dataset" in parameters else None,
             harbor_settings(parameters) if "harbor" in parameters else None,
+            parameters.get("load_optimizer_state"),
         )
 
 
@@ -143,6 +149,13 @@ def slime_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
         "learning_rate_schedule": LEARNING_RATE_SCHEDULE_SCHEMA,
         "scheduling": SCHEDULING_SCHEMA,
         "save_interval": {"type": ["integer", "null"], "minimum": 1},
+        "load_optimizer_state": {
+            "type": ["boolean", "null"],
+            "description": (
+                "Whether the workers load the optimizer state of the checkpoint that the job continues: true needs "
+                "a checkpoint that holds it, false starts Adam again, and null loads it when the checkpoint holds it."
+            ),
+        },
     }
     if kind == "task":
         properties["harbor"] = HARBOR_SCHEMA

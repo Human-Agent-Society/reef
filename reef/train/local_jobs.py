@@ -32,6 +32,18 @@ RESULT_FILE = "result.json"
 CHECKPOINTS_FILE = "checkpoints.json"
 
 
+def saved_checkpoints(directory: Path) -> tuple[SavedCheckpoint, ...]:
+    """The checkpoints that the job in ``directory`` saved so far (``LocalJobComponent.save_checkpoint``); none for
+    a directory that does not exist yet."""
+    value = read_json(directory / CHECKPOINTS_FILE)
+    if value is None:
+        return ()
+    return tuple(
+        SavedCheckpoint(entry["step"], entry["path"], entry["artifact_path"], entry["metrics"])
+        for entry in value["checkpoints"]
+    )
+
+
 def submitted_job(job_id: str, backend: str, submitted: Mapping[str, Any]) -> TrainingJob:
     """The ``TrainingJob`` that ``LocalJobComponent.submit`` wrote as ``JOB_FILE`` of the job ``job_id``."""
     data = submitted["data"]
@@ -121,13 +133,7 @@ class LocalJobComponent(TrainingComponent):
 
     def saved(self, directory: Path) -> tuple[SavedCheckpoint, ...]:
         """The checkpoints the job in ``directory`` saved so far."""
-        value = read_json(directory / CHECKPOINTS_FILE)
-        if value is None:
-            return ()
-        return tuple(
-            SavedCheckpoint(entry["step"], entry["path"], entry["artifact_path"], entry["metrics"])
-            for entry in value["checkpoints"]
-        )
+        return saved_checkpoints(directory)
 
     def save_checkpoint(self, directory: Path, checkpoint: SavedCheckpoint) -> None:
         """Record a complete checkpoint: once this returns, ``status`` reports it.

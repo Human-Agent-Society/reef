@@ -6,6 +6,7 @@ import json
 import sys
 import time
 import types
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,9 @@ start = directory.parent.parent / "reef-starts" / "rollout_0"
 start.mkdir(parents=True)
 (start / "start.json").write_text(json.dumps(
     {"rollout_id": 0, "objective": None, "algorithm_state": {}, "schedule_state": None}))
+megatron = directory.parent.parent / "megatron"
+(megatron / "iter_0000000").mkdir(parents=True)
+(megatron / "latest_checkpointed_iteration.txt").write_text("0")
 (directory / "checkpoints.json").write_text(json.dumps({"checkpoints": [
     {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {"train/loss": 0.5}, "changed_kinds": []}]}))
 (directory / "driver-result.json").write_text(json.dumps({"metrics": {"arguments": settings["arguments"]}}))
@@ -104,7 +108,6 @@ def test_the_component_parses_the_arguments_at_deployment_and_starts_nothing(tmp
     try:
         # One parse, as a job that starts no rollout engines; a malformed option fails here.
         assert parsed == [(*SETTINGS.arguments, NO_ROLLOUT_ENGINES)]
-        assert component.held_rollout_id is None
     finally:
         component.close()
 
@@ -124,11 +127,34 @@ def test_a_jobs_driver_reports_its_checkpoints_and_the_next_job_continues_them(t
         assert status.metrics == {"arguments": list(SETTINGS.arguments)}
         directory = component.job_directory("job-0")
         assert read_json(directory / DRIVER_FILE) == settings_to_json(SETTINGS)
-        # The next job continues the rollout the driver saved, not the untrained weights.
-        assert component.held_rollout_id == 0
-        with pytest.raises(ValueError, match="continues the weights of rollout 0"):
+        # The next job continues the rollout that the driver saved; the startup weights load only on a first start.
+        with pytest.raises(ValueError, match="only before the first saved rollout"):
             component.submit(sft_job(component, "job-1"))
+        # The checkpoint's record does not say that it holds the optimizer state, so a job cannot ask for it.
+        asking = sft_job(component, "job-1", status.checkpoints[0].path)
+        asking = replace(asking, parameters={**asking.parameters, "load_optimizer_state": True})
+        with pytest.raises(ValueError, match="does not say that it holds one"):
+            component.submit(asking)
         component.submit(sft_job(component, "job-1", status.checkpoints[0].path))
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_a_job_may_continue_an_earlier_rollout_until_retention_deletes_it(tmp_path, parsed):
+    component = Component(SETTINGS)
+    megatron = tmp_path / "megatron"
+    for rollout_id in (3, 5):
+        (megatron / f"iter_{rollout_id:07d}").mkdir(parents=True)
+        SlimeStart(rollout_id, None, {}, None).write(tmp_path / "reef-starts" / f"rollout_{rollout_id}")
+    (megatron / "latest_checkpointed_iteration.txt").write_text("5")
+    component.start_jobs()
+    try:
+        earlier = str(tmp_path / "reef-starts" / "rollout_3")
+        component.check_job(sft_job(component, "branch", earlier))
+        (megatron / "iter_0000003").rmdir()
+        with pytest.raises(ValueError, match="checkpoint retention deleted it"):
+            component.check_job(sft_job(component, "branch", earlier))
     finally:
         component.close()
 
@@ -257,7 +283,9 @@ def test_the_driver_uses_the_serving_session_for_a_task_job_and_while_one_runs(
     tmp_path, monkeypatch, task_job, session
 ):
     calls: dict[str, Any] = {}
-    monkeypatch.setattr(driver, "start_slime_runner", lambda settings, *, serving: Runner(settings, calls, serving))
+    monkeypatch.setattr(
+        driver, "start_slime_runner", lambda settings, job, directory, *, serving: Runner(settings, calls, serving)
+    )
     (tmp_path / "add").mkdir()
     data = JobData("tasks", (TaskSample(tmp_path / "add"),)) if task_job else batch_for(0)
     directory = job_directory(tmp_path, data, task_job)
@@ -284,7 +312,9 @@ def test_a_failed_job_still_closes_the_driver(tmp_path, monkeypatch):
         def run(self, job, directory):
             raise RuntimeError("the workers died")
 
-    monkeypatch.setattr(driver, "start_slime_runner", lambda settings, *, serving: Failing(settings, calls))
+    monkeypatch.setattr(
+        driver, "start_slime_runner", lambda settings, job, directory, *, serving: Failing(settings, calls)
+    )
     directory = job_directory(tmp_path, batch_for(0), False)
     with pytest.raises(RuntimeError, match="the workers died"):
         driver.main([str(directory)])

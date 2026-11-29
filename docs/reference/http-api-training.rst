@@ -58,9 +58,11 @@ Job parameters
 ``parameters`` is a weight-job override object, maximum 16 KiB. Nested objects merge by key; other values, including lists, replace defaults. Keys cannot be removed. The backend validates the result and fails rejected requests with its reason. An objective is required.
 
 - The Tinker component takes ``objective``, ``learning_rate_schedule``, ``scheduling``, ``batch_size``, ``learning_rate``, ``kl_coef``, ``save_interval`` and ``rollout``; ``rollout`` only on a job of tasks.
-- Slime takes ``objective``, ``learning_rate_schedule``, ``scheduling``, ``save_interval``, ``dataset`` and ``harbor``; ``harbor`` only on a job of tasks.
+- Slime takes ``objective``, ``learning_rate_schedule``, ``scheduling``, ``save_interval``, ``dataset``, ``harbor`` and ``load_optimizer_state``; ``harbor`` only on a job of tasks.
 
 For Slime, ``save_interval`` counts optimizer steps for sample jobs and rollout iterations for both task and dataset jobs. Checkpoint ``step`` uses the same units. Omit ``save_interval`` for one checkpoint at the end.
+
+Slime's ``load_optimizer_state`` decides whether the workers load the optimizer state of the checkpoint that the job continues. ``true`` loads it, and the job fails when the checkpoint holds none. ``false`` starts Adam again. ``null``, the default, loads it when the checkpoint holds it.
 
 ``GET /reef/scenarios/{scenario}/contract`` exposes the parameter JSON Schema.
 
@@ -121,8 +123,10 @@ for a single-component scenario. The response is ``{scenario, component, artifac
 The active serving selection stays unchanged.
 
 Tinker restores checkpoint/optimizer state; roots without it start a new optimizer.
-Harness trainers use the artifact's tree. Slime rejects train-from because workers
-continue their own latest checkpoints.
+Harness trainers use the artifact's tree. Slime trains from an artifact of its own save root:
+the workers load that rollout's Megatron checkpoint, with its optimizer state when it holds one.
+Slime returns 400 for an artifact that no Slime component published. The next job fails, with the reason, for an
+artifact of another save root, or one whose checkpoint retention deleted.
 
 Malformed requests, unsupported artifacts/components and missing durable bytes return 400.
 Unknown scenarios/artifacts return 404; pending training commits return 409.
