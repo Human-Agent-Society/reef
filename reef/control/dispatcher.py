@@ -55,7 +55,7 @@ from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.artifact_items import request_artifact_copy
-from reef.storage.data.store import DataStore, MemoryDataStore, check_owner
+from reef.storage.data.store import DataStore, MemoryDataStore, ScenarioArchivedError, check_owner
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import evaluation_call_item, evaluation_trajectory_item
@@ -265,6 +265,10 @@ class Dispatcher(
         self.record_storage = scenario_storage if record_storage is None else record_storage
         self.data_store = data_store
         self.record_retention_lock = Lock()
+        #: The data store, owner and generation of each scenario with a set owner whose evaluation data this process
+        #: keeps (``evaluation_data``); an archive of the scenario, or a create that its generation refused, drops it.
+        self.evaluation_data_known: dict[str, tuple[DataStore, str, str]] = {}
+        self.evaluation_data_lock = Lock()
         tracker = experiment_tracker if experiment_tracker is not None else NullExperimentTracker()
         if self.live.job_components() and not isinstance(tracker, NullExperimentTracker):
             # Control's tracker also writes each training job's run into the job's item, for the job listing.
@@ -475,6 +479,8 @@ class Dispatcher(
                         "scenario %r: this instance lost the control lease; the sweep withdraws it", scenario
                     )
             dropped = self.registry.remove(scenario)
+            with self.evaluation_data_lock:
+                self.evaluation_data_known.pop(scenario, None)
             self.local_workers.remove(scenario)
             self.errors.forget(scenario)
             if dropped is not None:
@@ -1265,9 +1271,21 @@ class Dispatcher(
     def add_evaluation_call(self, scenario: str, evaluation_id: str, artifact_id: str, call: EvaluationCall) -> None:
         """Keep ``call`` of evaluation ``evaluation_id`` as a record item of the owner of ``scenario``, for the current
         generation of the scenario (``CandidateArtifacts``). ``ReefError`` without a data store;
-        ``ScenarioArchivedError`` when the scenario was archived meanwhile."""
+        ``ScenarioArchivedError`` when the scenario was archived meanwhile.
+
+        The create checks the generation under the data store's lock, so a generation that ``evaluation_data``
+        remembered and that ended meanwhile refuses the call. Then the call is written once more, with the
+        scenario's data read again, as a call that came after the end."""
+        item = evaluation_call_item(scenario, artifact_id, evaluation_id, call)
         data, owner, generation = self.evaluation_data(scenario)
-        data.create(owner, [evaluation_call_item(scenario, artifact_id, evaluation_id, call)], generation=generation)
+        try:
+            data.create(owner, [item], generation=generation)
+        except ScenarioArchivedError:
+            with self.evaluation_data_lock:
+                if self.evaluation_data_known.get(scenario) == (data, owner, generation):
+                    self.evaluation_data_known.pop(scenario)
+            data, owner, generation = self.evaluation_data(scenario)
+            data.create(owner, [item], generation=generation)
 
     def add_evaluation_trajectory(self, scenario: str, evaluation_id: str, trajectory: EvaluationTrajectory) -> None:
         """Keep ``trajectory``, which a verifier of evaluation ``evaluation_id`` wrote, as a trajectory item of the
@@ -1278,12 +1296,27 @@ class Dispatcher(
 
     def evaluation_data(self, scenario: str) -> tuple[DataStore, str, str]:
         """The data store that keeps the evaluation data of ``scenario``, the scenario's owner and its current
-        generation. ``ReefError`` without a data store."""
+        generation. ``ReefError`` without a data store.
+
+        The first read takes the scenario's lock and the data store's lock of the scenario. Each model call of an
+        evaluation is kept with these values, so all calls of a scenario waited for both locks, one call at a time
+        in each process and in the Cell. The values are remembered (``evaluation_data_known``) once the scenario
+        has an owner other than its own name: such an owner is set at creation and does not change
+        (``set_scenario_owner``), and a create checks the generation itself. A scenario with the default owner
+        can still take another one, so each of its reads takes the locks."""
         if self.data_store is None:
             raise ReefError("this deployment has no data store, so it keeps no evaluation data")
+        with self.evaluation_data_lock:
+            known = self.evaluation_data_known.get(scenario)
+        if known is not None:
+            return known
         with self.locked_scenario(scenario):
             owner = self.storage.read_settings(scenario).owner or scenario
-            return self.data_store, owner, self.data_store.scenario_generation(owner, scenario)
+            known = (self.data_store, owner, self.data_store.scenario_generation(owner, scenario))
+        if owner != scenario:
+            with self.evaluation_data_lock:
+                self.evaluation_data_known[scenario] = known
+        return known
 
     def request_artifact_copy(self, scenario: str) -> None:
         """Ask the data service to copy the artifacts of ``scenario`` to artifact items, when there is a data store."""
