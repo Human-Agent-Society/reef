@@ -63,7 +63,7 @@ Configuration
 - ``pipeline.record2sample.config.max_tokens``: the longest rendered segment, prompt included, that trains; 0 sets no limit.
 - ``pipeline.sample2job.config.job_samples`` (required); ``recipe.config.job_parameters``
   (`job parameters <../../developer-guide/write-a-recipe.rst#job-parameters>`__).
-- Whole conversations: `upload ATIF trajectories <../../reference/http-api-data-upload.rst#create-trajectory-items>`__.
+- Whole conversations: `upload ATIF trajectories <../../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__.
   Agent turns train unless ``is_copied_context: true``; images are refused. A trajectory with a segment over ``max_tokens``
   does not train, and SFT skips untrainable ones with a warning.
 

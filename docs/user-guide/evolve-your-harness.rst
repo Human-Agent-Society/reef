@@ -54,7 +54,7 @@ To train and evaluate on Harbor task directories:
        module: reef.train.sample2job.traces:TrainTaskJobData
        config: {buffer_size: 4}
 
-`Upload the task directories <../reference/http-api-data-upload.rst#create-task-items>`__ with the scenario and a
+`Upload the task directories <../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__ with the scenario and a
 ``train`` or ``eval`` assignment, evaluation tasks first: the first train task can start a step. Reef runs each train
 task once, in upload order. Task directories need Docker, ``evolution.executor: local``, and an adapter that installs
 with npm, uv or git. Containers reach Reef at ``evolution.evaluation.agent_host`` (default ``host.docker.internal``;
