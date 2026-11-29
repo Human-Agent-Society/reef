@@ -53,11 +53,12 @@ package, to find the owner of a change.
 
 - Keep the code structure and its map in step, in the same pull request. When
   you add, remove, rename, or move a package or a subpackage, or change what a
-  package owns, update the package's row in `reef/README.md` and its `__init__.py`
-  docstring. Then run
+  package owns, update its line in the tree of `reef/README.md` and the
+  docstring of its `__init__.py`. Then run
   `.venv/bin/python .github/scripts/check_codebase_structure.py --write` to
-  draw the layer diagram again. `tests/contributing/test_codebase_structure.py`
-  fails when the table, the diagram, the docstrings, or the imports disagree.
+  align the tree and draw the layer diagram again.
+  `tests/contributing/test_codebase_structure.py` fails when the tree, the
+  diagram, the docstrings, or the imports disagree.
 - A package imports only from its own layer and from the layers below, at any
   scope. Fix an import that goes up by moving the shared code down, not by
   moving the import into a function.
