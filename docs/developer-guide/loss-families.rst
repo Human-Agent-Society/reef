@@ -3,7 +3,7 @@ Loss families
 
 A loss family supplies model-dependent computation for each optimizer step.
 Slime uses ``SlimeAlgorithm``; Tinker uses ``TinkerLoss`` without worker hooks.
-See `objectives <recipe-training-service.rst#the-objective>`__ for job preparation.
+See `training objectives <write-a-recipe.rst#training-objective>`__ for job preparation.
 
 Family to Slime flags
 ---------------------

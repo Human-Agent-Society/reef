@@ -26,7 +26,7 @@ Harness methods need a model endpoint.
 Set ``recipe.implementation`` in your deployment. All scenarios use that recipe;
 do not share artifact repositories between recipes. Most methods need a checkout.
 Built-in SFT also ships in the wheel. See `recipe configuration
-<../reference/configuration-recipe.rst>`__ or `write a recipe
+<../reference/configuration-recipe.rst>`__ or `use or write a recipe
 <../developer-guide/write-a-recipe.rst>`__.
 
 Beta recipes

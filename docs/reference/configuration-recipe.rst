@@ -10,7 +10,7 @@ Choose a ``recipe.implementation``:
 
 Only dotted classes accept top-level ``pipeline`` and ``activation`` sections.
 The service validates these sections and ``recipe.config.training-mode`` at startup. ``--print-config`` skips this validation.
-For backend job parameters see `Training parameters <../developer-guide/recipe-training-service.rst#parameters-that-slime-and-tinker-take>`__.
+For backend job parameters see `Job parameters <../developer-guide/write-a-recipe.rst#job-parameters>`__.
 
 Composite recipes
 -----------------
@@ -45,6 +45,6 @@ The ``pipeline`` section
 Omit ``pipeline`` to use the recipe's stages. To override one, set ``pipeline.record2sample`` or ``pipeline.sample2job``.
 Each accepts ``config`` and an optional ``module`` naming the stage's class.
 
-See `job size <../developer-guide/recipe-control-service.rst#job-size>`__,
-`staleness <../developer-guide/recipe-samples-service.rst#staleness>`__ and
+See `job size <../developer-guide/write-a-recipe.rst#sample-to-job-stage>`__,
+`staleness <../developer-guide/write-a-recipe.rst#record-to-sample-stage>`__ and
 `per-scenario overrides <http-api-scenarios.rst#record-to-sample-config>`__.
