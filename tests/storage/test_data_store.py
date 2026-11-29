@@ -1138,6 +1138,57 @@ def test_a_read_sees_one_snapshot_while_a_delete_commits(postgres_config, tmp_pa
         assert reader.read("acme", "coding/call-2") is None
 
 
+def test_a_create_reads_the_parents_of_its_calls_before_it_takes_the_lock(postgres_config, tmp_path, monkeypatch):
+    url, schema = postgres_config
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(PostgresDataStore(url, task_files, schema=schema)) as store:
+        store.create("acme", calls(1))
+        steps: list[str] = []
+        candidates, lock_scenarios = TrajectoryNodes.candidates, PostgresDataStore.lock_scenarios
+
+        def read(self, connection, new_nodes):
+            steps.append("read parents")
+            return candidates(self, connection, new_nodes)
+
+        def lock(self, connection, owner, scenarios):
+            steps.append("lock")
+            return lock_scenarios(self, connection, owner, scenarios)
+
+        monkeypatch.setattr(TrajectoryNodes, "candidates", read)
+        monkeypatch.setattr(PostgresDataStore, "lock_scenarios", lock)
+        store.create("acme", calls(2))
+        monkeypatch.undo()
+        # Every write of the scenario waits for the lock, so the parents of a long conversation are read before it.
+        assert steps == ["read parents", "lock"]
+        assert store.read("acme", "coding/call-2").content == calls(2)[0].content
+        assert node_counts(store) == (2, 3), "call-2 continues the node of call-1"
+
+
+def test_a_parent_released_after_the_read_is_no_parent(postgres_config, tmp_path, monkeypatch):
+    url, schema = postgres_config
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with (
+        closing(task_files),
+        closing(PostgresDataStore(url, task_files, schema=schema)) as store,
+        closing(PostgresDataStore(url, task_files, schema=schema)) as other,
+    ):
+        store.create("acme", calls(1))
+        candidates = TrajectoryNodes.candidates
+
+        def read_then_release(self, connection, new_nodes):
+            found = candidates(self, connection, new_nodes)
+            # Another writer releases the node of call-1 between this read and the write.
+            other.delete("acme", "coding/call-1")
+            other.purge("acme", "coding/call-1")
+            return found
+
+        monkeypatch.setattr(TrajectoryNodes, "candidates", read_then_release)
+        store.create("acme", calls(2))
+        monkeypatch.undo()
+        assert store.read("acme", "coding/call-2").content == calls(2)[0].content
+        assert node_counts(store) == (1, 1), "call-2 is a root: it keeps all of its messages"
+
+
 def test_a_record_link_is_checked_at_construction():
     for parent, entry_count in (("", 1), ("a", -1), ("a", True), (3, 1)):
         with pytest.raises(ValueError, match="record link"):

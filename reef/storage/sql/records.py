@@ -220,8 +220,8 @@ class TrajectoryNodes:
 
     Purpose: a SQL store makes it for its scope. The store adds a node when it writes a record (``append``), reads the
     ATIF calls of records back (``contents``) and releases the nodes of records that it deletes (``release``), in
-    the same transaction. Writers of one scope must be serialized: ``append`` reads the candidate parents before it
-    inserts.
+    the same transaction. Writers of one scope must be serialized. A writer can read the candidate parents before it
+    takes the lock (``candidates``), and ``append_many`` then keeps the ones still stored.
     """
 
     nodes: ScopedTable
@@ -251,13 +251,15 @@ class TrajectoryNodes:
             [NewNode(node_sequence, scenario, agent_record_id, payload, key, shape, node_call_json(payload, shape))],
         )
 
-    def append_many(self, connection: Connection, new_nodes: Sequence[NewNode]) -> None:
-        """Add ``new_nodes``, in sequence order, with a number of statements that does not grow with their count.
+    def candidates(
+        self, connection: Connection, new_nodes: Sequence[NewNode]
+    ) -> dict[tuple[str, str], list[ParentCandidate]]:
+        """The stored nodes that can be the parent of one of ``new_nodes``, by ``(scenario, list_sha256)``: each node
+        of a new node's scenario whose ``list_sha256`` is one of its prefix hashes, with a number of statements that
+        grows only with the number of distinct prefix hashes.
 
-        The parent of each is as ``append`` gives, also among the earlier ones of ``new_nodes``.
+        A store reads them before it takes the lock of the scope, and gives them to ``append_many``.
         """
-        if not new_nodes:
-            return
         table = self.nodes.table
         candidates: dict[tuple[str, str], list[ParentCandidate]] = {}
         hashes = sorted({prefix for node in new_nodes for prefix in node.key.prefix_sha256})
@@ -280,6 +282,38 @@ class TrajectoryNodes:
                 candidates.setdefault((scenario, list_sha256), []).append(
                     ParentCandidate(int(sequence), int(count), int(reply_count), reply)
                 )
+        return candidates
+
+    def append_many(
+        self,
+        connection: Connection,
+        new_nodes: Sequence[NewNode],
+        read: Mapping[tuple[str, str], Sequence[ParentCandidate]] | None = None,
+    ) -> None:
+        """Add ``new_nodes``, in sequence order, with a number of statements that does not grow with their count.
+
+        The parent of each is as ``append`` gives, also among the earlier ones of ``new_nodes``. ``read`` is None, or
+        the ``candidates`` of ``new_nodes`` that the caller read before it took the lock of the scope. Then only the
+        ones still stored count: a node can be released in between, and a child must not refer to it. A node stored
+        in between is not a candidate, so a new node can get a shorter parent. Its entries are still complete.
+        """
+        if not new_nodes:
+            return
+        table = self.nodes.table
+        if read is None:
+            candidates = self.candidates(connection, new_nodes)
+        else:
+            stored: set[int] = set()
+            for batch in batches(sorted({found.sequence for found_list in read.values() for found in found_list})):
+                stored.update(
+                    int(sequence)
+                    for (sequence,) in connection.execute(
+                        select(table.c.node_sequence).where(self.nodes.condition(), table.c.node_sequence.in_(batch))
+                    )
+                )
+            candidates = {
+                key: [found for found in found_list if found.sequence in stored] for key, found_list in read.items()
+            }
         values: list[dict[str, Any]] = []
         children: dict[int, int] = {}
         for node in new_nodes:
