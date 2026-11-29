@@ -40,7 +40,8 @@ from reef.core.tasks import write_harbor_task
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.data.queue import DATA_IMPORT_KIND, DATA_QUEUE
 from reef.train.component import TrainingJob
-from reef.train.job_queue import JOB_CANCELLED_ERROR, JOBS_QUEUE, job_kind, job_payload
+from reef.train.job_queue import JOB_CANCELLED_ERROR, JOBS_QUEUE, job_kind
+from reef.train.messages import JobPayload
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 DATA = "/reef/namespaces/acme/data"
@@ -51,7 +52,7 @@ def queued_job(job_id: str, scenario: str) -> NewWork:
     job = TrainingJob(
         job_id, "tinker", "tinker:base", job_data_ref(JobData(f"{scenario}:data:1")), {"lr": 1e-5}, scenario=scenario
     )
-    return NewWork(JOBS_QUEUE, job_id, scenario, job_kind("tinker"), job_payload(job), serial_key=scenario)
+    return NewWork(JOBS_QUEUE, job_id, scenario, job_kind("tinker"), JobPayload.of(job).to_json(), serial_key=scenario)
 
 
 def served(dispatcher: Dispatcher, check) -> None:

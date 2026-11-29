@@ -53,7 +53,7 @@ from reef.samples.service import SamplesWorker, request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination, instance_id
-from reef.storage.coordination.work_queue import FINAL_STATES, WorkItem
+from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.artifact_items import request_artifact_copy
 from reef.storage.data.store import DataStore, MemoryDataStore, check_owner
 from reef.storage.data.sync import ScenarioUses
@@ -69,7 +69,7 @@ from reef.train.job_queue import (
     TrainingJobWorker,
     cancel_request_jobs,
     cancel_scenario_job,
-    scenario_jobs,
+    unended_jobs,
 )
 from reef.train.manager import (
     MANAGER_REQUEST_PREFIX,
@@ -82,6 +82,7 @@ from reef.train.manager import (
     TrainFrom,
     TrainingManager,
 )
+from reef.train.messages import JobRequestSummary
 from reef.train.training_requests import RequestCancel, TrainingRequestQueue
 
 logger = logging.getLogger(__name__)
@@ -96,9 +97,9 @@ class BackgroundThreads:
     idle_unload_thread: Thread | None = None
 
 
-def managed_request(request: object) -> bool:
-    """Whether ``request``, a job's request in the job listing or None, is one that a training manager filed."""
-    return isinstance(request, Mapping) and str(request.get("id", "")).startswith(MANAGER_REQUEST_PREFIX)
+def managed_request(request: JobRequestSummary | None) -> bool:
+    """Whether ``request``, the request of a job or None, is one that a training manager filed."""
+    return request is not None and request.id.startswith(MANAGER_REQUEST_PREFIX)
 
 
 class Dispatcher(
@@ -832,13 +833,12 @@ class Dispatcher(
                 queued = () if loaded.training_requests is None else loaded.training_requests.queued()
                 jobs = tuple(
                     ManagedJob(
-                        str(job["id"]),
-                        "queued" if job["state"] == "queued" else "running",
-                        None if job["train_from_artifact_id"] is None else str(job["train_from_artifact_id"]),
-                        managed_request(job["request"]),
+                        item.id,
+                        "queued" if item.state == "queued" else "running",
+                        payload.train_from_artifact_id,
+                        managed_request(payload.request),
                     )
-                    for job in scenario_jobs(self.queue, loaded.name)
-                    if job["state"] not in FINAL_STATES
+                    for item, payload in unended_jobs(self.queue, loaded.name)
                 )
                 artifacts, starts = loaded.artifacts(), loaded.artifact_status()
                 for component_trainer in loaded.trainers:
@@ -878,11 +878,7 @@ class Dispatcher(
         with self.locked_scenario(view.scenario) as current:
             queued = () if current.training_requests is None else current.training_requests.queued()
             waiting = sum(request.id.startswith(MANAGER_REQUEST_PREFIX) for request in queued)
-        running = sum(
-            managed_request(job["request"])
-            for job in scenario_jobs(self.queue, view.scenario)
-            if job["state"] not in FINAL_STATES
-        )
+        running = sum(managed_request(payload.request) for item, payload in unended_jobs(self.queue, view.scenario))
         if waiting + running >= job_limit:
             logger.info(
                 "scenario %r: the training manager's request is dropped: %d of its jobs wait or run",
