@@ -245,6 +245,10 @@ recipe 链接到其指南，每个已测 benchmark 链接到其结果页，[Reci
 随 `reef-infra` 内置提供，在 demonstration 或导入的样例上训练，适用于所有任务类型。
 其他实现位于本仓库的 `recipes/` cookbook 中，通过带点号的类路径指定，不随 Reef wheel 发布。
 
+如需使用某个 recipe 或编写自己的 recipe，请参阅
+[使用或编写 recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/)。
+[`recipes/minimal/`](recipes/minimal/) 是最小的完整 recipe，可以从它开始编写。
+
 | 任务类型 | 任务形状 | 进化模型 | 进化 harness | 标准 benchmark |
 |---|---|---|---|---|
 | 开放式发现 | 对一个有可度量目标、没有已知答案的难题反复尝试 | [TTT-Discover](https://reefinfra.ai/docs/user-guide/recipes/tttd/)、[Guidance-TTT](recipes/tttd/examples/guidance_ttt/README.md) | 暂无 | 已测：[TriMul](recipes/tttd/examples/guidance_ttt/results/README.md)、[圆填充](recipes/tttd/examples/tttd/README.md#formal-8x64-results)、[Erdős 最小重叠](recipes/tttd/examples/tttd/README.md#formal-8x64-results)。 |
@@ -271,7 +275,7 @@ recipe 链接到其指南，每个已测 benchmark 链接到其结果页，[Reci
 
 - [快速上手](https://reefinfra.ai/docs/getting-started/quickstart/)：安装 Reef，接入客户端，查看版本历史
 - [HTTP API](https://reefinfra.ai/docs/reference/http-api/)：使用 HTTP API 并上报反馈
-- [编写 recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/)：配置 Reef 如何处理数据、产出更新
+- [使用或编写 recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/)：recipe 为每个 Reef 服务添加的部分，以及如何部署或编写 recipe
 - [进化你的 harness](https://reefinfra.ai/docs/user-guide/evolve-your-harness/)：不训练权重，改进 harness
 - [进化你的模型](https://reefinfra.ai/docs/user-guide/evolve-your-model/)：配置并运维训练部署
 - [Recipes](https://reefinfra.ai/docs/user-guide/recipes/)：按任务类型整理的 cookbook recipe 目录，含各自的代码、文档、示例和结果

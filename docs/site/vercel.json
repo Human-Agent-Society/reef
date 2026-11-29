@@ -252,12 +252,42 @@
     },
     {
       "source": "/docs/developer-guide/processors",
-      "destination": "/docs/developer-guide/recipe-samples-service",
+      "destination": "/docs/developer-guide/write-a-recipe",
       "permanent": true
     },
     {
       "source": "/docs/developer-guide/processors/",
-      "destination": "/docs/developer-guide/recipe-samples-service/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/recipe-control-service",
+      "destination": "/docs/developer-guide/write-a-recipe",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/recipe-control-service/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/recipe-samples-service",
+      "destination": "/docs/developer-guide/write-a-recipe",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/recipe-samples-service/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/recipe-training-service",
+      "destination": "/docs/developer-guide/write-a-recipe",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/recipe-training-service/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
       "permanent": true
     },
     {

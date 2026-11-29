@@ -279,6 +279,10 @@ and trains on demonstrations or imported examples for every task type.
 The other implementations live in this repository's `recipes/` cookbook,
 selected by dotted class reference and not shipped in the Reef wheel.
 
+To use a recipe or write your own, see
+[Use or write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/).
+[`recipes/minimal/`](recipes/minimal/) is the smallest complete recipe to start from.
+
 | Task type | Task shape | Evolves the model | Evolves the harness | Standard benchmarks |
 |---|---|---|---|---|
 | Open-ended discovery | Repeated attempts at one hard problem with a measurable objective and no known answer | [TTT-Discover](https://reefinfra.ai/docs/user-guide/recipes/tttd/), [Guidance-TTT](recipes/tttd/examples/guidance_ttt/README.md) | None yet | Measured: [TriMul](recipes/tttd/examples/guidance_ttt/results/README.md), [circle packing](recipes/tttd/examples/tttd/README.md#formal-8x64-results), [Erdős minimum overlap](recipes/tttd/examples/tttd/README.md#formal-8x64-results). |
@@ -307,7 +311,7 @@ The [documentation](https://reefinfra.ai/docs/) is organized in the following or
 
 - [Quickstart](https://reefinfra.ai/docs/getting-started/quickstart/): install Reef, connect a client, and inspect the version history
 - [HTTP API](https://reefinfra.ai/docs/reference/http-api/): use the HTTP API and report feedback
-- [Write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/): configure how Reef processes data and produces updates
+- [Use or write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/): what a recipe adds to each Reef service, and how to deploy or write one
 - [Evolve your harness](https://reefinfra.ai/docs/user-guide/evolve-your-harness/): evolve a harness instead of model weights
 - [Evolve your model](https://reefinfra.ai/docs/user-guide/evolve-your-model/): configure and operate a training deployment
 - [Recipes](https://reefinfra.ai/docs/user-guide/recipes/): the catalog of cookbook
