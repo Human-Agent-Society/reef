@@ -42,7 +42,7 @@ The implementation that computes a tensor loss from model outputs and the object
 OpenClaw-RL
 -----------
 
-A `recipe <../user-guide/recipes/openclawrl.rst>`__ that learns from later conversation turns.
+A `recipe <../../recipes/openclawrl/README.md>`__ that learns from later conversation turns.
 
 Receipt
 -------
@@ -82,7 +82,7 @@ One training input: a recorded trajectory or a task to run. ``job_samples`` coun
 SAO
 ---
 
-`Single-Rollout Asynchronous Optimization <../user-guide/recipes/sao.rst>`__ trains on one graded rollout at a time.
+`Single-Rollout Asynchronous Optimization <../../recipes/sao/README.md>`__ trains on one graded rollout at a time.
 
 Scenario
 --------
@@ -107,4 +107,4 @@ The part of a recipe that prepares the training signal and selects a loss family
 TTT-Discover
 ------------
 
-A `test-time training recipe <../user-guide/recipes/tttd.rst>`__ that specializes a model as it searches for a solution to one problem.
+A `test-time training recipe <../../recipes/tttd/README.md>`__ that specializes a model as it searches for a solution to one problem.

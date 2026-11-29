@@ -38,7 +38,7 @@ scenario; to serve more, `serve on SGLang <#serve-on-sglang>`__.
 - With no token limit, the answer can fill the context window (1024 tokens when the service states none). A prompt that
   fills the window returns 400 ``context_length_exceeded``.
 - Use one chat template for training and serving: a sample that does not render or fit does not train.
-- Tinker trains ``sft`` and `TTT-Discover <recipes/tttd.rst>`__. SAO, SDFT, SDPO, OPD and OpenClaw-RL need Slime.
+- Tinker trains ``sft`` and `TTT-Discover <../../recipes/tttd/README.md>`__. SAO, SDFT, SDPO, OPD and OpenClaw-RL need Slime.
 
 To check it, ``GET /reef/scenarios/{scenario}/artifacts`` lists a new artifact after a job.
 
