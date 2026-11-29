@@ -160,7 +160,7 @@ def test_in_manual_mode_a_client_chooses_the_generated_tasks_that_train(tmp_path
         "artifact_id": "r-1",
         "samples": [stage_item_id("tasks", "generated-tasks/harbor-00000-001")],
     }
-    p.queue_requests([TrainingRequest.from_dict(payload, request_id="train-1")])
+    p.queue_requests([TrainingRequest.from_json(payload, request_id="train-1")])
     assert p.ready(BATCH_SIZE) and handed_out_names(p) == ["harbor-00000-001"]
     assert train_job(p) == ["harbor-00000-001"]
     assert set(rollout_results(p.record2sample.task_store)) == {"harbor-00000-001"}

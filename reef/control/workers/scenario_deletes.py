@@ -21,7 +21,7 @@ from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.errors import ReefError
 from reef.execution.workers import ServiceWorker
-from reef.samples.service import SAMPLES_QUEUE, request_selection
+from reef.samples.service import RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE, request_selection
 from reef.storage.coordination.work_queue import JsonValue, LeaseExtender, WorkLeaseLostError, WorkQueue
 from reef.train.component import TrainingComponent
 from reef.train.job_queue import CHECKS_QUEUE, archive_item_id, cancel_scenario_jobs
@@ -230,7 +230,8 @@ class DeletedScenarioCleanup:
                 if archive is not None and archive.state == "failed":
                     self.queue.retry(CHECKS_QUEUE, item_id)
             selections = self.queue.items(SAMPLES_QUEUE, scenario=scenario)
-            for component_name in sorted({str(selection.payload["component"]) for selection in selections}):
+            components = {RECORD_SELECTION_KIND_CONTRACT.payload_of(selection).component for selection in selections}
+            for component_name in sorted(components):
                 request_selection(self.queue, scenario, component_name, trigger="delete")
         deadline = time.monotonic() + self.answer_seconds
         while pending := [item.id for item in self.queue.items(SAMPLES_QUEUE, scenario=scenario) if not item.final]:

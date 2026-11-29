@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
 from reef.core.errors import ReefError
 from reef.core.requirements import required_by
+from reef.core.training_request import TrainingRequest
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.sync import HarnessFiles, import_files, layer_install, merge_trees
 from reef.harness.tree import HarnessTree, validate_tree
@@ -34,6 +35,7 @@ from reef.train.harness_backend.records import read_job_records
 from reef.train.job_queue import job_records_content
 from reef.train.jobs import TRAINING_JOB_KEY, JobLoopState
 from reef.train.trainer import Trainer
+from reef.train.training_requests import request_of
 
 #: What each state means, in the words the page prints beside it.
 STATE_WORDS = {
@@ -261,7 +263,7 @@ def harness_request_progress(dispatcher: Dispatcher, scenario_name: str, record_
     """
     scenario = file_scenario(dispatcher, scenario_name)
     rows = list(reversed(scenario.harness_rows()))
-    record = request_view(scenario, record_id, rows)
+    view = request_view(scenario, record_id, rows)
     step = settled_step(rows, record_id)
     if step is not None:
         return {
@@ -278,7 +280,7 @@ def harness_request_progress(dispatcher: Dispatcher, scenario_name: str, record_
     progress = step_progress(scenario)
     reserved = files_trainer(scenario).pending_job_data
     consumed = reserved is not None and reserved.request is not None and reserved.request.id == record_id
-    state = request_state(record, progress, consumed)
+    state = request_state(view, progress, consumed)
     mine = progress if progress is not None and progress.request_id == record_id else None
     return {
         "request_id": record_id,
@@ -408,27 +410,37 @@ def running_request_id(scenario: Scenario) -> str | None:
     return None if progress is None or progress.request_id is None else str(progress.request_id)
 
 
-def request_view(scenario: Scenario, request_id: str, rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
-    """The training request ``request_id`` of ``scenario`` as the request page reads it: ``agent_record_id``,
-    ``payload`` and ``created_at``.
+@dataclass(frozen=True)
+class RequestView:
+    """A filed training request as the request page and its JSON answer read it.
 
-    A queued or recent request comes from its queue item. One whose item control deleted after the work retention
-    comes from the catalog row that settled it, which records the request (``metrics["training_request"]``), without
-    ``created_at``. Raise ``ArtifactNotFoundError`` when neither holds it.
+    Values: ``request`` is the request, with its ID; ``created_at`` is when control queued it, in seconds since the
+    epoch, or None when only the catalog row that settled it still records the request.
+
+    Purpose: ``request_view`` makes it; ``harness_request_progress`` and ``reef.api.request_page`` read it.
+    """
+
+    request: TrainingRequest
+    created_at: float | None
+
+
+def request_view(scenario: Scenario, request_id: str, rows: Sequence[Mapping[str, Any]]) -> RequestView:
+    """The training request ``request_id`` of ``scenario`` as the request page reads it.
+
+    A queued or recent request comes from its queue item (``request_of``). One whose item control deleted after the
+    work retention comes from the catalog row that settled it, which records the request
+    (``metrics["training_request"]``, the request's JSON with its ``id``), without ``created_at``. Raise
+    ``ArtifactNotFoundError`` when neither holds it.
     """
     item = None if scenario.training_requests is None else scenario.training_requests.get(request_id)
     if item is not None:
-        return {"agent_record_id": item.id, "payload": dict(item.payload), "created_at": item.created_at}
+        return RequestView(request_of(item), item.created_at)
     step = settled_step(rows, request_id)
     metrics = rows[step].get("metrics") if step is not None else None
     request = metrics.get("training_request") if isinstance(metrics, Mapping) else None
     if not isinstance(request, Mapping):
         raise ArtifactNotFoundError(f"scenario {scenario.name!r} has no harness request {request_id!r}")
-    return {
-        "agent_record_id": request_id,
-        "payload": {key: value for key, value in request.items() if key != "id"},
-        "created_at": None,
-    }
+    return RequestView(TrainingRequest.from_json(request, request_id=request_id), None)
 
 
 def result_of(row: Mapping[str, Any]) -> str:
@@ -489,9 +501,9 @@ def settled_step(rows: Sequence[Mapping[str, object]], record_id: str) -> int | 
     return None
 
 
-def request_state(record: Mapping[str, object], progress: JobProgress | None, consumed: bool) -> str:
+def request_state(view: RequestView, progress: JobProgress | None, consumed: bool) -> str:
     """Read the backend phase or reserved job data; an unreserved request is queued."""
-    if progress is not None and progress.request_id == record["agent_record_id"]:
+    if progress is not None and progress.request_id == view.request.id:
         return progress.phase
     if consumed:
         return "running"
