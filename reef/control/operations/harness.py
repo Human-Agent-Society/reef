@@ -16,7 +16,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
@@ -24,8 +24,10 @@ from reef.control.scenario.live_objects import harness_served_model
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
 from reef.core.errors import ReefError
+from reef.core.messages import Message, MessageError, read_bool, read_text, read_texts
 from reef.core.requirements import required_by
 from reef.core.training_request import TrainingRequest
+from reef.core.values import JsonValue
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.sync import HarnessFiles, import_files, layer_install, merge_trees
 from reef.harness.tree import HarnessTree, validate_tree
@@ -115,11 +117,65 @@ def harness_manifest(
     return manifest
 
 
-def harness_import(dispatcher: Dispatcher, scenario_name: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+@dataclass(frozen=True)
+class HarnessImportAnswer(Message):
+    """The answer of a harness sync (``harness_import``), the body of a ``POST /reef/harness/import`` response.
+
+    Fields:
+        artifact_id (non-empty string): the active harness artifact after the sync.
+        parent_artifact_id (non-empty string): the active artifact that the sync merged the files onto.
+        changed (boolean): whether the sync published a new artifact; when false, ``artifact_id`` is
+            ``parent_artifact_id``.
+        merged (boolean): whether the active tree differs from the tree of the artifact that the client installed,
+            so that the sync merged the client's changes onto a newer tree.
+        files (list of non-empty strings): the paths of the tree after the sync, sorted.
+        ignored (list of strings): the client's paths that no part of the harness takes, sorted.
+
+    Purpose: ``harness_import`` returns it; the harness routes send ``to_json()``, and the result of a
+    ``harness_sync`` item holds it (``reef.control.operations.harness_imports``).
+    """
+
+    artifact_id: str
+    parent_artifact_id: str
+    changed: bool
+    merged: bool
+    files: tuple[str, ...]
+    ignored: tuple[str, ...]
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {
+            "parent_artifact_id": self.parent_artifact_id,
+            "merged": self.merged,
+            "files": list(self.files),
+            "ignored": list(self.ignored),
+            "artifact_id": self.artifact_id,
+            "changed": self.changed,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        ignored = value.get("ignored")
+        # A client can send a file at the empty path, which no part takes.
+        if not isinstance(ignored, list) or not all(isinstance(path, str) for path in ignored):
+            raise MessageError("ignored must be a list of strings")
+        return cls(
+            read_text(value, "artifact_id"),
+            read_text(value, "parent_artifact_id"),
+            read_bool(value, "changed"),
+            read_bool(value, "merged"),
+            read_texts(value, "files"),
+            tuple(str(path) for path in ignored),
+        )
+
+
+def harness_import(
+    dispatcher: Dispatcher, scenario_name: str, files: Mapping[str, str], base_artifact_id: str | None
+) -> HarnessImportAnswer:
     """Commit a sync of a person's harness files: ``POST /reef/harness/import``.
 
-    ``payload["files"]`` maps each file's path under the adapter's render
-    roots to its text. ``payload["base_artifact_id"]`` identifies the installed artifact. The files become the tree that
+    ``files`` maps each file's path under the adapter's render
+    roots to its text. ``base_artifact_id`` identifies the installed artifact; when it is None, the call raises
+    ``ValueError`` after it found the scenario and its harness component. The files become the tree that
     ``reef.harness.sync.import_files`` reads against the base, and
     ``merge_trees`` puts the client's changes on the tree of the active
     artifact, not on the training start: a kept
@@ -135,18 +191,13 @@ def harness_import(dispatcher: Dispatcher, scenario_name: str, payload: Mapping[
     onto, whether it changed, whether it merged onto a newer snapshot than
     the base, the tree's paths, and the client's paths no part takes.
     """
-    files = payload.get("files")
-    if not isinstance(files, Mapping) or not all(
-        isinstance(path, str) and isinstance(text, str) for path, text in files.items()
-    ):
-        raise ValueError("files must map each path under the adapter's roots to the file's text")
     scenario = file_scenario(dispatcher, scenario_name)
     component = scenario.components.files_component
     if component is None:
         raise ArtifactNotFoundError(f"scenario {scenario.name!r} serves no harness component")
-    if payload.get("base_artifact_id") is None:
+    if base_artifact_id is None:
         raise ValueError("base_artifact_id must be the artifact the client installed")
-    base_artifact = harness_artifact(scenario, payload.get("base_artifact_id"))
+    base_artifact = harness_artifact(scenario, base_artifact_id)
     base_artifact_id = scenario.components.component_artifact(base_artifact, component).artifact_id
     descriptor = harness_descriptor(scenario)
     expected_selection = scenario.artifact_selection()
@@ -173,18 +224,11 @@ def harness_import(dispatcher: Dispatcher, scenario_name: str, payload: Mapping[
             "make each one match one side, or drop yours with sync --discard, then sync again"
         )
     tree = merge.tree
-    answer = {
-        "parent_artifact_id": active_manifest["artifact_id"],
-        "merged": base_tree != active,
-        "files": sorted(tree.files),
-        "ignored": list(imported.ignored),
-    }
+    parent_artifact_id = active_manifest["artifact_id"]
+    merged = base_tree != active
+    paths = tuple(sorted(tree.files))
     if tree == active:
-        return {
-            **answer,
-            "artifact_id": active_manifest["artifact_id"],
-            "changed": False,
-        }
+        return HarnessImportAnswer(parent_artifact_id, parent_artifact_id, False, merged, paths, imported.ignored)
     validation = validate_tree(tree, descriptor)
     if not validation.passed:
         raise ValueError(f"the synced harness fails validation: {validation.message()}")
@@ -212,11 +256,7 @@ def harness_import(dispatcher: Dispatcher, scenario_name: str, payload: Mapping[
         artifact.discard()
     _, selected = scenario.resolve_artifact(published.artifact_id, published.component)
     manifest = harness_manifest_for_artifact(scenario, selected, source=True)
-    return {
-        **answer,
-        "artifact_id": manifest["artifact_id"],
-        "changed": True,
-    }
+    return HarnessImportAnswer(manifest["artifact_id"], parent_artifact_id, True, merged, paths, imported.ignored)
 
 
 def harness_artifacts(dispatcher: Dispatcher, scenario_name: str) -> dict[str, Any]:
