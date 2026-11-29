@@ -17,7 +17,7 @@ module before adding another. Keep new test modules out of the `tests/` root.
 | `recipe/` | Shared recipe contracts and built-in recipes from `reef/recipe/` |
 | `recipes/<recipe>/` | Cookbook methods and their examples; use the method name for beta recipes too |
 | `api/` | HTTP contracts and service workflows across components |
-| `deploy/` | Deployment configuration, service startup, executors, and component selection |
+| `deploy/` | Deployment configuration, process startup, executors, and component selection |
 | `routing/` | The Semantic Router integration: routing policy, lifecycle, and the routing deployment |
 | `cli/`, `reef_client/` | CLI behavior and the separate `reef_client` package |
 | `contributing/` | Repository policy, documentation, and checks across shipped examples |

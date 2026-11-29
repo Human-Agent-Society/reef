@@ -174,10 +174,10 @@ storage:
 Training examples put native training flags in `training.options`, engine flags in
 `inference.options`, and inference GPU capacity/parallelism in `inference.num-gpus`
 and `inference.tensor-parallel-size`; Reef assembles their worker topology. Do not add `service` or `services` to Reef YAML. HTTP
-settings belong in `reef`. Deploy method-owned services independently and pass
+settings belong in `reef`. Deploy method-owned servers independently and pass
 their endpoints through recipe fields; Reef coordinates only native inference
 and training. See `recipes/openclawrl/examples/openclawrl/docker-compose.yaml`
-for external service startup and GPU isolation. Recipe fields and owned sections go
+for starting external servers and GPU isolation. Recipe fields and owned sections go
 under `recipe.config`. Docker Compose and third-party task files retain their
 own schemas.
 
@@ -187,7 +187,7 @@ own schemas.
    deployment recipe in YAML.
 2. Start `reef serve -c <yaml>` in the background; wait for `/healthz`.
    `reef serve` finds the `recipes/` package beside the YAML and puts it on
-   every service's `PYTHONPATH`; the script does not set it.
+   the `PYTHONPATH` of every process it starts; the script does not set it.
 3. Run reef-eval with `--with-editable "$PWD"` (installs `harness/`) and
    `--with reef-client` (installs the SDK from PyPI).
 4. reef-eval resolves `--agent harness:HarborAgent` and runs the Harbor task.

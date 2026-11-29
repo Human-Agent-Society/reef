@@ -243,7 +243,7 @@ def _apply_overrides(
 def build_serve_parser(
     *, service_arguments: bool = True, config: Mapping[str, Any] | None = None
 ) -> argparse.ArgumentParser:
-    """``reef serve``'s own arguments: the service child's parser plus the model flags.
+    """``reef serve``'s own arguments: the Reef server's parser plus the model flags.
 
     Only the launcher takes them."""
     parser = build_parser(service_arguments=service_arguments)
