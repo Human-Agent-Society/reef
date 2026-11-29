@@ -6,7 +6,7 @@ The flow of one generation, in the order it runs:
                     scored at most ``max_score`` go to a new generation run of ``spec`` as a ``records`` source. The
                     generator then collects: it reads every run of the scenario that still works, this round's and
                     those of earlier rounds, and takes each task that a run published since the last collection. It
-                    returns as soon as ``min_tasks`` new tasks are there, or when no run still works. So a run goes
+                    returns as soon as ``min_tasks`` new tasks downloaded, or when no run still works. So a run goes
                     on across rounds: a task that one round's training does not wait for trains in a later round.
                     Each task gets the record IDs of the session that it came from as its source records.
     validate        Harbor's oracle and nop agents on this host: the reference solution scores 1 and doing nothing
@@ -250,8 +250,9 @@ class TrafficTaskGenerator(TaskGenerator):
         return run
 
     async def collected(self, generation: int) -> tuple[HarborTask, ...]:
-        """The tasks that the runs published and no generation took yet, once there are ``min_tasks`` of them or
-        no run works. A run that ended, and whose tasks were all delivered, is done and is not read again."""
+        """The tasks that the runs published and no generation took yet, once ``min_tasks`` of them downloaded or no
+        run works. A run that ended, and whose tasks were all delivered, is done and is not read again."""
+        tasks: list[HarborTask] = []
         while True:
             fresh: dict[str, list[str]] = {}
             ended: dict[str, str] = {}
@@ -280,15 +281,16 @@ class TrafficTaskGenerator(TaskGenerator):
                     logger.warning("the generation run %s is stuck: cancelled", run.run_id)
                 else:
                     working += 1
-            if sum(map(len, fresh.values())) >= self.settings.min_tasks or not working:
+            # Only a task that downloaded counts: one that does not is taken at a later collection.
+            tasks += await self.downloaded_tasks(fresh, generation)
+            for run_generation, state in ended.items():
+                if all(self.state.read(f"delivered/{name}") is not None for name in fresh[run_generation]):
+                    self.state.write(f"done/{run_generation}", json.dumps({"state": state}))
+            if len(tasks) >= self.settings.min_tasks or not working:
                 break
             await asyncio.sleep(self.settings.poll_seconds)
-        tasks = await self.downloaded_tasks(fresh, generation)
-        for run_generation, state in ended.items():
-            if all(self.state.read(f"delivered/{name}") is not None for name in fresh[run_generation]):
-                self.state.write(f"done/{run_generation}", json.dumps({"state": state}))
-        logger.info("generation %d: %d tasks from %d runs, %d runs work", generation, len(tasks), len(fresh), working)
-        return tasks
+        logger.info("generation %d: %d tasks, %d runs work", generation, len(tasks), working)
+        return tuple(tasks)
 
     def stuck(self, run: GenerationRun) -> bool:
         """Whether the running ``run`` kept the same progress for ``stall_seconds``."""

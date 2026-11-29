@@ -222,3 +222,21 @@ def test_a_start_waits_while_the_workspace_has_its_most_runs(tmp_path: Path) -> 
     service.start = start
     tasks = asyncio.run(traffic_generator(tmp_path, service).generate(request(*session("a", 0.0))))
     assert len(service.started) == 1 and len(tasks) == 1
+
+
+def test_a_task_that_does_not_download_does_not_count_and_is_taken_at_the_next_look(tmp_path: Path) -> None:
+    service = MemoryGenerationService(polls_to_end=10**9, publish_per_read=1)
+    generator = traffic_generator(tmp_path, service, min_tasks=2)
+    original, refused = service.download_task, {"fail-000000000000__task"}
+
+    async def download(name: str, directory: Path) -> Path:
+        if name in refused:
+            refused.discard(name)
+            raise generator_module.GenerationServiceError(f"the download of the task {name} answered 404")
+        return await original(name, directory)
+
+    service.download_task = download
+    failures = [record for name in "abcd" for record in session(name, 0.0)]
+    tasks = asyncio.run(generator.generate(request(*failures, generation=0)))
+    # The first task did not download at the first look: it did not count, and the next look took it.
+    assert not refused and len(tasks) == 2 and len({task.name for task in tasks}) == 2
