@@ -33,6 +33,7 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import (
+    CALLS_SETTLE_SECONDS,
     CANCELLED_ERROR,
     FAILURE_CHECK_ROLLOUTS,
     FAILURES_ERROR,
@@ -65,6 +66,7 @@ from reef.core.tasks import write_harbor_task
 from reef.core.trajectories import CONVERSATION_FIELDS
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate, activation_reference
 from reef.evaluation.rollout_worker import (
+    AGENT_CALLS_METADATA,
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
     TASK_TEMPLATE_KIND,
@@ -2059,6 +2061,53 @@ def test_a_retry_keeps_max_concurrent_rollouts_and_queues_the_others_as_rollouts
             assert not any(
                 item.metadata.get("waits_for_retry") for item in queue.items(EVALUATIONS_QUEUE, scenario="s")
             )
+
+    asyncio.run(run())
+
+
+def test_the_calls_of_an_ended_rollout_are_complete_when_the_store_keeps_its_counted_calls(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
+    queue = dispatcher.queue
+    evaluations = ArtifactEvaluations(dispatcher)
+
+    async def taken() -> WorkItem:
+        for _ in range(200):
+            item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+            if item is not None:
+                return item
+            await asyncio.sleep(0.05)
+        raise AssertionError("no rollout entered the queue")
+
+    async def run() -> None:
+        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
+            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
+            evaluation_id = accepted["evaluation_id"]
+            route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
+
+            def keep_call(index: int) -> None:
+                summary = EvaluationCallSummary(0, 0, 1, index, "/v1/chat/completions", 200, 5.0, 0.1, 3, 1, "stop", 0)
+                call = EvaluationCall(summary, {"messages": []}, {"choices": []})
+                dispatcher.add_evaluation_call("s", evaluation_id, artifact_id, call)
+
+            async def count() -> int:
+                rows = (await (await client.get(f"{route}/rollouts", headers=AUTH)).json())["rollouts"]
+                return rows[0]["calls"]["count"]
+
+            item = await taken()
+            # The worker counted two agent calls and ended the attempt; the store keeps one of them so far.
+            queue.write_metadata(EVALUATIONS_QUEUE, item.id, AGENT_CALLS_METADATA, {"1": 2})
+            keep_call(0)
+            queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
+            ended = queue.read(EVALUATIONS_QUEUE, item.id)
+            assert await count() == 1
+            assert not evaluations.rollout_calls_kept("s", evaluation_id, ended, ended.ended_at)
+            assert evaluations.rollout_calls_kept("s", evaluation_id, ended, ended.ended_at + CALLS_SETTLE_SECONDS)
+            keep_call(1)
+            assert await count() == 2, "the totals that missed a call are read again"
+            assert evaluations.rollout_calls_kept("s", evaluation_id, ended, ended.ended_at)
 
     asyncio.run(run())
 

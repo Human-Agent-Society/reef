@@ -585,6 +585,7 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
 Metadata keys:
 
 - ``waits_for_retry``: true on a final rollout item that a retry or a resume runs again once max_concurrent_rollouts lets it, else false or missing; control writes it and reads it.
+- ``agent_calls``: an object of each attempt, as a decimal string, to the number of agent calls that it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls check them against it (agent_calls_kept).
 
 ``data``
 ~~~~~~~~

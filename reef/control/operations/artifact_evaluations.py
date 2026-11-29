@@ -31,7 +31,7 @@ import queue
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal, cast, overload
@@ -78,6 +78,7 @@ from reef.evaluation.rollout_worker import (
     EvaluationRollout,
     RolloutResult,
     TreeHarness,
+    agent_calls_kept,
     harbor_agent,
     item_position,
     rollout_item_id,
@@ -113,6 +114,10 @@ from reef.storage.scenario.record_items import (
 
 logger = logging.getLogger(__name__)
 
+#: The seconds after the end of a rollout item after which a reader takes its kept calls as complete, though the store
+#: misses some (``ArtifactEvaluations.rollout_calls_kept``): a worker keeps its calls within seconds, so a call that is
+#: still missing then was lost.
+CALLS_SETTLE_SECONDS = 1800.0
 #: The error of an evaluation whose rollouts are no longer in the queue, so they never end.
 STOPPED_ERROR = "the service that held this evaluation stopped before it ended"
 #: The error of an evaluation that a client cancelled.
@@ -376,9 +381,11 @@ class EndedCallTotals:
     ``ENDED_CALL_TOTALS_ENTRIES`` keys, in the order of their last use. ``lock`` guards ``entries`` for the threads
     of concurrent routes.
 
-    A worker keeps every call of a rollout before it ends the rollout's item
-    (``reef.evaluation.rollout_worker``), so an ended rollout gets no new call until a retry or a resume runs it
-    again. Its next end has a higher ``attempt_count``, so an entry describes the calls of one end of the rollout.
+    A worker writes how many agent calls each attempt captured before it ends the rollout's item, and keeps them
+    after (``reef.evaluation.rollout_worker.AGENT_CALLS_METADATA``). So ``rollout_views`` adds an entry only once the
+    store keeps that many (``agent_calls_kept``); after that, the rollout gets no new call until a retry or a resume
+    runs it again. Its next end has a higher ``attempt_count``, so an entry describes the calls of one end of the
+    rollout.
 
     Operations: ``read(scenario, evaluation_id, item)`` is the totals of the entry of the rollout item ``item`` when
     ``item`` ended (``rollout_ended``) with the entry's ``attempt_count`` and ``ended_at``; else None.
@@ -2005,11 +2012,14 @@ class ArtifactEvaluations:
                     )
                 )
             read: dict[tuple[int, int], dict[Caller, EvaluationCallTotals]] = {position: {} for position in unread}
+            agent_calls: dict[tuple[int, int], Counter[int]] = {position: Counter() for position in unread}
             for call_item in kept:
                 summary = evaluation_call_summary(call_item)
                 of_rollout = read.get((summary.task_index, summary.repeat))
                 if of_rollout is None:
                     continue
+                if summary.caller == "agent":
+                    agent_calls[(summary.task_index, summary.repeat)][summary.attempt] += 1
                 found = of_rollout.get(summary.caller)
                 of_rollout[summary.caller] = EvaluationCallTotals(
                     (0 if found is None else found.count) + 1,
@@ -2020,7 +2030,8 @@ class ArtifactEvaluations:
             for position, of_rollout in read.items():
                 totals[position] = of_rollout
                 queued = by_position.get(position)
-                if queued is not None:
+                # Totals that miss calls on their way to the store are read again until the store keeps them all.
+                if queued is not None and agent_calls_kept(queued, agent_calls[position]):
                     self.ended_call_totals.add(scenario, evaluation_id, queued, of_rollout)
         fields: tuple[tuple[Caller, str], ...] = (("agent", "calls"), ("verifier", "verifier_calls"))
         for view in listed:
@@ -2036,6 +2047,23 @@ class ArtifactEvaluations:
         owner = self.dispatcher.scenario_owner(scenario)
         data = self.dispatcher.data_store
         return None if data is None or owner is None else (data, owner)
+
+    def rollout_calls_kept(self, scenario: str, evaluation_id: str, item: WorkItem, now: float) -> bool:
+        """Whether a reader of the ended rollout item ``item`` of evaluation ``evaluation_id`` can take its kept calls
+        as complete at the time ``now``: the store keeps each agent call that its attempts counted
+        (``agent_calls_kept``), or ``CALLS_SETTLE_SECONDS`` passed since the item ended. A call that is missing then
+        is lost, for example when its process was killed before the store kept it; the reader goes on without it.
+        An item that has not ended is not complete."""
+        if item.ended_at is None:
+            return False
+        if now - item.ended_at >= CALLS_SETTLE_SECONDS:
+            return True
+        task_index, repeat = item_position(item.id)[1:]
+        kept = Counter(
+            int(call.metadata["origin"]["evaluation"]["attempt"])
+            for call in self.rollout_items(scenario, evaluation_id, task_index, repeat, "agent")
+        )
+        return agent_calls_kept(item, kept)
 
     def rollout_items(
         self, scenario: str, evaluation_id: str, task_index: int, repeat: int, caller: Caller
@@ -2288,6 +2316,7 @@ class ArtifactEvaluations:
 
 
 __all__ = [
+    "CALLS_SETTLE_SECONDS",
     "CANCELLED_ERROR",
     "FAILURES_ERROR",
     "QUEUE_OWNER",
