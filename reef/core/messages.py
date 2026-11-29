@@ -10,7 +10,8 @@ the producer builds the message and stores ``to_json()``, and every reader parse
 ``reef.api.contracts`` lists every queue and every service.
 
 The readers below check one key of a stored object and raise ``MessageError``, a ``ValueError``, naming the key.
-A queue worker fails an item whose payload is not a valid message for good, since a retry reads the same payload.
+A queue worker that keeps ``ValueError`` among its permanent errors, as ``QueueWorker`` does by default, fails an
+item whose payload is not a valid message for good, since a retry reads the same payload.
 """
 
 from __future__ import annotations
@@ -21,10 +22,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Self
 
+from reef.core.errors import ReefError
 from reef.core.values import JsonValue
 
 
-class MessageError(ValueError):
+class MessageError(ReefError, ValueError):
     """A stored JSON object is not a valid message: a key is missing, or its value has the wrong type or range."""
 
 
@@ -99,6 +101,13 @@ def read_string(value: Mapping[str, JsonValue], key: str, default: str | None = 
     if not isinstance(text, str):
         raise MessageError(f"{key} must be a string")
     return text
+
+
+def read_optional_string(value: Mapping[str, JsonValue], key: str) -> str | None:
+    """The string at ``key``, which can be empty, or None when the key is missing or null."""
+    if value.get(key) is None:
+        return None
+    return read_string(value, key)
 
 
 def read_object(
@@ -193,6 +202,7 @@ __all__ = [
     "read_optional_int",
     "read_optional_number",
     "read_optional_object",
+    "read_optional_string",
     "read_optional_text",
     "read_string",
     "read_text",
