@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="892" viewBox="0 0 680 892" role="img" aria-label="The packages of reef/ in four layers. A package imports from its own layer and the layers below.">
+<title>The packages of reef/ in four layers. A package imports from its own layer and the layers below.</title>
+<rect width="680" height="892" rx="12" fill="#ffffff"/>
+<rect x="20" y="20" width="640" height="105" rx="10" fill="none" stroke="#2f62c4" stroke-width="1.5"/>
+<text x="36" y="43" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13"><tspan font-size="15" font-weight="600" fill="#2f62c4">Entry</tspan><tspan dx="10" fill="#6b645d">how a command or an HTTP request reaches Reef.</tspan></text>
+<rect x="191" y="54" width="143" height="55" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="203" y="75" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">deploy</text>
+<text x="203" y="96" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">routing/</text>
+<rect x="346" y="54" width="143" height="55" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="358" y="75" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">api</text>
+<text x="358" y="96" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">routes/</text>
+<path d="M340 131 V151 M335 146 L340 152 L345 146" fill="none" stroke="#78716c" stroke-width="1.5"/>
+<text x="352" y="146" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#78716c">imports</text>
+<rect x="20" y="159" width="640" height="139" rx="10" fill="none" stroke="#0d6b62" stroke-width="1.5"/>
+<text x="36" y="182" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13"><tspan font-size="15" font-weight="600" fill="#0d6b62">Control</tspan><tspan dx="10" fill="#6b645d">the loaded scenarios, their commits and their workers.</tspan></text>
+<rect x="268" y="193" width="143" height="89" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="280" y="214" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">control</text>
+<text x="280" y="235" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">scenario/</text>
+<text x="280" y="252" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">workers/</text>
+<text x="280" y="269" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">operations/</text>
+<path d="M340 304 V324 M335 319 L340 325 L345 319" fill="none" stroke="#78716c" stroke-width="1.5"/>
+<text x="352" y="319" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#78716c">imports</text>
+<rect x="20" y="332" width="640" height="308" rx="10" fill="none" stroke="#8f3168" stroke-width="1.5"/>
+<text x="36" y="355" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13"><tspan font-size="15" font-weight="600" fill="#8f3168">Domain</tspan><tspan dx="10" fill="#6b645d">one package for each capability of learning, serving and agents.</tspan></text>
+<rect x="36" y="366" width="143" height="123" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="48" y="387" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">recipe</text>
+<text x="48" y="408" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">dataset/</text>
+<text x="48" y="425" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">generated_tasks/</text>
+<text x="48" y="442" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">sft/</text>
+<rect x="191" y="366" width="143" height="123" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="203" y="387" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">samples</text>
+<text x="203" y="408" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">service/</text>
+<text x="203" y="425" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">generator/</text>
+<rect x="346" y="366" width="143" height="123" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="358" y="387" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">train</text>
+<text x="358" y="408" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">sample2job/</text>
+<text x="358" y="425" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">slime_backend/</text>
+<text x="358" y="442" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">tinker_backend/</text>
+<text x="358" y="459" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">harness_backend/</text>
+<text x="358" y="476" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">types/</text>
+<rect x="501" y="366" width="143" height="123" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="513" y="387" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">evaluation</text>
+<text x="513" y="408" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">harness/</text>
+<rect x="113" y="501" width="143" height="123" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="125" y="522" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">inference</text>
+<text x="125" y="543" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">sglang/</text>
+<text x="125" y="560" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">vllm/</text>
+<text x="125" y="577" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">remote/</text>
+<rect x="268" y="501" width="143" height="123" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="280" y="522" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">routing</text>
+<rect x="423" y="501" width="143" height="123" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="435" y="522" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">harness</text>
+<text x="435" y="543" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">tree/</text>
+<text x="435" y="560" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">adapters/</text>
+<text x="435" y="577" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">tasks/</text>
+<text x="435" y="594" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">harbor/</text>
+<text x="435" y="611" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">runners/</text>
+<path d="M340 646 V666 M335 661 L340 667 L345 661" fill="none" stroke="#78716c" stroke-width="1.5"/>
+<text x="352" y="661" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#78716c">imports</text>
+<rect x="20" y="674" width="640" height="198" rx="10" fill="none" stroke="#6a4fb0" stroke-width="1.5"/>
+<text x="36" y="697" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13"><tspan font-size="15" font-weight="600" fill="#6a4fb0">Foundation</tspan><tspan dx="10" fill="#6b645d">the shared mechanisms, which know no domain.</tspan></text>
+<rect x="36" y="708" width="143" height="106" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="48" y="729" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">core</text>
+<text x="48" y="750" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">reports/</text>
+<text x="48" y="767" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">tasks/</text>
+<rect x="191" y="708" width="143" height="106" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="203" y="729" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">storage</text>
+<text x="203" y="750" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">sql/</text>
+<text x="203" y="767" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">scenario/</text>
+<text x="203" y="784" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">data/</text>
+<text x="203" y="801" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">coordination/</text>
+<rect x="346" y="708" width="143" height="106" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="358" y="729" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">artifact</text>
+<rect x="501" y="708" width="143" height="106" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="513" y="729" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">execution</text>
+<text x="513" y="750" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">executor/</text>
+<text x="513" y="767" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6b645d">sandbox/</text>
+<rect x="191" y="826" width="143" height="30" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="203" y="847" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">observability</text>
+<rect x="346" y="826" width="143" height="30" rx="6" fill="#f5f5f4" stroke="#d6d3d1"/>
+<text x="358" y="847" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" font-weight="600" fill="#1c1917">tinker</text>
+</svg>

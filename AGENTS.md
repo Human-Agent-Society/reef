@@ -44,30 +44,23 @@ precedence over repository guidance.
 
 Reef connects inference, feedback, learning, and versioned delivery for model
 weights and agent harnesses. The distribution is `reef-infra`; imports use
-`reef`. Use the [codebase map](docs/contributing/codebase-structure.rst) and the
-affected package's `__init__.py` docstring to find the owner of a change.
+`reef`.
 
-| Location | Responsibility |
-| --- | --- |
-| `reef/core/` | Shared value types, wire contracts, and errors |
-| `reef/control/` | The loaded scenarios: scenario state, commit ordering, and recovery (`scenario/`), their coordination, control's background workers (`workers/`), and the operations that a client asks for, without HTTP (`operations/`) |
-| `reef/api/` | The HTTP process of each service: routes, authentication, streaming, and the assembly of the app |
-| `reef/deploy/` | `reef serve`: the configuration of a deployment and the startup of its processes |
-| `reef/recipe/`, `reef/train/` | Recipe contracts, built-in recipes, the training pipeline, training, and backend integrations |
-| `reef/evaluation/` | Candidate evaluation: running and scoring evaluation runs, deciding whether a candidate is published, and plugin configuration |
-| `reef/inference/` | Inference contracts, serving runtimes, and concrete inference integrations, engine control, and weight reception |
-| `reef/routing/` | The Semantic Router integration: the routing manifest, the routing preview, and the router container of a managed deployment |
-| `reef/tinker/` | Tinker SDK pieces that the Tinker training component and the Tinker serving runtime share |
-| `reef/artifact/` | Versioned artifacts, repositories, and the components a recipe declares |
-| `reef/storage/` | Storage contracts, persistence, and retention: the stores of a scenario (`scenario/`), the data store (`data/`), the coordination store (`coordination/`), and their SQLite and PostgreSQL implementations (`sql/`) |
-| `reef/harness/` | Harness adapters, rendering, runners, and trajectories |
-| `reef/execution/` | Shared job scheduling, local process ownership, worker executors, sandbox isolation, file transfer, and cleanup |
-| `reef/samples/` | The record-to-sample stage (`Record2Sample`): which records Reef uses, which train together (report grouping, judging, eligibility checks, the staleness check), and their samples; the samples service (`service/`); and the generator service that writes, checks, and plays Harbor tasks (`generator/`) |
-| `reef/train/sample2job/` | The sample-to-job stage: the samples of the next job into one training job's data (`Sample2Job`), and the job size `job_samples` |
-| `reef/samples/context.py` | The context that the training pipeline and its stages read for one scenario |
-| `recipes/`, `tutorials/` | Method implementations, runnable examples, and tutorials |
-| `tests/`, `docs/`, `docker/` | Verification, documentation, and deployment environments |
+[Codebase structure](docs/contributing/codebase-structure.rst) is the map of
+the code: the layer and the responsibility of each package under `reef/`, its
+subpackages, and the import rule between layers. Read it, then the
+`__init__.py` docstring of the affected package, to find the owner of a change.
 
+- Keep the code structure and its map in step, in the same pull request. When
+  you add, remove, rename, or move a package or a subpackage, or change what a
+  package owns, update the package's row in that table and its `__init__.py`
+  docstring. Then run
+  `.venv/bin/python .github/scripts/check_codebase_structure.py --write` to
+  draw the layer diagram again. `tests/contributing/test_codebase_structure.py`
+  fails when the table, the diagram, the docstrings, or the imports disagree.
+- A package imports only from its own layer and from the layers below, at any
+  scope. Fix an import that goes up by moving the shared code down, not by
+  moving the import into a function.
 - Keep shared mechanisms in `reef/` and method-specific policy in `recipes/`.
   The core must not import cookbook methods; `recipes/` does not ship in the
   Reef wheel.

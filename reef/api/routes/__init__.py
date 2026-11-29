@@ -1,3 +1,10 @@
+"""The aiohttp routes of the services: each module registers the routes of one resource.
+
+A route parses the request and calls ``reef.api.request_handling`` or an operation of ``reef.control.operations``.
+``register_routes`` registers the routes of control's app, and ``register_data_service_routes`` those of the data
+service's app.
+"""
+
 from __future__ import annotations
 
 from aiohttp import web
