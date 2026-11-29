@@ -57,6 +57,7 @@ from reef.execution.sandbox.agentenv.build import (
     DOCKERFILE_BUILD_VARIABLE,
     AgentEnvTemplates,
     DockerfileBuild,
+    TemplateBuildDeferredError,
     dockerfile_build,
     dockerfile_sets_start_command,
 )
@@ -483,12 +484,13 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
     # environment that builds no template refuses; with a Compose project, ``aenv build --image`` builds the image of
     # the main service; with ``builds_with_aenv``, ``aenv build`` builds the template; else the Dockerfile is
     # ``dockerfile_with_copy_modes`` of the task's Dockerfile. Harbor's retry policy applies to builds. A trial that
-    # cannot build fails immediately.
+    # cannot build, or whose AgentENV deployment defers new template builds, fails immediately.
     # The parity test in tests/sandbox/test_task_environment.py compares the build with Harbor's for a Dockerfile
     # without ``--chmod``.
     @retry(
         # tenacity gives every BaseException to the condition. A cancelled build must end, not build again.
-        retry=retry_if_exception_type(Exception) & retry_if_not_exception_type(TemplateNotPreparedError),
+        retry=retry_if_exception_type(Exception)
+        & retry_if_not_exception_type((TemplateNotPreparedError, TemplateBuildDeferredError)),
         stop=stop_after_attempt(2),
         wait=wait_exponential(multiplier=1, min=1, max=10),
         reraise=True,
