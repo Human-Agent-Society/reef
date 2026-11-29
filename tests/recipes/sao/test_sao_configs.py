@@ -448,6 +448,7 @@ def test_user_facing_example_deployments_are_discovered() -> None:
         "recipes/beta/coral/examples/coral_demo/serve.yaml",
         "recipes/beta/spade/examples/tinker/serve.yaml",
         "recipes/basic/local-sglang.yaml",
+        "recipes/minimal/examples/tinker/serve.yaml",
         "recipes/openclawrl/examples/openclawrl/serve.yaml",
         "recipes/tttd/examples/guidance_ttt/serve.yaml",
         "recipes/ace/examples/serve.yaml",

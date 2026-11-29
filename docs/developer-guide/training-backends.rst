@@ -2,7 +2,7 @@ Training backends
 =================
 
 Add a backend for a framework or hosted training service.
-Method authors normally need only an `objective <recipe-training-service.rst>`__.
+Method authors normally need only an `objective <write-a-recipe.rst#training-objective>`__.
 
 Deployment and factory
 ----------------------

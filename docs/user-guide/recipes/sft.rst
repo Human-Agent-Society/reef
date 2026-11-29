@@ -76,5 +76,5 @@ Rendering can split a conversation into segments; if any segment exceeds
 ``max_tokens``, the whole trajectory is excluded.
 
 See `Job parameters
-<../../developer-guide/recipe-training-service.rst#job-parameters>`__ for
-packing, checkpoints, and training different sample kinds.
+<../../developer-guide/write-a-recipe.rst#job-parameters>`__ for
+the parameters of each job, such as packing and checkpoints.
