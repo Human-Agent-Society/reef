@@ -5,10 +5,11 @@ Slime trains in the HTTP service's process: the runtime factory builds a
 Serving is not Slime's: the deployment's ``inference`` section configures it
 (``reef.api.serving``), and an activated checkpoint reaches the
 serving engines as files. Each job runs in a driver of its own, which Slime
-places; Slime's native options in ``training.options`` reach it unread,
+places. Slime's native options in ``training.options`` reach it unread,
 including those of the rollout engines that a task job's rollouts call
-(``rollout-num-gpus``, ``colocate``, ``sglang-*``). A distillation teacher runs
-as its own service.
+(``rollout-num-gpus``, ``colocate``, ``sglang-*``); only their relative paths
+become absolute (``slime_options``). A distillation teacher runs as its own
+service.
 """
 
 from __future__ import annotations
@@ -79,6 +80,65 @@ def expand_option_references(
     return {name: _expand(value) for name, value in options.items()}
 
 
+#: The Slime options (Slime's, Megatron's and Reef's) whose value is a file or directory path, or a path template
+#: such as ``save-hf``'s ``<root>/hf/{rollout_id}``.
+SLIME_PATH_OPTIONS = frozenset(
+    {
+        "ci-load-grad-norm",
+        "ci-save-grad-norm",
+        "critic-init",
+        "critic-save",
+        "custom-config-path",
+        "dump-details",
+        "hf-checkpoint",
+        "load",
+        "load-debug-rollout-data",
+        "load-forge-rollout-data",
+        "megatron-config-path",
+        "memory-snapshot-dir",
+        "opd-teacher-load",
+        "pretrained-checkpoint",
+        "prompt-data",
+        "ref-load",
+        "rollout-data-dir",
+        "save",
+        "save-debug-rollout-data",
+        "save-debug-train-data",
+        "save-hf",
+        "tensorboard-dir",
+        "update-weight-disk-dir",
+        "wandb-dir",
+    }
+)
+#: The Slime option whose values are pairs of a dataset name and its path: ``[name, path, name, path, ...]``.
+SLIME_NAMED_PATHS_OPTION = "eval-prompt-data"
+
+
+def absolute_path(path: str) -> str:
+    """``path`` with ``~`` expanded and, when relative, joined to this process's working directory."""
+    return os.path.abspath(os.path.expanduser(path))
+
+
+def slime_options(settings: Mapping[str, Any]) -> dict[str, OptionValue]:
+    """The deployment's Slime options, with configuration references and relative paths resolved.
+
+    References such as ``${reef.model_path}`` resolve against ``settings``. Each non-empty path of a path option
+    (``SLIME_PATH_OPTIONS``, and the paths of ``SLIME_NAMED_PATHS_OPTION``) becomes ``absolute_path`` of it. This
+    process is the HTTP service, whose working directory is also the base of the relative ``storage`` paths. Each
+    job's driver and Slime's workers run in other working directories, so they get only absolute paths.
+    """
+    options = expand_option_references({"reef": dict(settings)}, settings.get("training_backend_options") or {})
+    for name, value in options.items():
+        if name in SLIME_PATH_OPTIONS and isinstance(value, str) and value.strip():
+            options[name] = absolute_path(value)
+        elif name == SLIME_NAMED_PATHS_OPTION and isinstance(value, list):
+            options[name] = [
+                absolute_path(item) if index % 2 and isinstance(item, str) and item.strip() else item
+                for index, item in enumerate(value)
+            ]
+    return options
+
+
 #: The variable that carries the teacher engine's URL to the HTTP service, where Slime trains.
 TEACHER_URL_ENV = "REEF_DISTILL_TEACHER_URL"
 
@@ -88,18 +148,16 @@ def slime_arguments(settings: Mapping[str, Any], *, loss_family: str, environ: M
 
     The arguments configure Slime only; the serving engines are the inference
     section's, and a job's driver adds ``--rollout-num-gpus=0`` to a job that
-    rolls nothing out. References such as
-    ``${reef.model_path}`` in the options resolve against ``settings``, and the
+    rolls nothing out. The options are ``slime_options(settings)``, and the
     teacher's URL comes from ``TEACHER_URL_ENV`` in ``environ``.
     """
-    config = {"reef": dict(settings)}
-    training_options = expand_option_references(config, settings.get("training_backend_options") or {})
+    training_options = slime_options(settings)
     if settings.get("teacher_model_path"):
         if not loss_family:
             raise DeployConfigError("a teacher engine requires a distillation loss family")
         managed = {
             f"{loss_family}-teacher-url": environ[TEACHER_URL_ENV],
-            f"{loss_family}-teacher-model-path": settings["teacher_model_path"],
+            f"{loss_family}-teacher-model-path": absolute_path(settings["teacher_model_path"]),
             f"{loss_family}-teacher-timeout": settings.get("teacher_timeout", 300.0),
         }
         if any(name in training_options for name in (*managed, f"{loss_family}-teacher-checkpoint")):
@@ -238,10 +296,8 @@ class SlimeComponentFactory(TrainingComponentFactory):
         The teacher's options state no fact, so the teacher's URL is not read. ``RuntimeConfigError`` for options
         that state no facts, such as ones without ``hf-checkpoint``.
         """
-        settings = config["settings"]
-        options = expand_option_references({"reef": dict(settings)}, settings.get("training_backend_options") or {})
         try:
-            return SlimeFacts.from_arguments(native_arguments(options))
+            return SlimeFacts.from_arguments(native_arguments(slime_options(config["settings"])))
         except ValueError as exc:
             raise RuntimeConfigError(str(exc)) from exc
 
