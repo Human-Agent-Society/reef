@@ -223,7 +223,7 @@ def test_a_training_worker_start_failure_closes_its_component_and_queue(
 def test_the_training_service_keeps_composite_harness_evaluation_on_the_served_endpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = replace(settings(tmp_path), served_url="http://reef-control:8000")
+    config = replace(settings(tmp_path), served_url="http://reef-inference:8000")
     # The training service builds the harness training component from the recipe's settings, after the live
     # objects have the served endpoint.
     harness = load_recipe(HarnessEvolutionRecipe, evolution_config(state_dir=str(tmp_path / "harness")), {})
@@ -249,7 +249,7 @@ def test_the_training_service_keeps_composite_harness_evaluation_on_the_served_e
 
     asyncio.run(run())
     assert len(bindings) == 1
-    assert bindings[0].base_url == "http://reef-control:8000/reef/scenarios/math/components/harness/evaluation"
+    assert bindings[0].base_url == "http://reef-inference:8000/reef/scenarios/math/components/harness/evaluation"
     assert bindings[0].api_key is None
 
 
@@ -425,6 +425,32 @@ def test_the_inference_component_answers_from_served_models_alone(tmp_path: Path
                 "/v1/chat/completions", headers={**auth, "x-reef-scenario": "math"}, json={"model": "m"}
             )
             assert missing.status == 404
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("layout", "model_status", "report_status"),
+    [("one process", 400, 400), ("control", 404, 400), ("inference", 400, 404), ("data", 404, 404)],
+)
+def test_the_inference_service_alone_answers_the_model_routes_of_a_split_deployment(
+    tmp_path: Path, layout: str, model_status: int, report_status: int
+) -> None:
+    # 400 is the route's answer to a body without a scenario; 404 is a route that the app does not serve.
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    config = settings(tmp_path)
+    if layout == "one process":
+        app = assembly.build_app(config, environ={})
+    elif layout == "control":
+        app = assembly.build_app(config, environ={}, components=frozenset({"control"}))
+    else:
+        app = build_service_app(layout, config)
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            assert (await client.post("/v1/chat/completions", headers=auth, json={})).status == model_status
+            assert (await client.post("/reef/report", headers=auth, json={})).status == report_status
 
     asyncio.run(run())
 

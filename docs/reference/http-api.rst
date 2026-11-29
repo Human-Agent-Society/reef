@@ -23,7 +23,7 @@ data rows.
    * - ``POST /v1/*``, ``.../v1/*``, ``.../evaluation/v1/*``, ``.../artifacts/{artifact_id}/v1/*``,
        ``.../inference/*``
      - Model requests
-     - inference, control
+     - inference
      - `Inference <http-api-inference.rst>`__
    * - ``/reef/report``, ``/reef/records*``, ``.../records*``, ``.../operations``, ``.../commits``
      - Feedback, history

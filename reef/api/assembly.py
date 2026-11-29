@@ -838,6 +838,8 @@ def build_app(
             ),
             harness_inference_url=settings.harness_inference_url,
             max_task_archive_bytes=settings.max_task_archive_bytes,
+            upstream_api_key=settings.upstream_api_key,
+            inference_timeout_s=settings.inference_timeout_s,
         )
     except BaseException:
         with suppress(Exception):

@@ -1,7 +1,7 @@
 """The docs/reference/http-api*.rst pages match the routes of the code.
 
 Each public route has one section headed ````METHOD /path```` with the same fields, and each such heading names a
-route. The grid tables on these pages stay aligned: the docs site drops a short row's cell and reports nothing.
+route. Its ``**Served by:**`` names the services whose app answers the route in a split deployment. The grid tables on these pages stay aligned: the docs site drops a short row's cell and reports nothing.
 """
 
 from __future__ import annotations
@@ -10,8 +10,18 @@ import re
 from contextlib import closing
 from pathlib import Path
 
-from reef.api.app import create_app
-from reef.control.dispatcher import build_default_dispatcher
+from aiohttp import web
+
+from reef.api.app import create_app, create_data_app
+from reef.api.inference_service import build_inference_app
+from reef.api.request_handling import RequestHandling
+from reef.api.routes.harness import register_harness_routes
+from reef.artifact import InMemoryRepositoryBackend
+from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.control.operations.harness_imports import QueuedImports
+from reef.inference.interfaces import FixedEngineClients
+from reef.inference.null import NullInferenceHandler
+from reef.recipe import Recipe
 from reef.storage.sql.coordination import memory_coordination
 from reef.storage.sql.sqlite import SQLiteScenarioStorage
 
@@ -66,6 +76,53 @@ def test_every_route_has_one_section_and_every_section_names_a_route() -> None:
     assert sorted(routes - endpoints.keys()) == [], "routes without a section on a docs/reference/http-api page"
     assert sorted(endpoints.keys() - routes) == [], "sections that name no route"
     assert {endpoint: pages for endpoint, pages in endpoints.items() if len(pages) > 1} == {}
+
+
+#: A section's ``**Served by:**`` paragraph, and the services that it links to.
+SERVED_BY = re.compile(r"^\*\*Served by:\*\*(.*?)(?:\n\n|\Z)", re.MULTILINE | re.DOTALL)
+SERVICE_LINK = re.compile(r"services\.rst#(\w+)")
+
+
+def test_each_section_names_the_split_services_that_answer_its_route() -> None:
+    def dispatcher(service: str) -> Dispatcher:
+        # Each dispatcher closes its own stores.
+        return Dispatcher(
+            Recipe(),
+            InMemoryRepositoryBackend.factory(),
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+            components=frozenset({service}),
+        )
+
+    with closing(dispatcher("control")) as control, closing(dispatcher("data")) as data:
+        # The harness app (``create_harness_app``) needs a harness recipe; it registers these routes alone.
+        harness = web.Application()
+        register_harness_routes(harness, request_handling=RequestHandling(data), imports=QueuedImports(data.queue))
+        apps = {
+            "control": create_app(control),
+            "data": create_data_app(data),
+            "inference": build_inference_app(
+                control.coordination.served_models,
+                control.record_storage,
+                FixedEngineClients(NullInferenceHandler()),
+                tokens=None,
+            ),
+            "harness": harness,
+        }
+        answered = {service: documented_routes(app.router.routes()) for service, app in apps.items()}
+    for page in HTTP_API_PAGES:
+        source = page.read_text(encoding="utf-8")
+        headings = list(ENDPOINT_HEADING.finditer(source))
+        for index, heading in enumerate(headings):
+            end = headings[index + 1].start() if index + 1 < len(headings) else len(source)
+            served_by = SERVED_BY.search(source, heading.end(), end)
+            route = (heading[1], heading[2])
+            # Every service answers /healthz; only external routing adds /readyz.
+            if served_by is None or route in {("GET", "/healthz"), ("GET", "/readyz")}:
+                continue
+            named = set(SERVICE_LINK.findall(served_by[1]))
+            expected = {service for service, routes in answered.items() if route in routes}
+            assert named == expected, f"docs/reference/{page.name}: {route} is answered by {sorted(expected)}"
 
 
 def test_every_endpoint_section_has_the_same_fields() -> None:

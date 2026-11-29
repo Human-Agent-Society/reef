@@ -82,9 +82,9 @@ SERVICES: tuple[ServiceContract, ...] = (
             "jobs, commits new versions, decides which version serves, and queues work for the other services."
         ),
         http=(
-            "The whole Reef API: scenarios, records and reports, training requests, artifacts, evaluations and "
-            "status (HTTP API reference). It also answers the model routes and the harness routes, and, when it "
-            "runs in one process with the data service, the data routes."
+            "The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status "
+            "(HTTP API reference), and the harness routes. In one process with other services, it also answers "
+            "their routes."
         ),
         stores=(
             "scenario storage: records, commits and settings",
@@ -110,7 +110,7 @@ SERVICES: tuple[ServiceContract, ...] = (
         ),
         http=(
             "The model routes: ``/v1/*``, ``/reef/scenarios/{scenario}/v1/*`` and the artifact and evaluation model routes "
-            "(Inference API), and the inference status of each scenario."
+            "(Inference API), and the inference status and target of each scenario."
         ),
         stores=(
             "coordination store: reads served models; the engine owner writes them",
