@@ -37,6 +37,7 @@ from harbor.environments.docker.docker import DockerEnvironment
 from reef.core.job_data import TrajectorySample
 from reef.execution.sandbox.task_environment import task_images_from_environ
 from reef.harness.harbor.rollouts import TaskLab, TaskRollout, TaskRolloutRunner
+from reef.observability.wandb import release_console_writes
 from reef.storage.durable_files import read_json
 from reef.train.slime_backend.dataset import DATASET_FILE, save_root
 from reef.train.slime_backend.engine_chat import EngineChat
@@ -444,6 +445,7 @@ class HarborRolloutSession:
     ) -> None:
         settings = source.harbor
         use_loop_free_build_locks()  # each rollout runs on a loop of its own
+        release_console_writes()  # and logs from a thread of its own
         self.source = source
         self.top_k = top_k
         self.assembly = rollout_assembly(settings)
