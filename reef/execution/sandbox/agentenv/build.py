@@ -60,8 +60,12 @@ ORPHAN_WAITING_S = 180.0
 ORPHAN_BUILDING_GRACE_S = 4500.0
 #: The HTTP statuses of an AgentENV API that is busy, down or overloaded for a while: a later request can pass. Each
 #: AgentENV worker runs a fixed number of builds at once, and refuses another with 429 ("node concurrent build limit
-#: reached; retry later").
+#: reached; retry later"). A 503 of ``aenv build`` with ``LAYER_CAPACITY_REFUSAL`` is not transient.
 TRANSIENT_STATUSES = (429, 502, 503, 504)
+#: The body of the HTTP 503 that the proxy in front of an AgentENV deployment gives to the start of a new template
+#: build while the deployment's layer storage is full. The request reached no worker. The deployment starts no new
+#: build until its layer storage is free again, which can take longer than the build's deadline.
+LAYER_CAPACITY_REFUSAL = "New template builds wait for managed layer storage. Retry later."
 #: The status that also counts as transient when a proxy in front of the AgentENV API answers it, with an HTML page.
 #: The API's own 500 has a JSON body and names a failure that a later request meets again, such as a full disk.
 PROXY_ERROR_STATUS = 500
@@ -117,6 +121,17 @@ class AliasConflictError(AgentEnvBuildError):
 class TransientBuildError(AgentEnvBuildError):
     """``aenv build`` received a transient status from the AgentENV API, a ``PROXY_ERROR_STATUS`` page from a proxy
     in front of it, or timed out connecting to it."""
+
+
+class TemplateBuildDeferredError(AgentEnvBuildError):
+    """``aenv build`` failed because the AgentENV deployment defers new template builds.
+
+    Values: those of ``AgentEnvBuildError`` for a build whose final error is ``HTTP 503: `` followed by
+    ``LAYER_CAPACITY_REFUSAL``. No value is a ``TransientBuildError``.
+    Purpose: ``DockerfileBuild.run`` raises it. ``ensure_aenv_template``, ``build_image`` and the template build of
+    ``KillOnTimeoutE2BEnvironment`` raise it at once and do not build again. So the caller of a build knows
+    immediately that the deployment builds no template now.
+    """
 
 
 @dataclass(frozen=True)
@@ -291,7 +306,8 @@ class DockerfileBuild:
     async def run(self, templates: AgentEnvTemplates) -> None:
         """Run ``aenv build`` until the template is ready. ``aenv`` reads the deployment from a credentials file in a
         new configuration directory. Raise ``AliasConflictError`` when another build holds the alias,
-        ``TransientBuildError`` for a temporary API failure, and ``AgentEnvBuildError`` for any other build failure.
+        ``TemplateBuildDeferredError`` when the deployment defers new template builds, ``TransientBuildError`` for a
+        temporary API failure, and ``AgentEnvBuildError`` for any other build failure.
         A cancelled run kills the ``aenv`` process; the deployment then ends the build at its deadline."""
         with tempfile.TemporaryDirectory(prefix="reef-aenv-") as config_home:
             credentials = Path(config_home) / "aenv" / "credentials"
@@ -321,6 +337,10 @@ class DockerfileBuild:
         message = f"aenv build of {self.alias} failed with exit code {process.returncode}: {tail}"
         # aenv prints its final error after the BuildKit output, which can contain its own HTTP errors.
         error = ("\n" + text).rpartition("\nError: ")[2]
+        if error.strip() == f"HTTP 503: {LAYER_CAPACITY_REFUSAL}":
+            raise TemplateBuildDeferredError(
+                f"the AgentENV deployment defers new template builds: {message}", template_id
+            )
         connect_timeout = (
             error.startswith("error sending request for url (")
             and "client error (Connect)" in error
@@ -362,7 +382,8 @@ async def ensure_aenv_template(templates: AgentEnvTemplates, build: DockerfileBu
     alias names no template, ``build`` runs; when another trial starts a build under the alias first, this waits for
     that build. A failed build of this trial deletes the ``waiting`` template that it made itself, and no other: the
     alias can name the template of another trial's build by then. After a temporary API failure, this checks the alias
-    again until the deadline; any other failure of this trial's own build raises its ``AgentEnvBuildError``.
+    again until the deadline. Any other failure of this trial's own build raises its ``AgentEnvBuildError`` at once,
+    such as ``TemplateBuildDeferredError`` when the deployment defers new template builds.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + build.timeout_seconds
@@ -424,7 +445,8 @@ async def ensure_aenv_template(templates: AgentEnvTemplates, build: DockerfileBu
 async def build_image(templates: AgentEnvTemplates, build: DockerfileBuild) -> None:
     """Run the image build ``build`` on ``templates``' deployment until the image is published. After a temporary
     API failure, such as a worker with no free build slot, the build runs again until ``build.timeout_seconds`` passed
-    since the call; then its ``TransientBuildError`` is raised. Any other failure raises its ``AgentEnvBuildError``.
+    since the call; then its ``TransientBuildError`` is raised. Any other failure raises its ``AgentEnvBuildError`` at
+    once, such as ``TemplateBuildDeferredError`` when the deployment defers new template builds.
     Two builds of one image name can run together: each publishes the name, and the later one keeps it."""
     if not build.image:
         raise ValueError("build_image runs an image build, not a template build")
@@ -459,10 +481,12 @@ async def delete_orphan(templates: AgentEnvTemplates, alias: str, template_id: s
 __all__ = [
     "DOCKERFILE_BUILDS",
     "DOCKERFILE_BUILD_VARIABLE",
+    "LAYER_CAPACITY_REFUSAL",
     "AgentEnvBuildError",
     "AgentEnvTemplates",
     "AliasConflictError",
     "DockerfileBuild",
+    "TemplateBuildDeferredError",
     "TemplateState",
     "TransientBuildError",
     "build_image",

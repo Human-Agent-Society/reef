@@ -689,6 +689,32 @@ def test_a_cancelled_template_build_ends_and_is_not_built_again(
 
 
 @pytest.mark.unit
+def test_a_template_build_that_agentenv_defers_is_not_built_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While its layer storage is full, AgentENV starts no new template build. The trial fails at once, as a trial
+    that builds no template does."""
+    pytest.importorskip("e2b")
+    from reef.execution.sandbox import e2b as reef_e2b
+    from reef.execution.sandbox.agentenv.build import AgentEnvTemplates, DockerfileBuild, TemplateBuildDeferredError
+
+    monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", "aenv")
+    monkeypatch.setenv("E2B_API_URL", "https://api.agentenv.example")
+    monkeypatch.setenv("E2B_API_KEY", "key")
+    reef = harbor_e2b_environments(tmp_path)["reef"]
+    builds: list[DockerfileBuild] = []
+
+    async def ensure(templates: AgentEnvTemplates, build: DockerfileBuild) -> None:
+        builds.append(build)
+        raise TemplateBuildDeferredError("the AgentENV deployment defers new template builds")
+
+    monkeypatch.setattr(reef_e2b, "ensure_aenv_template", ensure)
+    with pytest.raises(TemplateBuildDeferredError):
+        asyncio.run(reef._create_template())
+    assert len(builds) == 1
+
+
+@pytest.mark.unit
 def test_with_aenv_builds_reefs_class_builds_the_tasks_dockerfile_with_aenv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
