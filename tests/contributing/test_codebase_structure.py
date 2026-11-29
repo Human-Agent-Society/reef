@@ -20,16 +20,26 @@ PAGE = """# The reef package
 
 ## Packages
 
-```text
-reef/
-  Entry         how a request reaches Reef
-    api/        the HTTP process
-      routes/   the routes
-  Control       the loaded scenarios
-  Domain        the capabilities
-  Foundation    the shared mechanisms
-    core/       shared values
-```
+### Entry
+
+How a request reaches Reef.
+
+- **`api/`**: the HTTP process.
+  - `routes/`: the routes.
+
+### Control
+
+The loaded scenarios.
+
+### Domain
+
+The capabilities.
+
+### Foundation
+
+The shared mechanisms.
+
+- **`core/`**: shared values.
 
 ## Change the structure
 """
@@ -75,9 +85,9 @@ def test_each_disagreement_with_the_code_is_reported(structure: ModuleType, repo
     errors = structure.check(repository)
 
     assert errors == [
-        f"reef/execution/ has no line in the tree of {structure.PAGE}",
-        f"the tree of {structure.PAGE} has no line for reef/api/pages/",
-        f"the tree of {structure.PAGE} names reef/api/routes/, which is not a subpackage",
+        f"reef/execution/ is missing from {structure.PAGE}",
+        f"{structure.PAGE} is missing reef/api/pages/",
+        f"{structure.PAGE} names reef/api/routes/, which is not a subpackage",
         "reef/api/pages/__init__.py has no docstring: give the package's responsibility and contract",
         "reef/core/facade.py imports reef.Scenario: import the owning module, not the reef facade or the CLI",
         "reef/core/facade.py imports recipes.sao: reef never imports a method or an example",
@@ -86,34 +96,26 @@ def test_each_disagreement_with_the_code_is_reported(structure: ModuleType, repo
 
 
 @pytest.mark.unit
-def test_a_tree_out_of_line_and_a_stale_diagram_are_reported(structure: ModuleType, repository: Path) -> None:
-    write(repository / structure.PAGE, PAGE.replace("api/        the HTTP", "api/  the HTTP"))
-    misaligned = structure.check(repository)
-    write(repository / structure.PAGE, PAGE.replace("the HTTP process", "the HTTP process of each service"))
+def test_a_stale_diagram_is_reported(structure: ModuleType, repository: Path) -> None:
+    write(repository / structure.PAGE, PAGE.replace("the HTTP process.", "the HTTP process of each service."))
     reworded = structure.check(repository)
-    moved = PAGE.replace(
-        "  Foundation    the shared mechanisms\n    core/       shared values\n",
-        "  Foundation    the shared mechanisms\n",
-    )
+    moved = PAGE.replace("The shared mechanisms.\n\n- **`core/`**: shared values.\n", "The shared mechanisms.\n")
     write(
         repository / structure.PAGE,
-        moved.replace(
-            "  Domain        the capabilities\n", "  Domain        the capabilities\n    core/       shared values\n"
-        ),
+        moved.replace("The capabilities.\n", "The capabilities.\n\n- **`core/`**: shared values.\n"),
     )
     stale = structure.check(repository)
 
-    assert misaligned == [f"the tree of {structure.PAGE} is not aligned; run: {structure.COMMAND}"]
     assert reworded == []
     assert stale == [
-        f"{diagram} is not the drawing of the tree of {structure.PAGE}; run: {structure.COMMAND}"
+        f"{diagram} is not the drawing of {structure.PAGE}; run: {structure.COMMAND}"
         for diagram in structure.DIAGRAMS.values()
     ]
 
 
 @pytest.mark.unit
-def test_a_tree_with_a_missing_layer_or_a_bad_indent_is_refused(structure: ModuleType) -> None:
-    with pytest.raises(structure.PageFormatError, match="must have the layers Entry, Control, Domain, Foundation"):
-        structure.read_structure(PAGE.replace("  Control       the loaded scenarios\n", ""))
-    with pytest.raises(structure.PageFormatError, match="a package 4 and a subpackage 6"):
-        structure.read_structure(PAGE.replace("    api/ ", "     api/"))
+def test_a_page_with_a_missing_layer_or_a_malformed_line_is_refused(structure: ModuleType) -> None:
+    with pytest.raises(structure.PageFormatError, match="must have the headings ### Entry, ### Control"):
+        structure.read_structure(PAGE.replace("### Control\n", ""))
+    with pytest.raises(structure.PageFormatError, match="write a package as"):
+        structure.read_structure(PAGE.replace("- **`api/`**:", "- `api/`:"))

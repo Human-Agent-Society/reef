@@ -1,17 +1,16 @@
 """Check the map of the code, ``reef/README.md``, against the packages of ``reef/``, and draw its layer diagram.
 
-The section "Packages" of ``reef/README.md`` holds a tree in a ``text`` block: each layer, each package under
-``reef/`` in its layer, and each direct subpackage under its package, with one line of text for each. The check fails
-when:
+The section "Packages" of ``reef/README.md`` has a ``###`` heading for each layer, followed by one sentence about the
+layer. Below it, a list gives each package of the layer as ``- **`name/`**: text``, and a nested list gives each
+direct subpackage as ``  - `name/`: text``. The check fails when:
 
 - a package or a direct subpackage has no line, or a line names one that does not exist;
 - a module imports a package of a higher layer, the ``reef`` facade, the CLI, ``recipes`` or ``tutorials``, at any
   scope;
 - an ``__init__.py`` under ``reef/`` has no docstring;
-- the tree is not aligned, or the layer diagram is not the drawing of the tree.
+- the layer diagram is not the drawing of the section.
 
-Run ``.venv/bin/python .github/scripts/check_codebase_structure.py --write`` to align the tree and draw the diagram
-again.
+Run ``.venv/bin/python .github/scripts/check_codebase_structure.py --write`` to draw the diagram again.
 """
 
 from __future__ import annotations
@@ -36,10 +35,9 @@ COMMAND = ".venv/bin/python .github/scripts/check_codebase_structure.py --write"
 # Top to bottom. A package imports from its own layer and from the layers below it.
 LAYERS = ("Entry", "Control", "Domain", "Foundation")
 
-TREE_LINE = re.compile(r"^(?P<indent> *)(?P<name>\S+) {2,}(?P<text>\S.*)$")
-PACKAGE_NAME = re.compile(r"^(?P<name>[a-z][a-z0-9_]*)/$")
-# The indent of a layer, a package and a subpackage in the tree.
-LAYER_INDENT, PACKAGE_INDENT, SUBPACKAGE_INDENT = 2, 4, 6
+LAYER_HEADING = re.compile(r"^### (?P<name>\S+)$")
+PACKAGE_LINE = re.compile(r"^- \*\*`(?P<name>[a-z][a-z0-9_]*)/`\*\*: (?P<text>\S.*)$")
+SUBPACKAGE_LINE = re.compile(r"^  - `(?P<name>[a-z][a-z0-9_]*)/`: (?P<text>\S.*)$")
 
 
 @dataclass(frozen=True)
@@ -78,71 +76,43 @@ class PageFormatError(ValueError):
     """The page has no tree in the form that this check reads."""
 
 
-def tree_block(text: str) -> tuple[int, int]:
-    """The line numbers of the first line inside the ``text`` block of the section "Packages", and of its fence."""
+def read_structure(text: str) -> Structure:
+    """The layers, packages and subpackages of the section "Packages" of the page *text*."""
     lines = text.splitlines()
     try:
-        section = lines.index("## Packages")
-        start = lines.index("```text", section) + 1
-        end = lines.index("```", start)
+        start = lines.index("## Packages") + 1
     except ValueError:
-        raise PageFormatError(f"{PAGE}: the section 'Packages' must hold the tree in a ```text block") from None
-    return start, end
-
-
-def read_structure(text: str) -> Structure:
-    """The tree of the page *text*."""
-    start, end = tree_block(text)
-    lines = text.splitlines()[start:end]
-    if not lines or lines[0] != "reef/":
-        raise PageFormatError(f"{PAGE}: the tree must start with the line 'reef/'")
-    layers: list[tuple[str, str, list[tuple[Entry, list[Entry]]]]] = []
-    for line in lines[1:]:
-        match = TREE_LINE.match(line)
-        if match is None:
-            raise PageFormatError(f"{PAGE}: a line of the tree must be a name, two spaces or more, and text: {line!r}")
-        indent, name, line_text = len(match["indent"]), match["name"], match["text"]
-        if indent == LAYER_INDENT:
-            layers.append((name, line_text, []))
-            continue
-        directory = PACKAGE_NAME.match(name)
-        if directory is None:
-            raise PageFormatError(f"{PAGE}: a package of the tree is a directory name with a '/': {line!r}")
-        if indent == PACKAGE_INDENT and layers:
-            layers[-1][2].append((Entry(directory["name"], line_text), []))
-        elif indent == SUBPACKAGE_INDENT and layers and layers[-1][2]:
-            layers[-1][2][-1][1].append(Entry(directory["name"], line_text))
-        else:
-            raise PageFormatError(f"{PAGE}: a layer has 2 spaces of indent, a package 4 and a subpackage 6: {line!r}")
+        raise PageFormatError(f"{PAGE} has no section 'Packages'") from None
+    end = next((index for index in range(start, len(lines)) if lines[index].startswith("## ")), len(lines))
+    layers: list[tuple[str, list[str], list[tuple[Entry, list[Entry]]]]] = []
+    for line in lines[start:end]:
+        heading, package, subpackage = LAYER_HEADING.match(line), PACKAGE_LINE.match(line), SUBPACKAGE_LINE.match(line)
+        if heading:
+            layers.append((heading["name"], [], []))
+        elif package and layers:
+            layers[-1][2].append((Entry(package["name"], package["text"]), []))
+        elif subpackage and layers and layers[-1][2]:
+            layers[-1][2][-1][1].append(Entry(subpackage["name"], subpackage["text"]))
+        elif line.startswith(("- ", "  - ")) and layers:
+            raise PageFormatError(
+                f"{PAGE}: write a package as '- **`name/`**: text' and a subpackage as '  - `name/`: text': {line!r}"
+            )
+        elif line and layers and not layers[-1][2]:
+            layers[-1][1].append(line)
     if tuple(name for name, _, _ in layers) != LAYERS:
-        raise PageFormatError(f"{PAGE}: the tree must have the layers {', '.join(LAYERS)}, in this order")
+        raise PageFormatError(
+            f"{PAGE}: the section 'Packages' must have the headings ### {', ### '.join(LAYERS)}, in this order"
+        )
     return Structure(
         tuple(
-            Layer(name, caption, tuple(Package(entry, tuple(subpackages)) for entry, subpackages in packages))
+            Layer(
+                name,
+                " ".join(caption).removesuffix("."),
+                tuple(Package(entry, tuple(subs)) for entry, subs in packages),
+            )
             for name, caption, packages in layers
         )
     )
-
-
-def tree_text(structure: Structure) -> str:
-    """The aligned tree of *structure*: the text of every line starts in one column."""
-    lines = []
-    for layer in structure.layers:
-        lines.append((LAYER_INDENT, layer.name, layer.caption))
-        for package in layer.packages:
-            lines.append((PACKAGE_INDENT, f"{package.entry.name}/", package.entry.text))
-            lines.extend((SUBPACKAGE_INDENT, f"{entry.name}/", entry.text) for entry in package.subpackages)
-    column = max(indent + len(name) for indent, name, _ in lines) + 3
-    return "\n".join(
-        ["reef/"] + [f"{' ' * indent}{name}".ljust(column) + line_text for indent, name, line_text in lines]
-    )
-
-
-def aligned_page(text: str) -> str:
-    """The page *text* with its tree aligned."""
-    start, end = tree_block(text)
-    lines = text.splitlines(keepends=True)
-    return "".join(lines[:start]) + tree_text(read_structure(text)) + "\n" + "".join(lines[end:])
 
 
 def imported_modules(tree: ast.AST, package: str) -> list[str]:
@@ -173,22 +143,18 @@ def check(root: Path) -> list[str]:
     packages = {path.parent.name for path in source.glob("*/__init__.py")}
     listed = [package for layer in structure.layers for package in layer.packages]
     names = {package.entry.name for package in listed}
-    errors = [f"reef/{name}/ has no line in the tree of {PAGE}" for name in sorted(packages - names)]
-    errors.extend(
-        f"the tree of {PAGE} names reef/{name}/, which is not a package" for name in sorted(names - packages)
-    )
+    errors = [f"reef/{name}/ is missing from {PAGE}" for name in sorted(packages - names)]
+    errors.extend(f"{PAGE} names reef/{name}/, which is not a package" for name in sorted(names - packages))
     if len(names) != len(listed):
-        errors.append(f"the tree of {PAGE} names one package twice")
+        errors.append(f"{PAGE} names one package twice")
     for package in listed:
         if package.entry.name not in packages:
             continue
         actual = {path.parent.name for path in (source / package.entry.name).glob("*/__init__.py")}
         named = {entry.name for entry in package.subpackages}
+        errors.extend(f"{PAGE} is missing reef/{package.entry.name}/{name}/" for name in sorted(actual - named))
         errors.extend(
-            f"the tree of {PAGE} has no line for reef/{package.entry.name}/{name}/" for name in sorted(actual - named)
-        )
-        errors.extend(
-            f"the tree of {PAGE} names reef/{package.entry.name}/{name}/, which is not a subpackage"
+            f"{PAGE} names reef/{package.entry.name}/{name}/, which is not a subpackage"
             for name in sorted(named - actual)
         )
     layer_of = {
@@ -216,12 +182,10 @@ def check(root: Path) -> list[str]:
                     f"{relative} imports {target}: {owner} ({LAYERS[layer_of[owner]]}) imports from "
                     f"{imported} ({LAYERS[layer_of[imported]]}), a higher layer"
                 )
-    if aligned_page(text) != text:
-        errors.append(f"the tree of {PAGE} is not aligned; run: {COMMAND}")
     for theme, diagram in DIAGRAMS.items():
         path = root / diagram
         if not path.exists() or path.read_text(encoding="utf-8") != render(structure, theme):
-            errors.append(f"{diagram} is not the drawing of the tree of {PAGE}; run: {COMMAND}")
+            errors.append(f"{diagram} is not the drawing of {PAGE}; run: {COMMAND}")
     return errors
 
 
@@ -344,16 +308,13 @@ def render(structure: Structure, theme: str) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--write", action="store_true", help="align the tree and draw the layer diagram again")
+    parser.add_argument("--write", action="store_true", help="draw the layer diagram again")
     if parser.parse_args().write:
-        page = REPO_ROOT / PAGE
         try:
-            text = aligned_page(page.read_text(encoding="utf-8"))
+            structure = read_structure((REPO_ROOT / PAGE).read_text(encoding="utf-8"))
         except PageFormatError as error:
             print(error, file=sys.stderr)
             return 1
-        page.write_text(text, encoding="utf-8")
-        structure = read_structure(text)
         for theme, diagram in DIAGRAMS.items():
             (REPO_ROOT / diagram).write_text(render(structure, theme), encoding="utf-8")
     errors = check(REPO_ROOT)

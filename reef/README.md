@@ -11,71 +11,81 @@ does. Each package's `__init__.py` has more detail.
 </picture>
 
 A package can import from its own layer and from the layers below it. This rule applies to every import, including
-imports inside functions. To see how these packages run as services, see the
+imports inside functions. [`tests/contributing/test_codebase_structure.py`](../tests/contributing/test_codebase_structure.py)
+checks this page, the diagram and the imports against the code. To see how these packages run as services, see the
 [services diagram](https://reefinfra.ai/docs/user-guide/split-services/).
 
 ## Packages
 
-[`tests/contributing/test_codebase_structure.py`](../tests/contributing/test_codebase_structure.py) checks this tree,
-the diagram and the imports against the code.
+### Entry
 
-```text
-reef/
-  Entry                  starts Reef and receives its requests
-    deploy/              runs reef serve: reads the config and starts the processes
-      routing/           commands for a deployment that uses Semantic Router
-    api/                 runs the HTTP server of each service
-      routes/            the HTTP routes
-  Control                manages the scenarios and runs their training in the background
-    control/             loads scenarios, accepts records and reports the training status
-      scenario/          keeps and recovers the state of one scenario
-      workers/           background workers: training, serving, sync and cleanup
-      operations/        the actions that a client can ask for, called by the HTTP routes
-  Domain                 the features: training methods, training, evaluation, serving and agents
-    recipe/              defines a training method (a recipe) and loads it
-      dataset/           built-in recipe: train with Slime on a prompt dataset
-      generated_tasks/   built-in recipe: train on generated tasks
-      sft/               built-in recipe: supervised fine-tuning
-    samples/             picks the records to train on and turns them into samples
-      service/           the samples service
-      generator/         the generator service: writes Harbor tasks, checks them and runs them
-    train/               runs training: builds the data of each job and sends it to a backend
-      sample2job/        puts samples together into the data of one training job
-      slime_backend/     trains weights with Slime
-      tinker_backend/    trains LoRA weights on Tinker
-      harness_backend/   evolves a harness
-      types/             data types for the result and the commit of a job
-    evaluation/          scores candidate versions and decides which version serves
-      harness/           scores harness candidates and keeps their scores
-    inference/           serves model requests with the published weights
-      sglang/            runs SGLang engines
-      vllm/              runs vLLM engines
-      remote/            controls engines on another machine
-    routing/             sends each request to the model that Semantic Router picks
-    harness/             builds the harness for an agent, runs the agent, and reads the result
-      tree/              the files of a harness, and their checks
-      adapters/          one adapter for each agent: where its files go and how to run it
-      runs/              runs one harness and reads its trajectory
-      harbor/            runs an agent on Harbor tasks
-      runners/           reef-native, the agent program that comes with Reef
-  Foundation             shared building blocks that the layers above use
-    core/                shared data types, config parsing and errors
-      reports/           data types of feedback reports
-      tasks/             data types of Harbor tasks
-    storage/             stores records, data and work queues in SQLite or PostgreSQL
-      scenario/          storage for one scenario
-      data/              storage for the data items of each user
-      coordination/      the work queues and the control lease that the services share
-      sql/               the SQLite and PostgreSQL code
-    artifact/            stores each published version of the weights or the harness
-    execution/           schedules jobs, and starts and cleans up processes
-      executor/          starts the training and inference workers
-      sandbox/           runs harnesses and Harbor tasks in isolation
-    observability/       sends experiment metrics to W&B and traces to OpenTelemetry
-    tinker/              Tinker code that Tinker training and Tinker serving share
-```
+Starts Reef and receives its requests.
 
-Other files and folders:
+- **`deploy/`**: runs `reef serve`, which reads the config and starts the processes.
+  - `routing/`: commands for a deployment that uses Semantic Router.
+- **`api/`**: runs the HTTP server of each service.
+  - `routes/`: the HTTP routes.
+
+### Control
+
+Manages the scenarios and runs their training in the background.
+
+- **`control/`**: loads scenarios, accepts records and reports the training status.
+  - `scenario/`: keeps and recovers the state of one scenario.
+  - `workers/`: background workers for training, serving, sync and cleanup.
+  - `operations/`: the actions that a client can ask for. The HTTP routes call them.
+
+### Domain
+
+The features: training methods, training, evaluation, serving and agents.
+
+- **`recipe/`**: defines a training method (a recipe) and loads it.
+  - `dataset/`: built-in recipe that trains with Slime on a prompt dataset.
+  - `generated_tasks/`: built-in recipe that trains on generated tasks.
+  - `sft/`: built-in recipe for supervised fine-tuning.
+- **`samples/`**: picks the records to train on and turns them into samples.
+  - `service/`: the samples service.
+  - `generator/`: the generator service. It writes Harbor tasks, checks them and runs them.
+- **`train/`**: runs training. It builds the data of each job and sends it to a backend.
+  - `sample2job/`: puts samples together into the data of one training job.
+  - `slime_backend/`: trains weights with Slime.
+  - `tinker_backend/`: trains LoRA weights on Tinker.
+  - `harness_backend/`: evolves a harness.
+  - `types/`: data types for the result and the commit of a job.
+- **`evaluation/`**: scores candidate versions and decides which version serves.
+  - `harness/`: scores harness candidates and keeps their scores.
+- **`inference/`**: serves model requests with the published weights.
+  - `sglang/`: runs SGLang engines.
+  - `vllm/`: runs vLLM engines.
+  - `remote/`: controls engines on another machine.
+- **`routing/`**: sends each request to the model that Semantic Router picks.
+- **`harness/`**: builds the harness for an agent, runs the agent and reads the result.
+  - `tree/`: the files of a harness, and their checks.
+  - `adapters/`: one adapter for each agent. It says where the files go and how to run the agent.
+  - `runs/`: runs one harness and reads its trajectory.
+  - `harbor/`: runs an agent on Harbor tasks.
+  - `runners/`: `reef-native`, the agent program that comes with Reef.
+
+### Foundation
+
+Shared building blocks that the layers above use.
+
+- **`core/`**: shared data types, config parsing and errors.
+  - `reports/`: data types of feedback reports.
+  - `tasks/`: data types of Harbor tasks.
+- **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
+  - `scenario/`: storage for one scenario.
+  - `data/`: storage for the data items of each user.
+  - `coordination/`: the work queues and the control lease that the services share.
+  - `sql/`: the SQLite and PostgreSQL code.
+- **`artifact/`**: stores each published version of the weights or the harness.
+- **`execution/`**: schedules jobs, and starts and cleans up processes.
+  - `executor/`: starts the training and inference workers.
+  - `sandbox/`: runs harnesses and Harbor tasks in isolation.
+- **`observability/`**: sends experiment metrics to W&B and traces to OpenTelemetry.
+- **`tinker/`**: Tinker code that Tinker training and Tinker serving share.
+
+## Other files and folders
 
 - `reef/cli.py` is the `reef` command. `reef/__init__.py` exports the public names.
 - `recipes/` holds the training methods, and `tutorials/` holds runnable examples. Both are separate from the `reef`
@@ -88,12 +98,12 @@ Other files and folders:
 Change the code and this page in the same pull request. When you add, remove, rename or move a package or a
 subpackage, or change what a package does:
 
-1. Update its line in the tree above, and the docstring of its `__init__.py`.
-2. Align the tree and redraw the diagram:
+1. Update its line in the list above, and the docstring of its `__init__.py`.
+2. Redraw the diagram:
    `.venv/bin/python .github/scripts/check_codebase_structure.py --write`.
 3. Run `pytest tests/contributing/test_codebase_structure.py`. It fails if a package or a subpackage is missing from
-   the tree, if a module imports from a higher layer, or if the diagram is out of date.
+   this page, if a module imports from a higher layer, or if the diagram is out of date.
 
-To move a package to another layer, move its line in the tree and fix the imports that the new layer does not allow.
+To move a package to another layer, move its line to that layer and fix the imports that the new layer does not allow.
 To add a recipe, a backend, a runtime or an adapter, see
 [Extending Reef](https://reefinfra.ai/docs/contributing/codebase-structure/#extending-reef).
