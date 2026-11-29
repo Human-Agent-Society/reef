@@ -2,7 +2,7 @@
 
 Scope: the ACE part of [task #1081](https://github.com/Human-Agent-Society/reef/pull/1081).
 Measured Reef base: `223f14ed48c0e61da01860fb2f796cc4b54e8cf5`.
-Integration reviewed against main: `06045b50c282197c4250cbaf0ce72b5e9b7ebda9`.
+Integration reviewed against main: `d2489e2d67e34a454f796aa5e59c6338bb0d0c40`.
 Reference implementation: [ace-agent/ace at 82709de](https://github.com/ace-agent/ace/tree/82709de050e1db6e6ef2f07bcb0393560b94992a).
 The open [ACE refactor #1076](https://github.com/Human-Agent-Society/reef/pull/1076)
 overlaps method organization; this example leaves that implementation intact.
@@ -10,7 +10,7 @@ overlaps method organization; this example leaves that implementation intact.
 ## Current implementation
 
 Read [method.py](method.py), [prompts](prompts/) and the
-[existing differences](README.md#differences-from-the-paper) together. Reef
+[existing differences](README.md#what-it-trains) together. Reef
 already implements the Generator/Reflector/Curator division and incremental
 playbook updates. It owns persistence and publication through the standard
 harness backend.

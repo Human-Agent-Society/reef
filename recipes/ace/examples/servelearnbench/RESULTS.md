@@ -83,7 +83,7 @@ objects and revised trajectory representation. This GPU measurement belongs
 to the older source bundle; it is not a measurement of the updated main code.
 
 The November 29 compatibility checks use main
-`06045b50c282197c4250cbaf0ce72b5e9b7ebda9` and reef-client
+`d2489e2d67e34a454f796aa5e59c6338bb0d0c40` and reef-client
 `6d592bea6fd4d357a43d355f659009bf04dedb17`. They do not replace the recorded
 GPU measurement.
 
