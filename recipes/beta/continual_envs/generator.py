@@ -34,8 +34,9 @@ generation:
     delivered/<task>        {generation}: the task went to that generation
     done/<generation>       {state}: the run ended, and each task that it published was delivered
 
-A start that the service refuses because the workspace has its most queued and running runs (429) waits and tries
-again. A start whose answer was lost leaves ``starting`` only. After a restart, the newest run of ``generator`` queued after
+A start that the service refuses because the workspace has its most queued and running runs (429) waits in
+``pending/<generation>`` (the run's files) and is tried again at each look of a collection. A start whose answer was
+lost leaves ``starting`` only. After a restart, the newest run of ``generator`` queued after
 ``requested_at`` that no other generation names is the run of the generation; with none, the generation starts a run
 again.
 """
@@ -199,7 +200,8 @@ class TrafficTaskGenerator(TaskGenerator):
                 )
             ids = {session.report.agent_record_id: list(session.record_ids) for session in sessions}
             self.state.write(f"sessions/{request.generation:05d}", json.dumps(ids))
-            await self.started_run(request.generation, files)
+            if self.state.read(f"run/{request.generation:05d}") is None:
+                self.state.write(f"pending/{request.generation:05d}", json.dumps(files))
         else:
             logger.info("generation %d has no failed session", request.generation)
         return await self.collected(request.generation)
@@ -227,27 +229,34 @@ class TrafficTaskGenerator(TaskGenerator):
             "id": f"generation-{generation:05d}",
             "files": dict(files),
         }
-        while True:
-            try:
-                run = await self.service.start(
-                    spec=self.settings.spec,
-                    generator=self.settings.generator,
-                    sources=[source],
-                    params=self.settings.params,
-                    targets=self.settings.targets,
-                )
-                break
-            except GenerationServiceError as error:
-                if "(429)" not in str(error):
-                    raise
-                # The workspace has its most queued and running runs: wait for one to end.
-                logger.info("generation %d waits for a free run of the workspace", generation)
-                await asyncio.sleep(self.settings.poll_seconds)
+        run = await self.service.start(
+            spec=self.settings.spec,
+            generator=self.settings.generator,
+            sources=[source],
+            params=self.settings.params,
+            targets=self.settings.targets,
+        )
         self.state.write(f"run/{generation:05d}", json.dumps({"run_id": run.run_id}))
         logger.info(
             "generation %d: run %s of %s with %d sessions", generation, run.run_id, self.settings.spec, len(files)
         )
         return run
+
+    async def start_pending(self) -> int:
+        """Start the run of each generation that waits for one, oldest first, and return how many still wait. A
+        start that the service refuses because the workspace has its most queued and running runs (429) waits for
+        the next look, and the runs that work meanwhile give their tasks."""
+        for key in sorted(self.state.keys("pending/")):
+            generation = int(key.removeprefix("pending/"))
+            try:
+                await self.started_run(generation, json.loads(self.state.read(key) or "{}"))
+            except GenerationServiceError as error:
+                if "(429)" not in str(error):
+                    raise
+                logger.info("generation %d waits for a free run of the workspace", generation)
+                break
+            self.state.remove(key)
+        return len(self.state.keys("pending/"))
 
     async def collected(self, generation: int) -> tuple[HarborTask, ...]:
         """The tasks that the runs published and no generation took yet, once ``min_tasks`` of them downloaded or no
@@ -256,7 +265,7 @@ class TrafficTaskGenerator(TaskGenerator):
         while True:
             fresh: dict[str, list[str]] = {}
             ended: dict[str, str] = {}
-            working = 0
+            working = await self.start_pending()  # a run that waits to start is work to come
             for key in sorted(self.state.keys("run/")):
                 run_generation = key.removeprefix("run/")
                 if self.state.read(f"done/{run_generation}") is not None:
