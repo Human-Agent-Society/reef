@@ -4,7 +4,8 @@ Guidance-TTT trains a guidance model while a frozen executor writes candidate
 programs. The task judge supplies the reward. Only the guidance inference
 receipt reaches Reef's grouped TTTD training recipe.
 
-It runs on the [TTT-Discover recipe](../../README.md).
+It runs on the [TTT-Discover recipe](../../README.md). This README covers the
+loop, configuration, paper results, and resume behavior.
 
 | `GUIDANCE_TASK` | Candidate | Evaluator | Archive ranking |
 |---|---|---|---|
@@ -48,7 +49,7 @@ for executor requests. Do not put its value in configuration or source files.
 Set `GUIDANCE_EXECUTOR_MAX_TOKENS=16384` to bound each executor response during a smoke run.
 Otherwise, the provider selects its default output limit. Executor service errors stop the step; they are not candidate rewards.
 
-`serve.yaml` defaults to one update with two groups of four rollouts on four GPUs.
+`serve.yaml` defaults to one update with two groups of four rollouts on four GPUs, and `run.sh` to Qwen3-8B.
 `run.sh` selects GPUs `0,1,2,3` unless `CUDA_VISIBLE_DEVICES` is set: two for the
 LoRA actor and two for the serving engines.
 The grid is `pipeline.record2sample.config` in `serve.yaml`; the harness reads it there.
@@ -60,7 +61,7 @@ AHC058 and TriMul configurations. Size the GPU allocation for that model.
 selects an isolated state root. `GUIDANCE_MODEL_PATH` selects existing weights.
 The launcher passes absolute paths to the runtime. The host judge URL is
 `GUIDANCE_JUDGE_URL`; the Docker verifier uses `GUIDANCE_JUDGE_CONTAINER_URL`.
-See the user guide for defaults and the other configuration values.
+`run.sh` sets the defaults of the `GUIDANCE_*` paths, and the [judges README](judges/README.md) gives the judge URLs.
 
 ## What the harness guarantees
 
@@ -73,7 +74,7 @@ See the user guide for defaults and the other configuration values.
 7. A committed archive is restored only with its matching training identity and checkpoint.
 
 The harness makes one guidance attempt per rollout. Malformed guidance receives
-zero reward without format repair. The executor returns a full `<solution>` and
+zero reward without format repair or an executor call. The executor returns a full `<solution>` and
 a canonical `<summary>`. Search uses rank-prior PUCT, `best_child` Q, ancestor
 visit updates, two children per expansion, and a top-1000 archive.
 

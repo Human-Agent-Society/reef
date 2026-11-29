@@ -56,7 +56,7 @@ responses from the update.
 | SDFT | model weights | [`recipes/sdft/`](sdft/) | [SDFT](sdft/README.md) | [SDFT on a skill stream](sdft/examples/skill_stream/README.md) |
 | SDPO | model weights | [`recipes/sdpo/`](sdpo/) | [SDPO](sdpo/README.md) | [SDPO on SciKnowEval Chemistry](sdpo/examples/sciknoweval/README.md) |
 | OPD | model weights | [`recipes/opd/`](opd/) | [OPD](opd/README.md) | [OPD on mathematical reasoning](opd/examples/math/README.md) |
-| GEPA | harness tree: rules, skills, and agent commands | [`recipes/gepa/`](gepa/) | [GEPA](gepa/README.md) | [GEPA on AIME 2025](gepa/examples/aime/README.md) |
+| GEPA | harness tree: rules, skills, and agent commands | [`recipes/gepa/`](gepa/) | [GEPA](../docs/user-guide/recipes/gepa.rst) | [GEPA on AIME 2025](gepa/examples/aime/README.md) |
 | Meta-Harness | harness: complete trees | [`recipes/meta_harness/`](meta_harness/) | [Meta-Harness](meta_harness/README.md) | Meta-Harness on Terminal-Bench: [example](meta_harness/examples/terminal_bench/README.md), [results](meta_harness/RESULTS.md) |
 
 [SAO](sao/examples/imo_answerbench/README.md) is the functional smoke for the cookbook

@@ -10,8 +10,8 @@ recipe package (`recipes/sao/`). This directory holds the loop around it: three
 IMOAnswerBench problems as Harbor tasks, a Harbor agent that runs six scored
 rollouts per problem through Reef, and `run.py`, which runs the tasks in order.
 
-The [`sao` recipe page](../../README.md) documents
-the recipe's configuration and runtime metrics, and
+The [`sao` recipe README](../../README.md) documents
+the recipe's configuration, and
 [Evolve your model](../../../../docs/user-guide/evolve-your-model.rst) walks
 through the training stack this example starts. This README records the
 example's implementation details, its distance from the paper's protocol, and
