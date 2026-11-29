@@ -19,6 +19,8 @@ from reef.train.learning_rate import LearningRateScheduleState
 
 #: A start directory's description of the weights a later job continues from.
 START_STATE = "start.json"
+#: A published snapshot's note of the save root and the rollout whose checkpoint it came from.
+PUBLISHED_ROLLOUT = "reef-slime-rollout.json"
 
 
 def check_objective_state(objective: str | None, algorithm_state: Mapping[str, Any], owner: str) -> None:
@@ -101,6 +103,42 @@ class SlimeStart:
 
 
 @dataclass(frozen=True)
+class PublishedRollout:
+    """The checkpoint that a published snapshot of a Slime component came from.
+
+    ``save_root_id`` is the non-empty ID of the save root that saved it (``SlimeJobs.save_root_id``), and
+    ``rollout_id`` the non-negative rollout. The snapshot's own files are the weights that serving loads; the
+    Megatron checkpoint of the rollout, with its optimizer state when the run saved it, stays in that save root
+    while retention keeps it. ``write_rollout_start`` writes the value into the snapshot's directory as
+    ``PUBLISHED_ROLLOUT``; ``SlimeFacts.check_import_start`` and ``SlimeJobs.import_start`` read it, so a job can
+    train from the snapshot.
+    """
+
+    save_root_id: str
+    rollout_id: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.save_root_id, str) or not self.save_root_id:
+            raise ValueError("PublishedRollout.save_root_id must be a non-empty string")
+        if isinstance(self.rollout_id, bool) or not isinstance(self.rollout_id, int) or self.rollout_id < 0:
+            raise ValueError("PublishedRollout.rollout_id must be a non-negative int")
+
+    def write(self, directory: Path) -> None:
+        write_json(directory / PUBLISHED_ROLLOUT, {"save_root_id": self.save_root_id, "rollout_id": self.rollout_id})
+
+    @classmethod
+    def read(cls, directory: Path) -> PublishedRollout:
+        """Read the value in ``directory``; ``ValueError`` for a directory that holds none, or a malformed one."""
+        value = read_json(directory / PUBLISHED_ROLLOUT)
+        if not isinstance(value, Mapping):
+            raise ValueError(
+                f"{directory} is not a snapshot that a Slime component published: it has no {PUBLISHED_ROLLOUT}, "
+                "which snapshots published before Reef wrote it also lack"
+            )
+        return cls(value.get("save_root_id", ""), value.get("rollout_id", -1))
+
+
+@dataclass(frozen=True)
 class SlimeRound:
     """One rollout of a job: the run of optimizer steps that the workers train and save as one checkpoint.
 
@@ -142,12 +180,14 @@ def write_rollout_start(
     schedule_state: LearningRateScheduleState | None,
     *,
     lora: bool,
+    save_root_id: str,
 ) -> tuple[Path, Path]:
     """Write the saved rollout's start and return (start directory, artifact directory).
 
     The runner supplies a validated, non-symlink Hugging Face directory.
     Full-weight artifacts use that directory directly. LoRA artifacts copy its
-    files into the start's ``release/adapter`` directory. The start records the
+    files into the start's ``release/adapter`` directory. The artifact directory also holds the
+    ``PublishedRollout`` of ``save_root_id`` and the rollout. The start records the
     supplied schedule and the rollout's objective state before returning.
     """
     start_dir = starts_root / f"rollout_{rollout.rollout_id}"
@@ -156,6 +196,7 @@ def write_rollout_start(
         artifact_dir = start_dir / "release"
         shutil.rmtree(artifact_dir, ignore_errors=True)
         shutil.copytree(hf_directory, artifact_dir / ADAPTER_DIR)
+    PublishedRollout(save_root_id, rollout.rollout_id).write(artifact_dir)
     SlimeStart(
         rollout.rollout_id,
         rollout.objective,

@@ -39,6 +39,7 @@ class SlimeArguments(Namespace):
     apply_chat_template_kwargs: dict[str, object] | None = None
     load: str | None
     ref_load: str | None
+    ref_ckpt_step: int | None = None
     megatron_to_hf_mode: str
     use_wandb: bool
     wandb_key: str | None

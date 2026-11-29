@@ -244,7 +244,7 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
     critic_init = critic_args.critic_init
     if (Path(critic_save).expanduser() / MEGATRON_TRACKER).is_file():
         load, reason = critic_save, "resumes from its own checkpoint root"
-        # As for the actor (apply_unsaved_optimizer_resume), the checkpoint's record decides.
+        # As for the actor (check_start_checkpoint), the checkpoint's record decides.
         is_optimizer_state_loaded = latest_checkpoint_has_optimizer_state(Path(critic_save).expanduser()) is True
         if not is_optimizer_state_loaded:
             logger.warning(

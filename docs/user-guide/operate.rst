@@ -80,10 +80,12 @@ default start. Serving stays unchanged.
 For one job, use `manual train_from <../reference/http-api-training.rst#manual-training>`__.
 For serving rollback, use `restore <../reference/http-api-serving.rst#restore-a-scenario-selection>`__.
 
-Slime rejects train-from with 400. To resume an earlier checkpoint, create a new
-deployment and scenario. Use new ``save``/``save-hf`` directories.
+Slime trains from an artifact that the same deployment saved, while checkpoint retention keeps
+that rollout's Megatron checkpoint. The next job loads that checkpoint, with its optimizer state
+when the checkpoint holds one; set the job parameter ``load_optimizer_state`` to ``false`` to start Adam again.
+An artifact from another deployment, or one whose checkpoint retention deleted, returns 400.
+To resume such a checkpoint, create a new deployment and scenario with new ``save``/``save-hf`` directories.
 Set ``training.options.load`` to the old directory and ``ckpt-step`` to the saved rollout.
-Keep the existing scenario in its original deployment.
 
 Set the checkpoint cadence
 --------------------------

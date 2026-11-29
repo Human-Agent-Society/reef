@@ -18,6 +18,7 @@ from reef.artifact.repository import DefaultStart
 from reef.core.weight_layout import ArtifactFormat
 from reef.storage.data.job_data import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
+from reef.train.slime_backend.checkpoints import PUBLISHED_ROLLOUT, PublishedRollout
 from reef.train.slime_backend.parameters import slime_parameters_schema
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 
@@ -188,8 +189,8 @@ class SlimeFacts(TrainingBackendFacts):
 
     @property
     def start_files(self) -> tuple[str, ...]:
-        """No file: a root is checked by its source, and a published snapshot is refused unread."""
-        return ()
+        """The published snapshot's ``PUBLISHED_ROLLOUT`` alone: a root is checked by its source."""
+        return (PUBLISHED_ROLLOUT,)
 
     def check_root_start(self, root: ScenarioRoot) -> None:
         configured = dict(self.default_start_inputs)
@@ -205,10 +206,12 @@ class SlimeFacts(TrainingBackendFacts):
             )
 
     def check_import_start(self, artifact_dir: Path) -> None:
-        raise ValueError(
-            "Slime continues training from its own latest checkpoint; it cannot load a published snapshot "
-            "into its workers"
-        )
+        """Raise ``ValueError`` unless ``artifact_dir`` holds the ``PublishedRollout`` of a Slime save root.
+
+        The workers train from the rollout's Megatron checkpoint, not from the snapshot's weights, so only the
+        component of that save root starts from it (``SlimeJobs.import_start``).
+        """
+        PublishedRollout.read(artifact_dir)
 
 
 __all__ = [

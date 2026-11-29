@@ -106,22 +106,39 @@ def checkpoint_record_path(root: Path, rollout_id: int) -> Path:
     return root / RECORDS_DIRECTORY / f"{rollout_id:020d}.json"
 
 
-def latest_checkpoint_has_optimizer_state(megatron_root: Path) -> bool | None:
-    """Whether the latest checkpoint in ``megatron_root`` holds its optimizer state, as its record says.
+def latest_megatron_iteration(megatron_root: Path) -> int | None:
+    """The iteration that Megatron's tracker in ``megatron_root`` names, or ``None`` when the root has no tracker.
 
-    ``megatron_root`` is the actor's or the critic's Megatron root of a
-    ``CheckpointStorage``, which keeps its records under the root's parent.
-    Megatron's tracker in the root names the latest checkpoint's rollout. The
-    result is ``None`` when no record says: the root has no tracker, the
-    rollout has no record, or the record has no ``has_optimizer_state``.
+    A Slime component saves rollout ``N`` as iteration ``N``, so the iteration is also the latest saved rollout.
     """
     try:
-        rollout_id = int((megatron_root / MEGATRON_TRACKER).read_text(encoding="utf-8").strip())
+        return int((megatron_root / MEGATRON_TRACKER).read_text(encoding="utf-8").strip())
     except (FileNotFoundError, ValueError):
         return None
+
+
+def megatron_iteration_path(megatron_root: Path, rollout_id: int) -> Path:
+    """The Megatron checkpoint of the saved rollout ``rollout_id`` in ``megatron_root``."""
+    return megatron_root / f"iter_{rollout_id:07d}"
+
+
+def checkpoint_has_optimizer_state(megatron_root: Path, rollout_id: int) -> bool | None:
+    """Whether the checkpoint of rollout ``rollout_id`` in ``megatron_root`` holds its optimizer state, as its record
+    says.
+
+    ``megatron_root`` is the actor's or the critic's Megatron root of a ``CheckpointStorage``, which keeps its
+    records under the root's parent. The result is ``None`` when no record says: the rollout has no record, or the
+    record has no ``has_optimizer_state``.
+    """
     record = read_json(checkpoint_record_path(megatron_root.parent, rollout_id)) or {}
     has_optimizer_state = record.get("has_optimizer_state")
     return has_optimizer_state if isinstance(has_optimizer_state, bool) else None
+
+
+def latest_checkpoint_has_optimizer_state(megatron_root: Path) -> bool | None:
+    """``checkpoint_has_optimizer_state`` of the latest checkpoint in ``megatron_root``; ``None`` without a tracker."""
+    rollout_id = latest_megatron_iteration(megatron_root)
+    return None if rollout_id is None else checkpoint_has_optimizer_state(megatron_root, rollout_id)
 
 
 def critic_checkpoint_due(rollout_id: int, interval: int) -> bool:
@@ -482,7 +499,7 @@ class CheckpointStorage:
         :meth:`asset_paths`.
         """
         hf = Path(self.hf_template.format(rollout_id=rollout_id))
-        return hf, self.megatron_root / f"iter_{rollout_id:07d}"
+        return hf, megatron_iteration_path(self.megatron_root, rollout_id)
 
     def asset_paths(self, rollout_id: int) -> tuple[Path, ...]:
         """All storage-owned assets for one rollout: the pair plus, when a

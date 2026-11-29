@@ -57,8 +57,7 @@ and the recipe's README for its complete run.
 
 Slime trains one scenario per stack. It continues from its latest saved checkpoint,
 including inactive checkpoints. Activating an older artifact changes serving only.
-Slime refuses ``train-from`` on an existing scenario; use a `new deployment
-<operate.rst#train-from-an-artifact>`__ to resume an earlier checkpoint.
+To continue an older artifact, use `train-from <operate.rst#train-from-an-artifact>`__.
 
 Train a LoRA adapter
 --------------------

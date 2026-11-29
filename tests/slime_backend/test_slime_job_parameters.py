@@ -67,6 +67,7 @@ def test_the_parameters_of_a_dataset_job_parse_into_their_typed_value() -> None:
         ({"scheduling": {"unit": "sample"}}, "scheduling parameter must be an object"),
         ({"learning_rate_schedule": {**SCHEDULE, "unknown": 1}}, "unknown or missing fields"),
         ({"save_interval": 0}, "save_interval must be a positive int"),
+        ({"load_optimizer_state": "yes"}, "load_optimizer_state must be true, false or null"),
         ({"dataset": {"path": "relative.jsonl"}}, "dataset.path must be an absolute path"),
         ({"dataset": {"path": "/d.jsonl", "shuffle": True}}, "dataset parameter is an object"),
         ({"harbor": None}, "needs the harbor parameter as an object"),
@@ -86,9 +87,15 @@ def test_the_schema_of_a_kind_says_what_the_parser_takes() -> None:
     task = jsonschema.Draft202012Validator(slime_parameters_schema("task"))
     trajectory = jsonschema.Draft202012Validator(slime_parameters_schema("trajectory"))
 
-    complete = {"objective": "sft", "learning_rate_schedule": SCHEDULE, "harbor": HARBOR, "save_interval": 2}
+    complete = {
+        "objective": "sft",
+        "learning_rate_schedule": SCHEDULE,
+        "harbor": HARBOR,
+        "save_interval": 2,
+        "load_optimizer_state": False,
+    }
     assert task.is_valid(complete)
-    SlimeJobParameters.from_parameters(complete)
+    assert SlimeJobParameters.from_parameters(complete).load_optimizer_state is False
     dataset = {"objective": "slime_dataset", "dataset": {"path": "/d.jsonl", "epochs": 2}, "scheduling": {}}
     assert trajectory.is_valid(dataset)
     SlimeJobParameters.from_parameters(dataset)

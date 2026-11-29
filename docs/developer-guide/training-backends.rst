@@ -92,10 +92,16 @@ See `manager contracts <../../reef/train/manager.py>`__.
 Slime constraints
 -----------------
 
-Slime supports one scenario and one continuing save root; it rejects train-from.
+Slime supports one scenario and one save root.
+Each job's driver loads the Megatron checkpoint of the rollout that the job's start names, not only the latest one.
+A rollout's ID is the next free one, so a job that continues an earlier rollout never overwrites a later rollout.
+Train-from accepts a snapshot that this save root published, while retention keeps the rollout's Megatron checkpoint;
+the snapshot's ``reef-slime-rollout.json`` names the save root and the rollout. The critic resumes its own latest checkpoint.
 Sample jobs count optimizer steps in ``save_interval`` and checkpoint steps.
 Task and dataset jobs count rollout iterations.
 Only the final checkpoint retains next objective state; skipped jobs retain no new state.
 ``colocate`` shares training/rollout GPUs, never production inference GPUs.
-Each checkpoint records whether it holds the optimizer state; a job loads it only then, and otherwise starts Adam again.
+Each checkpoint records whether it holds the optimizer state.
+The job parameter ``load_optimizer_state`` chooses: ``true`` loads it and needs a checkpoint that holds it,
+``false`` starts Adam again, and ``null`` (the default) loads it when the checkpoint holds it.
 With ``--no-save-optim`` every job starts Adam again, and its driver logs that; ``--no-load-optim`` is refused.

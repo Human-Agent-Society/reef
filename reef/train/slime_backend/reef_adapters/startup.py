@@ -4,7 +4,7 @@
 exists. It separates Reef's checkpoint retention options, parses the rest
 through Slime, applies the startup loss family and Reef's adjustments, and
 refuses arguments, and a worker environment, the component cannot run with.
-``apply_unsaved_optimizer_resume`` decides whether the workers load the optimizer state, and
+``load_start_checkpoint`` points the workers at the checkpoint that a job continues, and
 ``job_runtime_env`` is the Ray environment of the workers.
 """
 
@@ -30,7 +30,9 @@ from reef.train.slime_backend.reef_adapters.preflight import (
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     MEGATRON_TRACKER,
     RetentionSettings,
-    latest_checkpoint_has_optimizer_state,
+    checkpoint_has_optimizer_state,
+    latest_megatron_iteration,
+    megatron_iteration_path,
     retention_options,
 )
 
@@ -162,35 +164,78 @@ def use_megatron_bridge_first_start_load(args: SlimeArguments) -> None:
     args.start_rollout_id = 0
 
 
-def apply_unsaved_optimizer_resume(args: SlimeArguments) -> None:
-    """Resume the workers' own latest checkpoint from its weights alone when it holds no optimizer state.
+def startup_weights_load(args: SlimeArguments) -> str | None:
+    """Where the workers load the startup weights from: what Slime's first start loads, or ``None`` for nothing.
 
-    The checkpoint's record says whether it holds the optimizer state, whatever
-    this run's ``--no-save-optim`` says, so a run that drops the flag resumes
-    the weight-only checkpoints it saved before. When the record does not say,
-    the workers load no optimizer state either, because loading a missing one
-    fails. Call it after ``prepare_checkpoint_storage``, which pins
-    ``args.save`` to the storage's Megatron root.
+    Megatron Bridge loads ``--ref-load`` or the HF checkpoint (``use_megatron_bridge_first_start_load``); the raw
+    conversion loads ``--ref-load`` alone, Slime's own first start.
     """
-    load, save = args.load, args.save
-    if not (isinstance(load, str) and load.strip() and isinstance(save, str) and save.strip()):
+    if args.megatron_to_hf_mode == "bridge":
+        return args.ref_load or args.hf_checkpoint
+    return args.ref_load
+
+
+def check_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_optimizer_state: bool | None) -> bool:
+    """Whether the workers load the optimizer state when a job continues rollout ``rollout_id``.
+
+    ``rollout_id`` is a rollout that the save root of ``args.save`` saved, or ``None`` for the startup weights.
+    ``load_optimizer_state`` is the job's parameter: ``True`` loads the optimizer state, ``False`` starts Adam
+    again, and ``None`` loads it when the checkpoint's record says that the checkpoint holds it. Raise
+    ``ValueError`` when the workers cannot continue the rollout: retention deleted its Megatron checkpoint, the
+    job asks for an optimizer state that the checkpoint does not hold, or the startup weights have no source once
+    the save root holds a checkpoint.
+    """
+    save = Path(args.save)
+    if rollout_id is None:
+        if load_optimizer_state:
+            raise ValueError("the startup weights hold no optimizer state; set load_optimizer_state to false or null")
+        if latest_megatron_iteration(save) is not None and not startup_weights_load(args):
+            raise ValueError(
+                "a job starts from the startup weights after a rollout was saved only with --ref-load, or with "
+                "--megatron-to-hf-mode=bridge"
+            )
+        return False
+    if not megatron_iteration_path(save, rollout_id).is_dir():
+        raise ValueError(
+            f"the Megatron checkpoint of rollout {rollout_id} is no longer in {save}: checkpoint retention deleted it"
+        )
+    has_optimizer_state = checkpoint_has_optimizer_state(save, rollout_id)
+    if load_optimizer_state and not has_optimizer_state:
+        stated = "states that it holds none" if has_optimizer_state is False else "does not say that it holds one"
+        raise ValueError(f"load_optimizer_state is true, but the record of rollout {rollout_id}'s checkpoint {stated}")
+    if load_optimizer_state is None:
+        return bool(has_optimizer_state)
+    return load_optimizer_state
+
+
+def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_optimizer_state: bool | None) -> None:
+    """Make the workers load the checkpoint of rollout ``rollout_id``, as ``check_start_checkpoint`` decides.
+
+    A saved rollout loads its Megatron iteration from ``args.save`` (``--ckpt-step``), with or without its
+    optimizer state, so a job can continue any rollout that retention kept, not only the latest. The startup
+    weights on a first start keep what Slime's parse chose; after a saved rollout they load as Slime's first start
+    does, without optimizer state. Call it after ``prepare_checkpoint_storage``, which pins ``args.save`` to the
+    storage's Megatron root. ``ValueError``: ``check_start_checkpoint`` refuses.
+    """
+    is_optimizer_state_loaded = check_start_checkpoint(args, rollout_id, load_optimizer_state)
+    save = Path(args.save)
+    if rollout_id is None:
+        if latest_megatron_iteration(save) is None:
+            return
+        args.load = startup_weights_load(args)
+        args.no_load_optim, args.no_load_rng, args.finetune = True, True, True
+        args.ckpt_step = args.ref_ckpt_step
+        args.start_rollout_id = 0
         return
-    if Path(load).resolve() != Path(save).resolve() or not (Path(load) / MEGATRON_TRACKER).is_file():
-        return
-    has_optimizer_state = latest_checkpoint_has_optimizer_state(Path(save))
-    if has_optimizer_state:
-        return
-    args.no_load_optim = True
-    if has_optimizer_state is None:
-        reason = "has no record of whether it holds the optimizer state"
-    else:
-        reason = "holds no optimizer state (--no-save-optim)"
-    logger.warning(
-        "the latest checkpoint in %s %s: the workers rebuild the fp32 master weights from its bf16 weights and "
-        "start Adam again",
-        save,
-        reason,
-    )
+    args.load = str(save)
+    args.ckpt_step = rollout_id
+    args.no_load_optim = not is_optimizer_state_loaded
+    if not is_optimizer_state_loaded:
+        logger.warning(
+            "the workers load rollout %d's checkpoint without its optimizer state: they rebuild the fp32 master "
+            "weights from its bf16 weights and start Adam again",
+            rollout_id,
+        )
 
 
 def stamp_loss_family_reference(args: SlimeArguments, reference: str) -> None:
@@ -235,4 +280,4 @@ def job_runtime_env(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
     return {"env_vars": env_vars}
 
 
-__all__ = ["apply_unsaved_optimizer_resume", "job_runtime_env", "prepare_slime_arguments"]
+__all__ = ["check_start_checkpoint", "job_runtime_env", "load_start_checkpoint", "prepare_slime_arguments"]
