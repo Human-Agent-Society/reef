@@ -113,6 +113,8 @@ def test_a_run_that_failed_before_it_published_fails_the_attempt_and_the_next_on
     service.published_tasks = nothing_while_failed
     with pytest.raises(RuntimeError, match="ended failed"):
         asyncio.run(generator.generate(request(*session("a", 0.0), generation=2)))
+    # The failed run is listed, and newer than the start: the next attempt still does not take it again.
+    service.listed = [generator_module.GenerationRun("run-1", "failed", "", 10**10)]
     service.end_state = "finished"
     tasks = asyncio.run(generator.generate(request(*session("a", 0.0), generation=2)))
     assert len(service.started) == 2 and len(tasks) == 1

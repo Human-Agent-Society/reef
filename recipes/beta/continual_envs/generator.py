@@ -214,7 +214,9 @@ class TrafficTaskGenerator(TaskGenerator):
             earliest = json.loads(document)["requested_at"] - CLOCK_SKEW_SECONDS
             known = {json.loads(self.state.read(key) or "{}").get("run_id") for key in self.state.keys("run/")}
             listed = await self.service.runs(self.settings.generator)
-            queued = [run for run in listed if run.created_at >= earliest and run.run_id not in known]
+            queued = [
+                run for run in listed if run.created_at >= earliest and run.run_id not in known and not run.ended
+            ]
             if queued:
                 self.state.write(f"run/{generation:05d}", json.dumps({"run_id": queued[0].run_id}))
                 return queued[0]
@@ -266,6 +268,7 @@ class TrafficTaskGenerator(TaskGenerator):
                     # next attempt starts a new run, and the stage hands the sessions to the next round after the
                     # last attempt, so they are not lost.
                     self.state.remove(key)
+                    self.state.remove(f"starting/{run_generation}")
                     await asyncio.sleep(FAILED_START_SECONDS)
                     raise RuntimeError(f"the generation run {run.run_id} ended {run.state}: {run.error}")
                 if run.ended:
