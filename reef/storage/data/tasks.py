@@ -274,6 +274,10 @@ class TaskStore(ABC):
         ``TaskStoreError`` if ``key`` is empty.
         """
 
+    def compare_and_swap_state_document(self, *, key: str, expected: str | None, document: str) -> bool:
+        """Store the new text only if the key holds the expected text, or is absent when expected is None."""
+        raise NotImplementedError("this task store does not support conditional writes")
+
     @abstractmethod
     def delete_state_document(self, *, key: str) -> None:
         """Remove ``key`` from ``S``: after the call, ``S`` has no document of ``key``.

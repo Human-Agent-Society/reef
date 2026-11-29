@@ -13,7 +13,9 @@ each tool result that the environment gave, and the agent's last reply. Of the r
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -52,6 +54,18 @@ class TrafficSession:
     @property
     def score(self) -> float | None:
         return report_score(self.report)
+
+    @property
+    def source_folder(self) -> str:
+        """One portable directory component for this report. Reserve the hash prefix for encoded IDs."""
+        record_id = self.report.agent_record_id
+        if (
+            re.fullmatch(r"[A-Za-z0-9_.-]{1,255}", record_id)
+            and record_id not in (".", "..")
+            and not record_id.startswith("reef-id-")
+        ):
+            return record_id
+        return "reef-id-" + hashlib.sha256(record_id.encode()).hexdigest()
 
     @property
     def record_ids(self) -> tuple[str, ...]:
@@ -93,7 +107,7 @@ def traffic_sessions(records: Sequence[AgentRecord]) -> tuple[TrafficSession, ..
 def record_files(sessions: Sequence[TrafficSession], max_bytes: int) -> tuple[dict[str, str], tuple[str, ...]]:
     """The files of a ``records`` run source, and the report IDs of the sessions that do not fit.
 
-    The files are ``{"<report record id>/session.json": text}``. The sessions fit in order while their files
+    The files are ``{"<source folder>/session.json": text}``. The sessions fit in order while their files
     together hold at most ``max_bytes`` bytes; a session that does not fit is left out, and a later one can fit.
     """
     files: dict[str, str] = {}
@@ -105,6 +119,6 @@ def record_files(sessions: Sequence[TrafficSession], max_bytes: int) -> tuple[di
         if size_bytes + length_bytes > max_bytes:
             left_out.append(session.report.agent_record_id)
             continue
-        files[f"{session.report.agent_record_id}/{SESSION_FILE}"] = text
+        files[f"{session.source_folder}/{SESSION_FILE}"] = text
         size_bytes += length_bytes
     return files, tuple(left_out)

@@ -5,16 +5,14 @@ environments, and publishes each task that passed its checks and its review as a
 The Platform keeps the versions of each spec and relays each call to the generation Cell. Each route takes a
 workspace access token with the scope ``generators:write``:
 
-    POST /api/v1/generation/runs {spec, generator, sources, params, targets?}   start a run: the queued run
-    GET  /api/v1/generation/runs?generator=&limit=                               the runs of a generator, newest first
+    POST /api/v1/generation/runs                                                 start or recover a run by request ID
     GET  /api/v1/generation/runs/{id}                                            one run
-    GET  /api/v1/generation/runs/{id}/items?stage=&state=&limit=&after=          the items of the run's generator
+    GET  /api/v1/generation/runs/{id}/publications?stage=&limit=&after=          the run's published task revisions
     POST /api/v1/generation/runs/{id}/cancel                                     cancel a run
-    GET  /api/v1/generation/tasks/{name}/archive                                 302 to the signed tar.gz of a task
+    GET  /api/v1/generation/runs/{id}/items/{stage}/{item}/archive/{digest}      the verified task revision
 
 A read that fails for a reason that can pass (a 5xx answer, a lost connection, a timeout) is tried again, at most
-``ATTEMPTS`` times with a growing, jittered wait. A start is not tried again: the caller finds the run that a lost
-answer may have queued (``runs``).
+``ATTEMPTS`` times with a growing, jittered wait. A start is not tried again: the generator replays its stored request ID after a lost answer.
 """
 
 from __future__ import annotations
@@ -23,7 +21,9 @@ import asyncio
 import io
 import json
 import random
+import re
 import tarfile
+import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -33,6 +33,7 @@ from urllib.parse import quote
 import aiohttp
 
 from reef.core.values import JsonValue
+from reef.storage.data.tasks import task_directory_digest
 
 #: The states of a run, and those in which it ended.
 RUN_STATES = frozenset({"queued", "running", "finished", "failed", "cancelled"})
@@ -75,6 +76,38 @@ class GenerationRun:
         return self.state in ENDED_STATES
 
 
+@dataclass(frozen=True)
+class PublishedTask:
+    """A build item's receipt for one published revision."""
+
+    run_id: str
+    stage: str
+    item_id: str
+    name: str
+    digest: str
+
+    def __post_init__(self) -> None:
+        if not all(
+            isinstance(part, str) and part and part not in (".", "..")
+            for part in (self.run_id, self.stage, self.item_id, self.name)
+        ):
+            raise GenerationServiceError("a verified task needs its publishing run, stage, item and name")
+        if "/" in self.name or not isinstance(self.digest, str) or not re.fullmatch(r"[0-9a-f]{64}", self.digest):
+            raise GenerationServiceError("a verified task needs a directory name and a file digest")
+
+    def unpack(self, archive: bytes, directory: Path) -> Path:
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+                if {member.name.split("/", 1)[0] for member in tar.getmembers()} != {self.name}:
+                    raise GenerationServiceError(f"the archive of the task {self.name} holds another directory")
+                tar.extractall(staging, filter="data")
+            unpacked = Path(staging) / self.name
+            computed = task_directory_digest(unpacked)
+            if self.digest not in (computed.hexdigest(), computed.content.hexdigest()):
+                raise GenerationServiceError(f"the downloaded files of task {self.name} do not match its publication")
+            return unpacked.rename(directory / self.name)
+
+
 class GenerationService(ABC):
     """The generation runs of one workspace: start one, read them, cancel one, and download the tasks of one."""
 
@@ -82,6 +115,7 @@ class GenerationService(ABC):
     async def start(
         self,
         *,
+        request_id: str | None = None,
         spec: str,
         generator: str,
         sources: Sequence[Mapping[str, JsonValue]],
@@ -95,20 +129,16 @@ class GenerationService(ABC):
         """The run ``run_id``."""
 
     @abstractmethod
-    async def runs(self, generator: str) -> tuple[GenerationRun, ...]:
-        """The newest runs of ``generator``, newest first."""
-
-    @abstractmethod
     async def cancel(self, run_id: str) -> None:
         """Cancel the run ``run_id``. A run that ended does not change."""
 
     @abstractmethod
-    async def published_tasks(self, run_id: str, stage: str) -> tuple[str, ...]:
-        """The names of the tasks that the run ``run_id`` published from its build stage ``stage``, by name."""
+    async def published_tasks(self, run_id: str, stage: str) -> tuple[PublishedTask, ...]:
+        """The receipts of the tasks that the run ``run_id`` published from its build stage ``stage``, by name."""
 
     @abstractmethod
-    async def download_task(self, name: str, directory: Path) -> Path:
-        """Write the files of the published task ``name`` to ``directory / name`` and return that path."""
+    async def download_task(self, task: PublishedTask, directory: Path) -> Path:
+        """Write the verified task revision to ``directory / task.name`` and return that path."""
 
 
 class PlatformGenerationService(GenerationService):
@@ -154,6 +184,7 @@ class PlatformGenerationService(GenerationService):
     async def start(
         self,
         *,
+        request_id: str | None = None,
         spec: str,
         generator: str,
         sources: Sequence[Mapping[str, JsonValue]],
@@ -166,12 +197,17 @@ class PlatformGenerationService(GenerationService):
             "sources": [dict(source) for source in sources],
             "params": dict(params),
         }
+        if request_id is not None:
+            body["request_id"] = request_id
         if targets:
             body["targets"] = dict(targets)
         return generation_run(await self.call("POST", "/runs", body=body, retries=False))
 
     async def run(self, run_id: str) -> GenerationRun:
-        return generation_run(await self.call("GET", f"/runs/{quote(run_id, safe='')}"))
+        run = generation_run(await self.call("GET", f"/runs/{quote(run_id, safe='')}"))
+        if run.run_id != run_id:
+            raise GenerationServiceError(f"the generation service returned another run for {run_id}")
+        return run
 
     async def runs(self, generator: str) -> tuple[GenerationRun, ...]:
         listed = (await self.call("GET", "/runs", query={"generator": generator, "limit": "20"})).get("runs")
@@ -182,29 +218,35 @@ class PlatformGenerationService(GenerationService):
     async def cancel(self, run_id: str) -> None:
         await self.call("POST", f"/runs/{quote(run_id, safe='')}/cancel")
 
-    async def published_tasks(self, run_id: str, stage: str) -> tuple[str, ...]:
-        names: list[str] = []
-        query = {"stage": stage, "state": "verified", "limit": str(PAGE_ITEMS)}
+    async def published_tasks(self, run_id: str, stage: str) -> tuple[PublishedTask, ...]:
+        publications: dict[str, PublishedTask] = {}
+        cursors: set[str] = set()
+        query = {"stage": stage, "limit": str(PAGE_ITEMS)}
         while True:
-            page = await self.call("GET", f"/runs/{quote(run_id, safe='')}/items", query=query)
-            items, following = page.get("items"), page.get("next")
-            if not isinstance(items, list):
-                raise GenerationServiceError("a page of items has no items")
-            for item in items:
-                if not isinstance(item, dict):
-                    raise GenerationServiceError("an item is a JSON object")
-                fields = item.get("fields")
-                task = fields.get("task") if isinstance(fields, dict) else None
-                # The items of every run of the generator are listed; a published task's item names its run.
-                if item.get("run_id") == run_id and isinstance(task, str):
-                    names.append(task)
-            if not isinstance(following, str):
-                return tuple(sorted(names))
+            page = await self.call("GET", f"/runs/{quote(run_id, safe='')}/publications", query=query)
+            rows = page.get("publications")
+            if not isinstance(rows, list) or "next" not in page:
+                raise GenerationServiceError("the service returned an incomplete publication page")
+            for row in rows:
+                if not isinstance(row, dict) or row.get("run_id") != run_id or row.get("stage") != stage:
+                    raise GenerationServiceError("a publication belongs to another run or build stage")
+                task = PublishedTask(run_id, stage, row.get("item_id"), row.get("name"), row.get("digest"))
+                if task.item_id in publications:
+                    raise GenerationServiceError("a publication page repeated a build item")
+                publications[task.item_id] = task
+            following = page["next"]
+            if following is None:
+                return tuple(sorted(publications.values(), key=lambda task: (task.name, task.item_id)))
+            if not isinstance(following, str) or not following or following in cursors:
+                raise GenerationServiceError("the publication cursor did not advance")
+            cursors.add(following)
             query = {**query, "after": following}
 
-    async def download_task(self, name: str, directory: Path) -> Path:
+    async def download_task(self, task: PublishedTask, directory: Path) -> Path:
         timeout = aiohttp.ClientTimeout(total=CALL_TIMEOUT_SECONDS)
-        url = f"{self.base_url}/tasks/{quote(name, safe='')}/archive"
+        name = task.name
+        run, stage, item = (quote(part, safe="") for part in (task.run_id, task.stage, task.item_id))
+        url = f"{self.base_url}/runs/{run}/items/{stage}/{item}/archive/{task.digest}"
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 # The signed address needs no token: the token goes to the Platform only.
@@ -218,11 +260,7 @@ class PlatformGenerationService(GenerationService):
                     archive = await response.read()
         except (TimeoutError, aiohttp.ClientConnectionError) as error:
             raise GenerationServiceError(f"the task {name} did not download: {error!r}") from error
-        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
-            if {member.name.split("/", 1)[0] for member in tar.getmembers()} != {name}:
-                raise GenerationServiceError(f"the archive of the task {name} holds another directory")
-            tar.extractall(directory, filter="data")
-        return directory / name
+        return task.unpack(archive, directory)
 
 
 def answer(method: str, path: str, status: int, text: str) -> dict[str, JsonValue]:

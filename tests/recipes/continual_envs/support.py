@@ -7,7 +7,7 @@ from pathlib import Path
 
 from tests.support.task_service_stubs import task_for
 
-from recipes.beta.continual_envs.generation_service import GenerationRun, GenerationService
+from recipes.beta.continual_envs.generation_service import GenerationRun, GenerationService, PublishedTask
 from reef.core import AgentRecord, RequestType
 from reef.core.tasks import write_harbor_task
 from reef.core.values import JsonValue
@@ -67,7 +67,7 @@ class MemoryGenerationService(GenerationService):
         self.end_state = end_state
         self.started: list[dict[str, JsonValue]] = []
         self.cancelled: list[str] = []
-        self.listed: list[GenerationRun] = []
+        self.receipts: dict[str, str] = {}
         self.tasks: dict[str, tuple[str, ...]] = {}
         self.sources: dict[str, str] = {}
         self.reads: dict[str, int] = {}
@@ -76,13 +76,18 @@ class MemoryGenerationService(GenerationService):
     async def start(
         self,
         *,
+        request_id: str | None = None,
         spec: str,
         generator: str,
         sources: Sequence[Mapping[str, JsonValue]],
         params: Mapping[str, JsonValue],
         targets: Mapping[str, JsonValue],
     ) -> GenerationRun:
+        if request_id is not None and request_id in self.receipts:
+            return await self.run(self.receipts[request_id])
         run_id = f"run-{len(self.started) + 1}"
+        if request_id is not None:
+            self.receipts[request_id] = run_id
         self.started.append(
             {"spec": spec, "generator": generator, "sources": [dict(s) for s in sources], "params": dict(params)}
         )
@@ -101,15 +106,13 @@ class MemoryGenerationService(GenerationService):
         state = self.ended.get(run_id, "running")
         return GenerationRun(run_id, state, "a stage failed" if state == "failed" else "", 100.0)
 
-    async def runs(self, generator: str) -> tuple[GenerationRun, ...]:
-        return tuple(self.listed)
-
     async def cancel(self, run_id: str) -> None:
         self.cancelled.append(run_id)
 
-    async def published_tasks(self, run_id: str, stage: str) -> tuple[str, ...]:
-        return self.tasks[run_id]
+    async def published_tasks(self, run_id: str, stage: str) -> tuple[PublishedTask, ...]:
+        return tuple(PublishedTask(run_id, stage, name, name, "a" * 64) for name in self.tasks[run_id])
 
-    async def download_task(self, name: str, directory: Path) -> Path:
+    async def download_task(self, published: PublishedTask, directory: Path) -> Path:
+        name = published.name
         task = task_for(name, self.sources[name], 9000 + len(name))
         return write_harbor_task(task, directory)

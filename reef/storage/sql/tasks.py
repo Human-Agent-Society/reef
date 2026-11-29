@@ -281,6 +281,23 @@ class SQLTaskStore(TaskStore):
             connection.execute(state_documents.delete().where(self.matching(state_documents, document_key=key)))
             connection.execute(state_documents.insert().values(**self.key, document_key=key, document=document))
 
+    def compare_and_swap_state_document(self, *, key: str, expected: str | None, document: str) -> bool:
+        if not key:
+            raise TaskStoreError("a state document needs a non-empty key")
+        documents = self.tables.state_documents
+        with self.database._transaction(write=True) as connection:
+            if expected is None:
+                return self.database._write_if_absent(
+                    connection, documents, {**self.key, "document_key": key, "document": document}
+                )
+            replaced = (
+                documents.update()
+                .where(self.matching(documents, document_key=key), documents.c.document == expected)
+                .values(document=document)
+                .returning(documents.c.document_key)
+            )
+            return connection.execute(replaced).first() is not None
+
     def delete_state_document(self, *, key: str) -> None:
         state_documents = self.tables.state_documents
         with self.database._transaction(write=True) as connection:

@@ -269,6 +269,38 @@ def open_durable_storage(request, tmp_path):
     return lambda: SQLiteScenarioStorage(tmp_path)
 
 
+def test_only_the_current_attempt_can_change_a_state_document(open_durable_storage):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    with (
+        closing(open_durable_storage()) as first_storage,
+        closing(first_storage.open("math")) as first_session,
+        closing(open_durable_storage()) as other_storage,
+        closing(other_storage.open("math")) as other_session,
+    ):
+        stores = [session.tasks.open("tasks") for session in (first_session, other_session)]
+
+        def race(expected, proposals):
+            barrier = Barrier(2)
+
+            def submit(pair):
+                store, proposal = pair
+                barrier.wait(timeout=5)
+                return store.compare_and_swap_state_document(key="attempt", expected=expected, document=proposal)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                wins = list(pool.map(submit, zip(stores, proposals, strict=True)))
+            assert wins.count(True) == 1
+            return proposals[wins.index(True)]
+
+        pending = race(None, ["pending-a", "pending-b"])
+        accepted = race(pending, ["accepted-a", "accepted-b"])
+        for store in stores:
+            assert not store.compare_and_swap_state_document(key="attempt", expected=pending, document="late")
+            assert store.state_document("attempt") == accepted
+
+
 def test_tasks_survive_a_restart_and_archive_retires_them(open_durable_storage, tmp_path):
     sources = tmp_path / "source"
     sources.mkdir()

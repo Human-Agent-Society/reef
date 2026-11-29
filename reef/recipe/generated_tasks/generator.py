@@ -178,6 +178,10 @@ class GeneratorState(ABC):
         ``TaskStoreError`` if ``key`` is empty.
         """
 
+    def compare_and_swap(self, key: str, expected: str | None, document: str) -> bool:
+        """Replace a matching state document atomically. With no expected document, create only if absent."""
+        raise NotImplementedError("this generator state does not support conditional writes")
+
     @abstractmethod
     def remove(self, key: str) -> None:
         """Remove the document of ``key``. A key without a document changes nothing."""

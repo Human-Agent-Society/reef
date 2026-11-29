@@ -24,8 +24,9 @@ trained policy. [`generator.py`](generator.py) gives the flow and its restart ru
 ## Requirements
 
 - A Reef Platform whose generation Cell runs a spec with a mine stage that reads the run source `traffic` (one folder
-  `<report ID>/session.json` for each session) and a build stage named by `stage`. Each task that the build stage
-  publishes names its session's folder among its source records.
+  `<session folder>/session.json` for each session) and a build stage named by `stage`. Each task that the build stage
+  publishes names its session's folder among its source records. The service must accept keyed starts, list publications
+  by run and serve the file digest in each publication.
 - A workspace access token with the scope `generators:write`, in `REEF_ACCESS_TOKEN`.
 - For the example: one Linux node with 8 GPUs of 80 GB in the Reef image ([docker/README.md](../../../docker/README.md)),
   4 for the actor, 3 for Slime's rollout engines and 1 for Reef's serving engine, and a local copy of `Qwen/Qwen3.5-9B`.
@@ -69,6 +70,10 @@ at the window size. Set `generation_deadline_seconds` above `run_timeout_seconds
 run before the stage stops the generation. The example also trains each task again in a training pool
 (`pool_capacity` and the `review_*` keys). See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst)
 and the [settings reference](../../../docs/reference/configuration-settings.rst#recipe).
+
+The generator saves the start request before submission. A restart replays that request and keeps its original build stage.
+An older record with a run ID can resume directly. If only a start timestamp exists, restore the independently verified run ID
+in `run/<generation>`. Drain older writers before upgrading or rolling back with pending starts.
 
 ## Results
 

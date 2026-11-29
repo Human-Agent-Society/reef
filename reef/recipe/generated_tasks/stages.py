@@ -571,6 +571,9 @@ class StoredGeneratorState(GeneratorState):
     def write(self, key: str, document: str) -> None:
         self.store.write_state_document(key=key, document=document)
 
+    def compare_and_swap(self, key: str, expected: str | None, document: str) -> bool:
+        return self.store.compare_and_swap_state_document(key=key, expected=expected, document=document)
+
     def remove(self, key: str) -> None:
         self.store.delete_state_document(key=key)
 

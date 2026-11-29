@@ -19,17 +19,17 @@ moves sessions in and tasks out, so a deployment changes the method by changing 
 The state keeps the run of each generation, so a restart waits for that run and starts no second one. A run that
 ended ``failed`` or ``cancelled`` is the end of one attempt: the stage's next attempt starts a new run.
 
-    starting/<generation>   {requested_at}: written before the start of the run
-    run/<generation>        {run_id}: written when the service queued the run
+    run/<generation>        starting: the request ID, input digest and exact start body
+                           accepted: the request ID, input digest and accepted run ID
 
-A start whose answer was lost leaves ``starting`` only. After a restart, the newest run of ``generator`` queued after
-``requested_at`` that no other generation names is the run of the generation; with none, the generation starts a run
-again.
+Only the caller that still owns the start can bind its reply. A pending start reuses its request ID.
+A legacy record with a run ID still identifies its run. A timestamp alone cannot identify an accepted run.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import tempfile
@@ -38,8 +38,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Self
+from uuid import uuid4
 
-from recipes.beta.continual_envs.generation_service import GenerationRun, GenerationService, PlatformGenerationService
+from recipes.beta.continual_envs.generation_service import (
+    GenerationRun,
+    GenerationService,
+    PlatformGenerationService,
+    PublishedTask,
+)
 from recipes.beta.continual_envs.sessions import TrafficSession, record_files, traffic_sessions
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
@@ -63,8 +69,6 @@ logger = logging.getLogger(__name__)
 SOURCE_NAME = "traffic"
 #: The generation service's limit of the files of one source is 16 MiB; the rest is room for the JSON around them.
 DEFAULT_MAX_SOURCE_BYTES = 15 * 1024**2
-#: How far the service's clock may be behind this host's when the generator looks for a run that a lost answer queued.
-CLOCK_SKEW_SECONDS = 120.0
 
 
 @dataclass(frozen=True)
@@ -164,57 +168,99 @@ class TrafficTaskGenerator(TaskGenerator):
             for session in traffic_sessions(request.source_records)
             if session.score is not None and session.score <= self.settings.max_score
         ]
-        if not sessions:
-            logger.info("generation %d has no failed session", request.generation)
-            return ()
         files, left_out = record_files(sessions, self.settings.max_source_bytes)
         if left_out:
             logger.warning(
                 "generation %d leaves out %d sessions over the source limit", request.generation, len(left_out)
             )
-        run = await self.started_run(request.generation, files)
+        if not files:
+            if any(
+                self.state.read(f"{prefix}/{request.generation:05d}") is not None for prefix in ("run", "starting")
+            ):
+                raise RuntimeError("the generation already has a start for another source window")
+            logger.info("generation %d has no failed session within the source limit", request.generation)
+            return ()
+        excluded = set(left_out)
+        selected = {
+            session.source_folder: session for session in sessions if session.report.agent_record_id not in excluded
+        }
+        run, stage = await self.started_run(request.generation, files, selected)
         run = await self.ended_run(run)
         if run.state != "finished":
             raise RuntimeError(f"the generation run {run.run_id} ended {run.state}: {run.error or 'no error text'}")
-        names = await self.service.published_tasks(run.run_id, self.settings.stage)
-        logger.info("generation %d: run %s published %d tasks", request.generation, run.run_id, len(names))
-        return await self.downloaded_tasks(names, {session.report.agent_record_id: session for session in sessions})
+        publications = await self.service.published_tasks(run.run_id, stage)
+        logger.info("generation %d: run %s published %d tasks", request.generation, run.run_id, len(publications))
+        return await self.downloaded_tasks(publications, selected)
 
-    async def started_run(self, generation: int, files: Mapping[str, str]) -> GenerationRun:
-        """The run of ``generation``: the one that the state names, or a new one. A run that ended ``failed`` or
-        ``cancelled`` is not taken again: the stage's next attempt of the generation starts a new run."""
-        if (document := self.state.read(f"run/{generation:05d}")) is not None:
-            run = await self.service.run(json.loads(document)["run_id"])
-            if run.state in ("queued", "running", "finished"):
-                return run
-        elif (document := self.state.read(f"starting/{generation:05d}")) is not None:
-            # The clocks of this host and of the service differ a little; a run of another generation is known.
-            earliest = json.loads(document)["requested_at"] - CLOCK_SKEW_SECONDS
-            known = {json.loads(self.state.read(key) or "{}").get("run_id") for key in self.state.keys("run/")}
-            listed = await self.service.runs(self.settings.generator)
-            queued = [run for run in listed if run.created_at >= earliest and run.run_id not in known]
-            if queued:
-                self.state.write(f"run/{generation:05d}", json.dumps({"run_id": queued[0].run_id}))
-                return queued[0]
-        self.state.write(f"starting/{generation:05d}", json.dumps({"requested_at": time.time()}))
-        source: dict[str, JsonValue] = {
-            "name": SOURCE_NAME,
-            "kind": "records",
-            "id": f"generation-{generation:05d}",
-            "files": dict(files),
+    async def started_run(
+        self, generation: int, files: Mapping[str, str], sessions: Mapping[str, TrafficSession]
+    ) -> tuple[GenerationRun, str]:
+        """Create one start intent per attempt. Only that attempt can record the accepted run."""
+        key = f"run/{generation:05d}"
+        body = {
+            "spec": self.settings.spec,
+            "generator": self.settings.generator,
+            "sources": [
+                {"name": SOURCE_NAME, "kind": "records", "id": f"generation-{generation:05d}", "files": dict(files)}
+            ],
+            "params": dict(self.settings.params),
+            "targets": dict(self.settings.targets),
         }
-        run = await self.service.start(
-            spec=self.settings.spec,
-            generator=self.settings.generator,
-            sources=[source],
-            params=self.settings.params,
-            targets=self.settings.targets,
+        inputs = [
+            self.settings.service_url.rstrip("/"),
+            files,
+            {name: session.record_ids for name, session in sessions.items()},
+        ]
+        fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+        def read_attempt() -> tuple[str | None, dict | None]:
+            stored = self.state.read(key)
+            if stored is None:
+                return None, None
+            attempt = json.loads(stored)
+            if isinstance(attempt, dict) and set(attempt) == {"run_id"}:
+                return stored, {"state": "accepted", "stage": self.settings.stage, **attempt}
+            if not isinstance(attempt, dict) or attempt.get("state") not in ("starting", "accepted"):
+                raise RuntimeError(f"generation {generation} has an unknown start record")
+            if attempt.get("input_digest") != fingerprint:
+                raise RuntimeError(f"generation {generation} already has a start for different inputs")
+            return stored, attempt
+
+        stored, attempt = read_attempt()
+        if attempt is None or attempt["state"] == "accepted":
+            if attempt is not None:
+                run = await self.service.run(attempt["run_id"])
+                if run.state not in ("failed", "cancelled"):
+                    return run, attempt["stage"]
+            elif self.state.read(f"starting/{generation:05d}") is not None:
+                raise RuntimeError(f"generation {generation} has a legacy pending start; restore its verified run ID")
+            attempt = {
+                "state": "starting",
+                "request_id": uuid4().hex,
+                "input_digest": fingerprint,
+                "stage": self.settings.stage,
+                "body": body,
+            }
+            pending = json.dumps(attempt, separators=(",", ":"))
+            if self.state.compare_and_swap(key, stored, pending):
+                stored = pending
+            else:
+                # Join the winning attempt. A late caller cannot rotate its successor.
+                stored, attempt = read_attempt()
+                if attempt is None:
+                    raise RuntimeError(f"generation {generation} lost its start record")
+                if attempt["state"] == "accepted":
+                    return await self.service.run(attempt["run_id"]), attempt["stage"]
+
+        run = await self.service.start(request_id=attempt["request_id"], **attempt["body"])
+        accepted = json.dumps(
+            {key: value for key, value in attempt.items() if key != "body"}
+            | {"state": "accepted", "run_id": run.run_id},
+            separators=(",", ":"),
         )
-        self.state.write(f"run/{generation:05d}", json.dumps({"run_id": run.run_id}))
-        logger.info(
-            "generation %d: run %s of %s with %d sessions", generation, run.run_id, self.settings.spec, len(files)
-        )
-        return run
+        if not self.state.compare_and_swap(key, stored, accepted) and self.state.read(key) != accepted:
+            raise RuntimeError(f"generation {generation} no longer owns the accepted start")
+        return run, attempt["stage"]
 
     async def ended_run(self, run: GenerationRun) -> GenerationRun:
         """``run`` once it ended. A run that has not ended within ``run_timeout_seconds`` is cancelled."""
@@ -228,15 +274,18 @@ class TrafficTaskGenerator(TaskGenerator):
         return run
 
     async def downloaded_tasks(
-        self, names: tuple[str, ...], sessions: Mapping[str, TrafficSession]
+        self, publications: tuple[PublishedTask, ...], sessions: Mapping[str, TrafficSession]
     ) -> tuple[HarborTask, ...]:
-        """The published tasks ``names``. Each task's source records are those of the sessions that it names among
-        its own source records: the run names a task's session by its record folder, the report's ID."""
+        """The tasks in the publication receipts. Each task's source records are those of the sessions that it names among
+        its own source records. The run names the session by its source folder."""
         tasks = []
-        with tempfile.TemporaryDirectory(prefix="reef-traffic-tasks-") as scratch:
-            for name in names:
-                task = read_harbor_task(await self.service.download_task(name, Path(scratch)))
-                named = [sessions[folder] for folder in task.source_agent_record_ids if folder in sessions]
+        for publication in publications:
+            with tempfile.TemporaryDirectory(prefix="reef-traffic-tasks-") as scratch:
+                task = read_harbor_task(await self.service.download_task(publication, Path(scratch)))
+                folders = task.source_agent_record_ids
+                if not folders or any(folder not in sessions for folder in folders):
+                    raise RuntimeError(f"published task {task.name} has source records outside the accepted window")
+                named = [sessions[folder] for folder in folders]
                 ids = tuple(dict.fromkeys(record_id for session in named for record_id in session.record_ids))
                 tasks.append(replace(task, source_agent_record_ids=ids))
         return tuple(tasks)
