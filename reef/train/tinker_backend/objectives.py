@@ -1,21 +1,22 @@
 """Tinker's training objectives: what a job's ``objective`` parameter names.
 
 A ``TinkerObjective`` owns a method's data preparation and its choice of Tinker
-loss family. A job names one by a registered name or by a dotted
-``package.module:Objective`` reference. Tinker's built-in objective is ``sft``. A method package
-registers its own by reference in its public half, with
-``register_objective(name, "package.module:Objective")``, and defines it in a
-module that only this backend imports. This module imports no Tinker SDK.
+loss family. A job names one by a name that the recipe provides
+(``WeightTrainingRecipe.objectives``), by the built-in name ``sft``, or by a
+``package.module:Objective`` reference (``resolve_objective``). This module
+imports no Tinker SDK.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any
 
 from reef.core.job_data import JobData, trajectories
 from reef.core.plugins import import_plugin_class
+from reef.train.objectives import RecipeObjectives, resolution_choices
 from reef.train.tinker_backend.schedule import RolloutUnit, StepScheduling, next_steps
 from reef.train.tinker_backend.signals import TrainingSignal
 
@@ -23,9 +24,9 @@ from reef.train.tinker_backend.signals import TrainingSignal
 class TinkerObjective(ABC):
     """A method's data preparation and its Tinker loss family.
 
-    Values: a subclass declares a non-empty ``name``, the registered name that
-    a job's ``objective`` gives, and ``loss_family``, the name of a loss
-    family that ``resolve_loss_family`` resolves.
+    Values: a subclass declares a non-empty ``name``, the name that a job's
+    ``objective`` gives, and ``loss_family``, the name of a loss family that
+    ``resolve_loss_family`` resolves.
     ``supports_multiple_epochs`` is whether the loss stays valid when a job
     trains its data more than once. ``rollout_unit`` is the
     rows that one optimizer step keeps together: ``"sample"`` or
@@ -57,86 +58,51 @@ class TinkerObjective(ABC):
         """Prepare a job's full data without mutating it or committing objective state."""
 
 
-#: Tinker's objectives by name, the one table of this backend's objectives. A value is the objective, or the
-#: ``package.module:Objective`` reference of one that this process did not import yet: ``resolve_objective`` replaces
-#: the reference with the objective that it names.
-OBJECTIVES: dict[str, TinkerObjective | str] = {}
+#: The ``WeightTrainingRecipe.objectives`` key of a recipe's Tinker objectives and loss families.
+OBJECTIVES_KEY = "tinker"
 
 
-def register_objective(name: str, objective: TinkerObjective | str) -> None:
-    """Register ``objective`` under ``name``: an objective, or the ``package.module:Objective`` reference of one.
+def check_objective(objective: TinkerObjective, name: str | None = None) -> TinkerObjective:
+    """``objective`` when it declares a non-empty ``name`` (equal to ``name`` when given), a non-empty
+    ``loss_family`` and a bool ``supports_multiple_epochs``; else ``ValueError``."""
+    if not isinstance(objective.name, str) or not objective.name.strip():
+        raise ValueError("an objective must declare a non-empty name")
+    if not isinstance(objective.loss_family, str) or not objective.loss_family.strip():
+        raise ValueError("an objective must declare a non-empty loss_family")
+    if not isinstance(objective.supports_multiple_epochs, bool):
+        raise ValueError("an objective must declare supports_multiple_epochs as a bool")
+    if name is not None and objective.name != name:
+        raise ValueError(f"the recipe provides objective {name!r} as a class whose name is {objective.name!r}")
+    return objective
 
-    A reference is not imported here, so a method package registers its objective without importing its code.
-    Registering the same value twice changes nothing. ``TypeError``: the value is neither. ``ValueError``: the
-    reference is malformed, the objective does not declare ``name`` with a loss family, or ``name`` holds
-    another value.
+
+def resolve_objective(objective: str, recipe: RecipeObjectives) -> TinkerObjective:
+    """The objective that a job's ``objective`` parameter names, for a recipe that provides ``recipe``.
+
+    The order is fixed: a name of ``recipe.objectives``, then a built-in name (``BUILTIN_OBJECTIVES``), then a
+    ``package.module:Objective`` class reference. A class is imported (``reef.core.plugins.import_plugin_class``) and
+    built without arguments. ``ValueError``: the name is unknown, or the class breaks the objective contract
+    (``check_objective``); ``PluginConfigError``, a ``ValueError``: a reference is malformed, its module does not
+    import, or it names no concrete ``TinkerObjective`` class.
     """
-    if isinstance(objective, str):
-        module_name, _, attribute = objective.partition(":")
-        if not module_name or not attribute:
-            raise ValueError(f"objective reference {objective!r} must be 'package.module:Objective'")
-    elif not isinstance(objective, TinkerObjective):
-        raise TypeError("a Tinker objective must inherit TinkerObjective")
-    else:
-        if not isinstance(objective.name, str) or not objective.name.strip():
-            raise ValueError("an objective must declare a non-empty name")
-        if not isinstance(objective.loss_family, str) or not objective.loss_family.strip():
-            raise ValueError("an objective must declare a non-empty loss_family")
-        if not isinstance(objective.supports_multiple_epochs, bool):
-            raise ValueError("an objective must declare supports_multiple_epochs as a bool")
-        if objective.name != name:
-            raise ValueError(f"objective {objective.name!r} cannot register under the name {name!r}")
-    existing = OBJECTIVES.get(name)
-    if existing is None:
-        OBJECTIVES[name] = objective
-    elif existing is not objective and existing != objective:
-        raise ValueError(f"Tinker objective {name!r} is already registered")
-
-
-def unregister_objective(name: str) -> None:
-    """Remove an objective registration, for extension teardown. ``KeyError``: no objective has ``name``."""
-    if OBJECTIVES.pop(name, None) is None:
-        raise KeyError(f"Tinker objective {name!r} is not registered")
-
-
-def resolve_objective(reference: str) -> TinkerObjective:
-    """The objective of a registered name, or of a dotted ``package.module:Objective`` class reference.
-
-    The first resolution of a name that holds a reference imports the reference
-    (``reef.core.plugins.import_plugin_class``) and builds the class without arguments. An unregistered dotted
-    reference registers its objective under the objective's name. ``ValueError``: the name is unknown, or the
-    objective's name holds another objective. ``PluginConfigError``, a ``ValueError``: the reference is malformed,
-    its module does not import, or it names no concrete ``TinkerObjective`` class.
-    """
-    registered = OBJECTIVES.get(reference)
-    if isinstance(registered, TinkerObjective):
-        return registered
-    if registered is None and ":" not in reference:
-        raise ValueError(
-            f"unknown Tinker objective {reference!r}; available objectives: {', '.join(sorted(OBJECTIVES))}"
-        )
-    dotted = reference if registered is None else registered
+    reference = recipe.objectives.get(objective)
+    if reference is None:
+        builtin = BUILTIN_OBJECTIVES.get(objective)
+        if builtin is not None:
+            return builtin
+        if ":" not in objective:
+            raise ValueError(
+                f"unknown Tinker objective {objective!r}: "
+                f"{resolution_choices(recipe.objectives, BUILTIN_OBJECTIVES)}; "
+                "or name a 'package.module:Objective' class"
+            )
+        reference = objective
     objective_class = import_plugin_class(
-        dotted,
+        reference,
         TinkerObjective,  # type: ignore[type-abstract]  # the base is a value; the result is concrete
         setting="Tinker objective",
     )
-    candidate = objective_class()
-    if registered is None:
-        # A job named the objective by its reference: the name may already hold this class.
-        named = resolve_objective(candidate.name) if candidate.name in OBJECTIVES else None
-        if named is not None and type(named) is type(candidate):
-            return named
-        register_objective(candidate.name, candidate)
-    else:
-        # The loaded objective takes the place of its reference, unless it breaks the objective contract.
-        OBJECTIVES.pop(reference)
-        try:
-            register_objective(reference, candidate)
-        except ValueError:
-            OBJECTIVES[reference] = registered
-            raise
-    return candidate
+    return check_objective(objective_class(), None if reference == objective else objective)
 
 
 class SftObjective(TinkerObjective):
@@ -152,4 +118,5 @@ class SftObjective(TinkerObjective):
         return TrainingSignal("train", {"steps": steps}, {"steps": steps, "samples": len(trajectories(data))})
 
 
-register_objective("sft", SftObjective())
+#: Tinker's built-in objectives by name.
+BUILTIN_OBJECTIVES: Mapping[str, TinkerObjective] = MappingProxyType({"sft": SftObjective()})

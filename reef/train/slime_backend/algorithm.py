@@ -1,10 +1,9 @@
 """Common contract for algorithms exposed by the Slime training backend.
 
 Subclass :class:`SlimeAlgorithm`, set the class attributes, implement the
-abstract method, and decorate the class with ``@register_loss_family``
-(``reef.train.slime_backend.loss_families``) so importing its module registers it::
+abstract method, and declare the class in the recipe's
+``WeightTrainingRecipe.objectives`` (``reef.train.slime_backend.loss_families``)::
 
-    @register_loss_family
     class MyAlgo(SlimeAlgorithm):
         loss_family = "my-algo"
         loss_type = "custom_loss"
@@ -64,11 +63,10 @@ validates it at init time::
     @worker_hook("custom_loss_function_path")
     def my_loss(args, batch, logits, sum_of_sample_mean): ...
 
-The package ``__init__`` registers only the method's objective, by reference —
-``register_objective("<name>", "my_method.slime:MyMethodObjective")``
-(:mod:`reef.train.slime_backend.objectives`) — so the package's public half never imports
-the Slime side. The first resolution of the objective imports ``my_method.slime``, and
-``@register_loss_family`` there registers the family. Naming conventions, enforced by
+The recipe names the objective and the family by reference in
+``WeightTrainingRecipe.objectives``, so the package's public half never imports
+the Slime side. The first resolution of the objective imports ``my_method.slime``.
+Naming conventions, enforced by
 ``tests/slime_backend/test_slime_algorithm_contract.py``: the spec class is
 ``<Pkg>Algorithm`` and its driver options ``<Pkg>Settings``, both importable
 from the family package root; ``@worker_hook`` entry points are ``<pkg>_loss``,

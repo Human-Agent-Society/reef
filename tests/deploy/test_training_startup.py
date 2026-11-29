@@ -46,7 +46,9 @@ def training_config():
 
 
 def slime_runtime_config(config):
-    return SlimeDeployment().component_config(asdict(service_config_from_mapping(config)), default_parameters={})
+    return SlimeDeployment().component_config(
+        asdict(service_config_from_mapping(config)), default_parameters={}, objectives={}
+    )
 
 
 def slime_argv(config):

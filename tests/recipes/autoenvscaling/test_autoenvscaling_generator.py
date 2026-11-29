@@ -74,6 +74,7 @@ from reef.samples.context import PipelineContext
 from reef.samples.generator import DuplicateTaskError, GeneratorError, WrittenTask
 from reef.samples.generator.harbor import ORACLE_TIMEOUT_S
 from reef.samples.generator.inputs import TaskGenerationRequest
+from reef.train.objectives import NO_RECIPE_OBJECTIVES
 from reef.train.tinker_backend.objectives import resolve_objective
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "recipes/beta/autoenvscaling/examples"
@@ -978,7 +979,7 @@ def test_an_examples_calibration_and_training_agents_match_and_cap_each_reply(na
     # A training rollout that fills the context ends and is scored.
     assert rollout_agent["import_path"] == "reef.samples.generator.terminus:VerifiedTerminus2"
     # Each rollout's advantage is its reward minus its task's mean reward.
-    objective = resolve_objective(config["recipe"]["config"]["job_parameters"]["objective"])
+    objective = resolve_objective(config["recipe"]["config"]["job_parameters"]["objective"], NO_RECIPE_OBJECTIVES)
     assert isinstance(objective, AutoEnvScalingTinkerObjective)
     # The official solver's cap of one reply; on chat completions, model_info caps nothing.
     assert kwargs["llm_kwargs"]["max_tokens"] == 16384

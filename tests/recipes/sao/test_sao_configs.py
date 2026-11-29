@@ -53,6 +53,7 @@ from unittest.mock import patch
 import pytest
 import yaml
 from tests.support.config_helpers import load_deployment
+from tests.support.objectives import SLIME_OBJECTIVES
 
 pytest.importorskip("torch")
 
@@ -303,7 +304,9 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     # As the service does: the recipe's defaults with the deployment's job_parameters over them.
     default_parameters = weight_type.configured_parameters(config["reef"].get("job_parameters"))
     runtime = SlimeDeployment().component_config(
-        asdict(service_config_from_mapping(config)), default_parameters=default_parameters
+        asdict(service_config_from_mapping(config)),
+        default_parameters=default_parameters,
+        objectives=weight_type.objectives,
     )
     loss_family = runtime["loss_family"]
     assert runtime["recipe"] == recipe
@@ -340,7 +343,7 @@ def _parse_config(config_path: Path):
         config = load_deployment(config_path)
     _set_test_endpoints(config)
     tokens, recipe, loss_family = _slime_tokens(config)
-    spec = resolve_loss_family(loss_family)
+    spec = resolve_loss_family(loss_family, SLIME_OBJECTIVES)
 
     _, tokens = retention_options(tokens)
     options, tokens = spec.parse_driver_options(tokens)
@@ -542,6 +545,7 @@ def test_tttd_deployment_anchors_git_and_checkpoint_state_to_absolute_root() -> 
 @pytest.mark.unit
 @pytest.mark.parametrize("config_path", TRAINING_CONFIGS, ids=_config_id)
 def test_cookbook_training_config_parses_and_validates(config_path: Path) -> None:
+    from reef.train.slime_backend.loss_families import loss_family_reference
     from reef.train.slime_backend.reef_adapters.preflight import (
         validate_slime_args,
         validate_training_worker_environment,
@@ -551,6 +555,8 @@ def test_cookbook_training_config_parses_and_validates(config_path: Path) -> Non
     args, spec, options, recipe = _parse_config(config_path)
     _apply_validation_derivations(args)
     spec.apply_driver_options(args, options)
+    # As prepare_slime_arguments does: the driver stamps the family's reference.
+    args.loss_family_ref = loss_family_reference(spec.loss_family, SLIME_OBJECTIVES)
     # Match start_slime_runner: family projection can intentionally re-enable
     # the Slime pre-train pass after the YAML's initial --disable flag.
     configure_reef_loss_args(args)
@@ -648,7 +654,7 @@ def test_critic_steps_per_actor_defaults_to_the_paper_k() -> None:
     args, _ = parser.parse_known_args(_REQUIRED_BASELINE)
 
     assert args.critic_steps_per_actor is None
-    bound = resolve_loss_family("sao").bind(critic_steps_per_actor=args.critic_steps_per_actor)
+    bound = resolve_loss_family("sao", SLIME_OBJECTIVES).bind(critic_steps_per_actor=args.critic_steps_per_actor)
     assert bound._schedule.critic_steps_per_actor == 2
 
 

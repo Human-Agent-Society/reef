@@ -10,6 +10,7 @@ from recipes.sdft.stages import SDFTSamples
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.reports import ReportBase, TeacherContextReport
 from reef.recipe.base import WeightTrainingRecipe
+from reef.train.objectives import RecipeObjectives
 from reef.train.pipeline import PipelineSpec
 from reef.train.sample2job import DistillJobData
 
@@ -37,6 +38,11 @@ class SDFTRecipe(WeightTrainingRecipe):
     """
 
     name: str = "sdft"
+    objectives: ClassVar[Mapping[str, RecipeObjectives]] = {
+        "slime": RecipeObjectives(
+            {"sdft": "recipes.sdft.slime:SdftObjective"}, {"sdft": "recipes.sdft.slime:SdftAlgorithm"}
+        ),
+    }
     refused_sections: ClassVar[Mapping[str, str]] = {
         "optimization": (
             "SDFT objective options are backend-owned; configure the Slime implementation with training.options"

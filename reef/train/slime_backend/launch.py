@@ -26,9 +26,10 @@ from reef.execution.processes import http_readiness_command
 from reef.storage.data.job_data import JobDataKind
 from reef.train.component import TrainingBackendFacts, TrainingComponent, TrainingComponentFactory
 from reef.train.deployment import TrainingDeployment
+from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.loss_families import loss_family_reference
-from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend.objectives import OBJECTIVES_KEY, resolve_objective
 
 
 def require_ray_roles(config: dict[str, Any], *roles: str, backend: str) -> None:
@@ -202,19 +203,26 @@ class SlimeDeployment(TrainingDeployment):
         return {TEACHER_URL_ENV: f"${{endpoints.{TEACHER_SERVICE}}}"}
 
     def component_config(
-        self, settings: Mapping[str, Any], *, default_parameters: Mapping[JobDataKind, Mapping[str, Any]]
+        self,
+        settings: Mapping[str, Any],
+        *,
+        default_parameters: Mapping[JobDataKind, Mapping[str, Any]],
+        objectives: Mapping[str, RecipeObjectives],
     ) -> dict[str, Any]:
         """The component config, whose startup loss family is that of the recipe's first default objective.
 
         The trajectory kind comes first, then the task kind. No default objective leaves the family empty, which
-        the factory refuses, so a deployment can be checked without a recipe.
+        the factory refuses, so a deployment can be checked without a recipe. The config holds the recipe's Slime
+        objectives (``objectives["slime"]``), through which the component resolves each job's objective.
         """
+        recipe = objectives.get(OBJECTIVES_KEY, NO_RECIPE_OBJECTIVES)
         kinds: tuple[JobDataKind, ...] = ("trajectory", "task")
-        objectives = [default_parameters.get(kind, {}).get("objective") for kind in kinds]
-        objective = next((name for name in objectives if name), None)
+        names = [default_parameters.get(kind, {}).get("objective") for kind in kinds]
+        objective = next((name for name in names if name), None)
         return {
             "type": self.component_type,
-            "loss_family": "" if objective is None else resolve_objective(objective).loss_family,
+            "loss_family": "" if objective is None else resolve_objective(objective, recipe).loss_family,
+            "objectives": recipe.to_json(),
             "recipe": settings["recipe"],
             "ray_address": settings["ray_address"] or os.environ.get("RAY_ADDRESS", ""),
             "namespace": settings["ray_namespace"],
@@ -258,12 +266,13 @@ class SlimeComponentFactory(TrainingComponentFactory):
             raise RuntimeConfigError("Slime trains on a Ray cluster: set training.ray-address or RAY_ADDRESS")
         # SlimeSettings checks that the timeout is positive.
         train_timeout_s = config["train_timeout_s"]
+        objectives = RecipeObjectives.from_json(config["objectives"])
         return SlimeTrainingComponent(
             SlimeSettings(
                 arguments=tuple(slime_arguments(settings, loss_family=loss_family, environ=environ)),
-                # A job's driver is a new process, which knows no family that a method registered: it imports
-                # the family's reference.
-                loss_family=loss_family_reference(loss_family) or loss_family,
+                # A job's driver and its workers import the family by its reference.
+                loss_family=loss_family_reference(loss_family, objectives) or loss_family,
+                objectives=objectives,
                 recipe=config["recipe"],
                 execution=config["execution"],
                 ray_address=ray_address,

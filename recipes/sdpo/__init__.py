@@ -18,8 +18,5 @@
 from recipes.sdpo.recipe import SDPORecipe
 from recipes.sdpo.report import SDPOReport
 from recipes.sdpo.stages import SDPOJobData, SDPOSamples
-from reef.train.slime_backend.objectives import register_objective
-
-register_objective("sdpo", "recipes.sdpo.slime:SdpoObjective")
 
 __all__ = ["SDPOJobData", "SDPORecipe", "SDPOReport", "SDPOSamples"]

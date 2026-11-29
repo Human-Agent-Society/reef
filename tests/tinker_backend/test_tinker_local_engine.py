@@ -28,10 +28,11 @@ from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
 from reef.tinker.weights import TinkerSamplerWeights
 from reef.train.component import TrainingJob, job_id_for
+from reef.train.objectives import RecipeObjectives
 from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.component import TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment
-from reef.train.tinker_backend.objectives import TinkerObjective, register_objective, unregister_objective
+from reef.train.tinker_backend.objectives import TinkerObjective
 from reef.train.tinker_backend.signals import TrainingSignal
 from reef.train.types import JobData, TrajectorySample
 
@@ -126,12 +127,13 @@ class SampleObjective(TinkerObjective):
         )
 
 
+#: The declaration of a recipe that provides ``SampleObjective`` on Tinker.
+OBJECTIVES = {"tinker": RecipeObjectives({SampleObjective.name: f"{__name__}:SampleObjective"})}
+
+
 @pytest.fixture
 def objective():
-    value = SampleObjective()
-    register_objective(value.name, value)
-    yield value
-    unregister_objective(value.name)
+    return SampleObjective()
 
 
 @pytest.fixture(autouse=True)
@@ -228,7 +230,7 @@ def build(config, monkeypatch, engines):
 
     monkeypatch.setattr(RemoteServingRuntimeFactory, "__call__", serve)
     component, inference = connect_training_objects(
-        service_config_from_mapping(config), model_path="Qwen/Qwen3-8B", default_parameters={}
+        service_config_from_mapping(config), model_path="Qwen/Qwen3-8B", default_parameters={}, objectives=OBJECTIVES
     )
     # The test runs the jobs in this process, as the training service does.
     component.start_jobs()

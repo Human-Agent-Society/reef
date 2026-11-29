@@ -12,10 +12,8 @@ from typing import Any
 from reef.core.job_data import TrajectorySample
 from reef.core.trajectories import source_record_id, trajectory_reward
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.loss_families import register_loss_family
 
 
-@register_loss_family
 class SftAlgorithm(SlimeAlgorithm):
     """Train each response token that the loss mask selects, with the same weight. Rollout log probs are not necessary."""
 
@@ -25,7 +23,7 @@ class SftAlgorithm(SlimeAlgorithm):
     forbidden_advantages_message = (
         "sft ignores advantages: Slime's sft_loss trains each response token with the same weight. "
         "It would silently discard the advantages of the payload. For a reward-weighted objective, "
-        "register a loss family that reads advantages with register_loss_family."
+        "use a loss family that reads advantages."
     )
 
     def validate_specific_args(self, args: Namespace, source: str) -> None:

@@ -16,8 +16,5 @@
 
 from recipes.sdft.recipe import SDFTRecipe
 from recipes.sdft.stages import SDFTSamples
-from reef.train.slime_backend.objectives import register_objective
-
-register_objective("sdft", "recipes.sdft.slime:SdftObjective")
 
 __all__ = ["SDFTRecipe", "SDFTSamples"]

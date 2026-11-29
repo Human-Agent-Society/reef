@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
 from recipes.tttd.report import TTTDGroupedRolloutReport
 from recipes.tttd.stages import TTTDJobData, TTTDSamples
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.reports import ReportBase
 from reef.recipe.base import WeightTrainingRecipe
+from reef.train.objectives import RecipeObjectives
 from reef.train.pipeline import PipelineSpec
 
 
@@ -25,6 +26,14 @@ class TTTDRecipe(WeightTrainingRecipe):
     """
 
     name: str = "tttd"
+    objectives: ClassVar[Mapping[str, RecipeObjectives]] = {
+        "slime": RecipeObjectives(
+            {"tttd": "recipes.tttd.slime:TttdObjective"}, {"tttd": "recipes.tttd.slime:TttdAlgorithm"}
+        ),
+        "tinker": RecipeObjectives(
+            {"tttd": "recipes.tttd.tinker:TttdTinkerObjective"}, {"tttd": "recipes.tttd.tinker:TttdTinkerLoss"}
+        ),
+    }
 
     @property
     def report_type(self) -> type[ReportBase]:
