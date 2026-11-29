@@ -1,68 +1,96 @@
 Recipes
 =======
 
-A recipe is a training method. A deployment selects one with ``recipe.implementation``, and all its scenarios use it.
+A recipe is a training method. One deployment runs one recipe, and all its scenarios use it.
 
 .. list-table::
    :header-rows: 1
 
    * - Recipe
      - Trains
-     - Tasks and feedback
+     - Feedback
      - Backend
    * - `SFT <recipes/sft.rst>`__
      - Weights
      - Demonstrations, responses or conversations
      - Slime, Tinker
-   * - `SAO <recipes/sao.rst>`__
+   * - `SAO <../../recipes/sao/README.md>`__
      - Weights
      - One scored rollout per prompt
      - Slime
-   * - `SDFT <recipes/sdft.rst>`__
+   * - `SDFT <../../recipes/sdft/README.md>`__
      - Weights
      - Demonstrations
      - Slime
-   * - `SDPO <recipes/sdpo.rst>`__
+   * - `SDPO <../../recipes/sdpo/README.md>`__
      - Weights
      - Several scored attempts per question
      - Slime
-   * - `OPD <recipes/opd.rst>`__
+   * - `OPD <../../recipes/opd/README.md>`__
      - Weights
-     - Prompts, scored by a teacher model
+     - Prompts, and a frozen teacher model
      - Slime
-   * - `TTT-Discover <recipes/tttd.rst>`__
-     - Weights (LoRA)
-     - One hard problem with a score
+   * - `TTT-Discover <../../recipes/tttd/README.md>`__
+     - Weights (LoRA); in the Guidance-TTT example, a guide model with a frozen executor
+     - Groups of scored attempts at one hard problem
      - Slime, Tinker
-   * - `Guidance-TTT <recipes/guidance-ttt.rst>`__
-     - Guide weights; frozen executor
-     - One hard problem with a judge
-     - Slime
-   * - `OpenClaw-RL <recipes/openclawrl.rst>`__
+   * - `OpenClaw-RL <../../recipes/openclawrl/README.md>`__
      - Weights
      - Conversations, judged by the next user turn
      - Slime
-   * - `GEPA <recipes/gepa.rst>`__
-     - Harness text
+   * - `GEPA <../../recipes/gepa/README.md>`__
+     - Harness text: rules, skills and agent commands
      - Fixed tasks with a scorer
      - Model endpoint
    * - `Meta-Harness <../../recipes/meta_harness/README.md>`__
      - Whole harness tree
      - Fixed tasks with a scorer
-     - Model endpoint, coding agent
+     - Model endpoint or coding agent
    * - `ACE <../../recipes/ace/README.md>`__
-     - Harness playbook
+     - A playbook in the harness rules
      - Usage traces
      - Model endpoint
    * - `ReasoningBank <../../recipes/reasoning_bank/README.md>`__
-     - Harness memory skills
-     - Usage traces, judged
+     - Memory items, served as harness skills
+     - Agent runs, scored or judged by a model
      - Model endpoint
+   * - `minimal <../../recipes/minimal/README.md>`__
+     - Weights; the template for a new recipe
+     - Reported agent runs
+     - Slime, Tinker
+   * - `CORAL TTT <../../recipes/beta/coral/README.md>`__ (beta)
+     - Weights (LoRA)
+     - Groups of graded attempts of CORAL agents
+     - Slime
+   * - `Reefine <../../recipes/beta/reefine/README.md>`__ (beta)
+     - Harness tree
+     - Requests in plain language, failing traces
+     - Model endpoint, pi
+   * - `AutoEnvScaling <../../recipes/beta/autoenvscaling/README.md>`__ (beta)
+     - Weights, on tasks built from recorded coding-agent sessions
+     - Verifier scores of the tasks
+     - Slime, Tinker
+   * - `Continual environments <../../recipes/beta/continual_envs/README.md>`__ (beta)
+     - Weights, on tasks built from failed sessions of live traffic
+     - Verifier scores of the tasks
+     - Slime, Tinker
+   * - `SPADE <../../recipes/beta/spade/README.md>`__ (beta)
+     - Weights, on tasks that the same policy writes
+     - Verifier scores of the tasks
+     - Slime, Tinker
 
-Choose by what you train and the feedback you have: weights need `Slime with GPUs <evolve-your-model.rst>`__ or `Tinker <tinker.rst>`__,
-and a harness needs only a model endpoint. `Use or write a recipe <../developer-guide/write-a-recipe.rst>`__ shows how to deploy one or write your own.
+Choose by what you train and the feedback you have. Weights need `Slime with GPUs <evolve-your-model.rst>`__ or
+`Tinker <tinker.rst>`__. A harness needs only a model endpoint. Beta recipes have no complete learning results yet.
 
-``reef.recipe.sft:SFTRecipe`` ships in the wheel; the others are in ``recipes/`` of a checkout. Do not share an artifact repository between recipes.
-Beta recipes have no complete learning results yet: `CORAL TTT <../../recipes/beta/coral/README.md>`__,
-`SPADE <../../recipes/beta/spade/README.md>`__, `AutoEnvScaling <../../recipes/beta/autoenvscaling/README.md>`__,
-`continual environments <../../recipes/beta/continual_envs/README.md>`__ and `Reefine <../../recipes/beta/reefine/README.md>`__.
+A deployment selects its recipe in the ``recipe`` section (`settings <../reference/configuration-settings.rst>`__):
+
+- **Weight recipe**: ``recipe.implementation``, such as ``recipes.sao.recipe:SAORecipe``.
+- **Harness method**: ``recipe.implementation: reef.recipe.harness:HarnessEvolutionRecipe``, with the method in
+  ``recipe.config.evolution.method``. Reefine has its own implementation, ``recipes.beta.reefine:ReefineRecipe``.
+- **Task generator** (AutoEnvScaling, continual environments, SPADE):
+  ``recipe.implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe``, with the generator in
+  ``pipeline.record2sample.config.generator``.
+
+``reef.recipe.sft:SFTRecipe`` ships in the wheel. The others are in ``recipes/`` of a checkout.
+`Use or write a recipe <../developer-guide/write-a-recipe.rst>`__ shows how to deploy one or write your own.
+Do not share an artifact repository between recipes.

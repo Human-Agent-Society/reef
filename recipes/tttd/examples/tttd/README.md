@@ -4,7 +4,7 @@ This example implements the harness side of
 [Learning to Discover at Test Time](https://arxiv.org/abs/2601.16175). Its
 code is intentionally split so the Reef integration is visible and removable:
 
-The [TTT-Discover guide](../../../../docs/user-guide/recipes/tttd.rst) explains the runtime
+The [TTT-Discover guide](../../README.md) explains the runtime
 sequence, a reduced smoke, trajectory configuration, and recovery behavior. This
 README records the example's implementation details, paper fidelity, and completed
 reproduction results.

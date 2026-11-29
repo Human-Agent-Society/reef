@@ -50,4 +50,4 @@ training:
 
 ## Where the rest is documented
 
-[The opd recipe page](../../docs/user-guide/recipes/opd.rst) covers the report contract, configuration and the driver flags, and [Loss families](../../docs/developer-guide/loss-families.rst) describes how the family plugs into the Slime backend.
+[Loss families](../../docs/developer-guide/loss-families.rst) describes how the family plugs into the Slime backend.

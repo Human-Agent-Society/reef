@@ -4,8 +4,7 @@ Guidance-TTT trains a guidance model while a frozen executor writes candidate
 programs. The task judge supplies the reward. Only the guidance inference
 receipt reaches Reef's grouped TTTD training recipe.
 
-The [user guide](../../../../docs/user-guide/recipes/guidance-ttt.rst) explains
-the loop, configuration, four paper results, search curves, and resume behavior.
+It runs on the [TTT-Discover recipe](../../README.md).
 
 | `GUIDANCE_TASK` | Candidate | Evaluator | Archive ranking |
 |---|---|---|---|

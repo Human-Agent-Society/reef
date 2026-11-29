@@ -3,7 +3,7 @@
 This example runs [CEO-Bench](https://ceobench.com)
 ([paper](https://arxiv.org/abs/2606.18543),
 [code](https://github.com/zlab-princeton/ceobench-src)) through Reef and trains
-the [`sao` recipe](../../../../docs/user-guide/recipes/sao.rst) on it. CEO-Bench
+the [`sao` recipe](../../README.md) on it. CEO-Bench
 simulates an AI startup for 500 days starting from $1M in cash. The agent has
 34 tools and a 19-table database and sells into a simulated market with hidden
 preferences, competitor pressure, and delayed consequences. The primary metric

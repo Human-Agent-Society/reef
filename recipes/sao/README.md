@@ -20,4 +20,4 @@ sao/
 
 ## Where the rest is documented
 
-[The sao recipe page](../../docs/user-guide/recipes/sao.rst) covers configuration (the `pipeline` section) and runtime metrics, [Evolve your model](../../docs/user-guide/evolve-your-model.rst) walks the training stack, and the [example README](examples/imo_answerbench/README.md) records implementation details, distance from the paper's protocol, and the completed comparison.
+[Evolve your model](../../docs/user-guide/evolve-your-model.rst) walks the training stack, and the [example README](examples/imo_answerbench/README.md) records implementation details, distance from the paper's protocol, and the completed comparison.

@@ -1,11 +1,13 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import langJson from "@shikijs/langs/json";
 import langPython from "@shikijs/langs/python";
 import langShellscript from "@shikijs/langs/shellscript";
 import langShellsession from "@shikijs/langs/shellsession";
 import langYaml from "@shikijs/langs/yaml";
+import GithubSlugger from "github-slugger";
+import { Marked } from "marked";
 import {
   RstDefinitionList,
   RstDefinitionListItem,
@@ -22,6 +24,7 @@ import {
 } from "rst-compiler";
 import { createHighlighterCoreSync } from "shiki/core";
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
+import { siteConfig } from "./site";
 
 export type TocItem = {
   id: string;
@@ -34,6 +37,7 @@ export type Doc = {
   title: string;
   description: string;
   content: string;
+  // The page's path in the repository: docs/<section>/<page>.rst or recipes/[beta/]<recipe>/README.md.
   sourcePath: string;
   toc: TocItem[];
 };
@@ -51,6 +55,7 @@ export type NavGroup = {
 };
 
 const docsRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
+const repoRoot = join(docsRoot, "..");
 
 const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<string> }> = [
   {
@@ -86,14 +91,26 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     files: [
       "user-guide/recipes.rst",
       "user-guide/recipes/sft.rst",
-      "user-guide/recipes/sao.rst",
-      "user-guide/recipes/sdft.rst",
-      "user-guide/recipes/sdpo.rst",
-      "user-guide/recipes/opd.rst",
-      "user-guide/recipes/tttd.rst",
-      "user-guide/recipes/guidance-ttt.rst",
-      "user-guide/recipes/openclawrl.rst",
-      "user-guide/recipes/gepa.rst",
+      // Weight training
+      "../recipes/sao/README.md",
+      "../recipes/sdft/README.md",
+      "../recipes/sdpo/README.md",
+      "../recipes/opd/README.md",
+      "../recipes/tttd/README.md",
+      "../recipes/openclawrl/README.md",
+      // Harness evolution
+      "../recipes/gepa/README.md",
+      "../recipes/meta_harness/README.md",
+      "../recipes/ace/README.md",
+      "../recipes/reasoning_bank/README.md",
+      // The template for a new recipe
+      "../recipes/minimal/README.md",
+      // Beta: weight training, harness evolution, then the task generators of generated tasks
+      "../recipes/beta/coral/README.md",
+      "../recipes/beta/reefine/README.md",
+      "../recipes/beta/autoenvscaling/README.md",
+      "../recipes/beta/continual_envs/README.md",
+      "../recipes/beta/spade/README.md",
     ],
   },
   {
@@ -167,6 +184,7 @@ const navigableSources = [
     readdirSync(join(docsRoot, directory)).map((name) => `${directory}/${name}`),
   ),
 ].filter((name) => name.endsWith(".rst"));
+// scripts/check-doc-links.mjs checks that every recipe README is listed too.
 const unnavigated = navigableSources.filter((name) => !navigated.has(name));
 if (unnavigated.length > 0) {
   throw new Error(
@@ -176,8 +194,11 @@ if (unnavigated.length > 0) {
 
 // Every page carries its path as its slug, so each one has a route of its own
 // and none of them claims /docs. That route redirects to docsIndexHref below.
-function slugFromSourcePath(sourcePath: string) {
-  return sourcePath.slice(0, -".rst".length);
+// A recipe's README is the page user-guide/recipes/<directory>, with hyphens
+// for underscores; a beta recipe's too.
+function slugFromNavigationPath(navigationPath: string) {
+  if (navigationPath.endsWith(".rst")) return navigationPath.slice(0, -".rst".length);
+  return `user-guide/recipes/${basename(dirname(navigationPath)).replaceAll("_", "-")}`;
 }
 
 function decodeHtml(value: string) {
@@ -478,6 +499,30 @@ function compileRst(content: string, sourcePath: string) {
   return output.body;
 }
 
+// A README renders as on GitHub: GFM, with heading ids from github-slugger, so
+// the anchors of the repository's links hold on the site too. Code blocks get
+// the highlighting of the RST code directive.
+function compileMarkdown(content: string) {
+  const slugger = new GithubSlugger();
+  const markdown = new Marked({
+    gfm: true,
+    renderer: {
+      heading({ tokens, depth }) {
+        const html = this.parser.parseInline(tokens);
+        return `<h${depth} id="${escapeHtml(slugger.slug(plainHtml(html)))}">${html}</h${depth}>\n`;
+      },
+      code({ text, lang }) {
+        const language = lang?.match(/^[a-z0-9_+#.-]+/i)?.[0].toLowerCase() ?? "text";
+        return (
+          highlightedHtml(text, language) ??
+          `<pre class="code language-${escapeHtml(language)}">${escapeHtml(text).replace(/\n/g, "&#10;")}</pre>\n`
+        );
+      },
+    },
+  });
+  return markdown.parse(content, { async: false });
+}
+
 function heading(html: string, level: 1 | 2 | 3) {
   const match = html.match(new RegExp(`<h${level} id="([^"]+)">([\\s\\S]*?)</h${level}>`));
   if (!match) return undefined;
@@ -518,12 +563,15 @@ const docDescriptions: Partial<Record<string, string>> = {
     "Find routes for inference, feedback, scenarios, data and artifacts.",
 };
 
-function loadDoc(sourcePath: string): Doc {
-  const source = readFileSync(join(docsRoot, sourcePath), "utf8");
-  const content = compileRst(source, sourcePath);
+// A navigation entry is a path from docs/; a page's sourcePath is its path in
+// the repository.
+function loadDoc(navigationPath: string): Doc {
+  const sourcePath = posix.normalize(posix.join("docs", navigationPath));
+  const source = readFileSync(join(repoRoot, sourcePath), "utf8");
+  const content = sourcePath.endsWith(".md") ? compileMarkdown(source) : compileRst(source, navigationPath);
   const title = heading(content, 1)?.title;
   if (!title) throw new Error(`${sourcePath} is missing a level-one heading`);
-  const slug = slugFromSourcePath(sourcePath);
+  const slug = slugFromNavigationPath(navigationPath);
   const description = docDescriptions[slug] ?? plainHtml(content.match(/<p>([\s\S]*?)<\/p>/)?.[1] ?? "");
   return {
     slug,
@@ -537,12 +585,17 @@ function loadDoc(sourcePath: string): Doc {
 
 const docs = navigationSources.flatMap((group) => group.files.map(loadDoc));
 const docsBySlug = new Map(docs.map((doc) => [doc.slug, doc]));
+const collisions = docs.filter((doc) => docsBySlug.get(doc.slug) !== doc);
+if (collisions.length > 0) {
+  throw new Error(`Documentation pages with the URL of another page: ${collisions.map((doc) => doc.sourcePath).join(", ")}`);
+}
+const docsBySourcePath = new Map(docs.map((doc) => [doc.sourcePath, doc]));
 
 export const navigation: NavGroup[] = navigationSources.map((group) => ({
   title: group.title,
-  items: group.files.map((sourcePath) => {
-    const doc = docsBySlug.get(slugFromSourcePath(sourcePath));
-    if (!doc) throw new Error(`Documentation page not found: ${sourcePath}`);
+  items: group.files.map((navigationPath) => {
+    const doc = docsBySlug.get(slugFromNavigationPath(navigationPath));
+    if (!doc) throw new Error(`Documentation page not found: ${navigationPath}`);
     return {
       title: doc.title,
       description: doc.description,
@@ -562,6 +615,20 @@ export function getAllDocs() {
 
 export function getDoc(slug: string) {
   return docsBySlug.get(slug);
+}
+
+// Where a relative link of the page at sourcePath goes: a file that is a site
+// page becomes that page; any other file or directory of the repository becomes
+// its GitHub view.
+export function resolveDocHref(href: string, sourcePath: string) {
+  if (!href || href.startsWith("#") || /^[a-z][a-z0-9+.-]*:/i.test(href)) return href;
+  const [pathname, hash] = href.split("#");
+  const suffix = hash ? `#${hash}` : "";
+  const target = posix.normalize(posix.join(posix.dirname(sourcePath), decodeURIComponent(pathname))).replace(/\/$/, "");
+  const page = docsBySourcePath.get(target);
+  if (page) return `/docs/${page.slug}${suffix}`;
+  const directory = existsSync(join(repoRoot, target)) && statSync(join(repoRoot, target)).isDirectory();
+  return `${siteConfig.repository}/${directory ? "tree" : "blob"}/main/${target}${suffix}`;
 }
 
 export function getAdjacentDocs(slug: string) {

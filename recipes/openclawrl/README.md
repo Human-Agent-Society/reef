@@ -21,4 +21,4 @@ openclawrl/
 
 ## Where the rest is documented
 
-[The openclawrl recipe page](../../docs/user-guide/recipes/openclawrl.rst) covers configuration and the serving stack, and the [example README](examples/openclawrl/README.md) records implementation details, the stream protocol, and the recorded run.
+The [example README](examples/openclawrl/README.md) records implementation details, the stream protocol, and the recorded run.

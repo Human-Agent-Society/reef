@@ -12,7 +12,7 @@ Scores do not filter or weight targets, so report only what should train. Target
 When to use it
 --------------
 
-For demonstrations, imported responses or uploaded conversations. To learn on the model's own responses, use `SDFT <sdft.rst>`__.
+For demonstrations, imported responses or uploaded conversations. To learn on the model's own responses, use `SDFT <../../../recipes/sdft/README.md>`__.
 
 Requirements
 ------------

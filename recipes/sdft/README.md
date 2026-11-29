@@ -20,4 +20,4 @@ sdft/
 
 ## Where the rest is documented
 
-[The sdft recipe page](../../docs/user-guide/recipes/sdft.rst) covers the report contract, the `pipeline` configuration of the stages and the driver flags, and [Loss families](../../docs/developer-guide/loss-families.rst) describes how the family plugs into the Slime backend.
+[Loss families](../../docs/developer-guide/loss-families.rst) describes how the family plugs into the Slime backend.

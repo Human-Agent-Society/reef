@@ -50,4 +50,4 @@ gepa/
 
 ## Where the rest is documented
 
-[The gepa recipe page](../../docs/user-guide/recipes/gepa.rst) covers the algorithm and configuration, [Evolve your harness](../../docs/user-guide/evolve-your-harness.rst) describes the evolution engine, and the [example README](examples/aime/README.md) records setup, implementation details, distance from the upstream protocol, and the completed validation.
+[Evolve your harness](../../docs/user-guide/evolve-your-harness.rst) describes the evolution engine, and the [example README](examples/aime/README.md) records setup, implementation details, distance from the upstream protocol, and the completed validation.
