@@ -18,7 +18,7 @@ harness backend.
 | Dimension | Current Reef behavior | Reproduction consequence |
 | --- | --- | --- |
 | Generator | The served actor reads `rules.md` | Match the chosen task's actor and prompt, not just the method name. |
-| Bullet attribution | Reflector may tag any existing bullet | Generator does not emit the paper's used-bullet IDs. |
+| Bullet tags | Reflector may tag any existing bullet | Generator does not emit the paper's used-bullet IDs. |
 | Reflection | One call per trajectory | No iterative reflection or answer regeneration. |
 | Curation | One call, validated ADD operations | Prompts are Reef's own; do not claim prompt equivalence. |
 | Refinement | Exact normalized-text deduplication, count pruning, 100-bullet default cap | Does not match semantic merging and token-budget variants. |
