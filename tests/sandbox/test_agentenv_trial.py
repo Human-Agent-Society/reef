@@ -15,12 +15,12 @@ from types import SimpleNamespace
 import aiohttp
 import httpx
 import pytest
-from tests.support.agentenv import ColdAnswer, FakeAgentEnvApi, serving
+from tests.support.agentenv import API_KEY, ColdAnswer, FakeAgentEnvApi, serving
 from tests.support.e2b_trials import TASK_IMAGE, harbor_e2b_environments, prepared_image
 
 from reef.execution.sandbox.agentenv.images import NETWORK_FIELDS, ColdSandboxError
 from reef.execution.sandbox.prepared_images import PreparedImage
-from reef.execution.sandbox.process import SandboxCapacityError, SandboxRequestError
+from reef.execution.sandbox.process import SandboxCapacityError, SandboxRequestError, UnknownSandboxLaunchError
 from reef.execution.sandbox.task_environment import environment_config
 
 
@@ -283,20 +283,21 @@ def test_a_prepared_image_starts_cold_when_its_template_cannot_start_it(
     [
         # No worker has room: the rollout waits for capacity, and the image does not start cold elsewhere.
         ("busy", SandboxCapacityError, 1),
+        ("proxy-503", UnknownSandboxLaunchError, 1),
+        ("embedded-missing", UnknownSandboxLaunchError, 1),
         # An answer that did not come can still start the template's sandbox, so no second sandbox starts.
-        ("timeout", SandboxCapacityError, 1),
-        ("gateway", SandboxCapacityError, 1),
+        ("timeout", UnknownSandboxLaunchError, 1),
+        ("gateway", UnknownSandboxLaunchError, 1),
         ("bad-request", SandboxRequestError, 1),
-        ("forwarded-lookup", SandboxCapacityError, 1),
-        ("other-lookup", SandboxCapacityError, 1),
-        ("gateway-timeout", SandboxCapacityError, 1),
+        ("forwarded-lookup", UnknownSandboxLaunchError, 1),
+        ("other-lookup", UnknownSandboxLaunchError, 1),
+        ("gateway-timeout", UnknownSandboxLaunchError, 1),
         # The answer of another template, or an answer that AgentENV does not give for a missing snapshot, is no
         # sign that this template's snapshot is missing.
         ("other-template", SandboxRequestError, 1),
-        ("not-found-404", None, 2),
-        ("other-500", None, 2),
-        # A credential error keeps Harbor's one more try.
-        ("unauthorized", None, 2),
+        ("not-found-404", SandboxRequestError, 1),
+        ("other-500", UnknownSandboxLaunchError, 1),
+        ("unauthorized", SandboxRequestError, 1),
         ("status-unauthorized", aiohttp.ClientResponseError, 0),
         # A redirect of the read is not followed with the API key.
         ("status-redirect", aiohttp.ClientResponseError, 0),
@@ -310,6 +311,8 @@ def test_a_template_start_that_fails_otherwise_never_starts_the_image_cold(
     steps, _ = cold_stand_ins(monkeypatch, [])
     errors = {
         "busy": e2b.ServiceBusyException("503: Service temporarily unavailable, please retry. - no nodes available"),
+        "proxy-503": sdk_error(503, "upstream error - no nodes available"),
+        "embedded-missing": sdk_error(500, "upstream error: snapshot 'template-1' is not ready"),
         "timeout": httpx.ReadTimeout("timed out"),
         "gateway": json.JSONDecodeError("Expecting value", "<html>504 Gateway Time-out</html>", 0),
         "gateway-timeout": sdk_error(504, "the worker timed out"),
@@ -334,6 +337,36 @@ def test_a_template_start_that_fails_otherwise_never_starts_the_image_cold(
         created_sandbox(environment, api, monkeypatch)
     assert len(calls) == creates
     assert (steps, api.cold_bodies, api.deleted, api.followed) == ([], [], [], [])
+
+
+@pytest.mark.unit
+def test_the_sdk_submits_one_create_when_the_gateway_loses_the_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("e2b")
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    environment = prepared_environment(tmp_path, [prepared_image(template_id="template-1")])
+    api = FakeAgentEnvApi(statuses={"template-1": "ready"})
+    creates = []
+
+    async def lost_reply(request: web.Request) -> web.Response:
+        creates.append(await request.json())
+        return web.json_response({"code": 502, "message": "gateway lost the reply"}, status=502)
+
+    async def launch() -> None:
+        app = api.app()
+        app.router.add_post("/v2/sandboxes", lost_reply)
+        async with TestServer(app) as gateway:
+            monkeypatch.setenv("E2B_API_URL", str(gateway.make_url("/")).rstrip("/"))
+            monkeypatch.setenv("E2B_API_KEY", API_KEY)
+            with pytest.raises(UnknownSandboxLaunchError):
+                await environment._create_sandbox()
+
+    asyncio.run(launch())
+    assert api.cold_bodies == []
+    assert [body["templateID"] for body in creates] == ["template-1"]
 
 
 @pytest.mark.unit

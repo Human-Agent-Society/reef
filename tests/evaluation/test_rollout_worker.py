@@ -271,7 +271,9 @@ def test_a_rollout_whose_sandbox_found_no_capacity_waits_and_its_worker_runs_oth
         ("TransientStartError", "queued", "waiting for sandbox capacity: {reason}", 1),
         # A sandbox request that the service refused as invalid: the rollout fails at once, with the reason.
         ("SandboxRequestError", "failed", "the sandbox service refused the sandbox: {reason}", 0),
+        ("UnknownSandboxLaunchError", "failed", "sandbox launch outcome unknown: {reason}", 0),
         ("UnknownComposeLaunchError", "failed", "sandbox launch outcome unknown: {reason}", 0),
+        ("ColdSandboxError", "failed", "sandbox start failed: {reason}", 0),
         ("ComposeStartError", "failed", "sandbox start failed: {reason}", 0),
         ("ImageNotFoundError", "failed", "sandbox start failed: {reason}", 0),
         # Modal's own error, which comes from after the sandbox's creation, such as from a command of the agent: an
@@ -282,7 +284,9 @@ def test_a_rollout_whose_sandbox_found_no_capacity_waits_and_its_worker_runs_oth
         "capacity",
         "compose-capacity",
         "invalid-request",
+        "unknown-template-launch",
         "unknown-launch",
+        "cold-start",
         "compose-start",
         "missing-image",
         "other-provider-error",
@@ -419,11 +423,21 @@ class CalledThenVerifierSandboxErrorLab(CalledThenFailedLab):
         ("SandboxCapacityError", "queued", "waiting for sandbox capacity: {reason}", 1),
         # The verifier's sandbox request fails the same way again, so the rollout fails at once.
         ("SandboxRequestError", "failed", "the sandbox service refused the sandbox: {reason}", 0),
+        ("UnknownSandboxLaunchError", "failed", "sandbox launch outcome unknown: {reason}", 0),
         ("UnknownComposeLaunchError", "failed", "sandbox launch outcome unknown: {reason}", 0),
+        ("ColdSandboxError", "failed", "sandbox start failed: {reason}", 0),
         ("ComposeStartError", "failed", "sandbox start failed: {reason}", 0),
         ("ImageNotFoundError", "failed", "sandbox start failed: {reason}", 0),
     ],
-    ids=["no-capacity", "invalid-request", "unknown-launch", "compose-start", "missing-image"],
+    ids=[
+        "no-capacity",
+        "invalid-request",
+        "unknown-template-launch",
+        "unknown-launch",
+        "cold-start",
+        "compose-start",
+        "missing-image",
+    ],
 )
 def test_a_rollout_whose_verifier_sandbox_was_refused_gets_no_score(
     tmp_path, exception_type, state, error, given_back

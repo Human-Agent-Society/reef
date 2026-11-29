@@ -27,8 +27,8 @@ before retrying; provider 4xx responses keep their status.
 Evaluation sandboxes
 --------------------
 
-An AgentENV Compose rollout can fail with ``sandbox launch outcome unknown``.
-Reef received no usable sandbox ID. Check the AgentENV sandbox list and
+An E2B or AgentENV Compose rollout can fail with ``sandbox launch outcome unknown``.
+Reef received no usable sandbox ID. Check the provider's sandbox list and
 logs before starting another rollout. The first sandbox may still be running.
 This failure leaves the rollout unscored, including when it occurs during
 verifier startup.

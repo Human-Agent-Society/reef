@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import io
-import json
 import logging
 import math
 import os
@@ -53,6 +52,7 @@ from tenacity import (
 )
 
 from reef.core.errors import InternalError
+from reef.execution.sandbox.agentenv.admission import refused_capacity
 from reef.execution.sandbox.agentenv.build import (
     DOCKERFILE_BUILD_VARIABLE,
     AgentEnvTemplates,
@@ -74,7 +74,6 @@ from reef.execution.sandbox.agentenv.compose import (
 )
 from reef.execution.sandbox.agentenv.images import (
     ColdSandbox,
-    ColdSandboxError,
     PreparedImageHost,
     is_missing_snapshot,
     start_prepared_image,
@@ -85,7 +84,7 @@ from reef.execution.sandbox.prepared_images import (
     prepared_images_from_json,
     select_prepared_image,
 )
-from reef.execution.sandbox.process import SandboxCapacityError, SandboxRequestError
+from reef.execution.sandbox.process import SandboxCapacityError, SandboxRequestError, UnknownSandboxLaunchError
 
 logger = logging.getLogger(__package__)
 
@@ -560,23 +559,6 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
             memory_mb=self._effective_memory_mb,
         )
 
-    # Harbor 0.25.0 names this method and the attributes that it reads; an override cannot rename them. The decorator
-    # preserves Harbor's retry for transient failures. Bad requests and capacity refusals fail immediately:
-    # verifiers already wait for capacity inside this method, and agent rollouts defer in the queue. A failed cold
-    # start fails immediately too (``ColdSandbox.create`` retries only HTTP 503 in place, and every other answer is
-    # sent once because a sandbox can still start after an unreadable or gateway-timed-out answer).
-    # The create call, in create_from_template, is Harbor's call with one more argument.
-    # When Harbor adds an argument to the call, add it there too: the parity test in
-    # tests/sandbox/test_task_environment.py compares the two calls. A refusal for want of capacity becomes
-    # ``SandboxCapacityError``, so that an evaluation waits for capacity instead of failing, and a bad request becomes
-    # ``SandboxRequestError``.
-    @retry(
-        retry=retry_if_exception_type(Exception)
-        & retry_if_not_exception_type((SandboxCapacityError, SandboxRequestError, ColdSandboxError)),
-        stop=stop_after_attempt(2),
-        wait=wait_exponential(multiplier=1, min=1, max=10),
-        reraise=True,
-    )
     @override
     async def _create_sandbox(self) -> None:
         """Create the sandbox. A separate verifier environment runs after the agent, so it does not give up the
@@ -611,65 +593,60 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
         await start_prepared_image(self, AgentEnvTemplates.from_environ(os.environ), self.prepared_image, deadline)
 
     async def create_from_template(self, template: str) -> None:
-        """Create the sandbox from the template ``template`` once. Raise ``SandboxCapacityError`` when the service
-        refused it for want of capacity, and ``SandboxRequestError`` with the service's reason when it answered that
-        the request is bad (HTTP 400)."""
-        # Keep these optional SDK imports inside sandbox creation.
-        import httpx
-        from e2b import AsyncSandbox, RateLimitException, SandboxException, ServiceBusyException
-
-        try:
-            self._sandbox = await AsyncSandbox.create(
-                template=template,
-                metadata={"environment_name": self.environment_name, "session_id": self.session_id},
-                envs=self._startup_env(),
-                timeout=self._sandbox_timeout,
-                allow_internet_access=self.network_policy.network_mode != NetworkMode.NO_NETWORK,
-                network=self._sandbox_create_network_options(),
-                lifecycle={"on_timeout": "kill"},
-            )
-        except (ServiceBusyException, RateLimitException) as exc:
-            raise SandboxCapacityError(f"the sandbox service has no capacity now: {exc}") from exc
-        except httpx.TimeoutException as exc:
-            # The service holds the create call while it places the sandbox. A service that adds workers can place
-            # it later than the SDK waits.
-            raise SandboxCapacityError(f"the sandbox service did not place the sandbox in time: {exc}") from exc
-        except json.JSONDecodeError as exc:
-            # The SDK reads each answer of the create call as JSON. A gateway that timed out before the service placed
-            # the sandbox answers 504 with an HTML body, and the SDK then fails here.
-            raise SandboxCapacityError(
-                "the sandbox service gave no JSON answer, as its gateway does when it times out"
-            ) from exc
-        except SandboxException as exc:
-            # The SDK keeps the HTTP status of the service's answer. Only a bad request is definite and final; the
-            # other answers, such as a credential error, stay the SDK's.
-            if exc.status_code != 400:
-                raise
-            raise SandboxRequestError(f"the sandbox service refused the sandbox's request: {exc}") from exc
+        """Start the template for an environment that has no prepared image to fall back to."""
+        if not await self.start_from_template(template):
+            raise SandboxRequestError(f"the sandbox service could not start template {template} before placement")
 
     @override
     async def start_from_template(self, template_id: str) -> bool:
-        # Keep this optional SDK import inside sandbox creation.
-        from e2b import SandboxException
+        """Return False only when the requested template is unavailable before placement."""
+        from e2b import (
+            AsyncSandbox,
+            AuthenticationException,
+            RateLimitException,
+            SandboxException,
+            ServiceBusyException,
+        )
 
+        envs = self._startup_env()
+        network = self._sandbox_create_network_options()
         try:
-            await self.create_from_template(template_id)
-        except (SandboxRequestError, SandboxException) as error:
-            # create_from_template keeps the SDK's error of a refused request as the cause of its own.
-            answer = error.__cause__ if isinstance(error, SandboxRequestError) else error
-            if not isinstance(answer, SandboxException):
-                raise
-            if answer.status_code == 424 and str(answer) == (
-                f"424: template {template_id}: resource lookup failed before placement"
+            self._sandbox = await AsyncSandbox.create(
+                template=template_id,
+                # An SDK retry can send another create before Reef sees the first failure.
+                retries=0,
+                metadata={"environment_name": self.environment_name, "session_id": self.session_id},
+                envs=envs,
+                timeout=self._sandbox_timeout,
+                allow_internet_access=self.network_policy.network_mode != NetworkMode.NO_NETWORK,
+                network=network,
+                lifecycle={"on_timeout": "kill"},
+            )
+        except (ServiceBusyException, RateLimitException) as error:
+            # Both SDK exceptions include their own description before the provider's message.
+            if isinstance(error, ServiceBusyException):
+                status = 503
+                prefix = "503: Service temporarily unavailable, please retry. - "
+            else:
+                status = 429
+                prefix = "429: Rate limit exceeded, please try again later. - "
+            if refused_capacity(status, str(error).removeprefix(prefix)):
+                raise SandboxCapacityError(f"the sandbox service has no capacity now: {error}") from error
+            raise UnknownSandboxLaunchError(f"the sandbox service did not confirm creation: {error}") from error
+        except AuthenticationException as error:
+            raise SandboxRequestError(f"the sandbox service refused the sandbox's request: {error}") from error
+        except SandboxException as error:
+            if is_missing_snapshot(error.status_code, str(error), template_id) or (
+                error.status_code == 424
+                and str(error) == f"424: template {template_id}: resource lookup failed before placement"
             ):
                 return False
-            if is_missing_snapshot(answer.status_code, str(answer), template_id):
-                return False
-            if answer.status_code in (424, 502, 504):
-                raise SandboxCapacityError(
-                    f"the sandbox service did not confirm creation from {template_id}: HTTP {answer.status_code}"
-                ) from error
-            raise
+            if error.status_code in (400, 401, 403, 404, 422):
+                raise SandboxRequestError(f"the sandbox service refused the sandbox's request: {error}") from error
+            raise UnknownSandboxLaunchError(f"the sandbox service did not confirm creation: {error}") from error
+        except Exception as error:
+            # A transport or decoding error can follow a successful POST.
+            raise UnknownSandboxLaunchError(f"the sandbox service did not confirm creation: {error}") from error
         return True
 
     @override

@@ -26,6 +26,7 @@ from reef.execution.sandbox.process import (
     SANDBOX_REQUEST_ERRORS,
     SandboxCapacityError,
     SandboxRequestError,
+    UnknownSandboxLaunchError,
 )
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 from reef.execution.sandbox.task_environment import (
@@ -178,9 +179,6 @@ def test_reefs_e2b_sandbox_is_created_as_harbors_and_asks_to_be_deleted_at_its_t
     def recording(made: list[dict[str, object]]) -> staticmethod:
         async def create(**options: object) -> object:
             made.append(options)
-            # The first try fails, as a create can for a moment, and the retry policy tries once more.
-            if len(made) == 1:
-                raise RuntimeError("the service did not answer")
             return created
 
         return staticmethod(create)
@@ -190,27 +188,35 @@ def test_reefs_e2b_sandbox_is_created_as_harbors_and_asks_to_be_deleted_at_its_t
         # The private Harbor method that Reef's class overrides; ``start`` calls it.
         asyncio.run(environment._create_sandbox())
         assert environment._sandbox is created
-    assert len(calls["reef"]) == len(calls["harbor"]) == 2
+    assert len(calls["reef"]) == len(calls["harbor"]) == 1
     harbor_call = calls["harbor"][-1]
     assert harbor_call["metadata"] == {"environment_name": "task", "session_id": "t__env"}
     assert harbor_call["envs"] == {"TASK_SETTING": "from-the-task", "TRIAL_SETTING": "from-the-trial"}
     assert harbor_call["network"] == {"allow_out": ["pypi.org"], "deny_out": [e2b.ALL_TRAFFIC]}
     assert harbor_call["timeout"] == 120 + 900 + 300 + 3600 and "lifecycle" not in harbor_call
-    # Every argument of Harbor's call, and one more: delete the sandbox at its timeout, never pause it.
-    assert calls["reef"][-1] == {**harbor_call, "lifecycle": {"on_timeout": "kill"}}
+    # Reef disables SDK retries and deletes the sandbox when its lifetime ends.
+    assert calls["reef"][-1] == {**harbor_call, "lifecycle": {"on_timeout": "kill"}, "retries": 0}
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("refusal", ["busy", "rate", "gateway", "client"])
-def test_reefs_e2b_sandbox_that_the_service_refuses_for_want_of_capacity_raises_sandbox_capacity_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str
+@pytest.mark.parametrize(
+    ("refusal", "expected"),
+    [
+        ("busy", SandboxCapacityError),
+        ("rate", SandboxCapacityError),
+        ("gateway", UnknownSandboxLaunchError),
+        ("client", UnknownSandboxLaunchError),
+    ],
+)
+def test_a_template_launch_distinguishes_capacity_refusals_from_lost_replies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str, expected: type[Exception]
 ) -> None:
     e2b = pytest.importorskip("e2b")
     environment = harbor_e2b_environments(tmp_path)["reef"]
     errors = {
         # A generic "no nodes available" says nothing of the sandbox's size: it is a refusal for want of capacity.
         "busy": e2b.ServiceBusyException("503: Service temporarily unavailable, please retry. - no nodes available"),
-        "rate": e2b.RateLimitException("429: too many requests"),
+        "rate": e2b.RateLimitException("429: Rate limit exceeded, please try again later. - too many requests"),
         # A gateway's 504 answer has an HTML body, which the SDK cannot read as JSON.
         "gateway": json.JSONDecodeError("Expecting value", "<html>504 Gateway Time-out</html>", 0),
         "client": httpx.ReadTimeout("timed out"),
@@ -222,33 +228,21 @@ def test_reefs_e2b_sandbox_that_the_service_refuses_for_want_of_capacity_raises_
         raise errors[refusal]
 
     monkeypatch.setattr(e2b.AsyncSandbox, "create", staticmethod(create))
-    with pytest.raises(SandboxCapacityError) as raised:
+    with pytest.raises(expected) as raised:
         asyncio.run(environment._create_sandbox())
     assert raised.value.__cause__ is errors[refusal] and len(calls) == 1
     # Harbor keeps the class name of the error that ended a trial, and an evaluation reads it.
-    assert type(raised.value).__name__ in SANDBOX_CAPACITY_ERRORS
+    assert (type(raised.value).__name__ in SANDBOX_CAPACITY_ERRORS) == (expected is SandboxCapacityError)
     assert TransientStartError.__name__ in SANDBOX_CAPACITY_ERRORS and issubclass(
         TransientStartError, SandboxCapacityError
     )
 
 
 @pytest.mark.unit
-def test_reefs_e2b_create_skips_retry_for_capacity_errors_and_retries_other_transient_errors(
+def test_a_lost_template_create_reply_cannot_create_a_second_sandbox(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     e2b = pytest.importorskip("e2b")
-    capacity_environment = harbor_e2b_environments(tmp_path)["reef"]
-    capacity_calls: list[dict[str, object]] = []
-
-    async def refuse_capacity(**options: object) -> object:
-        capacity_calls.append(options)
-        raise e2b.ServiceBusyException("503: Service temporarily unavailable - no nodes available")
-
-    monkeypatch.setattr(e2b.AsyncSandbox, "create", staticmethod(refuse_capacity))
-    with pytest.raises(SandboxCapacityError):
-        asyncio.run(capacity_environment._create_sandbox())
-    assert len(capacity_calls) == 1
-
     transient_environment = harbor_e2b_environments(tmp_path / "other")["reef"]
     transient_calls: list[dict[str, object]] = []
     created = object()
@@ -260,23 +254,15 @@ def test_reefs_e2b_create_skips_retry_for_capacity_errors_and_retries_other_tran
         return created
 
     monkeypatch.setattr(e2b.AsyncSandbox, "create", staticmethod(fail_once))
-    asyncio.run(transient_environment._create_sandbox())
-    assert transient_environment._sandbox is created and len(transient_calls) == 2
+    with pytest.raises(UnknownSandboxLaunchError, match="transient connection drop"):
+        asyncio.run(transient_environment._create_sandbox())
+    assert transient_environment._sandbox is None and len(transient_calls) == 1
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("status", "raised", "creates"),
-    [
-        # A bad request fails at once, with the service's reason, and is not sent again.
-        (400, SandboxRequestError, 1),
-        # A credential error stays the SDK's, with Harbor's one more try.
-        (401, None, 2),
-    ],
-    ids=["bad-request", "credentials"],
-)
-def test_reefs_e2b_create_reads_the_status_of_the_services_answer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, raised: type[Exception] | None, creates: int
+@pytest.mark.parametrize("status", [400, 401], ids=["bad-request", "credentials"])
+def test_a_refused_template_request_fails_once_with_its_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
 ) -> None:
     e2b = pytest.importorskip("e2b")
     from e2b.api import handle_api_exception
@@ -293,15 +279,11 @@ def test_reefs_e2b_create_reads_the_status_of_the_services_answer(
         raise error
 
     monkeypatch.setattr(e2b.AsyncSandbox, "create", staticmethod(create))
-    with pytest.raises(type(error) if raised is None else raised) as created:
+    with pytest.raises(SandboxRequestError) as created:
         asyncio.run(environment._create_sandbox())
-    assert len(calls) == creates
-    if raised is None:
-        assert created.value is error
-    else:
-        assert isinstance(error, e2b.SandboxException) and error.status_code == 400
-        assert created.value.__cause__ is error and "the template needs 64 vCPUs" in str(created.value)
-        assert type(created.value).__name__ in SANDBOX_REQUEST_ERRORS
+    assert len(calls) == 1
+    assert created.value.__cause__ is error and "the template needs 64 vCPUs" in str(created.value)
+    assert type(created.value).__name__ in SANDBOX_REQUEST_ERRORS
 
 
 @pytest.mark.unit

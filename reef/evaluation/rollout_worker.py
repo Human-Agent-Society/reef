@@ -1154,9 +1154,9 @@ class EvaluationRolloutWorker(QueueWorker):
             )
             if exception_type in SANDBOX_CAPACITY_ERRORS:
                 raise ItemDeferredError(f"waiting for sandbox capacity: {result.error}")
-            if exception_type == "UnknownComposeLaunchError":
+            if exception_type in {"UnknownSandboxLaunchError", "UnknownComposeLaunchError"}:
                 raise ItemFailedError(f"sandbox launch outcome unknown: {result.error}")
-            if exception_type in {"ComposeStartError", "ImageNotFoundError"}:
+            if exception_type in {"ColdSandboxError", "ComposeStartError", "ImageNotFoundError"}:
                 raise ItemFailedError(f"sandbox start failed: {result.error}")
             if exception_type in SANDBOX_REQUEST_ERRORS:
                 raise ItemFailedError(f"the sandbox service refused the sandbox: {result.error}")

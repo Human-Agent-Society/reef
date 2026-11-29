@@ -139,6 +139,10 @@ Rollouts wait for concurrency and sandbox capacity. Capacity refusals back off
 from 30 seconds to 10 minutes; after 24 waits they count as failed attempts.
 Given-back attempts increase ``stopped_attempt_count`` but do not consume the attempt limit.
 
+A lost sandbox-create reply can leave a running sandbox. When Reef reports
+an unknown launch outcome, the rollout fails with a null score. Check the
+provider before retrying. This also applies to a separate verifier sandbox.
+
 Rate-limited calls retry up to five attempts in the same sandbox, honoring
 ``Retry-After``, within 60 seconds and the inference timeout.
 Calls that the provider answers with 502, 503 or 504, or whose answer ends

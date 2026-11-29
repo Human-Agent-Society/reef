@@ -49,6 +49,7 @@ from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.dind_compose import DinDComposeOps
 
 from reef.core.errors import InternalError
+from reef.execution.sandbox.agentenv.admission import refused_capacity
 from reef.execution.sandbox.agentenv.build import BUILD_OUTPUT_TAIL_CHARS, AgentEnvTemplates
 from reef.execution.sandbox.process import SandboxCapacityError
 
@@ -306,7 +307,8 @@ class ComposeSandbox:
         error = ("\n" + errors).partition("\nError: ")[2].strip()
         if "warning: failed to delete sandbox " in errors:
             raise UnknownComposeLaunchError(message)
-        if error in {"HTTP 429: too many requests", "HTTP 503: no nodes available"}:
+        response = re.fullmatch(r"HTTP ([0-9]{3}): (.+)", error)
+        if response and refused_capacity(int(response[1]), response[2]):
             raise TransientStartError(message)
         missing = re.fullmatch(
             r"HTTP 400: resolve attached drive '[^']+' image 'aenv/([^']+)': image tag '\1' was not found", error

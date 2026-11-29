@@ -215,11 +215,16 @@ def test_a_cold_start_does_not_resend_after_payload_error_on_201() -> None:
         # A gateway or proxy stopped waiting, or the connection dropped: AgentENV can still start the sandbox, so the
         # caller sends the request once and raises ColdSandboxError instead of leaking another sandbox or deferring
         # forever.
+        ((503, "<html>upstream unavailable</html>"), ColdSandboxError, "HTTP 503"),
+        ((503, {"message": "worker lost its reply"}), ColdSandboxError, "HTTP 503"),
+        ((503, {"message": "no nodes available", "error_code": "unrelated"}), ColdSandboxError, "HTTP 503"),
+        ((429, {"message": "upstream response lost"}), ColdSandboxError, "HTTP 429"),
         ((502, "<html>502 Bad Gateway</html>"), ColdSandboxError, "HTTP 502"),
         ((504, "<html>Gateway Time-out</html>"), ColdSandboxError, "HTTP 504"),
         ((500, "<html>Internal Server Error</html>"), ColdSandboxError, "HTTP 500"),
         ("slow", ColdSandboxError, "in time"),
         ("drop", ColdSandboxError, "lost its answer"),
+        ((201, {"sandboxID": " "}), ColdSandboxError, "named no sandbox ID"),
         ((201, {"templateID": "cold"}), ColdSandboxError, "named no sandbox ID"),
         # A redirect is not followed: the create is not sent again, and the API key goes to no other address.
         ("redirect", ColdSandboxError, "HTTP 307"),
@@ -231,11 +236,16 @@ def test_a_cold_start_does_not_resend_after_payload_error_on_201() -> None:
     ids=[
         "rate",
         "bad-request",
+        "proxy-503",
+        "ambiguous-503",
+        "other-error-code",
+        "ambiguous-429",
         "bad-gateway",
         "gateway",
         "proxy-500",
         "slow",
         "dropped",
+        "blank-id",
         "no-id",
         "redirect",
         "unauthorized",
