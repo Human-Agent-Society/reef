@@ -66,6 +66,15 @@ def cold_start(api: FakeAgentEnvApi, wait_seconds: float = 30.0) -> str:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("remaining", [0.0, -1.0])
+def test_no_cold_create_starts_with_an_expired_budget(remaining: float) -> None:
+    api = FakeAgentEnvApi()
+    with pytest.raises(ColdSandboxError, match="deadline"):
+        cold_start(api, wait_seconds=remaining)
+    assert api.cold_bodies == []
+
+
+@pytest.mark.unit
 def test_a_cold_start_sends_the_values_of_the_template_start_and_returns_the_sandbox() -> None:
     api = FakeAgentEnvApi([(201, {"sandboxID": "sandbox-7", "templateID": "cold"})])
     assert cold_start(api) == "sandbox-7"

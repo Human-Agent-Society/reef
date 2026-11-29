@@ -142,9 +142,10 @@ class ColdSandbox:
         exhausted_message = ""
         while True:
             remaining = deadline - time.monotonic()
-            if attempt > 0 and remaining <= 0:
-                # The wait ended later than asked. No time is left, so the last 503 stands and nothing is sent.
-                raise SandboxCapacityError(exhausted_message)
+            if remaining <= 0:
+                if attempt:
+                    raise SandboxCapacityError(exhausted_message)
+                raise ColdSandboxError("The sandbox start deadline expired before the cold create.")
             attempt += 1
             try:
                 async with (
@@ -263,10 +264,11 @@ async def start_prepared_image(
     ``ColdSandbox.create`` raises, and ``ColdSandboxError`` for a later failure.
     """
     if prepared.template_id is not None and await template_is_ready(templates, prepared.template_id, deadline):
+        remaining_start_seconds(deadline)
         if await host.start_from_template(prepared.template_id):
             return
         logger.info("AgentENV could not place template %s. Starting %s cold.", prepared.template_id, prepared.image)
-    sandbox_id = await host.cold_sandbox(prepared.image).create(templates, max(deadline - time.monotonic(), 1.0))
+    sandbox_id = await host.cold_sandbox(prepared.image).create(templates, remaining_start_seconds(deadline))
     try:
         await host.attach_sandbox(sandbox_id)
         await run_image_start(host, prepared, deadline)
@@ -277,15 +279,22 @@ async def start_prepared_image(
         raise ColdSandboxError(f"the sandbox {sandbox_id} of {prepared.image} did not start: {error}") from error
 
 
+def remaining_start_seconds(deadline: float) -> float:
+    """Return the remaining launch budget before starting another provider operation."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ColdSandboxError("The sandbox start deadline expired before placement.")
+    return remaining
+
+
 async def template_is_ready(templates: AgentEnvTemplates, template_id: str, deadline: float) -> bool:
     """Whether AgentENV reads the template ``template_id`` as ready (``AgentEnvTemplates.is_ready``). The read waits
-    at most ``TEMPLATE_STATUS_WAIT_SECONDS``, and at most until ``deadline``, a ``time.monotonic()`` time, though at
-    least 1 s. A read that gives no answer in that time, a lost connection, and an answer of 429 or 5xx count as not
+    at most ``TEMPLATE_STATUS_WAIT_SECONDS``, and at most until ``deadline``, a ``time.monotonic()`` time. A read that gives no answer in that time, a lost connection, and an answer of 429 or 5xx count as not
     ready: the read allocates nothing, so the verified image can start at once. Credential and request errors reach
     the caller."""
     try:
         return await templates.is_ready(
-            template_id, min(TEMPLATE_STATUS_WAIT_SECONDS, max(deadline - time.monotonic(), 1.0))
+            template_id, min(TEMPLATE_STATUS_WAIT_SECONDS, remaining_start_seconds(deadline))
         )
     except aiohttp.ClientResponseError as error:
         if error.status != 429 and not 500 <= error.status < 600:

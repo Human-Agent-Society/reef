@@ -340,6 +340,41 @@ def test_a_template_start_that_fails_otherwise_never_starts_the_image_cold(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("status", [None, False, True], ids=["no-template", "not-ready", "ready"])
+def test_an_expired_prepared_start_sends_no_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: bool | None
+) -> None:
+    from reef.execution.sandbox.agentenv import images
+    from reef.execution.sandbox.agentenv.build import AgentEnvTemplates
+
+    image = prepared_image(template_id=None if status is None else "template-1")
+    environment = prepared_environment(tmp_path, [image])
+    api = FakeAgentEnvApi()
+    now = [10.0]
+    deadline = now[0] if status is None else now[0] + 0.25
+
+    async def status_at_deadline(self, template_id, wait_seconds):
+        assert wait_seconds == deadline - now[0]
+        now[0] = deadline
+        return status
+
+    async def unexpected_warm_start(template_id):
+        pytest.fail("sent a warm create after the start deadline")
+
+    monkeypatch.setattr(images, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(AgentEnvTemplates, "is_ready", status_at_deadline)
+    monkeypatch.setattr(environment, "start_from_template", unexpected_warm_start)
+
+    async def run():
+        async with serving(api) as templates:
+            await images.start_prepared_image(environment, templates, image, deadline)
+
+    with pytest.raises(ColdSandboxError, match="deadline"):
+        asyncio.run(run())
+    assert api.cold_bodies == []
+
+
+@pytest.mark.unit
 def test_the_sdk_submits_one_create_when_the_gateway_loses_the_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
