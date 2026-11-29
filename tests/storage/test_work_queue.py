@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import pytest
 import sqlalchemy
 from tests.support.polling import wait_until
+from tests.support.serving import serve_payload
 
 from reef.core.errors import RuntimeConfigError
 from reef.core.plugins import PluginConfigError
@@ -23,6 +24,7 @@ from reef.storage.coordination.served_models import (
     SERVING_KIND,
     SERVING_QUEUE,
     STOP_SERVING_KIND,
+    WITHDRAWAL,
     ControlLeaseConflictError,
     ServedModelsWriter,
 )
@@ -957,7 +959,7 @@ def test_control_takeover_waits_for_the_serving_request_transaction(open_coordin
 
     monkeypatch.setattr(table, "checked", pause_after_check)
     with ThreadPoolExecutor(max_workers=2) as executor:
-        writing = executor.submit(table.request, "s", {"artifact_id": "a"}, control_lease_number=first.number, now=1)
+        writing = executor.submit(table.request, "s", serve_payload("a"), control_lease_number=first.number, now=1)
         try:
             assert checked.wait(2)
             takeover = executor.submit(take_over)
@@ -969,7 +971,7 @@ def test_control_takeover_waits_for_the_serving_request_transaction(open_coordin
         assert takeover.result(2).number == first.number + 1
         assert blocked
     with pytest.raises(ControlLeaseConflictError):
-        table.request("s", {"artifact_id": "b"}, control_lease_number=first.number, now=12)
+        table.request("s", serve_payload("b"), control_lease_number=first.number, now=12)
 
 
 @pytest.mark.unit
@@ -1010,7 +1012,7 @@ def test_serving_routes_and_the_finished_request_commit_together_and_survive_ret
     lease = stores.lease.acquire("control", now=0)
     table, queue = stores.served, stores.queue
     assert table.current_request("s") is None
-    payload = {"artifact_id": "a"}
+    payload = serve_payload("a")
     requested = table.request("s", payload, control_lease_number=lease.number, now=0)
     assert requested.state == "queued" and requested.started_at is None
     assert table.request("s", payload, control_lease_number=lease.number, now=1).id == requested.id
@@ -1033,10 +1035,10 @@ def test_new_selection_waits_for_held_engine_work_but_rejects_its_obsolete_route
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
     table, queue = stores.served, stores.queue
-    table.request("s", {"artifact_id": "a"}, control_lease_number=lease.number, now=0)
+    table.request("s", serve_payload("a"), control_lease_number=lease.number, now=0)
     old = queue.take(SERVING_QUEUE, "first", [SERVING_KIND], now=1)
-    waiting = table.request("s", {"artifact_id": "b"}, control_lease_number=lease.number, now=2)
-    newest = table.request("s", {"artifact_id": "c"}, control_lease_number=lease.number, now=3)
+    waiting = table.request("s", serve_payload("b"), control_lease_number=lease.number, now=2)
+    newest = table.request("s", serve_payload("c"), control_lease_number=lease.number, now=3)
     assert queue.read(SERVING_QUEUE, waiting.id).state == "failed"
     assert queue.read(SERVING_QUEUE, old.id).state == "assigned"
     assert queue.take(SERVING_QUEUE, "second", [SERVING_KIND], now=4) is None
@@ -1062,7 +1064,7 @@ def test_withdrawal_removes_routes_and_cannot_be_undone_by_a_running_start(open_
     lease = stores.lease.acquire("control", now=0)
     table, queue = stores.served, stores.queue
     served = ServedArtifact("a", "http://engine", "a")
-    table.request("s", {"artifact_id": "a"}, control_lease_number=lease.number, now=0)
+    table.request("s", serve_payload("a"), control_lease_number=lease.number, now=0)
     first = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
     before = table.changed_sequence()
     table.complete_request(
@@ -1077,9 +1079,9 @@ def test_withdrawal_removes_routes_and_cannot_be_undone_by_a_running_start(open_
     assert table.changed_sequence() > before_weights
     table.write_traffic_weights("s", {"active": 100, "absent": 0}, control_lease_number=lease.number)
     assert table.read_traffic_weights("s") == {"active": 100, "absent": 0}
-    table.request("s", {"artifact_id": "b"}, control_lease_number=lease.number, now=3)
+    table.request("s", serve_payload("b"), control_lease_number=lease.number, now=3)
     running = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=4)
-    withdrawn = table.request("s", {}, control_lease_number=lease.number, stop_delay_seconds=10, now=5)
+    withdrawn = table.request("s", WITHDRAWAL, control_lease_number=lease.number, stop_delay_seconds=10, now=5)
     assert withdrawn.state == "finished" and withdrawn.payload == {}
     assert table.read_scenario("s") == {} and table.read_serving_config("s") == {}
     assert table.read_traffic_weights("s") == {}
@@ -1089,7 +1091,7 @@ def test_withdrawal_removes_routes_and_cannot_be_undone_by_a_running_start(open_
         running, "worker", {"active": served}, serving_config={"temperature": 0.9}, stop_delay_seconds=10, now=6
     )
     assert table.read_scenario("s") == {} and table.read_serving_config("s") == {}
-    again = table.request("s", {"artifact_id": "a"}, control_lease_number=lease.number, now=7)
+    again = table.request("s", serve_payload("a"), control_lease_number=lease.number, now=7)
     assert again.id not in {first.id, running.id, withdrawn.id}
     assert table.current_request("s").id == again.id
 
@@ -1100,7 +1102,7 @@ def test_serving_completion_rejects_old_attempt_and_rolls_back_bad_routes(open_c
     lease = stores.lease.acquire("control", now=0)
     table, queue = stores.served, stores.queue
     served = ServedArtifact("a", "http://engine", "a")
-    table.request("s", {"artifact_id": "a"}, control_lease_number=lease.number, now=0)
+    table.request("s", serve_payload("a"), control_lease_number=lease.number, now=0)
     old_attempt = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
     queue.requeue_expired(now=12)
     current = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=13)
@@ -1122,7 +1124,7 @@ def test_failed_serving_retries_only_on_explicit_request_and_old_control_cannot_
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
     table, queue = stores.served, stores.queue
-    payload = {"artifact_id": "a"}
+    payload = serve_payload("a")
     table.request("s", payload, control_lease_number=lease.number, now=0)
     item = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
     queue.fail(SERVING_QUEUE, item.id, "worker", "cannot start", retryable=False, now=2)
@@ -1135,11 +1137,11 @@ def test_failed_serving_retries_only_on_explicit_request_and_old_control_cannot_
     assert retried.id != item.id and retried.state == "queued"
     assert retried.metadata == {AUTOMATIC_RETRIES: 2}
     # Only a retry of the same payload records the count.
-    other = table.request("s", {"artifact_id": "b"}, control_lease_number=lease.number, automatic_retries=3, now=5)
+    other = table.request("s", serve_payload("b"), control_lease_number=lease.number, automatic_retries=3, now=5)
     assert other.metadata == {}
     stores.lease.acquire("new-control", now=11)
     with pytest.raises(ControlLeaseConflictError):
-        table.request("s", {}, control_lease_number=lease.number, now=12)
+        table.request("s", WITHDRAWAL, control_lease_number=lease.number, now=12)
     assert table.current_request("s").id == other.id
 
 
@@ -1150,12 +1152,12 @@ def test_replaced_routes_stop_only_when_unreferenced_and_cleanup_keeps_a_newer_s
     table, queue = stores.served, stores.queue
     served = ServedArtifact("a", "http://engine", "a")
     for scenario in ("s", "t"):
-        table.request(scenario, {"artifact_id": "a"}, control_lease_number=lease.number, now=0)
+        table.request(scenario, serve_payload("a"), control_lease_number=lease.number, now=0)
         item = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
         table.complete_request(item, "worker", {"active": served}, serving_config={}, stop_delay_seconds=10, now=2)
-    table.request("s", {}, control_lease_number=lease.number, stop_delay_seconds=10, now=3)
+    table.request("s", WITHDRAWAL, control_lease_number=lease.number, stop_delay_seconds=10, now=3)
     assert table.due_stops(100) == ()
-    table.request("t", {}, control_lease_number=lease.number, stop_delay_seconds=10, now=4)
+    table.request("t", WITHDRAWAL, control_lease_number=lease.number, stop_delay_seconds=10, now=4)
     stop = table.due_stops(14)[0]
     queue.append(NewWork(SERVING_QUEUE, "stop-1", "t", STOP_SERVING_KIND, {}, serial_key=SERVING_QUEUE), now=14)
     item = queue.take(SERVING_QUEUE, "worker", [STOP_SERVING_KIND], now=14)
@@ -1171,14 +1173,14 @@ def test_a_new_inference_owner_recovers_only_completed_current_selections(open_c
     lease = stores.lease.acquire("control", now=0)
     table, queue = stores.served, stores.queue
     served = ServedArtifact("a", "http://engine", "a")
-    ready = table.request("ready", {"artifact_id": "a"}, control_lease_number=lease.number, now=0)
+    ready = table.request("ready", serve_payload("a"), control_lease_number=lease.number, now=0)
     running = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
     table.complete_request(running, "worker", {"active": served}, serving_config={}, stop_delay_seconds=10, now=2)
-    failed = table.request("failed", {"artifact_id": "b"}, control_lease_number=lease.number, now=0)
+    failed = table.request("failed", serve_payload("b"), control_lease_number=lease.number, now=0)
     queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
     queue.fail(SERVING_QUEUE, failed.id, "worker", "cannot load", retryable=False, now=2)
-    queued = table.request("queued", {"artifact_id": "c"}, control_lease_number=lease.number, now=3)
-    withdrawn = table.request("withdrawn", {}, control_lease_number=lease.number, now=3)
+    queued = table.request("queued", serve_payload("c"), control_lease_number=lease.number, now=3)
+    withdrawn = table.request("withdrawn", WITHDRAWAL, control_lease_number=lease.number, now=3)
     previous = ServedArtifact("previous-c", "http://engine", "previous-c")
     table.write(ScenarioModel("queued"), previous, control_lease_number=lease.number)
     table.write(ScenarioModel("failed"), previous, control_lease_number=lease.number)
@@ -1208,7 +1210,7 @@ def test_a_new_owner_keeps_the_routes_whose_engines_still_serve_until_it_serves_
     table, queue = stores.served, stores.queue
     live, gone = ServedArtifact("a", "http://live", "a"), ServedArtifact("b", "http://gone", "b")
     for scenario, served in (("live", live), ("gone", gone)):
-        table.request(scenario, {"artifact_id": served.artifact_id}, control_lease_number=lease.number, now=0)
+        table.request(scenario, serve_payload(served.artifact_id), control_lease_number=lease.number, now=0)
         running = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
         table.complete_request(running, "worker", {"active": served}, serving_config={}, stop_delay_seconds=10, now=2)
     queue.append(NewWork(INFERENCE_OWNER_QUEUE, "owner", "runtime", INFERENCE_OWNER_QUEUE), now=3)
@@ -1229,7 +1231,7 @@ def test_startup_and_cleanup_completion_require_the_current_runtime_owner(open_c
     served = ServedArtifact("a", "http://engine", "a")
     queue.append(NewWork(INFERENCE_OWNER_QUEUE, "owner", "runtime", INFERENCE_OWNER_QUEUE), now=0)
     owner = queue.take(INFERENCE_OWNER_QUEUE, "worker", [INFERENCE_OWNER_QUEUE], now=0)
-    table.request("s", {"artifact_id": "a"}, control_lease_number=lease.number, now=0)
+    table.request("s", serve_payload("a"), control_lease_number=lease.number, now=0)
     startup = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=1)
     queue.extend_lease(SERVING_QUEUE, startup.id, "worker", now=9)
     with pytest.raises(WorkLeaseLostError):
@@ -1266,12 +1268,12 @@ def test_replacing_an_artifact_at_the_same_endpoint_does_not_stop_that_endpoint(
     previous = ServedArtifact("old", "http://engine", "shared-model")
     current = ServedArtifact("new", previous.url, previous.model_name)
     for index, served in enumerate((previous, current)):
-        table.request("s", {"artifact_id": served.artifact_id}, control_lease_number=lease.number, now=index)
+        table.request("s", serve_payload(served.artifact_id), control_lease_number=lease.number, now=index)
         item = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=index)
         table.complete_request(item, "worker", {"active": served}, serving_config={}, stop_delay_seconds=10, now=index)
     assert table.read_scenario("s") == {"active": current}
     assert table.is_referenced(previous) and table.due_stops(100) == ()
-    table.request("s", {}, control_lease_number=lease.number, stop_delay_seconds=10, now=2)
+    table.request("s", WITHDRAWAL, control_lease_number=lease.number, stop_delay_seconds=10, now=2)
     assert not table.is_referenced(previous) and table.due_stops(12) == (ScheduledStop(current, 12),)
 
 

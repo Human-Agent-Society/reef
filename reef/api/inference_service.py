@@ -73,6 +73,7 @@ from reef.api.streaming import (
 from reef.api.web import service_application
 from reef.api.wire import HeaderError, RequestHeaders, parse_request_headers, with_request_tags
 from reef.core.errors import INFERENCE_ABORT_ERROR, ReefError, UpstreamStatusError, inference_aborted
+from reef.core.messages import MessageError
 from reef.core.records_types import ROLLOUT_HEADER, AgentRecord, RequestType
 from reef.core.served_models import ACTIVE, CACHE_SECONDS, ServedArtifact
 from reef.core.values import JsonValue
@@ -87,7 +88,7 @@ from reef.inference.interfaces import (
 )
 from reef.inference.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 from reef.inference.startup import STARTUP_FAILED_PREFIX, reported_steps
-from reef.storage.coordination.served_models import ServedModels
+from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, ServedModels, is_recovery
 from reef.storage.scenario.store import ScenarioStorage
 
 logger = logging.getLogger(__name__)
@@ -484,15 +485,19 @@ class InferenceReplica:
         except (SQLAlchemyError, ReefError, OSError) as exc:
             logger.warning("Could not read inference startup status for %s: %s", scenario, type(exc).__name__)
             raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
-        if item is None or not item.payload:
+        if item is None:
             raise web.HTTPNotFound(text=f"scenario {scenario!r} has no inference startup request")
-        artifact_id = item.payload.get("artifact_id")
-        if not isinstance(artifact_id, str) or not artifact_id:
-            raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.")
-        aliases = item.payload.get("aliases", [])
-        beside = item.payload.get("beside", {})
-        if model not in (ACTIVE, artifact_id) and (not isinstance(aliases, list) or model not in aliases):
-            if not isinstance(beside, dict) or model not in beside:
+        try:
+            request = SERVE_KIND_CONTRACT.payload_of(item).request
+            reports = SERVE_KIND_CONTRACT.progress_of(item)
+        except MessageError as exc:
+            logger.warning("The serving request %s of %s is not valid: %s", item.id, scenario, exc)
+            raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
+        if request is None:
+            raise web.HTTPNotFound(text=f"scenario {scenario!r} has no inference startup request")
+        artifact_id = request.artifact_id
+        if model not in (ACTIVE, artifact_id) and model not in request.aliases:
+            if model not in request.beside:
                 raise web.HTTPNotFound(text=f"scenario {scenario!r} serves no model {model!r}")
             artifact_id = model
         try:
@@ -505,7 +510,7 @@ class InferenceReplica:
             state = "ready"
         elif item.state == "failed":
             state = "failed"
-        elif item.state == "queued" and item.started_at is None and not item.metadata.get("recovery"):
+        elif item.state == "queued" and item.started_at is None and not is_recovery(item):
             state = "pending"
         else:
             state = "starting"
@@ -513,7 +518,7 @@ class InferenceReplica:
             self.engine_state(scenario, model) if state == "ready" else (None, None, None, None)
         )
         if state in ("pending", "starting"):
-            steps = reported_steps(item.progress, artifact_id, item.created_at, None)
+            steps = reported_steps(reports, artifact_id, item.created_at, None)
         return {
             "artifact_id": artifact_id,
             "state": state,
