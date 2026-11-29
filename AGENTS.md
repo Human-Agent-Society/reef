@@ -46,14 +46,14 @@ Reef connects inference, feedback, learning, and versioned delivery for model
 weights and agent harnesses. The distribution is `reef-infra`; imports use
 `reef`.
 
-[Codebase structure](docs/contributing/codebase-structure.rst) is the map of
-the code: the layer and the responsibility of each package under `reef/`, its
-subpackages, and the import rule between layers. Read it, then the
-`__init__.py` docstring of the affected package, to find the owner of a change.
+[`reef/README.md`](reef/README.md) is the map of the code: the layer and the
+responsibility of each package under `reef/`, its subpackages, and the import
+rule between layers. Read it, then the `__init__.py` docstring of the affected
+package, to find the owner of a change.
 
 - Keep the code structure and its map in step, in the same pull request. When
   you add, remove, rename, or move a package or a subpackage, or change what a
-  package owns, update the package's row in that table and its `__init__.py`
+  package owns, update the package's row in `reef/README.md` and its `__init__.py`
   docstring. Then run
   `.venv/bin/python .github/scripts/check_codebase_structure.py --write` to
   draw the layer diagram again. `tests/contributing/test_codebase_structure.py`

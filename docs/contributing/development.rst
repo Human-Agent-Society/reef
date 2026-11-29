@@ -2,7 +2,7 @@ Development
 ===========
 
 Set up a checkout and check your change before review. Use the
-`codebase map <codebase-structure.rst>`__ to find the owning package.
+`codebase map <https://github.com/Human-Agent-Society/reef/blob/main/reef/README.md>`__ to find the owning package.
 
 Setup
 -----

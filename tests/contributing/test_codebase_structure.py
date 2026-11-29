@@ -1,4 +1,4 @@
-"""The codebase structure page maps every package of ``reef/``, and its diagram is the drawing of its table."""
+"""``reef/README.md`` maps every package of ``reef/``, and its diagram is the drawing of its table."""
 
 import importlib
 import shutil
@@ -16,35 +16,23 @@ def structure(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     return importlib.import_module("check_codebase_structure")
 
 
-PAGE = """Codebase structure
-==================
+PAGE = """# The reef package
 
-Layers
-------
+## Layers
 
 - **Entry**: how a request reaches Reef.
 - **Control**: the loaded scenarios.
 - **Domain**: the capabilities.
 - **Foundation**: the shared mechanisms.
 
-Packages
---------
+## Packages
 
-.. list-table::
-   :header-rows: 1
+| Package | Layer | Responsibility |
+| --- | --- | --- |
+| `api` | Entry | The HTTP process. `routes/` holds the routes. |
+| `core` | Foundation | Shared values. |
 
-   * - Package
-     - Layer
-     - Responsibility
-   * - ``api``
-     - Entry
-     - The HTTP process. ``routes/`` holds the routes.
-   * - ``core``
-     - Foundation
-     - Shared values.
-
-Extending Reef
---------------
+## Change the structure
 """
 
 
@@ -100,10 +88,10 @@ def test_each_disagreement_with_the_code_is_reported(structure: ModuleType, repo
 
 @pytest.mark.unit
 def test_a_diagram_that_is_not_the_drawing_of_the_table_is_reported(structure: ModuleType, repository: Path) -> None:
-    write(repository / structure.PAGE, PAGE.replace("``routes/`` holds the routes.", "``routes/`` holds routes."))
+    write(repository / structure.PAGE, PAGE.replace("`routes/` holds the routes.", "`routes/` holds routes."))
     assert structure.check(repository) == []
 
-    write(repository / structure.PAGE, PAGE.replace("``core``\n     - Foundation", "``core``\n     - Domain"))
+    write(repository / structure.PAGE, PAGE.replace("`core` | Foundation", "`core` | Domain"))
 
     assert structure.check(repository) == [
         f"{diagram} is not the drawing of the package table; run: {structure.COMMAND}"
@@ -113,13 +101,11 @@ def test_a_diagram_that_is_not_the_drawing_of_the_table_is_reported(structure: M
 
 @pytest.mark.unit
 def test_an_unknown_layer_and_rows_out_of_layer_order_are_reported(structure: ModuleType, repository: Path) -> None:
-    write(repository / structure.PAGE, PAGE.replace("``api``\n     - Entry", "``api``\n     - Service"))
+    write(repository / structure.PAGE, PAGE.replace("`api` | Entry", "`api` | Service"))
     unknown = structure.check(repository)
     write(
         repository / structure.PAGE,
-        PAGE.replace("     - Entry", "     - Foundation").replace(
-            "``core``\n     - Foundation", "``core``\n     - Entry"
-        ),
+        PAGE.replace("`api` | Entry", "`api` | Foundation").replace("`core` | Foundation", "`core` | Entry"),
     )
     reversed_rows = structure.check(repository)
 
