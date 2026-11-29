@@ -30,6 +30,7 @@ import contextlib
 import json
 import logging
 import math
+import random
 import tempfile
 import threading
 import time
@@ -122,6 +123,9 @@ SERVE_POLL_S = 1.0
 #: The longest time that one attempt of a template item waits for its task's templates. An AgentENV worker builds a
 #: few templates at a time, so a template can wait hours for a free builder when many tasks are new.
 TEMPLATE_WAIT_S = 6 * 3600.0
+#: Upper bounds on the first and last waits between temporary template refusals, in seconds.
+TEMPLATE_FIRST_RETRY_S = 1.0
+TEMPLATE_MAX_RETRY_S = 30.0
 #: The seconds between two checks of a running trial's lease.
 LEASE_CHECK_S = 1.0
 #: What a stopping evaluation worker does with the rollouts that it runs: ``requeue`` cancels each one and gives it
@@ -1618,19 +1622,35 @@ class TaskTemplateWorker(QueueWorker):
         (``ValueError``)."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + TEMPLATE_WAIT_S
-        while True:
-            try:
-                images = await self.builder.build_for_version(
-                    owner, rollout.scenario, rollout.task_name, task_directory, task_digest=task_digest
-                )
-                return None if images is None else prepared_images_from_json(images)
-            except TimeoutError as error:
-                if loop.time() >= deadline:
-                    raise ReefError(
-                        f"the template of task {rollout.task_name!r} was not ready after {TEMPLATE_WAIT_S:.0f} s: "
-                        f"{error}"
-                    ) from error
-                logger.info("the template of task %r is not ready; waiting again: %s", rollout.task_name, error)
+        retry_seconds = TEMPLATE_FIRST_RETRY_S
+        last_refusal = None
+        try:
+            async with asyncio.timeout_at(deadline):
+                while loop.time() < deadline:
+                    try:
+                        images = await self.builder.build_for_version(
+                            owner, rollout.scenario, rollout.task_name, task_directory, task_digest=task_digest
+                        )
+                    except TimeoutError as error:
+                        last_refusal = error
+                        if loop.time() >= deadline:
+                            break
+                        logger.info(
+                            "the template of task %r is not ready; waiting again: %s", rollout.task_name, error
+                        )
+                        await asyncio.sleep(retry_seconds * random.uniform(0.5, 1.0))
+                        retry_seconds = min(TEMPLATE_MAX_RETRY_S, retry_seconds * 2)
+                        continue
+                    # A builder can suppress cancellation or return before the loop delivers it.
+                    if loop.time() < deadline:
+                        return None if images is None else prepared_images_from_json(images)
+                    break
+        except TimeoutError:
+            pass
+        message = f"the template of task {rollout.task_name!r} was not ready after {TEMPLATE_WAIT_S:.0f} s"
+        if last_refusal is not None:
+            message += f": {last_refusal}"
+        raise ReefError(message) from last_refusal
 
 
 __all__ = [

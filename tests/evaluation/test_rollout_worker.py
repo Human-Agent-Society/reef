@@ -1329,7 +1329,7 @@ def test_a_template_item_waits_again_for_a_template_that_found_no_free_builder(m
 )
 def test_a_template_item_fails_as_retryable_when_its_template_is_not_ready(monkeypatch, tmp_path, outcome, message):
     pytest.importorskip("e2b")
-    monkeypatch.setattr("reef.evaluation.rollout_worker.TEMPLATE_WAIT_S", 0.0)
+    monkeypatch.setattr("reef.evaluation.rollout_worker.TEMPLATE_WAIT_S", 0.02)
     monkeypatch.setattr("reef.execution.sandbox.e2b.build_task_template", TemplateBuilds(outcome))
     queue = memory_coordination().work_queue
     value = e2b_rollout()
@@ -1339,6 +1339,39 @@ def test_a_template_item_fails_as_retryable_when_its_template_is_not_ready(monke
     assert worker.run_once() is True
     item = queue.read(EVALUATIONS_QUEUE, item_id)
     assert item.state == "queued" and message in str(item.error)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("behavior", ["waiting", "late_result", "busy"])
+def test_a_template_attempt_stops_at_its_deadline(monkeypatch, tmp_path, behavior):
+    monkeypatch.setattr("reef.evaluation.rollout_worker.TEMPLATE_WAIT_S", 0.02)
+    calls = []
+    cancelled = threading.Event()
+
+    class Builder(TaskTemplateBuilder):
+        async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
+            calls.append(task_name)
+            if behavior == "busy":
+                if len(calls) == 1:
+                    raise TimeoutError("builder busy")
+                return
+            try:
+                await asyncio.sleep(0.1)
+            except asyncio.CancelledError:
+                cancelled.set()
+                if behavior != "late_result":
+                    raise
+
+    queue = memory_coordination().work_queue
+    value = e2b_rollout()
+    item_id = template_item_id(value.evaluation_id, value.task_index)
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
+    worker = TaskTemplateWorker(queue, OpenEndpoints(tmp_path), Builder(), worker_id="w")
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, item_id)
+    assert (item.state, item.attempt_count, calls) == ("queued", 1, [value.task_name])
+    assert "was not ready" in str(item.error)
+    assert cancelled.is_set() == (behavior != "busy")
 
 
 class RecordedBuilder(TaskTemplateBuilder):
