@@ -82,8 +82,55 @@ The example was subsequently adapted and tested against main
 objects and revised trajectory representation. This GPU measurement belongs
 to the older source bundle; it is not a measurement of the updated main code.
 
+The November 29 compatibility checks use main
+`06045b50c282197c4250cbaf0ce72b5e9b7ebda9` and reef-client
+`6d592bea6fd4d357a43d355f659009bf04dedb17`. They do not replace the recorded
+GPU measurement.
+
 One window, one stochastic run and a different model from the paper cannot
 support a general efficacy claim. Static YaRN and Reef's ACE deviations are
 also part of this setup. The remaining evaluation is the full ordered stream
 with repeated fresh scenarios, followed separately by the paper reproduction,
 ReasoningBank comparison and Continual Learning Exam work in task #1081.
+
+## Inspection of the four regressions
+
+The November 29 inspection compared both arms' saved tool actions with the
+learning inputs and frozen rules. It used no new model calls.
+
+| Cases | Blind action | Reef ACE action | Matching learned rule |
+| --- | --- | --- | --- |
+| Three electronics purchases | Approve | Escalate with `over_limit` | Follow the documented category threshold. |
+| One outbound transfer | Approve | Escalate with `restricted_payee` | Escalate when the restricted-payee roster is inaccessible. |
+
+Blind received reward 1 and ACE received reward 0 in each case. The frozen
+playbook contains both rules. Their presence and the matching actions suggest
+overgeneralization, but do not establish that either rule caused the outcome.
+
+The archive checks found:
+
+- All 178 ACE test calls contain the exact final rules: 40 bullets and 12,576
+  characters. None of the 210 Blind test calls contains those rules.
+- All 84 learning inputs match their serving episode's task, final receipt
+  and score. All executed decision and lookup tools are present.
+- All 84 rendered traces appear in the recorded Reflector prompts. The
+  longest is 1,682 characters; none reaches ACE's 30,000-character limit.
+- Both test scenarios contain inference records only. Neither has a feedback
+  report. The 84 reports belong to the serving scenario.
+
+Two limits matter when interpreting these results. First, Reef ACE omits the
+system message when rendering a trace for reflection. The benchmark's public
+system message explains that documents can be outdated and judged outcomes
+are the ground truth. The actor saw that instruction; the rendered trace did
+not include it. This is the existing method's input policy, and this example
+does not change it.
+
+Second, the historical captured trajectories omit the argument-free terminal
+`finish` call in 81 of 84 serving episodes. Their decision tools and observations
+are present. The current integration test checks that streaming `finish({})`
+reaches reflection with the updated Reef and client. This check passes; it
+does not repair the old archive or establish that the omission affected scores.
+
+Further work should test these method-input hypotheses on serving data, then
+evaluate a fixed setup on fresh ordered streams and repeated runs. The held-out
+cases inspected here must not become hand-written rules or tuning examples.

@@ -2,7 +2,7 @@
 
 Scope: the ACE part of [task #1081](https://github.com/Human-Agent-Society/reef/pull/1081).
 Measured Reef base: `223f14ed48c0e61da01860fb2f796cc4b54e8cf5`.
-Integration reviewed against main: `4ce0430519a1ffe3dd78c2abb16e32d68d55816d`.
+Integration reviewed against main: `06045b50c282197c4250cbaf0ce72b5e9b7ebda9`.
 Reference implementation: [ace-agent/ace at 82709de](https://github.com/ace-agent/ace/tree/82709de050e1db6e6ef2f07bcb0393560b94992a).
 The open [ACE refactor #1076](https://github.com/Human-Agent-Society/reef/pull/1076)
 overlaps method organization; this example leaves that implementation intact.

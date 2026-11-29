@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -12,6 +13,15 @@ from pathlib import Path
 import pytest
 
 from recipes.ace.examples.servelearnbench import campaign
+
+
+def test_model_probe_starts_with_the_installed_reef_interfaces() -> None:
+    subprocess.run(
+        [sys.executable, "-m", "recipes.ace.examples.servelearnbench.check_model", "--help"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
 
 @pytest.fixture

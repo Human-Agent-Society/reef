@@ -20,13 +20,13 @@ from tests.support.harness_service import harness_dispatcher
 from tests.support.samples_service import make_samples
 
 from recipes.ace import ACE, ACESettings
+from reef.api.app import create_app
 from reef.core.values import JsonValue
 from reef.evaluation.harness import EvaluationSettings
 from reef.harness.capture import CaptureProxy
 from reef.harness.tree import HarnessTree
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceStream
 from reef.recipe.harness import EvolutionSettings, HarnessEvolutionRecipe
-from reef.service.app import create_app
 
 pytest.importorskip("servelearnbench")
 
@@ -64,7 +64,7 @@ class EpisodeModel(InferenceHandler):
                             {
                                 "id": "finish-call",
                                 "type": "function",
-                                "function": {"name": "finish", "arguments": '{"value": "done"}'},
+                                "function": {"name": "finish", "arguments": "{}"},
                             }
                         ],
                     },
@@ -94,7 +94,7 @@ class EpisodeModel(InferenceHandler):
                                     "index": 0,
                                     "id": "finish-call",
                                     "type": "function",
-                                    "function": {"name": "finish", "arguments": '{"value": "done"}'},
+                                    "function": {"name": "finish", "arguments": "{}"},
                                 }
                             ]
                         },
@@ -168,6 +168,7 @@ def test_serving_learns_once_and_test_stays_in_its_own_scenario(tmp_path: Path, 
                     assert lesson in method.rules
                     assert len(chat.prompts) == 2
                     assert "Account status: active." in chat.prompts[0]
+                    assert "[tool call] finish {}" in chat.prompts[0]
                     assert "MUST NOT REACH REFLECTION" not in "\n".join(chat.prompts)
                     assert row["final_receipt"]
                     report = client.get(f"/reef/scenarios/benchmark/records/slb-report-{row['final_receipt']}")

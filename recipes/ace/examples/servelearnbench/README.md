@@ -155,8 +155,9 @@ The [pinned benchmark protocol](https://github.com/Infini-AI-Lab/ServeLearnBench
 controls the actor and feedback. Only serving scores train ACE. Test inference
 uses a separate, manual-mode scenario named `<reef-scenario>-test`. Its records
 receive no reports or training requests and never enter the learner's scenario.
-This preserves native streaming: Reef's unrecorded evaluation route currently
-accepts only buffered requests. Both scenarios use the same model configuration.
+Both scenarios preserve native streaming and use the same model configuration.
+Separate scenarios keep test records available for inspection without admitting
+them to the learner's samples.
 The driver does not read hidden answers, drift variables, grading details or future
 tasks into context or reflection. No extra graded replay is used for candidate
 selection; `evaluation.policy: none` publishes validated updates.
@@ -175,7 +176,7 @@ that stops is incomplete and must not be reported as a complete scenario.
 ## Verification and results
 
 ```bash
-.venv/bin/python -m pytest tests/reef_service/harness/test_servelearnbench_ace.py \
+.venv/bin/python -m pytest tests/api/harness/test_servelearnbench_ace.py \
   tests/recipes/ace tests/recipes/reasoning_bank -q
 ```
 

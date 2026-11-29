@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from servelearnbench import llm
 
-from reef.harness.tasks.model_binding import ModelBinding
+from reef.harness.runs.model_binding import ModelBinding
 
 
 def main() -> None:
