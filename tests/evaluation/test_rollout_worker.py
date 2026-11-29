@@ -29,9 +29,10 @@ from reef.core.evaluation import FAILED, EvaluationCall, EvaluationTrajectory, P
 from reef.core.messages import MessageError
 from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import SnapshotRef
-from reef.evaluation import artifact_endpoint
+from reef.evaluation import artifact_endpoint, rollout_worker
 from reef.evaluation.artifact_endpoint import CandidateArtifacts
 from reef.evaluation.rollout_worker import (
+    AGENT_CALLS_METADATA,
     AGENT_TIMEOUT_ENV,
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_CONTRACT,
@@ -47,11 +48,13 @@ from reef.evaluation.rollout_worker import (
     EvaluationRolloutWorker,
     LocalCandidateEndpoints,
     ModelCallRefusal,
+    PendingCalls,
     RolloutCalls,
     RolloutResult,
     TaskTemplateResult,
     TaskTemplateWorker,
     TreeHarness,
+    agent_calls_kept,
     agent_timeout_seconds,
     check_finish_timeout,
     evaluation_call,
@@ -72,7 +75,7 @@ from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND, SERVING_QUEUE
-from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkLeaseLostError, WorkQueue
 from reef.storage.sql.coordination import SQLiteCoordinationDatabase, SQLWorkQueue, memory_coordination
 
 
@@ -608,15 +611,86 @@ def test_a_captured_call_becomes_an_evaluation_call_and_a_failed_one_keeps_its_e
 @pytest.mark.unit
 def test_rollout_calls_number_the_calls_in_order_and_a_refused_call_does_not_stop_the_rollout(caplog):
     endpoints = UnreachableEndpoints(refused_index=1)
-    calls = RolloutCalls(endpoints, rollout(), 3)
+    pending = PendingCalls()
+    calls = RolloutCalls(endpoints, rollout(), 3, pending)
     for status in (200, 500, 200):
         calls.call_captured(turn("/v1/chat/completions", status, None))
     calls.close()
+    pending.wait_at_most(0)
+    assert calls.submitted == 3, "the count of the attempt includes the call that the store refused"
     assert [(call.summary.attempt, call.summary.index, call.summary.status) for call in endpoints.calls] == [
         (3, 0, 200),
         (3, 2, 200),
     ]
     assert "could not keep call 1 of rollout evaluation_rollout:e1:00002:00000" in caplog.text
+
+
+class HeldEndpoints(UnreachableEndpoints):
+    """Endpoints whose store keeps a call only once ``release`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = threading.Event()
+
+    def add_call(self, rollout: EvaluationRollout, call: EvaluationCall) -> None:
+        assert self.release.wait(10)
+        super().add_call(rollout, call)
+
+
+@pytest.mark.unit
+def test_a_rollout_ends_before_the_store_keeps_its_calls_and_the_stop_waits_for_them(monkeypatch):
+    endpoints, pending = HeldEndpoints(), PendingCalls()
+    calls = RolloutCalls(endpoints, rollout(), 1, pending)
+    for _ in range(3):
+        calls.call_captured(turn("/v1/chat/completions", 200, None))
+    calls.close()
+    assert (pending.count, endpoints.calls) == (3, []), "close does not wait for a slow store"
+    # Above the limit, the next rollout that ends waits until the store catches up.
+    monkeypatch.setattr(rollout_worker, "MAX_PENDING_CALLS", 1)
+    other = RolloutCalls(endpoints, rollout(1), 1, pending)
+    other.call_captured(turn("/v1/chat/completions", 200, None))
+    closing = threading.Thread(target=other.close)
+    closing.start()
+    closing.join(0.2)
+    assert closing.is_alive()
+    endpoints.release.set()
+    closing.join(10)
+    pending.wait_at_most(0)
+    # Each rollout's writer keeps its calls in order; the two writers run at once.
+    by_rollout = [
+        [call.summary.index for call in endpoints.calls if call.summary.repeat == repeat] for repeat in (0, 1)
+    ]
+    assert by_rollout == [[0, 1, 2], [0]]
+    # A call that ends after its trial is not kept, and its attempt does not count it.
+    calls.call_captured(turn("/v1/chat/completions", 200, None))
+    assert (calls.submitted, pending.count) == (3, 0)
+
+
+@pytest.mark.unit
+def test_a_stopping_worker_returns_once_the_store_keeps_its_last_call():
+    worker = ServedWorker(memory_coordination().work_queue, UnreachableEndpoints(), worker_id="w")
+    worker.pending_calls.add()
+    stopping = threading.Thread(target=worker.stop)
+    stopping.start()
+    stopping.join(0.2)
+    assert stopping.is_alive(), "the process closes the data store when the stop returns"
+    worker.pending_calls.done()
+    stopping.join(10)
+    assert not stopping.is_alive()
+
+
+@pytest.mark.unit
+def test_the_count_of_agent_calls_is_complete_when_the_store_keeps_each_counted_call():
+    def ended(counts: object) -> WorkItem:
+        value = rollout()
+        item = WorkItem(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json())
+        return replace(item, metadata={AGENT_CALLS_METADATA: counts})
+
+    assert agent_calls_kept(ended({"1": 2, "2": 1}), {1: 2, 2: 1})
+    assert not agent_calls_kept(ended({"1": 2, "2": 1}), {1: 2})
+    # No count, as from an older Reef or a worker that stopped first, or an invalid one, asks for no call.
+    for counts in (None, {}, {"1": "2"}, {"1": -1}, {"x": 3}, {"1": True}):
+        assert agent_calls_kept(ended(counts), {})
 
 
 RATE, PAYMENT = UpstreamLimit.RATE, UpstreamLimit.PAYMENT
@@ -639,7 +713,7 @@ RATE, PAYMENT = UpstreamLimit.RATE, UpstreamLimit.PAYMENT
     ],
 )
 def test_rollout_calls_keep_the_refusal_of_the_last_call_only(status, response, refusal):
-    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1)
+    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
     calls.call_captured(turn("/v1/chat/completions", 429, {"error": {"code": "rate_limit"}}))
     calls.call_captured(turn("/v1/chat/completions", status, response))
     calls.close()
@@ -809,8 +883,10 @@ def provider_rollouts(
     return queue, values, ServedWorker(queue, LocalCandidateEndpoints(artifacts), worker_id="w", lab=lab), artifacts
 
 
-def kept_codes(artifacts: Mock) -> list[tuple[int, object]]:
-    """The status and the error code of each call that the rollouts kept, in order."""
+def kept_codes(worker: EvaluationRolloutWorker, artifacts: Mock) -> list[tuple[int, object]]:
+    """The status and the error code of each call that the rollouts kept, in order, once ``worker`` holds none for
+    the store: a rollout ends before its calls are kept."""
+    worker.pending_calls.wait_at_most(0)
     codes: list[tuple[int, object]] = []
     for kept in artifacts.add_evaluation_call.call_args_list:
         call = cast(EvaluationCall, kept.args[3])
@@ -831,7 +907,7 @@ def test_a_failed_trial_after_a_402_fails_its_rollout_once_and_spares_the_other_
         assert lab.statuses == [200, 402] and len(bodies) == 2
         assert (failed.state, failed.attempt_count, failed.result) == ("failed", 1, None)
         assert failed.error == PAYMENT_ERROR
-        assert kept_codes(artifacts) == [(200, None), (402, "payment_required")]
+        assert kept_codes(worker, artifacts) == [(200, None), (402, "payment_required")]
         # The other rollout of the evaluation still runs, and a retry of the refused one runs it again.
         assert queue.read(EVALUATIONS_QUEUE, other.item_id()).state == "queued"
         lab.reward = 1.0
@@ -897,10 +973,15 @@ def test_auxiliary_calls_without_tools_do_not_mask_or_trigger_provider_refusal_f
         tool_calls=tool_calls,
     )
     with scripted_provider(replies) as (url, _):
-        queue, (value,), worker, _ = provider_rollouts(tmp_path, url, lab)
+        queue, (value,), worker, artifacts = provider_rollouts(tmp_path, url, lab)
         assert worker.run_once()
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert (item.state, item.attempt_count) == (expected_state, 1)
+    # Each exit of the attempt writes its count of agent calls before the item ends, and the store keeps them all.
+    assert item.metadata[AGENT_CALLS_METADATA] == {"1": len(replies)}
+    worker.pending_calls.wait_at_most(0)
+    assert artifacts.add_evaluation_call.call_count == len(replies)
+    assert agent_calls_kept(item, {1: len(replies)}) and not agent_calls_kept(item, {1: len(replies) - 1})
     if expected_state == "finished":
         assert item.error is None
         assert RolloutScore.from_json(item.result["score"]).value == 1.0
@@ -977,7 +1058,7 @@ def timed_turn(
 def test_rollout_calls_keep_recovered_transient_429s_and_ignore_trailing_auxiliary_calls(
     turns, expected_refusal, expected_answered
 ):
-    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1)
+    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
     for index, (status, with_tools) in enumerate(turns):
         calls.call_captured(timed_turn(status, 1000.0 + index, 0.2, with_tools=with_tools))
     calls.close()
@@ -1007,7 +1088,7 @@ def test_rollout_calls_keep_recovered_transient_429s_and_ignore_trailing_auxilia
     ],
 )
 def test_rollout_calls_name_a_service_failure_that_took_the_last_call_or_much_of_the_time(turns, failure):
-    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1)
+    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
     for status, started_at, duration_s in turns:
         calls.call_captured(timed_turn(status, 1000.0 + started_at, duration_s))
     calls.close()
@@ -1051,7 +1132,7 @@ def test_a_rate_limited_call_is_sent_again_in_the_same_sandbox_and_the_rollout_s
     assert (item.state, item.attempt_count, RolloutScore.from_json(item.result["score"]).value) == ("finished", 1, 1.0)
     # One sandbox: the provider got the same call three times, and the agent and the call log saw one answer.
     assert lab.runs == 1 and len(bodies) == 3 and bodies[0] == bodies[1] == bodies[2]
-    assert lab.statuses == [200] and kept_codes(artifacts) == [(200, "payment_required")]
+    assert lab.statuses == [200] and kept_codes(worker, artifacts) == [(200, "payment_required")]
 
 
 @pytest.mark.unit
@@ -1091,10 +1172,10 @@ def test_only_an_openrouter_spending_cap_403_fails_the_rollout_once(tmp_path, sp
             "the model provider refused the last model call with HTTP 403 (payment_required). "
             "Check the provider's spending cap, or wait until it resets, before retrying."
         )
-        assert kept_codes(artifacts) == [(403, "payment_required")]
+        assert kept_codes(worker, artifacts) == [(403, "payment_required")]
         return
     # Any other 403 fails the attempt as before, and the queue runs the rollout again.
-    assert (item.state, item.attempt_count, kept_codes(artifacts)) == ("queued", 1, [(403, None)])
+    assert (item.state, item.attempt_count, kept_codes(worker, artifacts)) == ("queued", 1, [(403, None)])
 
 
 ATIF = {"schema_version": "ATIF-v1.4", "agent": {"name": "judge"}, "steps": [{"source": "user"}]}

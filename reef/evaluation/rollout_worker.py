@@ -104,6 +104,13 @@ TASK_TEMPLATE_KIND = "evaluation_task_template"
 #: that the builder made them for. An item without them, such as one of an older Reef, gives no trial an image.
 PREPARED_IMAGES_RESULT = "prepared_images"
 PREPARED_DIGEST_RESULT = "task_digest"
+#: The metadata of a rollout item that counts the agent calls of each attempt: the attempt, as a decimal string, to the
+#: number of agent calls that its worker captured (``RolloutCalls``). The worker writes it before the attempt ends; the
+#: calls can still be on their way to the data store then (``agent_calls_kept``).
+AGENT_CALLS_METADATA = "agent_calls"
+#: The most captured calls that one evaluation worker holds for the data store. A rollout that ends waits while its
+#: worker holds more, so the memory of the calls stays bounded when the store is slower than the agents.
+MAX_PENDING_CALLS = 1000
 #: The metadata of a final rollout item that a retry or a resume runs again once ``max_concurrent_rollouts`` lets it.
 RETRY_WAIT_METADATA = "waits_for_retry"
 #: The address at which a task's container reaches this host, by default.
@@ -585,9 +592,31 @@ EVALUATIONS_CONTRACT = QueueContract(
     kinds=(EVALUATION_ROLLOUT_KIND_CONTRACT, TASK_TEMPLATE_KIND_CONTRACT),
     metadata={
         RETRY_WAIT_METADATA: "true on a final rollout item that a retry or a resume runs again once "
-        "max_concurrent_rollouts lets it, else false or missing; control writes it and reads it."
+        "max_concurrent_rollouts lets it, else false or missing; control writes it and reads it.",
+        AGENT_CALLS_METADATA: "an object of each attempt, as a decimal string, to the number of agent calls that "
+        "it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls "
+        "check them against it (agent_calls_kept).",
     },
 )
+
+
+def agent_calls_kept(item: WorkItem, kept: Mapping[int, int]) -> bool:
+    """Whether the data store keeps every agent call of the final rollout item ``item``: for each attempt that its
+    ``AGENT_CALLS_METADATA`` counts, ``kept`` maps the attempt to at least that many kept agent calls.
+
+    An attempt without a count captured no call, or its worker stopped before it wrote the count, or an older Reef
+    ran it and kept its calls before it ended the attempt. None of them sends a call later, so it counts as complete.
+    A count that is not an integer of at least 0 is no count.
+    """
+    counts = item.metadata.get(AGENT_CALLS_METADATA)
+    if not isinstance(counts, Mapping):
+        return True
+    for attempt, count in counts.items():
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0 or not str(attempt).isdecimal():
+            continue
+        if kept.get(int(attempt), 0) < count:
+            return False
+    return True
 
 
 def rollout_of(item: WorkItem) -> EvaluationRollout:
@@ -947,6 +976,36 @@ class ModelCallRefusal:
         return text
 
 
+class PendingCalls:
+    """The captured calls of one evaluation worker that the data store has not kept yet.
+
+    Values: ``count`` is their number, an integer from 0. ``changed`` guards it and wakes the threads that wait for a
+    lower count. Operations: ``add`` counts one more call; ``done`` counts one less and wakes the waiting threads;
+    ``wait_at_most(limit)`` returns when ``count`` is at most ``limit``.
+
+    Purpose: the worker gives one to each ``RolloutCalls``. A rollout that ends waits while more than
+    ``MAX_PENDING_CALLS`` calls wait, and the worker's ``stop`` waits until none waits, before its process closes
+    the data store.
+    """
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.changed = threading.Condition()
+
+    def add(self) -> None:
+        with self.changed:
+            self.count += 1
+
+    def done(self) -> None:
+        with self.changed:
+            self.count -= 1
+            self.changed.notify_all()
+
+    def wait_at_most(self, limit: int) -> None:
+        with self.changed:
+            self.changed.wait_for(lambda: self.count <= limit)
+
+
 class RolloutCalls(CaptureObserver):
     """Keeps each call of one attempt of an evaluation rollout in the data store, as the call ends.
 
@@ -962,16 +1021,25 @@ class RolloutCalls(CaptureObserver):
     whether the call captured last was one. ``first_started_at`` and ``last_ended_at`` bound the calls in wall-clock
     seconds; both are None before the first.
 
-    Purpose: ``EvaluationRolloutWorker.score`` gives one to the rollout's runner, and closes it when the rollout ends.
-    One writer thread keeps the calls in call order, so the agent does not wait for the store. A call that the store
-    does not keep is logged, and the rollout goes on.
+    ``pending`` counts the calls that the data store does not keep yet, with those of the worker's other rollouts.
+    ``submitted`` is the number of calls given to the writer thread, at most ``next_index``.
+
+    Purpose: ``EvaluationRolloutWorker.score`` gives one to the rollout's runner, and closes it when the trial ends.
+    One writer thread keeps the calls in call order, so neither the agent nor the end of the rollout waits for the
+    store. The worker writes ``submitted`` as the attempt's count of agent calls (``AGENT_CALLS_METADATA``), so the
+    readers of the kept calls know when they are complete. A call that the store does not keep is logged, and the
+    rollout goes on.
     """
 
-    def __init__(self, endpoints: CandidateEndpoints, rollout: EvaluationRollout, attempt: int) -> None:
+    def __init__(
+        self, endpoints: CandidateEndpoints, rollout: EvaluationRollout, attempt: int, pending: PendingCalls
+    ) -> None:
         self.endpoints = endpoints
         self.rollout = rollout
         self.attempt = attempt
+        self.pending = pending
         self.next_index = 0
+        self.submitted = 0
         self.all_answered = 0
         self.all_last_refusal: ModelCallRefusal | None = None
         self.tool_calls_seen = False
@@ -1021,7 +1089,15 @@ class RolloutCalls(CaptureObserver):
             if self.last_failed:
                 self.service_failures += 1
                 self.service_failure_seconds += turn.duration_s
-            self.writer.submit(self.keep, evaluation_call(turn, self.rollout, self.attempt, index))
+            self.pending.add()
+            try:
+                self.writer.submit(self.keep, evaluation_call(turn, self.rollout, self.attempt, index))
+            except RuntimeError:
+                # A call that ends after ``close`` is not kept, and the attempt's count leaves it out.
+                self.pending.done()
+                logger.warning("call %d of rollout %s ended after its trial; not kept", index, self.rollout.item_id())
+                return
+            self.submitted += 1
 
     def service_failure(self) -> str | None:
         """The error of a rollout whose score would judge the inference service rather than the model, or None.
@@ -1047,10 +1123,14 @@ class RolloutCalls(CaptureObserver):
         except Exception:
             # The call log is for people to read: a call that it misses must not change the rollout or its score.
             logger.exception("could not keep call %d of rollout %s", call.summary.index, self.rollout.item_id())
+        finally:
+            self.pending.done()
 
     def close(self) -> None:
-        """Wait until every captured call is kept or logged."""
-        self.writer.shutdown(wait=True)
+        """Take no new call, and return while the writer thread keeps the captured ones. Wait while the worker holds
+        more than ``MAX_PENDING_CALLS`` calls for the store."""
+        self.writer.shutdown(wait=False)
+        self.pending.wait_at_most(MAX_PENDING_CALLS)
 
 
 def check_finish_timeout(on_stop: str, finish_timeout_s: object, *, prefix: str = "") -> None:
@@ -1162,6 +1242,8 @@ class EvaluationRolloutWorker(QueueWorker):
         self.cancel_timer: threading.Timer | None = None
         #: Makes ``begin_stop`` one step, so that two calls start one timer.
         self.stop_lock = threading.Lock()
+        #: The captured calls of this worker's rollouts that the data store does not keep yet.
+        self.pending_calls = PendingCalls()
 
     def start(self) -> None:
         if self.thread is None:
@@ -1201,10 +1283,15 @@ class EvaluationRolloutWorker(QueueWorker):
         self.rollouts_cancelled.set()
 
     def stop(self) -> None:
-        """Begin to stop (``begin_stop``), wait until each running rollout has finished or gone back to the queue, and
-        end the timer of ``finish_timeout_s``."""
+        """Begin to stop (``begin_stop``), wait until each running rollout has finished or gone back to the queue,
+        wait until the data store keeps each captured call (``pending_calls``), and end the timer of
+        ``finish_timeout_s``."""
         self.begin_stop()
         super().stop()
+        # The rollouts ended without waiting for their calls; the store keeps the last of them before it closes.
+        if self.pending_calls.count:
+            logger.info("evaluation worker %s waits for %d calls to be kept", self.worker_id, self.pending_calls.count)
+        self.pending_calls.wait_at_most(0)
         with self.stop_lock:
             timer, self.cancel_timer = self.cancel_timer, None
         if timer is not None:
@@ -1300,7 +1387,7 @@ class EvaluationRolloutWorker(QueueWorker):
         served = self.served_candidate(rollout, lease_lost)
         # A tree in a remote environment reaches the capture proxy through the bridge, on loopback (RFC #986).
         bridged = rollout.tree is not None and rollout.environment != "docker"
-        calls = RolloutCalls(self.endpoints, rollout, attempt)
+        calls = RolloutCalls(self.endpoints, rollout, attempt, self.pending_calls)
         with (
             tempfile.TemporaryDirectory(prefix="reef-evaluation-") as work,
             self.endpoints.open(rollout, served) as endpoint,
@@ -1343,6 +1430,7 @@ class EvaluationRolloutWorker(QueueWorker):
                 )
             finally:
                 calls.close()
+                self.write_agent_calls(rollout, attempt, calls.submitted)
             # The trial directory is under ``work``, so read it before the block removes it.
             trial = trial_directory(result.trial_uri)
             self.keep_verifier_output(rollout, attempt, trial)
@@ -1394,6 +1482,22 @@ class EvaluationRolloutWorker(QueueWorker):
                 # The rollout's item finishes with this score, so the item has no error; keep the reason in the result.
                 return score, None, result.error
             return score, verifier_rewards(result.rewards), None
+
+    def write_agent_calls(self, rollout: EvaluationRollout, attempt: int, count: int) -> None:
+        """Write that attempt ``attempt`` of ``rollout`` captured ``count`` agent calls (``AGENT_CALLS_METADATA``),
+        before the attempt ends. It writes with no lease: a worker that lost its lease still counts its own attempt.
+        A failed write is logged; a reader then takes the kept calls of the attempt as complete."""
+        try:
+            found = self.queue.read_items(EVALUATIONS_QUEUE, [rollout.item_id()], payload=False)
+            if not found:
+                return
+            item = found[0]
+            stored = item.metadata.get(AGENT_CALLS_METADATA)
+            counts = dict(stored) if isinstance(stored, Mapping) else {}
+            counts[str(attempt)] = count
+            self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, AGENT_CALLS_METADATA, counts)
+        except Exception:
+            logger.exception("could not count the agent calls of attempt %d of rollout %s", attempt, rollout.item_id())
 
     def observe_trial(self, rollout: EvaluationRollout, trial: EvaluationTrial) -> None:
         """Give ``trial`` of ``rollout`` to the trial observer, when there is one. Its failure is logged, and the
@@ -1530,11 +1634,13 @@ class TaskTemplateWorker(QueueWorker):
 
 
 __all__ = [
+    "AGENT_CALLS_METADATA",
     "AGENT_TIMEOUT_ENV",
     "EVALUATIONS_CONTRACT",
     "EVALUATIONS_QUEUE",
     "EVALUATION_ROLLOUT_KIND",
     "EVALUATION_ROLLOUT_KIND_CONTRACT",
+    "MAX_PENDING_CALLS",
     "MAX_VERIFIER_BYTES",
     "MAX_VERIFIER_CALLS",
     "PREPARED_DIGEST_RESULT",
@@ -1551,11 +1657,13 @@ __all__ = [
     "EvaluationRolloutWorker",
     "LocalCandidateEndpoints",
     "ModelCallRefusal",
+    "PendingCalls",
     "RolloutCalls",
     "RolloutResult",
     "TaskTemplateResult",
     "TaskTemplateWorker",
     "TreeHarness",
+    "agent_calls_kept",
     "agent_harness",
     "agent_timeout_seconds",
     "check_finish_timeout",
