@@ -33,8 +33,8 @@ holds at most `job_samples` traces. Set `job_samples` to `minibatch_size`.
 The reflection prompt is upstream's prompt word for word, so it carries the
 text of each trace as it is. Other methods fence client text as untrusted
 data with `untrusted_text`; GEPA does not. Run GEPA on traffic that you trust,
-or set `evolution.publish: review`, so that a person checks each new tree
-before Reef serves it.
+or set `review_kinds` in the `activation` section (rule `always`), so that a
+person activates each new tree before Reef serves it.
 
 ## Layout
 

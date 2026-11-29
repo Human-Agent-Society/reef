@@ -44,7 +44,7 @@ class ExecutorSettings:
         "auto",
         help=(
             "Built-in executor (auto, uni, mp or ray) or package.module:ClassName. With Slime, "
-            "execution.training accepts only auto or ray."
+            "execution.training refuses uni and mp."
         ),
     )
     options: Mapping[str, Any] = field(
