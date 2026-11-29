@@ -281,6 +281,7 @@ def test_json_schema_of_any_component_report_is_any_of_the_component_schemas() -
 #: A body that control takes for each concrete report type that Reef and the recipes ship.
 SHIPPED_REPORT_BODIES: dict[str, dict[str, Any]] = {
     "ScoredRolloutReport": {"score": 0.5},
+    "RunReport": {"score": 1.0},
     "TeacherContextReport": {"score": 0.5, "metadata": {"teacher_context": "demo"}},
     "TTTDGroupedRolloutReport": TTTDGroupedRolloutReport(
         score=1.0, step=0, group=1, rollout=2, groups_per_step=2, rollouts_per_group=3
