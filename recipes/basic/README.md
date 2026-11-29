@@ -1,4 +1,4 @@
-# basic
+# Basic example
 
 The smallest example: one Harbor task, a harness that asks Reef for the answer, and a report of the verifier's
 reward. Copy it to start a new example ([How to write a new recipe or example](../AGENTS.md#a-new-example)).

@@ -1,4 +1,4 @@
-# ace
+# ACE
 
 A harness evolution method after ACE, [Agentic Context Engineering](https://arxiv.org/abs/2510.04618)
 (Zhang et al.). It grows a playbook of short lessons in the agent's `rules.md`. The prompts are this method's own;

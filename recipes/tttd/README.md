@@ -1,4 +1,4 @@
-# tttd
+# TTT-Discover
 
 TTT-Discover ([Learning to Discover at Test Time, arXiv:2601.16175](https://arxiv.org/abs/2601.16175)) makes
 repeated attempts at one hard problem and trains the model while it searches.

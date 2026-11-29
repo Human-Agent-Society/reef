@@ -1,4 +1,4 @@
-# sdft
+# SDFT
 
 Self-Distillation Fine-Tuning ([arXiv:2601.19897](https://arxiv.org/abs/2601.19897)) learns from demonstrations on
 the model's own responses. The reference implementation is

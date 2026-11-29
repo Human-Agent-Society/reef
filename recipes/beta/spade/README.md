@@ -1,4 +1,4 @@
-# spade
+# SPADE
 
 A task generator for [SPADE](https://arxiv.org/abs/2608.19197) (self play in adaptive synthetic executable
 environments): one policy writes Harbor tasks as the Environment Designer and learns in them as the Reasoning Agent.

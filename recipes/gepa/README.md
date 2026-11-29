@@ -1,4 +1,4 @@
-# gepa
+# GEPA
 
 A harness evolution method that reproduces [GEPA](https://arxiv.org/abs/2507.19457), reflective prompt evolution,
 after upstream GEPA v0.1.2. It does not depend on the `gepa` package.

@@ -1,4 +1,4 @@
-# continual_envs
+# Continual environments
 
 A task generator for continual training: the failed sessions of the policy's live traffic go to a generation
 service, which builds Harbor tasks from them, and the policy trains on those tasks. The recipe is beta: no learning

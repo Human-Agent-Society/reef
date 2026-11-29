@@ -1,4 +1,4 @@
-# reefine
+# Reefine
 
 A beta harness evolution recipe that refines a coding harness from plain-language requests. It stays in
 `recipes/beta/` until it has complete, reproducible results

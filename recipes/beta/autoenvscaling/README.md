@@ -1,4 +1,4 @@
-# autoenvscaling
+# AutoEnvScaling
 
 A task generator for AutoEnvScaling (preprint forthcoming): a coding agent rebuilds recorded coding-agent sessions as
 Harbor tasks, or varies seed tasks such as TMax, and the policy trains on the tasks. The recipe is beta

@@ -1,4 +1,4 @@
-# coral
+# Coral
 
 Test-time training of the served model on a [CORAL](https://github.com/Human-Agent-Society/CORAL) task: CORAL's
 coding agents work on one problem in git worktrees, every model call goes through Reef, and the graded attempts

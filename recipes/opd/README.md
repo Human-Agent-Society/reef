@@ -1,4 +1,4 @@
-# opd
+# OPD
 
 On-policy distillation ([Thinking Machines Lab](https://thinkingmachines.ai/blog/on-policy-distillation/)) trains a
 student on its own responses, scored token by token by a frozen teacher. The reference implementation is the

@@ -1,4 +1,4 @@
-# sdpo
+# SDPO
 
 Self-Distillation Policy Optimization ([arXiv:2601.20802](https://arxiv.org/abs/2601.20802)) samples each question
 several times and makes the correct attempts teachers for the others. The reference implementation is

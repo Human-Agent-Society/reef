@@ -1,4 +1,4 @@
-# reasoning_bank
+# ReasoningBank
 
 A harness evolution method after [ReasoningBank](https://arxiv.org/abs/2509.25140) (Ouyang et al.): a memory of
 strategies and lessons that the agent distills from its own runs, without ground truth.

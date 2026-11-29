@@ -1,4 +1,4 @@
-# openclawrl
+# OpenClaw-RL
 
 OpenClaw-RL ([arXiv:2603.10165](https://arxiv.org/abs/2603.10165)) trains an agent from its use. A judge reads the
 user's next message as feedback on the agent's last reply.

@@ -1,4 +1,4 @@
-# meta_harness
+# Meta-Harness
 
 A harness evolution method after [Meta-Harness](https://github.com/stanford-iris-lab/meta-harness): full-history
 search over a fixed model's harness, scored on fixed evaluation tasks.

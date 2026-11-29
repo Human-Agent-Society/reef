@@ -1,4 +1,4 @@
-# sao
+# SAO
 
 Single-Rollout Asynchronous Optimization ([arXiv:2607.07508](https://arxiv.org/abs/2607.07508)) trains on one scored
 rollout per prompt. A scored rollout joins the next optimizer step without waiting for other rollouts.
