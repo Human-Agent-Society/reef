@@ -163,6 +163,25 @@ def _upstream_runtime(settings: ServiceSettings) -> InferenceRuntime | None:
     )
 
 
+def weight_recipe_config(
+    recipe_type: type[WeightTrainingRecipe], settings: ServiceSettings, env: Mapping[str, str]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The config of a weight-training recipe in a deployment, and its fields' values resolved against ``env``.
+
+    The config holds the recipe's own settings (``recipe.config``), the model path and the deployment's
+    ``activation`` and ``pipeline`` sections. ``load_recipe(recipe_type, config, env, field_values=values)`` builds
+    the recipe from the result, as each service does. ``ValueError``: ``reef.model_path`` is empty.
+    ``RecipeConfigError``: a setting is not a field of the recipe.
+    """
+    model_path = _require_non_empty(settings.model_path, "reef.model_path")
+    recipe_config = training_recipe_config(recipe_type, _recipe_owned_settings(settings), model_path=model_path)
+    if settings.activation_settings is not None:
+        recipe_config["activation"] = dict(settings.activation_settings)
+    if settings.pipeline_settings is not None:
+        recipe_config["pipeline"] = dict(settings.pipeline_settings)
+    return recipe_config, resolve_config_field_values(recipe_type, recipe_config.get("data", {}), env)
+
+
 def _training_recipe(
     recipe_type: type[WeightTrainingRecipe],
     settings: ServiceSettings,
@@ -172,18 +191,12 @@ def _training_recipe(
 ) -> tuple[Recipe, LiveObjects]:
     """Load a weight-training recipe, and connect its serving runtime and the objects of the selected training
     backend (``connect_weight_objects``): the training component only with ``runs_training``."""
-    model_path = _require_non_empty(settings.model_path, "reef.model_path")
     # Resolve the recipe fields once before connecting its runtime.
     # Construction consumes those same resolved values.
-    recipe_config = training_recipe_config(recipe_type, _recipe_owned_settings(settings), model_path=model_path)
-    if settings.activation_settings is not None:
-        recipe_config["activation"] = dict(settings.activation_settings)
-    if settings.pipeline_settings is not None:
-        recipe_config["pipeline"] = dict(settings.pipeline_settings)
-    resolved_recipe_data = resolve_config_field_values(recipe_type, recipe_config.get("data", {}), env)
+    recipe_config, resolved_recipe_data = weight_recipe_config(recipe_type, settings, env)
     live = connect_weight_objects(
         settings,
-        model_path=model_path,
+        model_path=recipe_config["model"]["path"],
         default_parameters=recipe_type.configured_parameters(resolved_recipe_data.get("job_parameters")),
         objectives=recipe_type.objectives,
         runs_training=runs_training,

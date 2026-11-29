@@ -25,6 +25,7 @@ Starts Reef and receives its requests.
   - `routing/`: commands for a deployment that uses Semantic Router.
 - **`api/`**: runs the HTTP server of each service.
   - `routes/`: the HTTP routes.
+- **`testing/`**: runs a recipe's pipeline in memory for the recipe's tests, with no server or GPU.
 
 ### Control
 

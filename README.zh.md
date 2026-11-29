@@ -245,8 +245,8 @@ recipe 链接到其指南，每个已测 benchmark 链接到其结果页，[Reci
 随 `reef-infra` 内置提供，在 demonstration 或导入的样例上训练，适用于所有任务类型。
 其他实现位于本仓库的 `recipes/` cookbook 中，通过带点号的类路径指定，不随 Reef wheel 发布。
 
-如需使用某个 recipe 或编写自己的 recipe，请参阅
-[使用或编写 recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/)。
+如需编写自己的 recipe，请参阅
+[编写 recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/)。
 [`recipes/minimal/`](recipes/minimal/) 是最小的完整 recipe，可以从它开始编写。
 
 | 任务类型 | 任务形状 | 进化模型 | 进化 harness | 标准 benchmark |
@@ -277,7 +277,7 @@ recipe 链接到其指南，每个已测 benchmark 链接到其结果页，[Reci
 - **理解原理：**[核心循环](https://reefinfra.ai/docs/concepts/core-loop/)：Reef 如何提供服务、记录反馈、训练和发布。
 - **部署运行：**[进化你的模型](https://reefinfra.ai/docs/user-guide/evolve-your-model/)和[进化你的 harness](https://reefinfra.ai/docs/user-guide/evolve-your-harness/)：搭建并运维一个部署。
 - **选择 recipe：**[Recipes](https://reefinfra.ai/docs/user-guide/recipes/)：按任务类型列出所有 recipe，含代码、示例和结果。
-- **使用或编写 recipe：**[使用或编写 recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/)：recipe 为每个 Reef 服务添加的部分。
+- **编写 recipe：**[编写 recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/)：recipe 的三个部分，以及如何不用 GPU 测试 recipe。
 - **查阅参考：**[服务](https://reefinfra.ai/docs/reference/services/)（每个服务做什么，以及服务之间的消息）、[HTTP API](https://reefinfra.ai/docs/reference/http-api/)、[配置](https://reefinfra.ai/docs/reference/configuration/)和[术语表](https://reefinfra.ai/docs/reference/glossary/)。
 
 ## 🤝 社区与贡献

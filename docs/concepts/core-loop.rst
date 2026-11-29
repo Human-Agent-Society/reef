@@ -63,5 +63,5 @@ Reference
 ---------
 
 `Services <../reference/services.rst>`__, `Glossary <../reference/glossary.rst>`__,
-`HTTP API <../reference/http-api.rst>`__, and `Use or write a recipe <../developer-guide/write-a-recipe.rst>`__ for the
+`HTTP API <../reference/http-api.rst>`__, and `Write a recipe <../developer-guide/write-a-recipe.rst>`__ for the
 stages a recipe supplies.

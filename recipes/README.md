@@ -21,7 +21,7 @@ record-only starting stack and stays outside the catalog, and
 root [README](../README.md#-recipes-and-examples) and the
 [recipes guide](../docs/user-guide/recipes.rst) show the same catalog.
 To write a recipe, copy [minimal](minimal/), the smallest complete weight
-recipe, and read [Use or write a recipe](../docs/developer-guide/write-a-recipe.rst).
+recipe, and read [Write a recipe](../docs/developer-guide/write-a-recipe.rst).
 
 ## Open-ended discovery
 

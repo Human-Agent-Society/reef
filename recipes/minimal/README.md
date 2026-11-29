@@ -1,18 +1,19 @@
 # Minimal recipe
 
-The smallest complete weight recipe. Copy it to start a new recipe:
-[Use or write a recipe](../../docs/developer-guide/write-a-recipe.rst) explains it hook by hook.
+The smallest recipe that writes each part of a recipe once. Copy it to start a new recipe:
+[Write a recipe](../../docs/developer-guide/write-a-recipe.rst) explains it part by part.
 
 ## What it trains
 
-The served model's weights, with supervised fine-tuning on the agent runs that a client reports.
-A report references the last call of one run. The recipe trains each reply that the served model sent in that run,
-with cross-entropy (the built-in `sft` objective). The objective does not read the report's score.
+The served model's weights, with supervised fine-tuning on the agent runs that pass a check of the client.
+A client reports every run, with the last call of the run and the score of its check.
+Each run that scores at least `min-score` becomes one sample. Each job trains every reply of the served model in its
+runs, with cross-entropy (the built-in `sft` objective).
 
 ## When to use it
 
 - As the starting point of a new recipe.
-- To train on runs that passed a check of your own, such as a test suite. Report only those runs.
+- To train on the runs that pass a check of your own, such as a test suite (rejection-sampling fine-tuning).
 
 To train on target responses that you write, use [SFT](../../docs/user-guide/recipes/sft.rst).
 
@@ -35,17 +36,16 @@ export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
 reef serve -c recipes/minimal/examples/tinker/serve.yaml
 ```
 
-When `/healthz` answers, create a scenario, send requests and report the runs to train, as in the
+When `/healthz` answers, create a scenario, send requests and report each run with its score, as in the
 [README example](../../README.md#send-an-inference-request-and-report-feedback), with `MODEL_PATH=Qwen/Qwen3-8B`.
-After four reports, Reef trains one job. `GET /reef/scenarios/{scenario}/commits` lists the new version.
+After four runs with a score of 1, Reef trains one job. `GET /reef/scenarios/{scenario}/commits` lists the new version.
 
 ## Configuration
 
-- `pipeline.sample2job.config.job-samples`: the reported runs of one job (4 in the example).
+- `pipeline.record2sample.config.min-score`: the lowest score of a run that trains (1.0).
+- `pipeline.sample2job.config.job-samples`: the runs of one job (4 in the example).
 - `training.options`: the Tinker options, such as `batch-size` and `learning-rate`
   (see [Train with Tinker](../../docs/user-guide/tinker.rst)).
-
-The recipe has no settings of its own.
 
 ## Results
 
@@ -55,8 +55,8 @@ No measured results. The recipe is an example of the recipe contract.
 
 ```text
 minimal/
-  __init__.py            exports MinimalRecipe
-  recipe.py              MinimalRecipe: the built-in stages ReportSamples and DistillJobData, and the sft objective
+  __init__.py            exports MinimalRecipe, PassedRuns and RunReport
+  recipe.py              the report type RunReport, the stage PassedRuns, and MinimalRecipe with the sft objective
   examples/
     tinker/serve.yaml    a deployment on Tinker
 ```

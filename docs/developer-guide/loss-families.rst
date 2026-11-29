@@ -2,7 +2,7 @@ Write a loss family
 ===================
 
 A loss family computes the loss of each optimizer step on one training backend.
-A `training objective <write-a-recipe.rst#training-objective>`__ prepares the job's data and names the family in ``loss_family``.
+A `training objective <write-a-recipe.rst#part-3-the-objective>`__ prepares the job's data and names the family in ``loss_family``.
 
 What you implement
 ------------------
@@ -15,7 +15,7 @@ Slime family
 - **Called by:** the `training service <../reference/services.rst#training>`__: the training component runs the
   checks and the batch build, and the Megatron workers run the worker hooks.
 - **Selected by:** the objective's ``loss_family``: a name in the recipe's ``objectives``
-  (`Training objective <write-a-recipe.rst#training-objective>`__), a built-in name
+  (`Training objective <write-a-recipe.rst#part-3-the-objective>`__), a built-in name
   (``sft``, ``importance_sampling``, ``slime``), or a ``package.module:ClassName`` reference.
 - **Contract:** `algorithm.py <../../reef/train/slime_backend/algorithm.py>`__.
   A distillation family, such as SDFT, SDPO or OPD, subclasses ``DistillAlgorithm`` in

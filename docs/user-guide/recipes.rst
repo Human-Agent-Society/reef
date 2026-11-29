@@ -92,5 +92,5 @@ A deployment selects its recipe in the ``recipe`` section (`settings <../referen
   ``pipeline.record2sample.config.generator``.
 
 ``reef.recipe.sft:SFTRecipe`` ships in the wheel. The others are in ``recipes/`` of a checkout.
-`Use or write a recipe <../developer-guide/write-a-recipe.rst>`__ shows how to deploy one or write your own.
+To write your own, see `Write a recipe <../developer-guide/write-a-recipe.rst>`__.
 Do not share an artifact repository between recipes.

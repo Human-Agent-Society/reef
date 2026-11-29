@@ -661,7 +661,8 @@ class Dispatcher(
     def scenario_contract(self, scenario: str) -> dict[str, Any]:
         """What ``scenario`` accepts. ``parameters_schema`` is the JSON Schema of a training job's parameters, by the
         kind of its samples: only the kinds whose schema the training component declares
-        (``TrainingComponent.parameters_schema``)."""
+        (``TrainingComponent.parameters_schema``). ``report_schema`` is the JSON Schema of a report body
+        (``ReportBase.json_schema``) of the scenario's report type, or ``None`` when the recipe declares none."""
         with self.registry.lock_for(scenario):
             current = self.registry.require(scenario)
             pipeline = current.trainer.pipeline
@@ -675,6 +676,7 @@ class Dispatcher(
                 "status": dict(current.trainer.pipeline_status()),
                 "required_request_types": sorted(rt.value for rt in pipeline.required_request_types),
                 "parameters_schema": {kind: schema for kind, schema in schemas.items() if schema is not None},
+                "report_schema": None if current.report_type is None else current.report_type.json_schema(),
             }
 
     def activate(self, scenario: str, artifact_id: str, component: str | None = None) -> ComponentArtifact:
