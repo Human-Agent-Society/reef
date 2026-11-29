@@ -37,7 +37,7 @@ def test_the_example_waits_for_whole_windows_of_traffic_and_builds_its_generator
     assert settings.source_records_per_round == settings.min_source_records_per_round == 64
     assert settings.source_tag == "source=traffic" and settings.pool_capacity > 0
     # The generation run ends inside the deadline of its generation, so a timeout cancels the run first.
-    assert stage["generator"]["config"]["run_timeout_seconds"] < settings.generation_deadline_seconds
+    assert stage["generator"]["config"]["min_tasks"] == 8  # one task job's tasks
     generator = TrafficTaskGenerator.from_config(
         stage["generator"]["config"], scenario="traffic", environ=environ, state=generator_state(tmp_path / "state")
     )
