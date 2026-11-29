@@ -13,6 +13,7 @@ from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
 from reef.execution.executor.arguments import normalize_native_options
 from reef.storage.data.job_data import JobDataKind
 from reef.train.component import training_component_factory_for
+from reef.train.objectives import RecipeObjectives
 
 #: The ``inference.backend`` that runs no engine: no weights leave the trainer and no request is served.
 NO_INFERENCE_BACKEND = "none"
@@ -73,14 +74,20 @@ class TrainingDeployment(ABC):
 
     @abstractmethod
     def component_config(
-        self, settings: Mapping[str, Any], *, default_parameters: Mapping[JobDataKind, Mapping[str, Any]]
+        self,
+        settings: Mapping[str, Any],
+        *,
+        default_parameters: Mapping[JobDataKind, Mapping[str, Any]],
+        objectives: Mapping[str, RecipeObjectives],
     ) -> dict[str, Any]:
         """Describe the training component for ``build_training_component``, without constructing it.
 
         The config's ``type`` is the dotted reference of the component's ``TrainingComponentFactory``.
 
         ``default_parameters`` is the recipe's ``configured_parameters``, opaque to Reef: a backend that starts its
-        workers with one method reads its own parameters there. It is empty when no recipe is selected yet.
+        workers with one method reads its own parameters there. ``objectives`` is the recipe's
+        ``WeightTrainingRecipe.objectives``: a backend puts its own entry in the config, so that its component
+        resolves the recipe's objective names. Both are empty when no recipe is selected yet.
         """
 
     def http_environment(self, settings: Mapping[str, Any]) -> Mapping[str, str]:
@@ -123,13 +130,17 @@ class InProcessTrainingDeployment(TrainingDeployment):
         try:
             factory = training_component_factory_for(self.component_type)
             # Use the component's schema for both CLI and YAML options, without a model.
-            factory.parse_config(self.component_config(settings, default_parameters={}), os.environ)
+            factory.parse_config(self.component_config(settings, default_parameters={}, objectives={}), os.environ)
         except RuntimeConfigError as exc:
             raise DeployConfigError(str(exc)) from exc
         return ()
 
     def component_config(
-        self, settings: Mapping[str, Any], *, default_parameters: Mapping[JobDataKind, Mapping[str, Any]]
+        self,
+        settings: Mapping[str, Any],
+        *,
+        default_parameters: Mapping[JobDataKind, Mapping[str, Any]],
+        objectives: Mapping[str, RecipeObjectives],
     ) -> dict[str, Any]:
         options = {
             key.replace("-", "_"): value

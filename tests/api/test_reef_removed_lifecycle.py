@@ -211,10 +211,11 @@ def test_online_grpo_objective_and_recipe_are_removed() -> None:
     data recipe, with nothing in it addressing drift on a continually updated
     policy."""
     from reef.recipe.registry import recipe_class_for
+    from reef.train.objectives import NO_RECIPE_OBJECTIVES
     from reef.train.slime_backend.objectives import resolve_objective
 
     with pytest.raises(ValueError, match="unknown Slime objective"):
-        resolve_objective("online_grpo")
+        resolve_objective("online_grpo", NO_RECIPE_OBJECTIVES)
     assert recipe_class_for("online_grpo") is None
     assert recipe_class_for("online_rft") is None
 

@@ -10,8 +10,5 @@
 
 from recipes.sao.recipe import SAORecipe
 from recipes.sao.stages import SAOJobData, SAOSamples
-from reef.train.slime_backend.objectives import register_objective
-
-register_objective("sao", "recipes.sao.slime:SaoObjective")
 
 __all__ = ["SAOJobData", "SAORecipe", "SAOSamples"]

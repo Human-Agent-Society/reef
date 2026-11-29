@@ -10,11 +10,13 @@ What you implement
 Slime family
 ~~~~~~~~~~~~
 
-- **Hook:** a ``SlimeAlgorithm`` subclass, registered with ``@register_loss_family``, and its worker hooks,
-  registered with ``@worker_hook(channel)`` in ``objective.py``.
+- **Hook:** a ``SlimeAlgorithm`` subclass, and its worker hooks, registered with ``@worker_hook(channel)`` in
+  ``objective.py``.
 - **Called by:** the `training service <../reference/services.rst#training>`__: the training component runs the
   checks and the batch build, and the Megatron workers run the worker hooks.
-- **Selected by:** the objective's ``loss_family``. Importing the objective's module registers the family.
+- **Selected by:** the objective's ``loss_family``: a name in the recipe's ``objectives``
+  (`Training objective <write-a-recipe.rst#training-objective>`__), a built-in name
+  (``sft``, ``importance_sampling``, ``slime``), or a ``package.module:ClassName`` reference.
 - **Contract:** `algorithm.py <../../reef/train/slime_backend/algorithm.py>`__.
   A distillation family, such as SDFT, SDPO or OPD, subclasses ``DistillAlgorithm`` in
   `distill/algorithm.py <../../reef/train/slime_backend/distill/algorithm.py>`__.
@@ -22,9 +24,9 @@ Slime family
 Tinker family
 ~~~~~~~~~~~~~
 
-- **Hook:** a ``TinkerLoss`` subclass with ``loss_fn`` and ``inputs``, registered with Tinker's ``register_loss_family``.
+- **Hook:** a ``TinkerLoss`` subclass with ``loss_fn`` and ``inputs``.
 - **Called by:** the training service, for each optimizer step of a Tinker job.
-- **Selected by:** the objective's ``loss_family``.
+- **Selected by:** the objective's ``loss_family``, as on Slime. The built-in names are ``importance_sampling`` and ``sft``.
 - **Contract:** `losses.py <../../reef/train/tinker_backend/losses.py>`__.
 
 A minimal example
@@ -35,10 +37,8 @@ A minimal example
 .. code:: python
 
    from reef.train.slime_backend.algorithm import SlimeAlgorithm
-   from reef.train.slime_backend.loss_families import register_loss_family
 
 
-   @register_loss_family
    class MyAlgorithm(SlimeAlgorithm):
        loss_family = "my"
        loss_type = "custom_loss"
@@ -63,7 +63,7 @@ Rules
 -----
 
 - Keep ``slime/__init__.py`` free of torch imports; put torch code in ``objective.py``. Import public backend modules, not ``reef_adapters``.
-- Register the class, not an instance: a worker imports it by its reference.
+- Declare the class by its reference, and give it a constructor without arguments: a worker imports it.
 - The family and ``training.options.loss-type`` must agree, or the training service does not start:
   ``sft_loss`` for ``sft``; ``policy_loss`` for ``slime`` and ``sao``; ``custom_loss`` for ``importance_sampling``,
   ``tttd``, ``openclawrl``, ``sdft``, ``sdpo`` and ``opd``.

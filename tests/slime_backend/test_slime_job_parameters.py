@@ -63,7 +63,6 @@ def test_the_parameters_of_a_dataset_job_parse_into_their_typed_value() -> None:
     [
         ({"method": {"objective": "sft"}}, r"accept no parameters \['method'\]"),
         ({"rollout": HARBOR}, r"accept no parameters \['rollout'\]"),
-        ({"objective": "nothing"}, "unknown Slime objective"),
         ({"scheduling": {"unit": "sample"}}, "scheduling parameter must be an object"),
         ({"learning_rate_schedule": {**SCHEDULE, "unknown": 1}}, "unknown or missing fields"),
         ({"save_interval": 0}, "save_interval must be a positive int"),
@@ -131,7 +130,7 @@ def test_the_backend_reads_the_startup_loss_family_from_the_recipes_parameters(p
         "teacher_model_path": None,
         "teacher_timeout": None,
     }
-    config = SlimeDeployment().component_config(settings, default_parameters=parameters)
+    config = SlimeDeployment().component_config(settings, default_parameters=parameters, objectives={})
     assert config["loss_family"] == loss_family
 
 

@@ -78,6 +78,7 @@ from reef.train.component import build_training_component, training_backend_fact
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.manager import TrainingManager
+from reef.train.objectives import RecipeObjectives
 
 
 def _training_recipe_type(name: str) -> type[WeightTrainingRecipe] | None:
@@ -120,6 +121,7 @@ def connect_weight_objects(
     *,
     model_path: str,
     default_parameters: Mapping[JobDataKind, Mapping[str, Any]],
+    objectives: Mapping[str, RecipeObjectives],
     runs_training: bool,
 ) -> LiveObjects:
     """The runtime and the training objects of a weight-training deployment in one process.
@@ -128,11 +130,11 @@ def connect_weight_objects(
     (``training_backend_facts``), and the serving runtime, which comes from the deployment's ``inference``
     settings and the facts' ``artifact_format`` (``reef.api.serving``). With ``runs_training``, the
     process is a training service, and the result also holds the training component, built for the recipe's
-    ``default_parameters``. No other process builds it: control reads the facts and asks the training service
+    ``default_parameters`` and the ``objectives`` that it provides. No other process builds it: control reads the facts and asks the training service
     through the jobs queue (``reef.train.job_queue``).
     """
     backend = training_deployment_for(settings.training_backend)
-    config = backend.component_config(asdict(settings), default_parameters=default_parameters)
+    config = backend.component_config(asdict(settings), default_parameters=default_parameters, objectives=objectives)
     facts = training_backend_facts(config, model_path=model_path)
     component = build_training_component(config, model_path=model_path) if runs_training else None
     try:
@@ -183,6 +185,7 @@ def _training_recipe(
         settings,
         model_path=model_path,
         default_parameters=recipe_type.configured_parameters(resolved_recipe_data.get("job_parameters")),
+        objectives=recipe_type.objectives,
         runs_training=runs_training,
     )
     try:
@@ -231,6 +234,7 @@ def composed_training_recipe(
         settings,
         model_path=model_path,
         default_parameters=weight_type.configured_parameters(weight_config.get("job_parameters")),
+        objectives=weight_type.objectives,
         runs_training=runs_training,
     )
     config = {**config, "model": {**dict(config.get("model", {})), "path": model_path}}

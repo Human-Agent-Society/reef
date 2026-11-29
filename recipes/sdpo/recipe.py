@@ -11,6 +11,7 @@ from recipes.sdpo.stages import SDPOJobData, SDPOSamples
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.reports import ReportBase
 from reef.recipe.base import WeightTrainingRecipe
+from reef.train.objectives import RecipeObjectives
 from reef.train.pipeline import PipelineSpec
 
 
@@ -39,6 +40,11 @@ class SDPORecipe(WeightTrainingRecipe):
     """
 
     name: str = "sdpo"
+    objectives: ClassVar[Mapping[str, RecipeObjectives]] = {
+        "slime": RecipeObjectives(
+            {"sdpo": "recipes.sdpo.slime:SdpoObjective"}, {"sdpo": "recipes.sdpo.slime:SdpoAlgorithm"}
+        ),
+    }
     refused_sections: ClassVar[Mapping[str, str]] = {
         "optimization": (
             "SDPO objective options are backend-owned; configure the Slime implementation with training.options"

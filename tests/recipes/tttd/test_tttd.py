@@ -26,6 +26,9 @@ from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.types import TrajectorySample, trajectory_groups
 
+#: The objectives and loss families that the TTT-Discover recipe provides on Slime.
+TTTD = TTTDRecipe.objectives["slime"]
+
 
 class _ExperimentLogger:
     def __init__(self) -> None:
@@ -187,6 +190,8 @@ def test_tttd_backend_contract_owns_its_dynamic_function_paths() -> None:
 
     args = SimpleNamespace(
         loss_family="tttd",
+        # The driver stamps the family's reference, which a worker imports.
+        loss_family_ref=TTTD.loss_families["tttd"],
         compute_advantages_and_returns=True,
         kl_coef=0.1,
     )
@@ -212,7 +217,7 @@ def test_tttd_backend_contract_owns_its_dynamic_function_paths() -> None:
     ],
 )
 def test_tttd_backend_contract_rejects_objective_drift(overrides, message) -> None:
-    tttd = resolve_loss_family("tttd")
+    tttd = resolve_loss_family("tttd", TTTD)
     values = {
         "compute_advantages_and_returns": True,
         "kl_coef": 0.1,
@@ -227,7 +232,7 @@ def test_tttd_backend_contract_rejects_objective_drift(overrides, message) -> No
 def test_tttd_accepts_any_positive_kl_coef() -> None:
     # The paper's 0.1 is a default, not an invariant: any positive coefficient
     # keeps the reference-model group alive and scales the KL correction.
-    tttd = resolve_loss_family("tttd")
+    tttd = resolve_loss_family("tttd", TTTD)
     tttd.validate_specific_args(
         SimpleNamespace(compute_advantages_and_returns=True, kl_coef=0.2),
         "reef.recipe=tttd",
@@ -426,7 +431,7 @@ def test_tttd_keeps_one_group_when_all_rewards_are_constant() -> None:
             processor.push(_report(0, group, rollout, 1.0))
 
     batch = processor.build_job_data(6)
-    result = prepare_slime_job(batch, "tttd", {}, StepScheduling(), step_size=6)
+    result = prepare_slime_job(batch, "tttd", {}, StepScheduling(), step_size=6, objectives=TTTD)
 
     assert len(trajectory_groups(batch)) == 1
     assert result.payload is not None
@@ -606,7 +611,7 @@ def test_tttd_objective_flags_a_batch_of_constant_groups() -> None:
     def sample(record_id: str, reward: float) -> TrajectorySample:
         return policy_trajectory(record_id, (5, 1), (1,), (-0.1,), reward)
 
-    objective = resolve_objective("tttd")
+    objective = resolve_objective("tttd", TTTD)
     constant = JobData(
         "b",
         tuple(

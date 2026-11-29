@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.job_data import JobData, trajectories
+from reef.train.objectives import RecipeObjectives
 from reef.train.tinker_backend.config import ScoreCentering
 from reef.train.tinker_backend.loss_families import resolve_loss_family
 from reef.train.tinker_backend.losses import ScoreCenteredLoss, TinkerLoss, TokenRow
@@ -47,21 +48,22 @@ def prepare_tinker_job(
     batch_size: int,
     kl_coef: float,
     score_centering: ScoreCentering | None,
+    objectives: RecipeObjectives,
 ) -> TinkerSteps:
     """The optimizer steps of ``data`` under ``scheduling``, at most ``batch_size`` rollouts each.
 
     The job trains the objective that ``objective_reference`` names, with that objective's Tinker loss, which must
-    be registered in this process and accept ``kl_coef``. With ``score_centering``, a policy loss trains as ``ScoreCenteredLoss``, which
+    accept ``kl_coef``. Both resolve through ``objectives``, the recipe's declaration, first. With ``score_centering``, a policy loss trains as ``ScoreCenteredLoss``, which
     only ``importance_sampling`` may; a loss without advantages, such as ``sft``, trains as it is. The
     record-to-sample stage already dropped stale samples. ``ValueError``: the loss refuses ``kl_coef``, score
     centering meets another policy loss, the objective gives no advantage for each trajectory of a policy loss,
     or a row is not trainable.
     """
-    objective = resolve_objective(objective_reference)
+    objective = resolve_objective(objective_reference, objectives)
     signal = objective.prepare(data, state)
     if signal.action == "skip":
         return TinkerSteps(None, (), signal.next_algorithm_state, signal.metrics)
-    loss = resolve_loss_family(objective.loss_family)
+    loss = resolve_loss_family(objective.loss_family, objectives)
     if score_centering is not None and loss.uses_advantages:
         if objective.loss_family != "importance_sampling":
             raise ValueError(

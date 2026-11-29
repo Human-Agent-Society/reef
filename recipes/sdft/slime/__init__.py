@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.train.slime_backend.distill import DistillAlgorithm, DistillAlgorithmSettings
-from reef.train.slime_backend.loss_families import register_loss_family
 from reef.train.slime_backend.objectives import SlimeObjective
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
@@ -39,7 +38,6 @@ class SdftSettings(DistillAlgorithmSettings):
     skip_response_tokens: int = 0
 
 
-@register_loss_family
 class SdftAlgorithm(DistillAlgorithm):
     """The self-teacher family: a per-token divergence to the demonstration-conditioned model.
 

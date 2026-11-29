@@ -215,7 +215,7 @@ def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_opt
 
 
 def stamp_loss_family_reference(args: SlimeArguments, reference: str) -> None:
-    """Carry a dotted family reference to the workers, which start without the driver's registrations."""
+    """Carry a dotted family reference to the workers, which start without the recipe's declaration."""
     dotted = reference if ":" in reference else loss_family_reference(reference)
     if dotted is not None:
         args.loss_family_ref = dotted

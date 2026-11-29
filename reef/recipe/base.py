@@ -21,6 +21,7 @@ from reef.core.reports import ReportBase
 from reef.evaluation.activation import build_activation_rule
 from reef.recipe.config_fields import config_field
 from reef.recipe.errors import RecipeConfigError
+from reef.train.objectives import RecipeObjectives
 from reef.train.pipeline import PipelineSettings, PipelineSpec
 
 
@@ -208,13 +209,27 @@ class WeightTrainingRecipe(Recipe):
     """Whether every job of the recipe is a task job. The deployment's training component must then take the
     recipe's task parameters (``reef.control.scenario.live_objects.check_recipe_objects``)."""
 
+    objectives: ClassVar[Mapping[str, RecipeObjectives]] = {}
+    """The objectives and loss families that the recipe provides, by backend: ``slime`` for the Slime backend, and
+    ``tinker`` for the Tinker and Spindle backends. The service passes the selected backend's value to its training
+    component, which resolves a job's ``objective`` through it before its built-in objectives. A recipe that names
+    only built-in objectives, or ``package.module:Objective`` references, declares none."""
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if not isinstance(cls.objectives, Mapping) or not all(
+            isinstance(backend, str) and isinstance(provided, RecipeObjectives)
+            for backend, provided in cls.objectives.items()
+        ):
+            raise TypeError(f"{cls.__name__}.objectives must map a backend name to its RecipeObjectives")
+
     @classmethod
     def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
         """The recipe's own parameters of a training job, by the kind of the job's samples; empty by default.
 
         Each value belongs to the training component, and Reef passes it unread. A recipe normally names its method
-        here, as the ``objective`` that the backends register. A kind can have its own method, and the training
-        component switches the objective from one job to the next.
+        here, as the ``objective`` that it provides (:attr:`objectives`) or a built-in one. A kind can have its own
+        method, and the training component switches the objective from one job to the next.
         """
         return {}
 

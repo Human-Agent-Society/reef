@@ -65,6 +65,7 @@ from reef.train.learning_rate import (
     resolve_learning_rate_schedule_state,
 )
 from reef.train.local_jobs import LocalJobComponent, saved_checkpoints
+from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
 from reef.train.slime_backend.checkpoints import (
     START_STATE,
@@ -86,7 +87,7 @@ from reef.train.slime_backend.harbor_rollouts import (
     read_task_rollout_results,
     task_job_metrics,
 )
-from reef.train.slime_backend.loss_families import UnknownLossFamilyError, resolve_loss_family
+from reef.train.slime_backend.loss_families import UnknownLossFamilyError, loss_family_reference, resolve_loss_family
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
@@ -165,7 +166,9 @@ class SlimeJobs(LocalJobComponent):
     """The jobs of one Slime save root: their directories, the starts they continue from, and the snapshots.
 
     ``args`` are Slime's parsed arguments of the deployment, ``lora`` whether
-    the actor trains a LoRA adapter. Beside the checkpoint roots, ``reef-jobs/``
+    the actor trains a LoRA adapter, and ``objectives`` the objectives and loss
+    families that the recipe provides on Slime, through which a job's
+    ``objective`` resolves first (``resolve_objective``). Beside the checkpoint roots, ``reef-jobs/``
     holds the jobs (see ``LocalJobComponent``) and ``reef-starts/rollout_<id>/``
     the start of each saved rollout: its ``start.json`` and, with LoRA, the
     published snapshot in ``release/adapter/``; ``reef-starts/base/`` is the
@@ -178,9 +181,10 @@ class SlimeJobs(LocalJobComponent):
     The name is ``SLIME_COMPONENT``, as the facts' is; a driver reads it before it reads any LoRA argument.
     """
 
-    def __init__(self, args: SlimeArguments, *, lora: bool) -> None:
+    def __init__(self, args: SlimeArguments, *, lora: bool, objectives: RecipeObjectives) -> None:
         self.args = args
         self.lora = lora
+        self.objectives = objectives
         root = self.root_of(args)
         self.root = root
         self.starts_root = root / "reef-starts"
@@ -244,13 +248,20 @@ class SlimeJobs(LocalJobComponent):
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
         return self.facts.parameters_schema(kind)
 
+    def job_parameters(self, parameters: Mapping[str, Any]) -> SlimeJobParameters:
+        """``parameters`` as a value. ``ValueError``: a parameter is unknown or malformed, the objective does not
+        resolve (``resolve_objective``), or the objective refuses the scheduling."""
+        job_parameters = SlimeJobParameters.from_parameters(parameters)
+        resolve_objective(job_parameters.objective, self.objectives).validate_scheduling(job_parameters.scheduling)
+        return job_parameters
+
     def check_job(self, job: TrainingJob) -> None:
         if Path(job.start).parent != self.starts_root:
             raise ValueError(
                 f"the start {job.start} is not in {self.starts_root}: the workers train only from the checkpoints "
                 "of their own save root"
             )
-        parameters = SlimeJobParameters.from_parameters(job.parameters)
+        parameters = self.job_parameters(job.parameters)
         dataset_family = self.args.loss_family == SLIME_NATIVE_FAMILY
         if parameters.dataset is not None:
             if not dataset_family:
@@ -267,9 +278,9 @@ class SlimeJobs(LocalJobComponent):
                 raise ValueError("the tasks of one job need distinct names: each name groups its task's samples")
         elif parameters.harbor is not None:
             raise ValueError("the harbor parameter applies only to a job of tasks")
-        loss_family = resolve_objective(parameters.objective).loss_family
+        loss_family = resolve_objective(parameters.objective, self.objectives).loss_family
         try:
-            resolve_loss_family(loss_family)
+            resolve_loss_family(loss_family, self.objectives)
         except UnknownLossFamilyError as exc:
             raise ValueError(f"Slime has no loss family {loss_family!r} for the job's objective: {exc}") from exc
         self.check_start(job, parameters)
@@ -281,10 +292,10 @@ class SlimeJobs(LocalJobComponent):
         Slime's options must leave that loop's generate step and data source to the job (``check_task_job_options``).
         ``ValueError``: the parameters or the options do not allow it.
         """
-        job_parameters = SlimeJobParameters.from_parameters(parameters)
+        job_parameters = self.job_parameters(parameters)
         if job_parameters.harbor is None:
             raise ValueError("a task job needs the harbor parameter as an object")
-        family = resolve_objective(job_parameters.objective).loss_family
+        family = resolve_objective(job_parameters.objective, self.objectives).loss_family
         if family != SLIME_NATIVE_FAMILY:
             raise ValueError(
                 f"a task job's objective needs the {SLIME_NATIVE_FAMILY!r} loss family, not {family!r}; "
@@ -340,6 +351,7 @@ class SlimeJobRunner(SlimeJobs):
         lora: bool,
         loss_family: str,
         loss_family_config: object | None = None,
+        objectives: RecipeObjectives = NO_RECIPE_OBJECTIVES,
         score_centering: ScoreCenteringSettings | None = None,
         train_timeout_s: float = DEFAULT_TRAIN_TIMEOUT_S,
         resources: SlimeDeploymentResources | None = None,
@@ -359,7 +371,7 @@ class SlimeJobRunner(SlimeJobs):
         self.resources = resources
         self.critic_steps_per_actor = args.critic_steps_per_actor
         self.critic_only_steps = args.num_critic_only_steps
-        algorithm = resolve_loss_family(loss_family).bind(
+        algorithm = resolve_loss_family(loss_family, objectives).bind(
             loss_family_config,
             critic_steps_per_actor=self.critic_steps_per_actor,
             critic_only_steps=self.critic_only_steps,
@@ -375,7 +387,7 @@ class SlimeJobRunner(SlimeJobs):
         # The workers loaded the checkpoint of the rollout before the next one, or the startup weights. A job
         # that a restart stopped after Megatron saved that rollout writes that rollout's start when it resumes.
         self.loaded_rollout_id: int | None = self.next_rollout_id - 1 if self.next_rollout_id > 0 else None
-        super().__init__(args, lora=lora)
+        super().__init__(args, lora=lora, objectives=objectives)
         # A job that continues an earlier rollout saves after the latest one, which Megatron's tracker names, so no
         # two rollouts share an ID.
         latest = latest_megatron_iteration(storage.megatron_root)
@@ -443,7 +455,7 @@ class SlimeJobRunner(SlimeJobs):
     # -- One job
 
     def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
-        parameters = SlimeJobParameters.from_parameters(job.parameters)
+        parameters = self.job_parameters(job.parameters)
         if parameters.dataset is not None:
             return self.run_dataset(job, directory, parameters.dataset, parameters.save_interval)
         if parameters.harbor is not None:
@@ -473,6 +485,7 @@ class SlimeJobRunner(SlimeJobs):
             start_state,
             parameters.scheduling,
             step_size=self.args.global_batch_size,
+            objectives=self.objectives,
             sampler_topk=self.score_centering is not None,
         )
         next_state = dict(prepared.next_algorithm_state)
@@ -513,7 +526,7 @@ class SlimeJobRunner(SlimeJobs):
                 # A restart stopped the job after Megatron saved this rollout, which the workers loaded again.
                 # The job records that checkpoint instead of training the same data a second time.
                 rollout = replace(rollout, rollout_id=started["rollout_id"])
-                rewards = to_slime_rollout_data(dict(training[1]))["rewards"]
+                rewards = to_slime_rollout_data(dict(training[1]), self.objectives)["rewards"]
                 self.storage.complete(job.job_id, rollout.rollout_id, reward=math.fsum(rewards) / len(rewards))
                 self.record_rollout(directory, rollout, next_schedule, {})
                 metrics.update(rollout_id=rollout.rollout_id, resumed=1)
@@ -541,7 +554,7 @@ class SlimeJobRunner(SlimeJobs):
         trained, else ``rollout.schedule_state``.
         """
         algorithm, payload = training
-        rollout_data = to_slime_rollout_data(dict(payload))
+        rollout_data = to_slime_rollout_data(dict(payload), self.objectives)
         if self.score_centering is not None:
             # Torch, like the tensorization that follows; loaded only when the term is on.
             from reef.train.slime_backend.score_centering.heads import attach_sampler_heads
@@ -747,7 +760,7 @@ class SlimeJobRunner(SlimeJobs):
         the batch processor; a family that declares one of them with another
         dtype is refused.
         """
-        spec = resolve_loss_family(loss_family)
+        spec = resolve_loss_family(loss_family, self.objectives)
         algorithm = self.algorithms_by_loss_family.get(spec.loss_family)
         if algorithm is not None:
             return algorithm
@@ -761,7 +774,10 @@ class SlimeJobRunner(SlimeJobs):
         # Imported here: the argument module reaches the Megatron LoRA stack (test_dependency_boundaries).
         from reef.train.slime_backend.reef_adapters.slime_arguments import loss_family_job_args
 
-        job_args = loss_family_job_args(self.args, spec)
+        reference = loss_family_reference(spec.loss_family, self.objectives)
+        if reference is None:
+            raise RuntimeError(f"loss family {loss_family!r} has no reference that the workers can import")
+        job_args = loss_family_job_args(self.args, spec, reference)
         try:
             # The batch processor partitions and tensorizes the keys a job's data carries.
             self.batch_processor.register_keys(
@@ -808,6 +824,8 @@ class SlimeSettings:
     ``arguments`` are the native Slime arguments, with Reef's retention
     options. ``loss_family`` is the startup loss family, by name or
     dotted reference. ``recipe`` names the recipe in error messages.
+    ``objectives`` are the objectives and loss families that the recipe
+    provides on Slime.
     ``execution`` holds the deployment's ``execution`` and ``executors``
     sections, which select the training workers' executor. ``ray_address``
     and ``namespace`` name the Ray cluster the workers run on.
@@ -824,8 +842,11 @@ class SlimeSettings:
     ray_address: str
     namespace: str
     train_timeout_s: float = DEFAULT_TRAIN_TIMEOUT_S
+    objectives: RecipeObjectives = NO_RECIPE_OBJECTIVES
 
     def __post_init__(self) -> None:
+        if not isinstance(self.objectives, RecipeObjectives):
+            raise ValueError("SlimeSettings.objectives must be RecipeObjectives")
         for name, value in (
             ("loss_family", self.loss_family),
             ("recipe", self.recipe),
@@ -878,7 +899,7 @@ class SlimeTrainingComponent(SlimeJobs):
                 f"Slime's options as written state {written}, but Slime parsed {parsed}: write --hf-checkpoint and "
                 "the --megatron-lora-* options with their full names"
             )
-        super().__init__(args, lora=lora)
+        super().__init__(args, lora=lora, objectives=settings.objectives)
 
     def check_start(self, job: TrainingJob, parameters: SlimeJobParameters) -> None:
         """A job's driver loads the checkpoint that the job continues: any rollout whose Megatron checkpoint
@@ -957,11 +978,22 @@ def stop_driver(driver: subprocess.Popen[bytes]) -> None:
 def settings_to_json(settings: SlimeSettings) -> dict[str, Any]:
     """``settings`` as a JSON object, which ``settings_from_json`` reads back."""
     value = asdict(settings)
-    return {**value, "arguments": list(settings.arguments), "execution": dict(settings.execution)}
+    return {
+        **value,
+        "arguments": list(settings.arguments),
+        "execution": dict(settings.execution),
+        "objectives": settings.objectives.to_json(),
+    }
 
 
 def settings_from_json(value: Mapping[str, Any]) -> SlimeSettings:
-    return SlimeSettings(**{**value, "arguments": tuple(value["arguments"])})
+    return SlimeSettings(
+        **{
+            **value,
+            "arguments": tuple(value["arguments"]),
+            "objectives": RecipeObjectives.from_json(value["objectives"]),
+        }
+    )
 
 
 def continued_rollout_id(job: TrainingJob, directory: Path, megatron_root: Path) -> int | None:
@@ -1037,6 +1069,7 @@ def start_slime_runner(
             lora=megatron_lora_enabled(args),
             loss_family=settings.loss_family,
             loss_family_config=loss_family_config,
+            objectives=settings.objectives,
             score_centering=settings_from_args(args),
             train_timeout_s=settings.train_timeout_s,
             resources=resources,

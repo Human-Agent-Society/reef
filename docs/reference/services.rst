@@ -113,7 +113,7 @@ Runs training jobs and the checks before them on the training backend, and saves
   - task files: the tasks of task jobs
   - artifact repository: reads the start snapshot and writes checkpoint files
 
-- **What a recipe adds:** The job parameters (``WeightTrainingRecipe.default_parameters``) with the objective and loss family that they name, or, for harness evolution, the method (``Method``), the task scorer and the task collector.
+- **What a recipe adds:** The job parameters (``WeightTrainingRecipe.default_parameters``) and the objectives and loss families that the recipe provides (``WeightTrainingRecipe.objectives``), or, for harness evolution, the method (``Method``), the task scorer and the task collector.
 - **Control lease:** No control lease.
 - **Scaling:** ``training.max-jobs`` jobs at once for each training component in each process. When a worker stops, the next one continues the job from its checkpoints.
 
