@@ -1,16 +1,17 @@
 Choose where a deployment stores its data
 =========================================
 
-Use local stores on one host and shared stores across hosts. Keep them persistent
-before training. Changing a backend does not migrate existing data.
-See `storage settings <../reference/configuration-settings.rst#storage>`__ for
-all paths and plugin options.
+Choose the stores before the first training job: changing a backend later does not move existing data. Keep the
+SQLite defaults on one host; use PostgreSQL and shared stores across hosts. The
+`storage settings <../reference/configuration-settings.rst#storage>`__ give every key, path and default.
 
-Choose the storage backend
---------------------------
+Before you start
+----------------
 
-SQLite is the default. It stores scenario state under ``storage.agent-record-dir``
-and supports services sharing files on one host. For several hosts, use PostgreSQL:
+Stop every Reef process before you change a backend, back up or upgrade.
+
+Use PostgreSQL for several hosts
+--------------------------------
 
 .. code:: bash
 
@@ -23,21 +24,14 @@ and supports services sharing files on one host. For several hosts, use PostgreS
      record-database-url: ${REEF_RECORD_DATABASE_URL}
      record-database-schema: reef_records
 
-Use PostgreSQL 14+ and a role that can create schemas and tables.
-Coordination uses ``<record schema>_coordination``. A custom record backend must
-explicitly select a SQLite or PostgreSQL coordination backend.
+The role must create schemas and tables. To check it, start Reef: it creates the schemas
+``reef_records``, ``reef_records_coordination`` and ``reef_data``.
 
-Choose the data store
----------------------
+Isolate the data store
+----------------------
 
-The data store holds records, trajectories, tasks and metadata. By default:
-
-- SQLite uses ``<agent-record-dir>/data/data-store.sqlite3``.
-- PostgreSQL uses schema ``reef_data`` in the record database.
-- Custom record backends use SQLite for data.
-
-Different record schemas still share ``reef_data``. To isolate deployments,
-configure ``storage.data-store`` with another database or schema:
+The data store holds the data items (records, trajectories, tasks, artifacts). Deployments with different record
+schemas still share ``reef_data``. To isolate one:
 
 .. code:: yaml
 
@@ -48,15 +42,12 @@ configure ``storage.data-store`` with another database or schema:
          database_url: ${REEF_DATA_DATABASE_URL}
          schema: reef_data_acme
 
-All services must also reach task and segment files. Defaults are
-``storage.task-file-dir`` and, when enabled, ``<agent-record-dir>/segments``.
-Use shared-store plugins across hosts. Keep segment storage configured after
-migration; disabling it makes migrated content unreadable.
+Every service must also reach the task files and either the segment files or ``<agent-record-dir>/job-directories``;
+across hosts, use shared-store plugins. Once content is in segments, keep ``storage.segment-backend`` set, or Reef
+cannot read it. To check it, read an uploaded item through a service on another host.
 
-Choose the artifact backend
----------------------------
-
-The default ``git_lfs`` backend needs Git LFS. For a private Hugging Face repository:
+Store artifacts on Hugging Face
+-------------------------------
 
 .. code:: yaml
 
@@ -68,41 +59,38 @@ The default ``git_lfs`` backend needs Git LFS. For a private Hugging Face reposi
          refs: branches-and-tags
          token_env: HF_TOKEN
 
-Supply a write token through ``HF_TOKEN``. Existing repositories cannot change
-ref layouts. Shared local repositories need filesystem locks across all writers;
-Reef uses ``flock`` and cannot detect unsafe mounts.
+The default ``git_lfs`` backend needs Git LFS. ``HF_TOKEN`` must be able to write; an existing repository keeps its
+ref layout. Writers that share a local repository need a filesystem where ``flock`` works; Reef cannot detect one
+where it does not. To check it, start Reef: startup fails when ``HF_TOKEN`` is empty.
 
 Record retention
 ----------------
 
-``storage.agent-record-retention-max-bytes`` limits record bodies across all owners
-and scenarios in a data store. It is not a disk quota: indexes and delayed
-cleanup need extra space. SQLite reuses pages without shrinking the file.
-
-Evictions appear in the ``pipeline`` object of the status. Reef skips pending reports whose referenced
-records were removed and logs a warning. Keep separate backups for longer retention.
+``storage.agent-record-retention-max-bytes`` caps record bodies, not disk use: indexes and delayed cleanup take more,
+and SQLite does not shrink its file. Reef skips a pending report whose records were removed and logs a warning; keep
+backups for longer retention. To check it, the ``pipeline`` object of ``/reef/status`` counts evicted records.
 
 Back up a deployment
 --------------------
 
-Stop all writers before taking a consistent backup. Include:
+With all writers stopped, copy:
 
-- Scenario, data and coordination databases, including custom schemas.
-- The artifact repository and Git LFS objects, or plugin storage.
-- Task and segment files.
-- Training checkpoints, backend ``state-dir`` and harness ``evolution.state_dir``.
+- the scenario, data and coordination databases, custom schemas included;
+- the artifact repository with its Git LFS objects, or the plugin's storage;
+- the task files, segment files and job directories;
+- the training checkpoints, the backend ``state-dir`` and the harness ``evolution.state_dir``.
 
-Artifact working copies and caches are replaceable; repository storage is not.
-Tinker artifacts also require their remote checkpoints and originating service.
+Working copies and caches can be rebuilt. Tinker artifacts also need their remote checkpoints and service.
 
 Upgrade from a Reef that wrote older formats
 --------------------------------------------
 
-Stop every process and back up all stores before upgrading.
-The data store upgrades transactionally; older processes then refuse it.
-A newer-than-supported schema fails without changes.
+Back up first. The data store upgrades in one transaction, and older Reef versions then refuse it. A data store or
+PostgreSQL record schema newer than this version fails without changes. This version reads only ``reef-commit/9`` and
+``reef-scenario/8`` commits and scenario metadata, with no migration: for older formats, use a new deployment directory
+or schema and create the scenarios again. Reef leaves the old data. To check it, read ``/reef/status``.
 
-Commits and scenario metadata have no migration. This version reads
-``reef-commit/9`` and ``reef-scenario/8`` only. Unsupported record or coordination
-schemas also fail. Use a new deployment directory/schema for unsupported formats,
-then recreate scenarios. Reef keeps the old data.
+Related
+-------
+
+`Operate a deployment <operate.rst>`__ and `Run the services in separate processes <split-services.rst>`__.

@@ -1,14 +1,16 @@
 Train with Tinker
 =================
 
-Train LoRA adapters from a CPU host. Tinker trains and samples remotely;
-Reef keeps records, feedback and artifacts. No local GPU stack is required.
+Use Tinker to train LoRA adapters from a CPU host: Tinker trains and samples remotely; Reef keeps records, feedback
+and artifacts. Spindle, a Tinker-compatible service, trains all parameters.
 
-Install and run
----------------
+Before you start
+----------------
 
-Use Python 3.12+, Git LFS and a Tinker account with model access.
-From the checkout in an activated environment:
+You need a Reef checkout (Python 3.12+, Git LFS) and a Tinker API key with access to the model.
+
+Run the smoke test
+------------------
 
 .. code:: bash
 
@@ -17,63 +19,42 @@ From the checkout in an activated environment:
    export REEF_TOKEN=reef-local
    export REEF_TINKER_STATE_DIR="$PWD/work/tinker-smoke"
    reef serve -c tutorials/tinker/serve.yaml
-
-After ``/healthz`` is ready, run in another terminal with the same environment:
-
-.. code:: bash
-
+   # when /healthz answers, in another terminal with the same environment:
    python tutorials/tinker/smoke.py
 
-This paid check generates four responses and trains one step with synthetic rewards.
-Run it once per fresh state directory. It checks integration, not learning quality.
-See the `example <../../tutorials/tinker/README.md>`__ for the complete setup.
+The paid test trains one step on synthetic rewards; run it once per new state directory. It prints
+``Committed one Tinker update`` on success. See the `example <../../tutorials/tinker/README.md>`__.
 
-For another deployment, set ``training.backend: tinker`` and a supported model.
-Keep ``training.options.state-dir`` persistent and exclusive to one runtime.
-Default trainer serving supports one training scenario; engine serving supports
-several adapters on one base model.
+Configure a deployment
+----------------------
 
-What the backend supports
--------------------------
+Set ``training.backend: tinker``, a Tinker model, and a persistent ``training.options.state-dir`` for this deployment
+alone (`training settings <../reference/configuration-settings.rst#training>`__). Tinker then serves one training
+scenario; to serve more, `serve on SGLang <#serve-on-sglang>`__.
 
-Use ``/v1/chat/completions`` with text messages. Tools, multimodal messages,
-Anthropic routes, multiple outputs and unknown options are rejected.
-Streaming buffers the full reply, then emits its reasoning and answer as SSE;
-it provides no token-by-token latency.
+- The Tinker sampler takes text messages on ``/v1/chat/completions`` only. Tools, multimodal content, other routes,
+  several outputs and unknown options return 400.
+- A stream arrives as one SSE reply when the answer is complete.
+- With no token limit, the answer can fill the context window (1024 tokens when the service states none). A prompt that
+  fills the window returns 400 ``context_length_exceeded``.
+- Use one chat template for training and serving: a sample that does not render or fit does not train.
+- Tinker trains ``sft`` and `TTT-Discover <recipes/tttd.rst>`__. SAO, SDFT, SDPO, OPD and OpenClaw-RL need Slime.
 
-Without a token limit, generation uses the remaining context window, or 1024
-tokens when the service states no window. A full prompt returns 400
-``context_length_exceeded``. Match training and serving chat templates;
-unrenderable or over-context samples do not train.
+To check it, ``GET /reef/scenarios/{scenario}/artifacts`` lists a new artifact after a job.
 
-Supported objectives are ``importance_sampling``, ``sft`` and
-`TTTD <recipes/tttd.rst>`__. Set ``kl-coef: 0`` for the first two.
-SAO and OpenClaw-RL are unsupported. See `training settings
-<../reference/configuration-settings.rst#training>`__ for batch size, learning rate
-and service selection.
+Jobs, checkpoints and recovery
+------------------------------
 
-``training.timeout-s`` bounds SDK calls; ``inference.timeout-s`` bounds sampling.
-A timeout does not cancel an accepted remote update.
+A new scenario serves the base model. A job restores weights and optimizer state, saves at its end, and saves every
+``recipe.config.job_parameters.save_interval`` optimizer steps when set. The next job, and a restart, continue from
+the last save, served or not (`train-from <operate.rst#train-from-an-artifact>`__ changes this).
 
-Jobs, checkpoints, and recovery
--------------------------------
+An artifact references a remote checkpoint: keep the account, project, service and checkpoints. Reef never deletes
+them and rejects checkpoints of another service. An API call with an unknown result can cost credits or leave a
+checkpoint that no artifact names.
 
-New scenarios serve the base model. Jobs restore weights and optimizer state,
-save at job end, and optionally save every ``recipe.config.job_parameters.save_interval``
-optimizer steps. The next job uses the last checkpoint regardless of activation.
-
-Artifacts contain remote checkpoint references, not weights. Keep the originating
-account, project, service and checkpoints available. Local retention does not delete
-remote checkpoints. Cross-service checkpoints are rejected.
-
-Restart resumes from the last save. Uncertain API results can consume credits or
-leave unreferenced checkpoints. See `train-from <operate.rst#train-from-an-artifact>`__
-to change a training start.
-
-Serve on inference engines
---------------------------
-
-Hosted Tinker adapters can serve on SGLang:
+Serve on SGLang
+---------------
 
 .. code:: yaml
 
@@ -88,43 +69,25 @@ Hosted Tinker adapters can serve on SGLang:
        state-dir: /var/lib/reef/tinker
        lora-rank: 32
 
-Engine settings select engine serving. ``training.colocate`` is rejected.
-Set adapter slots at least as high as the scenario count; one extra slot allows
-updates beside served adapters. Match the base model, tokenizer and chat template.
-SGLang must support ``lm_head`` adapters.
-
-Reef downloads checkpoints and converts them to PEFT. Spindle LoRA checkpoints
-cannot use this path because Spindle has no checkpoint archive API.
-This topology has stub-engine tests only; no real SGLang run has validated it.
+Reef converts each checkpoint to a PEFT adapter. Give one adapter slot per scenario, plus one for an update. Match the
+base model, tokenizer and chat template; SGLang must support ``lm_head`` adapters. Spindle checkpoints cannot serve this
+way, and only stub-engine tests cover this setup. To check it, poll ``inference/status`` until ``state`` is ``ready``.
 
 Serve from a remote GPU host
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-On a GPU host with Reef and SGLang installed:
+On a GPU host with Reef and SGLang, run ``python -m reef.inference.remote --port 8000`` with
+``REEF_REMOTE_CONTROL_TOKEN`` and ``REEF_REMOTE_INFERENCE_TOKEN`` set to two different values. Set the same variables on the Reef host, and
+``inference.remote.url`` (prefer HTTPS). The control token can start model code and replace weights. One runtime
+controls the component, and stopping it stops the engines. Reef checks the component every 30 seconds and reloads
+adapters after a restart.
 
-.. code:: bash
+Train all parameters on Spindle
+-------------------------------
 
-   export REEF_REMOTE_CONTROL_TOKEN=...
-   export REEF_REMOTE_INFERENCE_TOKEN=...
-   python -m reef.inference.remote --port 8000
-
-Use different tokens. Supply the same variables on the Reef host and set
-``inference.remote.url: https://gpu-host.example.com`` in the engine configuration.
-Use HTTPS. Protect the control token like a host login: it can start model code
-and replace weights.
-
-The component accepts one controlling runtime. Stopping that runtime stops its
-engines. After a component restart, Reef detects it within 30 seconds and reloads
-adapters. See `remote settings <../reference/configuration-settings.rst#inference>`__.
-
-Train all the parameters on Spindle
------------------------------------
-
-Deploy a `Spindle <https://github.com/modal-projects/spindle>`__ full-parameter
-engine with the exact base repository and 40-digit commit SHA. Install
-``reef-infra[modal]`` and supply Modal credentials, a Spindle API key through
-``TINKER_API_KEY``, and ``HF_TOKEN`` with base-model read access.
-Spindle's ``huggingface-secret`` must also permit writes to the release repository.
+Deploy a `Spindle <https://github.com/modal-projects/spindle>`__ full-parameter engine for the exact base revision,
+install ``reef-infra[modal]``, and supply Modal credentials, the Spindle key in ``TINKER_API_KEY`` and an
+``HF_TOKEN`` that reads the base:
 
 .. code:: yaml
 
@@ -140,16 +103,12 @@ Spindle's ``huggingface-secret`` must also permit writes to the release reposito
        modal-environment: spindle
        learning-rate: 1.0e-6
 
-Each checkpoint exports weights, tokenizer and templates to a new release commit.
-Default serving uses Spindle; Reef's engines can load that revision.
-Imports must match the base or contain a full-parameter manifest from the same
-service. Other weights return 400. Use a separate engine and scenario per base.
+Each checkpoint exports weights, tokenizer and templates to a new release commit. Spindle serves it by default, and
+Reef's engines can load it. An import must match the base or hold a full-parameter manifest of the same service; other
+weights return 400. Use one engine and scenario per base. Each job pays for GPU startup and export. The `training settings
+<../reference/configuration-settings.rst#training>`__ describe each key, ``score-centering`` included.
 
-Budget for GPU startup and export on every job. One live 4B smoke run validated
-integration; it measured no learning quality.
+Related
+-------
 
-Optional ``training.options.score-centering: true`` requires importance-sampling
-task jobs and Spindle support for centered ``cispo`` and ``topk_sample_logprobs``.
-Use temperature 1 without ``top_p`` or ``top_k``. Recorded samples and nonzero
-``kl-coef`` are rejected; SFT is unchanged. See `score-centering settings
-<../reference/configuration-settings.rst#training>`__.
+`Train model weights from agent feedback <evolve-your-model.rst>`__, for Slime on your own GPUs.
