@@ -1059,7 +1059,7 @@ def test_the_job_of_a_request_that_was_cancelled_meanwhile_is_cancelled_when_it_
 
     def request_job(job_id: str, request_id: str) -> TrainingJob:
         request = TrainingRequest("prefer tests", "session-1", "artifact-1", id=request_id)
-        requests.file(request_id, request.to_dict())
+        requests.file(request)
         data = JobData(f"s:request:{request_id}", (sample,), request=request)
         return TrainingJob(job_id, "steps", "steps:base", job_data_ref(data), {}, scenario="s", request_id=request_id)
 

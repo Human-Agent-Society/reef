@@ -108,7 +108,7 @@ from reef.train.component import (
     TrainingComponent,
     TrainingJob,
 )
-from reef.train.training_requests import REQUEST_FAILURE_KEY, TRAINING_REQUESTS_QUEUE
+from reef.train.training_requests import TRAINING_REQUESTS_QUEUE, request_failure, request_of
 
 logger = logging.getLogger(__name__)
 
@@ -678,14 +678,14 @@ class JobQueueComponent(TrainingComponent):
         request: dict[str, JsonValue] | None = None
         if job.request_id is not None:
             held = self.queue.read(TRAINING_REQUESTS_QUEUE, job.request_id)
-            given = {} if held is None else held.payload
-            text, parameters = given.get("text", ""), given.get("parameters", {})
+            filed = None if held is None else request_of(held)
+            text, parameters = ("", {}) if filed is None else (filed.text, dict(filed.parameters))
             request = {"id": job.request_id, "text": text, "parameters": parameters}
         payload = job_payload(job, request)
         self.queue.append(NewWork(JOBS_QUEUE, job.job_id, job.scenario, job_kind(self.name), payload))
         if job.request_id is not None:
             held = self.queue.read(TRAINING_REQUESTS_QUEUE, job.request_id)
-            if held is not None and REQUEST_FAILURE_KEY in held.metadata:
+            if held is not None and request_failure(held) is not None:
                 self.queue.cancel(JOBS_QUEUE, job.job_id, JOB_CANCELLED_ERROR)
 
     def status(self, job_id: str) -> JobStatus:

@@ -6,17 +6,24 @@ import time
 
 import pytest
 
+from reef.core.messages import MessageError
 from reef.samples.service import (
     BACKGROUND_POLL_SECONDS,
     RECORD_SELECTION_KIND,
+    RECORD_SELECTION_KIND_CONTRACT,
+    SAMPLES_CONTRACT,
     SAMPLES_QUEUE,
     ProducedSamples,
+    RecordSelection,
     SampleProducers,
     SamplesWorker,
+    SelectionProgress,
     request_selection,
+    running_progress,
     selection_key,
     selection_triggers,
 )
+from reef.storage.coordination.work_queue import NewWork
 from reef.storage.sql.coordination import SQLiteCoordinationDatabase, SQLWorkQueue, memory_coordination
 
 
@@ -247,3 +254,82 @@ def test_a_background_job_that_a_selection_submits_asks_for_the_next_selection_w
     finally:
         background.close()
     assert worker.run_once() is True
+
+
+@pytest.mark.unit
+def test_each_message_of_the_samples_queue_stores_the_json_that_the_code_stored_before():
+    payload = RecordSelection("s", "weights")
+    assert payload.to_json() == {"scenario": "s", "component": "weights"}
+    produced = ProducedSamples(
+        True, False, records_read=4, samples_created=2, due_in_seconds=600.0, record_sequences=(3, 9)
+    )
+    # The result that ``SamplesWorker.run_item`` built by hand before the message.
+    by_hand = {
+        "changed": produced.changed,
+        "background": produced.background,
+        "records_read": produced.records_read,
+        "samples_created": produced.samples_created,
+        "due_in_seconds": produced.due_in_seconds,
+        "record_sequences": list(produced.record_sequences),
+    }
+    assert produced.to_json() == by_hand
+    progress = SelectionProgress(attempt=1, records_read=7, samples_created=2, at=12.5)
+    assert progress.to_json() == {"attempt": 1, "records_read": 7, "samples_created": 2, "at": 12.5}
+    for message in (payload, produced, ProducedSamples(False, True), progress):
+        assert type(message).from_json(message.to_json()) == message
+    # A result of a release before the counts reads them as unknown.
+    assert ProducedSamples.from_json({"changed": True, "background": False}) == ProducedSamples(True, False)
+    assert SAMPLES_CONTRACT.work_kind(RECORD_SELECTION_KIND) is RECORD_SELECTION_KIND_CONTRACT
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("message", "value", "error"),
+    [
+        (RecordSelection, {"scenario": "s"}, "component must be a non-empty string"),
+        (RecordSelection, {"scenario": "s", "component": ""}, "component must be a non-empty string"),
+        (ProducedSamples, {"background": False}, "changed must be true or false"),
+        (ProducedSamples, {"changed": True, "background": False, "record_sequences": [1]}, "record_sequences"),
+        (ProducedSamples, {"changed": False, "background": False, "samples_created": 2}, "new samples must change"),
+        (SelectionProgress, {"attempt": 1, "records_read": 7, "samples_created": 2}, "at must be a finite number"),
+    ],
+)
+def test_a_malformed_stored_object_of_the_samples_queue_raises_a_message_error(message, value, error):
+    with pytest.raises(MessageError, match=error):
+        message.from_json(value)
+
+
+@pytest.mark.unit
+def test_a_selection_that_names_no_component_fails_for_good():
+    queue = memory_coordination().work_queue
+    queue.append(NewWork(SAMPLES_QUEUE, "bad", "s", RECORD_SELECTION_KIND, {"scenario": "s"}))
+    producers = Producers()
+    assert SamplesWorker(queue, producers, worker_id="samples-1").run_once() is True
+    failed = queue.read(SAMPLES_QUEUE, "bad")
+    assert failed.state == "failed" and "component must be a non-empty string" in failed.error
+    assert producers.calls == []
+
+
+@pytest.mark.unit
+def test_the_id_of_a_selection_ends_with_the_store_change_sequence_of_its_add():
+    queue = memory_coordination().work_queue
+    first = request_selection(queue, "s", "weights", trigger="records")
+    # Other changes of the store come between: the number counts the store's changes, not the trainer's selections.
+    request_selection(queue, "s", "harness", trigger="records")
+    queue.take(SAMPLES_QUEUE, "w", [RECORD_SELECTION_KIND])
+    second = request_selection(queue, "s", "weights", trigger="records")
+    first_number = int(first.id.rsplit(":", 1)[1])
+    assert first.id == f"{selection_key('s', 'weights')}:{first_number}"
+    assert int(second.id.rsplit(":", 1)[1]) > first_number + 1
+
+
+@pytest.mark.unit
+def test_running_progress_reads_only_the_counts_of_the_attempt_that_runs():
+    queue = memory_coordination().work_queue
+    item = request_selection(queue, "s", "weights", trigger="records")
+    queue.write_metadata(SAMPLES_QUEUE, item.id, "progress", SelectionProgress(1, 7, 2, 1.0).to_json())
+    assert running_progress(queue.read(SAMPLES_QUEUE, item.id)) is None, "a queued selection does not run"
+    queue.take(SAMPLES_QUEUE, "w", [RECORD_SELECTION_KIND])
+    assert running_progress(queue.read(SAMPLES_QUEUE, item.id)) == SelectionProgress(1, 7, 2, 1.0)
+    queue.write_metadata(SAMPLES_QUEUE, item.id, "progress", SelectionProgress(2, 7, 2, 1.0).to_json())
+    assert running_progress(queue.read(SAMPLES_QUEUE, item.id)) is None, "the counts of another attempt"

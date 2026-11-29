@@ -50,7 +50,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core import AgentRecord, RequestType
-from reef.core.training_request import TrainingRequest, normalize_training_request_payload
+from reef.core.training_request import TrainingRequest
 from reef.core.trajectories import source_record_id
 from reef.harness.tree import TreePatch
 from reef.recipe import Recipe
@@ -100,8 +100,7 @@ def train_body(receipt, samples=()):
 
 def request(receipt, samples=()):
     """The request ``receipt`` as the scenario gives it to a pipeline."""
-    payload = normalize_training_request_payload(train_body(receipt, samples))
-    return TrainingRequest.from_dict(payload, request_id=receipt)
+    return TrainingRequest.from_json(train_body(receipt, samples), request_id=receipt)
 
 
 #: The training request queue of the running test (the ``requests`` fixture); ``make_samples`` gives it to a trainer,
@@ -171,7 +170,7 @@ def training_requests():
 
 def file(training_requests, receipt, samples=()):
     """Queue the request ``receipt``, which names ``samples``, as ``POST /reef/train`` does."""
-    return training_requests.file(receipt, normalize_training_request_payload(train_body(receipt, samples)))
+    return training_requests.file(request(receipt, samples))
 
 
 @pytest.fixture

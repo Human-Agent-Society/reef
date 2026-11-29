@@ -14,7 +14,7 @@ from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.control.scenario.factory import ScenarioFactory
 from reef.core.served_models import ScenarioModel, ServedArtifact
 from reef.core.snapshot import RootSource
-from reef.core.training_request import normalize_training_request_payload
+from reef.core.training_request import TrainingRequest
 from reef.observability import NullExperimentTracker
 from reef.storage.sql.coordination import memory_coordination
 from reef.storage.sql.sqlite import SQLiteScenarioStorage
@@ -129,7 +129,7 @@ def test_a_request_trains_while_the_selected_artifact_does_not_serve(deferred_fa
         assert scenario.training_requests is not None
         samples = [stored.sample_id for stored in scenario.trainer.pipeline.store.page()]
         payload = {"text": "train", "session": "session-1", "artifact_id": "artifact-1", "samples": samples}
-        scenario.training_requests.file("t1", normalize_training_request_payload(payload))
+        scenario.training_requests.file(TrainingRequest.from_json(payload, request_id="t1"))
 
         result = scenario.next_commit()
         assert result is not None

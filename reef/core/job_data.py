@@ -245,7 +245,7 @@ class JobData:
                         "files": None if sample.files is None else dataclasses.asdict(sample.files),
                     }
                 )
-        request = None if self.request is None else {"id": self.request.id, **self.request.to_dict()}
+        request = None if self.request is None else {"id": self.request.id, **self.request.to_json()}
         return {"data_id": self.data_id, "samples": samples, "request": request}
 
     @classmethod
@@ -280,10 +280,7 @@ class JobData:
             request = (
                 None
                 if request_value is None
-                else TrainingRequest.from_dict(
-                    {key: field_value for key, field_value in request_value.items() if key != "id"},
-                    request_id=request_value["id"],
-                )
+                else TrainingRequest.from_json(request_value, request_id=request_value["id"])
             )
             return cls(value["data_id"], tuple(samples), request=request)
         except (KeyError, TypeError, AttributeError) as exc:

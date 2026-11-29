@@ -19,7 +19,7 @@ from abc import ABC, abstractmethod
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.execution.workers import ServiceWorker
-from reef.samples.service import RECORD_SELECTION_KIND, SAMPLES_QUEUE
+from reef.samples.service import RECORD_SELECTION_KIND, RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE
 from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.train.job_queue import JOBS_QUEUE
@@ -124,8 +124,8 @@ class StoreChangesWatcher(ServiceWorker):
                     for item in changed
                     if item.kind == RECORD_SELECTION_KIND
                     and item.state == "finished"
-                    and item.result is not None
-                    and item.result.get("changed") is True
+                    and (result := RECORD_SELECTION_KIND_CONTRACT.result_of(item)) is not None
+                    and result.changed
                 }
             )
             for scenario in finished:

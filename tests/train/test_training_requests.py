@@ -7,7 +7,8 @@ from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent
 from tests.support.samples_service import make_samples
 
-from reef.core.training_request import normalize_training_request_payload
+from reef.core.messages import MessageError
+from reef.core.training_request import TrainingRequest
 from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.scenario.records import RecordConflictError
@@ -16,20 +17,32 @@ from reef.train.jobs import JobLoop
 from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import Sample2Job
 from reef.train.trainer import Trainer
-from reef.train.training_requests import TRAINING_REQUESTS_QUEUE, TrainingRequestQueue, training_request_kind
+from reef.train.training_requests import (
+    REQUEST_CANCELLED_ERROR,
+    TRAINING_REQUEST_KIND_CONTRACT,
+    TRAINING_REQUESTS_CONTRACT,
+    TRAINING_REQUESTS_QUEUE,
+    RequestConsumed,
+    TrainingRequestQueue,
+    request_failure,
+    request_of,
+    training_request_kind,
+)
 from reef.train.types import JobData
 
 
-def payload(text: str) -> dict:
-    return normalize_training_request_payload({"text": text, "session": "s-1", "artifact_id": "r-1"})
+def request(request_id: str, text: str | None = None) -> TrainingRequest:
+    """The request ``request_id`` of the text ``text``, or of its ID when ``text`` is None."""
+    body = {"text": request_id if text is None else text, "session": "s-1", "artifact_id": "r-1"}
+    return TrainingRequest.from_json(body, request_id=request_id)
 
 
 def test_a_request_is_filed_once_and_another_payload_under_its_id_conflicts() -> None:
     training_requests = TrainingRequestQueue(memory_coordination().work_queue).of("s")
-    first = training_requests.file("one", payload("one"))
-    assert training_requests.file("one", payload("one")) == first
+    first = training_requests.file(request("one"))
+    assert training_requests.file(request("one")) == first
     with pytest.raises(RecordConflictError, match="different content"):
-        training_requests.file("one", payload("other"))
+        training_requests.file(request("one", "other"))
     assert [request.id for request in training_requests.queued()] == ["one"]
     assert training_requests.get("one") == first
 
@@ -38,8 +51,8 @@ def test_settling_finishes_the_consumed_requests_oldest_first_and_leaves_other_s
     queue = TrainingRequestQueue(memory_coordination().work_queue)
     training_requests, other = queue.of("s"), queue.of("t")
     for name in ("one", "two", "three"):
-        training_requests.file(name, payload(name))
-    other.file("elsewhere", payload("elsewhere"))
+        training_requests.file(request(name))
+    other.file(request("elsewhere"))
     # "three" is consumed but "two" is not: settling stops at the oldest that no commit consumed.
     training_requests.settle({"one", "three"})
     assert [request.id for request in training_requests.queued()] == ["two", "three"]
@@ -69,8 +82,8 @@ def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_cons
     )
     training_requests = TrainingRequestQueue(memory_coordination().work_queue).of("s")
     try:
-        training_requests.file("one", payload("one"))
-        training_requests.file("two", payload("two"))
+        training_requests.file(request("one"))
+        training_requests.file(request("two"))
         training_requests.give([trainer])
         assert len(trainer.pipeline.training_requests) == 2
         make_samples(trainer)
@@ -92,8 +105,8 @@ def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_cons
 
 def test_a_new_pipeline_reads_a_stored_request_failure_and_a_consumed_request_leaves_with_it() -> None:
     requests = TrainingRequestQueue(memory_coordination().work_queue).of("s")
-    requests.file("poison", payload("poison"))
-    requests.file("fine", payload("fine"))
+    requests.file(request("poison"))
+    requests.file(request("fine"))
     requests.mark_failed("poison", "RuntimeError: poison method")
     assert requests.failures() == {"poison": "RuntimeError: poison method"}
 
@@ -115,7 +128,53 @@ def test_retrying_a_request_written_before_artifact_identity_keeps_its_item():
         NewWork(TRAINING_REQUESTS_QUEUE, "one", "s", training_request_kind("s"), legacy, serial_key="s")
     )
     training_requests = TrainingRequestQueue(queue).of("s")
-    assert training_requests.file("one", payload("one")) == original
+    assert training_requests.file(request("one")) == original
     assert training_requests.queued()[0].artifact_id == "r-1"
     with pytest.raises(RecordConflictError, match="different content"):
-        training_requests.file("one", payload("changed"))
+        training_requests.file(request("one", "changed"))
+
+
+def test_a_filed_request_stores_the_payload_and_the_result_that_the_code_stored_before() -> None:
+    body = {
+        "text": "prefer tests",
+        "session": "s-1",
+        "artifact_id": "r-1",
+        "requires": [{"name": "TOKEN", "kind": "env"}],
+        "client": {"platform": "darwin"},
+        "parameters": {"learning_rate": 1e-5},
+        "samples": ["a", "b"],
+        "train_from": "r-0",
+        "agent_record_id": "dropped",
+    }
+    # What ``normalize_training_request_payload`` returned, and ``file`` stored, before the message.
+    by_hand = {key: value for key, value in body.items() if key != "agent_record_id"}
+    training_requests = TrainingRequestQueue(memory_coordination().work_queue).of("s")
+    item = training_requests.file(TrainingRequest.from_json(body, request_id="one"))
+    assert (item.id, item.kind, item.serial_key, item.payload) == ("one", "training_request:s", "s", by_hand)
+    assert request_of(item) == TrainingRequest.from_json(by_hand, request_id="one")
+    assert TRAINING_REQUESTS_CONTRACT.work_kind(item.kind) is TRAINING_REQUEST_KIND_CONTRACT
+    training_requests.settle({"one"})
+    settled = training_requests.get("one")
+    assert settled.result == {"consumed": True}
+    assert TRAINING_REQUEST_KIND_CONTRACT.result_of(settled) == RequestConsumed()
+    with pytest.raises(MessageError, match="consumed must be true"):
+        RequestConsumed.from_json({"consumed": False})
+
+
+def test_a_stored_request_that_is_not_valid_raises_a_message_error() -> None:
+    queue = memory_coordination().work_queue
+    queue.append(NewWork(TRAINING_REQUESTS_QUEUE, "bad", "s", training_request_kind("s"), {"text": "train"}))
+    with pytest.raises(MessageError, match="session must be a string"):
+        TrainingRequestQueue(queue).of("s").queued()
+
+
+def test_the_failure_of_a_request_is_its_metadata_and_a_cancel_keeps_the_first_failure() -> None:
+    training_requests = TrainingRequestQueue(memory_coordination().work_queue).of("s")
+    training_requests.file(request("one"))
+    assert request_failure(training_requests.get("one")) is None
+    training_requests.mark_failed("one", "RuntimeError: poison method")
+    training_requests.cancel("one")
+    assert request_failure(training_requests.get("one")) == "RuntimeError: poison method"
+    training_requests.file(request("two"))
+    training_requests.cancel("two")
+    assert training_requests.failures() == {"one": "RuntimeError: poison method", "two": REQUEST_CANCELLED_ERROR}

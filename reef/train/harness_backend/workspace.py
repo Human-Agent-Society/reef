@@ -236,7 +236,7 @@ class Workspace:
         for index, record in enumerate(runs, start=len(samples)):
             write_run_trace(material / TRACES_DIR / str(index), record, task_directories)
         if request is not None:
-            write_json(material / REQUEST_FILE, {"id": request.id, **request.to_dict()})
+            write_json(material / REQUEST_FILE, {"id": request.id, **request.to_json()})
         write_json(material / EVALUATION_FILE, {"tasks": list(tasks), "repeats": repeats})
         write_json(material / HOST_FILE, host_facts(descriptor, task_directories))
         return workspace
@@ -268,7 +268,7 @@ class Workspace:
         if not path.is_file():
             return None
         payload = json.loads(path.read_text(encoding="utf-8"))
-        return TrainingRequest.from_dict(payload, request_id=str(payload.get("id", "")))
+        return TrainingRequest.from_json(payload, request_id=str(payload.get("id", "")))
 
     def tasks(self) -> tuple[str, ...]:
         """The tasks this job's evaluation runs, the seed tasks first."""

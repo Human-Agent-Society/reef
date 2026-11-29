@@ -49,6 +49,7 @@ from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.job_data import JobData
 from reef.core.snapshot import RootSource
+from reef.core.training_request import TrainingRequest
 from reef.deploy.cli import build_serve_parser
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.service_config import service_config_from_mapping
@@ -393,7 +394,7 @@ def test_control_learns_of_records_samples_and_jobs_that_other_processes_add(ini
     watcher.run_once()
     assert changes.records == [*first_records, "math"] and changes.samples == ["math"]
     # A training request that another process queued wakes control once.
-    TrainingRequestQueue(queue).of("math").file("one", {"text": "train"})
+    TrainingRequestQueue(queue).of("math").file(TrainingRequest("train", "", "", id="one"))
     watcher.run_once()
     watcher.run_once()
     assert changes.training_requests == ["math"]
