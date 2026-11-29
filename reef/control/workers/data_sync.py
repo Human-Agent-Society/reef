@@ -12,10 +12,10 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
 
-from reef.core.values import require_text
+from reef.core.messages import EmptyMessage
 from reef.execution.workers import QueueWorker
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkQueue
-from reef.storage.data.queue import DATA_SYNC_KIND, DATA_SYNC_QUEUE
+from reef.storage.data.queue import DATA_SYNC_KIND, DATA_SYNC_KIND_CONTRACT, DATA_SYNC_QUEUE
 
 
 class ItemSync(ABC):
@@ -40,9 +40,9 @@ class DataSyncWorker(QueueWorker):
         self.target = target
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
-        owner = require_text(item.payload.get("owner"), "owner")
-        self.target.sync_items(owner, [item.scenario])
-        return {}
+        request = DATA_SYNC_KIND_CONTRACT.payload_of(item)
+        self.target.sync_items(request.owner, [item.scenario])
+        return EmptyMessage().to_json()
 
 
 __all__ = ["DataSyncWorker", "ItemSync"]
