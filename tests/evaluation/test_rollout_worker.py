@@ -1349,6 +1349,11 @@ def test_a_template_attempt_stops_at_its_deadline(monkeypatch, tmp_path, behavio
     cancelled = threading.Event()
 
     class Builder(TaskTemplateBuilder):
+        """Record each task in calls. Busy refuses the first call, then succeeds.
+        Waiting sleeps and propagates cancellation. Late result sleeps and accepts cancellation as success.
+        Both sleeping modes set cancelled when they receive cancellation.
+        """
+
         async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
             calls.append(task_name)
             if behavior == "busy":
@@ -1382,6 +1387,29 @@ class RecordedBuilder(TaskTemplateBuilder):
 
     async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
         self.builds.append((scenario, task_name, task_directory))
+
+
+@pytest.mark.unit
+def test_an_expired_task_lookup_starts_no_template_build(tmp_path, monkeypatch):
+    monkeypatch.setattr("reef.evaluation.rollout_worker.TEMPLATE_WAIT_S", 0.02)
+    endpoints = OpenEndpoints(tmp_path)
+    resolve = endpoints.task_version
+
+    def slow_lookup(rollout):
+        time.sleep(0.05)
+        return resolve(rollout)
+
+    monkeypatch.setattr(endpoints, "task_version", slow_lookup)
+    queue = memory_coordination().work_queue
+    value = e2b_rollout()
+    item_id = template_item_id(value.evaluation_id, value.task_index)
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
+    builder = RecordedBuilder()
+    worker = TaskTemplateWorker(queue, endpoints, builder, worker_id="w")
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, item_id)
+    assert item.state == "queued" and "was not ready" in str(item.error)
+    assert builder.builds == []
 
 
 @pytest.mark.unit
