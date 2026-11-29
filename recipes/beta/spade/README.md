@@ -26,7 +26,7 @@ generation's prompt lists the tasks of the last generation by regret: the fronti
 
 Known limitations:
 
-- Nothing trains the Designer on its regret yet; the Designer is the served model as it is.
+- Nothing trains on the Designer's regret reports yet.
 - The Designer makes one model call per task. It does not read files with tools or revise a task after a failed check.
 - When it rebuilds a task from records, the oracle check does not show that the task is faithful to the original.
 
@@ -34,8 +34,8 @@ Known limitations:
 
 - A Reef checkout with the Tinker extra: `uv pip install -e '.[tinker]' -e ./third_party/reef-client`.
 - A Tinker account with access to `Qwen/Qwen3-8B`, and its key in `TINKER_API_KEY`.
-- Docker and the `harbor` command line on the host of the generator service. The tasks root must be under a path that
-  Docker shares with the host (on macOS, under the home directory).
+- Docker and the `harbor` command line on the host of the generator service and on the training host. The tasks root
+  must be under a path that Docker shares with the host (on macOS, under the home directory).
 - A Tinker objective of your own for `recipe.config.job_parameters.objective`. The example names the placeholder
   `my_methods.objectives:MyObjective`; replace it.
 
