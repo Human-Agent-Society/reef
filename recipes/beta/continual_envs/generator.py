@@ -17,7 +17,9 @@ The flow of one generation, in the order it runs:
 
 A run has no time limit. A run that is stuck, whose stage counts have not changed for ``stall_seconds`` while it
 runs, is cancelled; its tasks that passed before still train. A run that ended ``failed`` or ``cancelled`` gives the
-tasks that it published, like one that finished.
+tasks that it published, like one that finished. A run of the generation that ended so before it published a task
+fails the generation's attempt, after ``FAILED_START_SECONDS``: the next attempt starts a new run, and after the last
+attempt the stage gives the round's sessions to the next round.
 
 The generation service owns the method: its spec mines environments from the failures, builds and reviews tasks,
 and keeps what the reviews learned about building tasks (the stage memory of its generator). The generator here only
@@ -81,6 +83,8 @@ SOURCE_NAME = "traffic"
 DEFAULT_MAX_SOURCE_BYTES = 15 * 1024**2
 #: How far the service's clock may be behind this host's when the generator looks for a run that a lost answer queued.
 CLOCK_SKEW_SECONDS = 120.0
+#: The wait after a run of this generation ended before it published a task, before the next attempt starts a run.
+FAILED_START_SECONDS = 600.0
 
 
 @dataclass(frozen=True)
@@ -257,6 +261,13 @@ class TrafficTaskGenerator(TaskGenerator):
                 run = await self.service.run(json.loads(self.state.read(key) or "{}")["run_id"])
                 names = await self.service.published_tasks(run.run_id, self.settings.stage)
                 fresh[run_generation] = [name for name in names if self.state.read(f"delivered/{name}") is None]
+                if run.ended and run.state != "finished" and not names and run_generation == f"{generation:05d}":
+                    # It ended before it published a task (the service could not start its work): the generation's
+                    # next attempt starts a new run, and the stage hands the sessions to the next round after the
+                    # last attempt, so they are not lost.
+                    self.state.remove(key)
+                    await asyncio.sleep(FAILED_START_SECONDS)
+                    raise RuntimeError(f"the generation run {run.run_id} ended {run.state}: {run.error}")
                 if run.ended:
                     ended[run_generation] = run.state
                     if run.state != "finished":

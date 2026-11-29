@@ -99,6 +99,25 @@ def test_a_run_that_did_not_finish_still_gives_the_tasks_that_it_published(tmp_p
     assert len(generator.service.started) == 1
 
 
+def test_a_run_that_failed_before_it_published_fails_the_attempt_and_the_next_one_starts_a_run(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(generator_module, "FAILED_START_SECONDS", 0.0)
+    service = MemoryGenerationService(end_state="failed")
+    generator = traffic_generator(tmp_path, service)
+    original = service.published_tasks
+
+    async def nothing_while_failed(run_id: str, stage: str):
+        return () if service.ended.get(run_id) == "failed" else await original(run_id, stage)
+
+    service.published_tasks = nothing_while_failed
+    with pytest.raises(RuntimeError, match="ended failed"):
+        asyncio.run(generator.generate(request(*session("a", 0.0), generation=2)))
+    service.end_state = "finished"
+    tasks = asyncio.run(generator.generate(request(*session("a", 0.0), generation=2)))
+    assert len(service.started) == 2 and len(tasks) == 1
+
+
 def test_a_generation_returns_once_min_tasks_passed_and_the_run_goes_on_into_the_next_round(tmp_path: Path) -> None:
     service = MemoryGenerationService(polls_to_end=10**9, publish_per_read=1)
     generator = traffic_generator(tmp_path, service, min_tasks=2)
