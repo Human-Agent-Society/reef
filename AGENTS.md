@@ -370,6 +370,10 @@ keep unrelated working-tree changes intact.
 - For documentation site changes, read [docs/site/AGENTS.md](docs/site/AGENTS.md).
   With Node.js 22, run `npm ci`, `npm run check:docs`, `npm run lint`, and
   `npm run build` from `docs/site/`, matching the docs CI job.
+- Diagrams use the fonts of the docs site: DM Sans for text, and DM Mono only
+  for code such as a route or a path. The font files are in
+  `docs/assets/fonts`. Change a generated diagram in its
+  `docs/assets/render_*.py` script and run the script; do not edit its SVG.
 - Keep `README.md` and `README.zh.md` synchronized. After reviewing both, run
   `.venv/bin/python .github/scripts/check_readme_i18n.py --write`, then
   `.venv/bin/python .github/scripts/check_readme_i18n.py`, and include the

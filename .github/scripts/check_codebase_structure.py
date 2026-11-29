@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import re
 import sys
 from dataclasses import dataclass
@@ -244,8 +245,10 @@ THEMES = {
         "layers": ("#4493f8", "#3fb950", "#ab7df8", "#d29922"),
     },
 }
-# One family for all text: the system interface font, as GitHub uses.
-FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif"
+# One family for all text: DM Sans, the text font of the docs site and of every diagram in docs/assets
+# (docs/assets/render_architecture.py). The diagram embeds the font file, so that it looks the same everywhere.
+FONT = "'DM Sans', ui-sans-serif, system-ui, sans-serif"
+FONT_FILE = Path("docs/assets/fonts/DMSans-Variable-latin.woff2")
 NAME_SIZE, PART_SIZE, CAPTION_SIZE = 14, 13, 13
 # An upper bound of the mean glyph width of these fonts in lowercase names with '_' and '/', in em.
 GLYPH_WIDTH = 0.62
@@ -255,6 +258,7 @@ BOXES_PER_ROW = 4
 
 def render(structure: Structure, theme: str) -> str:
     """The SVG of the layer diagram of *structure*: one band for each layer, one box for each package."""
+    font = base64.b64encode((REPO_ROOT / FONT_FILE).read_bytes()).decode()
     colors = THEMES[theme]
     packages = [package for layer in structure.layers for package in layer.packages]
     box_width = round(
@@ -330,6 +334,8 @@ def render(structure: Structure, theme: str) -> str:
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
         f'font-family="{FONT}" role="img" aria-label="{escape(title)}">\n'
         f"<title>{escape(title)}</title>\n"
+        f"<style>@font-face{{font-family:'DM Sans';font-weight:100 1000;font-style:normal;"
+        f"src:url(data:font/woff2;base64,{font}) format('woff2')}}</style>\n"
         f'<rect width="{width}" height="{height}" rx="10" fill="{colors["page"]}"/>\n'
         + "\n".join(parts)
         + "\n</svg>\n"

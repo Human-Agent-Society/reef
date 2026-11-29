@@ -4,7 +4,7 @@
 Writes services-light.svg and services-dark.svg: the seven services of a
 deployment (``reef serve --service NAME``) around the shared store that they
 read and write, and the queues between them. The drawing is static. It embeds
-IBM Plex Sans and IBM Plex Mono from the font cache of render_architecture.py.
+the fonts of render_architecture.py.
 """
 
 from __future__ import annotations
@@ -53,6 +53,8 @@ THEMES = {
 }
 
 TITLE, BODY, MONO = 18, 14, 12
+# A short label on an edge or under a title, in the text font.
+LABEL_SIZE = 13
 
 # Three columns: control and inference, the shared store, the services that take work from the queues.
 LEFT_X, STORE_X, RIGHT_X = 40, 440, 900
@@ -160,7 +162,7 @@ def service(
             f'stroke="{palette[kind]}" stroke-width="{stroke_width}"{dash}/>'
         ),
         write(x + 18, y + 30, title, TITLE, palette[kind] if kind != "store" else palette["ink"], 600),
-        write(x + 18, y + 50, subtitle, MONO, palette["muted"], mono=True),
+        write(x + 18, y + 50, subtitle, LABEL_SIZE, palette["muted"]),
     ]
     for index, line in enumerate(lines):
         muted = line.startswith("`")
@@ -176,7 +178,7 @@ def both_ways(palette: dict[str, str], x0: float, x1: float, y: float, label: st
         f'<path d="M{x0} {y} L{x1} {y}" fill="none" stroke="{palette["line"]}" stroke-width="1.3" stroke-linecap="round"/>'
         + arrow(x1, y, "right", palette["line"])
         + arrow(x0, y, "left", palette["line"])
-        + write((x0 + x1) / 2, y - 8, label, MONO, palette["muted"], anchor="middle", mono=True)
+        + write((x0 + x1) / 2, y - 8, label, LABEL_SIZE, palette["muted"], anchor="middle")
     )
 
 
@@ -230,7 +232,7 @@ def render(theme: str, fonts: list[tuple[str, int, bytes]]) -> str:
     )
     elements.append(write(STORE_X + 18, TOP + 30, "Shared store", TITLE, palette["ink"], 600))
     elements.append(
-        write(STORE_X + 18, TOP + 50, "SQLite on one host · PostgreSQL on several", MONO, palette["muted"], mono=True)
+        write(STORE_X + 18, TOP + 50, "SQLite on one host · PostgreSQL on several", LABEL_SIZE, palette["muted"])
     )
     for index, (title, line) in enumerate(STORE_ROWS):
         y = ROWS_TOP + index * (ROW_HEIGHT + ROW_GAP) + (QUEUE_GAP if index >= FIRST_QUEUE else 0)
@@ -238,7 +240,7 @@ def render(theme: str, fonts: list[tuple[str, int, bytes]]) -> str:
             f'<rect x="{STORE_X + 16}" y="{y}" width="{STORE_WIDTH - 32}" height="{ROW_HEIGHT}" rx="5" fill="{palette["tint"]}"/>'
         )
         elements.append(write(STORE_X + 28, y + 22, title, BODY, palette["ink"], 600))
-        elements.append(write(STORE_X + 28, y + 42, line, MONO, palette["muted"], mono=True))
+        elements.append(write(STORE_X + 28, y + 42, line, LABEL_SIZE, palette["muted"]))
     queues_y = ROWS_TOP + FIRST_QUEUE * (ROW_HEIGHT + ROW_GAP) + 10
     elements.append(cap(STORE_X + 28, queues_y, "queues", palette["muted"], size=11))
 
@@ -256,9 +258,8 @@ def render(theme: str, fonts: list[tuple[str, int, bytes]]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--font-cache", type=Path, default=Path.home() / ".cache" / "reef-fonts")
-    args = parser.parse_args()
-    fonts = font_files(args.font_cache)
+    parser.parse_args()
+    fonts = font_files()
     for theme in THEMES:
         target = ROOT / f"services-{theme}.svg"
         target.write_text(render(theme, fonts))
