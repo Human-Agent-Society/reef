@@ -313,7 +313,7 @@ class Trainer:
             }
             for name, value in pipeline_metrics.items():
                 if isinstance(value, (int, float)) and math.isfinite(value):
-                    values[f"processor/{name}"] = int(value) if isinstance(value, bool) else value
+                    values[f"pipeline/{name}"] = int(value) if isinstance(value, bool) else value
         finally:
             self._lock.release()
         return values
@@ -828,7 +828,7 @@ class Trainer:
             request = None if pending.data is None else pending.data.request
             if request is not None:
                 # The step's own dict, when it wrote one, carries what its method added to ``requires``.
-                metrics.setdefault("training_request", {"id": request.id, **request.to_dict()})
+                metrics.setdefault("training_request", {"id": request.id, **request.to_json()})
             prepared = PreparedCommit(
                 algorithm_state=dict(result.state),
                 high_water_sequence=self._data_sequence,

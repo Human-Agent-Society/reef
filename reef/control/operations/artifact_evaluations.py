@@ -62,6 +62,7 @@ from reef.core.evaluation import (
     mean_benchmark_score,
     mean_score,
 )
+from reef.core.messages import MessageError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectories import TrajectoryBuilder
 from reef.core.trajectory_index import RequestValues, TrajectoryIndex
@@ -69,13 +70,18 @@ from reef.core.values import deep_merge
 from reef.evaluation.activation import EvaluatedActivation
 from reef.evaluation.rollout_worker import (
     EVALUATION_ROLLOUT_KIND,
+    EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
+    RETRY_WAIT_METADATA,
     TASK_TEMPLATE_KIND,
+    TASK_TEMPLATE_KIND_CONTRACT,
     EvaluationRollout,
+    RolloutResult,
     TreeHarness,
     harbor_agent,
+    item_position,
     rollout_item_id,
-    rollout_position,
+    rollout_of,
     template_item_id,
 )
 from reef.harness.adapters import get_adapter
@@ -121,9 +127,6 @@ ETA_WINDOW_SECONDS = 1200.0
 QUEUE_OWNER = "evaluations-queue"
 #: How many of a scenario's newest evaluations ``fail_stopped`` reads.
 MAX_STOPPED_EVALUATIONS = 1000
-#: The metadata of a rollout that a retry or a resume runs again once ``max_concurrent_rollouts`` lets it
-#: (``rollout_waits``).
-RETRY_WAIT_METADATA = "waits_for_retry"
 #: The seconds between two reads of the queue's changes when nothing changed.
 RESULT_POLL_SECONDS = 0.2
 #: How many tasks of an evaluation on e2b have template items before the evaluation adds their rollouts: from the task
@@ -196,11 +199,19 @@ def request_settings(body: object) -> tuple[str, ArtifactEvaluationSettings]:
     )
 
 
+def rollout_result(item: WorkItem) -> RolloutResult:
+    """The result of ``item``, a finished rollout. Raise ``MessageError`` for an item without a valid result."""
+    result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item)
+    if result is None:
+        raise MessageError(f"rollout {item.id} has no result")
+    return result
+
+
 def rollout_failed(item: WorkItem) -> bool:
     """Whether ``item``, a final rollout, failed: its work item failed, or it finished with no score."""
     if item.state != "finished":
         return True
-    return RolloutScore.from_json(cast(Mapping[str, object], item.result)["score"]).is_failed
+    return rollout_result(item).score.is_failed
 
 
 def rollout_cancelled(item: WorkItem) -> bool:
@@ -241,11 +252,7 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
 
     def _counts(rollouts: Sequence[WorkItem], task_count: int) -> dict[str, JsonValue]:
         ended = [item for item in rollouts if rollout_ended(item) and not rollout_cancelled(item)]
-        scores = [
-            RolloutScore.from_json(cast(Mapping[str, object], item.result)["score"])
-            for item in ended
-            if item.state == "finished"
-        ]
+        scores = [rollout_result(item).score for item in ended if item.state == "finished"]
         numbers = [score.value for score in scores if score.value is not None]
         scored = len(numbers)
         full = sum(score >= 1 for score in numbers)
@@ -286,7 +293,7 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
         # The ID gives the rollout's task: the items can come without their payload (``EvaluationResults.rollouts``).
         by_task: dict[str, list[WorkItem]] = {}
         for item in items:
-            by_task.setdefault(request.task_names[rollout_position(item.id)[0]], []).append(item)
+            by_task.setdefault(request.task_names[item_position(item.id)[1]], []).append(item)
         benchmark_means: list[float | None] = []
         for benchmark, task_names in request.collection.benchmarks:
             rollouts = [item for name in task_names for item in by_task.get(name, ())]
@@ -391,7 +398,7 @@ class EndedCallTotals:
     def read(self, scenario: str, evaluation_id: str, item: WorkItem) -> Mapping[Caller, EvaluationCallTotals] | None:
         if not rollout_ended(item):
             return None
-        key = (scenario, evaluation_id, *rollout_position(item.id))
+        key = (scenario, evaluation_id, *item_position(item.id)[1:])
         with self.lock:
             entry = self.entries.get(key)
             if entry is None or entry[:2] != (item.attempt_count, item.ended_at):
@@ -404,7 +411,7 @@ class EndedCallTotals:
     ) -> None:
         if not rollout_ended(item):
             return
-        key = (scenario, evaluation_id, *rollout_position(item.id))
+        key = (scenario, evaluation_id, *item_position(item.id)[1:])
         with self.lock:
             self.entries[key] = (item.attempt_count, item.ended_at, totals)
             self.entries.move_to_end(key)
@@ -455,21 +462,20 @@ def planned_rollout(
 
 def rollout_work(rollout: EvaluationRollout) -> NewWork:
     """The work item of ``rollout`` in the evaluations queue."""
-    return NewWork(
-        EVALUATIONS_QUEUE, rollout.item_id(), rollout.scenario, EVALUATION_ROLLOUT_KIND, rollout.to_payload()
+    return EVALUATION_ROLLOUT_KIND_CONTRACT.new_work(
+        EVALUATIONS_QUEUE, rollout.item_id(), rollout.scenario, EVALUATION_ROLLOUT_KIND, rollout
     )
 
 
 def template_work(rollout: EvaluationRollout) -> NewWork:
     """The template item of the task of ``rollout`` in the evaluations queue. Its payload is the task's first
     rollout, so the item of a task is the same whichever rollout of the task makes it."""
-    first = replace(rollout, repeat=0)
-    return NewWork(
+    return TASK_TEMPLATE_KIND_CONTRACT.new_work(
         EVALUATIONS_QUEUE,
         template_item_id(rollout.evaluation_id, rollout.task_index),
         rollout.scenario,
         TASK_TEMPLATE_KIND,
-        first.to_payload(),
+        replace(rollout, repeat=0),
     )
 
 
@@ -622,9 +628,10 @@ def iter_attempt_trajectories(
     include_records: bool = True,
 ) -> Iterator[dict[str, Any]]:
     """Yield the trajectories described by ``attempt_trajectories``, assembling one conversation at a time."""
-    rollout = EvaluationRollout.from_item(item)
-    finished = item.state == "finished" and item.result is not None
-    score = RolloutScore.from_json(cast(Mapping[str, object], item.result)["score"]).value if finished else None
+    rollout = rollout_of(item)
+    result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
+    finished = result is not None
+    score = None if result is None else result.score.value
     indexes: dict[int, TrajectoryIndex] = {}
     record_ids: dict[int, list[str]] = {}
     positions: dict[str, int] = {}
@@ -749,12 +756,12 @@ class EvaluationResults:
         Without ``payload``, each item has an empty payload. Each rollout's payload repeats the evaluation's harness,
         and a harness tree holds its files: a read for the states or the scores of the rollouts leaves the payloads
         out, so it does not grow with the size of the harness. The ID of such an item gives its task and repeat
-        (``rollout_position``); the item gives no ``EvaluationRollout``."""
+        (``item_position``); the item gives no ``EvaluationRollout``."""
         prefix = rollout_item_id(evaluation_id, 0, 0).rsplit(":", 2)[0] + ":"
         found = self.queue.items(
             EVALUATIONS_QUEUE, scenario=scenario, kind=EVALUATION_ROLLOUT_KIND, id_prefix=prefix, payload=payload
         )
-        return tuple(sorted(found, key=lambda item: rollout_position(item.id)))
+        return tuple(sorted(found, key=lambda item: item_position(item.id)[1:]))
 
     def templates(self, evaluation_id: str, scenario: str, *, payload: bool = True) -> dict[int, WorkItem]:
         """The template items of one evaluation (``template_work``), by task index. Only an evaluation on e2b has
@@ -763,7 +770,7 @@ class EvaluationResults:
         found = self.queue.items(
             EVALUATIONS_QUEUE, scenario=scenario, kind=TASK_TEMPLATE_KIND, id_prefix=prefix, payload=payload
         )
-        return {int(item.id.rsplit(":", 1)[1]): item for item in found}
+        return {item_position(item.id)[1]: item for item in found}
 
     def read_results(self) -> None:
         """Fail the evaluations whose rollouts the queue lost (``fail_stopped``), then end each evaluation whose
@@ -788,8 +795,8 @@ class EvaluationResults:
                 if item.kind not in (EVALUATION_ROLLOUT_KIND, TASK_TEMPLATE_KIND):
                     continue
                 if settled.get(item.id) != settled_state(item):
-                    # The payload names the evaluation; ``EvaluationRollout`` wrote it (``to_payload``).
-                    evaluation_id = str(item.payload["evaluation_id"])
+                    # The ID names the evaluation, as the payload does.
+                    evaluation_id = item_position(item.id)[0]
                     touched[evaluation_id] = item.scenario
                     states.setdefault(evaluation_id, {})[item.id] = settled_state(item)
             for evaluation_id, scenario in touched.items():
@@ -867,7 +874,7 @@ class EvaluationResults:
             item = self.queue.read(EVALUATIONS_QUEUE, first_id)
             if item is None:
                 return None
-            first = EvaluationRollout.from_item(item)
+            first = rollout_of(item)
             for position in positions:
                 index, repeat = divmod(position, per_task)
                 self.queue.append(rollout_work(planned_rollout(first, request, index, repeat)))
@@ -931,26 +938,26 @@ class EvaluationResults:
                 logger.warning("evaluation %s of %s stopped: %s", evaluation_id, scenario, error)
                 # The rollouts end first, so that a reader that sees the failed evaluation counts them. Under this
                 # lock, no settle adds a rollout to the evaluation meanwhile.
+                self.queue.cancel_items(
+                    EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], FAILURES_ERROR
+                )
                 for item in items:
-                    self.queue.cancel(EVALUATIONS_QUEUE, item.id, FAILURES_ERROR)
                     if rollout_waits(item):
                         self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
-                for item in templates.values():
-                    self.queue.cancel(EVALUATIONS_QUEUE, item.id, FAILURES_ERROR)
                 stopped = current.store.evaluations.fail(evaluation_id, error=error, finished_at=time.time())
                 self.keep_progress(scenario, current.store.evaluations, stopped)
                 return
             # Each rollout has a fixed ID, so two settles at once add it once. The rollouts to add are those that the
             # queue does not hold, in task and repeat order.
             per_task = request.rollouts_per_task
-            held = {rollout_position(item.id) for item in items}
+            held = {item_position(item.id)[1:] for item in items}
             missing = [position for position in range(total) if divmod(position, per_task) not in held]
             waiting = len(missing)
             retry_waiting = [item for item in items if rollout_waits(item)]
             if waiting > 0 or retry_waiting:
                 # An evaluation on e2b can have template items and no rollout yet; the task's first rollout is the
                 # payload of its template item.
-                first = EvaluationRollout.from_item(seed or (items[0] if items else next(iter(templates.values()))))
+                first = rollout_of(seed or (items[0] if items else next(iter(templates.values()))))
                 # A rollout that requires prepared templates also waits for its task's template item, which a retry
                 # or a resume queued again. A task whose item the queue no longer holds lets its rollouts go: the
                 # worker then fails them, with that reason.
@@ -959,7 +966,7 @@ class EvaluationResults:
                     if first.requires_prepared_templates
                     else set()
                 )
-                ready = [item for item in retry_waiting if rollout_position(item.id)[0] not in building]
+                ready = [item for item in retry_waiting if item_position(item.id)[1] not in building]
                 # A retry or a resume can remove the limit while rollouts wait: then each one goes to the queue.
                 limit = request.max_concurrent_rollouts
                 free = waiting + len(retry_waiting) if limit is None else limit - sum(not item.final for item in items)
@@ -1004,20 +1011,13 @@ class EvaluationResults:
                 error = f"too many rollouts failed: the stop ended {len(cancelled)} rollouts, which wait for a resume"
             self.end(scenario, evaluation_id, request, result=None, error=error)
             return
-        first = EvaluationRollout.from_item(seed or items[0])
+        first = rollout_of(seed or items[0])
         if request.task_names:
-            names = list(dict.fromkeys(request.task_names[rollout_position(item.id)[0]] for item in items))
+            names = list(dict.fromkeys(request.task_names[item_position(item.id)[1]] for item in items))
         else:
             # An evaluation without accepted task names gets them from the retained rollout payloads.
-            names = list(dict.fromkeys(EvaluationRollout.from_item(item).task_name for item in items))
-        scores = [
-            (
-                RolloutScore.from_json(cast(Mapping[str, object], item.result)["score"])
-                if item.state == "finished"
-                else RolloutScore(None)
-            )
-            for item in items
-        ]
+            names = list(dict.fromkeys(rollout_of(item).task_name for item in items))
+        scores = [rollout_result(item).score if item.state == "finished" else RolloutScore(None) for item in items]
         result = PolicyEvaluation(first.policy_harness(), first.model, RolloutScores.by_task(names, scores))
         self.end(scenario, evaluation_id, request, result=result, error=None)
 
@@ -1282,13 +1282,16 @@ class ArtifactEvaluations:
             # ``settle`` adds rollouts under this lock and adds none to a failed evaluation, so the listed rollouts
             # are all that it will ever have.
             cancelled = current.store.evaluations.fail(evaluation_id, error=CANCELLED_ERROR, finished_at=time.time())
-            for item in self.results.rollouts(evaluation_id, scenario):
-                self.queue.cancel(EVALUATIONS_QUEUE, item.id, CANCELLED_ERROR)
+            # Only the IDs, the states and the metadata are read here, so the payloads stay in the store.
+            items = self.results.rollouts(evaluation_id, scenario, payload=False)
+            templates = self.results.templates(evaluation_id, scenario, payload=False)
+            self.queue.cancel_items(
+                EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], CANCELLED_ERROR
+            )
+            for item in items:
                 if rollout_waits(item):
                     # The rollout keeps the error of its last attempt.
                     self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
-            for item in self.results.templates(evaluation_id, scenario).values():
-                self.queue.cancel(EVALUATIONS_QUEUE, item.id, CANCELLED_ERROR)
             self.results.keep_progress(scenario, current.store.evaluations, cancelled)
         return cancelled
 
@@ -1412,12 +1415,12 @@ class ArtifactEvaluations:
             # retention deleted some rollouts.
             per_task = request.rollouts_per_task
             start = min(templates, default=len(request.task_names))
-            before = [item.id for item in items if cast(int, item.payload["task_index"]) < start]
+            before = [item.id for item in items if item_position(item.id)[1] < start]
             kept = before == [
                 rollout_item_id(evaluation_id, *divmod(position, per_task)) for position in range(len(before))
             ]
             if templates:
-                tasks = {cast(int, item.payload["task_index"]) for item in items}
+                tasks = {item_position(item.id)[1] for item in items}
                 kept = (
                     kept
                     and len(before) == start * per_task
@@ -1479,19 +1482,19 @@ class ArtifactEvaluations:
             # Each template item of these tasks that did not finish goes to the queue again, or back to it when the
             # queue no longer holds it, and the task's rollouts wait until it is final (``settle``).
             unprepared: set[int] = set()
-            if again and EvaluationRollout.from_item(again[0]).requires_prepared_templates:
+            if again and rollout_of(again[0]).requires_prepared_templates:
                 for item in again:
-                    index = cast(int, item.payload["task_index"])
+                    index = item_position(item.id)[1]
                     template = templates.get(index)
                     if index in unprepared or (template is not None and template.state == "finished"):
                         continue
                     if template is None:
-                        self.queue.append(template_work(EvaluationRollout.from_item(item)))
+                        self.queue.append(template_work(rollout_of(item)))
                     else:
                         self.queue.retry(EVALUATIONS_QUEUE, template.id)
                     unprepared.add(index)
-            waits = [item for item in again if cast(int, item.payload["task_index"]) in unprepared]
-            runs = [item for item in again if cast(int, item.payload["task_index"]) not in unprepared]
+            waits = [item for item in again if item_position(item.id)[1] in unprepared]
+            runs = [item for item in again if item_position(item.id)[1] not in unprepared]
             limit = request.max_concurrent_rollouts
             free = len(runs) if limit is None else max(limit - sum(not item.final for item in items), 0)
             # Under the scenario lock, a settle sees each of these rollouts either queued or marked to wait.
@@ -1842,8 +1845,7 @@ class ArtifactEvaluations:
             scores: dict[int, list[RolloutScore]] = {}
             for item in items or ():
                 if item.scenario == scenario and item.state == "finished" and not rollout_waits(item):
-                    score = RolloutScore.from_json(cast(Mapping[str, object], item.result)["score"])
-                    scores.setdefault(rollout_position(item.id)[0], []).append(score)
+                    scores.setdefault(item_position(item.id)[1], []).append(rollout_result(item).score)
             means = {index: mean_score(values) for index, values in scores.items()}
         if lowest_first:
             task_indexes = sorted(task_indexes, key=lambda index: (means.get(index) is None, means.get(index) or 0))
@@ -1860,7 +1862,7 @@ class ArtifactEvaluations:
             selected_tasks = set(task_indexes)
             matching: dict[int, list[int]] = {}
             for item in items or ():
-                index, repeat = rollout_position(item.id)
+                _, index, repeat = item_position(item.id)
                 if index not in selected_tasks or rollout_waits(item):
                     continue
                 if (state == "running" and item.state in ("assigned", "running")) or (
@@ -1925,9 +1927,11 @@ class ArtifactEvaluations:
         views: dict[tuple[int, int], dict[str, Any]] = {}
         for item in items:
             # The items can come without their payload, so the ID gives the rollout's task and repeat.
-            task_index, repeat = rollout_position(item.id)
+            _, task_index, repeat = item_position(item.id)
             waits = rollout_waits(item)
-            finished = item.state == "finished" and item.result is not None and not waits
+            result = (
+                EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" and not waits else None
+            )
             views[task_index, repeat] = {
                 "task": stored.request.task_names[task_index],
                 "task_index": task_index,
@@ -1938,15 +1942,11 @@ class ArtifactEvaluations:
                 "deferred_attempt_count": item.deferred_attempt_count,
                 "started_at": item.started_at,
                 "ended_at": None if waits else item.ended_at,
-                "score": cast(Mapping[str, object], item.result)["score"] if finished else None,
-                "rewards": cast(Mapping[str, object], item.result).get("rewards") if finished else None,
+                "score": None if result is None else result.score.to_json(),
+                "rewards": None if result is None or result.rewards is None else dict(result.rewards),
                 # A rollout that finished with a failed score keeps its reason in its result. A rollout that
                 # waits for a retry shows no result of its last attempt.
-                "error": (
-                    None
-                    if waits
-                    else (cast(Mapping[str, object], item.result).get("error") if finished else item.error)
-                ),
+                "error": None if waits else (item.error if result is None else result.error),
             }
         request = stored.request
         ordered: Iterator[tuple[int, int]]
@@ -1978,7 +1978,7 @@ class ArtifactEvaluations:
         if not calls:
             return listed
         evaluation_id = stored.evaluation_id
-        by_position = {rollout_position(item.id): item for item in items}
+        by_position = {item_position(item.id)[1:]: item for item in items}
         totals: dict[tuple[int, int], Mapping[Caller, EvaluationCallTotals]] = {}
         unread: list[tuple[int, int]] = []
         for view in listed:
@@ -2127,7 +2127,7 @@ class ArtifactEvaluations:
             return []
         if caller == "agent":
             return self.rollout_trajectories(scenario, evaluation_id, item, every_attempt=True)
-        rollout = EvaluationRollout.from_item(item)
+        rollout = rollout_of(item)
         place = self.call_store(scenario)
         written = sorted(
             (
@@ -2183,7 +2183,7 @@ class ArtifactEvaluations:
         Set ``every_attempt=True`` to include earlier attempts. Otherwise, read only the last attempt.
         Set ``include_records=False`` to omit ``extra.reef.records``.
         """
-        rollout = EvaluationRollout.from_item(item)
+        rollout = rollout_of(item)
         attempt = None if every_attempt else item.attempt_count
         calls = self.rollout_calls(scenario, evaluation_id, rollout.task_index, rollout.repeat, attempt=attempt)
         return iter_attempt_trajectories(scenario, evaluation_id, item, calls, include_records=include_records)
@@ -2239,7 +2239,7 @@ class ArtifactEvaluations:
 
     def summaries_json(self, scenario: str, *, limit: int = 50) -> list[dict[str, object]]:
         """At most ``limit`` evaluations of ``scenario``, newest first, each as its ``evaluation_summary`` with its
-        ``progress``.
+        ``progress`` and its ``start_id``: the ID of the start that made it, null for a start without an ID.
 
         The summary of an ended evaluation does not change until a retry or a resume gives it a new
         ``finished_at``. ``ended_summaries`` keeps it under ``(scenario, evaluation_id, finished_at)``, once
@@ -2260,6 +2260,8 @@ class ArtifactEvaluations:
                     if evaluation_id in kept:
                         self.ended_summaries.move_to_end((scenario, evaluation_id, cast(float, finished_at)))
             read = store.read_for_list([evaluation_id for evaluation_id, _ in ends if evaluation_id not in kept])
+            listed = [evaluation_id for evaluation_id, _ in ends]
+            start_ids = store.start_ids(listed) if isinstance(store, KeyedEvaluationStore) else {}
         for stored, view in zip(read, self.status_json(scenario, read), strict=True):
             summary = kept[stored.evaluation_id] = evaluation_summary(view)
             if stored.finished_at is not None and self.ended_progress.read(scenario, stored)[0]:
@@ -2268,7 +2270,11 @@ class ArtifactEvaluations:
                     if len(self.ended_summaries) > ENDED_PROGRESS_ENTRIES:
                         self.ended_summaries.popitem(last=False)
         # An evaluation that was deleted between the two reads is not listed.
-        return [kept[evaluation_id] for evaluation_id, _ in ends if evaluation_id in kept]
+        return [
+            {**kept[evaluation_id], "start_id": start_ids.get(evaluation_id)}
+            for evaluation_id in listed
+            if evaluation_id in kept
+        ]
 
     def newest(self, scenario: str, *, limit: int = 50) -> tuple[StoredEvaluation, ...]:
         """At most ``limit`` evaluations of ``scenario``, newest first."""

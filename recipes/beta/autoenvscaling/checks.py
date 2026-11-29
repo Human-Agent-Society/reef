@@ -459,6 +459,12 @@ class CalibrationCheck(TaskCheck):
     :data:`CALIBRATION_MIN_SCORED` rollouts scored, the task's difficulty is unknown, and the check could not run.
     When the generator service fails a rollout request, a refusing check raises ``GeneratorError``, and one that
     measures could not run.
+
+    This is the Solver-Guided Calibration of the AutoEnvScaling preprint. Upstream also gives a task below the band
+    one rollout with hints from the reference solution, which only its proposer's revision feedback reads; this
+    generator has no such feedback, so the check runs no hint rollout. The recipe gives a task its train/eval split
+    after ``validate``, so eval tasks are calibrated too. Each candidate costs up to ``max_rollouts`` scored rollouts,
+    and one more for each rollout that could not run.
     """
 
     stage: Literal["check", "calibration"] = "calibration"
@@ -630,9 +636,10 @@ class ContaminationCheck(TaskCheck):
     the oracle check. ``validate`` runs it on each task, and the generation report keeps its result.
 
     Tokens follow :func:`instruction_tokens` and windows follow :func:`instruction_ngrams`.
-    The recipe README's Contamination section gives the source of the default window size.
+    The rule is upstream AutoEnvScaling's, and the default window of 13 tokens is TMax's (Ivison et al., 2026,
+    ``allenai/TMax-15K``). The check compares text only, so it does not find a paraphrased copy.
     Any shared n-gram is a defect. The index is built once, so the check never fails to run.
-    It makes no model call and runs no sandbox.
+    It makes no model call and runs no sandbox. The agent's own ``task_check`` does not run it.
     """
 
     def __init__(self, instructions: Mapping[str, str], *, n: int, tasks_path: str, is_refusing: bool = True) -> None:

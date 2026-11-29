@@ -20,6 +20,8 @@ record-only starting stack and stays outside the catalog, and
 [beta recipes](#beta-recipes) join it once they publish learning results. The
 root [README](../README.md#-recipes-and-examples) and the
 [recipes guide](../docs/user-guide/recipes.rst) show the same catalog.
+To write a recipe, copy [minimal](minimal/), the smallest complete weight
+recipe, and read [Use or write a recipe](../docs/developer-guide/write-a-recipe.rst).
 
 ## Open-ended discovery
 
@@ -28,7 +30,7 @@ recipe makes repeated attempts and trains on those attempts at test time.
 
 | Recipe | Evolves | Code | Docs | Example |
 |---|---|---|---|---|
-| TTT-Discover | model weights | [`recipes/tttd/`](tttd/) | [TTT-Discover](../docs/user-guide/recipes/tttd.rst) | [TTT-Discover on circle packing and Erdős minimum overlap](tttd/examples/tttd/README.md) |
+| TTT-Discover | model weights | [`recipes/tttd/`](tttd/) | [TTT-Discover](tttd/README.md) | [TTT-Discover on circle packing and Erdős minimum overlap](tttd/examples/tttd/README.md) |
 | Guidance-TTT | guidance-model weights; the executor stays frozen | [`recipes/tttd/`](tttd/) | [Guidance-TTT](tttd/examples/guidance_ttt/README.md) | [Guidance-TTT on TriMul](tttd/examples/guidance_ttt/README.md) |
 
 [TTT-Discover](tttd/examples/tttd/README.md) separates a normal, service-agnostic rollout
@@ -50,11 +52,11 @@ responses from the update.
 
 | Recipe | Evolves | Code | Docs | Example |
 |---|---|---|---|---|
-| SAO | model weights | [`recipes/sao/`](sao/) | [SAO](../docs/user-guide/recipes/sao.rst) | [SAO on IMOAnswerBench](sao/examples/imo_answerbench/README.md), [SAO on CEO-Bench](sao/examples/ceobench/README.md) |
-| SDFT | model weights | [`recipes/sdft/`](sdft/) | [SDFT](../docs/user-guide/recipes/sdft.rst) | [SDFT on a skill stream](sdft/examples/skill_stream/README.md) |
-| SDPO | model weights | [`recipes/sdpo/`](sdpo/) | [SDPO](../docs/user-guide/recipes/sdpo.rst) | [SDPO on SciKnowEval Chemistry](sdpo/examples/sciknoweval/README.md) |
-| OPD | model weights | [`recipes/opd/`](opd/) | [OPD](../docs/user-guide/recipes/opd.rst) | [OPD on mathematical reasoning](opd/examples/math/README.md) |
-| GEPA | harness tree: rules, skills, and agent commands | [`recipes/gepa/`](gepa/) | [GEPA](../docs/user-guide/recipes/gepa.rst) | [GEPA on AIME 2025](gepa/examples/aime/README.md) |
+| SAO | model weights | [`recipes/sao/`](sao/) | [SAO](sao/README.md) | [SAO on IMOAnswerBench](sao/examples/imo_answerbench/README.md), [SAO on CEO-Bench](sao/examples/ceobench/README.md) |
+| SDFT | model weights | [`recipes/sdft/`](sdft/) | [SDFT](sdft/README.md) | [SDFT on a skill stream](sdft/examples/skill_stream/README.md) |
+| SDPO | model weights | [`recipes/sdpo/`](sdpo/) | [SDPO](sdpo/README.md) | [SDPO on SciKnowEval Chemistry](sdpo/examples/sciknoweval/README.md) |
+| OPD | model weights | [`recipes/opd/`](opd/) | [OPD](opd/README.md) | [OPD on mathematical reasoning](opd/examples/math/README.md) |
+| GEPA | harness tree: rules, skills, and agent commands | [`recipes/gepa/`](gepa/) | [GEPA](gepa/README.md) | [GEPA on AIME 2025](gepa/examples/aime/README.md) |
 | Meta-Harness | harness: complete trees | [`recipes/meta_harness/`](meta_harness/) | [Meta-Harness](meta_harness/README.md) | Meta-Harness on Terminal-Bench: [example](meta_harness/examples/terminal_bench/README.md), [results](meta_harness/RESULTS.md) |
 
 [SAO](sao/examples/imo_answerbench/README.md) is the functional smoke for the cookbook
@@ -104,7 +106,7 @@ recipe reads it out of the traffic it already serves.
 
 | Recipe | Evolves | Code | Docs | Example |
 |---|---|---|---|---|
-| OpenClaw-RL | model weights | [`recipes/openclawrl/`](openclawrl/) | [OpenClaw-RL](../docs/user-guide/recipes/openclawrl.rst) | [OpenClaw-RL on the GSM8K homework stream](openclawrl/examples/openclawrl/README.md) |
+| OpenClaw-RL | model weights | [`recipes/openclawrl/`](openclawrl/) | [OpenClaw-RL](openclawrl/README.md) | [OpenClaw-RL on the GSM8K homework stream](openclawrl/examples/openclawrl/README.md) |
 | ACE | harness rules: a playbook of lessons | [`recipes/ace/`](ace/) | [ACE](ace/README.md) | [online deployment](ace/examples/serve.yaml) |
 | ReasoningBank | harness skills: memory items | [`recipes/reasoning_bank/`](reasoning_bank/) | [ReasoningBank](reasoning_bank/README.md) | [online deployment](reasoning_bank/examples/serve.yaml) |
 
@@ -170,7 +172,7 @@ the verifier reward back at trial end (`harness/`), the loop written out
 under `recipes/beta/coral/` until complete, reproducible learning results are
 published. Integration and smoke tests validate the wiring but do not
 establish learning performance. See the recipe's
-[validation instructions](beta/coral/README.md#verifying-without-gpus).
+[validation instructions](beta/coral/README.md#run-the-example).
 
 [CORAL TTT](beta/coral/README.md) runs a
 [CORAL](https://github.com/Human-Agent-Society/CORAL) discovery task — parallel
@@ -209,6 +211,15 @@ can reach. The deployment selects it as the generator of the generated-task
 stages in its `pipeline` section, and the built-in generated-task recipe runs
 the tasks and trains on them. With `designer: prompt`, the generator service's
 one-reply prompt Designer rebuilds the same sessions as the baseline.
+
+[Continual environments](beta/continual_envs/README.md) are beta under
+`recipes/beta/continual_envs/`. A task generator sends the failed sessions of
+each window of live traffic to a generation service. The service mines
+environments from them, builds and reviews Harbor tasks, and keeps what its
+reviews learn about building tasks. The built-in generated-task recipe trains
+the policy on the tasks, and the next window is the traffic of the trained
+policy. A round starts only when a whole window of sessions waits
+(`min_source_records_per_round`).
 
 [Reefine](beta/reefine/README.md) is beta under `recipes/beta/reefine/`. It
 turns a plain-language request into a harness update: skills, rules, agent

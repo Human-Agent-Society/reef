@@ -10,8 +10,8 @@ recipe package (`recipes/sao/`). This directory holds the loop around it: three
 IMOAnswerBench problems as Harbor tasks, a Harbor agent that runs six scored
 rollouts per problem through Reef, and `run.py`, which runs the tasks in order.
 
-The [`sao` recipe page](../../../../docs/user-guide/recipes/sao.rst) documents
-the recipe's configuration and runtime metrics, and
+The [`sao` recipe README](../../README.md) documents
+the recipe's configuration, and
 [Evolve your model](../../../../docs/user-guide/evolve-your-model.rst) walks
 through the training stack this example starts. This README records the
 example's implementation details, its distance from the paper's protocol, and
@@ -444,7 +444,9 @@ We ran two SAO seeds and two GRPO(+DIS) runs of one seed on the mid-pass pool. T
 
 The GRPO(+DIS) collapse belongs to this setting; the proposed mechanism remains a hypothesis. The paper’s GRPO(+DIS) stays stable and finishes four IMO points behind SAO. Its vanilla GRPO collapses around step 160.
 
-Three of four runs ended in engine watchdog kills. Two followed publication pauses exceeding the SGLang scheduler’s 300-second watchdog; seed 1 failed after a weight update at step 61, with cause unresolved. Checkpoints use shared storage with a retention cap. `serve-30b-multi.yaml` now sets `save-interval` and `critic-save-interval` very large. This disables the actor and critic saves, and thus periodic publication. The weight-update path in this configuration has not been hardened.
+Three of four runs ended in engine watchdog kills. Two followed publication pauses exceeding the SGLang scheduler's 300-second watchdog; seed 1 failed after a weight update at step 61, with cause unresolved. Checkpoints use shared storage with a retention cap. `serve-30b-multi.yaml` now sets `save-interval` and `critic-save-interval` very large. The component does not read `save-interval`: it saves and publishes the actor after every job. The large `critic-save-interval` keeps the critic from saving. The weight-update path in this configuration has not been hardened.
+
+Both 30B configurations keep `no-save-optim`. Each job's driver then rebuilds the fp32 master weights from the saved bf16 weights and starts Adam again. With one optimizer step per job at lr 1e-6, most actor weights do not change ([#1624](https://github.com/Human-Agent-Society/reef/issues/1624)). These configurations train as intended only when the optimizer state carries from job to job ([#1663](https://github.com/Human-Agent-Society/reef/issues/1663)).
 
 ### Attempts that produced no result
 

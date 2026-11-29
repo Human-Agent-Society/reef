@@ -53,7 +53,6 @@ from pathlib import Path
 from typing import Any
 
 from reef.core.chat_rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, rendered_job_data
-from reef.core.errors import InternalError
 from reef.core.job_data import TaskSample
 from reef.core.weight_layout import ArtifactFormat
 from reef.execution.executor import resolve
@@ -65,13 +64,14 @@ from reef.train.learning_rate import (
     learning_rate_metrics,
     resolve_learning_rate_schedule_state,
 )
-from reef.train.local_jobs import LocalJobComponent
+from reef.train.local_jobs import LocalJobComponent, saved_checkpoints
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
 from reef.train.slime_backend.checkpoints import (
     START_STATE,
     SlimeRound,
     SlimeStart,
     check_schedule_state,
+    published_start,
     write_rollout_start,
 )
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
@@ -93,14 +93,23 @@ from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, TrainingBatchProcessor
 from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job, slime_payload_steps
-from reef.train.slime_backend.reef_adapters.startup import job_runtime_env, prepare_slime_arguments
+from reef.train.slime_backend.reef_adapters.startup import (
+    check_start_checkpoint,
+    job_runtime_env,
+    load_start_checkpoint,
+    prepare_slime_arguments,
+)
 from reef.train.slime_backend.reef_adapters.train_groups import (
     DEFAULT_TRAIN_TIMEOUT_S,
     SlimeTrainGroup,
     create_train_groups,
     merge_rank_metrics,
 )
-from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, critic_checkpoint_due
+from reef.train.slime_backend.reef_adapters.training_job.storage import (
+    CheckpointStorage,
+    critic_checkpoint_due,
+    latest_megatron_iteration,
+)
 from reef.train.slime_backend.resources import SlimeDeploymentResources, retire_lease
 from reef.train.slime_backend.rollout_group import (
     SERVING_FILE,
@@ -160,10 +169,11 @@ class SlimeJobs(LocalJobComponent):
     holds the jobs (see ``LocalJobComponent``) and ``reef-starts/rollout_<id>/``
     the start of each saved rollout: its ``start.json`` and, with LoRA, the
     published snapshot in ``release/adapter/``; ``reef-starts/base/`` is the
-    start of the startup weights, which holds its ``start.json`` alone. ``SlimeTrainingComponent`` (the component
+    start of the startup weights, which holds its ``start.json`` alone. A job trains only from a start in
+    ``reef-starts/``, whose checkpoints this save root holds. ``SlimeTrainingComponent`` (the component
     Reef calls) and ``SlimeJobRunner`` (the driver that trains a job) are the
-    two subclasses, over the same directories. A subclass names the rollout
-    whose weights the next job continues, ``held_rollout_id``. ``facts`` are the ``SlimeFacts`` of ``args``: the
+    two subclasses, over the same directories. A subclass says which starts a job may continue,
+    ``check_start``. ``facts`` are the ``SlimeFacts`` of ``args``: the
     artifact format, the default start's inputs, the parameters schema and the root start check are its answers.
     The name is ``SLIME_COMPONENT``, as the facts' is; a driver reads it before it reads any LoRA argument.
     """
@@ -185,10 +195,10 @@ class SlimeJobs(LocalJobComponent):
         """The save root of ``args``: the directory of the checkpoint roots, the jobs and the starts."""
         return save_root(args.save_hf)
 
-    @property
     @abstractmethod
-    def held_rollout_id(self) -> int | None:
-        """The rollout whose weights the next job continues, or ``None`` for the untrained weights."""
+    def check_start(self, job: TrainingJob, parameters: SlimeJobParameters) -> None:
+        """Raise ``ValueError`` unless the workers can continue the start of ``job``, whose parameters are
+        ``parameters``."""
 
     @property
     def facts(self) -> SlimeFacts:
@@ -221,14 +231,25 @@ class SlimeJobs(LocalJobComponent):
         return self.base_start
 
     def import_start(self, artifact_dir: Path) -> str:
-        """Always ``ValueError``, the facts' refusal: the workers cannot load a published snapshot."""
+        """The start that the snapshot in ``artifact_dir`` came from (``published_start``); ``ValueError``, the
+        facts' refusal, for a snapshot that notes none.
+
+        The workers load that start's Megatron checkpoint, with its optimizer state when it holds one, not the
+        snapshot's weights. ``check_job`` checks that the start is in this save root and that retention kept its
+        checkpoint.
+        """
         self.facts.check_import_start(artifact_dir)
-        raise InternalError("SlimeFacts.check_import_start refuses every snapshot")
+        return published_start(artifact_dir)
 
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
         return self.facts.parameters_schema(kind)
 
     def check_job(self, job: TrainingJob) -> None:
+        if Path(job.start).parent != self.starts_root:
+            raise ValueError(
+                f"the start {job.start} is not in {self.starts_root}: the workers train only from the checkpoints "
+                "of their own save root"
+            )
         parameters = SlimeJobParameters.from_parameters(job.parameters)
         dataset_family = self.args.loss_family == SLIME_NATIVE_FAMILY
         if parameters.dataset is not None:
@@ -251,18 +272,7 @@ class SlimeJobs(LocalJobComponent):
             resolve_loss_family(loss_family)
         except UnknownLossFamilyError as exc:
             raise ValueError(f"Slime has no loss family {loss_family!r} for the job's objective: {exc}") from exc
-        self.check_held_weights(SlimeStart.read(Path(job.start)).rollout_id, job.start)
-
-    def check_held_weights(self, rollout_id: int | None, start: str) -> None:
-        """Raise ``ValueError`` unless the next job continues the weights of ``rollout_id``, which ``start`` names.
-
-        ``None`` names the untrained weights, which a job continues only until the first rollout is saved.
-        """
-        held_rollout_id = self.held_rollout_id
-        if rollout_id != held_rollout_id:
-            held = "the startup weights" if held_rollout_id is None else f"the weights of rollout {held_rollout_id}"
-            wanted = "the startup weights" if rollout_id is None else f"rollout {rollout_id}"
-            raise ValueError(f"Slime continues {held}; a job cannot start from {wanted} ({start})")
+        self.check_start(job, parameters)
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """A task job runs Slime's own loop, with Harbor rollouts as its generate step, as ``harbor`` says.
@@ -366,6 +376,11 @@ class SlimeJobRunner(SlimeJobs):
         # that a restart stopped after Megatron saved that rollout writes that rollout's start when it resumes.
         self.loaded_rollout_id: int | None = self.next_rollout_id - 1 if self.next_rollout_id > 0 else None
         super().__init__(args, lora=lora)
+        # A job that continues an earlier rollout saves after the latest one, which Megatron's tracker names, so no
+        # two rollouts share an ID.
+        latest = latest_megatron_iteration(storage.megatron_root)
+        if latest is not None:
+            self.next_rollout_id = max(self.next_rollout_id, latest + 1)
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """A task job rolls its tasks out on this runner's rollout engines, as the ``harbor`` parameter says."""
@@ -375,9 +390,22 @@ class SlimeJobRunner(SlimeJobs):
             )
         super().check_task_jobs(parameters)
 
-    @property
-    def held_rollout_id(self) -> int | None:
-        return self.loaded_rollout_id
+    def check_start(self, job: TrainingJob, parameters: SlimeJobParameters) -> None:
+        """The workers hold one checkpoint: a job continues the rollout that they loaded."""
+        self.check_held_weights(SlimeStart.read(Path(job.start)).rollout_id, job.start)
+
+    def check_held_weights(self, rollout_id: int | None, start: str) -> None:
+        """Raise ``ValueError`` unless the workers hold the weights of ``rollout_id``, which ``start`` names.
+
+        ``None`` names the startup weights. The driver of each job loads the job's start
+        (``load_start_checkpoint``), so only a second job on the same workers can fail.
+        """
+        if rollout_id != self.loaded_rollout_id:
+            held = "the startup weights" if self.loaded_rollout_id is None else f"rollout {self.loaded_rollout_id}"
+            wanted = "the startup weights" if rollout_id is None else f"rollout {rollout_id}"
+            raise ValueError(
+                f"these Slime workers hold {held}; they cannot train a job that starts from {wanted} ({start})"
+            )
 
     def chat_template(self) -> ChatTemplate:
         """The chat template of ``--hf-checkpoint``'s tokenizer, with ``--apply-chat-template-kwargs``, which must be
@@ -852,15 +880,11 @@ class SlimeTrainingComponent(SlimeJobs):
             )
         super().__init__(args, lora=lora)
 
-    @property
-    def held_rollout_id(self) -> int | None:
-        """The latest rollout whose start a driver recorded, or ``None`` before the first."""
-        rollouts = [
-            int(path.name.removeprefix("rollout_"))
-            for path in self.starts_root.glob("rollout_*")
-            if (path / START_STATE).is_file()
-        ]
-        return max(rollouts, default=None)
+    def check_start(self, job: TrainingJob, parameters: SlimeJobParameters) -> None:
+        """A job's driver loads the checkpoint that the job continues: any rollout whose Megatron checkpoint
+        retention kept, or the startup weights (``check_start_checkpoint``)."""
+        rollout_id = continued_rollout_id(job, self.job_directory(job.job_id), Path(self.args.save))
+        check_start_checkpoint(self.args, rollout_id, parameters.load_optimizer_state)
 
     def driver_command(self, directory: Path) -> list[str]:
         """The command that runs the driver of the job in ``directory``."""
@@ -940,8 +964,28 @@ def settings_from_json(value: Mapping[str, Any]) -> SlimeSettings:
     return SlimeSettings(**{**value, "arguments": tuple(value["arguments"])})
 
 
-def start_slime_runner(settings: SlimeSettings, *, serving: bool = False) -> SlimeJobRunner:
+def continued_rollout_id(job: TrainingJob, directory: Path, megatron_root: Path) -> int | None:
+    """The rollout whose checkpoint the next driver of ``job`` loads, or ``None`` for the startup weights.
+
+    ``directory`` is the job's directory, which may not exist yet, and ``megatron_root`` the actor's Megatron root.
+    A job continues its start until it saves a rollout, and then its last saved rollout. After a restart that
+    stopped it once Megatron saved a rollout (``ROLLOUT_FILE`` names Megatron's latest iteration), it continues
+    that rollout, which ``SlimeJobRunner.run`` then records.
+    """
+    started = read_json(directory / ROLLOUT_FILE)
+    if started is not None and started["rollout_id"] == latest_megatron_iteration(megatron_root):
+        return started["rollout_id"]
+    saved = saved_checkpoints(directory)
+    return SlimeStart.read(Path(saved[-1].path if saved else job.start)).rollout_id
+
+
+def start_slime_runner(
+    settings: SlimeSettings, job: TrainingJob, directory: Path, *, serving: bool = False
+) -> SlimeJobRunner:
     """Prepare the arguments, place the job, start its workers (and engines) and return the runner.
+
+    The workers load the checkpoint that ``job``, whose directory is ``directory``, continues
+    (``continued_rollout_id``), with its optimizer state as the job's ``load_optimizer_state`` decides.
 
     With ``serving``, and arguments that give the rollout engines GPUs, the driver creates or attaches to the
     component's Slime serving session (``SlimeRolloutGroup``), which holds the GPUs and the engines across jobs,
@@ -953,6 +997,8 @@ def start_slime_runner(settings: SlimeSettings, *, serving: bool = False) -> Sli
         settings.arguments, loss_family=settings.loss_family, recipe=settings.recipe, execution=settings.execution
     )
     storage = prepare_checkpoint_storage(args, retention)
+    load_optimizer_state = SlimeJobParameters.from_parameters(job.parameters).load_optimizer_state
+    load_start_checkpoint(args, continued_rollout_id(job, directory, storage.megatron_root), load_optimizer_state)
     with_engines = serving and bool(args.rollout_num_gpus)
     runtime_env = job_runtime_env()
     if with_engines:

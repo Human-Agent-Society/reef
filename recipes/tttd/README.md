@@ -1,29 +1,90 @@
-# tttd
+# TTT-Discover
 
-Reproduction of [Learning to Discover at Test Time](https://arxiv.org/abs/2601.16175) as a Reef weight-training recipe. TTT-Discover makes repeated attempts at one hard problem at test time: rollouts arrive as a fixed grid of sibling attempts, the step trains on the whole group, and the next grid runs on the weights it produced. The package holds the method; the search loop that drives it lives in [examples/tttd](examples/tttd/README.md).
+TTT-Discover ([Learning to Discover at Test Time, arXiv:2601.16175](https://arxiv.org/abs/2601.16175)) makes
+repeated attempts at one hard problem and trains the model while it searches.
 
-- Paper: [arXiv:2601.16175](https://arxiv.org/abs/2601.16175)
-- Pins: `slime` pinned to `THUDM/slime@8a53b680e82932dabb48cbfcd34f749854400857` (via `pyproject.toml` `dependency-groups.runtime`); the completed run used Slime `41014d1f` and `Qwen/Qwen3-8B` with thinking, rank-32 LoRA, Adam lr `4e-5`, and the Erdos minimum-overlap task
-- Claim scope: a result-level reproduction of the paper's Qwen3-8B Erdos experiment at half its rollout budget (eight groups of 32 against the paper's 64 per group). 50 steps in about 22.6 hours on one four-B200 node reached a best certified C5 upper bound of 0.380916 against 0.380932 in the paper's Table 2.
+## What it trains
 
-## Layout
+The served model's weights, as a LoRA adapter. Each step is a grid of `groups-per-step` groups of
+`rollouts-per-group` sibling rollouts. Each report gives one rollout's score and its place in the grid:
+
+```json
+{"references": ["<inference receipt>"], "score": 1.0,
+ "metadata": {"step": 0, "group": 0, "rollout": 0, "groups_per_step": 8, "rollouts_per_group": 64}}
+```
+
+When the grid is complete, the `tttd` objective trains on it with grouped adaptive-entropic advantages and a KL
+term to the frozen base model. The step drops each group whose rollouts all have the same reward. The next grid
+runs on the new weights.
+
+## When to use it
+
+- One problem with a measurable score and no known answer, such as a packing or a bound to improve.
+
+Use a new scenario for each problem: the model specializes on it. For several independent questions with a
+checker, use [SAO](../sao/README.md) or [SDPO](../sdpo/README.md).
+
+## Requirements
+
+- Linux, Docker and the Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
+- Four GPUs for the example: two train and two serve. The example's README recommends at least 256 GiB of host
+  memory for the 8 by 64 grid.
+- On [Tinker](../../docs/user-guide/tinker.rst) instead of Slime: a Tinker account and `TINKER_API_KEY`. Start with
+  the [two-rollout smoke](../../tutorials/tinker/README.md).
+
+## Run the example
+
+```bash
+cd recipes/tttd/examples/tttd
+./run.sh
+```
+
+`run.sh` downloads Qwen3-8B on the first run. It runs one step of Erdős minimum overlap with eight groups of 64
+rollouts, and exits when Reef has committed the step. `TTTD_TASK=circle_packing_26` or `circle_packing_32` runs a
+packing problem in its own scenario and state directory. [TTT-Discover on Reef](examples/tttd/README.md) covers the
+smaller grids, `serve-tinker.yaml`, the program contracts and restarts.
+
+[Guidance-TTT](examples/guidance_ttt/README.md) runs on this recipe. It trains a guidance model while a frozen
+executor writes the programs.
+
+## Configuration
+
+- `pipeline.record2sample.config.groups-per-step` and `rollouts-per-group`: the grid (8 by 64 by default,
+  [`TTTDSettings`](stages.py)). A report must announce the same grid.
+- `pipeline.sample2job.config.job-samples`: set it to groups times rollouts. On Slime, set `global-batch-size` to
+  the same product; on Tinker, `batch-size` must not exceed it.
+- `training.options`: the LoRA flags (`megatron-lora-rank`, `megatron-lora-alpha`) and `kl-coef` on Slime.
+
+The [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys. Track the best
+archived score: the mean reward can fall while it rises.
+
+## Results
+
+- [Formal 8x64 results](examples/tttd/README.md#formal-8x64-results): one Slime run per task on Qwen3-8B. Erdős
+  minimum overlap reached 0.38094 in 25 steps (paper: 0.38093). Circle packing reached 2.635983 for 26 circles and
+  2.939573 for 32 circles in 50 steps (paper: 2.635983 and 2.939572).
+- [Earlier Erdős experiment](examples/tttd/README.md#earlier-erdős-50-step-experiment): 50 steps with 8 groups of
+  32 rollouts reached 0.380916.
+- [Guidance-TTT](examples/guidance_ttt/README.md#results): paper results and earlier Reef runs.
+
+The Tinker backend has no measured results.
+
+## Files
 
 ```text
 tttd/
-  recipe.py        TTTDRecipe: default objective, loss family "tttd", default pipeline stages
-  processor.py     the stages: TTTDSamples owns the grid; TTTDJobData reads it
-  objective.py     grouped adaptive-entropic advantages, which each backend's objective trains
-  report.py        TTTDGroupedRolloutReport, the declared report schema
-  tinker.py        the Tinker objective, remote importance-sampling loss and centered frozen-base KL
-  slime/           the Slime objective and loss family: the grouped entropic loss
-  examples/tttd/   the runnable search: Harbor tasks, PUCT archive, serve.yaml, results
-  examples/guidance_ttt/  the summary-only guidance variant on the same recipe
+  __init__.py            exports the recipe, its report and its stages; registers the Slime and Tinker objectives
+  recipe.py              TTTDRecipe: the report contract, the tttd objective, the stages
+  report.py              TTTDGroupedRolloutReport: one rollout's score and its place in the grid
+  stages.py              TTTDSamples (the grid) and TTTDJobData (one complete grid, one job)
+  objective.py           the grouped adaptive-entropic advantages that both backends train
+  tinker.py              the Tinker objective: importance-sampling loss and the KL to the base model
+  slime/
+    __init__.py          the Slime objective and loss family
+    objective.py         the torch loss that Slime's workers load
+  examples/
+    tttd/                Erdős minimum overlap and circle packing as Harbor tasks, with a PUCT search
+    guidance_ttt/        Guidance-TTT on four discovery tasks
 ```
 
-## Where the rest is documented
-
-[The tttd recipe page](../../docs/user-guide/recipes/tttd.rst) covers the runtime sequence, a reduced smoke, and recovery behavior, and the [example README](examples/tttd/README.md) records implementation details, paper fidelity, and the completed reproduction.
-
-The optional [Tinker backend](../../docs/user-guide/tinker.rst) reuses the same recipe, grouped objective, and feedback protocol. Start with the [two-rollout smoke](../../tutorials/tinker/README.md); the benchmark results above were obtained with Slime and are not Tinker validation results.
-
-[Guidance-TTT](../../docs/user-guide/recipes/guidance-ttt.rst) trains the guide while keeping the executor frozen. Its example includes Polyomino Packing, Lasso Path, AHC058, and TriMul.
+The tests are in [`tests/recipes/tttd/`](../../tests/recipes/tttd/).

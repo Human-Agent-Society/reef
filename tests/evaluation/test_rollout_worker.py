@@ -26,6 +26,7 @@ from tests.support.polling import wait_until
 from reef.artifact.artifact import Artifact
 from reef.core.errors import ReefError, UpstreamLimit
 from reef.core.evaluation import FAILED, EvaluationCall, EvaluationTrajectory, PolicyModel, RolloutScore
+from reef.core.messages import MessageError
 from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.evaluation import artifact_endpoint
@@ -33,10 +34,12 @@ from reef.evaluation.artifact_endpoint import CandidateArtifacts
 from reef.evaluation.rollout_worker import (
     AGENT_TIMEOUT_ENV,
     EVALUATION_ROLLOUT_KIND,
+    EVALUATIONS_CONTRACT,
     EVALUATIONS_QUEUE,
     PREPARED_DIGEST_RESULT,
     PREPARED_IMAGES_RESULT,
     TASK_TEMPLATE_KIND,
+    TASK_TEMPLATE_KIND_CONTRACT,
     TREE_AGENT_TIMEOUT_S,
     CandidateEndpoint,
     CandidateEndpoints,
@@ -45,13 +48,17 @@ from reef.evaluation.rollout_worker import (
     LocalCandidateEndpoints,
     ModelCallRefusal,
     RolloutCalls,
+    RolloutResult,
+    TaskTemplateResult,
     TaskTemplateWorker,
     TreeHarness,
     agent_timeout_seconds,
     check_finish_timeout,
     evaluation_call,
+    item_position,
     reply_summary,
     rollout_item_id,
+    rollout_of,
     run_while_held,
     template_item_id,
     verifier_output,
@@ -245,7 +252,7 @@ def test_a_rollout_whose_sandbox_found_no_capacity_waits_and_its_worker_runs_oth
     large = replace(rollout(), task_index=0, task_name="large")
     small = replace(rollout(), task_index=1, task_name="small")
     for value in (large, small):
-        queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_payload()))
+        queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     lab = SandboxErrorLab(tmp_path / "t", "SandboxCapacityError", "no node has 12 vCPUs free", frozenset({"large"}))
     worker = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab)
     taken_at = time.time()
@@ -282,7 +289,7 @@ def test_the_error_that_ended_a_trial_decides_whether_its_rollout_waits_fails_or
 ):
     queue = memory_coordination().work_queue
     value = rollout()
-    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     reason = "the service's reason"
     lab = SandboxErrorLab(tmp_path / "t", exception_type, reason)
     observer = ReadingObserver()
@@ -369,7 +376,7 @@ class CalledThenFailedLab(TaskLab):
 def test_a_rollout_that_called_the_model_and_failed_finishes_with_its_reason(tmp_path):
     queue = memory_coordination().work_queue
     value = replace(rollout(), agent={"name": "x", "kwargs": {"api_base": "{base_url}/v1"}})
-    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     worker = ServedWorker(queue, AnsweringEndpoints(tmp_path / "tasks"), worker_id="w", lab=CalledThenFailedLab())
     assert worker.run_once() is True
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
@@ -416,7 +423,7 @@ def test_a_rollout_whose_verifier_sandbox_was_refused_gets_no_score(
 ):
     queue = memory_coordination().work_queue
     value = replace(rollout(), agent={"name": "x", "kwargs": {"api_base": "{base_url}/v1"}})
-    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     reason = "the service's reason"
     lab = CalledThenVerifierSandboxErrorLab(tmp_path / "trials", exception_type, reason)
     worker = ServedWorker(queue, AnsweringEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab)
@@ -435,16 +442,16 @@ def turn(path: str, status: int, response: dict[str, object] | None) -> Captured
 def test_a_rollout_item_round_trips_and_names_its_place_in_the_evaluation():
     value = rollout(repeat=1)
     queue = memory_coordination().work_queue
-    item = queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_payload()))
+    item = queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     assert item.id == rollout_item_id("e1", 2, 1) == "evaluation_rollout:e1:00002:00001"
-    assert EvaluationRollout.from_item(item) == value
+    assert rollout_of(item) == value
 
 
 @pytest.mark.unit
 def test_a_rollout_that_cannot_reach_its_candidate_is_retried_then_fails():
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 2})
     value = rollout()
-    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     worker = ServedWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")
 
     assert worker.run_once() is True
@@ -512,7 +519,7 @@ class ToolTaskEndpoints(OpenEndpoints):
 def test_a_tree_rollout_whose_task_needs_what_the_agent_lacks_fails_for_good_before_serving(tmp_path):
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 3})
     value = replace(rollout(), agent=None, tree=TreeHarness("codex", "openai-responses", {}))
-    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     worker = ServingRefusedWorker(queue, ToolTaskEndpoints(tmp_path), worker_id="evaluation-1")
 
     assert worker.run_once() is True
@@ -798,7 +805,7 @@ def provider_rollouts(
     agent = {"name": "x", "kwargs": {"api_base": "{base_url}/v1"}}
     values = [replace(rollout(repeat), agent=agent) for repeat in range(repeats)]
     for value in values:
-        queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_payload()))
+        queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     return queue, values, ServedWorker(queue, LocalCandidateEndpoints(artifacts), worker_id="w", lab=lab), artifacts
 
 
@@ -1008,7 +1015,9 @@ def test_rollout_calls_name_a_service_failure_that_took_the_last_call_or_much_of
 
 
 @pytest.mark.unit
-def test_a_rollout_whose_inference_service_failed_its_last_call_gets_no_score_and_runs_again(tmp_path):
+def test_a_rollout_whose_inference_service_failed_its_last_call_gets_no_score_and_runs_again(tmp_path, monkeypatch):
+    # The endpoint sends a call again after a 502; a short wait keeps those tries fast.
+    monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
     # The trial ends without an agent error, and its verifier writes 0, as a verifier does for work never done.
     lab = CallingLab(2, reward=0.0, fails_after_refusal=False)
     broken = (502, {"error": {"message": "the engine stopped"}}, {})
@@ -1222,7 +1231,7 @@ def test_a_template_item_waits_again_for_a_template_that_found_no_free_builder(m
     endpoints = OpenEndpoints(tmp_path / "tasks")
     value = e2b_rollout()
     item_id = template_item_id(value.evaluation_id, value.task_index)
-    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", TASK_TEMPLATE_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", TASK_TEMPLATE_KIND, value.to_json()))
     worker = TaskTemplateWorker(queue, endpoints, DockerfileTemplateBuilder(), worker_id="w")
     assert worker.run_once() is True
     assert queue.read(EVALUATIONS_QUEUE, item_id).state == "finished"
@@ -1244,7 +1253,7 @@ def test_a_template_item_fails_as_retryable_when_its_template_is_not_ready(monke
     queue = memory_coordination().work_queue
     value = e2b_rollout()
     item_id = template_item_id(value.evaluation_id, value.task_index)
-    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", TASK_TEMPLATE_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", TASK_TEMPLATE_KIND, value.to_json()))
     worker = TaskTemplateWorker(queue, OpenEndpoints(tmp_path / "tasks"), DockerfileTemplateBuilder(), worker_id="w")
     assert worker.run_once() is True
     item = queue.read(EVALUATIONS_QUEUE, item_id)
@@ -1268,7 +1277,7 @@ def test_a_template_item_builds_with_the_deployments_builder_and_not_from_the_do
     endpoints = OpenEndpoints(tmp_path / "tasks")
     value = e2b_rollout()
     item_id = template_item_id(value.evaluation_id, value.task_index)
-    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", TASK_TEMPLATE_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", TASK_TEMPLATE_KIND, value.to_json()))
     builder = RecordedBuilder()
     assert TaskTemplateWorker(queue, endpoints, builder, worker_id="w").run_once() is True
     assert queue.read(EVALUATIONS_QUEUE, item_id).state == "finished"
@@ -1337,7 +1346,7 @@ def test_a_template_item_builds_for_the_owner_of_the_scenarios_record_and_never_
     # The scenario's name is a slug that says nothing of its owner.
     value = replace(e2b_rollout(), scenario="eval-run-3f9a", owner=queued_owner)
     item_id = template_item_id(value.evaluation_id, value.task_index)
-    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
     builder = OwnerBuilder()
     worker = TaskTemplateWorker(queue, OwnedEndpoints(tmp_path / "tasks", record_owner), builder, worker_id="w")
     assert worker.run_once() is True
@@ -1370,7 +1379,7 @@ def test_a_template_item_gives_the_builder_its_pinned_task_digest(tmp_path):
     digest = "1" * 64
     value = replace(e2b_rollout(), owner=owner, task_digest=digest)
     item_id = template_item_id(value.evaluation_id, value.task_index)
-    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
     builder = InheritedVersionBuilder()
     worker = TaskTemplateWorker(queue, VersionEndpoints(tmp_path / "tasks", owner), builder, worker_id="w")
     assert worker.run_once() is True
@@ -1389,7 +1398,7 @@ def test_a_queued_pinned_template_never_uses_a_legacy_builder(tmp_path, builder_
     owner = "workspace-7"
     value = replace(e2b_rollout(), owner=owner, task_digest="1" * 64)
     item_id = template_item_id(value.evaluation_id, value.task_index)
-    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
     builder = builder_type()
     worker = TaskTemplateWorker(queue, VersionEndpoints(tmp_path / "tasks", owner), builder, worker_id="w")
     assert worker.run_once() is True
@@ -1491,7 +1500,7 @@ def test_template_and_trial_resolve_the_same_local_task(tmp_path, pinned, resolv
     value = replace(e2b_rollout(), task_digest=admitted_digest if pinned else None)
     queue = memory_coordination().work_queue
     item_id = template_item_id(value.evaluation_id, value.task_index)
-    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
     prepared = []
     assert TaskTemplateWorker(queue, endpoints, Builder(), worker_id="template").run_once()
     template = queue.read(EVALUATIONS_QUEUE, item_id)
@@ -1521,7 +1530,7 @@ def finished_template(queue: WorkQueue, value: EvaluationRollout, error: str | N
     """Add the template item of ``value``'s task, and end it: finished when ``error`` is None, else failed for good
     with ``error``."""
     item_id = template_item_id(value.evaluation_id, value.task_index)
-    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
     assert queue.take(EVALUATIONS_QUEUE, "builder", [TASK_TEMPLATE_KIND]).id == item_id
     if error is None:
         queue.finish(EVALUATIONS_QUEUE, item_id, "builder", {})
@@ -1542,7 +1551,7 @@ def test_a_rollout_that_requires_prepared_templates_runs_no_trial_without_them(t
     value = replace(e2b_rollout(), requires_prepared_templates=True)
     if template_error is not None:
         finished_template(queue, value, template_error)
-    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     # No candidate is served and the lab runs no trial, which would write under ``trials``.
     lab = NoSandboxLab(tmp_path / "trials")
     worker = ServingRefusedWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1", lab=lab)
@@ -1574,7 +1583,7 @@ def test_the_trial_of_a_rollout_that_requires_prepared_templates_builds_no_templ
         requires_prepared_templates=requires,
     )
     finished_template(queue, value, None)
-    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     lab = EnvironmentLab()
     worker = ServedWorker(queue, AnsweringEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab)
     assert worker.run_once() is True
@@ -1636,14 +1645,14 @@ def test_a_trial_starts_the_prepared_images_that_its_template_item_made_for_its_
         requires_prepared_templates=requires,
     )
     item_id = template_item_id(value.evaluation_id, value.task_index)
-    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", TASK_TEMPLATE_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", TASK_TEMPLATE_KIND, value.to_json()))
     endpoints = DigestEndpoints(tmp_path / "tasks", TASK_DIGEST)
     assert TaskTemplateWorker(queue, endpoints, ImageBuilder([PREPARED_ENTRY]), worker_id="t").run_once()
     template = queue.read(EVALUATIONS_QUEUE, item_id)
     # The item keeps the images with the task files that they were verified for.
     assert template.state == "finished"
     assert template.result == {PREPARED_IMAGES_RESULT: [PREPARED_ENTRY], PREPARED_DIGEST_RESULT: TASK_DIGEST}
-    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     lab = EnvironmentLab()
     assert ServedWorker(queue, endpoints, worker_id="w", lab=lab).run_once() is True
     assert queue.read(EVALUATIONS_QUEUE, value.item_id()).state == "finished"
@@ -1668,10 +1677,10 @@ def test_a_trial_starts_no_prepared_image_of_other_or_unknown_task_files(tmp_pat
     queue = memory_coordination().work_queue
     value = replace(e2b_rollout(), agent={"name": "x", "kwargs": {"api_base": "{base_url}/v1"}})
     item_id = template_item_id(value.evaluation_id, value.task_index)
-    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
     assert queue.take(EVALUATIONS_QUEUE, "builder", [TASK_TEMPLATE_KIND]).id == item_id
     queue.finish(EVALUATIONS_QUEUE, item_id, "builder", result)
-    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     lab = EnvironmentLab()
     assert ServedWorker(queue, DigestEndpoints(tmp_path / "tasks", resolved), worker_id="w", lab=lab).run_once()
     [environment] = lab.environments
@@ -1683,7 +1692,7 @@ def test_a_template_item_whose_builder_gives_forged_images_fails_as_retryable(tm
     queue = memory_coordination().work_queue
     value = e2b_rollout()
     item_id = template_item_id(value.evaluation_id, value.task_index)
-    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", TASK_TEMPLATE_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", TASK_TEMPLATE_KIND, value.to_json()))
     forged = [{**PREPARED_ENTRY, "image": "registry.example/tasks/add:latest"}]
     endpoints = DigestEndpoints(tmp_path / "tasks", TASK_DIGEST)
     assert TaskTemplateWorker(queue, endpoints, ImageBuilder(forged), worker_id="t").run_once()
@@ -1699,9 +1708,132 @@ def test_only_a_rollout_on_e2b_requires_prepared_templates():
         replace(e2b_rollout(), owner="")
     value = replace(e2b_rollout(), owner="workspace-7", requires_prepared_templates=True)
     item = memory_coordination().work_queue.append(
-        NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_payload())
+        NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json())
     )
-    assert EvaluationRollout.from_item(item) == value
+    assert rollout_of(item) == value
+
+
+def tree_rollout() -> EvaluationRollout:
+    tree = TreeHarness("codex", "responses", {"AGENTS.md": "Be brief."}, {"REEF_AGENT_TIMEOUT_SECONDS": "60"})
+    return replace(e2b_rollout(), agent=None, tree=tree, owner="w", requires_prepared_templates=True)
+
+
+@pytest.mark.unit
+def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_before_them():
+    tree = tree_rollout()
+    pinned = replace(tree, task_digest=TASK_DIGEST)
+    # The payload as ``EvaluationRollout.to_payload`` wrote it: ``task_digest`` is left out when None.
+    old = {
+        "scenario": "s",
+        "evaluation_id": "e1",
+        "artifact_id": "artifact-1",
+        "component": "weights",
+        "task_index": 2,
+        "task_name": "add",
+        "repeat": 0,
+        "model": {"name": "m", "adapter": "a"},
+        "agent": None,
+        "environment": "e2b",
+        "selection": {"weights": "artifact-1"},
+        "tree": {
+            "adapter": "codex",
+            "api": "responses",
+            "files": {"AGENTS.md": "Be brief."},
+            "env": {"REEF_AGENT_TIMEOUT_SECONDS": "60"},
+        },
+        "log_probs": False,
+        "owner": "w",
+        "requires_prepared_templates": True,
+    }
+    assert tree.to_json() == old and pinned.to_json() == {**old, "task_digest": TASK_DIGEST}
+    assert rollout(1).to_json()["agent"] == {"name": "x"} and rollout(1).to_json()["tree"] is None
+    for value in (rollout(1), tree, pinned):
+        assert EvaluationRollout.from_json(value.to_json()) == value
+    # A rollout that an older Reef queued has none of the last four keys, and its tree has no env.
+    older = {
+        key: item for key, item in old.items() if key not in ("log_probs", "owner", "requires_prepared_templates")
+    }
+    older["tree"] = {"adapter": "codex", "api": "responses", "files": {"AGENTS.md": "Be brief."}}
+    assert EvaluationRollout.from_json(older) == replace(
+        tree, tree=replace(tree.tree, env={}), owner=None, requires_prepared_templates=False
+    )
+    # The two kinds share the payload: a template item is the task's first rollout.
+    template = TASK_TEMPLATE_KIND_CONTRACT.new_work(
+        EVALUATIONS_QUEUE, template_item_id("e1", 2), "s", TASK_TEMPLATE_KIND, tree
+    )
+    assert rollout_of(memory_coordination().work_queue.append(template)) == tree
+
+    # The rollout result as ``run_item`` wrote it: ``{score, rewards, error}``, null too.
+    scored = RolloutResult(RolloutScore(0.5), {"reward": 0.5, "steps": 3})
+    failed = RolloutResult(RolloutScore(None), None, "the agent timed out")
+    assert scored.to_json() == {"score": 0.5, "rewards": {"reward": 0.5, "steps": 3}, "error": None}
+    assert failed.to_json() == {"score": FAILED, "rewards": None, "error": "the agent timed out"}
+    for result in (scored, failed):
+        assert RolloutResult.from_json(result.to_json()) == result
+    # A result that an older Reef stored has only its score.
+    assert RolloutResult.from_json({"score": 1.0}) == RolloutResult(RolloutScore(1.0))
+
+    # The template result: ``{}`` without images, else the images and the digest that the builder made them for.
+    images = TaskTemplateResult.from_json({PREPARED_IMAGES_RESULT: [PREPARED_ENTRY], PREPARED_DIGEST_RESULT: None})
+    assert TaskTemplateResult().to_json() == {}
+    assert images.to_json() == {PREPARED_IMAGES_RESULT: [PREPARED_ENTRY], PREPARED_DIGEST_RESULT: None}
+    for result in (TaskTemplateResult(), images, replace(images, task_digest=TASK_DIGEST)):
+        assert TaskTemplateResult.from_json(result.to_json()) == result
+    assert EVALUATIONS_CONTRACT.work_kind(TASK_TEMPLATE_KIND) is TASK_TEMPLATE_KIND_CONTRACT
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"scenario": None}, "scenario must be a non-empty string"),
+        ({"task_index": -1}, "task_index must be an integer from 0"),
+        ({"agent": None}, "exactly one of agent and tree"),
+        ({"model": {"name": "m"}}, "a policy model is an object of name and adapter"),
+        ({"tree": {"adapter": "codex", "api": "responses"}}, "tree: files must be a JSON object"),
+        ({"log_probs": "yes"}, "log_probs must be true or false"),
+        ({"task_digest": "abc"}, "task_digest must be a files digest"),
+    ],
+)
+def test_a_payload_that_is_not_a_rollout_raises_message_error(change, message):
+    with pytest.raises(MessageError, match=re.escape(message)):
+        EvaluationRollout.from_json({**rollout().to_json(), **change})
+
+
+@pytest.mark.unit
+def test_a_missing_key_of_a_rollout_or_a_bad_result_raises_message_error_and_not_key_error():
+    payload = rollout().to_json()
+    for key in ("agent", "tree", "selection"):
+        with pytest.raises(MessageError, match=key):
+            EvaluationRollout.from_json({name: value for name, value in payload.items() if name != key})
+    with pytest.raises(MessageError, match="score"):
+        RolloutResult.from_json({"rewards": None})
+    with pytest.raises(MessageError, match="rewards must be a JSON object"):
+        RolloutResult.from_json({"score": 1.0, "rewards": [1.0]})
+    with pytest.raises(MessageError, match=PREPARED_IMAGES_RESULT):
+        TaskTemplateResult.from_json({PREPARED_IMAGES_RESULT: [PREPARED_ENTRY, PREPARED_ENTRY]})
+
+
+@pytest.mark.unit
+def test_a_malformed_rollout_payload_is_retried_until_its_attempts_run_out():
+    # The workers fail no error for good by its type (``permanent_errors``), and a bad payload is no exception.
+    queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 2})
+    payload = {key: value for key, value in rollout().to_json().items() if key != "scenario"}
+    queue.append(NewWork(EVALUATIONS_QUEUE, rollout().item_id(), "s", EVALUATION_ROLLOUT_KIND, payload))
+    worker = EvaluationRolloutWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")
+    assert worker.run_once() is True
+    item = queue.read(EVALUATIONS_QUEUE, rollout().item_id())
+    assert item.state == "queued" and "scenario must be a non-empty string" in item.error
+    assert worker.run_once() is True
+    assert queue.read(EVALUATIONS_QUEUE, rollout().item_id()).state == "failed"
+
+
+@pytest.mark.unit
+def test_the_id_of_a_rollout_or_template_item_names_its_evaluation_task_and_repeat():
+    assert item_position(rollout_item_id("e:1", 3, 4)) == ("e:1", 3, 4)
+    assert item_position(template_item_id("e:1", 3)) == ("e:1", 3, 0)
+    with pytest.raises(ValueError, match="not the ID of an item of the evaluations queue"):
+        item_position("serve_artifact:e1:00003")
 
 
 class HeldLab(CalledThenFailedLab):
@@ -1742,7 +1874,7 @@ def held_rollout(task_index: int, task_name: str) -> EvaluationRollout:
 
 
 def add_rollout(queue: WorkQueue, value: EvaluationRollout) -> None:
-    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
 
 
 @pytest.mark.unit
@@ -1916,7 +2048,7 @@ def test_the_cutoff_of_the_rollouts_does_not_wait_for_the_stop_of_the_template_w
     add_rollout(queue, value)
     template = e2b_rollout()
     template_id = template_item_id(template.evaluation_id, template.task_index)
-    queue.append(NewWork(EVALUATIONS_QUEUE, template_id, "s", TASK_TEMPLATE_KIND, template.to_payload()))
+    queue.append(NewWork(EVALUATIONS_QUEUE, template_id, "s", TASK_TEMPLATE_KIND, template.to_json()))
     lab = HeldLab("add")
     endpoints = AnsweringEndpoints(tmp_path / "tasks")
     rollouts = ServedWorker(

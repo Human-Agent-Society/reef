@@ -56,10 +56,18 @@ class Recipe:
     (``reef.control.scenario.factory.read_trainer_specs``). Every member is
     a function of the configuration and its arguments, and a recipe builds no
     runtime, training component or store.
+
+    A subclass overrides these hooks: :meth:`pipeline_spec` (its stages), :attr:`report_type`,
+    :meth:`build_components` and :meth:`default_start`. It declares its settings as ``config_field`` fields, and
+    its config sections with the class attributes ``config_sections``, ``refused_sections`` and
+    ``section_defaults``. The deployment's ``activation`` section gives :meth:`activation_rule`.
     """
 
     config_sections: ClassVar[tuple[str, ...]] = ()
-    """Opaque config sections validated by the recipe alongside its declared fields."""
+    """The keys under ``recipe.config`` that the loader keeps as config sections, at the top of the flat recipe
+    config, instead of as fields under ``data`` (``reef.recipe.config.recipe_config_from_section``). A
+    ``section_field`` or ``reader_field`` of the class reads each section: for example ``evolution`` of
+    ``HarnessEvolutionRecipe``, or ``components`` of ``CompositeRecipe``, which its loader reads."""
 
     refused_sections: ClassVar[Mapping[str, str]] = {}
     """Config sections that this recipe refuses, each with the message of the ``RecipeConfigError`` that the loader

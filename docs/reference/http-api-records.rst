@@ -1,97 +1,186 @@
-HTTP API: records and operation history
-=======================================
+HTTP API: records
+=================
 
-Import inference exchanges and reports, then inspect retained records and operation history.
+A record is an inference exchange or a report of one scenario, stored under a unique ``agent_record_id``. Reef keeps
+one for each model request; a report gives feedback on earlier records; an import stores exchanges made elsewhere.
+All records use the same storage and training. Retention removes the oldest records above a total size
+(`Record retention <../user-guide/storage.rst#record-retention>`__). Each operation, such as a training commit or a
+selection change, adds one row to the operation history.
 
-Record
-------
+``POST /reef/report``
+---------------------
 
-``AgentRecord`` stores inference exchanges and reports by unique ID. Changed content conflicts; retries and late reports never train references twice. Consumed records remain readable. Retention removes oldest items above the shared capacity budget (default 20 GiB), preserving loss totals (`Record retention <../user-guide/storage.rst#record-retention>`__).
+Stores a report about earlier inference records.
 
-Import records for cold-start learning
---------------------------------------
+**Served by:** `control <services.rst#control>`__
 
-``POST /reef/records`` stores an inference or report without calling a provider. Use normal authentication, ``x-reef-scenario`` and stable record IDs:
+**Request:** header ``x-reef-scenario``; JSON body, every key optional. Reef drops other keys.
+
+.. container:: config
+
+   ``agent_record_id`` : string
+       The report's ID. An identical retry returns the stored report, also after retention removed it.
+
+   ``score`` : number
+       A finite number, not a boolean.
+
+   ``feedback`` : string or object
+       Feedback for the recipe.
+
+   ``references`` : list
+       The receipt of the last inference of each trajectory that the report scores. The recipe reads the trajectory
+       from it.
+
+   ``metadata`` : object
+       Data for the recipe, such as ``task`` or ``harbor.task_name`` of a Harbor task.
+
+The recipe's `report type <../developer-guide/write-a-recipe.rst#report-type>`__ checks ``score`` and its
+``metadata`` fields.
+
+**Response:** 200 with ``{agent_record_id, scenario, request_type: "report"}``.
+
+**Errors:** Reef stores nothing.
+
+- 400: a field that the schema or the report type refuses, ``metadata.training.eligible``, a repeated reference, a
+  reference that is not a stored inference of this scenario, or a reference to a call inside another referenced
+  trajectory.
+- 404: an unknown scenario when ``reef.allow-implicit-scenario-creation`` is false; else the report creates it.
+- 409: a known ``agent_record_id`` with other content.
+
+**Example:**
 
 .. code:: bash
 
-   curl -f http://127.0.0.1:8900/reef/records \
-     -H "Authorization: Bearer $REEF_TOKEN" \
-     -H 'x-reef-scenario: my-agent' \
-     -H 'Content-Type: application/json' \
-     -d '{
-       "agent_record_id": "offline-0001",
-       "request_type": "inference",
-       "payload": {
-         "model": "example-model",
-         "messages": [{"role": "user", "content": "What is 2 + 2?"}],
-         "response": {"choices": [{"message": {"role": "assistant", "content": "4"}}]}
-       }
-     }'
-
-HTTP 200 returns ``{agent_record_id, scenario, request_type}``, acknowledging admission rather than completed training.
-
-- Only ``agent_record_id``, ``request_type`` and ``payload`` are allowed. Scenario comes from the header.
-- Types: ``inference`` or ``report``; training requests use ``POST /reef/train``.
-- Inference payloads must satisfy the recipe: provider requests with ``response``, or another supported complete example.
-- Reports follow `report validation <http-api-inference.rst#report>`__. Import referenced inferences first.
-
-Reef answers these statuses:
-
-- 200 for an identical retry, including after capacity eviction: it returns the existing receipt.
-- 400 for an invalid envelope, report schema or reference.
-- 400 for images on deployments with weight-training recipes; entire batches reject atomically.
-- 401 for an authentication failure.
-- 409 for a known ID with different content.
-
-Imports receive no active artifact ID. Training renders exchanges with the model's chat template, ignoring imported token IDs and log probabilities. For ATIF, use `data items <http-api-data-items.rst>`__.
-
-Imported and live records share storage and processing. Keep the same scenario header and provide required reports promptly:
+   curl -sS http://127.0.0.1:8900/reef/report \
+     -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: hello-reef" \
+     -H "Content-Type: application/json" \
+     -d '{"agent_record_id": "myharness:run42:trial7", "score": 1.0, "references": ["abc123"]}'
 
 .. code:: json
 
-   {"agent_record_id": "offline-score-0001", "request_type": "report",
-    "payload": {"references": ["offline-0001"], "score": 1.0}}
+   {"agent_record_id": "myharness:run42:trial7", "scenario": "hello-reef", "request_type": "report"}
 
-Recipe rules control training, buffering and retention. Uploads can overlap training; they add no epochs, completion barrier or algorithm switch. Check progress and commits for consumption.
+``POST /reef/records``
+----------------------
 
-Batch imports and resume
-~~~~~~~~~~~~~~~~~~~~~~~~
+Stores an inference exchange or a report without a model call.
 
-``POST /reef/records/batch`` accepts ``{"records": [...]}``: 1–1000 envelopes, maximum 10 MiB, sharing scenario and tag headers. Put inferences before their reports. Each request validates and stores atomically, returning ``{"records": [receipt, ...]}`` in input order and waking the consumer after commit. Dataset-wide atomicity and training are separate.
+**Served by:** `control <services.rst#control>`__
 
-- Malformed records or missing references return 400, and conflicting IDs return 409. Neither stores any new record of the batch.
-- Identical retries are accepted, including after training or capacity eviction.
-- Oversized requests return 413.
+**Request:** header ``x-reef-scenario`` (and ``x-reef-tag-*``); JSON body with exactly these keys:
 
-Use ``reef-client import records.jsonl --url <url> --scenario <name>`` for
-resumable JSONL uploads. Keep the source immutable and reuse its progress file.
-The client preserves record IDs, so retries do not duplicate training.
+.. container:: config
 
-Record and commit history
--------------------------
+   ``agent_record_id`` : string
+       A stable ID, so that a retry does not train twice.
 
-Authenticated history reads use ``Cache-Control: no-store`` and can expose request content. Platforms must bind scenarios to authenticated workspaces. Concurrent training/retention can change later pages.
+   ``request_type`` : string
+       ``inference`` or ``report``.
 
-**Records.** ``GET /reef/scenarios/{scenario}/records`` reads retained record metadata, including consumed records, oldest first:
+   ``payload`` : object
+       An inference: the provider request with its ``response``, such as ``{"model", "messages", "response":
+       {"choices": [...]}}``; the record's ``artifact_id`` is ``payload.artifact_id`` or null. A report: the body of
+       ``POST /reef/report``. Import an inference before a report on it.
 
-- ``after_sequence`` defaults to 0, and ``limit`` to 50 (1 to 100). ``next_after_sequence`` is null at the end.
-- ``request_type`` (``inference``, ``report`` or ``train``) lists one type only; another value returns 400.
-- Rows contain ``sequence``, ``agent_record_id``, ``request_type``, ``created_at``, ``references``, responding ``artifact_id`` (or null), and payload ``score``; no payload body.
+Training renders an imported exchange with the model's chat template. ATIF trajectories are
+`trajectory items <http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__.
 
-``GET /reef/scenarios/{scenario}/records/{record_id}`` adds ``payload``. Expired or unretained bodies return 404. Reads never reactivate records or affect retention.
+**Response:** 200 with ``{agent_record_id, scenario, request_type}``: Reef stored the record.
 
-**Operations.** ``GET /reef/scenarios/{scenario}/operations`` returns ``{scenario, operations, next_after_commit_number}``, oldest first:
+**Errors:**
 
-- ``after_commit_number`` defaults to 0, and ``limit`` to 50 (1 to 100). ``next_after_commit_number`` is null at the end.
-- ``/commits`` remains an alias, with the array named ``commits``.
-- Repeat ``record_id`` to match any exact ``consumed_ids`` member: at most 100 IDs, each 1–256 characters. This does not test training eligibility.
-- Rows: ``commit_number``, ``operation``, ``operation_verified``, ``recorded_at``, ``components`` (name→artifact ID), changed ``component`` when present, ``activated``, ``consumed_ids``, ``metrics``. Private locators, algorithm state and recovery data are excluded.
-- Operations remain readable after trace bodies expire.
+- 400: another key, an invalid report, or an image when the deployment trains weights.
+- 404: as for a report.
+- 409: a known ID with other content.
 
-Operations include ``training``, ``activate``, ``restore``, ``train_from``,
-``import``, ``sync``, ``serve`` and ``stop_serving``. Selection changes create no
-artifacts. Restore appends history rather than rewinding it.
-Serving and training starts recover independently.
+``POST /reef/records/batch``
+----------------------------
 
-A consumed record does not establish that its resulting artifact serves. Consoles must interpret operation history; Reef adds no learning state or evaluation result.
+Stores 1 to 1000 records, all or none.
+
+**Served by:** `control <services.rst#control>`__
+
+**Request:** the headers of ``POST /reef/records``; JSON body ``{"records": [...]}`` of ``POST /reef/records``
+bodies. A report can reference an inference earlier in the batch.
+
+**Response:** 200 with ``{"records": [...]}``: the receipts in input order.
+
+**Errors:**
+
+- 400, 409: as for ``POST /reef/records``, also for one ID twice with other content.
+- 501: a record store that cannot append a batch at once.
+
+``reef-client import records.jsonl --url <url> --scenario <name>`` uploads a JSON Lines file in batches and resumes
+from its progress file. Keep the file unchanged between runs.
+
+``GET /reef/scenarios/{scenario}/records``
+------------------------------------------
+
+Lists the retained records, oldest first, without payloads.
+
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+**Request:** query ``after_sequence`` (default 0), ``limit`` (1 to 100, default 50) and ``request_type``
+(``inference`` or ``report``).
+
+**Response:** 200 with ``Cache-Control: no-store`` and ``{scenario, records, next_after_sequence}``. Each row is
+``{sequence, agent_record_id, request_type, created_at, references, artifact_id, score}``; ``artifact_id`` is the
+artifact that answered, or null.
+
+``GET /reef/scenarios/{scenario}/records/{record_id}``
+------------------------------------------------------
+
+Reads one record with its ``payload``. A read does not change retention.
+
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+**Request:** no body.
+
+**Response:** 200 with the row fields and ``payload``; ``Cache-Control: no-store``.
+
+**Errors:**
+
+- 404: a body that expired or was not kept, with JSON ``{"error": "..."}``.
+
+``GET /reef/scenarios/{scenario}/operations``
+---------------------------------------------
+
+Lists the operation history, oldest first. Rows stay after their records expire.
+
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+**Request:** query ``after_commit_number`` (default 0), ``limit`` (1 to 100, default 50) and ``record_id``: rows
+whose ``consumed_ids`` hold it, repeated for up to 100 IDs of 1 to 256 characters.
+
+**Response:** 200 with ``Cache-Control: no-store`` and ``{scenario, operations, next_after_commit_number}``. Each row:
+
+.. container:: config
+
+   ``commit_number``, ``recorded_at`` : integer, number
+       The commit and its time.
+
+   ``operation`` : string
+       ``training``, ``activate``, ``restore``, ``train_from``, ``import``, ``sync``, ``serve`` or ``stop_serving``.
+
+   ``operation_verified`` : boolean
+       False for a commit read from snapshot metadata that names no operation.
+
+   ``components``, ``component`` : object, string
+       Each component's artifact, and the changed component.
+
+   ``activated``, ``consumed_ids``, ``metrics`` : boolean, list, object
+       Whether it activated an artifact, the records that it used, and its metrics.
+
+A store without a durable commit log returns no rows. A consumed record was used by a job; its artifact may not
+serve.
+
+``GET /reef/scenarios/{scenario}/commits``
+------------------------------------------
+
+The older name of ``GET .../operations``, with the list under ``commits``.
+
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+**Request:** as for operations.
+
+**Response:** 200 with ``{scenario, commits, next_after_commit_number}``.

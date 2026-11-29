@@ -1,28 +1,24 @@
 Scenario components
 ===================
 
-Components declare artifacts and their import, validation and client-file contracts.
-Most recipes use built-in ``weights`` or ``harness`` components.
+A recipe declares the named artifacts of its snapshots, such as ``weights``, ``harness`` or ``prompt``: how Reef checks each one,
+whether it takes imports, what a client pulls, and whether inference loads it. Declare your own for a new kind of artifact.
 
-The declaration
----------------
-
-Override ``Recipe.build_components(scenario)`` to return ``ScenarioComponents``.
-Build declarations from configuration alone; every service loads them.
-Each ``ComponentSpec`` can provide:
-
-- ``validator``: admit artifacts; the default accepts all.
-- ``layout``: import directories; omitted means no imports.
-- ``files``: expose a client file tree; omitted disables file routes.
-- ``kind``: artifact kind; ``model`` and ``model_adapter`` load into inference.
-
-At most one component loads weights and one exposes files.
-Invalid declarations raise ``ValueError``.
-
-Declare components
+What you implement
 ------------------
 
-This recipe exposes text files:
+Component declaration
+~~~~~~~~~~~~~~~~~~~~~
+
+- **Hook:** ``Recipe.build_components(scenario)``: a ``ComponentSpec`` with ``validator``, ``layout`` (imports), ``files`` (client pulls)
+  and ``kind`` for each name. Inference loads the component of kind ``model`` or ``model_adapter``.
+- **Called by:** every `service <../reference/services.rst>`__ when it loads the recipe.
+  The training service validates each checkpoint, and control validates imports, synced trees and start artifacts.
+- **Selected by:** the recipe class.
+- **Contract:** `components.py <../../reef/artifact/components.py>`__.
+
+A minimal example
+-----------------
 
 .. code:: python
 
@@ -34,14 +30,15 @@ This recipe exposes text files:
        def build_components(self, scenario: str) -> ScenarioComponents:
            return ScenarioComponents({"prompt": ComponentSpec(files=TextFileTree())})
 
-Add ``ArtifactValidator`` and ``ArtifactLayout`` for validation and imports.
-See the `component contracts <../../reef/artifact/components.py>`__.
-Composite commits replace one component while preserving the others and their IDs.
+Rules
+-----
 
-Admission checks
-----------------
+- Build the declaration from the recipe's configuration alone.
+- A refused checkpoint fails its job, and its samples stay consumed. A refused import, tree or start returns HTTP 400.
+- Reef does not validate a stored artifact again when it activates, restores, serves or trains from it.
+- A commit of one component keeps the others and their IDs.
 
-Validators read one component directory and raise ``ValueError`` or ``ReefError`` on refusal.
-Invalid checkpoints fail their job; samples remain consumed.
-Invalid imports, synced trees and starting artifacts return HTTP 400.
-Previously stored artifacts are not revalidated during activation, restore, serving or train-from.
+Test it
+-------
+
+Call ``ScenarioComponents.validate(directory, component)`` on a valid and an invalid directory.

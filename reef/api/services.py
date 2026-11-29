@@ -3,20 +3,21 @@
 Each service reads and writes the shared store of the deployment (``storage.record_backend``): PostgreSQL for
 processes on several hosts, SQLite for processes on one host. The services are:
 
-- ``control``: the Reef HTTP API except the data routes, scenarios, commits and activation. It queues
-  artifact startup and syncs loaded scenarios after data writes.
+- ``control``: owns the scenarios. It answers the Reef HTTP API, commits new versions, decides which version serves,
+  and queues work for the other services.
 - ``inference``: starts selected artifacts, writes ``served_models``, answers model requests, and appends their records
   (``reef.api.inference_service``).
 - ``samples``: makes the samples of record selections from the samples queue.
 - ``training``: runs the jobs of the jobs queue on the training component.
-- ``evaluation``: runs the evaluation rollouts of the evaluations queue; it serves each candidate itself.
+- ``evaluation``: runs the evaluation rollouts of the evaluations queue; it asks inference to serve each candidate.
 - ``data``: the data routes and the reads of each scenario, record copies, imports and exports
   (``reef.control.operations.data_service``). It needs no control lease.
 - ``harness``: the routes that a harness client calls (``reef.api.routes.harness``); control commits each
   import (``reef.control.operations.harness_imports``). It needs no control lease.
 
 A service that only takes work from a queue answers ``/healthz`` alone. ``reef serve`` without ``--service`` runs
-all of them in one process, on the same interfaces.
+all of them in one process, on the same interfaces. ``reef.api.contracts`` describes each service and each work
+queue between them.
 """
 
 from __future__ import annotations
@@ -304,7 +305,7 @@ class TrainingApp(ServiceApp):
 class QueueServiceApp(ServiceApp):
     """A service that only takes work from a queue (samples, evaluation): a dispatcher that runs only the
     service's own workers on the shared store, and answers ``/healthz`` alone. The evaluation service loads each
-    rollout's scenario on demand, resolves the candidate artifact and serves it itself.
+    rollout's scenario on demand, resolves the candidate artifact and asks inference to serve it.
 
     Values: ``name`` is the service.
     """

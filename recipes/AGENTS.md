@@ -1,4 +1,51 @@
-# How to write a new example
+# How to write a new recipe or example
+
+## A new recipe
+
+Copy `recipes/minimal/`. [Use or write a recipe](../docs/developer-guide/write-a-recipe.rst)
+gives the hooks of a recipe and the layout of its package.
+
+Give every recipe's `README.md` these headings, in this order. Keep each
+section to a few lines, and link to the docs and docstrings instead of
+repeating them. [`minimal/README.md`](minimal/README.md) follows the template.
+
+```markdown
+# <Recipe name>
+
+(The name as the paper or method writes it, such as SAO or ReasoningBank; the docs site uses it as the page title.)
+
+One or two sentences: what the recipe is, and the paper or method it follows, with a link.
+
+## What it trains
+
+The weights or the harness, the feedback that it reads, and the objective or the method.
+
+## When to use it
+
+The tasks and the feedback that fit the recipe. Name the recipe to use instead when another fits better.
+
+## Requirements
+
+The install command, the backend (Slime, Tinker or a model endpoint), GPUs, accounts and keys.
+
+## Run the example
+
+The commands that start the example, and what the reader sees when it works.
+
+## Configuration
+
+The settings that a deployment of the recipe sets or changes, each with one line. Link to the settings reference.
+
+## Results
+
+The measured results, each with a link to its results page. Else: "No measured results."
+
+## Files
+
+A tree of the package with one line for each file, and the path of the tests.
+```
+
+## A new example
 
 Every example is a self-contained Harbor task + Reef harness that `run.sh`
 wires together through [reef-eval](https://github.com/Human-Agent-Society/reef-eval).

@@ -409,9 +409,10 @@ target's `api_key_env` must name a variable that was already set when
 `reef serve` started; exporting it later in a shell does not reach the running
 Reef.
 
-Reef first checks the new manifest's providers with its own credentials. If a
-credential is missing or a provider does not list its model, the update is
-rejected and the current policy keeps serving. Otherwise Reef pauses admission
+Reef first checks that configured credentials are present and that providers
+used for primary requests list their models. It skips the availability check
+for a provider used only as a shadow. If a check fails, the current policy
+keeps serving. Otherwise Reef pauses admission
 and waits for admitted requests to select their provider, including requests
 still uploading. It updates SR in place, verifies the active runtime, publishes
 the matching manifest and handlers in Reef, checks providers and Scenarios, and

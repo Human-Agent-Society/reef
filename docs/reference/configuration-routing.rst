@@ -10,7 +10,7 @@ In the manifest:
 - Give each target a model name, immutable revision and HTTP URL. Use ``api_key_env`` for credentials.
 - List each scenario's allowed targets and default target. The first matching keyword or domain rule wins.
   Defaults, rule targets and optional shadow targets must be enabled.
-- Set ``automatic_model`` to a name distinct from all targets. A client can request it or `pin a target <http-api-routing.rst>`__.
+- Set ``automatic_model`` to a name distinct from all targets. A client can request it or `pin a target <http-api-inference.rst#routed-deployments>`__.
 - Include ``deployment`` even if empty. For domain rules, follow the `classifier setup <../../tutorials/semantic-router/README.md#route-by-a-pretrained-domain-classifier>`__.
 
 Shadow targets
@@ -27,7 +27,7 @@ and response-size limits are in the `settings reference <configuration-settings.
 
 Readiness skips providers used only for shadows. Their configured credential variables must still be set.
 Changing only ``shadow_target`` updates Reef's policy. Adding a new catalog target also updates the
-Semantic Router configuration. See `routing records <http-api-routing.rst#routed-external-model-requests>`__
+Semantic Router configuration. See `shadow records <http-api-inference.rst#shadow-records>`__
 for how to pair the responses.
 
 Managed routing lifecycle
@@ -44,7 +44,9 @@ Give each deployment a unique ``reef.routing-deployment.deployment-id`` per user
 Reef starts Semantic Router. To change targets or rules, keep the old endpoints available and send ``SIGHUP`` to Reef.
 New requests receive 503 while Reef waits for admitted requests to finish selecting their targets and publishes the new policy.
 Primary and shadow calls that already selected their targets can finish on the old endpoints.
-A full deployment drain also waits for running shadows and their records. A forced drain cancels provider calls and gives pending writes the finalization timeout.
+A full deployment drain also waits for running shadows and their records. The controller counts a shadow in
+``pending_shadows`` until its record write finishes. A forced drain cancels provider calls and gives pending
+writes the finalization timeout.
 Image, classifier and deployment changes require a restart.
 See the `operator guide <../../tutorials/semantic-router/README.md#change-the-routing-policy>`__ for recovery and image requirements.
 

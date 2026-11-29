@@ -17,7 +17,7 @@ from tests.support.harness_jobs import evolution_config
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.adapters import get_adapter
-from reef.harness.tasks.model_binding import (
+from reef.harness.runs.model_binding import (
     DEFAULT_CONTEXT_WINDOW,
     NO_KEY_PLACEHOLDER,
     ModelBinding,
@@ -362,7 +362,7 @@ def test_record_does_not_reuse_a_previous_response_when_custom_chat_returns_text
 
 
 def test_failed_request_clears_the_previous_response(monkeypatch) -> None:
-    from reef.harness.tasks.model_binding import ModelBindingError
+    from reef.harness.runs.model_binding import ModelBindingError
 
     binding = ModelBinding("http://up", "m")
     _capture(monkeypatch, {"choices": [{"message": {"role": "assistant", "content": "answer", "reasoning": "old"}}]})
@@ -374,7 +374,7 @@ def test_failed_request_clears_the_previous_response(monkeypatch) -> None:
 
 
 def test_a_failed_call_retains_reasoning_when_the_provider_returns_no_final_text(monkeypatch) -> None:
-    from reef.harness.tasks.model_binding import ModelBindingError
+    from reef.harness.runs.model_binding import ModelBindingError
     from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
 
     record: list[dict[str, Any]] = []
@@ -646,7 +646,7 @@ def test_provider_metadata_is_selected_by_exact_model_and_cached(
     monkeypatch: pytest.MonkeyPatch, parameters: list[str], reasoning: bool
 ) -> None:
     from reef.core.model_metadata import ModelMetadata
-    from reef.harness.tasks.model_binding import provider_model_metadata
+    from reef.harness.runs.model_binding import provider_model_metadata
 
     provider_model_metadata.cache_clear()
     reply = {
@@ -675,7 +675,7 @@ def test_metadata_missing_or_unavailable_keeps_fallback_and_explicit_config_wins
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from reef.core.model_metadata import ModelMetadata
-    from reef.harness.tasks.model_binding import provider_model_metadata
+    from reef.harness.runs.model_binding import provider_model_metadata
 
     provider_model_metadata.cache_clear()
 
@@ -709,7 +709,7 @@ def test_metadata_missing_or_unavailable_keeps_fallback_and_explicit_config_wins
 
 def test_truncated_metadata_response_keeps_fallback_and_allows_retry(caplog: pytest.LogCaptureFixture) -> None:
     from reef.core.model_metadata import ModelMetadata
-    from reef.harness.tasks.model_binding import provider_model_metadata
+    from reef.harness.runs.model_binding import provider_model_metadata
 
     complete_body = json.dumps(
         {"data": [{"id": "served", "context_length": 640_000, "supported_parameters": []}]}
@@ -758,3 +758,40 @@ def test_budgeted_binding_keeps_model_metadata() -> None:
     binding = ModelBinding("http://up", "served", api="responses", metadata=ModelMetadata(640_000, True))
     budgeted = BudgetedBinding(binding, JobCalls(0, []))
     assert budgeted.config_overlays(get_adapter("codex")) == binding.config_overlays(get_adapter("codex"))
+
+
+@pytest.mark.parametrize(
+    ("failure_kind", "expected_status"),
+    [
+        ("502", 502),
+        ("503", 503),
+        ("504", 504),
+        ("url_error", None),
+        ("connection_reset", None),
+    ],
+)
+def test_complete_sends_once_so_artifact_endpoint_owns_retries(
+    monkeypatch: pytest.MonkeyPatch, failure_kind: str, expected_status: int | None
+) -> None:
+    import urllib.error
+
+    from reef.harness.runs.model_binding import ModelBindingError
+
+    attempts = 0
+
+    def urlopen(request: Request, timeout: float | None = None) -> io.BytesIO:
+        nonlocal attempts
+        attempts += 1
+        if failure_kind.isdigit():
+            code = int(failure_kind)
+            raise urllib.error.HTTPError(request.full_url, code, "err", {}, io.BytesIO(b"upstream error"))
+        if failure_kind == "url_error":
+            raise urllib.error.URLError("upstream reset")
+        raise ConnectionResetError("connection reset by peer")
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    binding = ModelBinding("http://up", "m", api_key="k")
+    with pytest.raises(ModelBindingError) as raised:
+        binding.complete({"messages": [{"role": "user", "content": "u"}]})
+    assert attempts == 1
+    assert raised.value.status == expected_status

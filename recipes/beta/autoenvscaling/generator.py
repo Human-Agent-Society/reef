@@ -30,7 +30,8 @@ check, the test review and the solver calibration when they are on.
 With ``seed_tasks_path`` an adaptive generation also takes seed tasks, Harbor tasks that reef wrote: its slots go to
 variants first, then to the seeds not used yet, then to sessions. A seed takes its slot as it is, with no Designer run.
 It runs the seed check and the contamination check, and a training seed outside the band becomes a parent whose
-variants have no session.
+variants have no session. So a seed's first training rollouts measure it before it is varied; upstream varies its
+first TMax tasks with no rollout, at a pass rate of 0.5.
 """
 
 from __future__ import annotations

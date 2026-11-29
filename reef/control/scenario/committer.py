@@ -32,11 +32,12 @@ from reef.artifact.repository import StoredFiles
 from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotRestorableError
 from reef.artifact.sources import SourceFiles
 from reef.control.scenario.binding import ScenarioBinding
-from reef.control.scenario.snapshots import ScenarioSnapshots, ServedBesideArtifact
+from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.core.activation import MadeArtifact
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents, validate_component_name
 from reef.core.errors import CommitPendingError, ReefError
+from reef.core.served_models import ServedBesideArtifact
 from reef.core.snapshot import ItemIdentity, RootSource
 from reef.observability.base import TrainingExperimentContext
 from reef.observability.commits import CommitExperimentObserver

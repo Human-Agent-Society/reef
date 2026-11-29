@@ -4,8 +4,8 @@ This example implements the harness side of
 [Learning to Discover at Test Time](https://arxiv.org/abs/2601.16175). Its
 code is intentionally split so the Reef integration is visible and removable:
 
-The [TTT-Discover guide](../../../../docs/user-guide/recipes/tttd.rst) explains the runtime
-sequence, a reduced smoke, trajectory configuration, and recovery behavior. This
+The [TTT-Discover recipe README](../../README.md) gives the recipe's report
+contract and configuration. This
 README records the example's implementation details, paper fidelity, and completed
 reproduction results.
 
@@ -84,7 +84,7 @@ integration changes in one place:
 2. Retain the returned `agent_record_id` as the generation receipt.
 3. After the existing evaluator computes a reward, send a Reef report that
    references that exact inference receipt.
-4. Include the rollout group's `comparison_set` so the scenario processor can
+4. Include the rollout group's `comparison_set` so the record-to-sample stage of the scenario can
    construct grouped training data.
 
 The ordinary harness and problem do not import `ReefClient`, know the scenario

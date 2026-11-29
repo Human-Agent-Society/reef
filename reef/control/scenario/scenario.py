@@ -13,14 +13,13 @@ from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotResto
 from reef.artifact.sources import SourceFiles
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.committer import ComponentArtifact, ScenarioCommitter
-from reef.control.scenario.snapshots import ServedBesideArtifact
 from reef.core.activation import ActivationRule
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import RECORDS_COMPONENT
 from reef.core.errors import ReefError
 from reef.core.records_types import AgentRecord
 from reef.core.reports import ReportBase
-from reef.core.served_models import ScenarioModel
+from reef.core.served_models import ScenarioModel, ServedBesideArtifact
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity, RootSource
 from reef.core.values import JsonValue
@@ -216,7 +215,7 @@ class Scenario:
         a local step in a scenario with several trainers; the dispatcher still
         runs one step of the scenario at a time. Reading state that is
         not part of a transaction (objective identity, consumption
-        watermarks, processor schema) is safe here; do not reserve job data
+        watermarks, stage schema) is safe here; do not reserve job data
         or replace results through this handle.
         """
         return self.stepping_trainers()[0].trainer

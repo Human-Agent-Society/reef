@@ -540,7 +540,7 @@ def open_scenario_storage(settings: ServiceSettings) -> tuple[ScenarioStorage, D
 
 
 def build_artifact_backend(settings: ServiceSettings) -> ConfigurableRepositoryBackendFactory:
-    """Build the artifact backend shared by control and inference."""
+    """Build the artifact backend that every service of the deployment uses."""
     artifact_backend = (
         {"module": GIT_LFS_ARTIFACT_BACKEND, "config": {"repository": settings.artifact_repository}}
         if settings.artifact_backend == "git_lfs"
@@ -762,8 +762,8 @@ def build_app(
     closed child of a managed routing deployment and hands it the router's selection credential.
 
     ``components`` names the services that this process runs besides ``control``. With ``evaluation``, this
-    process's evaluation worker serves each candidate itself; without it, the evaluation service runs in another
-    process.
+    process runs the evaluation rollouts; without it, the evaluation service runs in another process. Either way, a
+    rollout asks inference to serve its candidate (``serve_artifact`` items of the ``serving`` queue).
     """
     routing = None
     preview = None

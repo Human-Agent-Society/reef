@@ -72,22 +72,22 @@
     },
     {
       "source": "/docs/architecture",
-      "destination": "/docs/getting-started/core-loop",
+      "destination": "/docs/concepts/core-loop",
       "permanent": true
     },
     {
       "source": "/docs/architecture/",
-      "destination": "/docs/getting-started/core-loop/",
+      "destination": "/docs/concepts/core-loop/",
       "permanent": true
     },
     {
       "source": "/docs/getting-started/architecture",
-      "destination": "/docs/getting-started/core-loop",
+      "destination": "/docs/concepts/core-loop",
       "permanent": true
     },
     {
       "source": "/docs/getting-started/architecture/",
-      "destination": "/docs/getting-started/core-loop/",
+      "destination": "/docs/concepts/core-loop/",
       "permanent": true
     },
     {
@@ -211,6 +211,16 @@
       "permanent": true
     },
     {
+      "source": "/docs/user-guide/recipes/guidance-ttt",
+      "destination": "/docs/user-guide/recipes/tttd",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/guidance-ttt/",
+      "destination": "/docs/user-guide/recipes/tttd/",
+      "permanent": true
+    },
+    {
       "source": "/docs/user-guide/recipes/harness-evolve/",
       "destination": "/docs/user-guide/evolve-your-harness/",
       "permanent": true
@@ -252,12 +262,42 @@
     },
     {
       "source": "/docs/developer-guide/processors",
-      "destination": "/docs/developer-guide/recipe-samples-service",
+      "destination": "/docs/developer-guide/write-a-recipe",
       "permanent": true
     },
     {
       "source": "/docs/developer-guide/processors/",
-      "destination": "/docs/developer-guide/recipe-samples-service/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/recipe-control-service",
+      "destination": "/docs/developer-guide/write-a-recipe",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/recipe-control-service/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/recipe-samples-service",
+      "destination": "/docs/developer-guide/write-a-recipe",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/recipe-samples-service/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/recipe-training-service",
+      "destination": "/docs/developer-guide/write-a-recipe",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/recipe-training-service/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
       "permanent": true
     },
     {
@@ -468,6 +508,76 @@
     {
       "source": "/docs/reference/configuration-execution/",
       "destination": "/docs/reference/configuration-settings/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/getting-started/core-loop",
+      "destination": "/docs/concepts/core-loop",
+      "permanent": true
+    },
+    {
+      "source": "/docs/getting-started/core-loop/",
+      "destination": "/docs/concepts/core-loop/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/advanced_topics/state-model",
+      "destination": "/docs/concepts/state-model",
+      "permanent": true
+    },
+    {
+      "source": "/docs/advanced_topics/state-model/",
+      "destination": "/docs/concepts/state-model/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/http-api-routing",
+      "destination": "/docs/reference/http-api-inference",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/http-api-routing/",
+      "destination": "/docs/reference/http-api-inference/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/http-api-serving",
+      "destination": "/docs/reference/http-api-scenarios",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/http-api-serving/",
+      "destination": "/docs/reference/http-api-scenarios/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/http-api-samples",
+      "destination": "/docs/reference/http-api-training",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/http-api-samples/",
+      "destination": "/docs/reference/http-api-training/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/http-api-evaluation-calls",
+      "destination": "/docs/reference/http-api-evaluation",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/http-api-evaluation-calls/",
+      "destination": "/docs/reference/http-api-evaluation/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/http-api-data-sets",
+      "destination": "/docs/reference/http-api-data-items",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/http-api-data-sets/",
+      "destination": "/docs/reference/http-api-data-items/",
       "permanent": true
     }
   ]

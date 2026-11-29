@@ -1,224 +1,83 @@
 # Meta-Harness
 
-Meta-Harness is full-history search over a fixed model's harness. In each job,
-a proposer reads every earlier candidate with its scores on fixed evaluation
-tasks, and writes one complete harness tree. Reef evaluates that tree and
-keeps it only when its mean score beats the served tree's. The method
-represents every candidate as a complete Reef harness tree, so the same
-search works with any Reef adapter and any run scorer. `MetaHarness` has no
-Harbor, Terminal-Bench, Terminus, or coding-agent dependency.
+A harness evolution method after [Meta-Harness](https://github.com/stanford-iris-lab/meta-harness): full-history
+search over a fixed model's harness, scored on fixed evaluation tasks.
 
-```text
-meta_harness/
-  method.py            MetaHarness: one complete tree per job from the whole search history
-  system_prompt.md     the proposer model's system prompt
-  proposal_prompt.md   the instructions in front of the search state
-  agent/               the same search with a coding agent as the proposer, as prompts (AgentMethod)
-  examples/terminal_bench/
-                       the runnable Terminal-Bench search
-  results/             the selected harness of the reported comparison
-```
+## What it trains
 
-`MetaHarness` makes one model call per job, and the prompt holds an excerpt
-of the history. Upstream's proposer is a coding agent that reads the whole
-search as files; [`agent/`](agent/README.md) runs that proposer as a method
-made of prompts, on the deployment's coding agent.
+The whole harness tree, code included where the adapter's tree has an `extension` part. A training request starts
+each job. The job shows a proposer model the search so far: every earlier candidate with its files, parent, outcome
+and scores, and excerpts of its evaluation runs. The proposer branches from any candidate and returns one complete
+tree. Reef evaluates that tree and publishes it when its mean score is above the served tree's.
+[`method.py`](method.py) describes the job, the prompt and the refused replies.
 
-Reef owns tree validation, adapter rendering, model binding, run
-execution, timeouts, residue policy, finite-score checks, the score cache,
-selection, publication, and scenario commits. Meta-Harness adds the proposal:
-what the proposer model sees and how its reply becomes a candidate.
+Difference from upstream: upstream's proposer is a coding agent that reads the search as files. `MetaHarness` makes
+one model call per job with an excerpt of the history. [`agent/`](agent/README.md) runs the upstream form on the
+deployment's coding agent.
 
-## How a job starts
+## When to use it
 
-The search learns from the evaluation tasks, not from traffic or uploaded
-tasks. So a training request starts each job: the deployment trains in
-`manual` mode, and each `POST /reef/train` runs one job. The request's
-`text` is an instruction that the proposer reads, such as "Propose the next
-candidate of the search." The number of requests is the number of jobs;
-upstream's `--iterations` is the same count.
+- To search over complete harness trees, code included, on fixed tasks with a scorer.
+- With any Reef adapter and any run scorer.
+
+To rewrite only harness text, with GEPA's minibatch and Pareto rules, use [GEPA](../gepa/README.md).
+To learn from live sessions, use [ACE](../ace/README.md) or [ReasoningBank](../reasoning_bank/README.md).
+
+## Requirements
+
+- A Reef checkout, the model under test, and a separate proposer model in `evolution.models`. No GPU.
+- The Terminal-Bench example needs Linux, Python 3.12+, Git LFS, bubblewrap, an E2B key, and a
+  [Terminal-Bench 2](https://github.com/harbor-framework/terminal-bench-2) checkout at the pinned revision.
+  `pip install -e examples/terminal_bench` installs its `terminus` adapter.
+
+## Run the example
+
+From the repository root, after the setup of the [Terminal-Bench example](examples/terminal_bench/README.md#setup-and-run):
 
 ```bash
-curl -f http://127.0.0.1:8901/reef/train \
-  -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: <scenario>" \
-  -H "Content-Type: application/json" \
-  -d '{"text": "Propose the next candidate of the search.", "session": "", "artifact_id": ""}'
+cd recipes/meta_harness/examples/terminal_bench
+pip install -e .
+./run.sh --tasks-root /opt/terminal-bench-2 --dry-run
+./run.sh --task extract-elf --iterations 1 --repeats 1
 ```
 
-The jobs of the queued requests run one after another. See [Manual
-training](../../docs/reference/http-api-training.rst#manual-training) for the route.
+The dry run checks the pinned tasks and renders the seed, without model calls. A live run sends one training request
+per step and writes `work/<campaign-id>/summary.json`: each candidate's parent, outcome and scores.
 
 ## Configuration
 
-A deployment names the method in `evolution.method` of Reef's harness
-evolution recipe, trains in `manual` mode, and selects with the `compare`
-policy on means:
+The [settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
+`recipe.config.evolution` keys. A deployment sets:
 
-```yaml
-recipe:
-  implementation: reef.recipe.harness:HarnessEvolutionRecipe
-  config:
-    training_mode: manual
-    evolution:
-      adapter: pi
-      seed: seed                 # the first tree, a directory
-      method:
-        module: recipes.meta_harness:MetaHarness
-        config:
-          mode: full_history
-      models:
-        proposer:
-          url: https://api.openai.com
-          model: gpt-5
-          api_key_env: OPENAI_API_KEY
-      evaluation:
-        tasks:
-          - First validation task
-          - Second validation task
-        scorer: my_harness.scoring:RolloutScore
-        policy: compare
-        statistic: mean
+- `recipe.config.training_mode: manual`: each `POST /reef/train` runs one job
+  ([manual training](../../docs/reference/http-api-training.rst#post-reef-train)).
+- `evolution.method`: `recipes.meta_harness:MetaHarness`. Its `config` keys are the fields of `MetaHarnessSettings`
+  in [`method.py`](method.py): `mode`, `model`, `components`, `max_files`, `max_runs` and `run_chars`.
+- `evolution.models.proposer`: the proposer. The method refuses the served model.
+- `evolution.evaluation`: fixed `tasks`, a `scorer`, `policy: compare` and `statistic: mean`. Keep the tasks fixed
+  (no task collection), so that the scores of all candidates stay comparable.
+- To evolve Terminus 2 code: `adapter: terminus`, `executor: sandbox` and `components: [extension]`, as in
+  [`terminal_bench.yaml`](examples/terminal_bench/terminal_bench.yaml).
 
-inference:
-  upstream-model: model-under-test
+## Results
+
+[Terminal-Bench 2](RESULTS.md), a matched search against upstream from vanilla Terminus 2: Reef's best selected score
+is 23/60 (baseline 20/60), upstream's 24/60 (its baseline). The [example's results](examples/terminal_bench/README.md#results)
+give the settings, and [`results/reef_harness.py`](results/reef_harness.py) is the selected harness.
+
+## Files
+
+```text
+meta_harness/
+  __init__.py          exports MetaHarness and MetaHarnessSettings
+  method.py            MetaHarness: one complete tree per job from the whole search history
+  system_prompt.md     the proposer's system prompt
+  proposal_prompt.md   the instructions in front of the search state
+  agent/               the same search with a coding agent as the proposer (AgentMethod prompts)
+  examples/terminal_bench/
+                       the Terminal-Bench search and its terminus adapter
+  RESULTS.md           the Terminal-Bench comparison with upstream
+  results/             the selected harness of that comparison
 ```
 
-`seed` is a directory of tree files, such as `rules.md` with the starting
-rules. `evaluation.scorer` names a standard Reef run scorer class:
-
-```python
-class RolloutScore(TaskScorer):
-    def score(self, task: str, result: TaskResult) -> float:
-        ...
-```
-
-`evolution.method.config` takes these keys:
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `mode` | `full_history` | `full_history` lets the proposer branch from any candidate; `incumbent_only`, the greedy control, from the served one only |
-| `model` | `proposer` | the `evolution.models` binding that proposes; `served` is refused |
-| `components` | every part of the adapter's tree | the parts of the adapter's tree (the `evolve` section of its `adapter.yaml`) whose files a proposal may change; the method refuses a name the tree does not have |
-| `max_files` | `32` | the files of one proposed tree |
-| `max_runs` | `16` | the evaluation runs whose records one prompt shows |
-| `run_chars` | `4000` | the characters one prompt shows of one run's records |
-
-The method refuses to run when `evolution.models` does not declare `model`:
-the harness under test must not propose its own improvements.
-
-## One job
-
-The population is the scenario's history. A job shows the proposer model
-these items, as data:
-
-- The candidates of the search: the served tree, the seed, and each tree the
-  method proposed; in `incumbent_only` mode, the served tree alone. Each has its
-  files, the parent it branched from, the proposer's hypothesis and changes,
-  its outcome (served, selected, rejected, or undecided), and its scores on
-  the evaluation tasks.
-- Excerpts of the records of their evaluation runs, at most `max_runs`. The
-  candidates take turns, the served one first and the others newest first,
-  each with its failed runs and then its lowest scores first. A long record
-  keeps its beginning and its end.
-- The latest replies that proposed no candidate, and why.
-- The text of the training request that started the job.
-- The parts of the adapter's tree: each part's path, format and render path,
-  and what its file holds, with the parts a proposal may change.
-
-The reply names one parent and returns one complete tree as `files`, path to
-text. The job refuses the reply when the parent is not a candidate it
-showed, when the tree changes a file of a part outside `components` (such
-files must stay byte for byte equal to the parent's), when the tree holds
-more than `max_files` files, or when the tree fails the adapter's
-validation. It also refuses a tree that the history already holds. A refused
-reply leaves the head unchanged, so the job skips and Reef evaluates
-nothing. The adapter's validation remains authoritative: an adapter may
-still refuse an otherwise valid file.
-
-A proposed tree becomes the job's candidate. The history keeps it with the
-proposer's hypothesis, changes, and parent, so the next job shows it.
-
-## Selection
-
-Select with `policy: compare` and `statistic: mean`. The candidate is
-published when its mean score is strictly higher than the head's; a run
-that could not run counts as zero. The score cache keeps the first scores of each tree,
-so the head's mean is the one it was admitted on, and the head does not run
-again. The exception is a run that could not run: it runs again in the
-next evaluation. This reproduces upstream's frontier: it keeps the highest recorded
-mean, and a tie keeps the current choice. The seed runs once with the first
-candidate, and then each candidate runs once.
-
-Keep the evaluation suite fixed, so that the scores of all candidates stay
-comparable: do not combine this method with task collection. Reef's own
-`max_model_calls_per_step`, executor, timeout, and residue options apply as
-usual.
-
-## State and commits
-
-The history directory under `evolution.state_dir` holds every candidate, its
-runs and records, and each job's decision. The method's own state,
-committed with each job, is `state/attempts.jsonl`: one line per reply that
-proposed no candidate.
-
-The history keeps an attempt whose job never committed, such as an
-evaluation or a commit that failed. A retry of that job does not show the
-attempt's tree and does not refuse it as a known tree. If the proposer
-returns it again, the cache scores it; only the runs that could not run are
-run again.
-
-## Terminus 2 code evolution
-
-Use the Terminal-Bench campaign's `terminus` adapter and its `extension`
-part to evolve Python behavior. Reef does not bundle the adapter:
-`pip install -e examples/terminal_bench` registers it (see [the terminus
-adapter](examples/terminal_bench/README.md#the-terminus-adapter)). It accepts one self-contained module defining `Agent(Terminus2)`,
-at `extensions/<name>.py` in the tree. Start from a no-op subclass so the
-proposer sees the adapter contract: a seed directory holding
-`extensions/agent.py` with
-
-```python
-from harbor.agents.terminus_2 import Terminus2
-
-
-class Agent(Terminus2):
-    pass
-```
-
-and this configuration:
-
-```yaml
-recipe:
-  config:
-    evolution:
-      adapter: terminus
-      seed: seed
-      executor: sandbox
-      sandbox:
-        egress_hosts: [api.e2b.dev, api.openai.com]
-        env_from: [REEF_TERMINUS_ENVIRONMENT, E2B_API_KEY]
-      method:
-        module: recipes.meta_harness:MetaHarness
-        config:
-          components: [extension]
-```
-
-Combine this with the tasks, scorer, model, and proposer settings above. Export
-`REEF_TERMINUS_ENVIRONMENT=e2b` and `E2B_API_KEY` in the deployment. Install
-`harbor[e2b]` on Linux with Python 3.12+ and bubblewrap;
-place the runtime and any local task directories under `/usr` or `/opt`, which
-the existing sandbox mounts read-only. Registry task ids also work.
-
-Reef's sandbox isolates the Python runner; Harbor uses E2B for the terminal
-task. Rendering never imports candidate code, and local execution refuses
-extensions. Rules, skills, model binding, timeouts, trajectories, scoring, and
-publication all use Reef's existing components. `egress_hosts` currently enables
-network access; it does not enforce a hostname firewall. Only explicitly named
-deployment variables are forwarded. A tree without an extension can still run
-stock Terminus 2 locally with Docker.
-
-## Example and results
-
-The [Terminal-Bench example](examples/terminal_bench/README.md) runs the
-method on the full pinned dataset. The [results](RESULTS.md) compare a matched
-search with upstream and include the selected harness.
+The tests are in [`tests/recipes/meta_harness/`](../../tests/recipes/meta_harness/).

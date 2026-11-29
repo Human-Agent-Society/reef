@@ -17,8 +17,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.workers.serving import ServingWorker
 from reef.core.values import JsonValue
 from reef.inference.interfaces import FixedEngineClients, InferenceHandler
-from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND, SERVING_QUEUE
-from reef.storage.coordination.work_queue import NewWork
+from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, ServeArtifactRequest
 from reef.storage.sql.coordination import memory_coordination
 from reef.storage.sql.sqlite import SQLiteScenarioStorage
 
@@ -237,19 +236,10 @@ def test_an_evaluation_serves_an_artifact_with_the_config_of_the_newest_request_
         control.create_scenario("math")
         control.set_serving_config("math", {"weights": {"min_replicas": 2}})
         routes = control.coordination.served_models
-        request = routes.current_request("math")
+        request = SERVE_KIND_CONTRACT.payload_of(routes.current_request("math")).request
         # No request has published routes, so the published config is still empty.
         assert routes.read_serving_config("math") == {}
-        candidate = worker.queue.append(
-            NewWork(
-                SERVING_QUEUE,
-                "evaluation-candidate",
-                "math",
-                SERVE_ARTIFACT_KIND,
-                {"selection": request.payload["selection"], "component": "weights"},
-            )
-        )
-        worker.serve_artifact(candidate, runtime)
+        worker.serve_artifact("math", ServeArtifactRequest(request.selection, "weights"), runtime)
         assert configs == [{"min_replicas": 2}]
         # The evaluation does not change the config of what serves the scenario.
         assert runtime.applied == []
