@@ -13,12 +13,11 @@ What only the component can answer, control asks through the ``training_checks``
 ``TrainingCheckWorker`` answers in the training service. An item of that queue:
 
 - ``kind`` is ``training_check:<component name>``;
-- ``payload`` is ``{"check": "job", "job_id", "job"}``, where ``job`` is a ``job_payload``, for
-  ``TrainingComponent.check_job``; or ``{"check": "artifact", "names"}`` for
-  ``TrainingComponent.check_remote_artifact``; or ``{"check": "archive"}`` for
-  ``TrainingComponent.archive_scenario`` of the item's scenario, which control adds when it deletes the scenario
-  and whose answer nobody reads;
-- ``result`` is ``{"refusal": <message>}`` when the component raised ``ValueError``, else ``{"refusal": null}``;
+- ``payload`` is a ``CheckPayload`` (``reef.train.messages``): a ``JobCheckPayload`` for
+  ``TrainingComponent.check_job``, an ``ArtifactCheckPayload`` for ``TrainingComponent.check_remote_artifact``, or
+  an ``ArchiveCheckPayload`` for ``TrainingComponent.archive_scenario`` of the item's scenario, which control adds
+  when it deletes the scenario and whose answer nobody reads;
+- ``result`` is a ``CheckResult``: the message of the component's ``ValueError``, or null;
 - ``id`` is ``job:<job ID>`` for a job check, so control finds the check of a job in the queue,
   ``artifact:<random>`` for an artifact check, and ``archive_item_id`` for an archive;
 - ``metadata["asked_at"]`` is the time in seconds when control last asked for the answer, and
@@ -37,16 +36,20 @@ A jobs-queue item:
 - ``id`` is the job ID, which ``JobLoop.job_id`` makes from the job's inputs;
 - ``kind`` is ``training_job:<component name>``, so a worker takes only the jobs of its component;
 - ``scenario`` is the job's scenario; the item has no ``serial_key``, so a free worker takes it at once;
-- ``payload`` is the job (``job_payload``): its backend, start, parameters, component and previous job, the reference of its job data
-  directory (``JobDataRef.to_dict``), and the summary of its training request for the job listing;
-- each ``progress`` entry is one ``SavedCheckpoint``, in step order, with the name of its stored content and the
+- ``payload`` is the job (``JobPayload``): its backend, start, parameters, component and previous job, the
+  reference of its job data directory (``JobDataRef.to_dict``), and the summary of its training request for the job
+  listing;
+- each ``progress`` entry is one ``StoredCheckpoint``, in step order, with the name of its stored content and the
   parts that it changed (``TrainingComponent.changed_parts``);
-- ``result`` is ``{"state": "finished", "metrics": {...}}``;
+- ``result`` is a ``JobResult``, ``{"state": "finished", "metrics": {...}}``;
 - ``metadata["progress"]`` is what the component reports about the running job
   (``TrainingComponent.job_progress``), or None; the training worker writes it whenever it changes;
 - ``metadata["experiment"]``, when present, is the ``ExperimentRun`` that records the job, as ``to_dict`` gives
   it. Control writes it (``JobExperimentRecorder``) when its experiment tracker records a commit of the job, so the
   job listing of any service reads it from the item.
+
+``JOBS_CONTRACT`` and ``CHECKS_CONTRACT`` state both queues; ``JobMetadata`` and ``CheckMetadata`` read the
+metadata of their items.
 
 A checkpoint's ``path`` is a path of the training service, which only the component reads. Control reads no
 file of a checkpoint: the training worker stores the files of the checkpoint's ``artifact_path`` as content of the
@@ -75,7 +78,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -85,6 +88,14 @@ from reef.artifact.components import ComponentChecks
 from reef.artifact.repository import RegistrationAwareRepositoryBackendFactory, Repository, RepositoryBackendFactory
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError, ReefError
+from reef.core.messages import (
+    EmptyMessage,
+    read_bool,
+    read_object,
+    read_optional_number,
+    read_optional_object,
+    read_texts,
+)
 from reef.core.weight_layout import ArtifactFormat
 from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.observability.base import (
@@ -95,7 +106,8 @@ from reef.observability.base import (
     TrainingExperimentContext,
     TrainingExperimentEvent,
 )
-from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.contracts import QueueContract, WorkKind
+from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
 from reef.storage.data.job_data import JobDataKind
 from reef.storage.data.store import DataStore
 from reef.train.component import (
@@ -107,6 +119,17 @@ from reef.train.component import (
     TrainingBackendFacts,
     TrainingComponent,
     TrainingJob,
+)
+from reef.train.messages import (
+    ArchiveCheckPayload,
+    ArtifactCheckPayload,
+    CheckPayload,
+    CheckResult,
+    JobCheckPayload,
+    JobPayload,
+    JobRequestSummary,
+    JobResult,
+    StoredCheckpoint,
 )
 from reef.train.training_requests import TRAINING_REQUESTS_QUEUE, request_failure, request_of
 
@@ -131,6 +154,8 @@ STORED_CONTENT_KEY = "stored_content"
 PROGRESS_METADATA_KEY = "progress"
 #: The key of a job item's ``metadata`` that holds the experiment run that records the job.
 EXPERIMENT_METADATA_KEY = "experiment"
+#: The key of a failed job item's ``metadata`` that holds the metrics that the component reported for the job.
+FAILED_METRICS_KEY = "failed_metrics"
 
 
 def job_kind(component_name: str) -> str:
@@ -143,90 +168,114 @@ def check_kind(component_name: str) -> str:
     return f"training_check:{component_name}"
 
 
-def job_payload(job: TrainingJob, request: Mapping[str, JsonValue] | None = None) -> dict[str, JsonValue]:
-    """The jobs-queue payload of ``job``: its backend, start, parameters and data reference, and ``request``, the
-    ``{id, text, parameters}`` of its training request or None, as JSON."""
-    return cast(
-        dict[str, JsonValue],
-        {
-            "backend": job.backend,
-            "start": job.start,
-            "data": job.data.to_dict(),
-            "parameters": dict(job.parameters),
-            "request": None if request is None else dict(request),
-            "component": job.component,
-            "previous_job_id": job.previous_job_id,
-            "train_from_artifact_id": job.train_from_artifact_id,
-        },
-    )
+#: The jobs of the ``jobs`` queue, one kind for each training component (``job_kind``).
+JOB_KIND_CONTRACT = WorkKind(
+    "training_job:{component}",
+    "Run one training job on the named training component, and record each checkpoint that it stores.",
+    JobPayload,
+    JobResult,
+    StoredCheckpoint,
+)
+#: The checks of the ``training_checks`` queue, one kind for each training component (``check_kind``).
+CHECK_KIND_CONTRACT = WorkKind(
+    "training_check:{component}",
+    "Ask the named training component whether it can train a job or read an artifact, or have it archive what it "
+    "keeps for a deleted scenario.",
+    CheckPayload,
+    CheckResult,
+    EmptyMessage,
+)
 
 
-def json_object(value: JsonValue, name: str) -> Mapping[str, JsonValue]:
-    """``value`` as a JSON object; ``ValueError`` when it is another JSON value."""
-    if not isinstance(value, Mapping):
-        raise ValueError(f"{name} is a JSON object")
-    return value
+@dataclass(frozen=True)
+class JobMetadata:
+    """The metadata of a ``jobs`` item that this module writes, parsed.
+
+    Values: ``stored_content`` is the tuple of the non-empty names under ``STORED_CONTENT_KEY``, empty when the key
+    is missing. ``progress`` is the JSON object under ``PROGRESS_METADATA_KEY``, or None when the key is missing or
+    null. ``experiment`` is the ``ExperimentRun`` under ``EXPERIMENT_METADATA_KEY`` (``ExperimentRun.from_dict``),
+    or None when the key is missing or null. ``failed_metrics`` is the JSON object under ``FAILED_METRICS_KEY``,
+    ``{}`` when the key is missing or null. ``of`` raises ``ValueError`` for a value of another form; other keys,
+    such as those that the store writes, are not read.
+
+    Purpose: each reader of a job item's metadata reads it through ``of``: the training worker, ``status_from_item``,
+    ``JobQueueComponent.job_progress``, the job listing and the sweep (``discard_ended_content``). Each key has its
+    own writer, which writes it with ``WorkQueue.write_metadata``.
+    """
+
+    stored_content: tuple[str, ...] = ()
+    progress: Mapping[str, JsonValue] | None = None
+    experiment: ExperimentRun | None = None
+    failed_metrics: Mapping[str, JsonValue] = field(default_factory=dict)
+
+    @classmethod
+    def of(cls, item: WorkItem) -> JobMetadata:
+        """The metadata of the job item ``item``."""
+        metadata = item.metadata
+        experiment = read_optional_object(metadata, EXPERIMENT_METADATA_KEY)
+        return cls(
+            read_texts(metadata, STORED_CONTENT_KEY, ()),
+            read_optional_object(metadata, PROGRESS_METADATA_KEY),
+            None if experiment is None else ExperimentRun.from_dict(experiment),
+            read_object(metadata, FAILED_METRICS_KEY, {}),
+        )
 
 
-def json_text(value: JsonValue, name: str) -> str:
-    """``value`` as a non-empty string; ``ValueError`` when it is another JSON value."""
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"{name} is a non-empty string")
-    return value
+@dataclass(frozen=True)
+class CheckMetadata:
+    """The metadata of a ``training_checks`` item that control writes, parsed.
+
+    Values: ``asked_at`` is the finite number of seconds under ``ASKED_AT_KEY``, or None when the key is missing or
+    null. ``answer_read`` is the boolean under ``ANSWER_READ_KEY``, False when the key is missing. ``of`` raises
+    ``ValueError`` for a value of another form.
+
+    Purpose: ``TrainingCheckWorker`` reads ``asked_at`` to drop a check that nobody waits for, and
+    ``JobQueueComponent.require_checked`` reads ``answer_read`` to ask again after it read an answer.
+    """
+
+    asked_at: float | None = None
+    answer_read: bool = False
+
+    @classmethod
+    def of(cls, item: WorkItem) -> CheckMetadata:
+        """The metadata of the check item ``item``."""
+        return cls(read_optional_number(item.metadata, ASKED_AT_KEY), read_bool(item.metadata, ANSWER_READ_KEY, False))
 
 
-def job_from_item(item: WorkItem, data_store: DataStore) -> TrainingJob:
-    """The ``TrainingJob`` that ``job_payload`` wrote into the jobs-queue ``item``, with its data directory opened
-    in ``data_store``; ``ValueError`` for another payload."""
-    return job_from_payload(item.id, item.scenario, item.payload, data_store)
-
-
-def job_from_payload(
-    job_id: str, scenario: str, payload: Mapping[str, JsonValue], data_store: DataStore
-) -> TrainingJob:
-    """The ``TrainingJob`` ``job_id`` of ``scenario`` that ``job_payload`` wrote as ``payload``, with its data
-    directory opened in ``data_store``; ``ValueError`` for another payload."""
-    data = json_object(payload.get("data"), "a job's data")
-    request = payload_request(payload)
-    ref = data_store.open_job_directory(data)
-    return TrainingJob(
-        job_id,
-        json_text(payload.get("backend"), "a job's backend"),
-        json_text(payload.get("start"), "a job's start"),
-        ref,
-        json_object(payload.get("parameters"), "a job's parameters"),
-        scenario=scenario,
-        request_id=None if request is None else cast(str, request["id"]),
-        component=optional_text(payload.get("component"), "a job's component"),
-        previous_job_id=optional_text(payload.get("previous_job_id"), "a job's previous job"),
-        train_from_artifact_id=optional_text(payload.get("train_from_artifact_id"), "a job's start artifact"),
-    )
-
-
-def optional_text(value: JsonValue, name: str) -> str | None:
-    """``value`` as a non-empty string, or None for null or a missing key; ``ValueError`` for another value."""
-    return None if value is None else json_text(value, name)
-
-
-def request_summary(item: WorkItem) -> dict[str, JsonValue] | None:
-    """The ``{id, text, parameters}`` of the training request of the job in ``item``, or None."""
-    return payload_request(item.payload)
-
-
-def payload_request(payload: Mapping[str, JsonValue]) -> dict[str, JsonValue] | None:
-    """The ``{id, text, parameters}`` of the training request in a job's ``payload``, or None."""
-    value = payload.get("request")
-    if value is None:
-        return None
-    given = json_object(value, "a job's request")
-    text = given.get("text")
-    if not isinstance(text, str):
-        raise ValueError("a request's text is a string")
-    return {
-        "id": json_text(given.get("id"), "a request's id"),
-        "text": text,
-        "parameters": dict(json_object(given.get("parameters", {}), "a request's parameters")),
-    }
+#: The contract of the ``jobs`` queue.
+JOBS_CONTRACT = QueueContract(
+    JOBS_QUEUE,
+    "The training jobs that control's trainers submit and the training service runs, one component's jobs to its "
+    "worker.",
+    ("control",),
+    ("training",),
+    (JOB_KIND_CONTRACT,),
+    {
+        STORED_CONTENT_KEY: "A list of strings: the names of the content that the training worker stored, or was "
+        "about to store, for the job's checkpoints. The worker and control's sweep of ended jobs read it.",
+        PROGRESS_METADATA_KEY: "An object or null: what the training component reports about the running job "
+        "(TrainingComponent.job_progress). The training worker writes it; control reads it as the progress of the "
+        "running harness step.",
+        EXPERIMENT_METADATA_KEY: "An object {tracker, project, entity, run_id, url}: the experiment run that "
+        "records the job. Control writes it when its tracker records a commit of the job; the job listing reads it.",
+        FAILED_METRICS_KEY: "An object: the metrics that the training component reported for a failed job, since a "
+        "failed item has no result. Control reads them with the job's status.",
+    },
+)
+#: The contract of the ``training_checks`` queue.
+CHECKS_CONTRACT = QueueContract(
+    CHECKS_QUEUE,
+    "The questions that only a training component can answer, which control asks the training service.",
+    ("control",),
+    ("training",),
+    (CHECK_KIND_CONTRACT,),
+    {
+        ASKED_AT_KEY: "A number: the time in seconds when control last asked for the answer. The check worker drops "
+        "a job or artifact check that control did not ask for within UNASKED_CHECK_SECONDS.",
+        ANSWER_READ_KEY: "A boolean: true once control read the answer, so that a later submit of the job asks "
+        "again.",
+    },
+)
 
 
 def scenario_checks_key(scenario: str) -> str:
@@ -258,39 +307,6 @@ def job_records_content(job_id: str) -> str:
     after its scenario was deleted leaves none.
     """
     return f"{job_id}:records"
-
-
-def checkpoint_json(checkpoint: SavedCheckpoint) -> dict[str, JsonValue]:
-    """``checkpoint``, whose files the training service stored, as a progress entry:
-    ``{step, path, content, metrics, changed_parts}``, with the changed parts as a sorted list. Raise
-    ``ValueError`` for a checkpoint with no ``content``."""
-    if checkpoint.content is None:
-        raise ValueError("a progress entry holds a checkpoint whose files are stored content")
-    return {
-        "step": checkpoint.step,
-        "path": checkpoint.path,
-        "content": checkpoint.content,
-        "metrics": cast(JsonValue, dict(checkpoint.metrics)),
-        "changed_parts": cast(JsonValue, sorted(checkpoint.changed_parts)),
-    }
-
-
-def checkpoint_from_json(entry: Mapping[str, JsonValue]) -> SavedCheckpoint:
-    """The ``SavedCheckpoint`` that ``checkpoint_json`` wrote; ``ValueError`` for another object."""
-    step = entry.get("step")
-    if isinstance(step, bool) or not isinstance(step, int):
-        raise ValueError("a checkpoint's step is an integer")
-    parts = entry.get("changed_parts")
-    if not isinstance(parts, list) or not all(isinstance(part, str) for part in parts):
-        raise ValueError("a checkpoint's changed_parts is a list of strings")
-    return SavedCheckpoint(
-        step,
-        json_text(entry.get("path"), "a checkpoint's path"),
-        None,
-        json_object(entry.get("metrics"), "a checkpoint's metrics"),
-        frozenset(cast(list[str], parts)),
-        json_text(entry.get("content"), "a checkpoint's content"),
-    )
 
 
 def resolved_job(
@@ -334,21 +350,16 @@ def resolved_job(
     return replace(job, start=start)
 
 
-#: The metadata entry of a failed job's item that holds the metrics the component reported for it.
-FAILED_METRICS_KEY = "failed_metrics"
-
-
 def status_from_item(item: WorkItem) -> JobStatus:
     """The ``JobStatus`` of the job in ``item``: running until the item is final, then finished or failed."""
-    checkpoints = tuple(checkpoint_from_json(entry) for entry in item.progress)
-    if item.state == "finished" and item.result is not None:
-        return JobStatus(
-            item.id, "finished", checkpoints, metrics=json_object(item.result.get("metrics", {}), "metrics")
-        )
+    checkpoints = tuple(entry.checkpoint for entry in JOB_KIND_CONTRACT.progress_of(item))
+    result = JOB_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
+    if result is not None:
+        return JobStatus(item.id, "finished", checkpoints, metrics=result.metrics)
     if item.state == "failed":
         # A failed item always carries its error (``WorkItem``); a job that failed with metrics keeps them in the
         # item's metadata, since a failed item has no result.
-        metrics = json_object(item.metadata.get(FAILED_METRICS_KEY, {}), "a failed job's metrics")
+        metrics = JobMetadata.of(item).failed_metrics
         return JobStatus(item.id, "failed", checkpoints, metrics=metrics, error=item.error)
     return JobStatus(item.id, "running", checkpoints)
 
@@ -361,12 +372,12 @@ JOB_CANCELLED_ERROR = "cancelled by request"
 
 def job_json(item: WorkItem) -> dict[str, JsonValue]:
     """The jobs-queue ``item`` as the JSON object that the job listing gives; ``ValueError`` for an item whose
-    payload ``job_payload`` did not write.
+    payload is not a ``JobPayload``.
 
     The object has these keys:
 
     - ``id``, ``state``, ``attempt_count`` and ``error``: the item's fields (``WorkItem``).
-    - ``checkpoints``: the saved checkpoints that the job reported, in step order, each as ``checkpoint_json``
+    - ``checkpoints``: the saved checkpoints that the job reported, in step order, each as ``StoredCheckpoint``
       gives it, with its ``changed_parts``. A progress entry that another release of Reef wrote in another form
       is left out: such a job reads as failed (``JobQueueComponent.status``).
     - ``result``: ``{"state": "finished", "metrics": {...}}`` once the job finished, else None.
@@ -387,39 +398,37 @@ def job_json(item: WorkItem) -> dict[str, JsonValue]:
       (``ExperimentRun.to_dict``), once control's tracker recorded a commit of the job; else None, and always None
       without an experiment tracker.
     """
-    payload = item.payload
-    data = json_object(payload.get("data"), "a job's data")
-    sample_count, sample_kind = data.get("sample_count"), data.get("kind")
-    experiment = item.metadata.get(EXPERIMENT_METADATA_KEY)
+    payload = JOB_KIND_CONTRACT.payload_of(item)
+    result = JOB_KIND_CONTRACT.result_of(item)
+    experiment = JobMetadata.of(item).experiment
     return {
         "id": item.id,
         "state": item.state,
         "attempt_count": item.attempt_count,
-        "checkpoints": [checkpoint_json(checkpoint) for checkpoint in listed_checkpoints(item)],
-        "result": None if item.result is None else dict(item.result),
+        "checkpoints": [entry.to_json() for entry in listed_checkpoints(item)],
+        "result": None if result is None else result.to_json(),
         "error": item.error,
-        "parameters": dict(json_object(payload.get("parameters"), "a job's parameters")),
-        "sample_count": sample_count,
-        "sample_kind": sample_kind,
-        "request": cast(JsonValue, request_summary(item)),
-        "train_from_artifact_id": optional_text(payload.get("train_from_artifact_id"), "a job's start artifact"),
+        "parameters": dict(payload.parameters),
+        "sample_count": payload.sample_count,
+        "sample_kind": payload.sample_kind,
+        "request": None if payload.request is None else payload.request.to_json(),
+        "train_from_artifact_id": payload.train_from_artifact_id,
         "created_at": utc_time(item.created_at),
         "started_at": None if item.started_at is None else utc_time(item.started_at),
         "ended_at": None if item.ended_at is None else utc_time(item.ended_at),
-        "experiment": (
-            None
-            if experiment is None
-            else cast(JsonValue, ExperimentRun.from_dict(json_object(experiment, "a job's experiment")).to_dict())
-        ),
+        "experiment": None if experiment is None else cast(JsonValue, experiment.to_dict()),
     }
 
 
-def listed_checkpoints(item: WorkItem) -> list[SavedCheckpoint]:
-    """The checkpoints of the progress entries of ``item`` that have the current form."""
+def listed_checkpoints(item: WorkItem) -> list[StoredCheckpoint]:
+    """The progress entries of the job ``item`` that have the current form (``StoredCheckpoint``).
+
+    Unlike ``WorkKind.progress_of``, which raises for the first entry of another form, this skips such an entry, so
+    the job listing still shows a job that a release of Reef with another form of entry reported."""
     checkpoints = []
     for entry in item.progress:
         try:
-            checkpoints.append(checkpoint_from_json(entry))
+            checkpoints.append(StoredCheckpoint.from_json(entry))
         except ValueError:
             continue
     return checkpoints
@@ -449,6 +458,15 @@ def cancel_scenario_job(queue: WorkQueue, scenario: str, job_id: str) -> dict[st
     return job_json(item if cancelled is None else cancelled)
 
 
+def unended_jobs(queue: WorkQueue, scenario: str) -> list[tuple[WorkItem, JobPayload]]:
+    """The training jobs of ``scenario`` in ``queue`` that have not ended, oldest first, each with its payload."""
+    return [
+        (item, JOB_KIND_CONTRACT.payload_of(item))
+        for item in queue.items(JOBS_QUEUE, scenario=scenario)
+        if not item.final
+    ]
+
+
 def archive_item_id(scenario: str, component: str) -> str:
     """The ID of the ``training_checks`` item that asks the training service of ``component`` to archive what it
     keeps for the deleted ``scenario``: ``archive:<scenario>:<component>``."""
@@ -473,8 +491,8 @@ def cancel_request_jobs(queue: WorkQueue, scenario: str, request_id: str) -> dic
     does; return the newest of them after the cancel, or None when the request has no job."""
     newest: dict[str, JsonValue] | None = None
     for item in queue.items(JOBS_QUEUE, scenario=scenario):
-        request = request_summary(item)
-        if request is not None and request["id"] == request_id:
+        request = JOB_KIND_CONTRACT.payload_of(item).request
+        if request is not None and request.id == request_id:
             newest = cancel_scenario_job(queue, scenario, item.id)
     return newest
 
@@ -576,8 +594,7 @@ class JobQueueComponent(TrainingComponent):
     def job_progress(self, job_id: str) -> Mapping[str, JsonValue] | None:
         """The progress that the training worker last wrote into the job's item, or None."""
         item = self.queue.read(JOBS_QUEUE, job_id)
-        value = None if item is None else item.metadata.get(PROGRESS_METADATA_KEY)
-        return None if value is None else json_object(value, "a job's progress")
+        return None if item is None else JobMetadata.of(item).progress
 
     def archive_scenario(self, scenario: str) -> None:
         """Ask the training service to move aside what its component keeps for the deleted ``scenario``. The
@@ -586,12 +603,12 @@ class JobQueueComponent(TrainingComponent):
         cleanup reads its state (``DeletedScenarioCleanup``)."""
         item_id = archive_item_id(scenario, self.name)
         self.queue.append(
-            NewWork(
+            CHECK_KIND_CONTRACT.new_work(
                 CHECKS_QUEUE,
                 item_id,
                 scenario,
                 check_kind(self.name),
-                {"check": "archive"},
+                CheckPayload(ArchiveCheckPayload()),
                 serial_key=scenario_checks_key(scenario),
             )
         )
@@ -599,14 +616,14 @@ class JobQueueComponent(TrainingComponent):
     def read_answer(self, item: WorkItem, subject: str) -> None:
         """Read the answer of the final check ``item`` about ``subject``: return when the component accepted, raise
         ``ValueError`` with its message when it refused, and ``RuntimeError`` when the check did not run."""
-        if item.result is None:
+        result = CHECK_KIND_CONTRACT.result_of(item)
+        if result is None:
             raise RuntimeError(
                 f"the {self.name} training service could not check {subject}, so nothing was decided about it: "
                 f"{item.error}"
             )
-        refusal = item.result.get("refusal")
-        if refusal is not None:
-            raise ValueError(str(refusal))
+        if result.refusal is not None:
+            raise ValueError(result.refusal)
 
     def require_checked(self, job: TrainingJob) -> None:
         """Return when the training service accepted ``job``; raise as ``submit`` does otherwise."""
@@ -614,14 +631,13 @@ class JobQueueComponent(TrainingComponent):
         pending = JobCheckPendingError(f"the {self.name} training service has not checked job {job.job_id} yet")
         item = self.queue.read(CHECKS_QUEUE, item_id)
         if item is None:
-            payload: dict[str, JsonValue] = {"check": "job", "job_id": job.job_id, "job": job_payload(job)}
             self.queue.append(
-                NewWork(
+                CHECK_KIND_CONTRACT.new_work(
                     CHECKS_QUEUE,
                     item_id,
                     job.scenario,
                     check_kind(self.name),
-                    payload,
+                    CheckPayload(JobCheckPayload.of(job)),
                     serial_key=scenario_checks_key(job.scenario),
                 )
             )
@@ -629,7 +645,7 @@ class JobQueueComponent(TrainingComponent):
         self.queue.write_metadata(CHECKS_QUEUE, item_id, ASKED_AT_KEY, time.time())
         if not item.final:
             raise pending
-        if item.metadata.get(ANSWER_READ_KEY) is True or item.error == UNASKED_CHECK_ERROR:
+        if CheckMetadata.of(item).answer_read or item.error == UNASKED_CHECK_ERROR:
             # The answer was for an earlier submit, or the check was dropped: ask again.
             self.queue.retry(CHECKS_QUEUE, item_id)
             self.queue.write_metadata(CHECKS_QUEUE, item_id, ANSWER_READ_KEY, False)
@@ -640,12 +656,12 @@ class JobQueueComponent(TrainingComponent):
     def check_remote_artifact(self, names: Mapping[str, JsonValue]) -> None:
         # The check belongs to no scenario's work, so the item carries the backend's name in that place.
         item = self.queue.append(
-            NewWork(
+            CHECK_KIND_CONTRACT.new_work(
                 CHECKS_QUEUE,
                 f"artifact:{uuid.uuid4().hex}",
                 f"training:{self.name}",
                 check_kind(self.name),
-                {"check": "artifact", "names": dict(names)},
+                CheckPayload(ArtifactCheckPayload(dict(names))),
             )
         )
         deadline = time.monotonic() + self.answer_seconds
@@ -675,14 +691,16 @@ class JobQueueComponent(TrainingComponent):
         if self.queue.read(JOBS_QUEUE, job.job_id) is not None:
             return
         self.require_checked(job)
-        request: dict[str, JsonValue] | None = None
+        request: JobRequestSummary | None = None
         if job.request_id is not None:
             held = self.queue.read(TRAINING_REQUESTS_QUEUE, job.request_id)
             filed = None if held is None else request_of(held)
             text, parameters = ("", {}) if filed is None else (filed.text, dict(filed.parameters))
-            request = {"id": job.request_id, "text": text, "parameters": parameters}
-        payload = job_payload(job, request)
-        self.queue.append(NewWork(JOBS_QUEUE, job.job_id, job.scenario, job_kind(self.name), payload))
+            request = JobRequestSummary(job.request_id, text, parameters)
+        payload = JobPayload.of(job, request)
+        self.queue.append(
+            JOB_KIND_CONTRACT.new_work(JOBS_QUEUE, job.job_id, job.scenario, job_kind(self.name), payload)
+        )
         if job.request_id is not None:
             held = self.queue.read(TRAINING_REQUESTS_QUEUE, job.request_id)
             if held is not None and request_failure(held) is not None:
@@ -840,14 +858,13 @@ class TrainingJobWorker(QueueWorker):
         the job's latest checkpoint. Before the component gets the job, and after each store, the worker checks
         that the job's scenario still exists (``refuses_deleted_scenario``).
         """
-        stored_names = [str(name) for name in cast(list[JsonValue], item.metadata.get(STORED_CONTENT_KEY, []))]
+        stored_names = list(JobMetadata.of(item).stored_content)
         if self.refuses_deleted_scenario(item):
             raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted")
-        job = resolved_job(
-            self.component, job_from_item(item, self.data_store), self.backends, self.local_artifact_dir
-        )
+        queued = JOB_KIND_CONTRACT.payload_of(item).training_job(item.id, item.scenario, self.data_store)
+        job = resolved_job(self.component, queued, self.backends, self.local_artifact_dir)
         self.component.submit(job)
-        reported = {checkpoint_from_json(entry).step for entry in item.progress}
+        reported = {entry.checkpoint.step for entry in JOB_KIND_CONTRACT.progress_of(item)}
         progress_count = len(item.progress)
         written_progress: Mapping[str, JsonValue] | None = None
         try:
@@ -901,7 +918,7 @@ class TrainingJobWorker(QueueWorker):
                             JOBS_QUEUE,
                             item.id,
                             self.worker_id,
-                            checkpoint_json(stored),
+                            StoredCheckpoint(stored).to_json(),
                             number=progress_count,
                             attempt=item.attempt_count,
                         )
@@ -911,7 +928,7 @@ class TrainingJobWorker(QueueWorker):
                     reported.add(checkpoint.step)
                     progress_count += 1
                 if status.state == "finished":
-                    return {"state": "finished", "metrics": cast(JsonValue, dict(status.metrics))}
+                    return JobResult(dict(status.metrics)).to_json()
                 if status.state == "failed":
                     if status.metrics:
                         self.queue.write_metadata(
@@ -984,9 +1001,10 @@ class TrainingCheckWorker(QueueWorker):
     raised ``ValueError(message)``: ``check_job`` of the job with its own start (``resolved_job``) for a ``job``
     check, ``check_remote_artifact`` for an ``artifact`` check. An ``archive`` runs ``archive_scenario`` of the
     item's scenario, drops this service's backend of the scenario (``RepositoryBackendFactory.forget_scenario``), and
-    answers ``{"refusal": None}``, however old it is. Any other payload fails the item. So does
-    a job or artifact check that control last asked for more than ``UNASKED_CHECK_SECONDS`` ago (``metadata["asked_at"]``, else the
-    item's ``created_at``), with ``UNASKED_CHECK_ERROR``: nobody waits for it, so it imports no start.
+    answers ``{"refusal": None}``, however old it is. A payload that is no ``CheckPayload`` fails the item. So does a
+    job or artifact check that control last asked for more than ``UNASKED_CHECK_SECONDS`` ago
+    (``CheckMetadata.asked_at``, else the item's ``created_at``), with ``UNASKED_CHECK_ERROR``: nobody waits for it,
+    so it imports no start.
 
     Purpose: the training service starts one beside each ``TrainingJobWorker``. It has no job slot, so a check is
     answered while jobs run. The job worker owns and closes the component.
@@ -1014,37 +1032,28 @@ class TrainingCheckWorker(QueueWorker):
         self.local_artifact_dir = local_artifact_dir
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
-        payload = item.payload
-        check = payload.get("check")
-        if check == "archive":
+        check = CHECK_KIND_CONTRACT.payload_of(item).check
+        if isinstance(check, ArchiveCheckPayload):
             # Nobody waits for this answer, and the request stays valid however long the service was down.
             self.component.archive_scenario(item.scenario)
             if self.backends is not None:
                 self.backends.forget_scenario(item.scenario)
-            return {"refusal": None}
-        asked_at = item.metadata.get(ASKED_AT_KEY, item.created_at)
-        if isinstance(asked_at, int | float) and time.time() - asked_at > UNASKED_CHECK_SECONDS:
+            return CheckResult(None).to_json()
+        asked_at = CheckMetadata.of(item).asked_at
+        if time.time() - (item.created_at if asked_at is None else asked_at) > UNASKED_CHECK_SECONDS:
             raise ItemFailedError(UNASKED_CHECK_ERROR)
-        if check == "job":
-            job = job_from_payload(
-                json_text(payload.get("job_id"), "a job check's job_id"),
-                item.scenario,
-                json_object(payload.get("job"), "a job check's job"),
-                self.data_store,
-            )
+        if isinstance(check, JobCheckPayload):
+            job = check.job.training_job(check.job_id, item.scenario, self.data_store)
             try:
                 self.component.check_job(resolved_job(self.component, job, self.backends, self.local_artifact_dir))
             except ValueError as exc:
-                return {"refusal": str(exc)}
-        elif check == "artifact":
-            names = json_object(payload.get("names"), "an artifact check's names")
-            try:
-                self.component.check_remote_artifact(names)
-            except ValueError as exc:
-                return {"refusal": str(exc)}
+                return CheckResult(str(exc)).to_json()
         else:
-            raise ItemFailedError(f"a training check is of a job, of an artifact or an archive, not {check!r}")
-        return {"refusal": None}
+            try:
+                self.component.check_remote_artifact(check.names)
+            except ValueError as exc:
+                return CheckResult(str(exc)).to_json()
+        return CheckResult(None).to_json()
 
 
 def discard_ended_content(
@@ -1064,16 +1073,15 @@ def discard_ended_content(
     for item in queue.items(JOBS_QUEUE):
         if not item.final or item.ended_at is None or item.ended_at >= ended_before:
             continue
-        names = item.metadata.get(STORED_CONTENT_KEY, [])
-        if names == []:
-            # A job that stored nothing needs no artifact store: opening one can be a clone.
-            continue
+        names: tuple[str, ...] = ()
         try:
-            if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
-                raise ValueError("a job's stored content is a list of names")
+            names = JobMetadata.of(item).stored_content
+            if not names:
+                # A job that stored nothing needs no artifact store: opening one can be a clone.
+                continue
             backend = backends(item.scenario)
             for name in names:
-                backend.discard_content(cast(str, name))
+                backend.discard_content(name)
         except Exception:
             # A sweep reads every scenario's backend, also a plugin's: one failure must not stop the others.
             if item.ended_at < give_up_before:
@@ -1087,15 +1095,22 @@ def discard_ended_content(
 __all__ = [
     "ANSWER_READ_KEY",
     "ASKED_AT_KEY",
+    "CHECKS_CONTRACT",
     "CHECKS_QUEUE",
+    "CHECK_KIND_CONTRACT",
     "EXPERIMENT_METADATA_KEY",
+    "FAILED_METRICS_KEY",
+    "JOBS_CONTRACT",
     "JOBS_QUEUE",
     "JOB_CANCELLED_ERROR",
+    "JOB_KIND_CONTRACT",
     "PROGRESS_METADATA_KEY",
     "STORED_CONTENT_KEY",
     "UNASKED_CHECK_ERROR",
     "UNASKED_CHECK_SECONDS",
+    "CheckMetadata",
     "JobExperimentRecorder",
+    "JobMetadata",
     "JobQueueComponent",
     "TrainingCheckWorker",
     "TrainingJobWorker",
@@ -1106,14 +1121,11 @@ __all__ = [
     "check_kind",
     "checkpoint_content",
     "discard_ended_content",
-    "job_from_item",
-    "job_from_payload",
     "job_json",
     "job_kind",
-    "job_payload",
     "job_records_content",
-    "request_summary",
     "resolved_job",
     "scenario_jobs",
     "status_from_item",
+    "unended_jobs",
 ]
