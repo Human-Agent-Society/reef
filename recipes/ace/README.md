@@ -48,6 +48,9 @@ After each session, post a report (`POST /reef/report`) with a `score` and the r
 call. Each report starts one job. The new `rules.md` has a `## Playbook` block below the seed's base rules, and the
 job's record is under `recipes/ace/work/harness/<scenario>/harness/steps/<step>/`.
 
+For the native benchmark runner and a no-learning baseline, see the
+[ServeLearnBench example](examples/servelearnbench/README.md).
+
 ## Configuration
 
 The [settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
@@ -65,7 +68,9 @@ The [settings reference](../../docs/reference/configuration-settings.rst#harness
 
 ## Results
 
-No measured results.
+One historical Qwen3-32B run on the first `banking_l1` window scored ACE **24/41** and Blind **27/41**.
+The [results page](examples/servelearnbench/RESULTS.md) records the exact setup and limits; this is no improvement
+or paper-reproduction claim. The [reproduction audit](AUDIT.md) tracks the remaining comparison work.
 
 ## Files
 
@@ -77,6 +82,9 @@ ace/
   prompts/curator.md     the Curator's instructions
   examples/serve.yaml    an online deployment on pi
   examples/seed/rules.md the first tree: base rules
+  examples/servelearnbench/ native benchmark driver and finite Volt campaign
+  AUDIT.md              reproduction scope and component ownership
 ```
 
-The tests are in [`tests/recipes/ace/`](../../tests/recipes/ace/).
+The tests are in [`tests/recipes/ace/`](../../tests/recipes/ace/). The benchmark HTTP contract is in
+[`test_servelearnbench_ace.py`](../../tests/api/harness/test_servelearnbench_ace.py).

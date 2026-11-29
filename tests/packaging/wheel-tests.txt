@@ -61,6 +61,7 @@ tests/inference/vllm/test_vllm_chat_capture.py
 tests/observability/test_record_tracing.py
 tests/observability/test_wandb_tracking.py
 tests/recipes/ace/test_ace.py
+tests/recipes/ace/test_servelearnbench_campaign.py
 tests/recipes/coral/test_coral_recipe.py
 tests/recipes/coral/test_coral_service_integration.py
 tests/recipes/coral/test_coral_stages.py
@@ -118,6 +119,7 @@ tests/api/harness/test_harness_recipe.py
 tests/api/harness/test_harness_requests.py
 tests/api/harness/test_harness_step_record.py
 tests/api/harness/test_harness_sync.py
+tests/api/harness/test_servelearnbench_ace.py
 tests/api/harness/test_vendor_install.py
 tests/api/inference/test_runtime_registry.py
 tests/api/inference/test_served_url.py
