@@ -78,7 +78,7 @@ from reef.core.config import config_metadata, config_option
 from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.records_types import RecordLoss
-from reef.core.trajectory_index import call_key
+from reef.core.trajectory_index import ParentCandidate, call_key
 from reef.core.values import canonical_json
 from reef.storage.data.item_kinds import TaskFilesReference, task_partition
 from reef.storage.data.segments import (
@@ -684,14 +684,39 @@ def scenarios_of(metadata: Iterable[Mapping[str, Any]]) -> set[str]:
     return names
 
 
+def shared_scenarios(metadata: Iterable[Mapping[str, Any]]) -> set[str]:
+    """The scenarios that a create of items with ``metadata`` can lock shared: the origin of each record item whose
+    nodes are in a scope of its own, such as an evaluation call (``record_link_scope``), and that no item of the
+    create uses or links in the origin's scope.
+
+    Such an item is in no listing of a scenario, so the order of its commit does not matter to a reader that pages
+    with ``after``. Two writes of one scope at once each read their parents before the lock, as every create does,
+    so a node can get a shorter parent than it would after the other write; its entries are still complete
+    (``TrajectoryNodes.append_many``). So these writes need not wait for each other. The shared lock still waits for
+    a write that locks the scenario alone: a write of the scenario's own items, a release of its nodes, or the end
+    of its generation.
+    """
+    values = list(metadata)
+    scoped = {value["origin"]["scenario"] for value in values if value["kind"] == "record"}
+    own: set[str] = set()
+    for value in values:
+        own.update(value.get("scenarios", {}))
+        if value["kind"] == "record" and record_link_scope(value) == value["origin"]["scenario"]:
+            own.add(value["origin"]["scenario"])
+    return scoped - own
+
+
 @dataclass
 class PendingCreate:
-    """A ``create`` call whose rows are ready, and that waits for a transaction that writes them."""
+    """A ``create`` call whose rows are ready, and that waits for a transaction that writes them. ``parents`` holds
+    the stored nodes that can be the parent of a node in ``calls`` (``TrajectoryNodes.candidates``), read before the
+    lock."""
 
     prepared: list[tuple[NewItem, dict[str, Any], str]]
     values: dict[str, dict[str, Any]]
     calls: dict[str, NewNode]
     generation: tuple[str, str] | None
+    parents: dict[tuple[str, str], list[ParentCandidate]] = field(default_factory=dict)
     done: Event = field(default_factory=Event)
     lead: bool = False
     outcome: tuple[StoredItem, ...] | Exception | None = None
@@ -779,12 +804,16 @@ class SQLDataStore(DataStore):
         and the caller compares digests after the insert.
         """
 
-    def lock_scenarios(self, connection: Connection, owner: str, scenarios: Iterable[str]) -> None:
+    def lock_scenarios(
+        self, connection: Connection, owner: str, scenarios: Iterable[str], *, shared: Iterable[str] = ()
+    ) -> None:
         """Serialize the writes that name each of ``scenarios`` of ``owner``, until the transaction ends. Take the locks
         in sorted order, so that writers do not deadlock.
 
-        Sequence order is then commit order, so a reader that pages with ``after`` misses no item. The default
-        does nothing, for a store whose transactions already run one at a time.
+        Sequence order is then commit order, so a reader that pages with ``after`` misses no item. ``shared`` names
+        the scenarios that this write locks shared (``shared_scenarios``): such writes do not wait for each other,
+        and each waits for the writes that lock that scenario alone. The default does nothing, for a store whose
+        transactions already run one at a time.
         """
 
     @abstractmethod
@@ -1116,7 +1145,8 @@ class SQLDataStore(DataStore):
             self.lock_scenarios(connection, owner, [HOLDS_LOCK])
             holds = self.holds_of(connection, owner, sets)
         holding = {scenario for held in holds.values() for scenario, _ in held}
-        self.lock_scenarios(connection, owner, scenarios_of(values) | holding)
+        shared = shared_scenarios(values) - holding
+        self.lock_scenarios(connection, owner, (scenarios_of(values) | holding) - shared, shared=shared)
         return holds
 
     def prepare_create(self, owner: str, items: Sequence[NewItem], generation: str | None) -> PendingCreate:
@@ -1181,7 +1211,14 @@ class SQLDataStore(DataStore):
                 "segment_offset": None if place is None else place.offset,
                 "segment_length": None if place is None else place.length,
             }
-        return PendingCreate(prepared, values, calls, None if origin is None else (origin, str(generation)))
+        parents: dict[tuple[str, str], list[ParentCandidate]] = {}
+        if calls:
+            # The parents are read here, so the transaction that holds the lock does not wait for these reads.
+            with self.transaction(read_only=True) as connection:
+                parents = self.trajectory_nodes(owner).candidates(connection, list(calls.values()))
+        return PendingCreate(
+            prepared, values, calls, None if origin is None else (origin, str(generation)), parents=parents
+        )
 
     def create(self, owner: str, items: Sequence[NewItem], *, generation: str | None = None) -> tuple[StoredItem, ...]:
         pending = self.prepare_create(owner, items, generation)
@@ -1295,6 +1332,7 @@ class SQLDataStore(DataStore):
         prepared = [entry for pending in batch for entry in pending.prepared]
         values: dict[str, dict[str, Any]] = {}
         calls: dict[str, NewNode] = {}
+        parents: dict[tuple[str, str], dict[int, ParentCandidate]] = {}
         first: dict[str, PendingCreate] = {}
         for pending in batch:
             for item_id, value in pending.values.items():
@@ -1302,6 +1340,8 @@ class SQLDataStore(DataStore):
                 first.setdefault(item_id, pending)
             for item_id, call in pending.calls.items():
                 calls.setdefault(item_id, call)
+            for key, found in pending.parents.items():
+                parents.setdefault(key, {}).update((candidate.sequence, candidate) for candidate in found)
         with transaction as connection:
             holds = self.lock_uses(connection, owner, [metadata for _, metadata, _ in prepared])
             # The archive ends a generation under the same lock, so no write of an ended generation commits.
@@ -1323,6 +1363,7 @@ class SQLDataStore(DataStore):
                     for item_id, sequence in sorted(sequences.items(), key=lambda pair: pair[1])
                     if item_id in calls
                 ],
+                {key: list(found.values()) for key, found in parents.items()},
             )
             # An ID that was stored before, or that a concurrent create stored first, keeps its row; another digest
             # there is a conflict, and the rollback removes the rows that this call inserted. A row of this call has
@@ -2745,15 +2786,20 @@ class PostgresDataStore(SQLDataStore):
                     connection.execute(select(func.pg_advisory_unlock(key)))
                     connection.commit()
 
-    def lock_scenarios(self, connection: Connection, owner: str, scenarios: Iterable[str]) -> None:
+    def lock_scenarios(
+        self, connection: Connection, owner: str, scenarios: Iterable[str], *, shared: Iterable[str] = ()
+    ) -> None:
         # Identity values are given at insert time, not at commit time. A lock per scenario makes the two orders the
         # same within the scenario, also across deployments that share the schema. A commit makes its rows visible
         # before it releases the lock, so a reader of one scenario misses none. A sequence means nothing across
-        # scenarios, so no reader may keep one cursor over several (RFC #1219).
-        for scenario in sorted(set(scenarios)):
+        # scenarios, so no reader may keep one cursor over several (RFC #1219). The items of a shared write are in
+        # no listing of the scenario, so their order does not matter to such a reader.
+        alone = set(scenarios)
+        for scenario in sorted(alone | set(shared)):
             name = f"reef-data-use:{self.schema}:{owner}:{scenario}"
             key = int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big", signed=True)
-            connection.execute(select(func.pg_advisory_xact_lock(key)))
+            lock = func.pg_advisory_xact_lock(key) if scenario in alone else func.pg_advisory_xact_lock_shared(key)
+            connection.execute(select(lock))
 
     def close(self) -> None:
         if self.engine is not None:
