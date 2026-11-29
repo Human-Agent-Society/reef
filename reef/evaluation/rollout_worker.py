@@ -44,6 +44,7 @@ from typing import Any, Self, TypeVar, cast
 
 from reef_client.serve import CapturedTurn, has_tools
 
+from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ReefError, UpstreamLimit
 from reef.core.evaluation import (
     EvaluationCall,
@@ -83,8 +84,13 @@ from reef.harness.harbor.rollouts import DEFAULT_AGENT, TaskLab, TaskRolloutRunn
 from reef.harness.runs.model_binding import token_limits
 from reef.harness.tree import HarnessTree, render_tree
 from reef.storage.coordination.contracts import QueueContract, WorkKind
-from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND, SERVING_QUEUE
-from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.served_models import (
+    SERVE_ARTIFACT_KIND,
+    SERVE_ARTIFACT_KIND_CONTRACT,
+    SERVING_QUEUE,
+    ServeArtifactRequest,
+)
+from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
 
@@ -1211,10 +1217,12 @@ class EvaluationRolloutWorker(QueueWorker):
         and do not fill each serving slot of inference with the same start. A rollout that stops waiting cancels its
         item, so that inference does not start the candidate for a rollout that is gone."""
         item_id = f"{SERVE_ARTIFACT_KIND}:{uuid.uuid4().hex}"
-        payload: dict[str, JsonValue] = {"selection": dict(rollout.selection), "component": rollout.component}
+        candidate = ServeArtifactRequest(ArtifactSelection.from_dict(rollout.selection), rollout.component)
         serial_key = f"{SERVE_ARTIFACT_KIND}:{rollout.scenario}:{rollout.artifact_id}"
         self.queue.append(
-            NewWork(SERVING_QUEUE, item_id, rollout.scenario, SERVE_ARTIFACT_KIND, payload, serial_key=serial_key)
+            SERVE_ARTIFACT_KIND_CONTRACT.new_work(
+                SERVING_QUEUE, item_id, rollout.scenario, SERVE_ARTIFACT_KIND, candidate, serial_key=serial_key
+            )
         )
         deadline = time.monotonic() + SERVE_WAIT_S
         try:
@@ -1227,8 +1235,10 @@ class EvaluationRolloutWorker(QueueWorker):
                 if item is not None and item.final:
                     if item.state != "finished":
                         raise ReefError(f"inference could not serve artifact {rollout.artifact_id}: {item.error}")
-                    served = cast(Mapping[str, Any], item.result)["served"]
-                    return None if served is None else ServedArtifact.from_json(served)
+                    result = SERVE_ARTIFACT_KIND_CONTRACT.result_of(item)
+                    if result is None:
+                        raise ReefError(f"inference finished serving artifact {rollout.artifact_id} with no result")
+                    return result.served
                 time.sleep(SERVE_POLL_S)
             raise ReefError(f"inference did not serve artifact {rollout.artifact_id} in {SERVE_WAIT_S:.0f} s")
         except (WorkerStoppedError, WorkLeaseLostError, ReefError):

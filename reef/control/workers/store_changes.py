@@ -20,7 +20,7 @@ from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.execution.workers import ServiceWorker
 from reef.samples.service import RECORD_SELECTION_KIND, RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE
-from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE
+from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, SERVING_KIND, SERVING_QUEUE
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.train.job_queue import JOBS_QUEUE
 from reef.train.training_requests import TRAINING_REQUESTS_QUEUE
@@ -140,11 +140,15 @@ class StoreChangesWatcher(ServiceWorker):
                 self.changes.requests_added(scenario)
             self.request_sequence = changed[-1].changed_sequence
         while changed := self.queue.read_changes(SERVING_QUEUE, self.serving_sequence):
+            # A finished serve item that published routes changed what the scenario serves.
             for scenario in sorted(
                 {
                     item.scenario
                     for item in changed
-                    if item.kind == SERVING_KIND and item.state == "finished" and item.result
+                    if item.kind == SERVING_KIND
+                    and item.state == "finished"
+                    and (served := SERVE_KIND_CONTRACT.result_of(item)) is not None
+                    and served.routes
                 }
             ):
                 self.changes.job_changed(scenario)

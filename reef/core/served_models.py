@@ -18,10 +18,15 @@ configured model. The value of each artifact that it serves names that artifact 
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Self
 from urllib.parse import urlparse
 
-from reef.core.values import require_text
+from reef.core.artifact_selection import ArtifactSelection
+from reef.core.components import validate_component_name
+from reef.core.messages import Message, MessageError, read_number
+from reef.core.values import JsonValue, require_text
 
 #: The name of a scenario's active artifact in ``ScenarioModel``.
 ACTIVE = "active"
@@ -68,10 +73,13 @@ class ServedArtifact:
 
     @classmethod
     def from_json(cls, value: object) -> ServedArtifact:
-        """The value that ``to_json`` wrote; ``ValueError`` for any other object."""
+        """The value that ``to_json`` wrote; ``MessageError``, a ``ValueError``, for any other object."""
         if not isinstance(value, dict) or set(value) != {"artifact_id", "url", "model_name"}:
-            raise ValueError("a served artifact is an object with artifact_id, url and model_name")
-        return cls(value["artifact_id"], value["url"], value["model_name"])
+            raise MessageError("a served artifact is an object with artifact_id, url and model_name")
+        try:
+            return cls(value["artifact_id"], value["url"], value["model_name"])
+        except ValueError as error:
+            raise MessageError(f"a served artifact is not valid: {error}") from error
 
 
 @dataclass(frozen=True)
@@ -94,14 +102,42 @@ class ScenarioModel:
 
 
 @dataclass(frozen=True)
-class ScheduledStop:
-    """A served artifact that inference stops serving at a time.
+class ServedBesideArtifact:
+    """An artifact that a scenario serves at its own route, beside its active selection.
+
+    Values: ``component`` is a component name (``validate_component_name``). ``artifact_id`` is a non-empty artifact
+    ID. ``selection`` is an ``ArtifactSelection`` that maps ``component`` to ``artifact_id``.
+
+    Purpose: scenario history builds these values (``Scenario.served_beside``); control puts them in a serving request
+    (``ServeRequest.beside``), and the serving worker loads the selection to answer the artifact's route.
+    """
+
+    component: str
+    artifact_id: str
+    selection: ArtifactSelection
+
+    def __post_init__(self) -> None:
+        validate_component_name(self.component)
+        if not isinstance(self.selection, ArtifactSelection):
+            raise TypeError("a served artifact requires an ArtifactSelection")
+        if self.selection.components.get(self.component) != self.artifact_id:
+            raise ValueError("a served artifact must occur in its selection")
+
+
+@dataclass(frozen=True)
+class ScheduledStop(Message):
+    """A served artifact that inference stops serving at a time, and the payload of a ``stop_serving`` work item.
 
     Values: ``served`` is a ``ServedArtifact``; ``stop_after`` is a finite time in seconds since the epoch.
 
     Purpose: a route update adds one when it replaces or removes a ``served_models`` value that no row names any more, so
     that requests that already read the old value end before it stops (``stop_delay_seconds``). Inference reads the
     due ones, asks the runtime at ``served.url`` to stop serving the value when no row names it, and deletes them.
+
+    JSON fields:
+
+    - ``served`` (object): the served artifact to stop, with ``artifact_id``, ``url`` and ``model_name`` (strings).
+    - ``stop_after`` (number): the time in seconds since the epoch from which the stop is due.
     """
 
     served: ServedArtifact
@@ -115,5 +151,14 @@ class ScheduledStop:
         if not math.isfinite(self.stop_after):
             raise ValueError("stop_after is a finite time")
 
+    def to_json(self) -> dict[str, JsonValue]:
+        return {"served": dict(self.served.to_json()), "stop_after": self.stop_after}
 
-__all__ = ["ACTIVE", "CACHE_SECONDS", "ScenarioModel", "ScheduledStop", "ServedArtifact"]
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        # The number is checked before the value is made: a stored boolean is no time.
+        stop_after = read_number(value, "stop_after")
+        return cls(ServedArtifact.from_json(value.get("served")), stop_after)
+
+
+__all__ = ["ACTIVE", "CACHE_SECONDS", "ScenarioModel", "ScheduledStop", "ServedArtifact", "ServedBesideArtifact"]
