@@ -211,6 +211,16 @@
       "permanent": true
     },
     {
+      "source": "/docs/user-guide/recipes/guidance-ttt",
+      "destination": "/docs/user-guide/recipes/tttd",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/guidance-ttt/",
+      "destination": "/docs/user-guide/recipes/tttd/",
+      "permanent": true
+    },
+    {
       "source": "/docs/user-guide/recipes/harness-evolve/",
       "destination": "/docs/user-guide/evolve-your-harness/",
       "permanent": true

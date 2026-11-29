@@ -1,24 +1,81 @@
-# sdpo
+# SDPO
 
-Reproduction of [Self-Distillation Policy Optimization](https://arxiv.org/abs/2601.20802) as a Reef weight-training recipe. SDPO samples a question several times and turns the attempts that succeed into teachers for the others. The teacher is the model itself reading the question with a correct attempt appended. The student reads the question alone. The loss is the per-token divergence between their next-token distributions along the student's own attempt. The package holds the method. Its report contract is `reef.core.reports.TeacherContextReport` plus the attempt's place in the sampling grid.
+Self-Distillation Policy Optimization ([arXiv:2601.20802](https://arxiv.org/abs/2601.20802)) samples each question
+several times and makes the correct attempts teachers for the others. The reference implementation is
+[lasgroup/SDPO](https://github.com/lasgroup/SDPO) at `7c457fc1b1f6`.
 
-- Paper: [arXiv:2601.20802](https://arxiv.org/abs/2601.20802)
-- Reference implementation: [lasgroup/SDPO](https://github.com/lasgroup/SDPO) at `7c457fc1b1f6`. The recipe's stages map onto its reprompt templates and the Slime backend's distillation base (`reef/train/slime_backend/distill/`, which the `sdpo` family configures) onto its loss.
-- Pins: `slime` pinned to `THUDM/slime@8a53b680e82932dabb48cbfcd34f749854400857` (via `pyproject.toml` `dependency-groups.runtime`)
-- Claim scope: [SDPO on SciKnowEval Chemistry](examples/sciknoweval/README.md), the paper's Chemistry run on Qwen3-8B.
+## What it trains
 
-## Layout
+The served model's weights, on the student's own tokens. Each report gives an attempt's receipt, its score and its
+place in the step's grid of questions (`group`) and attempts (`rollout`):
+
+```json
+{"references": ["<inference receipt>"], "score": 1.0, "metadata": {"step": 3, "group": 12, "rollout": 5}}
+```
+
+The teacher is the served model that reads the question with a correct sibling's response. The student reads the
+question alone. The `sdpo` loss is the Jensen-Shannon divergence over the student's top 100 tokens, plus one bucket
+for the rest of the vocabulary. One complete grid is one job and one optimizer step. An attempt without a correct
+sibling has weight 0, but stays in the step's mean.
+
+## When to use it
+
+- Each question gets several scored attempts, and some of them succeed.
+
+For one scored attempt per prompt, use [SAO](../sao/README.md). To learn from demonstrations, use
+[SDFT](../sdft/README.md).
+
+## Requirements
+
+- The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
+- Docker and `uv` on the host: the example's stage runs in a task container.
+- Eight GPUs for the example: four train and four serve.
+
+## Run the example
+
+```bash
+hf download Qwen/Qwen3-8B --local-dir ~/models/Qwen3-8B
+cd recipes/sdpo/examples/sciknoweval
+./run.sh
+```
+
+[SDPO on SciKnowEval Chemistry](examples/sciknoweval/README.md) samples 32 questions eight times per step and scores
+the test split every five steps. `SDPO_STEPS=2 ./run.sh` checks the stack.
+
+## Configuration
+
+- `pipeline.record2sample.config.groups-per-step` and `rollouts-per-group`: the grid (32 by 8 by default).
+  The harness must send the same grid.
+- `pipeline.record2sample.config.max-teacher-tokens` and `max-teacher-prompt-tokens`: fit them to the trainer's
+  `seq-length`.
+- `pipeline.sample2job.config.job-samples`: set it, and Slime's `global-batch-size`, to groups times rollouts.
+  Sample the next grid after the new artifact serves.
+- `pipeline.sample2job.config.success-reward-threshold`: the score of a correct attempt (0.5 by default). The same
+  section chooses the demonstration and the environment feedback ([`SDPODemonstrationSettings`](stages.py)).
+- `training.options`: the `--sdpo-*` flags of the
+  [distillation base](../../reef/train/slime_backend/distill/algorithm.py), and `attention-dropout: 0` and
+  `hidden-dropout: 0`. The recipe refuses an `optimization` section.
+
+The [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys.
+
+## Results
+
+- [SciKnowEval Chemistry](examples/sciknoweval/README.md#results): one 100-step run on Qwen3-8B. Test avg@8 goes
+  from 41.2% to 74.4% at step 75 and ends at 71.7%.
+
+## Files
 
 ```text
 sdpo/
-  recipe.py          SDPORecipe: default objective, pipeline spec, loss family "sdpo"; its report contract is report.SDPOReport
-  report.py          SDPOReport: TeacherContextReport plus the attempt's step, group and rollout
-  stages.py          SDPOSamples and SDPOJobData: a whole sampling grid as one job's data
-  slime/             the Slime objective and the loss family: SDPO's defaults and hook names on the Slime backend's distillation base
+  __init__.py            exports the recipe, its report and its stages; registers the sdpo objective
+  recipe.py              SDPORecipe: the report contract SDPOReport, the sdpo objective, the stages
+  report.py              SDPOReport: TeacherContextReport with the attempt's step, group and rollout
+  stages.py              SDPOSamples (the grid) and SDPOJobData (one grid, one job; the teacher's demonstration)
+  slime/
+    __init__.py          the Slime loss family: SDPO's defaults on the distillation base
+    objective.py         the worker hooks: the distillation loss and the teacher pass
   examples/
-    sciknoweval/     the Chemistry split of SciKnowEval on Qwen3-8B through reef-eval
+    sciknoweval/         the Chemistry split of SciKnowEval on Qwen3-8B
 ```
 
-## Where the rest is documented
-
-[The sdpo recipe page](../../docs/user-guide/recipes/sdpo.rst) covers the report contract, the `pipeline` configuration of the stages and the driver flags, and [Loss families](../../docs/developer-guide/loss-families.rst) describes how the family plugs into the Slime backend.
+The tests are in [`tests/recipes/sdpo/`](../../tests/recipes/sdpo/).

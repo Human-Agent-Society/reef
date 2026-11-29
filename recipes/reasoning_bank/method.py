@@ -5,7 +5,8 @@ Each job reads the runs among the job's traces. A run's outcome is its score aga
 label of a judge model when the run has no score. An extractor model then writes memory items from the run:
 strategies from a success, lessons from a failure. The bank of items is the method's state, ``state/memory.json``.
 Each item is served as the Agent Skill ``skills/rb-<slug>/SKILL.md``, so the harness's own skill list does the
-retrieval. The README describes the mapping and where it differs from the paper.
+retrieval: the harness lists each skill's name and description, and the agent opens the skills that fit its task.
+The README lists where the method differs from the paper.
 """
 
 from __future__ import annotations
@@ -160,8 +161,10 @@ class ReasoningBank(Method):
         """Label each run among the traces, add its memory items to the bank, and write the bank as the tree's
         ``rb-*`` skills.
 
-        A reply that is not the asked JSON skips its run, and an item that carries a credential or an
-        instruction override stays out of the bank; the notes say why. The bank and the tree change together:
+        An item whose slug the bank holds replaces that item; past ``max_items`` items, the oldest leave the bank.
+        The tree's ``skills/rb-*`` skills become exactly the bank's items, and its other files stay. A reply that is
+        not the asked JSON skips its run, and an item that carries a credential or an instruction override stays
+        out of the bank; the notes say why. The bank and the tree change together:
         when the new tree fails ``services.check``, neither changes, so no later job starts from a bank that
         cannot render.
         """

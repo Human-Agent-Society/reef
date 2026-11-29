@@ -10,7 +10,9 @@ section to a few lines, and link to the docs and docstrings instead of
 repeating them. [`minimal/README.md`](minimal/README.md) follows the template.
 
 ```markdown
-# <recipe>
+# <Recipe name>
+
+(The name as the paper or method writes it, such as SAO or ReasoningBank; the docs site uses it as the page title.)
 
 One or two sentences: what the recipe is, and the paper or method it follows, with a link.
 
