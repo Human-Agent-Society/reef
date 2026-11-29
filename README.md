@@ -307,18 +307,14 @@ limitations.
 
 ## 📖 Learn more
 
-The [documentation](https://reefinfra.ai/docs/) is organized in the following order:
+The [documentation](https://reefinfra.ai/docs/) has one group for each thing you want to do:
 
-- [Quickstart](https://reefinfra.ai/docs/getting-started/quickstart/): install Reef, connect a client, and inspect the version history
-- [HTTP API](https://reefinfra.ai/docs/reference/http-api/): use the HTTP API and report feedback
-- [Use or write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/): what a recipe adds to each Reef service, and how to deploy or write one
-- [Services](https://reefinfra.ai/docs/reference/services/): what each Reef service does, and the messages of the work queues between them
-- [Evolve your harness](https://reefinfra.ai/docs/user-guide/evolve-your-harness/): evolve a harness instead of model weights
-- [Evolve your model](https://reefinfra.ai/docs/user-guide/evolve-your-model/): configure and operate a training deployment
-- [Recipes](https://reefinfra.ai/docs/user-guide/recipes/): the catalog of cookbook
-  recipes by task type, with code, docs, example, and results for each
-- [The core loop](https://reefinfra.ai/docs/concepts/core-loop/): The core loop of Reef
-- [Glossary](https://reefinfra.ai/docs/reference/glossary/): Explanation of the terminologies used
+- **Try it:** [Quickstart](https://reefinfra.ai/docs/getting-started/quickstart/): install Reef, connect a client, and see the version history.
+- **Understand it:** [The core loop](https://reefinfra.ai/docs/concepts/core-loop/): how Reef serves, records feedback, trains and publishes.
+- **Run it:** [Evolve your model](https://reefinfra.ai/docs/user-guide/evolve-your-model/) and [Evolve your harness](https://reefinfra.ai/docs/user-guide/evolve-your-harness/): set up and operate a deployment.
+- **Choose a recipe:** [Recipes](https://reefinfra.ai/docs/user-guide/recipes/): every recipe by task type, with its code, example and results.
+- **Use or write a recipe:** [Use or write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/): what a recipe adds to each Reef service.
+- **Look it up:** [Services](https://reefinfra.ai/docs/reference/services/) (what each service does and the messages between them), the [HTTP API](https://reefinfra.ai/docs/reference/http-api/), the [configuration](https://reefinfra.ai/docs/reference/configuration/) and the [glossary](https://reefinfra.ai/docs/reference/glossary/).
 
 ## 🤝 Community & Contributing
 
