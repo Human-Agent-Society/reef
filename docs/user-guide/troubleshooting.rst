@@ -24,6 +24,15 @@ During startup, poll ``/reef/scenarios/{scenario}/inference/status`` for 503 err
 Read other `inference errors <../reference/http-api-inference.rst#request>`__
 before retrying; provider 4xx responses keep their status.
 
+Evaluation sandboxes
+--------------------
+
+An AgentENV Compose rollout can fail with ``sandbox launch outcome unknown``.
+Reef received no usable sandbox ID. Check the AgentENV sandbox list and
+logs before starting another rollout. The first sandbox may still be running.
+This failure leaves the rollout unscored, including when it occurs during
+verifier startup.
+
 Reports and training
 --------------------
 

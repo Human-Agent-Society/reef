@@ -49,7 +49,7 @@ from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.dind_compose import DinDComposeOps
 
 from reef.core.errors import InternalError
-from reef.execution.sandbox.agentenv.build import BUILD_OUTPUT_TAIL_CHARS, TRANSIENT_STATUSES, AgentEnvTemplates
+from reef.execution.sandbox.agentenv.build import BUILD_OUTPUT_TAIL_CHARS, AgentEnvTemplates
 from reef.execution.sandbox.process import SandboxCapacityError
 
 logger = logging.getLogger(__name__)
@@ -64,8 +64,6 @@ COMPOSE_FILE = "docker-compose.yaml"
 PROJECT_NAME = "aenv"
 #: The command of ``main`` when the task's Compose file sets none: Harbor's, which keeps the container running.
 MAIN_COMMAND = ("sh", "-c", "sleep infinity")
-#: The part of ``aenv compose up``'s error when the deployment has no image under a name of its own repository.
-IMAGE_NOT_FOUND_TEXT = "was not found"
 #: Safe Compose resource interpolation defaults when neither ``task.toml`` nor the host environment provides a value
 #: and the Compose project references bare ``${CPUS}`` or ``${MEMORY}`` without a file-level default.
 DEFAULT_COMPOSE_CPUS = 1
@@ -86,7 +84,11 @@ class ImageNotFoundError(ComposeStartError):
 
 
 class TransientStartError(ComposeStartError, SandboxCapacityError):
-    """``aenv compose up`` received a status of ``TRANSIENT_STATUSES`` from the AgentENV API: it has no capacity now."""
+    """The service refused admission because it was rate-limited or had no available node."""
+
+
+class UnknownComposeLaunchError(ComposeStartError):
+    """A sandbox may exist, but the CLI gave Reef no usable ID. A second launch can create a duplicate."""
 
 
 def compose_mode(environ: Mapping[str, str]) -> str:
@@ -286,10 +288,7 @@ class ComposeSandbox:
         return overrides
 
     async def start(self, templates: AgentEnvTemplates) -> str:
-        """Start the sandbox on ``templates``' deployment and return its ID, when every service runs. Raise
-        ``ImageNotFoundError`` when the deployment has no image under a name of its own repository,
-        ``TransientStartError`` for a temporary API failure (``TRANSIENT_STATUSES``), and ``ComposeStartError`` for
-        any other failure. ``aenv`` deletes the sandbox of a start that fails."""
+        """Return the sandbox ID or raise the error that determines whether Reef can repeat the launch."""
         code, output, errors = await run_aenv(
             self.arguments(),
             templates,
@@ -298,15 +297,38 @@ class ComposeSandbox:
         )
         logger.debug("aenv compose up:\n%s", errors)
         if code == 0:
-            # aenv prints only the sandbox ID on its standard output.
-            return output.strip()
+            sandbox_id = output.strip()
+            if len(sandbox_id.split()) != 1:
+                raise UnknownComposeLaunchError("aenv compose up returned no single sandbox ID")
+            return sandbox_id
+
         message = f"aenv compose up failed with exit code {code}: {errors[-BUILD_OUTPUT_TAIL_CHARS:]}"
-        error = ("\n" + errors).rpartition("\nError: ")[2]
-        if error.startswith("HTTP ") and IMAGE_NOT_FOUND_TEXT in error:
-            raise ImageNotFoundError(message)
-        if any(error.startswith(f"HTTP {status}:") for status in TRANSIENT_STATUSES):
+        error = ("\n" + errors).partition("\nError: ")[2].strip()
+        if "warning: failed to delete sandbox " in errors:
+            raise UnknownComposeLaunchError(message)
+        if error in {"HTTP 429: too many requests", "HTTP 503: no nodes available"}:
             raise TransientStartError(message)
-        raise ComposeStartError(message)
+        missing = re.fullmatch(
+            r"HTTP 400: resolve attached drive '[^']+' image 'aenv/([^']+)': image tag '\1' was not found", error
+        )
+        if missing:
+            services = self.project.get("services")
+            main = services.get(MAIN_SERVICE_NAME) if isinstance(services, Mapping) else None
+            if isinstance(main, Mapping) and main.get("image") == f"aenv/{missing[1]}":
+                raise ImageNotFoundError(message)
+        if error.startswith(
+            (
+                "HTTP 400:",
+                "HTTP 401:",
+                "HTTP 403:",
+                "HTTP 404:",
+                "HTTP 422:",
+                "invalid Compose project:",
+                "start Compose services:",
+            )
+        ):
+            raise ComposeStartError(message)
+        raise UnknownComposeLaunchError(message)
 
 
 async def prepare_guest(templates: AgentEnvTemplates, sandbox_id: str) -> None:
@@ -448,6 +470,7 @@ __all__ = [
     "ComposeStartError",
     "ImageNotFoundError",
     "TransientStartError",
+    "UnknownComposeLaunchError",
     "compose_mode",
     "compose_project",
     "delete_sandbox",

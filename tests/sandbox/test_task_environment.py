@@ -10,8 +10,10 @@ import stat
 import sys
 from collections.abc import Sequence
 from http import HTTPStatus
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -1070,6 +1072,40 @@ def compose_stand_ins(monkeypatch: pytest.MonkeyPatch, *, image_exists: bool) ->
     monkeypatch.setattr(reef_e2b, "delete_sandbox", delete_sandbox)
     monkeypatch.setattr(e2b.AsyncSandbox, "connect", staticmethod(connect))
     return calls, guest
+
+
+@pytest.mark.unit
+def test_compose_retries_only_the_refused_prefix_of_a_launch_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tenacity import wait_none
+
+    from reef.execution.sandbox.agentenv import compose
+    from reef.execution.sandbox.agentenv.build import AgentEnvTemplates
+
+    environment = compose_environment(tmp_path, monkeypatch)
+    launch = type(environment).start_compose_sandbox.retry_with(wait=wait_none())
+    sandbox = compose.ComposeSandbox({"services": {"main": {"image": TASK_IMAGE}}}, None, None, 60, 60)
+    templates = AgentEnvTemplates.from_environ(os.environ)
+    refused = (1, "", "Error: HTTP 503: no nodes available")
+    unknown = (1, "", "Error: HTTP 502: Bad Gateway")
+    started = (0, "sandbox-1", "")
+
+    for replies in product((refused, unknown, started), repeat=4):
+        cli = AsyncMock(side_effect=replies)
+        monkeypatch.setattr(compose, "run_aenv", cli)
+        first_terminal = next((i for i, reply in enumerate(replies) if reply != refused), None)
+        if first_terminal is None:
+            with pytest.raises(TransientStartError):
+                asyncio.run(launch(environment, sandbox, templates))
+            assert cli.await_count == 4
+        else:
+            if replies[first_terminal] == started:
+                assert asyncio.run(launch(environment, sandbox, templates)) == "sandbox-1"
+            else:
+                with pytest.raises(compose.UnknownComposeLaunchError):
+                    asyncio.run(launch(environment, sandbox, templates))
+            assert cli.await_count == first_terminal + 1
 
 
 @pytest.mark.unit

@@ -19,6 +19,7 @@ from aiohttp.test_utils import TestServer
 from reef.execution.sandbox.agentenv.build import AgentEnvTemplates
 from reef.execution.sandbox.agentenv.compose import (
     GUEST_BASH_COMMAND,
+    UnknownComposeLaunchError,
     ComposeSandbox,
     ComposeStartError,
     ImageNotFoundError,
@@ -73,9 +74,22 @@ case "$FAKE_AENV_MODE" in
     echo "Error: HTTP 400: resolve attached drive 'compose_0' image 'aenv/t:latest': image tag 't:latest' was not found" >&2
     exit 1 ;;
   rate_limit) echo 'Error: HTTP 429: too many requests' >&2; exit 1 ;;
-  busy) echo 'Error: HTTP 503: no node can take the sandbox' >&2; exit 1 ;;
+  busy) echo 'Error: HTTP 503: no nodes available' >&2; exit 1 ;;
   bad_gateway) echo 'Error: HTTP 502: Bad Gateway' >&2; exit 1 ;;
   gateway_timeout) echo 'Error: HTTP 504: upstream timeout' >&2; exit 1 ;;
+  overloaded_proxy) echo 'Error: HTTP 503: upstream unavailable' >&2; exit 1 ;;
+  proxy_missing) echo "Error: HTTP 502: image tag 't:latest' was not found" >&2; exit 1 ;;
+  nested_refusal)
+    echo 'Error: HTTP 502: upstream error' >&2
+    echo 'Error: HTTP 429: too many requests' >&2; exit 1 ;;
+  cleanup_failed)
+    echo 'warning: failed to delete sandbox sandbox-1: timeout' >&2
+    echo 'Error: HTTP 503: no nodes available' >&2; exit 1 ;;
+  sidecar_missing)
+    echo "Error: HTTP 400: resolve attached drive 'compose_1' image 'aenv/other:1': image tag 'other:1' was not found" >&2
+    exit 1 ;;
+  empty_reply) exit 0 ;;
+  extra_output) echo 'sandbox-1 sandbox-2' ;;
   guest_eof) echo 'Error: start Compose services: sh: unexpected EOF while looking for matching quote' >&2; exit 1 ;;
   eof) echo 'Error: reading content: unexpected EOF' >&2; exit 1 ;;
   *) echo 'Error: start Compose services: container aenv-target-1 is unhealthy' >&2; exit 1 ;;
@@ -253,12 +267,19 @@ def test_a_compose_project_referencing_cpus_and_memory_receives_environment_valu
     ("mode", "error", "text"),
     [
         ("missing", ImageNotFoundError, "image tag 't:latest' was not found"),
+        ("sidecar_missing", ComposeStartError, "other:1"),
         ("rate_limit", TransientStartError, "HTTP 429"),
         ("busy", TransientStartError, "HTTP 503"),
-        ("bad_gateway", TransientStartError, "HTTP 502"),
-        ("gateway_timeout", TransientStartError, "HTTP 504"),
+        ("bad_gateway", UnknownComposeLaunchError, "HTTP 502"),
+        ("gateway_timeout", UnknownComposeLaunchError, "HTTP 504"),
         ("guest_eof", ComposeStartError, "unexpected EOF while looking for matching quote"),
-        ("eof", ComposeStartError, "unexpected EOF"),
+        ("eof", UnknownComposeLaunchError, "unexpected EOF"),
+        ("overloaded_proxy", UnknownComposeLaunchError, "upstream unavailable"),
+        ("proxy_missing", UnknownComposeLaunchError, "was not found"),
+        ("cleanup_failed", UnknownComposeLaunchError, "failed to delete sandbox"),
+        ("nested_refusal", UnknownComposeLaunchError, "HTTP 502"),
+        ("empty_reply", UnknownComposeLaunchError, "no single sandbox ID"),
+        ("extra_output", UnknownComposeLaunchError, "no single sandbox ID"),
         ("unhealthy", ComposeStartError, "aenv-target-1 is unhealthy"),
     ],
 )
@@ -266,7 +287,7 @@ def test_a_failed_start_raises_by_its_cause_with_the_end_of_aenvs_output(
     fake_aenv: Path, monkeypatch: pytest.MonkeyPatch, mode: str, error: type[ComposeStartError], text: str
 ) -> None:
     monkeypatch.setenv("FAKE_AENV_MODE", mode)
-    sandbox = ComposeSandbox({"services": {}}, None, None, lifetime_seconds=60, startup_seconds=60)
+    sandbox = ComposeSandbox({"services": {"main": {"image": "aenv/t:latest"}}}, None, None, 60, 60)
     with pytest.raises(ComposeStartError, match=text) as raised:
         asyncio.run(sandbox.start(TEMPLATES))
     assert type(raised.value) is error

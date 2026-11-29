@@ -315,8 +315,8 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
         environment's startup variables. The sandbox has the task's CPU and memory for all services, and this
         environment's lifetime; the start has the task's build time limit. ``force_build`` builds the image of
         ``main`` first. Else the image is built only when AgentENV has none, and then the start runs once more. A
-        network policy other than ``public`` is applied to the sandbox after the start. A start that fails after
-        AgentENV made the sandbox deletes it.
+        network policy other than ``public`` is applied to the sandbox after the start. Reef stops if the CLI loses the launch reply or reports failed cleanup.
+        A second launch could leave two sandboxes running.
 
         Raise ``TemplateNotPreparedError`` when the image of ``main`` is missing and this environment builds no
         template, and ``ComposeStartError`` when AgentENV cannot start the project.
@@ -368,7 +368,7 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
         reraise=True,
     )
     async def start_compose_sandbox(self, sandbox: ComposeSandbox, templates: AgentEnvTemplates) -> str:
-        """``sandbox.start(templates)``, run again after a temporary failure of the AgentENV API, four times at
+        """``sandbox.start(templates)``, run again after AgentENV refuses admission, four times at
         most, with jittered exponential backoff."""
         return await sandbox.start(templates)
 
