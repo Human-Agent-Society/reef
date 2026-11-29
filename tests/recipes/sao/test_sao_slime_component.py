@@ -511,6 +511,37 @@ def test_prepare_critic_args_starts_the_critic_from_an_init_checkpoint_until_it_
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("record", "load_optimizer_state", "is_loaded"),
+    [
+        ({"has_optimizer_state": True}, None, True),
+        # The job's choice applies to the critic as to the actor.
+        ({"has_optimizer_state": True}, False, False),
+        ({"has_optimizer_state": False}, None, False),
+        ({}, None, False),
+    ],
+)
+def test_the_critic_loads_its_optimizer_state_as_the_actor_does(
+    tmp_path, record, load_optimizer_state, is_loaded
+) -> None:
+    from reef.storage.durable_files import write_json
+    from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
+    from reef.train.slime_backend.reef_adapters.training_job.storage import checkpoint_record_path
+
+    critic_save = tmp_path / "megatron-critic"
+    critic_save.mkdir()
+    (critic_save / "latest_checkpointed_iteration.txt").write_text("7", encoding="utf-8")
+    write_json(checkpoint_record_path(tmp_path, 7), {"rollout_id": 7, **record})
+    args = critic_prep_args(critic_save=str(critic_save), reef_load_optimizer_state=load_optimizer_state)
+
+    assert prepare_critic_args(args).no_load_optim is (not is_loaded)
+    if not record.get("has_optimizer_state"):
+        asking = critic_prep_args(critic_save=str(critic_save), reef_load_optimizer_state=True)
+        with pytest.raises(ValueError, match="load_optimizer_state is true"):
+            prepare_critic_args(asking)
+
+
+@pytest.mark.unit
 def test_prepare_critic_args_applies_the_critic_learning_rate() -> None:
     from reef.train.slime_backend.reef_adapters.preflight import configure_critic_args_hook
     from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args

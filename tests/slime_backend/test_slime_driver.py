@@ -108,7 +108,6 @@ def test_the_component_parses_the_arguments_at_deployment_and_starts_nothing(tmp
     try:
         # One parse, as a job that starts no rollout engines; a malformed option fails here.
         assert parsed == [(*SETTINGS.arguments, NO_ROLLOUT_ENGINES)]
-        assert component.latest_saved_rollout_id is None
     finally:
         component.close()
 
@@ -130,7 +129,6 @@ def test_a_jobs_driver_reports_its_checkpoints_and_the_next_job_continues_them(t
         assert read_json(directory / DRIVER_FILE) == settings_to_json(SETTINGS)
         # The next job continues the rollout that the driver saved. The startup weights need a source that the
         # workers can load again once the save root holds a checkpoint.
-        assert component.latest_saved_rollout_id == 0
         with pytest.raises(ValueError, match="only with --ref-load"):
             component.submit(sft_job(component, "job-1"))
         # The checkpoint's record does not say that it holds the optimizer state, so a job cannot ask for it.

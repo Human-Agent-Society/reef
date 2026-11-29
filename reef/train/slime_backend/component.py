@@ -64,7 +64,7 @@ from reef.train.learning_rate import (
     learning_rate_metrics,
     resolve_learning_rate_schedule_state,
 )
-from reef.train.local_jobs import CHECKPOINTS_FILE, LocalJobComponent
+from reef.train.local_jobs import LocalJobComponent, saved_checkpoints
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
 from reef.train.slime_backend.checkpoints import (
     START_STATE,
@@ -202,16 +202,6 @@ class SlimeJobs(LocalJobComponent):
     def root_of(args: SlimeArguments) -> Path:
         """The save root of ``args``: the directory of the checkpoint roots, the jobs and the starts."""
         return save_root(args.save_hf)
-
-    @property
-    def latest_saved_rollout_id(self) -> int | None:
-        """The latest rollout whose start a driver recorded, or ``None`` before the first."""
-        rollouts = [
-            int(path.name.removeprefix("rollout_"))
-            for path in self.starts_root.glob("rollout_*")
-            if (path / START_STATE).is_file()
-        ]
-        return max(rollouts, default=None)
 
     @abstractmethod
     def check_start(self, job: TrainingJob, parameters: SlimeJobParameters) -> None:
@@ -398,13 +388,11 @@ class SlimeJobRunner(SlimeJobs):
         # that a restart stopped after Megatron saved that rollout writes that rollout's start when it resumes.
         self.loaded_rollout_id: int | None = self.next_rollout_id - 1 if self.next_rollout_id > 0 else None
         super().__init__(args, lora=lora)
-        # A job that continues an earlier rollout saves after the latest one, so no two rollouts share an ID.
-        saved = [
-            rollout_id
-            for rollout_id in (self.latest_saved_rollout_id, latest_megatron_iteration(storage.megatron_root))
-            if rollout_id is not None
-        ]
-        self.next_rollout_id = max([self.next_rollout_id, *(rollout_id + 1 for rollout_id in saved)])
+        # A job that continues an earlier rollout saves after the latest one, which Megatron's tracker names, so no
+        # two rollouts share an ID.
+        latest = latest_megatron_iteration(storage.megatron_root)
+        if latest is not None:
+            self.next_rollout_id = max(self.next_rollout_id, latest + 1)
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """A task job rolls its tasks out on this runner's rollout engines, as the ``harbor`` parameter says."""
@@ -1001,9 +989,8 @@ def continued_rollout_id(job: TrainingJob, directory: Path, megatron_root: Path)
     started = read_json(directory / ROLLOUT_FILE)
     if started is not None and started["rollout_id"] == latest_megatron_iteration(megatron_root):
         return started["rollout_id"]
-    saved = (read_json(directory / CHECKPOINTS_FILE) or {}).get("checkpoints") or []
-    start = saved[-1]["path"] if saved else job.start
-    return SlimeStart.read(Path(start)).rollout_id
+    saved = saved_checkpoints(directory)
+    return SlimeStart.read(Path(saved[-1].path if saved else job.start)).rollout_id
 
 
 def start_slime_runner(

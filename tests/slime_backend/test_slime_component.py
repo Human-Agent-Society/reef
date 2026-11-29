@@ -526,7 +526,8 @@ def test_a_published_snapshot_starts_a_job_at_the_rollout_it_came_from(tmp_path,
 @pytest.mark.unit
 def test_a_job_that_continues_an_earlier_rollout_saves_after_the_latest_one(tmp_path, stacks) -> None:
     # The workers loaded rollout 2 (they report start rollout 3), but the save root already saved rollout 6.
-    SlimeStart(6, None, {}, None).write(tmp_path / "reef-starts" / "rollout_6")
+    (tmp_path / "megatron").mkdir()
+    (tmp_path / "megatron" / "latest_checkpointed_iteration.txt").write_text("6")
     stack = stacks(tmp_path, start_rollout_id=3)
     assert (stack.component.loaded_rollout_id, stack.component.next_rollout_id) == (2, 7)
     SlimeStart(2, None, {}, None).write(Path(stack.start))
@@ -550,7 +551,8 @@ def test_a_jobs_driver_continues_its_start_then_its_own_rollouts(tmp_path) -> No
     # A job that saved rollout 9 continues it after a restart.
     saved = tmp_path / "reef-starts" / "rollout_9"
     SlimeStart(9, None, {}, None).write(saved)
-    write_json(directory / CHECKPOINTS_FILE, {"checkpoints": [{"path": str(saved)}]})
+    entry = {"step": 1, "path": str(saved), "artifact_path": str(saved), "metrics": {}}
+    write_json(directory / CHECKPOINTS_FILE, {"checkpoints": [entry]})
     assert continued_rollout_id(job, directory, megatron) == 9
     # Megatron saved rollout 10 before the restart, but the job had not recorded it.
     write_json(directory / ROLLOUT_FILE, {"rollout_id": 10, "step": 2})
@@ -1625,6 +1627,7 @@ def start_args(tmp_path: Path, **overrides: object) -> SimpleNamespace:
         "hf_checkpoint": "/models/test",
         "megatron_to_hf_mode": "raw",
         "start_rollout_id": None,
+        "reef_load_optimizer_state": None,
     }
     return SimpleNamespace(**{**values, **overrides})
 

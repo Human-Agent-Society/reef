@@ -96,7 +96,8 @@ Slime supports one scenario and one save root.
 Each job's driver loads the Megatron checkpoint of the rollout that the job's start names, not only the latest one.
 A rollout's ID is the next free one, so a job that continues an earlier rollout never overwrites a later rollout.
 Train-from accepts a snapshot that this save root published, while retention keeps the rollout's Megatron checkpoint;
-the snapshot's ``reef-slime-rollout.json`` names the save root and the rollout. The critic resumes its own latest checkpoint.
+the snapshot's ``reef-slime-rollout.json`` names the save root and the rollout.
+The critic resumes its own latest checkpoint, and loads its optimizer state by the same rule as the actor.
 Sample jobs count optimizer steps in ``save_interval`` and checkpoint steps.
 Task and dataset jobs count rollout iterations.
 Only the final checkpoint retains next objective state; skipped jobs retain no new state.

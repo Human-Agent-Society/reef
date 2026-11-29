@@ -23,7 +23,8 @@ from reef.train.slime_backend.reef_adapters.executors.config import (
 from reef.train.slime_backend.reef_adapters.executors.config import slime_executor_class
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     MEGATRON_TRACKER,
-    latest_checkpoint_has_optimizer_state,
+    is_optimizer_state_loaded,
+    latest_megatron_iteration,
 )
 from reef.train.slime_backend.reef_adapters.worker_hooks import configure_critic_objective
 
@@ -242,15 +243,18 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
         return
     critic_args.save = critic_save
     critic_init = critic_args.critic_init
-    if (Path(critic_save).expanduser() / MEGATRON_TRACKER).is_file():
+    critic_rollout_id = latest_megatron_iteration(Path(critic_save).expanduser())
+    if critic_rollout_id is not None:
         load, reason = critic_save, "resumes from its own checkpoint root"
-        # As for the actor (check_start_checkpoint), the checkpoint's record decides.
-        is_optimizer_state_loaded = latest_checkpoint_has_optimizer_state(Path(critic_save).expanduser()) is True
-        if not is_optimizer_state_loaded:
+        # As for the actor (check_start_checkpoint): the job's choice and the checkpoint's record decide.
+        is_loaded = is_optimizer_state_loaded(
+            Path(critic_save).expanduser(), critic_rollout_id, critic_args.reef_load_optimizer_state
+        )
+        if not is_loaded:
             logger.warning(
-                "the critic's latest checkpoint in %s holds no optimizer state, or its record does not say: the "
-                "critic rebuilds its fp32 master weights from the bf16 weights and starts Adam again",
-                critic_save,
+                "the critic loads rollout %d's checkpoint without its optimizer state: it rebuilds the fp32 master "
+                "weights from the bf16 weights and starts Adam again",
+                critic_rollout_id,
             )
     elif critic_init and (Path(critic_init).expanduser() / MEGATRON_TRACKER).is_file():
         # A value model trained on earlier rollouts: its weights and optimizer
@@ -261,7 +265,7 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
         # iteration count differs.
         critic_args.override_opt_param_scheduler = True
         load, reason = critic_init, "starts from the checkpoint in --critic-init"
-        is_optimizer_state_loaded = True
+        is_loaded = critic_args.reef_load_optimizer_state is not False
     else:
         if critic_init:
             raise ValueError(
@@ -274,7 +278,7 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
         )
         return
     critic_args.load = load
-    critic_args.no_load_optim = not is_optimizer_state_loaded
+    critic_args.no_load_optim = not is_loaded
     critic_args.no_load_rng = False
     critic_args.finetune = False
     critic_args.ckpt_step = None

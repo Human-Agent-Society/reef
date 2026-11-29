@@ -30,7 +30,7 @@ from reef.train.slime_backend.reef_adapters.preflight import (
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     MEGATRON_TRACKER,
     RetentionSettings,
-    checkpoint_has_optimizer_state,
+    is_optimizer_state_loaded,
     latest_megatron_iteration,
     megatron_iteration_path,
     retention_options,
@@ -143,6 +143,17 @@ def validate_tracking_args(args: SlimeArguments) -> None:
         )
 
 
+def startup_weights_load(args: SlimeArguments) -> str | None:
+    """Where the workers load the startup weights from: what Slime's first start loads, or ``None`` for nothing.
+
+    Megatron Bridge loads ``--ref-load`` or the HF checkpoint (``use_megatron_bridge_first_start_load``); the raw
+    conversion loads ``--ref-load`` alone, Slime's own first start.
+    """
+    if args.megatron_to_hf_mode == "bridge":
+        return args.ref_load or args.hf_checkpoint
+    return args.ref_load
+
+
 def use_megatron_bridge_first_start_load(args: SlimeArguments) -> None:
     """Load the Hugging Face checkpoint on a Megatron Bridge first start, and the save directory after it.
 
@@ -155,7 +166,7 @@ def use_megatron_bridge_first_start_load(args: SlimeArguments) -> None:
     load = args.load
     if isinstance(load, str) and load.strip() and (Path(load) / MEGATRON_TRACKER).is_file():
         return
-    first_start_load = args.ref_load or args.hf_checkpoint
+    first_start_load = startup_weights_load(args)
     if not isinstance(first_start_load, str) or not first_start_load.strip():
         raise RuntimeError(
             "Megatron Bridge first start requires --ref-load or --hf-checkpoint when --load has no checkpoint"
@@ -164,23 +175,11 @@ def use_megatron_bridge_first_start_load(args: SlimeArguments) -> None:
     args.start_rollout_id = 0
 
 
-def startup_weights_load(args: SlimeArguments) -> str | None:
-    """Where the workers load the startup weights from: what Slime's first start loads, or ``None`` for nothing.
-
-    Megatron Bridge loads ``--ref-load`` or the HF checkpoint (``use_megatron_bridge_first_start_load``); the raw
-    conversion loads ``--ref-load`` alone, Slime's own first start.
-    """
-    if args.megatron_to_hf_mode == "bridge":
-        return args.ref_load or args.hf_checkpoint
-    return args.ref_load
-
-
 def check_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_optimizer_state: bool | None) -> bool:
     """Whether the workers load the optimizer state when a job continues rollout ``rollout_id``.
 
     ``rollout_id`` is a rollout that the save root of ``args.save`` saved, or ``None`` for the startup weights.
-    ``load_optimizer_state`` is the job's parameter: ``True`` loads the optimizer state, ``False`` starts Adam
-    again, and ``None`` loads it when the checkpoint's record says that the checkpoint holds it. Raise
+    ``load_optimizer_state`` is the job's parameter, which ``is_optimizer_state_loaded`` reads. Raise
     ``ValueError`` when the workers cannot continue the rollout: retention deleted its Megatron checkpoint, the
     job asks for an optimizer state that the checkpoint does not hold, or the startup weights have no source once
     the save root holds a checkpoint.
@@ -199,13 +198,7 @@ def check_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_op
         raise ValueError(
             f"the Megatron checkpoint of rollout {rollout_id} is no longer in {save}: checkpoint retention deleted it"
         )
-    has_optimizer_state = checkpoint_has_optimizer_state(save, rollout_id)
-    if load_optimizer_state and not has_optimizer_state:
-        stated = "states that it holds none" if has_optimizer_state is False else "does not say that it holds one"
-        raise ValueError(f"load_optimizer_state is true, but the record of rollout {rollout_id}'s checkpoint {stated}")
-    if load_optimizer_state is None:
-        return bool(has_optimizer_state)
-    return load_optimizer_state
+    return is_optimizer_state_loaded(save, rollout_id, load_optimizer_state)
 
 
 def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_optimizer_state: bool | None) -> None:
@@ -217,7 +210,9 @@ def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_opt
     does, without optimizer state. Call it after ``prepare_checkpoint_storage``, which pins ``args.save`` to the
     storage's Megatron root. ``ValueError``: ``check_start_checkpoint`` refuses.
     """
-    is_optimizer_state_loaded = check_start_checkpoint(args, rollout_id, load_optimizer_state)
+    is_loaded = check_start_checkpoint(args, rollout_id, load_optimizer_state)
+    # The critic decides from its own checkpoint with the same choice (apply_critic_checkpoint_roots).
+    args.reef_load_optimizer_state = load_optimizer_state
     save = Path(args.save)
     if rollout_id is None:
         if latest_megatron_iteration(save) is None:
@@ -229,11 +224,11 @@ def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_opt
         return
     args.load = str(save)
     args.ckpt_step = rollout_id
-    args.no_load_optim = not is_optimizer_state_loaded
-    if not is_optimizer_state_loaded:
+    args.no_load_optim = not is_loaded
+    if not is_loaded:
         logger.warning(
-            "the workers load rollout %d's checkpoint without its optimizer state: they rebuild the fp32 master "
-            "weights from its bf16 weights and start Adam again",
+            "the actor loads rollout %d's checkpoint without its optimizer state: it rebuilds the fp32 master "
+            "weights from the bf16 weights and starts Adam again",
             rollout_id,
         )
 

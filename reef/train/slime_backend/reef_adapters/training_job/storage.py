@@ -135,10 +135,24 @@ def checkpoint_has_optimizer_state(megatron_root: Path, rollout_id: int) -> bool
     return has_optimizer_state if isinstance(has_optimizer_state, bool) else None
 
 
-def latest_checkpoint_has_optimizer_state(megatron_root: Path) -> bool | None:
-    """``checkpoint_has_optimizer_state`` of the latest checkpoint in ``megatron_root``; ``None`` without a tracker."""
-    rollout_id = latest_megatron_iteration(megatron_root)
-    return None if rollout_id is None else checkpoint_has_optimizer_state(megatron_root, rollout_id)
+def is_optimizer_state_loaded(megatron_root: Path, rollout_id: int, load_optimizer_state: bool | None) -> bool:
+    """Whether the workers load the optimizer state of rollout ``rollout_id``'s checkpoint in ``megatron_root``.
+
+    ``load_optimizer_state`` is the job's choice: ``True`` loads it, ``False`` starts Adam again, and ``None`` loads
+    it when the checkpoint's record says that the checkpoint holds it (``checkpoint_has_optimizer_state``). The
+    actor and the critic decide the same way. ``ValueError``: ``True`` for a checkpoint whose record does not say
+    that it holds one.
+    """
+    has_optimizer_state = checkpoint_has_optimizer_state(megatron_root, rollout_id)
+    if load_optimizer_state and not has_optimizer_state:
+        stated = "states that it holds none" if has_optimizer_state is False else "does not say that it holds one"
+        raise ValueError(
+            f"load_optimizer_state is true, but the record of the checkpoint of rollout {rollout_id} in "
+            f"{megatron_root} {stated}"
+        )
+    if load_optimizer_state is None:
+        return bool(has_optimizer_state)
+    return load_optimizer_state
 
 
 def critic_checkpoint_due(rollout_id: int, interval: int) -> bool:

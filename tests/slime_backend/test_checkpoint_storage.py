@@ -125,16 +125,16 @@ def test_complete_requires_the_critic_asset_only_on_its_save_commits(tmp_path: P
 @pytest.mark.parametrize("saves_optimizer", [True, False])
 def test_a_record_says_whether_its_checkpoint_holds_the_optimizer_state(tmp_path: Path, saves_optimizer: bool) -> None:
     storage = _storage(tmp_path, saves_optimizer=saves_optimizer)
-    assert checkpoint_storage.latest_checkpoint_has_optimizer_state(storage.megatron_root) is None
+    assert checkpoint_storage.checkpoint_has_optimizer_state(storage.megatron_root, 0) is None
     _complete(storage, 0)
-    assert checkpoint_storage.latest_checkpoint_has_optimizer_state(storage.megatron_root) is saves_optimizer
+    assert checkpoint_storage.checkpoint_has_optimizer_state(storage.megatron_root, 0) is saves_optimizer
 
     # A record written before records kept the field stays valid and cannot say.
     record = durable_io.read_json(storage._record_path(0)) or {}
     record.pop("has_optimizer_state")
     durable_io.write_json(storage._record_path(0), record)
     assert not storage.validate_capacity()["blocked"]
-    assert checkpoint_storage.latest_checkpoint_has_optimizer_state(storage.megatron_root) is None
+    assert checkpoint_storage.checkpoint_has_optimizer_state(storage.megatron_root, 0) is None
 
     durable_io.write_json(storage._record_path(0), {**record, "has_optimizer_state": "yes"})
     assert "invalid checkpoint catalog record" in " ".join(storage.validate_capacity()["reasons"])
@@ -545,7 +545,7 @@ def test_the_storage_of_a_run_records_whether_it_saves_the_optimizer_state(
     args = slime_args(tmp_path, hf_checkpoint=str(tmp_path / "source-hf"), no_save_optim=no_save_optim)
     storage = prepare_checkpoint_storage(args, RetentionSettings())
     _complete(storage, 0)
-    assert checkpoint_storage.latest_checkpoint_has_optimizer_state(storage.megatron_root) is (not no_save_optim)
+    assert checkpoint_storage.checkpoint_has_optimizer_state(storage.megatron_root, 0) is (not no_save_optim)
 
 
 @pytest.mark.unit

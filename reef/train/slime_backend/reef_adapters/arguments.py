@@ -40,6 +40,8 @@ class SlimeArguments(Namespace):
     load: str | None
     ref_load: str | None
     ref_ckpt_step: int | None = None
+    # The job's load_optimizer_state, which the actor and the critic both follow (load_start_checkpoint).
+    reef_load_optimizer_state: bool | None = None
     megatron_to_hf_mode: str
     use_wandb: bool
     wandb_key: str | None
