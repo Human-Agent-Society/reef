@@ -1,6 +1,6 @@
 """Slime's deployment definition and its runtime factory, without GPU imports at discovery.
 
-Slime trains in the HTTP service's process: the runtime factory builds a
+Slime trains in the Reef server's process: the runtime factory builds a
 ``SlimeTrainingComponent`` that owns its Ray session and training workers.
 Serving is not Slime's: the deployment's ``inference`` section configures it
 (``reef.api.serving``), and an activated checkpoint reaches the
@@ -8,7 +8,7 @@ serving engines as files. Each job runs in a driver of its own, which Slime
 places; Slime's native options in ``training.options`` reach it unread,
 including those of the rollout engines that a task job's rollouts call
 (``rollout-num-gpus``, ``colocate``, ``sglang-*``). A distillation teacher runs
-as its own service.
+as its own process.
 """
 
 from __future__ import annotations
@@ -79,7 +79,7 @@ def expand_option_references(
     return {name: _expand(value) for name, value in options.items()}
 
 
-#: The variable that carries the teacher engine's URL to the HTTP service, where Slime trains.
+#: The variable that carries the teacher engine's URL to the Reef server, where Slime trains.
 TEACHER_URL_ENV = "REEF_DISTILL_TEACHER_URL"
 
 
@@ -108,9 +108,9 @@ def slime_arguments(settings: Mapping[str, Any], *, loss_family: str, environ: M
     return native_arguments(training_options)
 
 
-#: The teacher engine's service name; the HTTP service, where Slime trains, reads its endpoint as
+#: The teacher engine's process name; the Reef server, where Slime trains, reads its endpoint as
 #: ``${endpoints.distill-teacher}``.
-TEACHER_SERVICE = "distill-teacher"
+TEACHER_PROCESS = "distill-teacher"
 #: SGLang options the teacher section sets itself or that would change which model it serves.
 TEACHER_RESERVED_OPTIONS = MANAGED_ENGINE_OPTIONS | {
     "tokenizer-path",
@@ -125,8 +125,8 @@ TEACHER_RESERVED_OPTIONS = MANAGED_ENGINE_OPTIONS | {
 }
 
 
-def teacher_service(settings: Mapping[str, Any]) -> dict[str, Any] | None:
-    """The teacher engine as a Ray service with its own GPUs, stopped with its deployment."""
+def teacher_process(settings: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The teacher engine as a process on Ray with its own GPUs, stopped with its deployment."""
     if not settings.get("teacher_model_path"):
         if settings.get("teacher_options"):
             raise DeployConfigError("teacher.options requires teacher.model-path")
@@ -141,7 +141,7 @@ def teacher_service(settings: Mapping[str, Any]) -> dict[str, Any] | None:
     arguments = native_arguments(options, reserved=set(TEACHER_RESERVED_OPTIONS))
     python = os.environ.get("REEF_PYTHON", sys.executable)
     return {
-        "name": TEACHER_SERVICE,
+        "name": TEACHER_PROCESS,
         "executor": "ray",
         "resources": {"num_gpus": size, "num_cpus": 1},
         "endpoint": f"http://{{host}}:{port}",
@@ -159,7 +159,7 @@ def teacher_service(settings: Mapping[str, Any]) -> dict[str, Any] | None:
             str(size),
             *arguments,
         ],
-        "ready": http_readiness_command(python, f"${{endpoints.{TEACHER_SERVICE}}}/health"),
+        "ready": http_readiness_command(python, f"${{endpoints.{TEACHER_PROCESS}}}/health"),
         "ready_timeout": settings["training_ready_timeout"],
     }
 
@@ -175,7 +175,7 @@ class SlimeDeployment(TrainingDeployment):
         require_ray_roles(config, "training", backend="Slime")
         options = normalize_native_options(settings["training_backend_options"])
         native_arguments(options)
-        # Refuse a missing batch size at deploy time; the HTTP service reads it again, resolved.
+        # Refuse a missing batch size at deploy time; the Reef server reads it again, resolved.
         global_batch_size(expand_option_references(config, {"global-batch-size": options.get("global-batch-size")}))
         if options.get("use-rollout-routing-replay"):
             raise DeployConfigError(
@@ -191,15 +191,15 @@ class SlimeDeployment(TrainingDeployment):
         # Resolve/download the model once; Slime and the serving engines read that same path.
         options["hf-checkpoint"] = "${reef.model_path}"
         config["reef"].update(training_backend_options=options)
-        # The HTTP service parses Slime's arguments, with Megatron's parser, before it serves its first request.
+        # The Reef server parses Slime's arguments, with Megatron's parser, before it serves its first request.
         config["ready_timeout"] = max(int(config.get("ready_timeout", 30)), int(settings["training_ready_timeout"]))
-        teacher = teacher_service(settings)
+        teacher = teacher_process(settings)
         return () if teacher is None else (teacher,)
 
     def http_environment(self, settings: Mapping[str, Any]) -> Mapping[str, str]:
         if not settings.get("teacher_model_path"):
             return {}
-        return {TEACHER_URL_ENV: f"${{endpoints.{TEACHER_SERVICE}}}"}
+        return {TEACHER_URL_ENV: f"${{endpoints.{TEACHER_PROCESS}}}"}
 
     def component_config(
         self, settings: Mapping[str, Any], *, default_parameters: Mapping[JobDataKind, Mapping[str, Any]]

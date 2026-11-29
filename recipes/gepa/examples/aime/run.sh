@@ -16,7 +16,7 @@ mkdir -p work
 : "${REEF_GEPA_EXECUTOR:=auto}"
 export REEF_WORK REEF_MODEL REEF_PI_BINARY REEF_GEPA_WORKERS REEF_GEPA_EXECUTOR
 
-# The driver owns the whole run: it embeds the Reef service (gepa.yaml's
+# The driver owns the whole run: it embeds the Reef server (gepa.yaml's
 # recipe on an ephemeral port), runs the minibatch runs against it,
 # reports every score, and seals the two test passes under ./work. The
 # repository root on PYTHONPATH exposes recipes.gepa, the method

@@ -142,6 +142,6 @@ driver_pid=$!
 if wait "$driver_pid"; then
     cat "$run_dir/driver.log"
 else
-    echo "Driver stopped. See $run_dir/driver.log; check the native service before starting another run." >&2
+    echo "Driver stopped. See $run_dir/driver.log; check the native Reef server before starting another run." >&2
     exit 1
 fi

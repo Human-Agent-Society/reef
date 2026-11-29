@@ -659,7 +659,7 @@ def main(argv: Sequence[str] | None = None, *, lab: TaskLab | None = None) -> in
     parser.add_argument("--manifest", type=Path, help="a split manifest written by reef.core.tasks")
     parser.add_argument("--tasks-root", type=Path, help="the directory the manifest's task names live under")
     parser.add_argument("--side", choices=("train", "eval"), default="train", help="which side of the manifest")
-    parser.add_argument("--reef-url", required=True, help="the Reef service, e.g. http://127.0.0.1:8900")
+    parser.add_argument("--reef-url", required=True, help="the Reef server, e.g. http://127.0.0.1:8900")
     parser.add_argument("--scenario", required=True, help="the scenario the records and reports belong to")
     parser.add_argument("--model", required=True, help="the served model name the agent asks for")
     parser.add_argument("--token", default=os.environ.get("REEF_TOKEN") or None, help="defaults to REEF_TOKEN")

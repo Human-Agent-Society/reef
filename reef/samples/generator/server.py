@@ -1,10 +1,10 @@
-"""The generator service: the slow, container bound steps of task generation behind a small HTTP API.
+"""The generator: the slow, container bound steps of task generation behind a small HTTP API.
 
-A record-to-sample stage that generates tasks runs inside the Reef service and must not block the trainer; it also
+A record-to-sample stage that generates tasks runs inside the samples service and must not block the trainer; it also
 must not need Docker, the ``harbor`` command line or reef-eval in that process. So the steps that need
-them run here, in a process ``reef serve`` starts beside the HTTP service (see ``reef.deploy``):
+them run here, in a process ``reef serve`` starts beside the Reef server (see ``reef.deploy``):
 
-- ``POST /proposals``: ask the designer's model for one task (a job): the service's designer model when it
+- ``POST /proposals``: ask the designer's model for one task (a job): the generator's designer model when it
   has one, else the model the request names; the reply parsed and held to the task contract, the
   designer's record id beside the task or the refusal.
 - ``POST /proposals/{record_id}/report``: report a score against the designer's receipt.
@@ -19,10 +19,10 @@ them run here, in a process ``reef serve`` starts beside the HTTP service (see `
   environment needs (``reef.execution.sandbox.task_environment``); until then 503 naming what is missing, so ``reef serve``
   waits on a generator that cannot check tasks or run rollouts.
 
-Jobs run at the same time on one job worker; a rollout job waits only for the service's rollout slots, so a
-proposal or a check never waits behind rollouts. Closing the service stops the harbor runs a job has in flight, so
+Jobs run at the same time on one job worker; a rollout job waits only for the generator's rollout slots, so a
+proposal or a check never waits behind rollouts. Closing the server stops the harbor runs a job has in flight, so
 ``reef serve`` leaves no container behind. Everything here is stateless beyond the tasks
-root: a restarted service serves the same root.
+root: a restarted generator serves the same root.
 """
 
 from __future__ import annotations
@@ -164,12 +164,12 @@ class GeneratorRollouts(ABC):
 class ReefGeneratorRollouts(GeneratorRollouts):
     """A rollout runner per call, its rollouts tagged with the arm; at most ``concurrency`` rollouts of all calls in flight.
 
-    Values: ``reef_url`` is the Reef service the agent's calls go to, with ``token`` as its bearer or None.
+    Values: ``reef_url`` is the Reef server the agent's calls go to, with ``token`` as its bearer or None.
     ``work_dir`` is where the runners keep trials. ``agent`` is a Harbor agent config mapping or None for
     Terminus 2, and ``agent_host`` an address of this host the task's sandbox reaches, or None. ``environment`` is
     one of ``reef.execution.sandbox.task_environment.PROBED_TASK_ENVIRONMENTS``, for every rollout. ``rollout_slots`` is a
     semaphore with ``concurrency`` slots, a positive int.
-    Purpose: the generator process makes it; ``RolloutJob`` calls ``run_rollouts``. The service's job worker runs
+    Purpose: the generator process makes it; ``RolloutJob`` calls ``run_rollouts``. The server's job worker runs
     every rollout on its one event loop, so all calls share the rollout slots.
     """
 
@@ -444,7 +444,7 @@ class JobRunner(BackgroundJobRunner):
         return job
 
 
-# --------------------------------------------------------------- the service
+# ---------------------------------------------------------------- the server
 
 
 def error_response(status: int, message: str, **fields: object) -> web.Response:
@@ -477,7 +477,7 @@ def checked_count(value: object, label: str, *, minimum: int = 0) -> int:
     return value
 
 
-class GeneratorService:
+class GeneratorServer:
     """Writes and checks Harbor tasks under one tasks root and runs their rollouts, for whoever asks over HTTP."""
 
     def __init__(
@@ -561,7 +561,7 @@ class GeneratorService:
     def model_for(self, body: Mapping[str, object]) -> str:
         model = body.get("model", self.default_model)
         if not isinstance(model, str) or not model:
-            raise WireError("model must name the served model; the service has no default")
+            raise WireError("model must name the served model; the generator has no default")
         return model
 
     async def body_of(self, request: web.Request) -> dict[str, object]:

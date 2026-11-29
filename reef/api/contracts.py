@@ -7,6 +7,10 @@ what each service does, which HTTP routes it answers, which stores it uses and w
 holds the contract of every queue (``reef.storage.coordination.contracts.QueueContract``): its items, who adds them
 and who runs them.
 
+``reef serve`` also starts processes that are not services (``reef.deploy``): a local inference engine, the
+processes of a training backend, and the generator. The generator uses no store and no queue; the recipe's task
+generator calls its HTTP API (``reef.samples.generator``). So it has no contract here.
+
 The services reference of the documentation, ``docs/reference/services.rst``, is generated from this module
 (``.github/scripts/check_service_reference.py``), and ``tests/contributing/test_service_reference.py`` checks that
 it lists every service and every queue.

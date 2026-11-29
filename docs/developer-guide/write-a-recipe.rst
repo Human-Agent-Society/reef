@@ -104,7 +104,7 @@ Use a recipe
 
       reef serve -c serve.yaml --print-config
 
-   The command imports the recipe class and prints each setting with its source. It starts no service.
+   The command imports the recipe class and prints each setting with its source. It starts no process.
    The services check the recipe's own settings when they start.
 
 Write a recipe

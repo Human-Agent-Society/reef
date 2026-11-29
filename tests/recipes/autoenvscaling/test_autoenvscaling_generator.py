@@ -870,7 +870,7 @@ def test_a_round_of_the_generated_task_recipe_runs_autoenvscaling_end_to_end(tmp
         context,
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
-        generator_service=service,
+        generator_client=service,
     )
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
@@ -897,7 +897,7 @@ def test_an_outage_that_makes_no_task_leaves_the_round_incomplete_so_a_restart_g
         context,
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION, generation_attempts=2),
         task_generator=generator,
-        generator_service=service,
+        generator_client=service,
     )
     outcome = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     generation.close()
@@ -926,7 +926,7 @@ def test_a_task_whose_calibration_rollouts_cannot_run_leaves_the_generation_comp
         context,
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
-        generator_service=service,
+        generator_client=service,
     )
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:

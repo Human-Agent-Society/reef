@@ -1,6 +1,6 @@
 """Slime as a training component: each job runs in its own driver process, on Slime's own placement.
 
-``SlimeTrainingComponent`` lives in the HTTP service's process and keeps the
+``SlimeTrainingComponent`` lives in the Reef server's process and keeps the
 job contract: it checks and queues jobs, and for each job starts a driver
 (``reef.train.slime_backend.driver``) on the Ray cluster, which reports the
 job's checkpoints in the job's directory. It holds no GPU itself.
@@ -803,7 +803,7 @@ class SlimeJobRunner(SlimeJobs):
 
 @dataclass(frozen=True)
 class SlimeSettings:
-    """What the HTTP service's runtime factory builds the Slime component from.
+    """What the Reef server's runtime factory builds the Slime component from.
 
     ``arguments`` are the native Slime arguments, with Reef's retention
     options. ``loss_family`` is the startup loss family, by name or

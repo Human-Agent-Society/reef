@@ -151,7 +151,7 @@ trial result, not in the training scenario's report contract.
 
 ## `my_example.yaml`
 
-Reef service config. The minimal record-only config (no training stack) is:
+Reef server config. The minimal record-only config (no training stack) is:
 
 ```yaml
 reef:

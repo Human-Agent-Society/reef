@@ -104,9 +104,9 @@ MANAGED_TIMEOUTS = {
 
 SECTIONS = (
     Section(
-        "Service",
+        "Server",
         ("reef", "harness"),
-        "HTTP services, authentication and scenario limits.",
+        "The Reef server: its address, authentication and scenario limits.",
         (
             Table(
                 "reef.routing-deployment",
@@ -214,16 +214,18 @@ SECTIONS = (
     Section(
         "Generator",
         ("generator",),
-        "Service that writes, checks and runs Harbor tasks.",
+        "The generator process, which writes, checks and runs Harbor tasks.",
         (Table("generator", GeneratorSettings),),
     ),
     Section(
         "Executors",
         (),
         "``execution.<role>`` selects a worker executor:\n\n"
+        "- ``services``: the Reef server and the other processes that ``reef serve`` starts, except the "
+        "generator.\n"
         "- ``training``: Slime training workers.\n"
         "- ``rollout``: serving engines.\n"
-        "- ``generator``: generator service.\n"
+        "- ``generator``: the generator process.\n"
         "- ``evolution``: harness evaluation workers.\n\n"
         "Select a backend name, ``package.module:ClassName``, a profile under ``executors``, or an object "
         "with the keys below. Profiles accept the same keys.",

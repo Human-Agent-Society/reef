@@ -18,7 +18,8 @@ Check health and status
    curl -sS -H "Authorization: Bearer $REEF_TOKEN" "$REEF_URL/reef/status"
 
 ``/healthz`` answers ``{"ok": true}`` when HTTP is up, without checking engines. ``/reef/status`` shows jobs and errors.
-Each service logs to ``<reef.run-dir>/<service>.log``, such as ``.reef/run/inference.log``.
+Each process that ``reef serve`` starts logs to ``<reef.run-dir>/<process>.log``: ``reef.log`` for the Reef server,
+``inference.log`` for a local inference engine and ``generator.log`` for the generator.
 
 Read the artifacts
 ------------------

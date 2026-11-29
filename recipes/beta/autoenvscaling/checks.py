@@ -1,6 +1,6 @@
 """The checks a generated task runs before the recipe runs it, and what each one found.
 
-``validate`` runs them in order on the task's copy under the generator service's tasks root:
+``validate`` runs them in order on the task's copy under the generator's tasks root:
 
 - :class:`OracleCheck`: Harbor's oracle and nop agents. The reference solution must score 1, and doing nothing
   must score below 1.
@@ -54,11 +54,11 @@ BandPlace = Literal["below", "inside", "above"]
 BAND_BELOW: Literal["below"] = "below"
 BAND_INSIDE: Literal["inside"] = "inside"
 BAND_ABOVE: Literal["above"] = "above"
-# The generator service's arm of the calibration rollouts. Reef keeps no record of them.
+# The generator's arm of the calibration rollouts. Reef keeps no record of them.
 CALIBRATION_ARM = "calibration"
 # What the calibration found, besides a mean reward below or above the band: the task is kept, its rewards vary
 # too little, or the calibration did not finish (fewer than CALIBRATION_MIN_SCORED rollouts scored, or the
-# generator service failed).
+# generator failed).
 CalibrationResult = Literal["kept", "below", "above", "no_variance", "outage"]
 """Admission, an out-of-band mean, insufficient variance, or an unmeasured task, respectively."""
 
@@ -145,7 +145,7 @@ class ReviewFinding:
 
 
 class TaskCheck(ABC):
-    """One check that ``validate`` runs on a task's copy under the generator service's tasks root.
+    """One check that ``validate`` runs on a task's copy under the generator's tasks root.
 
     Values: name is non-empty text, is_refusing is a bool, and stage is check or calibration.
     Subclasses implement run(task, written), returning a CheckResult for that task's written copy.
@@ -169,15 +169,15 @@ class TaskCheck(ABC):
 class OracleCheck(TaskCheck):
     """Harbor's oracle and nop agents: the reference solution scores 1, and doing nothing scores below 1.
 
-    A check that cannot run raises ``GeneratorError``: the generator service that runs the tasks is not usable.
+    A check that cannot run raises ``GeneratorError``: the generator that runs the tasks is not usable.
     """
 
-    def __init__(self, service: Generator) -> None:
+    def __init__(self, generator_client: Generator) -> None:
         super().__init__("oracle")
-        self.service = service
+        self.generator_client = generator_client
 
     async def run(self, task: HarborTask, written: WrittenTask) -> CheckResult:
-        oracle = await self.service.check(written.path)
+        oracle = await self.generator_client.check(written.path)
         details = {"oracle_reward": oracle.oracle_reward, "nop_reward": oracle.nop_reward}
         errors = () if oracle.is_solvable else (f"oracle check refused: {oracle.reason}",)
         return CheckResult(self.name, errors, details=details)
@@ -187,9 +187,9 @@ class SeedCheck(TaskCheck):
     """Harbor's oracle trial on a seed task: its environment builds and its verifier scores, and doing nothing does
     not pass.
 
-    Values: ``service`` is the generator service that runs the trials. The check refuses a seed whose oracle
+    Values: ``generator_client`` is the generator that runs the trials. The check refuses a seed whose oracle
     reward is None: the environment did not build, or the verifier wrote no reward. It passes a seed whose oracle
-    and nop check passes, or whose oracle reward is below 1: the service stops after a failed oracle trial, so for a
+    and nop check passes, or whose oracle reward is below 1: the generator stops after a failed oracle trial, so for a
     seed whose solution does nothing, as a converted TMax task's does, that trial is the nop measurement. A seed
     whose solution scores 1 while doing nothing also scores 1, or gives no reward, is refused. Its details hold
     ``oracle_reward`` and ``nop_reward``.
@@ -197,12 +197,12 @@ class SeedCheck(TaskCheck):
     solution to hold to a score of 1. A check that cannot run raises ``GeneratorError``, as the oracle check does.
     """
 
-    def __init__(self, service: Generator) -> None:
+    def __init__(self, generator_client: Generator) -> None:
         super().__init__("seed")
-        self.service = service
+        self.generator_client = generator_client
 
     async def run(self, task: HarborTask, written: WrittenTask) -> CheckResult:
-        oracle = await self.service.check(written.path)
+        oracle = await self.generator_client.check(written.path)
         details = {"oracle_reward": oracle.oracle_reward, "nop_reward": oracle.nop_reward}
         if oracle.oracle_reward is None:
             errors: tuple[str, ...] = (
@@ -356,7 +356,7 @@ class CalibrationSample:
     Verifiers can return rewards outside [0, 1]; these remain visible in the report.
     Asked and unscored are non-negative integers; len(rewards) + unscored <= asked.
     Expanded is a bool indicating an edge-triggered request. Errors are rollout error
-    strings in arrival order. Failure is empty or the service error that ended sampling.
+    strings in arrival order. Failure is empty or the generator error that ended sampling.
     Purpose: sample returns these observations; CalibrationOutcome classifies them.
     """
 
@@ -446,8 +446,8 @@ class CalibrationCheck(TaskCheck):
     Values: ``rollouts`` is at least :data:`CALIBRATION_MIN_SCORED`, ``max_rollouts`` at least ``rollouts``,
     ``margin`` in [0, 1] and ``min_std`` in [0, 0.5]. ``band`` is the generator's immutable PassRateBand;
     a null bound is no bound and no edge. The rollouts run on the
-    generator service ``service`` under ``scenario``, on the arm :data:`CALIBRATION_ARM`, with ``model``: a model
-    name, or None for the service's default model.
+    generator ``generator_client`` under ``scenario``, on the arm :data:`CALIBRATION_ARM`, with ``model``: a model
+    name, or None for the generator's default model.
     Purpose: ``from_config`` builds it from the ``calibration`` keys and puts it last in ``task_checks``.
     ``validate`` runs it once the other refusing checks pass, and ``record_results`` writes :meth:`settings` in
     the generation report.
@@ -457,7 +457,7 @@ class CalibrationCheck(TaskCheck):
     scored, the rest up to ``max_rollouts`` run, with the same one retry. The task is kept when the mean is inside
     the band and the population standard deviation of the rewards is at least ``min_std``. When fewer than
     :data:`CALIBRATION_MIN_SCORED` rollouts scored, the task's difficulty is unknown, and the check could not run.
-    When the generator service fails a rollout request, a refusing check raises ``GeneratorError``, and one that
+    When the generator fails a rollout request, a refusing check raises ``GeneratorError``, and one that
     measures could not run.
     """
 
@@ -465,7 +465,7 @@ class CalibrationCheck(TaskCheck):
 
     def __init__(
         self,
-        service: Generator,
+        generator_client: Generator,
         *,
         scenario: str,
         rollouts: int,
@@ -478,7 +478,7 @@ class CalibrationCheck(TaskCheck):
     ) -> None:
         validate_calibration(rollouts, max_rollouts, margin, min_std)
         super().__init__("calibration", is_refusing=is_refusing)
-        self.service = service
+        self.generator_client = generator_client
         self.scenario = scenario
         self.rollouts = rollouts
         self.max_rollouts = max_rollouts
@@ -517,7 +517,7 @@ class CalibrationCheck(TaskCheck):
             for batch in range(2):
                 for _ in range(2):
                     asked += count
-                    played = await self.service.run_rollouts(
+                    played = await self.generator_client.run_rollouts(
                         written.path,
                         scenario=self.scenario,
                         arm=CALIBRATION_ARM,

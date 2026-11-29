@@ -53,7 +53,7 @@ def test_cli_and_yaml_select_the_same_in_process_topology_and_runtime(tmp_path):
     file_config, _ = resolve_deployment_config(deployment(), overrides, tmp_path / "serve.yaml")
     cli_config, _ = resolve_deployment_config(command_line_config({}), overrides, tmp_path / "cli")
     for config in (file_config, cli_config):
-        assert [process["name"] for process in config["services"]] == ["reef"]
+        assert [process["name"] for process in config["processes"]] == ["reef"]
         assert "execution" not in config
         assert not {"ray_address", "ray_namespace", "inference_handler_factory"} & config["reef"].keys()
         settings = service_config_from_mapping(config)

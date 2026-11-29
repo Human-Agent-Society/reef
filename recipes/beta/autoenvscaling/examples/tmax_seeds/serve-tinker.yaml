@@ -14,7 +14,7 @@ inference:
   model-path: Qwen/Qwen3.5-9B
   # How long Reef's inference route waits for one reply; a reply may be 16384 tokens.
   timeout-s: 1800
-# The generator service: checks the seeds and the variants and runs the calibration rollouts, with the harbor command line.
+# The generator: checks the seeds and the variants and runs the calibration rollouts, with the harbor command line.
 generator:
   tasks-root: ${REEF_AUTOENVSCALING_STATE_DIR}/tasks
   # The checks and the calibration rollouts run in E2B, so the host needs no Docker.
@@ -74,7 +74,7 @@ recipe:
                   enable_thinking: false
 # The config of the generated-task recipe's two stages. Each config is the stage's own, keyed as the stage reads it.
 pipeline:
-  # The rounds: one generation of tasks each, run through the generator service.
+  # The rounds: one generation of tasks each, run through the generator.
   record2sample:
     config:
       # One generation fills one job (count 8, buffer_size 8), so each round follows one trained job.

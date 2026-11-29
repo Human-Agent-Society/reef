@@ -174,7 +174,7 @@ loads the Hugging Face weights directly and writes the Megatron checkpoint
 that later starts load. Ray, Slime, Megatron, and SGLang take minutes to come
 up; `work/reef.log` has the service log if startup fails.
 
-The config omits `services`. Slime trains inside Reef's HTTP service, and
+The config omits `services`. Slime trains inside the Reef server, and
 `reef serve` starts a local inference component for the SGLang engine on the
 same Ray cluster. No manual wiring is needed. Serving records no tokens or
 log-probabilities: the training component renders each rollout with the

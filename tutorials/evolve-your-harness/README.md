@@ -14,7 +14,7 @@ evolve-your-harness/
                  reef serve, waits for /healthz, tasks run.py
   run.py         the loop, written out: record -> report -> evolve -> pull
   configs/
-    serve.yaml   the stack (reef service) plus the harness evolution recipe
+    serve.yaml   the stack (Reef server) plus the harness evolution recipe
                  sections used by the self-contained ./run.sh pi demo
     serve-native.yaml
                  the ./run.sh native variant: the loop's own tools, hook

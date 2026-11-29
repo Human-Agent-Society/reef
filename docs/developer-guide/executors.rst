@@ -2,7 +2,8 @@ Executors
 =========
 
 An executor starts an ordered group of workers, calls their methods, checks their health and shuts them down.
-Reef runs Slime training workers, serving engines, the generator service and harness evaluation workers on executors.
+Reef runs the processes that ``reef serve`` starts, Slime training workers, serving engines and harness evaluation
+workers on executors.
 The built-in executors are ``uni`` (in process), ``mp`` (spawned processes) and ``ray`` (Ray actors);
 ``auto`` runs locally unless cluster options or placement need Ray.
 
@@ -14,7 +15,8 @@ Executor
 
 - **Hook:** an ``Executor`` subclass (``_init_executor``, ``rpc``, ``collective_rpc``, ``check_health``, ``shutdown``),
   or a ``SubmittingExecutor`` subclass (``_submit``, ``_submit_all``). Report a terminal failure with ``_fail``.
-- **Called by:** the training and inference services and the generator service (`Services <../reference/services.rst>`__).
+- **Called by:** ``reef serve`` for each process it starts, and the training and inference services
+  (`Services <../reference/services.rst>`__).
 - **Selected by:** ``execution.<role>.backend`` or an ``executors`` profile, as ``package.module:ClassName``
   (`Executors <../reference/configuration-settings.rst#executors>`__). For Slime, also ``training.options.reef-executor-backend``.
 - **Contract:** `base.py <../../reef/execution/executor/base.py>`__.
@@ -58,7 +60,7 @@ Rules
 - ``shutdown`` stops only owned workers. Never signal a remote process ID locally.
 - A local GPU request cannot exceed the host's GPUs, and a device mask reserves nothing. Use Ray for clusters and fractional GPUs.
 - A connection failure never falls back to local execution.
-- Service workers keep the ``ProcessWorker`` methods; inference workers keep the
+- Workers of the processes that ``reef serve`` starts keep the ``ProcessWorker`` methods; inference workers keep the
   `engine-control methods <../../reef/inference/engine_control.py>`__.
 - Slime needs Ray GPU workers: ``uni`` and ``mp`` are refused, and a custom executor keeps the rank order.
 

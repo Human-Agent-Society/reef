@@ -1,4 +1,4 @@
-"""Test doubles for the generator service: a Harbor task document and a service in memory. Also the state of a task
+"""Test doubles for the generator: a Harbor task document and a service in memory. Also the state of a task
 generator in a SQLite scenario storage."""
 
 from __future__ import annotations
@@ -101,7 +101,7 @@ def rollout_turn(model: str | None, rollout: int, artifact_id: str | None = None
 
 
 class StandInGenerator(Generator):
-    """A generator service in memory: scripted refusals, checks and rewards; tasks written under a root."""
+    """A generator in memory: scripted refusals, checks and rewards; tasks written under a root."""
 
     def __init__(
         self,

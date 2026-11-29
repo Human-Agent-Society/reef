@@ -339,12 +339,12 @@ def source_tag_of(setting: str) -> tuple[str, str] | None:
     name, separator, value = setting.partition("=")
     if not separator or not name.strip() or not value:
         raise ValueError("source_tag must be name=value, the x-reef-tag-<name> header that marks a source session")
-    # The service keeps tag names in lower case.
+    # The inference service keeps tag names in lower case.
     return name.strip().lower(), value
 
 
 def inference_tags(record: AgentRecord) -> Mapping[str, object]:
-    """The ``x-reef-tag-*`` pairs that the service keeps under an inference record's ``metadata.tags``."""
+    """The ``x-reef-tag-*`` pairs that the inference service keeps under an inference record's ``metadata.tags``."""
     metadata = record.payload.get("metadata")
     tags = metadata.get("tags") if isinstance(metadata, Mapping) else None
     return tags if isinstance(tags, Mapping) else {}
@@ -439,7 +439,7 @@ class GeneratedTaskSettings(PluginSettings):
         "", help="What the tasks are about; every generation request carries it. Required when rounds is above 0."
     )
     generator_url: str = config_option(
-        "", help="The generator service, ${endpoints.generator}. Required when rounds is above 0."
+        "", help="The URL of the generator process, ${endpoints.generator}. Required when rounds is above 0."
     )
     eval_fraction: float = config_option(
         DEFAULT_EVAL_FRACTION, help="The fraction of new source groups that go to the eval split, from 0 to 1."
@@ -900,7 +900,7 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         settings: GeneratedTaskSettings,
         *,
         task_generator: TaskGenerator | None = None,
-        generator_service: Generator | None = None,
+        generator_client: Generator | None = None,
         worker: BackgroundJobWorker | None = None,
     ) -> None:
         self.source_grouping = SourceSessionGrouping(source_tag_of(settings.source_tag))
@@ -921,18 +921,18 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         if self.rounds > 0:
             if task_generator is None:
                 raise ValueError("rounds need a task generator: set pipeline.record2sample.config.generator")
-            if generator_service is None:
+            if generator_client is None:
                 generator_url = settings.generator_url
                 if not generator_url or "${" in generator_url:
                     raise ValueError(
-                        "rounds need generator_url: the generator service's address, ${endpoints.generator} "
+                        "rounds need generator_url: the generator's address, ${endpoints.generator} "
                         "when the deployment has a generator section"
                     )
-                generator_service = HttpGenerator(generator_url)
+                generator_client = HttpGenerator(generator_url)
             if context.task_storage is None or context.samples is None:
                 raise ValueError("rounds need the task storage and the samples of a scenario session")
         self.task_generator = task_generator
-        self.generator_service = generator_service
+        self.generator_client = generator_client
         self.worker = worker
         if self.task_generator is not None:
             logger.info("scenario %r generates tasks with %s", self.scenario, type(self.task_generator).__name__)

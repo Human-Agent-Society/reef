@@ -57,12 +57,12 @@ Values and shared parts:
 * ``SampleAssembly`` (``assembly.py``): a report and its inference records into one policy sample, or one
   multi-turn sample. ``samples.py``: readers of recorded inferences and the policy sample builders.
 
-The subpackage ``generator``, which this module does not import, is the generator service. It runs the slow steps
+The subpackage ``generator``, which this module does not import, is the generator process. It runs the slow steps
 that need containers (the designer prompt, the authoring rules, the oracle check, and the task rollouts) in a
-process beside the HTTP service.
+process beside the Reef server.
 
 The modules in this directory depend only on ``reef.core``, ``reef.execution.jobs``
-and ``reef.samples.context``. Thus the trainer can use them without the generator service.
+and ``reef.samples.context``. Thus the trainer can use them without the generator.
 """
 
 from reef.samples.base import InferenceRecordSamples, NoSamples, Record2Sample, SampleResult, SampleStatus

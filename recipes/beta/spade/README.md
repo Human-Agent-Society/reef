@@ -2,7 +2,7 @@
 
 **Status: beta.** SPADE remains under `recipes/beta/spade/` until complete, reproducible learning results are published. The tests validate the experience section and the generator's generations against stand ins; they do not establish learning performance. See [issue #482](https://github.com/Human-Agent-Society/reef/issues/482) and [issue #498](https://github.com/Human-Agent-Society/reef/issues/498) for the pieces, [issue #447](https://github.com/Human-Agent-Society/reef/issues/447) for the pipeline they belong to, and [issue #422](https://github.com/Human-Agent-Society/reef/issues/422) for this classification.
 
-[SPADE](https://arxiv.org/abs/2608.19197), self play in adaptive synthetic executable environments, as a Reef task generator: one policy plays an Environment Designer that writes executable environments and a Reasoning Agent that learns in them. Reef knows one task format, Harbor, and writes and checks Harbor tasks and runs their rollouts in `reef.samples.generator`: the task contract as a prompt, the served model asked through Reef (every proposal a record with a receipt), the reply held to the authoring rules and written with `reef.core.tasks`, Harbor's oracle and nop agents on the result, and the rollout runner. That runs as the generator service `reef serve` starts beside the HTTP service. What SPADE adds is the method, and it lives here.
+[SPADE](https://arxiv.org/abs/2608.19197), self play in adaptive synthetic executable environments, as a Reef task generator: one policy plays an Environment Designer that writes executable environments and a Reasoning Agent that learns in them. Reef knows one task format, Harbor, and writes and checks Harbor tasks and runs their rollouts in `reef.samples.generator`: the task contract as a prompt, the served model asked through Reef (every proposal a record with a receipt), the reply held to the authoring rules and written with `reef.core.tasks`, Harbor's oracle and nop agents on the result, and the rollout runner. That runs as the generator `reef serve` starts beside the Reef server. What SPADE adds is the method, and it lives here.
 
 - Paper: [arXiv:2608.19197](https://arxiv.org/abs/2608.19197)
 - Reference code: [spade-rl/spade](https://github.com/spade-rl/spade)
@@ -12,8 +12,8 @@
 ```text
 beta/spade/
   generation.py   the experience section (results sorted by regret into the frontier, the mastered and the out of reach), a generation's records
-  generator.py    SpadeTaskGenerator: the Designer's generations through the generator service
-  examples/tinker/serve.yaml   a Tinker deployment with the generator service and the generated-task recipe
+  generator.py    SpadeTaskGenerator: the Designer's generations through the generator
+  examples/tinker/serve.yaml   a Tinker deployment with the generator and the generated-task recipe
 ```
 
 SPADE is a task generator. The deployment selects it in `pipeline.record2sample.config.generator`. The built-in generated-task recipe (`reef.recipe.generated_tasks:GeneratedTaskRecipe`) runs the tasks and trains on them. Its stages and their settings are described in [generated tasks](../../../docs/reference/configuration-generated-tasks.rst#generated-tasks).
@@ -25,7 +25,7 @@ SPADE is a task generator. The deployment selects it in `pipeline.record2sample.
 1. `generate` makes `count` Designer proposals across the configured `skills`. Each prompt includes the previous generation's results as SPADE's experience section.
 2. `validate` writes the task under the service's tasks root, runs Harbor's oracle and nop agents, and removes the task again. The reference solution must score 1. Doing nothing must score below 1. A duplicate task is invalid. After a reload cancels a generation, a rerun replaces a task with the same name from the earlier attempt.
 3. The recipe saves each valid task with its train/eval split. Later it hands the training tasks to the training component as task jobs. The component runs each task `rollout.rollouts_per_task` times on the plain arm and trains on the rollouts. The recipe runs no eval tasks.
-4. When every training task of the generation has a result, `record_results` runs each train task that ran and that has `solution/hint.txt` `hint_plays` more times through the generator service, on the `hint` arm, with that file appended to the instruction. Hint rollouts measure only. It then reports the regret of each train proposal against its Designer receipt. A refused proposal, or one whose task ran no rollouts, scores 0. Eval proposals and tasks that could not run get no Designer report and do not go into the experience. This can happen after later generations started.
+4. When every training task of the generation has a result, `record_results` runs each train task that ran and that has `solution/hint.txt` `hint_plays` more times through the generator, on the `hint` arm, with that file appended to the instruction. Hint rollouts measure only. It then reports the regret of each train proposal against its Designer receipt. A refused proposal, or one whose task ran no rollouts, scores 0. Eval proposals and tasks that could not run get no Designer report and do not go into the experience. This can happen after later generations started.
 
 Regret is the mean hint reward minus the mean plain reward. Without hint rollouts, regret is 0. The mean plain reward determines the task's band: mastered above 0.9, out of reach below 0.1, and frontier otherwise. The next prompt lists frontier tasks by regret, highest first.
 
@@ -53,7 +53,7 @@ The generator's `config` keys:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `generator_url` | required | the generator service, `${endpoints.generator}` |
+| `generator_url` | required | the generator, `${endpoints.generator}` |
 | `count` | 8 | Designer proposals in each generation |
 | `skills` | none | skills the proposals cycle through |
 | `difficulty` | `medium` | the difficulty the Designer aims for |
@@ -80,7 +80,7 @@ curl -s -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: applica
 
 `reef serve` creates no scenario on its own. The `POST /reef/scenarios` above (or the first model call that names the scenario) creates it. Round 0 starts when the recipe's training pipeline first looks for job data after that.
 
-The deployment's `generator` section makes `reef serve` start the generator service before the HTTP service and hand its address to the recipe as `${endpoints.generator}`. The generator runs under Reef's interpreter; its host needs Docker and the `harbor` command line, which the Reef service itself does not. `execution: {generator: ray}` places it elsewhere. `generator.designer-url` and `generator.designer-model` point the Designer at another service (a strong model on OpenRouter while the Reasoning Agent is the deployment under training); by default both roles are the served model. `generator.designer-options` adds fields to the Designer's request: a model that thinks for thousands of tokens before writing an environment runs past the service's inference deadline, and `{"reasoning_effort": "none"}` keeps it to the reply. With `generator.designer-api: responses` (the default when `inference.upstream-api` is `responses`), the Designer asks through the Responses API, and its options take Responses fields such as `{"reasoning": {"effort": "low"}}`. See [the generator section](../../../docs/reference/configuration.rst) for every key.
+The deployment's `generator` section makes `reef serve` start the generator before the Reef server and hand its address to the recipe as `${endpoints.generator}`. The generator runs under Reef's interpreter; its host needs Docker and the `harbor` command line, which the Reef server itself does not. `execution: {generator: ray}` places it elsewhere. `generator.designer-url` and `generator.designer-model` point the Designer at another service (a strong model on OpenRouter while the Reasoning Agent is the deployment under training); by default both roles are the served model. `generator.designer-options` adds fields to the Designer's request: a model that thinks for thousands of tokens before writing an environment runs past the service's inference deadline, and `{"reasoning_effort": "none"}` keeps it to the reply. With `generator.designer-api: responses` (the default when `inference.upstream-api` is `responses`), the Designer asks through the Responses API, and its options take Responses fields such as `{"reasoning": {"effort": "low"}}`. See [the generator section](../../../docs/reference/configuration.rst) for every key.
 
 With `rounds: 0` the recipe generates nothing; it trains only on the train tasks that earlier generations saved in the scenario's task store. A rollout is not a record: Reef keeps no record of its model calls. The training component assembles the rollout's sample from the calls that its sampler answered.
 
@@ -90,7 +90,7 @@ Each task job runs its rollouts at the weights the job starts from, so a task gr
 
 ## Generate from selected records
 
-To reconstruct a past task, pass its `AgentRecord` objects and selected local materials to `generate`. The records must belong to the generator's scenario. The recipe's rounds send no records, so call the generator yourself. Run the generator service first. Then call this function from an async caller:
+To reconstruct a past task, pass its `AgentRecord` objects and selected local materials to `generate`. The records must belong to the generator's scenario. The recipe's rounds send no records, so call the generator yourself. Run the generator first. Then call this function from an async caller:
 
 ```python
 from pathlib import Path
@@ -106,7 +106,7 @@ async def rebuild_task(
     records: tuple[AgentRecord, ...], assets: tuple[Path, ...], generator_url: str, state: GeneratorState
 ) -> HarborTask:
     generator = SpadeTaskGenerator(
-        scenario="spade", service=HttpGenerator(generator_url), state=state, count=1
+        scenario="spade", generator_client=HttpGenerator(generator_url), state=state, count=1
     )
     (generated,) = await generator.generate(
         TaskGenerationRequest(records, "Reconstruct the original task before it was solved.", assets)
@@ -125,7 +125,7 @@ Materials can be UTF-8 files or directories on the caller's machine. The client 
 
 Use a prepared snapshot containing only the materials the Designer should see. The client rejects symlinks, special files, non-text files, and unreadable files. Limits are 128 files, 256 KiB of file contents, and 512 KiB of JSON for records and files combined. Oversized inputs fail before a Designer call. The client and service do not truncate these inputs.
 
-The input contract is `TaskGenerationRequest` in `reef.samples.generator`. Both SPADE and the generator service use this type. For materials already in memory, pass `asset_files={"state.txt": "file contents"}` instead of `assets`.
+The input contract is `TaskGenerationRequest` in `reef.samples.generator`. Both SPADE and the generator use this type. For materials already in memory, pass `asset_files={"state.txt": "file contents"}` instead of `assets`.
 
 To call the generator directly, wrap the shared request in `DesignerRequest(inputs=request, difficulty="hard")`. Then call `HttpGenerator.propose(...)`. `DesignerRequest` holds the shared input and adds Designer settings. The HTTP client reads local `assets` into `asset_files`. The service reconstructs the same input type. Each source record retains its payload, type, timestamp, references, and artifact version. Use matching client and generator versions for historical inputs.
 

@@ -1,4 +1,4 @@
-"""The HTTP service's inference runtimes for engines that run on an inference component.
+"""The Reef server's inference runtimes for engines that run on an inference component.
 
 Requests go to the component, which forwards them to its engines. The
 control plane controls the component itself and serves published snapshots

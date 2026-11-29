@@ -10,7 +10,7 @@ At the end, pi runs with the rules that Reef kept.
 Before you start
 ----------------
 
-- A `Reef checkout <installation.rst#install-the-service-on-a-laptop>`__, Node.js with npm, and ``jq``.
+- A `Reef checkout <installation.rst#install-reef-on-a-laptop>`__, Node.js with npm, and ``jq``.
 - An API key for a model with tool-call support.
 
 Steps

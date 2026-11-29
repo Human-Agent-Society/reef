@@ -40,7 +40,7 @@ The adapter tests need neither GPU nor CORAL: `python -m pytest tests/test_coral
 ## Verifying without GPUs
 
 `examples/coral_demo/smoke/run_smoke.sh` runs `run.py` unmodified against the
-production Reef service with a canned inference backend
+production Reef server with a canned inference backend
 (`smoke/echo_reef_service.py`) and a scriptable CORAL runtime
 (`smoke/scripted_runtime.py`). Every wire interaction — worktrees, gateway
 key swap, header stamping, receipt capture into the journal, grader-daemon
@@ -157,7 +157,7 @@ demo problem (implement a stable two-list merge, scored by fraction of checks
 passed) is deliberately small so the loop turns over quickly on a 2-GPU
 serving stack; swap in any CORAL task by editing `task/` — the wiring does not
 change. `task/litellm_config.yaml` is the one reef-specific piece: the
-gateway's only upstream is the Reef service, so the served policy is the
+gateway's only upstream is the Reef server, so the served policy is the
 agents' only model.
 
 ## Known limitations

@@ -5,7 +5,7 @@
 session, the repository at the base commit and its checkout path under ``../inputs/``, writes the task under
 ``./task/``, and checks it with its one tool, ``task_check``. Its model calls and checks go through a loopback
 gateway (:class:`RecordingGateway`) that holds the credentials and records each model call on Reef.
-:class:`PromptDesigner` is the baseline: the generator service's one-reply prompt Designer, one recorded model call
+:class:`PromptDesigner` is the baseline: the generator's one-reply prompt Designer, one recorded model call
 whose reply is the task.
 
 A variant of a seeded parent has no session: a :class:`SeedVariantDesigner` writes it with ``vary_seed``, and the agent
@@ -534,7 +534,7 @@ class RecordingGateway(AgentGateway):
 
     The agent gateway relays a model call with the credential alone. Reef records a call only when it names a
     scenario, so this relay adds ``x-reef-scenario`` and the run's ``x-reef-tag-*`` labels, sends the call to
-    ``upstream`` (a Reef service, the gateway's ``binding``) with its token, and records the receipt of every
+    ``upstream`` (a Reef server, the gateway's ``binding``) with its token, and records the receipt of every
     call in ``calls``. The request's ``model`` is always the binding's.
     """
 
@@ -980,7 +980,7 @@ class AgentDesigner(SeedVariantDesigner):
 class ModelReplies:
     """One-reply model calls through the Reef at ``reef_url``, each recorded under a scenario.
 
-    ``api`` is the dialect: ``openai`` (Chat Completions) goes through the generator service's
+    ``api`` is the dialect: ``openai`` (Chat Completions) goes through the generator's
     :class:`~reef.samples.generator.designer.ReefDesigner`; ``responses`` makes the same call to the Responses
     API.
     """
@@ -1024,7 +1024,7 @@ class ModelReplies:
 
 
 class PromptDesigner(TaskDesigner):
-    """The generator service's one-reply prompt Designer on the session: one call through the Reef at ``reef_url``,
+    """The generator's one-reply prompt Designer on the session: one call through the Reef at ``reef_url``,
     recorded under ``scenario``, whose reply is the task.
 
     The call asks for ``model`` through ``api``, ``openai`` (Chat Completions) or ``responses``, with the token

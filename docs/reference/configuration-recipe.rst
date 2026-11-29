@@ -9,7 +9,7 @@ Choose a ``recipe.implementation``:
 - A bare name loads a preset from ``$REEF_RECIPE_CONFIG_DIR/<name>.yaml``. Presets contain literal deployment YAML. They can select the default recipe or a class that does not train weights.
 
 Only dotted classes accept top-level ``pipeline`` and ``activation`` sections.
-The service validates these sections and ``recipe.config.training-mode`` at startup. ``--print-config`` skips this validation.
+The Reef server validates these sections and ``recipe.config.training-mode`` at startup. ``--print-config`` skips this validation.
 For backend job parameters see `Job parameters <../developer-guide/write-a-recipe.rst#job-parameters>`__.
 
 Composite recipes

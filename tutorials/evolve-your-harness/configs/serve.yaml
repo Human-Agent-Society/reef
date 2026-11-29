@@ -1,4 +1,4 @@
-# The stack `run.sh` starts: one Reef service on port 8900, state under
+# The stack `run.sh` starts: one Reef server on port 8900, state under
 # the example's ./work directory.
 #
 # This file also carries the harness evolution recipe (the `recipe` section) and the
