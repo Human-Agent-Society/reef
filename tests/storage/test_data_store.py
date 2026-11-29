@@ -825,6 +825,29 @@ def test_writes_of_one_scenario_wait_and_writes_of_another_do_not(postgres_confi
         assert waits.result(timeout=10)
 
 
+def test_evaluation_calls_of_one_scenario_do_not_wait_for_each_other(postgres_config, tmp_path):
+    url, schema = postgres_config
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(PostgresDataStore(url, task_files, schema=schema)) as store:
+        first, second = (item for _, item in (evaluation_call(1, 1, 0), evaluation_call(2, 1, 1)))
+        with ThreadPoolExecutor(1) as pool, store.transaction() as holder:
+            # Another process writes evaluation calls of the scenario.
+            store.lock_scenarios(holder, "acme", [], shared=["coding"])
+            assert pool.submit(store.create, "acme", [first]).result(timeout=10)
+            own = pool.submit(store.create, "acme", calls(1))
+            with pytest.raises(FutureTimeoutError):
+                own.result(timeout=0.5)
+        assert own.result(timeout=10), "a write of the scenario's own records waits for the shared lock"
+        with ThreadPoolExecutor(1) as pool, store.transaction() as holder:
+            # A release of the scenario's nodes, or the end of its generation, locks it alone.
+            store.lock_scenarios(holder, "acme", ["coding"])
+            waits = pool.submit(store.create, "acme", [second])
+            with pytest.raises(FutureTimeoutError):
+                waits.result(timeout=0.5)
+        assert waits.result(timeout=10)
+        assert store.record_links("acme", [first.item_id, second.item_id])[second.item_id].parent == first.item_id
+
+
 def test_creates_that_wait_for_one_scenario_share_a_transaction(postgres_config, tmp_path):
     url, schema = postgres_config
     task_files = LocalTaskFileStore(tmp_path / "task-files")
@@ -1150,9 +1173,9 @@ def test_a_create_reads_the_parents_of_its_calls_before_it_takes_the_lock(postgr
             steps.append("read parents")
             return candidates(self, connection, new_nodes)
 
-        def lock(self, connection, owner, scenarios):
+        def lock(self, connection, owner, scenarios, **modes):
             steps.append("lock")
-            return lock_scenarios(self, connection, owner, scenarios)
+            return lock_scenarios(self, connection, owner, scenarios, **modes)
 
         monkeypatch.setattr(TrajectoryNodes, "candidates", read)
         monkeypatch.setattr(PostgresDataStore, "lock_scenarios", lock)
