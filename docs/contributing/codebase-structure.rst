@@ -72,7 +72,7 @@ Each row gives a package its layer and its responsibility, and names its subpack
    * - ``harness``
      - Domain
      - A harness as a file tree, rendered for one agent, run, and read back, and the capture proxy between a harness
-       and its model. ``tree/`` is the tree and its rendering, ``adapters/`` maps each agent, ``tasks/`` runs one
+       and its model. ``tree/`` is the tree and its rendering, ``adapters/`` maps each agent, ``runs/`` runs one
        harness and reads its trajectory, ``harbor/`` plays Harbor tasks, and ``runners/`` holds ``reef-native``, the
        harness program that Reef ships.
    * - ``core``
