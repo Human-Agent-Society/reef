@@ -43,7 +43,7 @@ Run the example
        disable-compute-advantages-and-returns: true
 
 Write an inference record and a report that references it for each example, and import them
-(`file format <../../reference/http-api-records.rst#import-records-for-cold-start-learning>`__):
+(`file format <../../reference/http-api-records.rst#post-reef-records>`__):
 
 .. code:: jsonl
 

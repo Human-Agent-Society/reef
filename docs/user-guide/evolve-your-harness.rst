@@ -32,7 +32,7 @@ Learn from live sessions
 
 A step starts after each scored report (``pipeline.sample2job.config.job_samples`` defaults to 1). For unscored
 traffic, set ``pipeline.record2sample.module: reef.samples.traces:InferenceSamples``. For explicit instructions, send a
-`manual training request <../reference/http-api-training.rst#manual-training>`__.
+`manual training request <../reference/http-api-training.rst#post-reef-train>`__.
 To check it, ``GET /reef/harness/artifacts`` lists a new step after a report.
 
 Learn from uploaded tasks

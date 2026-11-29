@@ -59,7 +59,7 @@ Rules
 - Declare in ``run`` how the agent reads a Harbor task's skills and MCP servers; a task that needs an undeclared one fails.
 - Use ``{context_window}`` and ``{max_output_tokens}`` where the agent sets token limits.
   A run's ``REEF_CONTEXT_WINDOW`` and ``REEF_MAX_OUTPUT_TOKENS`` override them
-  (`evaluation environment <../reference/http-api-evaluation.rst#the-harness-field>`__). Without them, pi and OpenCode use the model metadata,
+  (`evaluation environment <../reference/http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__). Without them, pi and OpenCode use the model metadata,
   else 128,000, and 32,000 output tokens; Codex uses the model metadata, else its defaults; the other adapters keep their defaults.
 
 Test it

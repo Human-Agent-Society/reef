@@ -39,7 +39,7 @@ Set what a scenario serves
      -H "Content-Type: application/json" -d '{"served": {"<id>": 100}}' \
      "$REEF_URL/reef/scenarios/code-repair/update"
 
-`Traffic splits <../reference/http-api-serving.rst>`__ gives the body rules. Runtime limits:
+`Traffic splits <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__ gives the body rules. Runtime limits:
 
 - Tinker serves any number of artifacts per scenario; an adapter engine serves one.
 - Full weights need one remote component per checkpoint (``inference.remote.url`` and ``inference.remote.slot-urls``).
@@ -65,9 +65,9 @@ Train from an artifact
      "$REEF_URL/reef/scenarios/code-repair/train-from"
 
 This moves the default training start and cancels the job from the old one; serving does not change. For one job,
-use `manual train_from <../reference/http-api-training.rst#manual-training>`__; to roll back serving,
-`restore <../reference/http-api-serving.rst#restore-a-scenario-selection>`__; for backend rules, see the
-`API <../reference/http-api-training.rst#train-from-an-artifact>`__. To check it, the next training artifact's
+use `manual train_from <../reference/http-api-training.rst#post-reef-train>`__; to roll back serving,
+`restore <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-restore>`__; for backend rules, see the
+`API <../reference/http-api-training.rst#post-reef-scenarios-scenario-train-from>`__. To check it, the next training artifact's
 ``parent_artifact_id`` is ``<id>``.
 
 Slime cannot train from another deployment's artifact. To continue from its checkpoint, create a new deployment and
@@ -78,7 +78,7 @@ Set the checkpoint cadence
 --------------------------
 
 Set ``recipe.config.job_parameters.save_interval`` (units in `job parameters
-<../reference/http-api-training.rst#job-parameters>`__; Tinker counts optimizer steps). Every job also saves at its end.
+<../reference/http-api-training.rst#post-reef-train>`__; Tinker counts optimizer steps). Every job also saves at its end.
 Megatron also needs its own ``save-interval`` when ``save`` is set.
 
 Slime retention keeps the next job's start, and a job fails when its checkpoint does not fit.

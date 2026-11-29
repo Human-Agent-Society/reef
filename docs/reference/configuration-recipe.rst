@@ -26,7 +26,7 @@ The ``activation`` section
 --------------------------
 
 By default, ``always`` activates new training artifacts. Use ``never`` to keep them inactive.
-A scenario can override the rule through `scenario updates <http-api-scenarios.rst#scenario-updates>`__.
+A scenario can override the rule through `scenario updates <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
 
 .. code:: yaml
 
@@ -34,7 +34,7 @@ A scenario can override the rule through `scenario updates <http-api-scenarios.r
      module: evaluated
      config: {min_mean_score: 0.8}
 
-``evaluated`` requires a minimum mean score and `automatic evaluation <http-api-evaluation.rst#automatic-evaluation>`__.
+``evaluated`` requires a minimum mean score and `automatic evaluation <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
 Without a scenario evaluation, Reef logs a warning and leaves new artifacts inactive.
 For ``always``, use ``review_kinds`` to require manual activation for selected harness part kinds supported by the adapter.
 ``never`` takes no config. A custom ``ActivationRule`` receives the config in ``from_config``. Use underscores in config keys.
@@ -47,4 +47,4 @@ Each accepts ``config`` and an optional ``module`` naming the stage's class.
 
 See `job size <../developer-guide/write-a-recipe.rst#sample-to-job-stage>`__,
 `staleness <../developer-guide/write-a-recipe.rst#record-to-sample-stage>`__ and
-`per-scenario overrides <http-api-scenarios.rst#record-to-sample-config>`__.
+`per-scenario overrides <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.

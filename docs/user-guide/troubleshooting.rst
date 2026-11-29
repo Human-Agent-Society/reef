@@ -20,7 +20,7 @@ A request fails
 
 - **401:** check the Bearer token. **404:** check the scenario and what it serves.
 - **503 during startup:** poll ``/reef/scenarios/{scenario}/inference/status`` until ``state`` is ``ready``.
-- **Other:** see the `inference errors <../reference/http-api-inference.rst#request>`__; most provider 4xx pass through.
+- **Other:** see the `inference errors <../reference/http-api-inference.rst#post-v1-chat-completions>`__; most provider 4xx pass through.
 
 A report does not train
 -----------------------

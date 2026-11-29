@@ -38,7 +38,7 @@ Restart a service
 - **Control:** inference and queued work continue; new work and data sync wait. A standby takes over. Send control
   traffic to the instance that answers ``/healthz``. To upgrade, start the new standby before you stop the active one.
 - **Inference:** when another replica takes over the engines, it starts them again, local and remote, and requests in
-  flight end. Poll `startup status <../reference/http-api-inference.rst#startup-status>`__ before you send traffic.
+  flight end. Poll `startup status <../reference/http-api-inference.rst#get-reef-scenarios-scenario-inference-status>`__ before you send traffic.
   Restart inference after a reset of the coordination store.
 - **Training:** jobs wait and consume no samples. Tinker and Spindle imports return 503 after 60 seconds.
 - **Evaluation:** with ``evaluation.on-stop: finish``, set ``evaluation.finish-timeout-s`` below the supervisor's kill

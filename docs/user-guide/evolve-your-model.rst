@@ -50,7 +50,7 @@ Start from the `TTT-Discover example <../../recipes/tttd/examples/tttd/README.md
 adapters; its vLLM integration serves full weights only. Each adapter load pauses generation, and
 ``inference.max-loaded-adapters`` (default 1) sets how many stay loaded. An imported adapter must declare
 ``peft_type``, contain weights and match the base model (`artifact imports
-<../reference/http-api-artifacts.rst#import-an-artifact>`__).
+<../reference/http-api-artifacts.rst#post-reef-scenarios-scenario-artifacts>`__).
 To check it, poll ``inference/status`` until the new artifact is ``ready``.
 
 Related
