@@ -109,5 +109,5 @@ Restart and recovery
 Keep `persistent stores and checkpoints <storage.rst#back-up-a-deployment>`__.
 Unsaved training work can repeat. ``artifact_head_sync: conflict`` blocks later
 commits without undoing the existing commit. See the `recovery contract
-<../advanced_topics/state-model.rst#commit-ordering>`__.
+<../concepts/state-model.rst#commit-ordering>`__.
 Use `split services <split-services.rst#control-restarts>`__ for failover.

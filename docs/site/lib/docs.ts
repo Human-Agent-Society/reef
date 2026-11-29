@@ -54,27 +54,37 @@ const docsRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
 
 const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<string> }> = [
   {
-    // What Reef is, what to install, the loop every later page assumes, and
-    // what is underneath it. Architecture sits last because it spends the
-    // vocabulary quickstart.rst teaches. The first entry is where /docs lands.
     title: "Getting Started",
     files: [
       "getting-started/intro.rst",
       "getting-started/installation.rst",
       "getting-started/quickstart.rst",
       "getting-started/harness-tutorial.rst",
-      "getting-started/core-loop.rst",
     ],
   },
   {
-    // Operating Reef: pick a method, run the lane it belongs to, keep the
-    // deployment running, and find out why it did not.
-    title: "User Guide",
+    title: "Concepts",
+    files: [
+      "concepts/core-loop.rst",
+      "concepts/state-model.rst",
+    ],
+  },
+  {
+    title: "Guides",
+    files: [
+      "user-guide/evolve-your-model.rst",
+      "user-guide/evolve-your-harness.rst",
+      "user-guide/tinker.rst",
+      "user-guide/operate.rst",
+      "user-guide/split-services.rst",
+      "user-guide/storage.rst",
+      "user-guide/troubleshooting.rst",
+    ],
+  },
+  {
+    title: "Recipes",
     files: [
       "user-guide/recipes.rst",
-      "user-guide/evolve-your-harness.rst",
-      "user-guide/evolve-your-model.rst",
-      "user-guide/tinker.rst",
       "user-guide/recipes/sft.rst",
       "user-guide/recipes/sao.rst",
       "user-guide/recipes/sdft.rst",
@@ -84,32 +94,25 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "user-guide/recipes/guidance-ttt.rst",
       "user-guide/recipes/openclawrl.rst",
       "user-guide/recipes/gepa.rst",
-      "user-guide/operate.rst",
-      "user-guide/split-services.rst",
-      "user-guide/storage.rst",
-      "user-guide/troubleshooting.rst",
     ],
   },
   {
-    // Writing your own method against Reef's contracts.
-    title: "Developer Guide",
+    title: "Extend Reef",
     files: [
-      // The recipe guide: what a recipe adds to each service, then the deeper pages of its parts.
       "developer-guide/write-a-recipe.rst",
+      "developer-guide/write-a-harness-method.rst",
       "developer-guide/task-generators.rst",
       "developer-guide/loss-families.rst",
-      "developer-guide/write-a-harness-method.rst",
       "developer-guide/components.rst",
-      // Integrations beside a recipe.
       "developer-guide/training-backends.rst",
+      "developer-guide/serving-runtimes.rst",
       "developer-guide/harness-adapters.rst",
       "developer-guide/sandboxes.rst",
-      "developer-guide/serving-runtimes.rst",
       "developer-guide/executors.rst",
     ],
   },
   {
-    title: "CLI Reference",
+    title: "Configuration Reference",
     files: [
       "reference/cli.rst",
       "reference/configuration.rst",
@@ -148,12 +151,6 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     ],
   },
   {
-    title: "Advanced Topics",
-    files: [
-      "advanced_topics/state-model.rst",
-    ],
-  },
-  {
     title: "Contributing",
     files: [
       "contributing/codebase-structure.rst",
@@ -168,7 +165,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
 const navigated = new Set<string>(navigationSources.flatMap((group) => group.files));
 // Pages live in one directory per navigation section, so a page's path names
 // its section and the URL follows the path.
-const sectionDirectories = ["getting-started", "user-guide", "user-guide/recipes", "developer-guide", "reference", "advanced_topics", "contributing"];
+const sectionDirectories = ["getting-started", "user-guide", "user-guide/recipes", "developer-guide", "reference", "concepts", "contributing"];
 const navigableSources = [
   ...readdirSync(docsRoot),
   ...sectionDirectories.flatMap((directory) =>

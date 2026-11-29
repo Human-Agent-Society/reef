@@ -34,4 +34,4 @@ The core loop
 Weight recipes save checkpoints. By default, the next job starts from the newest checkpoint, even if an older one still serves.
 Harness recipes compare file trees on tasks. Agents receive selected changes on their next pull.
 
-Inspect the `snapshot chain <../advanced_topics/state-model.rst>`__ to see what changed after a job.
+Inspect the `snapshot chain <state-model.rst>`__ to see what changed after a job.

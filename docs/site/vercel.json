@@ -72,22 +72,22 @@
     },
     {
       "source": "/docs/architecture",
-      "destination": "/docs/getting-started/core-loop",
+      "destination": "/docs/concepts/core-loop",
       "permanent": true
     },
     {
       "source": "/docs/architecture/",
-      "destination": "/docs/getting-started/core-loop/",
+      "destination": "/docs/concepts/core-loop/",
       "permanent": true
     },
     {
       "source": "/docs/getting-started/architecture",
-      "destination": "/docs/getting-started/core-loop",
+      "destination": "/docs/concepts/core-loop",
       "permanent": true
     },
     {
       "source": "/docs/getting-started/architecture/",
-      "destination": "/docs/getting-started/core-loop/",
+      "destination": "/docs/concepts/core-loop/",
       "permanent": true
     },
     {
@@ -498,6 +498,26 @@
     {
       "source": "/docs/reference/configuration-execution/",
       "destination": "/docs/reference/configuration-settings/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/getting-started/core-loop",
+      "destination": "/docs/concepts/core-loop",
+      "permanent": true
+    },
+    {
+      "source": "/docs/getting-started/core-loop/",
+      "destination": "/docs/concepts/core-loop/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/advanced_topics/state-model",
+      "destination": "/docs/concepts/state-model",
+      "permanent": true
+    },
+    {
+      "source": "/docs/advanced_topics/state-model/",
+      "destination": "/docs/concepts/state-model/",
       "permanent": true
     }
   ]
