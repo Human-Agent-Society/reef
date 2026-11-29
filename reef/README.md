@@ -11,40 +11,70 @@ The `__init__.py` docstring of each package states its contract and how to exten
 </picture>
 
 A package imports from its own layer and from the layers below. It imports from no layer above, not even inside a
-function.
-
-- **Entry**: how a command or an HTTP request reaches Reef.
-- **Control**: the loaded scenarios, their commits and their workers.
-- **Domain**: one package for each capability of learning, serving and agents.
-- **Foundation**: the shared mechanisms, which know no domain.
-
-For the processes of a deployment, see the
+function. For the processes of a deployment, see the
 [seven-service diagram](https://reefinfra.ai/docs/user-guide/split-services/).
 
 ## Packages
 
-Each row gives a package its layer and its responsibility, and names its subpackages.
-[`tests/contributing/test_codebase_structure.py`](../tests/contributing/test_codebase_structure.py) checks the table,
-the diagram, the package docstrings and the imports against the code.
+Each layer, its packages, and the subpackages of each package. Read the `__init__.py` docstring of a package for its
+contract. [`tests/contributing/test_codebase_structure.py`](../tests/contributing/test_codebase_structure.py) checks
+this tree, the diagram, the package docstrings and the imports against the code.
 
-| Package | Layer | Responsibility |
-| --- | --- | --- |
-| `deploy` | Entry | `reef serve`: the configuration of a deployment, and the start, supervision and stop of its processes. `routing/` holds the commands of a routed deployment. |
-| `api` | Entry | The HTTP process of each service: the assembly of its app, authentication, request handling, streaming and the pages. `routes/` holds the aiohttp routes. |
-| `control` | Control | The loaded scenarios of a process, and the dispatcher that owns them: record intake and the training status. `scenario/` holds the state, commit order and recovery of one scenario, `workers/` the background workers, and `operations/` the operations that a client asks for, without HTTP. |
-| `recipe` | Domain | The recipe contract that a method implements, its configuration and its loading. `dataset/`, `generated_tasks/` and `sft/` are the built-in recipes. |
-| `samples` | Domain | The record-to-sample stage: which records Reef trains on, and their samples. `service/` is the samples service. `generator/` is the generator service, which writes Harbor tasks, checks them and runs their rollouts. |
-| `train` | Domain | Training: the training pipeline, the job loop and the training components. `sample2job/` is the sample-to-job stage. `slime_backend/` and `tinker_backend/` train weights, and `harness_backend/` evolves a harness tree. `types/` holds the commit and publication values of a job. |
-| `evaluation` | Domain | Candidate evaluation: the evaluation rollouts of an artifact, the model endpoint that answers them, and the activation rules that decide whether an artifact serves. `harness/` evaluates harness candidates and keeps their scores. |
-| `inference` | Domain | Inference contracts, the serving of published weights on engines, and the integrations. `sglang/` and `vllm/` integrate the two engines, and `remote/` serves from engines on another host. |
-| `routing` | Domain | The Semantic Router integration: the routing manifest, the routing preview, and the router of a managed deployment. |
-| `harness` | Domain | A harness as a file tree, rendered for one agent, run, and read back, and the capture proxy between a harness and its model. `tree/` is the tree and its rendering, `adapters/` maps each agent, `runs/` runs one harness and reads its trajectory, `harbor/` plays Harbor tasks, and `runners/` holds `reef-native`, the harness program that Reef ships. |
-| `core` | Foundation | Shared value types, wire contracts, configuration parsing and root errors. `reports/` holds the typed report contracts, and `tasks/` the Harbor task values and their split manifests. |
-| `storage` | Foundation | The storage contracts and their SQLite and PostgreSQL implementations (`sql/`): the stored state of one scenario (`scenario/`), the data store of a deployment (`data/`), and the coordination store of the work queues, the served models and the control lease (`coordination/`). |
-| `artifact` | Foundation | The snapshot chain of each scenario: immutable snapshots, heads that move by compare-and-swap, the repository backends with Git LFS built in, and the components that a recipe declares. |
-| `execution` | Foundation | Job scheduling, the ownership of local processes, and their cleanup. `executor/` starts the workers of the training and inference components and calls them. `sandbox/` runs harnesses and Harbor trials in isolation and transfers their files. |
-| `observability` | Foundation | The experiment-tracking contract and its W&B provider, record tracing with OpenTelemetry, and process-local measurements of operations. |
-| `tinker` | Foundation | The pieces of the Tinker SDK that the Tinker training component and the Tinker serving runtime share: sessions, sampling and the artifact manifest. |
+```text
+reef/
+  Entry                  how a command or an HTTP request reaches Reef
+    deploy/              reef serve: the configuration of a deployment, and its processes
+      routing/           the commands of a routed deployment
+    api/                 the HTTP process of each service: app assembly, auth, streaming, pages
+      routes/            the aiohttp routes
+  Control                the loaded scenarios, their commits and their workers
+    control/             the dispatcher of the loaded scenarios: record intake, training status
+      scenario/          the state, commit order and recovery of one scenario
+      workers/           the background workers of the dispatcher
+      operations/        the operations that a client asks for, without HTTP
+  Domain                 one package for each capability of learning, serving and agents
+    recipe/              the recipe contract that a method implements, and its loading
+      dataset/           built-in recipe: Slime trains on a prompt dataset
+      generated_tasks/   built-in recipe: train on the tasks that a task generator makes
+      sft/               built-in recipe: supervised fine-tuning on target responses
+    samples/             the record-to-sample stage: which records train, and their samples
+      service/           the samples service
+      generator/         the generator service: writes Harbor tasks, checks and plays them
+    train/               the training pipeline, the job loop and the training components
+      sample2job/        the sample-to-job stage: the data of the next training job
+      slime_backend/     Slime as a training component
+      tinker_backend/    Tinker as a training component: remote LoRA training
+      harness_backend/   harness evolution: evolves one harness tree
+      types/             the commit and publication values of a job
+    evaluation/          candidate evaluation, and the rules that decide what serves
+      harness/           evaluates harness candidates and keeps their scores
+    inference/           inference contracts, and the serving of published weights on engines
+      sglang/            the SGLang engines
+      vllm/              the vLLM engines
+      remote/            engines on another host, controlled over HTTP
+    routing/             the Semantic Router integration: manifest, preview and managed router
+    harness/             a harness as a file tree, rendered for one agent, run and read back
+      tree/              the tree, its checks and its rendering
+      adapters/          one mapping for each agent: what Reef evolves, and how the agent runs
+      runs/              one run of a harness, its model binding and its trajectory
+      harbor/            an agent that plays Harbor tasks
+      runners/           reef-native, the harness program that Reef ships
+  Foundation             the shared mechanisms, which know no domain
+    core/                shared value types, wire contracts, config parsing, root errors
+      reports/           the typed report contracts
+      tasks/             Harbor task values and split manifests
+    storage/             the storage contracts of a deployment
+      scenario/          the stored state of one scenario
+      data/              the data store: the data items of every owner
+      coordination/      the work queues, the served models and the control lease
+      sql/               the SQLite and PostgreSQL implementations of the stores
+    artifact/            the snapshot chain: snapshots, repository backends, components
+    execution/           job scheduling, local processes and their cleanup
+      executor/          starts the workers of the training and inference components
+      sandbox/           runs harnesses and Harbor trials in isolation
+    observability/       experiment tracking (W&B), record tracing (OpenTelemetry), metrics
+    tinker/              the Tinker SDK pieces that Tinker training and Tinker serving share
+```
 
 Outside the packages:
 
@@ -59,11 +89,12 @@ Outside the packages:
 Change the code and this map in one pull request. When a change adds, removes, renames or moves a package or a
 subpackage, or changes what a package owns:
 
-1. Update the package's row in the table above, and the docstring of its `__init__.py`.
-2. Draw the diagram again: `.venv/bin/python .github/scripts/check_codebase_structure.py --write`.
-3. Run `pytest tests/contributing/test_codebase_structure.py`. It fails when a package or a subpackage has no row,
+1. Update the package's line in the tree above, and the docstring of its `__init__.py`.
+2. Align the tree and draw the diagram again:
+   `.venv/bin/python .github/scripts/check_codebase_structure.py --write`.
+3. Run `pytest tests/contributing/test_codebase_structure.py`. It fails when a package or a subpackage has no line,
    when a module imports from a higher layer, and when the diagram is stale.
 
-To move a package to another layer, change its layer in the table, and move the imports that the new layer does not
+To move a package to another layer, move its line in the tree, and move the imports that the new layer does not
 allow. To add a recipe, a backend, a runtime or an adapter, see
 [Extending Reef](https://reefinfra.ai/docs/contributing/codebase-structure/#extending-reef).

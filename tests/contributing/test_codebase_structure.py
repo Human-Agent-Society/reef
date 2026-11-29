@@ -18,19 +18,18 @@ def structure(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 PAGE = """# The reef package
 
-## Layers
-
-- **Entry**: how a request reaches Reef.
-- **Control**: the loaded scenarios.
-- **Domain**: the capabilities.
-- **Foundation**: the shared mechanisms.
-
 ## Packages
 
-| Package | Layer | Responsibility |
-| --- | --- | --- |
-| `api` | Entry | The HTTP process. `routes/` holds the routes. |
-| `core` | Foundation | Shared values. |
+```text
+reef/
+  Entry         how a request reaches Reef
+    api/        the HTTP process
+      routes/   the routes
+  Control       the loaded scenarios
+  Domain        the capabilities
+  Foundation    the shared mechanisms
+    core/       shared values
+```
 
 ## Change the structure
 """
@@ -76,9 +75,9 @@ def test_each_disagreement_with_the_code_is_reported(structure: ModuleType, repo
     errors = structure.check(repository)
 
     assert errors == [
-        f"reef/execution/ has no row in the package table of {structure.PAGE}",
-        f"the row of api in {structure.PAGE} does not name its subpackage ``pages/``",
-        f"the row of api in {structure.PAGE} names ``routes/``, which is not a subpackage of it",
+        f"reef/execution/ has no line in the tree of {structure.PAGE}",
+        f"the tree of {structure.PAGE} has no line for reef/api/pages/",
+        f"the tree of {structure.PAGE} names reef/api/routes/, which is not a subpackage",
         "reef/api/pages/__init__.py has no docstring: give the package's responsibility and contract",
         "reef/core/facade.py imports reef.Scenario: import the owning module, not the reef facade or the CLI",
         "reef/core/facade.py imports recipes.sao: reef never imports a method or an example",
@@ -87,36 +86,34 @@ def test_each_disagreement_with_the_code_is_reported(structure: ModuleType, repo
 
 
 @pytest.mark.unit
-def test_a_diagram_that_is_not_the_drawing_of_the_table_is_reported(structure: ModuleType, repository: Path) -> None:
-    write(repository / structure.PAGE, PAGE.replace("`routes/` holds the routes.", "`routes/` holds routes."))
-    assert structure.check(repository) == []
+def test_a_tree_out_of_line_and_a_stale_diagram_are_reported(structure: ModuleType, repository: Path) -> None:
+    write(repository / structure.PAGE, PAGE.replace("api/        the HTTP", "api/  the HTTP"))
+    misaligned = structure.check(repository)
+    write(repository / structure.PAGE, PAGE.replace("the HTTP process", "the HTTP process of each service"))
+    reworded = structure.check(repository)
+    moved = PAGE.replace(
+        "  Foundation    the shared mechanisms\n    core/       shared values\n",
+        "  Foundation    the shared mechanisms\n",
+    )
+    write(
+        repository / structure.PAGE,
+        moved.replace(
+            "  Domain        the capabilities\n", "  Domain        the capabilities\n    core/       shared values\n"
+        ),
+    )
+    stale = structure.check(repository)
 
-    write(repository / structure.PAGE, PAGE.replace("`core` | Foundation", "`core` | Domain"))
-
-    assert structure.check(repository) == [
-        f"{diagram} is not the drawing of the package table; run: {structure.COMMAND}"
+    assert misaligned == [f"the tree of {structure.PAGE} is not aligned; run: {structure.COMMAND}"]
+    assert reworded == []
+    assert stale == [
+        f"{diagram} is not the drawing of the tree of {structure.PAGE}; run: {structure.COMMAND}"
         for diagram in structure.DIAGRAMS.values()
     ]
 
 
 @pytest.mark.unit
-def test_an_unknown_layer_and_rows_out_of_layer_order_are_reported(structure: ModuleType, repository: Path) -> None:
-    write(repository / structure.PAGE, PAGE.replace("`api` | Entry", "`api` | Service"))
-    unknown = structure.check(repository)
-    write(
-        repository / structure.PAGE,
-        PAGE.replace("`api` | Entry", "`api` | Foundation").replace("`core` | Foundation", "`core` | Entry"),
-    )
-    reversed_rows = structure.check(repository)
-
-    assert f"{structure.PAGE}: the layer of api is 'Service', not one of Entry, Control, Domain, Foundation" in unknown
-    assert (
-        f"{structure.PAGE}: the rows of the package table must go from the top layer to the bottom one"
-        in reversed_rows
-    )
-
-
-@pytest.mark.unit
-def test_a_page_without_the_layer_list_is_refused(structure: ModuleType) -> None:
-    with pytest.raises(structure.PageFormatError, match="must list Entry, Control, Domain, Foundation"):
-        structure.read_structure(PAGE.replace("- **Control**: the loaded scenarios.\n", ""))
+def test_a_tree_with_a_missing_layer_or_a_bad_indent_is_refused(structure: ModuleType) -> None:
+    with pytest.raises(structure.PageFormatError, match="must have the layers Entry, Control, Domain, Foundation"):
+        structure.read_structure(PAGE.replace("  Control       the loaded scenarios\n", ""))
+    with pytest.raises(structure.PageFormatError, match="a package 4 and a subpackage 6"):
+        structure.read_structure(PAGE.replace("    api/ ", "     api/"))

@@ -1,16 +1,17 @@
 """Check the map of the code, ``reef/README.md``, against the packages of ``reef/``, and draw its layer diagram.
 
-The table of ``reef/README.md`` gives each package under ``reef/`` its layer and its responsibility, and names each
-direct subpackage of the package as ``name/``. The check fails when:
+The section "Packages" of ``reef/README.md`` holds a tree in a ``text`` block: each layer, each package under
+``reef/`` in its layer, and each direct subpackage under its package, with one line of text for each. The check fails
+when:
 
-- a package has no row, or a row names no package;
-- a row names a subpackage that does not exist, or leaves out one that does;
+- a package or a direct subpackage has no line, or a line names one that does not exist;
 - a module imports a package of a higher layer, the ``reef`` facade, the CLI, ``recipes`` or ``tutorials``, at any
   scope;
 - an ``__init__.py`` under ``reef/`` has no docstring;
-- the layer diagram is not the drawing of the table.
+- the tree is not aligned, or the layer diagram is not the drawing of the tree.
 
-Run ``.venv/bin/python .github/scripts/check_codebase_structure.py --write`` to draw the diagram again.
+Run ``.venv/bin/python .github/scripts/check_codebase_structure.py --write`` to align the tree and draw the diagram
+again.
 """
 
 from __future__ import annotations
@@ -34,84 +35,113 @@ COMMAND = ".venv/bin/python .github/scripts/check_codebase_structure.py --write"
 # Top to bottom. A package imports from its own layer and from the layers below it.
 LAYERS = ("Entry", "Control", "Domain", "Foundation")
 
-LAYER_CAPTION = re.compile(r"^- \*\*(?P<layer>[A-Z][a-z]+)\*\*: (?P<caption>.+)$")
-PACKAGE_CELL = re.compile(r"^`(?P<name>[a-z][a-z0-9_]*)`$")
-SUBPACKAGE_NAME = re.compile(r"`(?P<name>[a-z][a-z0-9_]*)/`")
+TREE_LINE = re.compile(r"^(?P<indent> *)(?P<name>\S+) {2,}(?P<text>\S.*)$")
+PACKAGE_NAME = re.compile(r"^(?P<name>[a-z][a-z0-9_]*)/$")
+# The indent of a layer, a package and a subpackage in the tree.
+LAYER_INDENT, PACKAGE_INDENT, SUBPACKAGE_INDENT = 2, 4, 6
 
 
 @dataclass(frozen=True)
-class PackageRow:
-    """One row of the package table: a package directly under ``reef/``, its layer and its subpackages.
-
-    ``layer`` is one of ``LAYERS``. ``subpackages`` holds the ``name/`` literals of the responsibility cell, in their
-    order on the page and without repeats.
-    """
+class Entry:
+    """One line of the tree below a layer: a package or a subpackage, by its directory name, and its text."""
 
     name: str
-    layer: str
-    subpackages: tuple[str, ...]
+    text: str
+
+
+@dataclass(frozen=True)
+class Package:
+    """A package directly under ``reef/``: its line, and the lines of its direct subpackages in their tree order."""
+
+    entry: Entry
+    subpackages: tuple[Entry, ...]
+
+
+@dataclass(frozen=True)
+class Layer:
+    """A layer of the tree: its name, its caption and its packages, in their tree order."""
+
+    name: str
+    caption: str
+    packages: tuple[Package, ...]
 
 
 @dataclass(frozen=True)
 class Structure:
-    """What the page states: the caption of each layer, in the order of ``LAYERS``, and the rows of the table."""
+    """The layers of the tree, from the top layer to the bottom one."""
 
-    captions: tuple[str, ...]
-    rows: tuple[PackageRow, ...]
+    layers: tuple[Layer, ...]
 
 
 class PageFormatError(ValueError):
-    """The page does not have the layer list or the package table in the form that this check reads."""
+    """The page has no tree in the form that this check reads."""
 
 
-def section_lines(text: str, title: str) -> list[str]:
-    """The lines of the section ``## title`` of a Markdown page, without its title, up to the next section."""
+def tree_block(text: str) -> tuple[int, int]:
+    """The line numbers of the first line inside the ``text`` block of the section "Packages", and of its fence."""
     lines = text.splitlines()
     try:
-        start = lines.index(f"## {title}") + 1
+        section = lines.index("## Packages")
+        start = lines.index("```text", section) + 1
+        end = lines.index("```", start)
     except ValueError:
-        raise PageFormatError(f"{PAGE} has no section {title!r}") from None
-    end = next((index for index in range(start, len(lines)) if lines[index].startswith("## ")), len(lines))
-    return lines[start:end]
-
-
-def table_rows(lines: list[str]) -> list[list[str]]:
-    """The cells of the first Markdown table in *lines*, without its delimiter row."""
-    rows = []
-    for line in lines:
-        if line.startswith("|"):
-            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-            if not all(re.fullmatch(r":?-+:?", cell) for cell in cells):
-                rows.append(cells)
-        elif rows:
-            break
-    if not rows:
-        raise PageFormatError(f"{PAGE} has no table in the section 'Packages'")
-    return rows
+        raise PageFormatError(f"{PAGE}: the section 'Packages' must hold the tree in a ```text block") from None
+    return start, end
 
 
 def read_structure(text: str) -> Structure:
-    """The layer captions and the package rows of the page *text*."""
-    captions = {}
-    for line in section_lines(text, "Layers"):
-        match = LAYER_CAPTION.match(line)
-        if match:
-            captions[match["layer"]] = match["caption"]
-    if tuple(captions) != LAYERS:
-        raise PageFormatError(
-            f"{PAGE}: the section 'Layers' must list {', '.join(LAYERS)} in this order, as '- **Layer**: ...'"
+    """The tree of the page *text*."""
+    start, end = tree_block(text)
+    lines = text.splitlines()[start:end]
+    if not lines or lines[0] != "reef/":
+        raise PageFormatError(f"{PAGE}: the tree must start with the line 'reef/'")
+    layers: list[tuple[str, str, list[tuple[Entry, list[Entry]]]]] = []
+    for line in lines[1:]:
+        match = TREE_LINE.match(line)
+        if match is None:
+            raise PageFormatError(f"{PAGE}: a line of the tree must be a name, two spaces or more, and text: {line!r}")
+        indent, name, line_text = len(match["indent"]), match["name"], match["text"]
+        if indent == LAYER_INDENT:
+            layers.append((name, line_text, []))
+            continue
+        directory = PACKAGE_NAME.match(name)
+        if directory is None:
+            raise PageFormatError(f"{PAGE}: a package of the tree is a directory name with a '/': {line!r}")
+        if indent == PACKAGE_INDENT and layers:
+            layers[-1][2].append((Entry(directory["name"], line_text), []))
+        elif indent == SUBPACKAGE_INDENT and layers and layers[-1][2]:
+            layers[-1][2][-1][1].append(Entry(directory["name"], line_text))
+        else:
+            raise PageFormatError(f"{PAGE}: a layer has 2 spaces of indent, a package 4 and a subpackage 6: {line!r}")
+    if tuple(name for name, _, _ in layers) != LAYERS:
+        raise PageFormatError(f"{PAGE}: the tree must have the layers {', '.join(LAYERS)}, in this order")
+    return Structure(
+        tuple(
+            Layer(name, caption, tuple(Package(entry, tuple(subpackages)) for entry, subpackages in packages))
+            for name, caption, packages in layers
         )
-    table = table_rows(section_lines(text, "Packages"))
-    if not table or table[0] != ["Package", "Layer", "Responsibility"]:
-        raise PageFormatError(f"{PAGE}: the package table must have the header Package, Layer, Responsibility")
-    rows = []
-    for cells in table[1:]:
-        match = PACKAGE_CELL.match(cells[0])
-        if len(cells) != 3 or match is None:
-            raise PageFormatError(f"{PAGE}: a row must be `package`, its layer and its responsibility: {cells}")
-        subpackages = tuple(dict.fromkeys(name["name"] for name in SUBPACKAGE_NAME.finditer(cells[2])))
-        rows.append(PackageRow(match["name"], cells[1], subpackages))
-    return Structure(tuple(captions.values()), tuple(rows))
+    )
+
+
+def tree_text(structure: Structure) -> str:
+    """The aligned tree of *structure*: the text of every line starts in one column."""
+    lines = []
+    for layer in structure.layers:
+        lines.append((LAYER_INDENT, layer.name, layer.caption))
+        for package in layer.packages:
+            lines.append((PACKAGE_INDENT, f"{package.entry.name}/", package.entry.text))
+            lines.extend((SUBPACKAGE_INDENT, f"{entry.name}/", entry.text) for entry in package.subpackages)
+    column = max(indent + len(name) for indent, name, _ in lines) + 3
+    return "\n".join(
+        ["reef/"] + [f"{' ' * indent}{name}".ljust(column) + line_text for indent, name, line_text in lines]
+    )
+
+
+def aligned_page(text: str) -> str:
+    """The page *text* with its tree aligned."""
+    start, end = tree_block(text)
+    lines = text.splitlines(keepends=True)
+    return "".join(lines[:start]) + tree_text(read_structure(text)) + "\n" + "".join(lines[end:])
 
 
 def imported_modules(tree: ast.AST, package: str) -> list[str]:
@@ -133,40 +163,36 @@ def imported_modules(tree: ast.AST, package: str) -> list[str]:
 
 def check(root: Path) -> list[str]:
     """Every disagreement between the page at *root*, its diagrams and the packages under ``root / 'reef'``."""
+    text = (root / PAGE).read_text(encoding="utf-8")
     try:
-        structure = read_structure((root / PAGE).read_text(encoding="utf-8"))
+        structure = read_structure(text)
     except PageFormatError as error:
         return [str(error)]
     source = root / "reef"
     packages = {path.parent.name for path in source.glob("*/__init__.py")}
-    rows = {row.name: row for row in structure.rows}
-    errors = [f"reef/{name}/ has no row in the package table of {PAGE}" for name in sorted(packages - set(rows))]
+    listed = [package for layer in structure.layers for package in layer.packages]
+    names = {package.entry.name for package in listed}
+    errors = [f"reef/{name}/ has no line in the tree of {PAGE}" for name in sorted(packages - names)]
     errors.extend(
-        f"{PAGE} has a row for reef/{name}/, which is not a package" for name in sorted(set(rows) - packages)
+        f"the tree of {PAGE} names reef/{name}/, which is not a package" for name in sorted(names - packages)
     )
-    if len(rows) != len(structure.rows):
-        errors.append(f"{PAGE} has two rows for one package")
-    errors.extend(
-        f"{PAGE}: the layer of {row.name} is {row.layer!r}, not one of {', '.join(LAYERS)}"
-        for row in structure.rows
-        if row.layer not in LAYERS
-    )
-    layer_order = [LAYERS.index(row.layer) if row.layer in LAYERS else -1 for row in structure.rows]
-    if layer_order != sorted(layer_order):
-        errors.append(f"{PAGE}: the rows of the package table must go from the top layer to the bottom one")
-    for row in structure.rows:
-        if row.name not in packages:
+    if len(names) != len(listed):
+        errors.append(f"the tree of {PAGE} names one package twice")
+    for package in listed:
+        if package.entry.name not in packages:
             continue
-        actual = {path.parent.name for path in (source / row.name).glob("*/__init__.py")}
+        actual = {path.parent.name for path in (source / package.entry.name).glob("*/__init__.py")}
+        named = {entry.name for entry in package.subpackages}
         errors.extend(
-            f"the row of {row.name} in {PAGE} does not name its subpackage ``{name}/``"
-            for name in sorted(actual - set(row.subpackages))
+            f"the tree of {PAGE} has no line for reef/{package.entry.name}/{name}/" for name in sorted(actual - named)
         )
         errors.extend(
-            f"the row of {row.name} in {PAGE} names ``{name}/``, which is not a subpackage of it"
-            for name in sorted(set(row.subpackages) - actual)
+            f"the tree of {PAGE} names reef/{package.entry.name}/{name}/, which is not a subpackage"
+            for name in sorted(named - actual)
         )
-    layer_of = {row.name: LAYERS.index(row.layer) for row in structure.rows if row.layer in LAYERS}
+    layer_of = {
+        package.entry.name: index for index, layer in enumerate(structure.layers) for package in layer.packages
+    }
     for path in sorted(source.rglob("*.py")):
         relative = path.relative_to(root)
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -189,105 +215,112 @@ def check(root: Path) -> list[str]:
                     f"{relative} imports {target}: {owner} ({LAYERS[layer_of[owner]]}) imports from "
                     f"{imported} ({LAYERS[layer_of[imported]]}), a higher layer"
                 )
+    if aligned_page(text) != text:
+        errors.append(f"the tree of {PAGE} is not aligned; run: {COMMAND}")
     for theme, diagram in DIAGRAMS.items():
         path = root / diagram
         if not path.exists() or path.read_text(encoding="utf-8") != render(structure, theme):
-            errors.append(f"{diagram} is not the drawing of the package table; run: {COMMAND}")
+            errors.append(f"{diagram} is not the drawing of the tree of {PAGE}; run: {COMMAND}")
     return errors
 
 
 THEMES = {
     "light": {
         "page": "#ffffff",
-        "ink": "#1c1917",
-        "muted": "#6b645d",
-        "line": "#d6d3d1",
-        "box": "#f5f5f4",
-        "arrow": "#78716c",
-        "layers": ("#2f62c4", "#0d6b62", "#8f3168", "#6a4fb0"),
+        "ink": "#1f2328",
+        "muted": "#59636e",
+        "line": "#d1d9e0",
+        "box": "#f6f8fa",
+        "arrow": "#818b98",
+        "layers": ("#0969da", "#1a7f37", "#8250df", "#9a6700"),
     },
     "dark": {
-        "page": "#1c1a17",
-        "ink": "#f5f3f0",
-        "muted": "#aaa29a",
-        "line": "#45403a",
-        "box": "#2a2723",
-        "arrow": "#9c958e",
-        "layers": ("#86a8f0", "#4fc0b2", "#e07fb6", "#b3a1f2"),
+        "page": "#0d1117",
+        "ink": "#f0f6fc",
+        "muted": "#9198a1",
+        "line": "#3d444d",
+        "box": "#151b23",
+        "arrow": "#9198a1",
+        "layers": ("#4493f8", "#3fb950", "#ab7df8", "#d29922"),
     },
 }
-SANS = "'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
-MONO = "'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace"
-NAME_SIZE, PART_SIZE = 14, 12
-# A monospace glyph is 0.6 em wide in the fonts above; the boxes are sized from it.
-MONO_WIDTH = 0.6
-MARGIN, BAND_PADDING, BOX_GAP, HEADER, LINE, GAP = 20, 16, 12, 34, 17, 34
+# One family for all text: the system interface font, as GitHub uses.
+FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif"
+NAME_SIZE, PART_SIZE, CAPTION_SIZE = 14, 13, 13
+# An upper bound of the mean glyph width of these fonts in lowercase names with '_' and '/', in em.
+GLYPH_WIDTH = 0.62
+MARGIN, BAND_PADDING, BOX_GAP, HEADER, LINE, GAP = 20, 16, 12, 36, 18, 34
 BOXES_PER_ROW = 4
 
 
 def render(structure: Structure, theme: str) -> str:
     """The SVG of the layer diagram of *structure*: one band for each layer, one box for each package."""
     colors = THEMES[theme]
-    by_layer = [[row for row in structure.rows if row.layer == layer] for layer in LAYERS]
+    packages = [package for layer in structure.layers for package in layer.packages]
     box_width = round(
         max(
-            max(len(row.name) * NAME_SIZE, max((len(f"{name}/") * PART_SIZE for name in row.subpackages), default=0))
-            * MONO_WIDTH
-            for row in structure.rows
+            max(
+                len(package.entry.name) * NAME_SIZE,
+                max((len(f"{entry.name}/") * PART_SIZE for entry in package.subpackages), default=0),
+            )
+            * GLYPH_WIDTH
+            for package in packages
         )
         + 28
     )
     # At most BOXES_PER_ROW boxes side by side, so that the diagram stays legible at the width of a page.
-    most = min(BOXES_PER_ROW, max(len(rows) for rows in by_layer))
+    most = min(BOXES_PER_ROW, max(len(layer.packages) for layer in structure.layers))
     band_width = most * box_width + (most - 1) * BOX_GAP + 2 * BAND_PADDING
     width = band_width + 2 * MARGIN
     parts = []
     top = MARGIN
-    for index, (layer, caption, rows) in enumerate(zip(LAYERS, structure.captions, by_layer, strict=True)):
+    for index, layer in enumerate(structure.layers):
         color = colors["layers"][index]
-        lines = [rows[start : start + BOXES_PER_ROW] for start in range(0, len(rows), BOXES_PER_ROW)]
-        heights = [
-            30 + (count := max((len(row.subpackages) for row in line), default=0)) * LINE + (8 if count else 0)
-            for line in lines
+        rows = [
+            layer.packages[start : start + BOXES_PER_ROW] for start in range(0, len(layer.packages), BOXES_PER_ROW)
         ]
-        band_height = HEADER + sum(heights) + (len(lines) - 1) * BOX_GAP + BAND_PADDING
+        heights = [
+            32 + (count := max((len(package.subpackages) for package in row), default=0)) * LINE + (6 if count else 0)
+            for row in rows
+        ]
+        band_height = HEADER + sum(heights) + (len(rows) - 1) * BOX_GAP + BAND_PADDING
         parts.append(
-            f'<rect x="{MARGIN}" y="{top}" width="{band_width}" height="{band_height}" rx="10" '
+            f'<rect x="{MARGIN}" y="{top}" width="{band_width}" height="{band_height}" rx="8" '
             f'fill="none" stroke="{color}" stroke-width="1.5"/>'
         )
         parts.append(
-            f'<text x="{MARGIN + BAND_PADDING}" y="{top + 23}" font-family="{SANS}" font-size="13">'
-            f'<tspan font-size="15" font-weight="600" fill="{color}">{escape(layer)}</tspan>'
-            f'<tspan dx="10" fill="{colors["muted"]}">{escape(caption)}</tspan></text>'
+            f'<text x="{MARGIN + BAND_PADDING}" y="{top + 24}" font-size="{CAPTION_SIZE}">'
+            f'<tspan font-size="15" font-weight="600" fill="{color}">{escape(layer.name)}</tspan>'
+            f'<tspan dx="10" fill="{colors["muted"]}">{escape(layer.caption)}</tspan></text>'
         )
         y = top + HEADER
-        for line, box_height in zip(lines, heights, strict=True):
-            left = MARGIN + (band_width - (len(line) * box_width + (len(line) - 1) * BOX_GAP)) // 2
-            for position, row in enumerate(line):
+        for row, box_height in zip(rows, heights, strict=True):
+            left = MARGIN + (band_width - (len(row) * box_width + (len(row) - 1) * BOX_GAP)) // 2
+            for position, package in enumerate(row):
                 x = left + position * (box_width + BOX_GAP)
                 parts.append(
                     f'<rect x="{x}" y="{y}" width="{box_width}" height="{box_height}" rx="6" '
                     f'fill="{colors["box"]}" stroke="{colors["line"]}"/>'
                 )
                 parts.append(
-                    f'<text x="{x + 12}" y="{y + 21}" font-family="{MONO}" font-size="{NAME_SIZE}" '
-                    f'font-weight="600" fill="{colors["ink"]}">{escape(row.name)}</text>'
+                    f'<text x="{x + 14}" y="{y + 22}" font-size="{NAME_SIZE}" font-weight="600" '
+                    f'fill="{colors["ink"]}">{escape(package.entry.name)}</text>'
                 )
                 parts.extend(
-                    f'<text x="{x + 12}" y="{y + 42 + number * LINE}" font-family="{MONO}" font-size="{PART_SIZE}" '
-                    f'fill="{colors["muted"]}">{escape(name)}/</text>'
-                    for number, name in enumerate(row.subpackages)
+                    f'<text x="{x + 14}" y="{y + 44 + number * LINE}" font-size="{PART_SIZE}" '
+                    f'fill="{colors["muted"]}">{escape(entry.name)}/</text>'
+                    for number, entry in enumerate(package.subpackages)
                 )
             y += box_height + BOX_GAP
         top += band_height
-        if index < len(LAYERS) - 1:
+        if index < len(structure.layers) - 1:
             middle = MARGIN + band_width // 2
             parts.append(
                 f'<path d="M{middle} {top + 6} V{top + GAP - 8} M{middle - 5} {top + GAP - 13} L{middle} {top + GAP - 7} '
                 f'L{middle + 5} {top + GAP - 13}" fill="none" stroke="{colors["arrow"]}" stroke-width="1.5"/>'
             )
             parts.append(
-                f'<text x="{middle + 12}" y="{top + GAP // 2 + 4}" font-family="{SANS}" font-size="12" '
+                f'<text x="{middle + 12}" y="{top + GAP // 2 + 4}" font-size="12" '
                 f'fill="{colors["arrow"]}">imports</text>'
             )
             top += GAP
@@ -295,9 +328,9 @@ def render(structure: Structure, theme: str) -> str:
     title = "The packages of reef/ in four layers. A package imports from its own layer and the layers below."
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
-        f'role="img" aria-label="{escape(title)}">\n'
+        f'font-family="{FONT}" role="img" aria-label="{escape(title)}">\n'
         f"<title>{escape(title)}</title>\n"
-        f'<rect width="{width}" height="{height}" rx="12" fill="{colors["page"]}"/>\n'
+        f'<rect width="{width}" height="{height}" rx="10" fill="{colors["page"]}"/>\n'
         + "\n".join(parts)
         + "\n</svg>\n"
     )
@@ -305,13 +338,16 @@ def render(structure: Structure, theme: str) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--write", action="store_true", help="draw the layer diagram again from the package table")
+    parser.add_argument("--write", action="store_true", help="align the tree and draw the layer diagram again")
     if parser.parse_args().write:
+        page = REPO_ROOT / PAGE
         try:
-            structure = read_structure((REPO_ROOT / PAGE).read_text(encoding="utf-8"))
+            text = aligned_page(page.read_text(encoding="utf-8"))
         except PageFormatError as error:
             print(error, file=sys.stderr)
             return 1
+        page.write_text(text, encoding="utf-8")
+        structure = read_structure(text)
         for theme, diagram in DIAGRAMS.items():
             (REPO_ROOT / diagram).write_text(render(structure, theme), encoding="utf-8")
     errors = check(REPO_ROOT)
