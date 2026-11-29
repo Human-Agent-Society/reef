@@ -39,6 +39,7 @@ from reef.api.page_layout import document, escape, requires_table, stamp, status
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import (
     STATE_WORDS,
+    RequestView,
     file_scenario,
     files_trainer,
     request_state,
@@ -221,22 +222,19 @@ def activity_html(progress: JobProgress, now: float) -> str:
     return '<ol class="activity" aria-label="Method activity, newest first">' + "".join(items) + "</ol>" + more
 
 
-def request_html(record: Mapping[str, object]) -> str:
-    payload = record.get("payload")
-    payload = payload if isinstance(payload, Mapping) else {}
+def request_html(view: RequestView) -> str:
+    request = view.request
     parts = [
-        f'<p class="text">{escape(payload.get("text"))}</p>',
+        f'<p class="text">{escape(request.text)}</p>',
         '<details class="request-meta"><summary>Session and request details</summary><dl class="metadata">',
-        f'<div><dt>Session</dt><dd class="id">{escape(payload.get("session") or "Not provided")}</dd></div>',
-        f'<div><dt>Base artifact</dt><dd class="id">{escape(payload.get("artifact_id") or "Not provided")}</dd></div>',
-        f'<div class="record-id"><dt>Request ID</dt><dd class="id">{escape(record["agent_record_id"])}</dd></div>',
+        f'<div><dt>Session</dt><dd class="id">{escape(request.session or "Not provided")}</dd></div>',
+        f'<div><dt>Base artifact</dt><dd class="id">{escape(request.artifact_id or "Not provided")}</dd></div>',
+        f'<div class="record-id"><dt>Request ID</dt><dd class="id">{escape(request.id)}</dd></div>',
     ]
-    filed = record.get("created_at")
-    if isinstance(filed, (int, float)):
-        parts.append(f'<div class="record-id"><dt>Submitted</dt><dd>{stamp(filed)}</dd></div>')
+    if view.created_at is not None:
+        parts.append(f'<div class="record-id"><dt>Submitted</dt><dd>{stamp(view.created_at)}</dd></div>')
     parts.append("</dl></details>")
-    requires = payload.get("requires")
-    items = [item for item in requires if isinstance(item, Mapping)] if isinstance(requires, Sequence) else []
+    items = list(request.requires)
     if items:
         parts.append(
             f'<details class="requirements"><summary>Needs from your machine ({len(items)})</summary>'
@@ -246,13 +244,13 @@ def request_html(record: Mapping[str, object]) -> str:
     return "\n".join(parts)
 
 
-def progress_html(record: Mapping[str, object], state: str, progress: JobProgress | None, now: float) -> str:
+def progress_html(view: RequestView, state: str, progress: JobProgress | None, now: float) -> str:
     summary = (
         f'<div class="outcome-summary"><div class="status">{status_span(state)}</div>'
         f"<p>{escape(STATE_WORDS.get(state, state))}</p></div>"
     )
     lines = []
-    if progress is not None and progress.request_id == record["agent_record_id"]:
+    if progress is not None and progress.request_id == view.request.id:
         lines.append(
             f"<div><dt>Step time</dt><dd>{escape(elapsed(now - progress.started_at))} into the step</dd></div>"
         )
@@ -260,9 +258,8 @@ def progress_html(record: Mapping[str, object], state: str, progress: JobProgres
             lines.append(f"<div><dt>Evaluation runs</dt><dd>{progress.runs_total} in the evaluation</dd></div>")
         lines.append(f'<div><dt>Step record</dt><dd class="id">{escape(progress.job_record)}</dd></div>')
     else:
-        filed = record.get("created_at")
-        if isinstance(filed, (int, float)):
-            lines.append(f"<div><dt>Waiting</dt><dd>{escape(elapsed(now - filed))}</dd></div>")
+        if view.created_at is not None:
+            lines.append(f"<div><dt>Waiting</dt><dd>{escape(elapsed(now - view.created_at))}</dd></div>")
     return (
         summary + '<dl class="fact-list">' + "".join(lines) + "</dl>\n"
         f'<p class="live-note"><span class="live-dot" aria-hidden="true"></span>'
@@ -362,7 +359,7 @@ def notes_html(metrics: Mapping[str, object]) -> str:
 
 
 def build_request_page(
-    record: Mapping[str, object],
+    view: RequestView,
     rows: Sequence[Mapping[str, object]],
     *,
     scenario: str,
@@ -371,24 +368,22 @@ def build_request_page(
     link_query: Mapping[str, str] | None = None,
     now: float | None = None,
 ) -> str:
-    """The page for the request stored as ``record``, against the catalog ``rows`` oldest first.
+    """The page for the request ``view``, against the catalog ``rows`` oldest first.
 
-    ``record`` is the agent record as ``Dispatcher.read_record`` answers it
-    (``agent_record_id``, ``created_at`` and the
-    ``POST /reef/train`` payload). ``progress`` is the training backend's
+    ``view`` is the filed request (``request_view``). ``progress`` is the training backend's
     running step, counted only when it names this request; ``consumed`` says
     whether the trainer's reserved job data carries the request. ``scenario``
     names the scenario the next action's calls address. ``link_query`` is
     carried to the version page link. ``now`` is the clock the elapsed times
     are read against.
     """
-    record_id = str(record["agent_record_id"])
+    record_id = view.request.id
     now = time.time() if now is None else now
     step = settled_step(rows, record_id)
-    state = result_of(rows[step]) if step is not None else request_state(record, progress, consumed)
+    state = result_of(rows[step]) if step is not None else request_state(view, progress, consumed)
     head = "" if step is not None else f'<meta http-equiv="refresh" content="{REFRESH_SECONDS}">\n'
     if step is None:
-        body = f'<section class="card outcome-card">\n<h2>Progress</h2>\n{progress_html(record, state, progress, now)}</section>\n'
+        body = f'<section class="card outcome-card">\n<h2>Progress</h2>\n{progress_html(view, state, progress, now)}</section>\n'
         if progress is not None and progress.request_id == record_id:
             body += (
                 f'<section class="card activity-card">\n<h2>Activity</h2>\n{activity_html(progress, now)}</section>\n'
@@ -441,7 +436,7 @@ def build_request_page(
         body=(
             '<ol class="journey" aria-label="Request progress">' + "".join(journey) + "</ol>\n"
             '<div class="layout"><section class="card request-card">\n'
-            f"<h2>Request</h2>\n{request_html(record)}</section>\n"
+            f"<h2>Request</h2>\n{request_html(view)}</section>\n"
             f"{body}</div>"
         ),
     )
@@ -465,12 +460,12 @@ def harness_request_page(
     scenario = file_scenario(dispatcher, scenario_name)
     # The step a request settled as counts the catalog rows, the ones the snapshot page opens.
     rows = list(reversed(scenario.harness_rows()))
-    record = request_view(scenario, record_id, rows)
+    view = request_view(scenario, record_id, rows)
     progress = step_progress(scenario)
     reserved = files_trainer(scenario).pending_job_data
     consumed = reserved is not None and reserved.request is not None and reserved.request.id == record_id
     return build_request_page(
-        record, rows, scenario=scenario.name, progress=progress, consumed=consumed, link_query=link_query
+        view, rows, scenario=scenario.name, progress=progress, consumed=consumed, link_query=link_query
     )
 
 

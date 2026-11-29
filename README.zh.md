@@ -276,6 +276,7 @@ recipe 链接到其指南，每个已测 benchmark 链接到其结果页，[Reci
 - [快速上手](https://reefinfra.ai/docs/getting-started/quickstart/)：安装 Reef，接入客户端，查看版本历史
 - [HTTP API](https://reefinfra.ai/docs/reference/http-api/)：使用 HTTP API 并上报反馈
 - [使用或编写 recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/)：recipe 为每个 Reef 服务添加的部分，以及如何部署或编写 recipe
+- [服务](https://reefinfra.ai/docs/reference/services/)：每个 Reef 服务做什么，以及服务之间工作队列的消息格式
 - [进化你的 harness](https://reefinfra.ai/docs/user-guide/evolve-your-harness/)：不训练权重，改进 harness
 - [进化你的模型](https://reefinfra.ai/docs/user-guide/evolve-your-model/)：配置并运维训练部署
 - [Recipes](https://reefinfra.ai/docs/user-guide/recipes/)：按任务类型整理的 cookbook recipe 目录，含各自的代码、文档、示例和结果

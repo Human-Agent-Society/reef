@@ -46,6 +46,7 @@ What a recipe adds to each service
 
 A recipe that evolves a harness has a method, a task scorer and a task collector
 in place of the job parameters and the objective. See `Harness recipes <#harness-recipes>`__.
+`Services <../reference/services.rst>`__ says what each service does and which work queues connect them.
 
 Use a recipe
 ------------

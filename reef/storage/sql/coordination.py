@@ -62,20 +62,24 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateSchema
 
 from reef.core.errors import ReefError
+from reef.core.messages import EmptyMessage
 from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
 from reef.core.values import canonical_json, require_text
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
 from reef.storage.coordination.served_models import (
     AUTOMATIC_RETRIES,
     INFERENCE_OWNER_QUEUE,
-    REDEPLOY,
+    RECOVERY,
+    REPLACED,
+    SERVE_KIND_CONTRACT,
     SERVING_KIND,
     SERVING_QUEUE,
     STOP_SERVING_KIND,
     ControlLeaseConflictError,
     ServedModelsWriter,
+    ServePayload,
+    ServeResult,
     serving_serial_key,
-    without_redeploy,
 )
 from reef.storage.coordination.store import Coordination, CoordinationResource
 from reef.storage.coordination.work_queue import (
@@ -468,7 +472,7 @@ class SQLServedModels(ServedModelsWriter):
     def request(
         self,
         scenario: str,
-        payload: Mapping[str, JsonValue],
+        payload: ServePayload,
         *,
         control_lease_number: int,
         stop_delay_seconds: float = 0.0,
@@ -493,8 +497,9 @@ class SQLServedModels(ServedModelsWriter):
             retried = False
             if (
                 current is not None
-                and REDEPLOY not in payload
-                and canonical_json(without_redeploy(current.payload)) == canonical_json(dict(payload))
+                and payload.redeploy is None
+                and canonical_json(SERVE_KIND_CONTRACT.payload_of(current).without_redeploy().to_json())
+                == canonical_json(payload.to_json())
             ):
                 if not (retry_failed and current.state == "failed"):
                     return current
@@ -514,13 +519,13 @@ class SQLServedModels(ServedModelsWriter):
                     item_from_row(row),
                     moment,
                     state="failed",
-                    error="a newer serving request replaced this work",
+                    error=REPLACED,
                     ended_at=moment,
                 )
             sequence = counter.next()
             item = self.work.append_item(
                 connection,
-                NewWork(
+                SERVE_KIND_CONTRACT.new_work(
                     SERVING_QUEUE,
                     f"serve:{sequence}",
                     scenario,
@@ -534,14 +539,14 @@ class SQLServedModels(ServedModelsWriter):
             if retried and automatic_retries:
                 metadata = canonical_json({AUTOMATIC_RETRIES: automatic_retries})
                 item = self.work.write_item(connection, counter, item, moment, metadata_json=metadata)
-            if payload:
+            if payload.request is not None:
                 return item
             self.write_routes(connection, served_counter, scenario, {}, moment + stop_delay_seconds)
             self.write_serving_config(connection, served_counter, scenario, {})
             traffic = self.tables.traffic_weights
             connection.execute(delete(traffic).where(traffic.c.scenario == scenario))
             return self.work.write_item(
-                connection, counter, item, moment, state="finished", result={}, ended_at=moment
+                connection, counter, item, moment, state="finished", result=ServeResult({}).to_json(), ended_at=moment
             )
 
     def write_routes(
@@ -627,12 +632,12 @@ class SQLServedModels(ServedModelsWriter):
             if held.attempt_count != item.attempt_count:
                 raise WorkLeaseLostError("a later attempt holds this serving request")
             current = self.request_in(connection, item.scenario)
-            result: dict[str, JsonValue] = {}
+            result = ServeResult({})
             with self.database.counter(connection, SERVED_SEQUENCE) as served_counter:
                 if current is not None and current.id == item.id:
                     self.write_routes(connection, served_counter, item.scenario, models, moment + stop_delay_seconds)
                     self.write_serving_config(connection, served_counter, item.scenario, serving_config)
-                    result = {name: dict(served.to_json()) for name, served in models.items()}
+                    result = ServeResult(models)
                 else:
                     self.schedule_unreferenced(
                         connection, served_counter, set(models.values()), moment + stop_delay_seconds
@@ -643,7 +648,7 @@ class SQLServedModels(ServedModelsWriter):
                 held,
                 moment,
                 state="finished",
-                result=result,
+                result=result.to_json(),
                 worker_id=None,
                 lease_expires_at=None,
                 ended_at=moment,
@@ -681,7 +686,7 @@ class SQLServedModels(ServedModelsWriter):
                     held,
                     moment,
                     state="finished",
-                    result={},
+                    result=EmptyMessage().to_json(),
                     worker_id=None,
                     lease_expires_at=None,
                     ended_at=moment,
@@ -734,24 +739,27 @@ class SQLServedModels(ServedModelsWriter):
                 routes = connection.execute(select(served).where(served.c.scenario == current.scenario)).mappings()
                 staying = {row["name"]: route for row in routes if (route := served_from_row(row)) in kept}
                 self.write_routes(connection, served_counter, current.scenario, staying, moment + stop_delay_seconds)
-                if current.state != "finished" or not current.payload:
+                if current.state != "finished":
+                    continue
+                selected = SERVE_KIND_CONTRACT.payload_of(current)
+                if selected.request is None:
                     continue
                 sequence = counter.next()
                 recovery = self.work.append_item(
                     connection,
-                    NewWork(
+                    SERVE_KIND_CONTRACT.new_work(
                         SERVING_QUEUE,
                         f"serve:{sequence}",
                         current.scenario,
                         SERVING_KIND,
-                        without_redeploy(current.payload),
+                        selected.without_redeploy(),
                         serial_key=serving_serial_key(current.scenario),
                     ),
                     sequence,
                     moment,
                 )
                 self.work.write_item(
-                    connection, counter, recovery, moment, metadata_json=canonical_json({"recovery": True})
+                    connection, counter, recovery, moment, metadata_json=canonical_json({RECOVERY: True})
                 )
 
     def checked(self, connection: Connection, control_lease_number: int) -> None:

@@ -564,7 +564,7 @@ def train_record(record_id: str, parameters: dict, sample_id: str) -> TrainingRe
         "parameters": parameters,
         "samples": [sample_id],
     }
-    return TrainingRequest.from_dict(payload, request_id=record_id)
+    return TrainingRequest.from_json(payload, request_id=record_id)
 
 
 @pytest.mark.unit
