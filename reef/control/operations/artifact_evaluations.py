@@ -938,12 +938,12 @@ class EvaluationResults:
                 logger.warning("evaluation %s of %s stopped: %s", evaluation_id, scenario, error)
                 # The rollouts end first, so that a reader that sees the failed evaluation counts them. Under this
                 # lock, no settle adds a rollout to the evaluation meanwhile.
+                self.queue.cancel_items(
+                    EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], FAILURES_ERROR
+                )
                 for item in items:
-                    self.queue.cancel(EVALUATIONS_QUEUE, item.id, FAILURES_ERROR)
                     if rollout_waits(item):
                         self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
-                for item in templates.values():
-                    self.queue.cancel(EVALUATIONS_QUEUE, item.id, FAILURES_ERROR)
                 stopped = current.store.evaluations.fail(evaluation_id, error=error, finished_at=time.time())
                 self.keep_progress(scenario, current.store.evaluations, stopped)
                 return
@@ -1282,13 +1282,16 @@ class ArtifactEvaluations:
             # ``settle`` adds rollouts under this lock and adds none to a failed evaluation, so the listed rollouts
             # are all that it will ever have.
             cancelled = current.store.evaluations.fail(evaluation_id, error=CANCELLED_ERROR, finished_at=time.time())
-            for item in self.results.rollouts(evaluation_id, scenario):
-                self.queue.cancel(EVALUATIONS_QUEUE, item.id, CANCELLED_ERROR)
+            # Only the IDs, the states and the metadata are read here, so the payloads stay in the store.
+            items = self.results.rollouts(evaluation_id, scenario, payload=False)
+            templates = self.results.templates(evaluation_id, scenario, payload=False)
+            self.queue.cancel_items(
+                EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], CANCELLED_ERROR
+            )
+            for item in items:
                 if rollout_waits(item):
                     # The rollout keeps the error of its last attempt.
                     self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
-            for item in self.results.templates(evaluation_id, scenario).values():
-                self.queue.cancel(EVALUATIONS_QUEUE, item.id, CANCELLED_ERROR)
             self.results.keep_progress(scenario, current.store.evaluations, cancelled)
         return cancelled
 

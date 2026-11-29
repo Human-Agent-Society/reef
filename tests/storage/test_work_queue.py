@@ -46,6 +46,7 @@ from reef.storage.sql.coordination import (
     SQLServedModels,
     SQLWorkQueue,
 )
+from reef.storage.sql.records import IN_LIST_SIZE
 
 
 @dataclass
@@ -872,6 +873,43 @@ def test_an_item_records_when_a_worker_first_took_it_and_when_it_ended(open_coor
     queue.append(job("c", serial_key=None), now=8)
     cancelled = queue.cancel("jobs", "c", "cancelled")
     assert cancelled.started_at is None and cancelled.ended_at is not None
+
+
+@pytest.mark.unit
+def test_a_producer_cancels_many_items_in_one_call_and_final_items_stay(open_coordination):
+    queue = open_coordination().queue
+    # More items than one batch of the store, so that the cancel takes more than one transaction.
+    ids = [f"item-{index:04d}" for index in range(IN_LIST_SIZE + 3)]
+    for item_id in ids:
+        queue.append(job(item_id, serial_key=None), now=0)
+    queue.take("jobs", "w1", ["training_job:tinker"], now=1)
+    done = queue.finish("jobs", ids[0], "w1", {"ok": True}, now=2)
+    held = queue.take("jobs", "w2", ["training_job:tinker"], now=3)
+    queue.append(NewWork("other", ids[2], "s", "training_job:tinker", {}), now=4)
+    before = queue.read_changes("jobs", 0, limit=len(ids))[-1].changed_sequence
+
+    # A repeated ID and an ID of no item change nothing, and the item of another queue stays.
+    requested = [*reversed(ids), ids[5], "missing"]
+    assert queue.cancel_items("jobs", requested, "cancelled") == len(ids) - 1
+
+    assert queue.read("jobs", ids[0]) == done
+    assert queue.read("other", ids[2]).state == "queued"
+    cancelled = queue.read_items("jobs", ids[1:])
+    assert {(item.state, item.error, item.worker_id, item.lease_expires_at) for item in cancelled} == {
+        ("failed", "cancelled", None, None)
+    }
+    assert all(item.ended_at is not None for item in cancelled)
+    # The changes are numbered in the order of the IDs, each with its own number.
+    changes = queue.read_changes("jobs", before + 1, limit=len(ids))
+    assert [item.id for item in changes] == list(reversed(ids[1:]))
+    assert [item.changed_sequence for item in changes] == list(range(before + 2, before + 1 + len(ids)))
+    # The worker that held an item lost it, and a second cancel changes nothing.
+    with pytest.raises(WorkLeaseLostError):
+        queue.extend_lease("jobs", held.id, "w2", now=5)
+    assert queue.cancel_items("jobs", requested, "again") == 0
+    assert queue.cancel_items("jobs", [], "cancelled") == 0
+    with pytest.raises(ValueError):
+        queue.cancel_items("jobs", ids, "")
 
 
 @pytest.mark.unit

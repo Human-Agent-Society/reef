@@ -44,6 +44,7 @@ from sqlalchemy import (
     Table,
     Text,
     and_,
+    bindparam,
     case,
     create_engine,
     delete,
@@ -1378,6 +1379,43 @@ class SQLWorkQueue(WorkQueue):
                 lease_expires_at=None,
                 ended_at=moment,
             )
+
+    def cancel_items(self, queue: str, item_ids: Sequence[str], error: str) -> int:
+        require_text(error, "error")
+        open_items = select(self.table.c.item_id).where(
+            self.table.c.queue == queue, self.table.c.state.not_in(sorted(FINAL_STATES))
+        )
+        if self.database.locks_rows:
+            open_items = open_items.with_for_update()
+        cancel_item = (
+            update(self.table)
+            .where(self.table.c.queue == queue, self.table.c.item_id == bindparam("cancelled_item_id"))
+            .values(
+                changed_sequence=bindparam("cancel_sequence"),
+                changed_at=bindparam("cancel_time"),
+                state="failed",
+                error=error,
+                worker_id=None,
+                lease_expires_at=None,
+                ended_at=bindparam("cancel_time"),
+            )
+        )
+        cancelled_count = 0
+        # One transaction for each batch: the counter row, which every numbered change waits for, is held for one
+        # batch of items and not for all of them.
+        for batch in batches(dict.fromkeys(item_ids)):
+            moment = time.time()
+            with self.database.write(WORK_SEQUENCE) as (connection, counter):
+                found = set(connection.execute(open_items.where(self.table.c.item_id.in_(batch))).scalars())
+                changes = [
+                    {"cancelled_item_id": item_id, "cancel_sequence": counter.next(), "cancel_time": moment}
+                    for item_id in batch
+                    if item_id in found
+                ]
+                if changes:
+                    connection.execute(cancel_item, changes)
+                cancelled_count += len(changes)
+        return cancelled_count
 
     def write_metadata(
         self, queue: str, item_id: str, name: str, value: JsonValue, *, lease: tuple[str, int] | None = None
