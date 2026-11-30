@@ -2126,6 +2126,12 @@ def test_the_calls_of_an_ended_rollout_are_complete_when_the_store_keeps_its_cou
             keep_call(1)
             assert await count() == 2, "the totals that missed a call are read again"
             assert evaluations.rollout_calls_kept("s", evaluation_id, ended, ended.ended_at)
+            # An older Reef kept the calls without their totals: the read adds up the calls and repairs the totals.
+            data = dispatcher.data_store
+            owner = dispatcher.scenario_owner("s")
+            data.write_rollout_call_totals(owner, "s", evaluation_id, (0, 0), {})
+            assert await count() == 2
+            assert data.rollout_call_totals(owner, "s", evaluation_id, None)[(0, 0)][(1, "agent")].count == 2
 
     asyncio.run(run())
 

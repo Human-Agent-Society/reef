@@ -22,7 +22,7 @@ from reef.api.assembly import build_dispatcher
 from reef.api.settings import ServiceSettings
 from reef.core.atif_payloads import canonical_json
 from reef.core.errors import ReefError
-from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
+from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationCallTotals, EvaluationTrajectory
 from reef.core.job_data import JobData
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType
 from reef.core.trajectory_index import call_key, trajectory_calls
@@ -1438,6 +1438,115 @@ def test_the_calls_of_one_rollout_leave_out_the_other_rollouts_of_the_evaluation
     assert [item.item_id for item in kept] == ["coding/e1:1:1:1:verifier:0", "coding/e1:1:1:1:0"]
     assert not list(evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(1, 0)))
     assert len(list(evaluation_call_items(store, "acme", "coding", "e1", content=False))) == 4
+
+
+def rollout_call(
+    task_index: int,
+    attempt: int,
+    index: int,
+    *,
+    caller: str = "agent",
+    status: int = 200,
+    tokens: tuple[int | None, int | None] = (3, 2),
+    scenario: str = "coding",
+) -> NewItem:
+    """The record item of call ``index`` of ``caller`` of attempt ``attempt`` of rollout ``(task_index, 0)`` of
+    evaluation ``e1`` of ``scenario``, without bodies."""
+    summary = EvaluationCallSummary(
+        task_index, 0, attempt, index, "/v1/chat/completions", status, 10.0, 0.5, *tokens,
+        "stop" if status == 200 else None, 0, caller,
+    )  # fmt: skip
+    return evaluation_call_item(scenario, "a1", "e1", EvaluationCall(summary, None, None))
+
+
+def totals(*values: tuple[int, str, int, int, int, int]) -> dict:
+    """``RolloutCallTotals`` from ``(attempt, caller, count, failed, prompt_tokens, completion_tokens)`` rows."""
+    return {(attempt, caller): EvaluationCallTotals(*counts) for attempt, caller, *counts in values}
+
+
+def test_the_store_adds_up_the_calls_of_each_rollout_as_they_are_written(store):
+    first = [rollout_call(1, 1, 0), rollout_call(1, 1, 1, status=500, tokens=(None, None)), rollout_call(1, 2, 0)]
+    store.create("acme", first)
+    store.create("acme", [first[0], rollout_call(1, 1, 0, caller="verifier", tokens=(7, None)), rollout_call(2, 1, 0)])
+    # Calls of another scenario or owner, and items that are no calls, count in no total of this evaluation.
+    store.create("acme", [rollout_call(1, 1, 5, scenario="other"), trajectory("coding/e1:1:0:not-a-call")])
+    store.create("another-owner", [rollout_call(1, 1, 9)])
+    rollout_one = totals((1, "agent", 2, 1, 3, 2), (2, "agent", 1, 0, 3, 2), (1, "verifier", 1, 0, 7, 0))
+    assert store.rollout_call_totals("acme", "coding", "e1", None) == {
+        (1, 0): rollout_one,
+        (2, 0): totals((1, "agent", 1, 0, 3, 2)),
+    }, "a call that the owner stores already counts once"
+    assert store.rollout_call_totals("acme", "coding", "e1", [(1, 0), (1, 1), (3, 0)]) == {(1, 0): rollout_one}
+    assert store.rollout_call_totals("acme", "coding", "e2", None) == {}
+    assert store.delete("acme", first[2].item_id)
+    assert store.rollout_call_totals("acme", "coding", "e1", [(1, 0)]) == {
+        (1, 0): totals((1, "agent", 2, 1, 3, 2), (1, "verifier", 1, 0, 7, 0))
+    }, "a deleted call leaves its totals, and an attempt without a call has none"
+    store.restore("acme", [first[2].item_id])
+    assert store.rollout_call_totals("acme", "coding", "e1", [(1, 0)]) == {(1, 0): rollout_one}
+
+
+def test_a_store_counts_the_calls_that_it_kept_before_it_kept_their_totals(open_durable_store, monkeypatch):
+    monkeypatch.setattr("reef.storage.sql.data.CALL_TOTAL_FILL_SEQUENCES", 2)
+    with closing(open_durable_store()) as store:
+        store.create("acme", [rollout_call(1, 1, index) for index in range(3)])
+        store.create("acme", [trajectory("t1"), rollout_call(2, 1, 0), rollout_call(1, 1, 0, scenario="other")])
+        # The database of an earlier Reef has the items and no table of totals.
+        with store.transaction() as connection:
+            store.call_totals_table.drop(connection)
+            store.call_total_fill_table.drop(connection)
+    with closing(open_durable_store()) as store:
+        assert store.rollout_call_totals("acme", "coding", "e1", None) is None, "the earlier calls are not counted"
+        store.write_rollout_call_totals("acme", "coding", "e1", (1, 0), totals((1, "agent", 9, 0, 0, 0)))
+        # Calls that this Reef writes count at once, and the fill does not count them again.
+        later = rollout_call(1, 1, 3)
+        store.create("acme", [later])
+        assert not store.fill_call_totals(0.0), "a fill stops after a page when its time is up"
+        assert store.delete("acme", later.item_id) and store.restore("acme", [later.item_id])
+        assert store.fill_call_totals(60.0)
+        assert store.rollout_call_totals("acme", "coding", "e1", None) == {
+            (1, 0): totals((1, "agent", 4, 0, 12, 8)),
+            (2, 0): totals((1, "agent", 1, 0, 3, 2)),
+        }
+        assert store.fill_call_totals(60.0), "a complete fill reads nothing"
+    with closing(open_durable_store()) as store:
+        assert store.rollout_call_totals("acme", "other", "e1", None) == {(1, 0): totals((1, "agent", 1, 0, 3, 2))}
+
+
+def test_a_reader_repairs_the_totals_of_one_rollout(open_durable_store):
+    with closing(open_durable_store()) as store:
+        store.create("acme", [rollout_call(1, 1, 0), rollout_call(1, 2, 0), rollout_call(2, 1, 0)])
+        repaired = totals((1, "agent", 5, 1, 0, 0), (3, "verifier", 1, 0, 2, 2))
+        store.write_rollout_call_totals("acme", "coding", "e1", (1, 0), repaired)
+        assert store.rollout_call_totals("acme", "coding", "e1", None) == {
+            (1, 0): repaired,
+            (2, 0): totals((1, "agent", 1, 0, 3, 2)),
+        }
+        store.write_rollout_call_totals("acme", "coding", "e1", (2, 0), {})
+        assert store.rollout_call_totals("acme", "coding", "e1", [(2, 0)]) == {}
+
+
+def test_a_prefix_read_reads_the_index_range_of_the_prefix(postgres_config, tmp_path):
+    url, schema = postgres_config
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(PostgresDataStore(url, task_files, schema=schema)) as store:
+        statements: list[str] = []
+
+        def keep(connection, cursor, statement, parameters, context, executemany):
+            if "data_item.item_id" in statement and statement.lstrip().startswith("SELECT"):
+                statements.append(statement)
+
+        store.create("acme", [rollout_call(1, 1, 0)])
+        sqlalchemy.event.listen(store.engine, "before_cursor_execute", keep)
+        try:
+            assert [
+                item.item_id
+                for item in evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(1, 0))
+            ]
+        finally:
+            sqlalchemy.event.remove(store.engine, "before_cursor_execute", keep)
+        # An expression of the sequence, which the primary key does not order, so PostgreSQL reads the ID range.
+        assert statements and all("ORDER BY reef" in text and ".sequence + " in text for text in statements)
 
 
 def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_fresh_sqlite(tmp_path):
