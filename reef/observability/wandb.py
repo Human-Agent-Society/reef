@@ -646,7 +646,7 @@ def release_console_writes() -> None:
         write = getattr(stream, "write", None)
         code, cells = getattr(write, "__code__", None), getattr(write, "__closure__", None)
         if code is not None and code.co_name == "write_with_callbacks" and cells:
-            stream.write = cells[code.co_freevars.index("orig_write")].cell_contents
+            stream.write = cells[code.co_freevars.index("orig_write")].cell_contents  # type: ignore[method-assign]
 
 
 def stable_run_id(
