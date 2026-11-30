@@ -138,6 +138,9 @@ RESULT_POLL_SECONDS = 0.2
 #: How many tasks of an evaluation on e2b have template items before the evaluation adds their rollouts: from the task
 #: of the next rollout to add. The templates of these tasks build while the evaluation's rollouts run.
 TEMPLATE_TASKS_AHEAD = 32
+ROLLOUT_ADMISSION_BATCH = 32
+CLAIM_RECOVERY_BATCH = 32
+CLAIM_RECOVERY_INTERVAL_SECONDS = 5.0
 #: How often Reef tries to activate an artifact that passed its evaluation while training results wait to commit,
 #: and the seconds it waits after the first attempt, growing with each.
 ACTIVATION_ATTEMPTS = 5
@@ -235,10 +238,15 @@ def rollout_waits(item: WorkItem) -> bool:
     return item.final and item.metadata.get(RETRY_WAIT_METADATA) is True
 
 
-def settled_state(item: WorkItem) -> tuple[str, int, bool]:
+def settled_state(item: WorkItem) -> tuple[str, int, bool, float | None]:
     """The parts of the rollout item ``item`` that ``settle`` reads: its state, its attempt count and whether it waits
-    for a retry (``rollout_waits``). A result or an error comes with a new state."""
-    return item.state, item.attempt_count, rollout_waits(item)
+    for a retry (``rollout_waits``), and when a queued group member becomes eligible. A result comes with a new state."""
+    return (
+        item.state,
+        item.attempt_count,
+        rollout_waits(item),
+        item.available_at if item.claim_group is not None and item.state == "queued" else None,
+    )
 
 
 def rollout_ended(item: WorkItem) -> bool:
@@ -748,6 +756,8 @@ class EvaluationResults:
     def __init__(self, dispatcher: Dispatcher) -> None:
         self.dispatcher = dispatcher
         self.queue = dispatcher.queue
+        self.claim_repairs: OrderedDict[str, str] = OrderedDict()
+        self.claim_repair_lock = threading.Lock()
         self.thread: threading.Thread | None = None
         self.stopped = threading.Event()
 
@@ -796,8 +806,12 @@ class EvaluationResults:
         sequence = 0
         # The state of each rollout that its evaluation was settled with (``settled_state``). A change that leaves it,
         # such as a lease extension or a progress line, settles nothing: a settle would find what the last one found.
-        settled: dict[str, tuple[str, int, bool]] = {}
+        settled: dict[str, tuple[str, int, bool, float | None]] = {}
+        next_recovery = time.monotonic() + CLAIM_RECOVERY_INTERVAL_SECONDS
         while not self.stopped.is_set():
+            if time.monotonic() >= next_recovery:
+                next_recovery = time.monotonic() + CLAIM_RECOVERY_INTERVAL_SECONDS
+                self.recover_next_claim_page()
             try:
                 changes = self.queue.read_changes(EVALUATIONS_QUEUE, sequence)
             except Exception:
@@ -806,7 +820,7 @@ class EvaluationResults:
                 self.stopped.wait(RESULT_POLL_SECONDS)
                 continue
             touched: dict[str, str] = {}
-            states: dict[str, dict[str, tuple[str, int, bool]]] = {}
+            states: dict[str, dict[str, tuple[str, int, bool, float | None]]] = {}
             for item in changes:
                 sequence = item.changed_sequence
                 if item.kind != TASK_TEMPLATE_KIND and item.kind not in ROLLOUT_KINDS:
@@ -848,6 +862,36 @@ class EvaluationResults:
             return False
         return True
 
+    def admission_space(self, scenario: str, stored: StoredEvaluation, outstanding: int, waiting: int) -> int:
+        """Bound new work. A grouped rollout waiting for capacity leaves room to plan a sibling."""
+        limit = stored.request.max_concurrent_rollouts
+        if not stored.uses_claim_group:
+            return waiting if limit is None else max(0, min(waiting, limit - outstanding))
+        room = min(ROLLOUT_ADMISSION_BATCH, waiting)
+        if limit is not None:
+            delayed = self.queue.delayed_group_items(
+                EVALUATIONS_QUEUE, scenario, stored.evaluation_id, now=time.time()
+            )
+            room = min(room, limit - max(0, outstanding - delayed))
+        return max(0, room)
+
+    def publish_claim_limit(self, scenario: str, store: EvaluationStore, stored: StoredEvaluation) -> StoredEvaluation:
+        """Confirm the desired revision after the coordination queue installs it."""
+        if stored.claim_revision == stored.published_claim_revision:
+            return stored
+        if not isinstance(store, KeyedEvaluationStore):
+            raise TypeError("a grouped evaluation requires a store that can recover its start")
+        self.schedule_claim_recovery(scenario)
+        self.queue.set_claim_limit(
+            EVALUATIONS_QUEUE,
+            scenario,
+            stored.evaluation_id,
+            revision=stored.claim_revision,
+            limit=stored.request.max_concurrent_rollouts,
+        )
+        store.confirm_claim_limit(stored.evaluation_id, stored.claim_revision)
+        return replace(stored, published_claim_revision=stored.claim_revision)
+
     def settle_rollout_prefix(self, scenario: str, stored: StoredEvaluation) -> bool | None:
         """Admit rollouts from a contiguous queue prefix and return whether a worker holds a rollout.
 
@@ -862,7 +906,7 @@ class EvaluationResults:
         counts = self.queue.prefix_state_counts(
             EVALUATIONS_QUEUE,
             scenario=scenario,
-            kind=EVALUATION_ROLLOUT_KIND,
+            kind=GROUPED_ROLLOUT_KIND if stored.uses_claim_group else EVALUATION_ROLLOUT_KIND,
             id_prefix=first_id.rsplit(":", 2)[0] + ":",
             marker=RETRY_WAIT_METADATA,
         )
@@ -885,7 +929,7 @@ class EvaluationResults:
             evaluation_id, *divmod(held - 1, per_task)
         ):
             return None
-        free = total - held if request.max_concurrent_rollouts is None else request.max_concurrent_rollouts - active
+        free = self.admission_space(scenario, stored, active, total - held)
         positions = range(held, min(total, held + free))
         if positions:
             item = self.queue.read(EVALUATIONS_QUEUE, first_id)
@@ -894,7 +938,9 @@ class EvaluationResults:
             first = rollout_of(item)
             for position in positions:
                 index, repeat = divmod(position, per_task)
-                self.queue.append(rollout_work(planned_rollout(first, request, index, repeat)))
+                self.queue.append(
+                    rollout_work(planned_rollout(first, request, index, repeat), grouped=stored.uses_claim_group)
+                )
         return started
 
     def settle(self, scenario: str, evaluation_id: str) -> None:
@@ -919,6 +965,7 @@ class EvaluationResults:
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None or stored.state in ("finished", "failed"):
                 return
+            stored = self.publish_claim_limit(scenario, current.store.evaluations, stored)
             started = self.settle_rollout_prefix(scenario, stored)
             if started is not None:
                 if stored.state == "queued" and started:
@@ -985,8 +1032,9 @@ class EvaluationResults:
                 )
                 ready = [item for item in retry_waiting if item_position(item.id)[1] not in building]
                 # A retry or a resume can remove the limit while rollouts wait: then each one goes to the queue.
-                limit = request.max_concurrent_rollouts
-                free = waiting + len(retry_waiting) if limit is None else limit - sum(not item.final for item in items)
+                free = self.admission_space(
+                    scenario, stored, sum(not item.final for item in items), waiting + len(retry_waiting)
+                )
                 retried = ready[: max(free, 0)]
                 for item in retried:
                     self.queue.retry(EVALUATIONS_QUEUE, item.id)
@@ -1014,7 +1062,9 @@ class EvaluationResults:
                     if request.environment == "e2b" and not (index in templates and templates[index].final):
                         continue
                     added += 1
-                    self.queue.append(rollout_work(planned_rollout(first, request, index, repeat)))
+                    self.queue.append(
+                        rollout_work(planned_rollout(first, request, index, repeat), grouped=stored.uses_claim_group)
+                    )
             if (waiting > 0 and not cancelled) or retry_waiting or not all(item.final for item in items):
                 started = any(item.state in ("assigned", "running") for item in (*items, *templates.values()))
                 if stored.state == "queued" and started:
@@ -1100,6 +1150,48 @@ class EvaluationResults:
             scenario,
         )
 
+    def schedule_claim_recovery(self, scenario: str) -> None:
+        """Recheck a scenario after publication. Startup discovers intents that outlive this process."""
+        with self.claim_repair_lock:
+            self.claim_repairs.setdefault(scenario, "")
+
+    def recover_next_claim_page(self) -> None:
+        with self.claim_repair_lock:
+            if not self.claim_repairs:
+                return
+            scenario, after = self.claim_repairs.popitem(last=False)
+        try:
+            with self.dispatcher.locked_scenario(scenario) as current:
+                self.recover_claim_page(scenario, current.store.evaluations, after)
+        except ScenarioNotFoundError:
+            return
+        except Exception:
+            logger.exception("could not recover pending evaluation claims for %s", scenario)
+            self.schedule_claim_recovery(scenario)
+
+    def recover_claim_page(self, scenario: str, store: EvaluationStore, after: str) -> None:
+        """Recover one page under the scenario lock. Revisit earlier failures after the last page."""
+        if not isinstance(store, KeyedEvaluationStore):
+            return
+        ids = store.pending_claims(after=after, limit=CLAIM_RECOVERY_BATCH)
+        for evaluation_id in ids:
+            try:
+                stored = store.read(evaluation_id)
+                if stored is None:
+                    continue
+                stored = self.publish_claim_limit(scenario, store, stored)
+                if stored.state in ("queued", "running"):
+                    first = store.pending_start(evaluation_id)
+                    if first is not None:
+                        self.publish_start(store, stored, first)
+                    self.settle_changed(scenario, evaluation_id)
+            except Exception:
+                logger.exception("could not recover evaluation %s of %s", evaluation_id, scenario)
+                self.schedule_claim_recovery(scenario)
+        if len(ids) == CLAIM_RECOVERY_BATCH or after:
+            with self.claim_repair_lock:
+                self.claim_repairs[scenario] = ids[-1] if len(ids) == CLAIM_RECOVERY_BATCH else ""
+
     def fail_stopped(self) -> None:
         """Fail each queued or running evaluation whose rollouts are not in the queue, with ``STOPPED_ERROR``.
 
@@ -1111,6 +1203,7 @@ class EvaluationResults:
             try:
                 with self.dispatcher.locked_scenario(scenario) as current:
                     evaluations = current.store.evaluations
+                    self.recover_claim_page(scenario, evaluations, "")
                     if isinstance(evaluations, KeyedEvaluationStore):
                         for evaluation_id, first_work_json in evaluations.pending_starts():
                             started = evaluations.read(evaluation_id)
@@ -1124,10 +1217,16 @@ class EvaluationResults:
                             stored.state in ("queued", "running")
                             and not self.rollouts(stored.evaluation_id, scenario)
                             and not self.templates(stored.evaluation_id, scenario)
+                            and not (
+                                stored.uses_claim_group
+                                and isinstance(evaluations, KeyedEvaluationStore)
+                                and evaluations.pending_start(stored.evaluation_id) is not None
+                            )
                         ):
                             evaluations.fail(stored.evaluation_id, error=STOPPED_ERROR, finished_at=time.time())
             except Exception:
                 logger.exception("could not fail the stopped evaluations of %s", scenario)
+                self.schedule_claim_recovery(scenario)
 
     def start_work_expired(self, stored: StoredEvaluation) -> bool:
         """Return whether the queue could already have removed the initial work for this start."""
@@ -1138,11 +1237,12 @@ class EvaluationResults:
     ) -> StoredEvaluation:
         """Publish the pending work under the scenario lock, or fail if the queue could have removed it."""
         work = NewWork(**json.loads(first_work_json))
-        if self.queue.read(work.queue, work.id) is None:
-            if self.start_work_expired(stored):
-                stored = evaluations.fail(stored.evaluation_id, error=STOPPED_ERROR, finished_at=time.time())
-            else:
-                self.queue.append(work)
+        stored = self.publish_claim_limit(work.scenario, evaluations, stored)
+        existing = self.queue.read(work.queue, work.id)
+        if existing is None and self.start_work_expired(stored):
+            stored = evaluations.fail(stored.evaluation_id, error=STOPPED_ERROR, finished_at=time.time())
+        elif existing is None or stored.uses_claim_group:
+            self.queue.append(work)
         evaluations.complete_start(stored.evaluation_id)
         return stored
 
@@ -1175,6 +1275,7 @@ class ArtifactEvaluations:
         sources: ArtifactSources | None = None,
         requires_prepared_templates: bool = False,
         pin_task_files: bool = False,
+        group_rollout_claims: bool = False,
     ) -> None:
         if not isinstance(requires_prepared_templates, bool):
             raise TypeError("requires_prepared_templates is a bool")
@@ -1185,6 +1286,9 @@ class ArtifactEvaluations:
         self.new_artifacts = new_artifacts
         self.requires_prepared_templates = requires_prepared_templates
         self.pin_task_files = pin_task_files
+        if not isinstance(group_rollout_claims, bool):
+            raise TypeError("group_rollout_claims is a bool")
+        self.group_rollout_claims = group_rollout_claims
         self.queue = dispatcher.queue
         self.results = EvaluationResults(dispatcher)
         self.ended_progress = EndedProgress()
@@ -1278,10 +1382,12 @@ class ArtifactEvaluations:
                         raise
             if previous is not None:
                 stored, first_work_json = previous
+                stored = self.results.publish_claim_limit(scenario, evaluations, stored)
                 if first_work_json is None or stored.state not in ("queued", "running"):
                     return stored
                 stored = self.results.publish_start(evaluations, stored, first_work_json)
-        self.results.settle(scenario, stored.evaluation_id)
+        if not stored.uses_claim_group:
+            self.results.settle(scenario, stored.evaluation_id)
         return stored
 
     def cancel(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None:
@@ -1402,6 +1508,7 @@ class ArtifactEvaluations:
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None:
                 return None
+            stored = self.results.publish_claim_limit(scenario, current.store.evaluations, stored)
             request = stored.request
             if "max_concurrent_rollouts" in changes:
                 # ``replace`` checks the new limit before any change, so that a refused one changes nothing.
@@ -1483,6 +1590,7 @@ class ArtifactEvaluations:
             if request.max_concurrent_rollouts != stored.request.max_concurrent_rollouts:
                 # The settles that follow read the new limit from the store.
                 stored = current.store.evaluations.limit_rollouts(evaluation_id, request.max_concurrent_rollouts)
+                stored = self.results.publish_claim_limit(scenario, current.store.evaluations, stored)
                 logger.info(
                     "evaluation %s of %s runs at most %s rollouts at once",
                     evaluation_id,
@@ -1493,6 +1601,8 @@ class ArtifactEvaluations:
             # running.
             reopened = current.store.evaluations.reopen(evaluation_id) if ended else stored
             if start_store is not None and first_work_json is not None:
+                if reopened.uses_claim_group:
+                    self.results.schedule_claim_recovery(scenario)
                 self.queue.append(NewWork(**json.loads(first_work_json)))
                 start_store.complete_start(evaluation_id)
             # A rollout that requires prepared templates runs again only once its task's template item finished.
@@ -1512,8 +1622,7 @@ class ArtifactEvaluations:
                     unprepared.add(index)
             waits = [item for item in again if item_position(item.id)[1] in unprepared]
             runs = [item for item in again if item_position(item.id)[1] not in unprepared]
-            limit = request.max_concurrent_rollouts
-            free = len(runs) if limit is None else max(limit - sum(not item.final for item in items), 0)
+            free = self.results.admission_space(scenario, stored, sum(not item.final for item in items), len(runs))
             # Under the scenario lock, a settle sees each of these rollouts either queued or marked to wait.
             for item in (*waits, *runs[free:]):
                 self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, True)
@@ -1770,27 +1879,42 @@ class ArtifactEvaluations:
             for index, name in enumerate(names)
             for repeat in range(request.rollouts_per_task)
         )
-        if start is not None:
-            # Store the first work item before workers can take it. A replay or restart can publish it again.
+        if start is not None or self.group_rollout_claims:
             first = next(planned_rollouts)
-            first_work = template_work(first) if request.environment == "e2b" else rollout_work(first)
+            first_work = (
+                template_work(first)
+                if request.environment == "e2b"
+                else rollout_work(first, grouped=self.group_rollout_claims)
+            )
+            first_work_fields = asdict(first_work)
+            if first_work.claim_group is None:
+                del first_work_fields["claim_group"]  # Older readers replay this record with NewWork(**fields).
+            first_work_json = json.dumps(first_work_fields, ensure_ascii=True)
             with self.dispatcher.locked_scenario(scenario) as current:
                 evaluations = current.store.evaluations
                 if not isinstance(evaluations, KeyedEvaluationStore):
-                    raise NotImplementedError("the scenario store does not support evaluation start IDs")
-                first_work_fields = asdict(first_work)
-                if first_work.claim_group is None:
-                    del first_work_fields["claim_group"]  # Older readers replay this record with NewWork(**fields).
+                    raise NotImplementedError("the scenario store does not support recoverable evaluation starts")
+                grouped = {"grouped_first_work": first_work_json} if self.group_rollout_claims else {}
                 stored = evaluations.create(
                     evaluation_id=evaluation_id,
                     owner=QUEUE_OWNER,
                     request=request,
                     created_at=time.time(),
                     state=state,
-                    start=EvaluationStart(*start, json.dumps(first_work_fields, ensure_ascii=True)),
+                    start=EvaluationStart(*start, first_work_json) if start is not None else None,
+                    **grouped,
                 )
-                self.queue.append(first_work)
-                evaluations.complete_start(evaluation_id)
+                if not self.group_rollout_claims:
+                    self.queue.append(first_work)
+                    evaluations.complete_start(evaluation_id)
+                    return stored
+                try:
+                    stored = self.results.publish_start(evaluations, stored, first_work_json)
+                except Exception:
+                    logger.exception("evaluation %s of %s will retry its first work", evaluation_id, scenario)
+                    self.results.schedule_claim_recovery(scenario)
+                    return stored
+            self.results.settle_changed(scenario, stored.evaluation_id)
             return stored
         # The rollouts go to the queue before the evaluation exists, so that no reader sees an evaluation whose
         # rollouts are missing. An evaluation runs on all of its tasks or on none: when a step fails, the added

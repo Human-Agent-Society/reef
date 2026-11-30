@@ -130,7 +130,14 @@ class CoordinationTables:
 
 #: The indexes of ``work_item`` that a database of an earlier Reef can lack (``CoordinationDatabase.create``).
 ADDED_INDEXES = frozenset(
-    {"work_item_by_state", "work_item_by_lease", "work_item_by_scenario", "work_item_by_id", "work_item_by_held_group"}
+    {
+        "work_item_by_state",
+        "work_item_by_lease",
+        "work_item_by_scenario",
+        "work_item_by_id",
+        "work_item_by_held_group",
+        "work_item_group_available",
+    }
 )
 
 
@@ -236,6 +243,16 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         work_item.c.claim_group,
         sqlite_where=held_group,
         postgresql_where=held_group,
+    )
+    Index(
+        "work_item_group_available",
+        work_item.c.queue,
+        work_item.c.scenario,
+        work_item.c.claim_group,
+        work_item.c.state,
+        work_item.c.available_at,
+        postgresql_where=work_item.c.claim_group.is_not(None),
+        sqlite_where=work_item.c.claim_group.is_not(None),
     )
     if not sqlite:
         # The items of an ID prefix are a range of IDs in code point order (``WorkQueue.items``). The primary key has
@@ -1104,6 +1121,21 @@ class SQLWorkQueue(WorkQueue):
                     raise WorkConflictError(f"{work.queue}/{work.id} exists with a different payload")
                 return existing
             return self.append_item(connection, work, counter.next(), moment)
+
+    def delayed_group_items(self, queue: str, scenario: str, group: str, *, now: float) -> int:
+        item = self.table
+        with self.database.read() as connection:
+            return connection.execute(
+                select(func.count())
+                .select_from(item)
+                .where(
+                    item.c.queue == queue,
+                    item.c.scenario == scenario,
+                    item.c.claim_group == group,
+                    item.c.state == "queued",
+                    item.c.available_at > now,
+                )
+            ).scalar_one()
 
     def set_claim_limit(self, queue: str, scenario: str, group: str, *, revision: int, limit: int | None) -> None:
         table = self.database.tables.claim_limit

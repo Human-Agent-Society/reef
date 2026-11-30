@@ -26,6 +26,9 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    and_,
+    func,
+    or_,
     select,
 )
 from sqlalchemy.engine import RowMapping
@@ -105,6 +108,20 @@ def evaluation_progress_table(metadata: MetaData) -> Table:
     )
 
 
+def evaluation_claim_table(metadata: MetaData) -> Table:
+    """The claim policy revisions and pending first work of evaluations that use grouped rollout admission."""
+    return Table(
+        "artifact_evaluation_claim",
+        metadata,
+        Column(
+            "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
+        ),
+        Column("claim_revision", BigInteger, nullable=False),
+        Column("published_claim_revision", BigInteger, nullable=False),
+        Column("first_work_json", Text),
+    )
+
+
 def evaluation_start_table(metadata: MetaData, *, foreign_key: str | None = None) -> Table:
     """Define the start IDs of one scenario or of the stores that share the database."""
     scope = (
@@ -126,22 +143,32 @@ class SQLEvaluationStore(KeyedEvaluationStore):
     """The artifact evaluations of one scenario in its record database."""
 
     def __init__(
-        self, database: SQLScenarioDatabase, table: ScopedTable, starts: ScopedTable, digests: Table, progress: Table
+        self,
+        database: SQLScenarioDatabase,
+        table: ScopedTable,
+        starts: ScopedTable,
+        digests: Table,
+        progress: Table,
+        claims: Table,
     ) -> None:
         self.database = database
         self.table = table
         self.starts = starts
         self.digests = digests
         self.progress = progress
+        self.claims = claims
 
     def selection(self, *, include_task_digests: bool = True) -> Select[Any]:
         """Select evaluations and, when requested, the digests keyed by their unique sequence."""
         table = self.table.table
+        selection = select(table, self.claims.c.claim_revision, self.claims.c.published_claim_revision).outerjoin(
+            self.claims, self.claims.c.sequence == table.c.sequence
+        )
         if include_task_digests:
-            return select(table, self.digests.c.task_digests_json).outerjoin(
+            return selection.add_columns(self.digests.c.task_digests_json).outerjoin(
                 self.digests, self.digests.c.sequence == table.c.sequence
             )
-        return select(table)
+        return selection
 
     def create(
         self,
@@ -152,10 +179,18 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         created_at: float,
         state: Literal["queued", "running"] = "running",
         start: EvaluationStart | None = None,
+        grouped_first_work: str | None = None,
     ) -> StoredEvaluation:
         if state not in ("queued", "running"):
             raise ValueError(f"an evaluation is created queued or running, not {state!r}")
-        stored = StoredEvaluation(evaluation_id, owner, request, state, created_at)
+        if grouped_first_work is not None:
+            if not isinstance(grouped_first_work, str) or not grouped_first_work:
+                raise ValueError("grouped first work must be a non-empty string")
+            if start is not None and start.first_work_json != grouped_first_work:
+                raise ValueError("the keyed start and the claim group must have the same first work")
+        stored = StoredEvaluation(
+            evaluation_id, owner, request, state, created_at, claim_revision=int(grouped_first_work is not None)
+        )
         table = self.table.table
         with self.database._transaction(write=True) as connection:
             held = connection.execute(
@@ -171,7 +206,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
                     "start_id": start.start_id,
                     "evaluation_id": evaluation_id,
                     "fingerprint": start.fingerprint,
-                    "first_work_json": start.first_work_json,
+                    "first_work_json": start.first_work_json if grouped_first_work is None else None,
                 },
             ):
                 raise EvaluationStartConflictError("start_id is already stored")
@@ -189,6 +224,15 @@ class SQLEvaluationStore(KeyedEvaluationStore):
                 )
                 .returning(table.c.sequence)
             ).scalar_one()
+            if grouped_first_work is not None:
+                connection.execute(
+                    self.claims.insert().values(
+                        sequence=sequence,
+                        claim_revision=1,
+                        published_claim_revision=0,
+                        first_work_json=grouped_first_work,
+                    )
+                )
             if request.task_digests is not None:
                 connection.execute(
                     self.digests.insert().values(sequence=sequence, task_digests_json=json.dumps(request.task_digests))
@@ -201,7 +245,12 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             row = (
                 connection.execute(
                     self.selection()
-                    .add_columns(starts.c.fingerprint, starts.c.first_work_json)
+                    .add_columns(
+                        starts.c.fingerprint,
+                        func.coalesce(self.claims.c.first_work_json, starts.c.first_work_json).label(
+                            "first_work_json"
+                        ),
+                    )
                     .join_from(table, starts, table.c.evaluation_id == starts.c.evaluation_id)
                     .where(self.table.condition(), self.starts.condition(), starts.c.start_id == start_id)
                 )
@@ -224,6 +273,40 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             ).all()
         return dict(row.tuple() for row in rows)
 
+    def pending_claims(self, *, after: str, limit: int) -> tuple[str, ...]:
+        table, claims = self.table.table, self.claims
+        with self.database._transaction(write=False) as connection:
+            return tuple(
+                connection.execute(
+                    select(table.c.evaluation_id)
+                    .join(claims, claims.c.sequence == table.c.sequence)
+                    .where(
+                        self.table.condition(),
+                        table.c.evaluation_id > after,
+                        or_(
+                            claims.c.claim_revision > claims.c.published_claim_revision,
+                            and_(claims.c.first_work_json.is_not(None), table.c.state.in_(("queued", "running"))),
+                        ),
+                    )
+                    .order_by(table.c.evaluation_id)
+                    .limit(limit)
+                ).scalars()
+            )
+
+    def confirm_claim_limit(self, evaluation_id: str, revision: int) -> None:
+        table, claims = self.table.table, self.claims
+        sequence = select(table.c.sequence).where(self.table.condition(), table.c.evaluation_id == evaluation_id)
+        with self.database._transaction(write=True) as connection:
+            connection.execute(
+                claims.update()
+                .where(
+                    claims.c.sequence == sequence.scalar_subquery(),
+                    claims.c.claim_revision == revision,
+                    claims.c.published_claim_revision < revision,
+                )
+                .values(published_claim_revision=revision)
+            )
+
     def pending_starts(self) -> tuple[tuple[str, str], ...]:
         starts = self.starts.table
         with self.database._transaction(write=False) as connection:
@@ -235,20 +318,32 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         return tuple((evaluation_id, first_work_json) for evaluation_id, first_work_json in rows)
 
     def pending_start(self, evaluation_id: str) -> str | None:
-        starts = self.starts.table
+        table, starts, claims = self.table.table, self.starts.table, self.claims
         with self.database._transaction(write=False) as connection:
             return connection.execute(
-                select(starts.c.first_work_json).where(
-                    self.starts.condition(), starts.c.evaluation_id == evaluation_id
-                )
+                select(func.coalesce(claims.c.first_work_json, starts.c.first_work_json))
+                .select_from(table)
+                .outerjoin(claims, claims.c.sequence == table.c.sequence)
+                .outerjoin(starts, and_(self.starts.condition(), starts.c.evaluation_id == table.c.evaluation_id))
+                .where(self.table.condition(), table.c.evaluation_id == evaluation_id)
             ).scalar_one_or_none()
 
     def complete_start(self, evaluation_id: str) -> None:
-        starts = self.starts.table
+        table, starts, claims = self.table.table, self.starts.table, self.claims
         with self.database._transaction(write=True) as connection:
             connection.execute(
                 starts.update()
-                .where(self.starts.condition(), starts.c.evaluation_id == evaluation_id)
+                .where(
+                    self.starts.condition(),
+                    starts.c.evaluation_id == evaluation_id,
+                    starts.c.first_work_json.is_not(None),
+                )
+                .values(first_work_json=None)
+            )
+            sequence = select(table.c.sequence).where(self.table.condition(), table.c.evaluation_id == evaluation_id)
+            connection.execute(
+                claims.update()
+                .where(claims.c.sequence == sequence.scalar_subquery(), claims.c.first_work_json.is_not(None))
                 .values(first_work_json=None)
             )
 
@@ -299,6 +394,15 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             stored = stored_evaluation(row)
             # ``replace`` checks the new limit as a request checks it.
             request = replace(stored.request, max_concurrent_rollouts=max_concurrent_rollouts)
+            if request.max_concurrent_rollouts == stored.request.max_concurrent_rollouts:
+                return stored
+            if stored.uses_claim_group:
+                connection.execute(
+                    self.claims.update()
+                    .where(self.claims.c.sequence == row["sequence"])
+                    .values(claim_revision=self.claims.c.claim_revision + 1)
+                )
+                stored = replace(stored, claim_revision=stored.claim_revision + 1)
             request_json = json.dumps(request.to_json(include_task_digests=False), ensure_ascii=False, sort_keys=True)
             connection.execute(
                 table.update()
@@ -447,6 +551,8 @@ def stored_evaluation(row: RowMapping | Mapping[str, Any]) -> StoredEvaluation:
         request["task_digests"] = json.loads(task_digests_json)
     return StoredEvaluation(
         evaluation_id=str(row["evaluation_id"]),
+        claim_revision=int(row.get("claim_revision") or 0),
+        published_claim_revision=int(row.get("published_claim_revision") or 0),
         owner=str(row["owner"]),
         request=ArtifactEvaluationRequest.from_json(request),
         state=row["state"],
@@ -459,6 +565,7 @@ def stored_evaluation(row: RowMapping | Mapping[str, Any]) -> StoredEvaluation:
 
 __all__ = [
     "SQLEvaluationStore",
+    "evaluation_claim_table",
     "evaluation_digest_table",
     "evaluation_progress_table",
     "evaluation_start_table",

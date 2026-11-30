@@ -761,6 +761,9 @@ Evaluation service and Harbor task imports.
    ``evaluation.require-prepared-templates`` : boolean : false
        Run each e2b evaluation rollout only from the templates that its task's template item prepared; a trial then builds no template. A rollout whose template item failed reports that error and runs no trial.
 
+   ``evaluation.group-rollout-claims`` : boolean : false
+       Enforce rollout limits in the queue for new evaluations. Upgrade all controllers, evaluation workers and rollout readers before enabling this setting.
+
    ``evaluation.pin-task-files`` : boolean : false
        Use the task files selected at evaluation acceptance for all attempts of that evaluation. Startup refuses true with an evaluation.task-template-builder that does not override build_for_version.
 

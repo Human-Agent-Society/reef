@@ -141,7 +141,12 @@ def test_the_evaluation_list_can_omit_digests_without_changing_the_stored_reques
                 return super().newest(limit=limit)
 
         legacy = LegacyStore(
-            evaluations.database, evaluations.table, evaluations.starts, evaluations.digests, evaluations.progress
+            evaluations.database,
+            evaluations.table,
+            evaluations.starts,
+            evaluations.digests,
+            evaluations.progress,
+            evaluations.claims,
         )
         assert legacy.newest_for_list(limit=1) == (created,)
 
@@ -283,3 +288,40 @@ def test_a_request_configures_exactly_one_side_of_the_policy():
         if key not in ("max_concurrent_rollouts", "max_failed_fraction", "log_probs")
     }
     assert ArtifactEvaluationRequest.from_json(stored_earlier) == REQUEST
+
+
+def test_claim_publication_tracks_the_latest_limit_and_pending_work_per_scenario(storage):
+    request = replace(REQUEST, task_names=("add",), task_digests=("b" * 64,), max_concurrent_rollouts=3)
+    with closing(storage.open("math")) as current, closing(storage.open("other")) as other:
+        store = current.evaluations
+        data = {"owner": "owner", "request": request, "created_at": 1.0, "grouped_first_work": "seed"}
+        key = EvaluationStart("start", "0" * 64, "seed")
+        with pytest.raises(ValueError, match="first work"):
+            store.create(evaluation_id="conflict", start=key, **{**data, "grouped_first_work": "other"})
+        assert store.read("conflict") is None
+        first = store.create(evaluation_id="a", start=key, **data)
+        store.create(evaluation_id="b", **data)
+        other.evaluations.create(evaluation_id="a", **data)
+        store.create(evaluation_id="later", owner="owner", request=REQUEST, created_at=9.0)
+        assert store.read_started("start", "0" * 64) == (first, "seed")
+        assert store.pending_claims(after="", limit=1) == ("a",)
+        assert store.pending_claims(after="a", limit=1) == ("b",)
+        assert other.evaluations.pending_claims(after="", limit=10) == ("a",)
+        store.confirm_claim_limit("a", 1)
+        assert store.pending_claims(after="", limit=1) == ("a",)
+        store.complete_start("a")
+        assert store.pending_claims(after="", limit=2) == ("b",)
+        changed = store.limit_rollouts("a", 1)
+        assert (changed.claim_revision, changed.published_claim_revision) == (2, 1)
+        assert store.limit_rollouts("a", 1) == changed
+        store.confirm_claim_limit("a", 1)
+        assert store.read("a") == changed
+        assert store.pending_claims(after="", limit=2) == ("a", "b")
+        store.confirm_claim_limit("a", 2)
+        recovered = store.read("a")
+        assert recovered.published_claim_revision == recovered.claim_revision == 2
+        assert recovered.request.task_digests == request.task_digests
+        assert "claim_revision" not in recovered.to_json() and "published_claim_revision" not in recovered.to_json()
+        assert store.read_started("start", "0" * 64) == (recovered, None)
+        assert other.evaluations.read("a").published_claim_revision == 0
+        assert other.evaluations.pending_start("a") == "seed"

@@ -282,6 +282,10 @@ class WorkQueue(ABC):
         unchanged if its payload equals ``work.payload``, else raise ``WorkConflictError``.
         Replaying grouped work must also preserve its group, scenario and work kind."""
 
+    def delayed_group_items(self, queue: str, scenario: str, group: str, *, now: float) -> int:
+        """Count queued members whose next attempt is due after now."""
+        raise NotImplementedError("this queue does not support claim groups")
+
     def set_claim_limit(self, queue: str, scenario: str, group: str, *, revision: int, limit: int | None) -> None:
         """Publish the group's active lease limit. Older revisions have no effect. None removes the limit.
 

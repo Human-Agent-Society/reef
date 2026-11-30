@@ -88,6 +88,9 @@ class StoredEvaluation:
 
     Purpose: an ``EvaluationStore`` makes it; the evaluation service reads it
     and answers the evaluation routes with ``to_json``.
+
+    Claim revisions are internal to the scenario store. Zero selects legacy admission.
+    A positive revision requests a queue policy. The published revision records its latest confirmation.
     """
 
     evaluation_id: str
@@ -98,6 +101,8 @@ class StoredEvaluation:
     finished_at: float | None = None
     result: PolicyEvaluation | None = None
     error: str | None = None
+    claim_revision: int = 0
+    published_claim_revision: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.evaluation_id, str) or not self.evaluation_id:
@@ -124,6 +129,18 @@ class StoredEvaluation:
             raise ValueError("a stored evaluation has an error exactly when it failed")
         if self.error is not None and (not isinstance(self.error, str) or not self.error):
             raise ValueError("a stored evaluation's error is a non-empty string")
+
+        if (
+            type(self.claim_revision) is not int
+            or type(self.published_claim_revision) is not int
+            or not (0 <= self.published_claim_revision <= self.claim_revision)
+        ):
+            raise ValueError("claim revisions must be integers with 0 <= published <= requested")
+
+    @property
+    def uses_claim_group(self) -> bool:
+        """Whether queue claims enforce this evaluation's limit. The first desired revision is one."""
+        return self.claim_revision > 0
 
     @property
     def mean_score(self) -> float | None:
@@ -268,8 +285,12 @@ class KeyedEvaluationStore(EvaluationStore):
         created_at: float,
         state: Literal["queued", "running"] = "running",
         start: EvaluationStart | None = None,
+        grouped_first_work: str | None = None,
     ) -> StoredEvaluation:
         """Save a new evaluation in ``state`` and return it.
+        With ``grouped_first_work``, store the serialized first item and revision one in this transaction.
+        Keep the first item available to recovery until ``complete_start``, including for an unkeyed request.
+
 
         With ``start``, reserve its ID and save the first work item in the same transaction.
         Raise ``ValueError`` when the store holds ``evaluation_id``.
@@ -286,6 +307,14 @@ class KeyedEvaluationStore(EvaluationStore):
     @abstractmethod
     def start_ids(self, evaluation_ids: Sequence[str]) -> dict[str, str]:
         """Return the start ID of each of ``evaluation_ids`` that a start with an ID made, by evaluation ID."""
+
+    def pending_claims(self, *, after: str, limit: int) -> tuple[str, ...]:
+        """List evaluations after this ID with an unpublished claim policy or an unfinished grouped start."""
+        return ()
+
+    def confirm_claim_limit(self, evaluation_id: str, revision: int) -> None:
+        """Record queue publication only if this evaluation still requests this revision."""
+        raise NotImplementedError("this store does not support claim groups")
 
     @abstractmethod
     def pending_starts(self) -> tuple[tuple[str, str], ...]:

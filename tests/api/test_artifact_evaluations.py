@@ -3930,3 +3930,222 @@ def test_automatic_evaluation_skips_a_component_that_an_earlier_commit_made(monk
     evaluations.evaluate_new(NewArtifact("s", "artifact:carried", None, "storage:2"))
     evaluations.evaluate_new(NewArtifact("s", "artifact:new", None, "storage:2"))
     assert accepted == ["artifact:new"]
+
+
+@pytest.mark.parametrize("keyed", [False, True])
+def test_ready_sibling_runs_while_a_grouped_rollout_waits_for_capacity(tmp_path: Path, keyed: bool) -> None:
+    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
+    evaluations = ArtifactEvaluations(dispatcher, group_rollout_claims=True)
+    queue = dispatcher.queue
+    route = "/reef/scenarios/s/evaluations"
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact = await created(client, tmp_path, "large", "small")
+            body = {
+                "artifact_id": artifact,
+                "harness": {"name": "terminus-2"},
+                "environment": "e2b",
+                "rollouts_per_task": 1,
+                "max_concurrent_rollouts": 1,
+            }
+            if keyed:
+                body["start_id"] = "accepted"
+            reply = await client.post(route, headers=AUTH, json=body)
+            assert reply.status == 202, await reply.text()
+            evaluation_id = (await reply.json())["evaluation_id"]
+            for _ in range(2):
+                template = queue.take(EVALUATIONS_QUEUE, "prepare", [TASK_TEMPLATE_KIND])
+                assert template is not None
+                queue.finish(EVALUATIONS_QUEUE, template.id, "prepare", {})
+            evaluations.results.settle("s", evaluation_id)
+            kinds = [EVALUATION_ROLLOUT_KIND, "evaluation_rollout_grouped"]
+            first = queue.take(EVALUATIONS_QUEUE, "first", kinds)
+            assert first.payload["task_name"] == "large"
+            due = time.time() + 60
+            queue.give_back(
+                EVALUATIONS_QUEUE, first.id, "first", attempt=1, available_at=due, error="capacity", deferred=True
+            )
+            evaluations.results.settle("s", evaluation_id)
+            sibling = queue.take(EVALUATIONS_QUEUE, "sibling", kinds)
+            assert sibling is not None and sibling.payload["task_name"] == "small"
+            assert queue.take(EVALUATIONS_QUEUE, "competing", kinds, now=due) is None
+            queue.finish(EVALUATIONS_QUEUE, sibling.id, "sibling", {"score": 0.0})
+            retried = queue.take(EVALUATIONS_QUEUE, "placed", kinds, now=due)
+            assert (retried.id, retried.attempt_count, retried.deferred_attempt_count) == (first.id, 2, 1)
+            queue.finish(EVALUATIONS_QUEUE, first.id, "placed", {"score": 1.0}, now=due)
+            evaluations.results.settle("s", evaluation_id)
+            detail = await (await client.get(f"{route}/{evaluation_id}", headers=AUTH)).json()
+            assert detail["state"] == "finished" and detail["mean_score"] == 0.5
+            assert queue.take(EVALUATIONS_QUEUE, "extra", kinds, now=due) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["before_policy", "after_policy", "after_first_work"])
+def test_grouped_start_recovers_its_policy_and_first_work_without_a_client_retry(
+    tmp_path: Path, monkeypatch, failure
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
+    evaluations = ArtifactEvaluations(dispatcher, group_rollout_claims=True)
+    queue = dispatcher.queue
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact = await created(client, tmp_path, "a", "b")
+            evaluations.results.close()
+            body = {"artifact_id": artifact, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
+            publish, append = queue.set_claim_limit, queue.append
+
+            def interrupted_policy(*args, **kwargs):
+                if failure != "before_policy":
+                    publish(*args, **kwargs)
+                raise OSError("simulated interruption")
+
+            def interrupted_append(*args, **kwargs):
+                append(*args, **kwargs)
+                raise OSError("simulated interruption")
+
+            with monkeypatch.context() as crash:
+                if failure == "after_first_work":
+                    crash.setattr(queue, "append", interrupted_append)
+                else:
+                    crash.setattr(queue, "set_claim_limit", interrupted_policy)
+                reply = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
+                assert reply.status == 202, await reply.text()
+                accepted = (await reply.json())["evaluation_id"]
+            with dispatcher.locked_scenario("s") as current:
+                store = current.store.evaluations
+                [stored] = store.newest()
+                assert stored.evaluation_id == accepted
+                assert store.pending_start(stored.evaluation_id) is not None
+                assert not store.start_ids([stored.evaluation_id])
+            if failure == "before_policy":
+                recovered = evaluations
+                recovered.results.recover_next_claim_page()
+            else:
+                recovered = ArtifactEvaluations(dispatcher)
+                recovered.results.fail_stopped()
+            recovered.results.settle("s", stored.evaluation_id)
+            actual = recovered.get("s", stored.evaluation_id)
+            assert actual.state == "running" and actual.claim_revision == actual.published_claim_revision == 1
+            assert store.pending_start(stored.evaluation_id) is None
+            item = queue.take(EVALUATIONS_QUEUE, "recovered", ["evaluation_rollout_grouped"])
+            assert item is not None and item.claim_group == actual.evaluation_id and item.attempt_count == 1
+            assert queue.take(EVALUATIONS_QUEUE, "legacy", [EVALUATION_ROLLOUT_KIND]) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("initial_limit", "new_limit", "applied"), [(2, 1, False), (2, 3, True), (None, 1, True)])
+def test_retry_recovers_a_changed_claim_limit_and_preserves_an_active_peer(
+    tmp_path, monkeypatch, initial_limit, new_limit, applied
+):
+    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
+    evaluations = ArtifactEvaluations(dispatcher, group_rollout_claims=True)
+    queue = dispatcher.queue
+    kinds = ["evaluation_rollout_grouped"]
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact = await created(client, tmp_path, "a", "b")
+            evaluations.results.close()
+            run = evaluations.start(
+                "s",
+                {
+                    "artifact_id": artifact,
+                    "harness": {"name": "terminus-2"},
+                    "max_concurrent_rollouts": initial_limit,
+                    "rollouts_per_task": 1,
+                },
+            )
+            evaluation_id = run.evaluation_id
+            failed = queue.take(EVALUATIONS_QUEUE, "first", kinds)
+            peer = queue.take(EVALUATIONS_QUEUE, "peer", kinds)
+            queue.fail(EVALUATIONS_QUEUE, failed.id, "first", "sandbox stopped", retryable=False)
+            expected = {failed.id: 1}
+            publish = queue.set_claim_limit
+
+            def interrupt(*args, **kwargs):
+                if applied:
+                    publish(*args, **kwargs)
+                raise OSError("lost queue response")
+
+            changes = {"max_concurrent_rollouts": new_limit}
+            with monkeypatch.context() as crash:
+                crash.setattr(queue, "set_claim_limit", interrupt)
+                with pytest.raises(OSError, match="lost queue response"):
+                    evaluations.retry("s", evaluation_id, changes, expected_attempts=expected)
+            pending = evaluations.get("s", evaluation_id)
+            assert (
+                pending.request.max_concurrent_rollouts,
+                pending.claim_revision,
+                pending.published_claim_revision,
+            ) == (new_limit, 2, 1)
+            restored = ArtifactEvaluations(dispatcher)
+            restored.results.fail_stopped()
+            assert restored.get("s", evaluation_id).published_claim_revision == 2
+            restored.retry("s", evaluation_id, changes, expected_attempts=expected)
+            assert queue.read(EVALUATIONS_QUEUE, peer.id) == peer
+            if new_limit == 1:
+                assert queue.take(EVALUATIONS_QUEUE, "blocked", kinds) is None
+                queue.finish(EVALUATIONS_QUEUE, peer.id, "peer", {"score": 0.0})
+                restored.results.settle("s", evaluation_id)
+            retried = queue.take(EVALUATIONS_QUEUE, "retry", kinds)
+            assert (retried.id, retried.attempt_count) == (failed.id, 2)
+            restored.retry("s", evaluation_id, changes, expected_attempts=expected)
+            if new_limit > 1:
+                queue.finish(EVALUATIONS_QUEUE, peer.id, "peer", {"score": 0.0})
+            queue.finish(EVALUATIONS_QUEUE, retried.id, "retry", {"score": 1.0})
+            restored.results.settle("s", evaluation_id)
+            assert restored.get("s", evaluation_id).state == "finished"
+            assert queue.take(EVALUATIONS_QUEUE, "extra", kinds) is None
+
+    asyncio.run(run())
+
+
+def test_cancelled_grouped_start_keeps_first_work_for_resume(tmp_path, monkeypatch):
+    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
+    evaluations = ArtifactEvaluations(dispatcher, group_rollout_claims=True)
+    queue = dispatcher.queue
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact = await created(client, tmp_path, "a")
+            evaluations.results.close()
+            body = {
+                "artifact_id": artifact,
+                "harness": {"name": "terminus-2"},
+                "environment": "e2b",
+                "start_id": "cancelled-start",
+                "max_concurrent_rollouts": 1,
+                "rollouts_per_task": 1,
+            }
+
+            def unavailable(*args, **kwargs):
+                raise OSError("queue unavailable")
+
+            with monkeypatch.context() as crash:
+                crash.setattr(queue, "append", unavailable)
+                assert evaluations.start("s", body).state == "running"
+            with dispatcher.locked_scenario("s") as current:
+                [pending] = current.store.evaluations.newest(limit=1)
+            evaluation_id = pending.evaluation_id
+            evaluations.cancel("s", evaluation_id)
+            recovered = ArtifactEvaluations(dispatcher)
+            recovered.results.fail_stopped()
+            assert recovered.start("s", body).state == "failed"
+            assert queue.take(EVALUATIONS_QUEUE, "prepare", [TASK_TEMPLATE_KIND]) is None
+            recovered.resume("s", evaluation_id, {"max_concurrent_rollouts": None})
+            template = queue.take(EVALUATIONS_QUEUE, "prepare", [TASK_TEMPLATE_KIND])
+            queue.finish(EVALUATIONS_QUEUE, template.id, "prepare", {})
+            recovered.results.settle("s", evaluation_id)
+            item = queue.take(EVALUATIONS_QUEUE, "worker", ["evaluation_rollout_grouped"])
+            assert item.claim_group == evaluation_id and item.attempt_count == 1
+            queue.finish(EVALUATIONS_QUEUE, item.id, "worker", {"score": 1.0})
+            recovered.results.settle("s", evaluation_id)
+            final = recovered.get("s", evaluation_id)
+            assert final.state == "finished" and final.mean_score == 1.0
+            assert final.claim_revision == final.published_claim_revision == 2
+
+    asyncio.run(run())

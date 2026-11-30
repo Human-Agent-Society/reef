@@ -49,6 +49,9 @@ Starts an evaluation.
 
    ``max_concurrent_rollouts`` : integer or null
        Rollouts at once; ``evaluation.max-sandboxes`` limits each process.
+       With grouped claims enabled at acceptance, this limit counts active leases across workers.
+       A task in capacity backoff releases its slot. A ready sibling can use it.
+       Turning off grouped claims only affects new evaluations. Drain enrolled work and finish any planned retries before rolling back services.
 
    ``max_failed_fraction`` : number or null
        Between 0 and 1: stop when more rollouts fail, checked once 10 ended (or all of a smaller run).

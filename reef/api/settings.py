@@ -426,6 +426,14 @@ class ServiceSettings:
             " reports that error and runs no trial."
         ),
     )
+    evaluation_group_rollout_claims: bool = config_option(
+        False,
+        public_path=("evaluation", "group_rollout_claims"),
+        help=(
+            "Enforce rollout limits in the queue for new evaluations. "
+            "Upgrade all controllers, evaluation workers and rollout readers before enabling this setting."
+        ),
+    )
     evaluation_pin_task_files: bool = config_option(
         False,
         public_path=("evaluation", "pin_task_files"),
@@ -735,6 +743,8 @@ class ServiceSettings:
             TrialObserver.reference(self.evaluation_trial_observer, setting="evaluation.trial_observer")
         if not isinstance(self.evaluation_require_prepared_templates, bool):
             raise ValueError("evaluation.require_prepared_templates must be true or false")
+        if not isinstance(self.evaluation_group_rollout_claims, bool):
+            raise ValueError("evaluation.group_rollout_claims must be true or false")
         if not isinstance(self.evaluation_pin_task_files, bool):
             raise ValueError("evaluation.pin_task_files must be true or false")
         if self.evaluation_task_template_builder is not None:
