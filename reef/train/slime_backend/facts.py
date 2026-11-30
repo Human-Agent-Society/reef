@@ -267,6 +267,10 @@ class SlimeFacts(TrainingBackendFacts):
     def __post_init__(self) -> None:
         if not isinstance(self.hf_checkpoint, str) or not self.hf_checkpoint:
             raise ValueError("SlimeFacts.hf_checkpoint must be a non-empty string")
+        if not isinstance(self.rollout, SlimeRolloutOptions):
+            raise ValueError("SlimeFacts.rollout must be a SlimeRolloutOptions")
+        if not isinstance(self.objectives, RecipeObjectives):
+            raise ValueError("SlimeFacts.objectives must be a RecipeObjectives")
         if isinstance(self.lora_rank, bool) or not isinstance(self.lora_rank, int) or self.lora_rank < 0:
             raise ValueError("SlimeFacts.lora_rank must be an int that is at least 0")
         if self.lora_rank == 0:
