@@ -22,7 +22,7 @@ from reef.api.assembly import build_dispatcher
 from reef.api.settings import ServiceSettings
 from reef.core.atif_payloads import canonical_json
 from reef.core.errors import ReefError
-from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
+from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationCallTotals, EvaluationTrajectory
 from reef.core.job_data import JobData
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType
 from reef.core.trajectory_index import call_key, trajectory_calls
@@ -145,6 +145,105 @@ def test_the_same_content_again_changes_nothing_and_other_content_is_a_conflict_
     assert [item.item_id for item in store.query("acme")] == ["t1"]
 
 
+@pytest.mark.parametrize("store", ["sqlite-memory", "sqlite", "postgres"], indirect=True)
+def test_trajectory_publication_preserves_the_previous_revision_on_interruption_or_conflict(store):
+    def ids():
+        return [item.item_id for item in store.query("acme", trajectory_set="tests", content=False)]
+
+    old = trajectory("old", trajectory_sets=["tests"])
+    a = trajectory("a", trajectory_sets=["tests"])
+    b = trajectory("b", trajectory_sets=["tests"])
+    store.create("acme", [old, trajectory("conflict", "other")])
+
+    def interrupted():
+        yield a
+        assert ids() == ["old"]
+        raise RuntimeError("interrupted")
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        store.replace_trajectories("acme", interrupted(), ["old"])
+    with pytest.raises(ItemConflictError):
+        store.replace_trajectories("acme", iter([a, trajectory("conflict", "changed")]), ["old"])
+    assert ids() == ["old"] and store.read("acme", "a") is None
+
+    def revision():
+        yield a
+        assert ids() == ["old"]
+        yield b
+
+    store.replace_trajectories("acme", revision(), previous_ids=["old"])
+    assert ids() == ["a", "b"]
+    store.replace_trajectories("acme", iter([a, b]), ["old"])
+    assert ids() == ["a", "b"] and store.read("acme", "old") is None
+    store.replace_trajectories("acme", iter(()), ["a", "b"])
+    assert ids() == []
+
+
+def test_a_store_without_atomic_publication_keeps_its_existing_api(tmp_path):
+    with closing(LocalTaskFileStore(tmp_path)) as files, closing(MemoryDataStore(files)) as store:
+        store.create("acme", [trajectory("existing")])
+        with pytest.raises(NotImplementedError, match="atomic trajectory publication"):
+            store.replace_trajectories("acme", iter([trajectory("new")]), ["existing"])
+        assert [item.item_id for item in store.query("acme")] == ["existing"]
+
+
+def test_a_concurrent_unrelated_write_survives_trajectory_publication(open_durable_store):
+    with closing(open_durable_store()) as writer, closing(open_durable_store()) as other:
+        writer.create("acme", [trajectory("old")])
+        staged, resume = threading.Event(), threading.Event()
+
+        def revision():
+            yield trajectory("new")
+            staged.set()
+            assert resume.wait(5)
+
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(writer.replace_trajectories, "acme", revision(), ["old"])
+            try:
+                assert staged.wait(5)
+                other.create("acme", [trajectory("independent")])
+            finally:
+                resume.set()
+            job.result(timeout=5)
+        assert [item.item_id for item in other.query("acme")] == ["independent", "new"]
+
+
+def test_a_reader_sees_only_whole_trajectory_revisions(open_durable_store, monkeypatch):
+    with closing(open_durable_store()) as writer, closing(open_durable_store()) as reader:
+        writer.create("acme", [trajectory("old")])
+        inserted, resume = threading.Event(), threading.Event()
+        original = writer.write_new_items
+
+        def wait_after_first_insert(connection, values):
+            result = original(connection, values)
+            if not inserted.is_set():
+                inserted.set()
+                assert resume.wait(5)
+            return result
+
+        monkeypatch.setattr(writer, "write_new_items", wait_after_first_insert)
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(
+                writer.replace_trajectories, "acme", iter([trajectory("one"), trajectory("two")]), ["old"]
+            )
+            try:
+                assert inserted.wait(5)
+                if isinstance(reader, SQLiteDataStore):
+                    # SQLiteDataStore serializes API operations with BEGIN IMMEDIATE. A plain WAL reader
+                    # can inspect the previous committed revision while that writer is still running.
+                    table = reader.items_table
+                    with reader.engine.connect() as connection:
+                        assert list(connection.scalars(select(table.c.item_id).where(table.c.owner == "acme"))) == [
+                            "old"
+                        ]
+                else:
+                    assert [r.item_id for r in reader.query("acme", content=False)] == ["old"]
+            finally:
+                resume.set()
+            job.result(timeout=5)
+        assert [r.item_id for r in reader.query("acme", content=False)] == ["one", "two"]
+
+
 def test_each_owner_sees_only_its_own_items(store):
     store.create("acme", [trajectory("t1", "acme")])
     store.create("globex", [trajectory("t1", "globex")])
@@ -211,6 +310,23 @@ def test_metadata_says_what_an_item_is_and_which_scenarios_use_it(store):
         store.create("acme", [trajectory("y"), trajectory("y")])
     with pytest.raises(ValueError, match="owner"):
         store.create("a/b", [trajectory("y")])
+
+
+def test_changes_to_returned_content_and_metadata_do_not_edit_the_stored_item(store):
+    item = trajectory("t", scenarios={"coding": "train"})
+    (created,) = store.create("owner", [item])
+    created.metadata["scenarios"].clear()
+    found = store.read("owner", "t")
+    found.content["steps"][0]["message"] = "caller edit"
+    (query_item,) = store.query("owner", scenario="coding")
+    assert query_item.content == item.content
+    query_item.metadata["scenarios"].clear()
+    (summary,) = store.read_many("owner", ["t"], content=False)
+    assert summary.content is None and summary.metadata["scenarios"] == {"coding": "train"}
+    summary.metadata["scenarios"].clear()
+    (use,) = store.scenario_items("owner", "coding", kinds=["trajectory"])
+    assert use.item.metadata["scenarios"] == {"coding": "train"}
+    assert json_digest(use.item.content) == created.digest
 
 
 def test_an_update_patches_the_metadata_and_a_scenario_query_follows_it(store):
@@ -709,6 +825,29 @@ def test_writes_of_one_scenario_wait_and_writes_of_another_do_not(postgres_confi
         assert waits.result(timeout=10)
 
 
+def test_evaluation_calls_of_one_scenario_do_not_wait_for_each_other(postgres_config, tmp_path):
+    url, schema = postgres_config
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(PostgresDataStore(url, task_files, schema=schema)) as store:
+        first, second = (item for _, item in (evaluation_call(1, 1, 0), evaluation_call(2, 1, 1)))
+        with ThreadPoolExecutor(1) as pool, store.transaction() as holder:
+            # Another process writes evaluation calls of the scenario.
+            store.lock_scenarios(holder, "acme", [], shared=["coding"])
+            assert pool.submit(store.create, "acme", [first]).result(timeout=10)
+            own = pool.submit(store.create, "acme", calls(1))
+            with pytest.raises(FutureTimeoutError):
+                own.result(timeout=0.5)
+        assert own.result(timeout=10), "a write of the scenario's own records waits for the shared lock"
+        with ThreadPoolExecutor(1) as pool, store.transaction() as holder:
+            # A release of the scenario's nodes, or the end of its generation, locks it alone.
+            store.lock_scenarios(holder, "acme", ["coding"])
+            waits = pool.submit(store.create, "acme", [second])
+            with pytest.raises(FutureTimeoutError):
+                waits.result(timeout=0.5)
+        assert waits.result(timeout=10)
+        assert store.record_links("acme", [first.item_id, second.item_id])[second.item_id].parent == first.item_id
+
+
 def test_creates_that_wait_for_one_scenario_share_a_transaction(postgres_config, tmp_path):
     url, schema = postgres_config
     task_files = LocalTaskFileStore(tmp_path / "task-files")
@@ -1022,6 +1161,57 @@ def test_a_read_sees_one_snapshot_while_a_delete_commits(postgres_config, tmp_pa
         assert reader.read("acme", "coding/call-2") is None
 
 
+def test_a_create_reads_the_parents_of_its_calls_before_it_takes_the_lock(postgres_config, tmp_path, monkeypatch):
+    url, schema = postgres_config
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(PostgresDataStore(url, task_files, schema=schema)) as store:
+        store.create("acme", calls(1))
+        steps: list[str] = []
+        candidates, lock_scenarios = TrajectoryNodes.candidates, PostgresDataStore.lock_scenarios
+
+        def read(self, connection, new_nodes):
+            steps.append("read parents")
+            return candidates(self, connection, new_nodes)
+
+        def lock(self, connection, owner, scenarios, **modes):
+            steps.append("lock")
+            return lock_scenarios(self, connection, owner, scenarios, **modes)
+
+        monkeypatch.setattr(TrajectoryNodes, "candidates", read)
+        monkeypatch.setattr(PostgresDataStore, "lock_scenarios", lock)
+        store.create("acme", calls(2))
+        monkeypatch.undo()
+        # Every write of the scenario waits for the lock, so the parents of a long conversation are read before it.
+        assert steps == ["read parents", "lock"]
+        assert store.read("acme", "coding/call-2").content == calls(2)[0].content
+        assert node_counts(store) == (2, 3), "call-2 continues the node of call-1"
+
+
+def test_a_parent_released_after_the_read_is_no_parent(postgres_config, tmp_path, monkeypatch):
+    url, schema = postgres_config
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with (
+        closing(task_files),
+        closing(PostgresDataStore(url, task_files, schema=schema)) as store,
+        closing(PostgresDataStore(url, task_files, schema=schema)) as other,
+    ):
+        store.create("acme", calls(1))
+        candidates = TrajectoryNodes.candidates
+
+        def read_then_release(self, connection, new_nodes):
+            found = candidates(self, connection, new_nodes)
+            # Another writer releases the node of call-1 between this read and the write.
+            other.delete("acme", "coding/call-1")
+            other.purge("acme", "coding/call-1")
+            return found
+
+        monkeypatch.setattr(TrajectoryNodes, "candidates", read_then_release)
+        store.create("acme", calls(2))
+        monkeypatch.undo()
+        assert store.read("acme", "coding/call-2").content == calls(2)[0].content
+        assert node_counts(store) == (1, 1), "call-2 is a root: it keeps all of its messages"
+
+
 def test_a_record_link_is_checked_at_construction():
     for parent, entry_count in (("", 1), ("a", -1), ("a", True), (3, 1)):
         with pytest.raises(ValueError, match="record link"):
@@ -1248,6 +1438,115 @@ def test_the_calls_of_one_rollout_leave_out_the_other_rollouts_of_the_evaluation
     assert [item.item_id for item in kept] == ["coding/e1:1:1:1:verifier:0", "coding/e1:1:1:1:0"]
     assert not list(evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(1, 0)))
     assert len(list(evaluation_call_items(store, "acme", "coding", "e1", content=False))) == 4
+
+
+def rollout_call(
+    task_index: int,
+    attempt: int,
+    index: int,
+    *,
+    caller: str = "agent",
+    status: int = 200,
+    tokens: tuple[int | None, int | None] = (3, 2),
+    scenario: str = "coding",
+) -> NewItem:
+    """The record item of call ``index`` of ``caller`` of attempt ``attempt`` of rollout ``(task_index, 0)`` of
+    evaluation ``e1`` of ``scenario``, without bodies."""
+    summary = EvaluationCallSummary(
+        task_index, 0, attempt, index, "/v1/chat/completions", status, 10.0, 0.5, *tokens,
+        "stop" if status == 200 else None, 0, caller,
+    )  # fmt: skip
+    return evaluation_call_item(scenario, "a1", "e1", EvaluationCall(summary, None, None))
+
+
+def totals(*values: tuple[int, str, int, int, int, int]) -> dict:
+    """``RolloutCallTotals`` from ``(attempt, caller, count, failed, prompt_tokens, completion_tokens)`` rows."""
+    return {(attempt, caller): EvaluationCallTotals(*counts) for attempt, caller, *counts in values}
+
+
+def test_the_store_adds_up_the_calls_of_each_rollout_as_they_are_written(store):
+    first = [rollout_call(1, 1, 0), rollout_call(1, 1, 1, status=500, tokens=(None, None)), rollout_call(1, 2, 0)]
+    store.create("acme", first)
+    store.create("acme", [first[0], rollout_call(1, 1, 0, caller="verifier", tokens=(7, None)), rollout_call(2, 1, 0)])
+    # Calls of another scenario or owner, and items that are no calls, count in no total of this evaluation.
+    store.create("acme", [rollout_call(1, 1, 5, scenario="other"), trajectory("coding/e1:1:0:not-a-call")])
+    store.create("another-owner", [rollout_call(1, 1, 9)])
+    rollout_one = totals((1, "agent", 2, 1, 3, 2), (2, "agent", 1, 0, 3, 2), (1, "verifier", 1, 0, 7, 0))
+    assert store.rollout_call_totals("acme", "coding", "e1", None) == {
+        (1, 0): rollout_one,
+        (2, 0): totals((1, "agent", 1, 0, 3, 2)),
+    }, "a call that the owner stores already counts once"
+    assert store.rollout_call_totals("acme", "coding", "e1", [(1, 0), (1, 1), (3, 0)]) == {(1, 0): rollout_one}
+    assert store.rollout_call_totals("acme", "coding", "e2", None) == {}
+    assert store.delete("acme", first[2].item_id)
+    assert store.rollout_call_totals("acme", "coding", "e1", [(1, 0)]) == {
+        (1, 0): totals((1, "agent", 2, 1, 3, 2), (1, "verifier", 1, 0, 7, 0))
+    }, "a deleted call leaves its totals, and an attempt without a call has none"
+    store.restore("acme", [first[2].item_id])
+    assert store.rollout_call_totals("acme", "coding", "e1", [(1, 0)]) == {(1, 0): rollout_one}
+
+
+def test_a_store_counts_the_calls_that_it_kept_before_it_kept_their_totals(open_durable_store, monkeypatch):
+    monkeypatch.setattr("reef.storage.sql.data.CALL_TOTAL_FILL_SEQUENCES", 2)
+    with closing(open_durable_store()) as store:
+        store.create("acme", [rollout_call(1, 1, index) for index in range(3)])
+        store.create("acme", [trajectory("t1"), rollout_call(2, 1, 0), rollout_call(1, 1, 0, scenario="other")])
+        # The database of an earlier Reef has the items and no table of totals.
+        with store.transaction() as connection:
+            store.call_totals_table.drop(connection)
+            store.call_total_fill_table.drop(connection)
+    with closing(open_durable_store()) as store:
+        assert store.rollout_call_totals("acme", "coding", "e1", None) is None, "the earlier calls are not counted"
+        store.write_rollout_call_totals("acme", "coding", "e1", (1, 0), totals((1, "agent", 9, 0, 0, 0)))
+        # Calls that this Reef writes count at once, and the fill does not count them again.
+        later = rollout_call(1, 1, 3)
+        store.create("acme", [later])
+        assert not store.fill_call_totals(0.0), "a fill stops after a page when its time is up"
+        assert store.delete("acme", later.item_id) and store.restore("acme", [later.item_id])
+        assert store.fill_call_totals(60.0)
+        assert store.rollout_call_totals("acme", "coding", "e1", None) == {
+            (1, 0): totals((1, "agent", 4, 0, 12, 8)),
+            (2, 0): totals((1, "agent", 1, 0, 3, 2)),
+        }
+        assert store.fill_call_totals(60.0), "a complete fill reads nothing"
+    with closing(open_durable_store()) as store:
+        assert store.rollout_call_totals("acme", "other", "e1", None) == {(1, 0): totals((1, "agent", 1, 0, 3, 2))}
+
+
+def test_a_reader_repairs_the_totals_of_one_rollout(open_durable_store):
+    with closing(open_durable_store()) as store:
+        store.create("acme", [rollout_call(1, 1, 0), rollout_call(1, 2, 0), rollout_call(2, 1, 0)])
+        repaired = totals((1, "agent", 5, 1, 0, 0), (3, "verifier", 1, 0, 2, 2))
+        store.write_rollout_call_totals("acme", "coding", "e1", (1, 0), repaired)
+        assert store.rollout_call_totals("acme", "coding", "e1", None) == {
+            (1, 0): repaired,
+            (2, 0): totals((1, "agent", 1, 0, 3, 2)),
+        }
+        store.write_rollout_call_totals("acme", "coding", "e1", (2, 0), {})
+        assert store.rollout_call_totals("acme", "coding", "e1", [(2, 0)]) == {}
+
+
+def test_a_prefix_read_reads_the_index_range_of_the_prefix(postgres_config, tmp_path):
+    url, schema = postgres_config
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(PostgresDataStore(url, task_files, schema=schema)) as store:
+        statements: list[str] = []
+
+        def keep(connection, cursor, statement, parameters, context, executemany):
+            if "data_item.item_id" in statement and statement.lstrip().startswith("SELECT"):
+                statements.append(statement)
+
+        store.create("acme", [rollout_call(1, 1, 0)])
+        sqlalchemy.event.listen(store.engine, "before_cursor_execute", keep)
+        try:
+            assert [
+                item.item_id
+                for item in evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(1, 0))
+            ]
+        finally:
+            sqlalchemy.event.remove(store.engine, "before_cursor_execute", keep)
+        # An expression of the sequence, which the primary key does not order, so PostgreSQL reads the ID range.
+        assert statements and all("ORDER BY reef" in text and ".sequence + " in text for text in statements)
 
 
 def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_fresh_sqlite(tmp_path):
@@ -1787,3 +2086,14 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
         connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 8")
     with pytest.raises(ReefError, match="a later Reef wrote them"):
         open_durable_store()
+
+
+def test_sqlite_database_only_read_leaves_the_writer_slot_available(tmp_path):
+    import sqlite3
+
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
+        store.create("acme", [trajectory("t")])
+        with store.transaction(read_only=True) as reader:
+            assert reader.scalar(select(store.items_table.c.item_id)) == "t"
+            with closing(sqlite3.connect(tmp_path / "data-store.sqlite3", timeout=0)) as writer:
+                writer.execute("BEGIN IMMEDIATE")

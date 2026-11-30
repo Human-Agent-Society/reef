@@ -15,6 +15,7 @@ the same custom-objective path a reader's package would.
 
 from __future__ import annotations
 
+from argparse import Namespace
 from collections.abc import Hashable, Mapping
 from dataclasses import replace
 from typing import Any, Self
@@ -26,12 +27,25 @@ from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.context import PipelineContext
 from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import Sample2Job, Sample2JobSettings
+from reef.train.slime_backend.algorithm import SlimeAlgorithm
 from reef.train.slime_backend.objectives import SlimeObjective
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
 from reef.train.types import JobData, Sample, TrajectorySample, trajectory_groups
 
 GROUPED_PG_OBJECTIVE = "tests.support.grouped_pg:GroupedPolicyObjective"
+PG_FAMILY = "tests.support.grouped_pg:PgAlgorithm"
+
+
+class PgAlgorithm(SlimeAlgorithm):
+    """The ``pg`` family: Slime's ``policy_loss`` with one advantage for each sample."""
+
+    loss_family = "pg"
+    loss_type = "policy_loss"
+    advantages = "required"
+
+    def validate_specific_args(self, args: Namespace, source: str) -> None:
+        pass
 
 
 class GroupedPolicyObjective(SlimeObjective):

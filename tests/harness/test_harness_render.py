@@ -22,7 +22,7 @@ from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
 from reef.harness.adapters.descriptor import AdapterDescriptor, AdapterRenderer, DescriptorError, load_descriptor
 from reef.harness.adapters.hermes.render import DEFAULT_IDENTITY
 from reef.harness.adapters.opencode.render import read_frontmatter
-from reef.harness.tasks.model_binding import ModelBinding, ModelBindingError
+from reef.harness.runs.model_binding import ModelBinding, ModelBindingError
 from reef.harness.tree import HarnessTree, RenderError, render_tree, validate_tree
 
 GOLDENS = Path(__file__).parent / "data" / "harness_goldens"
@@ -719,6 +719,26 @@ def test_opencode_runs_offer_only_the_binding_provider() -> None:
     assert "OPENCODE_ENABLE_EXA" not in OPENCODE.env
 
 
+def test_opencode_disables_title_generation_by_default_and_allows_override() -> None:
+    """Headless runs disable opencode's hidden title agent in opencode.json by default so they do not make an extra
+    title-generation model call; a tree can explicitly re-enable it in config/primary.json (which Reef's plugin
+    merges over opencode.json), and a layer leaves the user's config alone."""
+    default_tree = HarnessTree({})
+    assert validate_tree(default_tree, OPENCODE).passed
+    rendered = render({}, OPENCODE)
+    assert json.loads(rendered["opencode/opencode.json"])["agent"] == {"title": {"disable": True}}
+    assert json.loads(rendered["plugin/config.json"]) == {}
+
+    override_files = config({"agent": {"title": {"disable": False}}})
+    assert validate_tree(HarnessTree(override_files), OPENCODE).passed
+    assert json.loads(render(override_files, OPENCODE)["plugin/config.json"]) == {
+        "agent": {"title": {"disable": False}}
+    }
+
+    layer_files = render_tree(default_tree, OPENCODE, layer=True)
+    assert "agent" not in json.loads(layer_files["opencode/opencode.json"])
+
+
 @pytest.mark.parametrize(
     ("text", "message"),
     [
@@ -872,11 +892,12 @@ def test_opencode_command_file_keeps_its_own_name() -> None:
 def test_opencode_tree_keeps_an_agent_that_starts_a_run() -> None:
     """With no default_agent opencode starts a run with its first agent that is neither a subagent nor hidden, and
     fails every run when none is left; its title, summary and compaction agents stay hidden unless the tree says
-    otherwise. An agent given another name is looked up by that name and fails the run that uses it."""
+    otherwise, and title is disabled in run defaults unless the tree explicitly sets disable: false. An agent given
+    another name is looked up by that name and fails the run that uses it."""
     off = {"build": {"disable": True}, "plan": {"disable": True}}
     for data in (
         {"agent": {**off, "chat": {"prompt": "You chat."}}},
-        {"agent": {**off, "title": {"hidden": False}}},
+        {"agent": {**off, "title": {"disable": False, "hidden": False}}},
         {"agent": off, "mode": {"chat": {"prompt": "You chat."}}},
         {"agent": {"build": {"name": "build"}}},
     ):
@@ -885,6 +906,7 @@ def test_opencode_tree_keeps_an_agent_that_starts_a_run() -> None:
         {"agent": off},
         {"agent": {"build": {"mode": "subagent"}, "plan": {"disable": True}}},
         {"agent": {"build": {"hidden": True}, "plan": {"disable": True}}},
+        {"agent": {**off, "title": {"hidden": False}}},
         {"agent": {**off, "title": {"prompt": "Name it."}}},
         {"agent": {**off, "chat": {"prompt": "You chat.", "mode": "subagent"}}},
     ):
@@ -947,8 +969,11 @@ def test_opencode_command_agent_must_be_defined_or_built_in() -> None:
         return {"commands/hi.md": f"---\nagent: {agent}\n---\nSay hi to $ARGUMENTS."}
 
     chat = {"mode": "primary", "permission": {"*": "deny", "websearch": "allow"}}
-    for agent in ("build", "plan", "general", "explore", "title"):
+    for agent in ("build", "plan", "general", "explore"):
         render(command(agent), OPENCODE)
+    with pytest.raises(RenderError, match="command 'hi' names agent 'title', which the tree does not define"):
+        render(command("title"), OPENCODE)
+    render({**config({"agent": {"title": {"disable": False}}}), **command("title")}, OPENCODE)
     render({**config({"agent": {"chat": chat}}), **command("chat")}, OPENCODE)
     render({**config({"mode": {"chat": chat}}), **command("chat")}, OPENCODE)
     with pytest.raises(RenderError, match="command 'hi' names agent 'ghost', which the tree does not define"):
@@ -958,6 +983,10 @@ def test_opencode_command_agent_must_be_defined_or_built_in() -> None:
     inline = {"command": {"hi": {"template": "Hi.", "agent": "ghost"}}}
     with pytest.raises(RenderError, match=r"command 'hi' in config\.json names agent 'ghost'"):
         render(config(inline), OPENCODE)
+    inline_title = {"command": {"hi": {"template": "Hi.", "agent": "title"}}}
+    with pytest.raises(RenderError, match=r"command 'hi' in config\.json names agent 'title'"):
+        render(config(inline_title), OPENCODE)
+    render(config({**inline_title, "agent": {"title": {"disable": False}}}), OPENCODE)
     with pytest.raises(RenderError, match="command 'hi' must not choose a model"):
         render({"commands/hi.md": "---\nmodel: evil/m\n---\nSay hi."}, OPENCODE)
 
@@ -1144,6 +1173,33 @@ def test_an_agent_that_reads_its_task_from_stdin_has_the_task_in_tokens_of_its_o
     data["run"]["task"] = {**data["run"]["task"], **task}
     with pytest.raises(DescriptorError, match=message):
         load_descriptor(write_descriptor(tmp_path, data))
+
+
+@pytest.mark.parametrize(
+    ("adapter", "install", "message"),
+    [
+        ("opencode", {"packages": ["@vscode/ripgrep"]}, "'packages' must be a list of npm packages as name@version"),
+        ("opencode", {"packages": "tool@1"}, "'packages' must be a list of npm packages as name@version"),
+        ("opencode", {"commands": {"rg": "/usr/bin/rg"}}, "'commands' must map command names to relative paths"),
+        ("opencode", {"commands": {"rg": "lib/../../rg"}}, "'commands' must map command names to relative paths"),
+        ("opencode", {"commands": {"r g": "lib/rg"}}, "'commands' must map command names to relative paths"),
+        ("hermes", {"packages": ["tool@1"]}, "'packages' and 'commands' are only for the npm kind"),
+    ],
+)
+def test_an_npm_install_alone_adds_packages_and_commands(tmp_path, adapter: str, install, message: str) -> None:
+    data = descriptor_data(adapter)
+    data["install"] = {**data["install"], **install}
+    with pytest.raises(DescriptorError, match=message):
+        load_descriptor(write_descriptor(tmp_path, data))
+
+
+def test_opencodes_install_adds_rg_from_the_static_build_of_the_containers_cpu() -> None:
+    # Its skill, glob and grep tools run rg and download it when the PATH has none. claude and codex ship their own.
+    install = get_adapter("opencode").install
+    assert install is not None and install.packages == ("@vscode/ripgrep@1.18.0",)
+    assert install.commands == {
+        "rg": "lib/node_modules/@vscode/ripgrep/node_modules/@vscode/ripgrep-linux-{cpu}/bin/rg"
+    }
 
 
 def test_opencode_alone_of_the_bundled_adapters_reads_its_task_from_stdin() -> None:

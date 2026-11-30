@@ -1,7 +1,7 @@
-"""The AIME driver: one embedded Reef service, GEPA's search, two sealed test passes.
+"""The AIME driver: one embedded Reef server, GEPA's search, two sealed test passes.
 
 The method is the recipe (``gepa.yaml``); this file is only the benchmark
-around it. It owns the Reef service in process, so every problem it
+around it. It owns the Reef server in process, so every problem it
 solves is real recorded traffic against the served tree and the method
 reflects on transcripts it actually produced.
 
@@ -9,7 +9,7 @@ One round is one GEPA step: pull the served tree, run the next epoch-shuffled
 minibatch of three training problems as Pi runs against it with a model
 binding pointed back at this service, report each score against the request
 that run recorded, and wait. The third report closes the batch
-(``pipeline.sample2job.config.job_samples: 3``), which is what schedules the step where the method
+(``recipe.jobs.job-samples: 3``), which is what schedules the step where the method
 proposes, the evaluation scores the candidate on the 45 validation problems,
 and a strict mean improvement publishes it. Rounds stop at ``--budget`` metric
 calls; then the seed and the served trees are each scored on the sealed
@@ -60,8 +60,8 @@ from reef.evaluation.harness import History, evaluation_selection
 from reef.harness import run_task
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor
+from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.sync import HARNESS_COMPONENT
-from reef.harness.tasks.model_binding import ModelBinding
 from reef.harness.tree import HarnessTree, TreePatch, render_tree
 from reef.inference.http import HttpInferenceHandler, InferenceProxyRuntime, provider_request_headers
 from reef.recipe.config import recipe_config_from_file_layout
@@ -223,7 +223,7 @@ def default_headers_middleware(scenario: str) -> Any:
 
 
 class RunService:
-    """The in-process Reef service one AIME run owns."""
+    """The in-process Reef server one AIME run owns."""
 
     def __init__(
         self,

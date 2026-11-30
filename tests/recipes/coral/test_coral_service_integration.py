@@ -1,6 +1,6 @@
-"""End-to-end: adapter -> real reef service -> receipt -> journal -> report.
+"""End-to-end: adapter -> real Reef server -> receipt -> journal -> report.
 
-The reef service is real (``reef.api.app.create_app`` with a stub
+The Reef server is real (``reef.api.app.create_app`` with a stub
 inference backend, exactly as reef's own service tests build it); the
 middleware forwards to it over real HTTP. What LiteLLM would contribute in
 production — an opaque proxy hop — is the pass-through the shim reproduces.

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -15,6 +18,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent
 from tests.support.harness_jobs import evolution_config, runtime
 from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.polling import became_true
 from tests.support.runtime_stubs import (
     VERSION_FILE,
     StubFacts,
@@ -25,6 +29,7 @@ from tests.support.runtime_stubs import (
 from tests.support.training_deployment import LocalFacts, LocalServingFactory, facts_component_factory
 from tests.support.trajectories import policy_trajectory
 
+from reef.api import app as service_app
 from reef.api import assembly
 from reef.api import services as service_apps
 from reef.api.app import create_data_app, get_dispatcher
@@ -34,6 +39,7 @@ from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.artifact.files import DirectoryFiles
 from reef.artifact.sources import ArtifactSources, DirectorySource
 from reef.control.dispatcher import Dispatcher
+from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.data_service import DataJob, DataWorker
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.scenario_files import artifact_directory
@@ -46,6 +52,7 @@ from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.job_data import JobData
 from reef.core.snapshot import RootSource
+from reef.core.training_request import TrainingRequest
 from reef.deploy.cli import build_serve_parser
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.service_config import service_config_from_mapping
@@ -219,7 +226,7 @@ def test_a_training_worker_start_failure_closes_its_component_and_queue(
 def test_the_training_service_keeps_composite_harness_evaluation_on_the_served_endpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = replace(settings(tmp_path), served_url="http://reef-control:8000")
+    config = replace(settings(tmp_path), served_url="http://reef-inference:8000")
     # The training service builds the harness training component from the recipe's settings, after the live
     # objects have the served endpoint.
     harness = load_recipe(HarnessEvolutionRecipe, evolution_config(state_dir=str(tmp_path / "harness")), {})
@@ -245,7 +252,7 @@ def test_the_training_service_keeps_composite_harness_evaluation_on_the_served_e
 
     asyncio.run(run())
     assert len(bindings) == 1
-    assert bindings[0].base_url == "http://reef-control:8000/reef/scenarios/math/components/harness/evaluation"
+    assert bindings[0].base_url == "http://reef-inference:8000/reef/scenarios/math/components/harness/evaluation"
     assert bindings[0].api_key is None
 
 
@@ -390,7 +397,7 @@ def test_control_learns_of_records_samples_and_jobs_that_other_processes_add(ini
     watcher.run_once()
     assert changes.records == [*first_records, "math"] and changes.samples == ["math"]
     # A training request that another process queued wakes control once.
-    TrainingRequestQueue(queue).of("math").file("one", {"text": "train"})
+    TrainingRequestQueue(queue).of("math").file(TrainingRequest("train", "", "", id="one"))
     watcher.run_once()
     watcher.run_once()
     assert changes.training_requests == ["math"]
@@ -421,6 +428,32 @@ def test_the_inference_component_answers_from_served_models_alone(tmp_path: Path
                 "/v1/chat/completions", headers={**auth, "x-reef-scenario": "math"}, json={"model": "m"}
             )
             assert missing.status == 404
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("layout", "model_status", "report_status"),
+    [("one process", 400, 400), ("control", 404, 400), ("inference", 400, 404), ("data", 404, 404)],
+)
+def test_the_inference_service_alone_answers_the_model_routes_of_a_split_deployment(
+    tmp_path: Path, layout: str, model_status: int, report_status: int
+) -> None:
+    # 400 is the route's answer to a body without a scenario; 404 is a route that the app does not serve.
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    config = settings(tmp_path)
+    if layout == "one process":
+        app = assembly.build_app(config, environ={})
+    elif layout == "control":
+        app = assembly.build_app(config, environ={}, components=frozenset({"control"}))
+    else:
+        app = build_service_app(layout, config)
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            assert (await client.post("/v1/chat/completions", headers=auth, json={})).status == model_status
+            assert (await client.post("/reef/report", headers=auth, json={})).status == report_status
 
     asyncio.run(run())
 
@@ -721,10 +754,9 @@ def test_control_and_data_load_a_scenario_without_activating_its_engine(tmp_path
     assert component.inference.activated == []
 
 
-@pytest.mark.unit
-def test_the_data_service_reads_the_artifact_that_control_commits_after_the_data_service_loaded(
-    tmp_path: Path,
-) -> None:
+def _control_and_data(tmp_path: Path) -> tuple[Dispatcher, Dispatcher]:
+    """The control dispatcher and the data dispatcher of one deployment: they share its artifact repository, its
+    scenario storage and its coordination store."""
     component = ImportingComponent(tmp_path / "checkpoints")
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
 
@@ -738,27 +770,110 @@ def test_the_data_service_reads_the_artifact_that_control_commits_after_the_data
             components=components,
         )
 
+    return dispatcher(frozenset({"control"})), dispatcher(frozenset({"data"}))
+
+
+def _import_weights(control: Dispatcher, tmp_path: Path) -> str:
+    """Control's commit of an imported weights artifact to scenario ``math``; the artifact ID."""
     weights = tmp_path / "weights"
     weights.mkdir()
     (weights / "config.json").write_text("{}")
     (weights / "model.safetensors").write_bytes(b"w9")
     directory = tmp_path / "store"
     directory.mkdir()
-    control = dispatcher(frozenset({"control"}))
-    data = dispatcher(frozenset({"data"}))
+    imported = control.import_artifact(
+        "math",
+        DirectorySource(weights, source_version="", link=False),
+        None,
+        source={"uri": weights.as_uri(), "version": ""},
+        directory=directory,
+    )
+    return imported.artifact_id
+
+
+@pytest.mark.unit
+def test_the_data_service_reads_the_artifact_that_control_commits_after_the_data_service_loaded(
+    tmp_path: Path,
+) -> None:
+    control, data = _control_and_data(tmp_path)
     try:
         control.get_or_create_scenario("math")
         before = {row["artifact_id"] for row in _listed(data)}
-        imported = control.import_artifact(
-            "math",
-            DirectorySource(weights, source_version="", link=False),
-            None,
-            source={"uri": weights.as_uri(), "version": ""},
-            directory=directory,
-        )
-        assert imported.artifact_id not in before
-        assert imported.artifact_id in {row["artifact_id"] for row in _listed(data)}
-        assert artifact_directory(data, "math", imported.artifact_id, None).is_dir()
+        artifact_id = _import_weights(control, tmp_path)
+        assert artifact_id not in before
+        assert artifact_id in {row["artifact_id"] for row in _listed(data)}
+        assert artifact_directory(data, "math", artifact_id, None).is_dir()
+    finally:
+        data.close()
+        control.close()
+
+
+@pytest.mark.unit
+def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_evaluation_reads_do_not_wait(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A read that needs the newest commit waits for one load of the new instance; a read that does not wait, such
+    as an evaluation read, gets the loaded instance under the scenario's lock while the load runs."""
+    control, data = _control_and_data(tmp_path)
+    try:
+        control.get_or_create_scenario("math")
+        _listed(data)
+        with data.locked_scenario("math") as loaded:
+            behind = loaded
+        artifact_id = _import_weights(control, tmp_path)
+        factory = data.registry._scenario_factory
+        load_or_create = factory.load_or_create
+        loads: list[str] = []
+        started, release = threading.Event(), threading.Event()
+
+        def held_load(scenario: str, start=None):
+            loads.append(scenario)
+            started.set()
+            assert release.wait(20)
+            return load_or_create(scenario, start)
+
+        monkeypatch.setattr(factory, "load_or_create", held_load)
+        with ThreadPoolExecutor(2) as pool:
+            reads = [pool.submit(data.list_artifacts, "math") for _ in range(2)]
+            assert started.wait(20)
+            assert ArtifactEvaluations(data).summaries_json("math") == []
+            with data.locked_scenario("math", wait_for_newest_commit=False) as current:
+                assert current is behind
+            assert not any(read.done() for read in reads)
+            release.set()
+            for read in reads:
+                assert artifact_id in {row["artifact_id"] for row in read.result(timeout=20)}
+        assert loads == ["math"]
+        with data.locked_scenario("math", wait_for_newest_commit=False) as current:
+            assert current is not behind
+        assert became_true(lambda: behind._closed)
+    finally:
+        data.close()
+        control.close()
+
+
+@pytest.mark.unit
+def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next_read_loads_again(
+    tmp_path: Path, monkeypatch
+) -> None:
+    control, data = _control_and_data(tmp_path)
+    try:
+        control.get_or_create_scenario("math")
+        _listed(data)
+        artifact_id = _import_weights(control, tmp_path)
+        factory = data.registry._scenario_factory
+        load_or_create = factory.load_or_create
+        failures = [OSError("the repository is not reachable")]
+
+        def failing_load(scenario: str, start=None):
+            if failures:
+                raise failures.pop()
+            return load_or_create(scenario, start)
+
+        monkeypatch.setattr(factory, "load_or_create", failing_load)
+        with pytest.raises(OSError, match="not reachable"):
+            data.list_artifacts("math")
+        assert artifact_id in {row["artifact_id"] for row in data.list_artifacts("math")}
     finally:
         data.close()
         control.close()
@@ -792,6 +907,33 @@ def test_the_data_service_serves_the_data_routes_and_the_reads_and_control_alone
             assert (await client.get("/reef/namespaces/o/data", headers=auth)).status == 404
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_the_data_service_maintains_its_data_store_on_one_thread_that_answers_no_route(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(service_app, "DATA_STORE_MAINTENANCE_SECONDS", 0.01)
+    dispatcher = assembly.build_dispatcher(settings(tmp_path), environ={}, components=frozenset({"data"}))
+    maintenance_threads: list[int] = []
+    monkeypatch.setattr(dispatcher.data_store, "maintain", lambda: maintenance_threads.append(threading.get_ident()))
+
+    def route_work() -> int:
+        time.sleep(0.05)
+        return threading.get_ident()
+
+    async def run() -> set[int]:
+        async with TestClient(TestServer(create_data_app(dispatcher, tokens=(TOKEN,)))):
+            # A route does its work with ``asyncio.to_thread``: four at once use four threads.
+            route_threads = set(await asyncio.gather(*(asyncio.to_thread(route_work) for _ in range(4))))
+            calls = len(maintenance_threads)
+            while len(maintenance_threads) < calls + 8:
+                await asyncio.sleep(0.01)
+        return route_threads
+
+    route_threads = asyncio.run(asyncio.wait_for(run(), timeout=30))
+    assert len(route_threads) == 4
+    assert len(set(maintenance_threads)) == 1 and not route_threads & set(maintenance_threads)
 
 
 @pytest.mark.unit

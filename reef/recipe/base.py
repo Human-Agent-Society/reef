@@ -15,12 +15,13 @@ from reef.artifact.artifact import Artifact, ArtifactValidator
 from reef.artifact.components import AcceptAnyArtifact, ComponentSpec, ScenarioComponents
 from reef.artifact.repository import DefaultStart
 from reef.core.activation import ActivationRule
+from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports import ReportBase
 from reef.evaluation.activation import build_activation_rule
 from reef.recipe.config_fields import config_field
 from reef.recipe.errors import RecipeConfigError
-from reef.storage.scenario.samples import SAMPLE_KINDS, SampleKind
+from reef.train.objectives import RecipeObjectives
 from reef.train.pipeline import PipelineSettings, PipelineSpec
 
 
@@ -56,10 +57,18 @@ class Recipe:
     (``reef.control.scenario.factory.read_trainer_specs``). Every member is
     a function of the configuration and its arguments, and a recipe builds no
     runtime, training component or store.
+
+    A subclass overrides these hooks: :meth:`pipeline_spec` (its stages), :attr:`report_type`,
+    :meth:`build_components` and :meth:`default_start`. It declares its settings as ``config_field`` fields, and
+    its config sections with the class attributes ``config_sections``, ``refused_sections`` and
+    ``section_defaults``. The deployment's ``activation`` section gives :meth:`activation_rule`.
     """
 
     config_sections: ClassVar[tuple[str, ...]] = ()
-    """Opaque config sections validated by the recipe alongside its declared fields."""
+    """The keys under ``recipe.config`` that the loader keeps as config sections, at the top of the flat recipe
+    config, instead of as fields under ``data`` (``reef.recipe.config.recipe_config_from_section``). A
+    ``section_field`` or ``reader_field`` of the class reads each section: for example ``evolution`` of
+    ``HarnessEvolutionRecipe``, or ``components`` of ``CompositeRecipe``, which its loader reads."""
 
     refused_sections: ClassVar[Mapping[str, str]] = {}
     """Config sections that this recipe refuses, each with the message of the ``RecipeConfigError`` that the loader
@@ -72,7 +81,13 @@ class Recipe:
     deployment wins. A class that only sets other defaults for a base class's sections declares them here."""
 
     name: str = "recipe"
-    training_mode: str = config_field("auto")
+    training_mode: str = config_field(
+        "auto",
+        help=(
+            "auto starts a job when job_samples untrained samples wait; manual starts a job only for a "
+            "POST /reef/train request. A request trains in both modes."
+        ),
+    )
     #: The deployment's ``pipeline`` section over :meth:`pipeline_spec`; None is the recipe's stages with no config.
     pipeline_stages: PipelineSettings | None = field(default=None, repr=False, compare=False)
     #: The deployment's ``activation`` section: the rule that activates new artifacts; None is ``always``.
@@ -194,13 +209,27 @@ class WeightTrainingRecipe(Recipe):
     """Whether every job of the recipe is a task job. The deployment's training component must then take the
     recipe's task parameters (``reef.control.scenario.live_objects.check_recipe_objects``)."""
 
+    objectives: ClassVar[Mapping[str, RecipeObjectives]] = {}
+    """The objectives and loss families that the recipe provides, by backend: ``slime`` for the Slime backend, and
+    ``tinker`` for the Tinker and Spindle backends. The service passes the selected backend's value to its training
+    component, which resolves a job's ``objective`` through it before its built-in objectives. A recipe that names
+    only built-in objectives, or ``package.module:Objective`` references, declares none."""
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if not isinstance(cls.objectives, Mapping) or not all(
+            isinstance(backend, str) and isinstance(provided, RecipeObjectives)
+            for backend, provided in cls.objectives.items()
+        ):
+            raise TypeError(f"{cls.__name__}.objectives must map a backend name to its RecipeObjectives")
+
     @classmethod
     def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
         """The recipe's own parameters of a training job, by the kind of the job's samples; empty by default.
 
         Each value belongs to the training component, and Reef passes it unread. A recipe normally names its method
-        here, as the ``objective`` that the backends register. A kind can have its own method, and the training
-        component switches the objective from one job to the next.
+        here, as the ``objective`` that it provides (:attr:`objectives`) or a built-in one. A kind can have its own
+        method, and the training component switches the objective from one job to the next.
         """
         return {}
 

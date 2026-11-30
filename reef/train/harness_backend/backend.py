@@ -60,7 +60,7 @@ from reef.evaluation.harness import (
     RunRecord,
 )
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.harness.tasks.model_binding import ModelBindings
+from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import clip_record_text, clip_record_value, directive_shaped, secret_shaped
 from reef.train.backend import ArtifactTextFiles, PreparedHarnessJob
@@ -372,7 +372,7 @@ class HarnessBackend(HarnessCandidateEvaluator):
             requires = merge_requires(data.request.requires, added)
             if len(requires) > MAX_REQUIRES:
                 return skipped(state, metrics, f"the step requires {len(requires)} items; at most {MAX_REQUIRES}")
-            metrics["training_request"] = {"id": data.request.id, **data.request.to_dict(), "requires": requires}
+            metrics["training_request"] = {"id": data.request.id, **data.request.to_json(), "requires": requires}
             if refused:
                 metrics["training_request"]["refused_requires"] = refused
         candidate = HarnessCandidate(

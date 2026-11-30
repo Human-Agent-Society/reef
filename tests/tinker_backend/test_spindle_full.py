@@ -29,6 +29,7 @@ from reef.inference.tinker import TinkerInferenceRuntime
 from reef.tinker.checkpoint import MANIFEST
 from reef.tinker.sampling import SampleResult, TinkerSampler
 from reef.train.component import TrainingArtifactLayout, TrainingJob, job_id_for
+from reef.train.objectives import RecipeObjectives
 from reef.train.tinker_backend import client as client_module
 from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerClient, TinkerSDKClient
@@ -36,7 +37,7 @@ from reef.train.tinker_backend.config import SpindleFullSettings
 from reef.train.tinker_backend.full import SpindleFullTrainingComponent
 from reef.train.tinker_backend.launch import SpindleFullDeployment, spindle_full_settings
 from reef.train.tinker_backend.losses import ImportanceSamplingLoss, TokenRow
-from reef.train.tinker_backend.objectives import TinkerObjective, register_objective, unregister_objective
+from reef.train.tinker_backend.objectives import TinkerObjective
 from reef.train.tinker_backend.signals import TrainingSignal
 from reef.train.tinker_backend.spindle_export import CheckpointExporter, checkpoint_directory, checkpoint_upload
 
@@ -112,12 +113,13 @@ class Objective(TinkerObjective):
         return TrainingSignal("train", {}, advantages=tuple(1.0 for _ in batch.samples))
 
 
+#: The declaration of a recipe that provides ``Objective``.
+OBJECTIVES = RecipeObjectives({Objective.name: f"{__name__}:Objective"})
+
+
 @pytest.fixture
 def objective():
-    value = Objective()
-    register_objective(value.name, value)
-    yield value
-    unregister_objective(value.name)
+    return Objective()
 
 
 @pytest.fixture
@@ -139,7 +141,7 @@ def exporter():
 
 @pytest.fixture
 def component(tmp_path, client, exporter):
-    value = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter)
+    value = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter, objectives=OBJECTIVES)
     value.start_jobs()
     value.start_jobs()
     yield value
@@ -212,11 +214,13 @@ def test_the_base_is_a_reference_to_the_base_revision_and_a_job_from_it_starts_f
 @pytest.mark.unit
 def test_a_new_base_commit_replaces_the_base_reference_in_the_state_dir(tmp_path, client, exporter):
     # The deployment restarts with a later commit of the same repo in its config.
-    first = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter)
+    first = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter, objectives=OBJECTIVES)
     assert read_reference(Path(first.base_start)) == HuggingFaceRevision(MODEL, COMMIT)
     first.close_resources()
     later = "f" * 40
-    component = SpindleFullTrainingComponent(MODEL, settings(tmp_path, base=f"hf://{MODEL}@{later}"), client, exporter)
+    component = SpindleFullTrainingComponent(
+        MODEL, settings(tmp_path, base=f"hf://{MODEL}@{later}"), client, exporter, objectives=OBJECTIVES
+    )
     component.start_jobs()
     assert read_reference(Path(component.base_start)) == HuggingFaceRevision(MODEL, later)
     assert component.start_at(Path(component.base_start)) == FreshStart(MODEL)

@@ -76,7 +76,7 @@ from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.service_config import service_config_from_mapping
 from reef.execution.sandbox.process import ProcessOutcome
 from reef.recipe.generated_tasks.generator import HeldOutTask, RejectedTask, RolledOutTask
-from reef.recipe.generated_tasks.processor import split_source_ids
+from reef.recipe.generated_tasks.stages import split_source_ids
 from reef.samples.generator import OracleResult, WrittenTask
 
 # The session rules and prompts, rendered before seed tasks existed: a seeded run must not change them.
@@ -172,7 +172,7 @@ class SeedDesigner(SeedVariantDesigner):
 
 
 class ScriptedOracle(StandInGenerator):
-    """A generator service whose oracle and nop check answers ``result``."""
+    """A generator whose oracle and nop check answers ``result``."""
 
     def __init__(self, root: Path, result: OracleResult) -> None:
         super().__init__(root)
@@ -198,7 +198,7 @@ def seeded(
     """An adaptive generator with ``seed_count`` seeds and ``source_count`` sessions, half its slots for variants."""
     return AutoEnvScalingGenerator(
         scenario="autoenvscaling",
-        service=service if service is not None else StandInGenerator(tmp_path / "tasks"),
+        generator_client=service if service is not None else StandInGenerator(tmp_path / "tasks"),
         designer=designer,
         sources=load_sources(sources_file(tmp_path, source_count)) if source_count else (),
         state=state(tmp_path),
@@ -833,7 +833,7 @@ def test_seeds_and_seeded_parents_need_a_designer_that_varies_seeds(tmp_path: Pa
     with pytest.raises(ValueError, match="seeded parents, which need a SeedVariantDesigner"):
         AutoEnvScalingGenerator(
             scenario="autoenvscaling",
-            service=StandInGenerator(tmp_path / "tasks"),
+            generator_client=StandInGenerator(tmp_path / "tasks"),
             designer=StandInDesigner(),
             sources=load_sources(sources_file(tmp_path, 1)),
             state=state(tmp_path),
@@ -866,7 +866,7 @@ def test_parent_limits_unset_a_limit_the_parent_does_not_set() -> None:
 
 
 class ConfigRecordingGenerator(StandInGenerator):
-    """The stand-in generator service; it keeps the config of each task written to it, by task name."""
+    """The stand-in generator; it keeps the config of each task written to it, by task name."""
 
     def __init__(self, root: Path) -> None:
         super().__init__(root)

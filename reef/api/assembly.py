@@ -1,4 +1,4 @@
-"""Assemble the Reef HTTP service from settings: dispatcher, registry, app.
+"""Assemble the Reef server's app from settings: dispatcher, registry, app.
 
 This is the service's composition logic — a :class:`ServiceSettings` in, a
 running aiohttp application out. It knows nothing about the deployment config
@@ -78,6 +78,7 @@ from reef.train.component import build_training_component, training_backend_fact
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.manager import TrainingManager
+from reef.train.objectives import RecipeObjectives
 
 
 def _training_recipe_type(name: str) -> type[WeightTrainingRecipe] | None:
@@ -120,6 +121,7 @@ def connect_weight_objects(
     *,
     model_path: str,
     default_parameters: Mapping[JobDataKind, Mapping[str, Any]],
+    objectives: Mapping[str, RecipeObjectives],
     runs_training: bool,
 ) -> LiveObjects:
     """The runtime and the training objects of a weight-training deployment in one process.
@@ -128,11 +130,11 @@ def connect_weight_objects(
     (``training_backend_facts``), and the serving runtime, which comes from the deployment's ``inference``
     settings and the facts' ``artifact_format`` (``reef.api.serving``). With ``runs_training``, the
     process is a training service, and the result also holds the training component, built for the recipe's
-    ``default_parameters``. No other process builds it: control reads the facts and asks the training service
+    ``default_parameters`` and the ``objectives`` that it provides. No other process builds it: control reads the facts and asks the training service
     through the jobs queue (``reef.train.job_queue``).
     """
     backend = training_deployment_for(settings.training_backend)
-    config = backend.component_config(asdict(settings), default_parameters=default_parameters)
+    config = backend.component_config(asdict(settings), default_parameters=default_parameters, objectives=objectives)
     facts = training_backend_facts(config, model_path=model_path)
     component = build_training_component(config, model_path=model_path) if runs_training else None
     try:
@@ -161,6 +163,25 @@ def _upstream_runtime(settings: ServiceSettings) -> InferenceRuntime | None:
     )
 
 
+def weight_recipe_config(
+    recipe_type: type[WeightTrainingRecipe], settings: ServiceSettings, env: Mapping[str, str]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The config of a weight-training recipe in a deployment, and its fields' values resolved against ``env``.
+
+    The config holds the recipe's own settings (``recipe.config``), the model path and the deployment's
+    ``activation`` and ``pipeline`` sections. ``load_recipe(recipe_type, config, env, field_values=values)`` builds
+    the recipe from the result, as each service does. ``ValueError``: ``reef.model_path`` is empty.
+    ``RecipeConfigError``: a setting is not a field of the recipe.
+    """
+    model_path = _require_non_empty(settings.model_path, "reef.model_path")
+    recipe_config = training_recipe_config(recipe_type, _recipe_owned_settings(settings), model_path=model_path)
+    if settings.activation_settings is not None:
+        recipe_config["activation"] = dict(settings.activation_settings)
+    if settings.pipeline_settings is not None:
+        recipe_config["pipeline"] = dict(settings.pipeline_settings)
+    return recipe_config, resolve_config_field_values(recipe_type, recipe_config.get("data", {}), env)
+
+
 def _training_recipe(
     recipe_type: type[WeightTrainingRecipe],
     settings: ServiceSettings,
@@ -170,19 +191,14 @@ def _training_recipe(
 ) -> tuple[Recipe, LiveObjects]:
     """Load a weight-training recipe, and connect its serving runtime and the objects of the selected training
     backend (``connect_weight_objects``): the training component only with ``runs_training``."""
-    model_path = _require_non_empty(settings.model_path, "reef.model_path")
     # Resolve the recipe fields once before connecting its runtime.
     # Construction consumes those same resolved values.
-    recipe_config = training_recipe_config(recipe_type, _recipe_owned_settings(settings), model_path=model_path)
-    if settings.activation_settings is not None:
-        recipe_config["activation"] = dict(settings.activation_settings)
-    if settings.pipeline_settings is not None:
-        recipe_config["pipeline"] = dict(settings.pipeline_settings)
-    resolved_recipe_data = resolve_config_field_values(recipe_type, recipe_config.get("data", {}), env)
+    recipe_config, resolved_recipe_data = weight_recipe_config(recipe_type, settings, env)
     live = connect_weight_objects(
         settings,
-        model_path=model_path,
+        model_path=recipe_config["model"]["path"],
         default_parameters=recipe_type.configured_parameters(resolved_recipe_data.get("job_parameters")),
+        objectives=recipe_type.objectives,
         runs_training=runs_training,
     )
     try:
@@ -231,6 +247,7 @@ def composed_training_recipe(
         settings,
         model_path=model_path,
         default_parameters=weight_type.configured_parameters(weight_config.get("job_parameters")),
+        objectives=weight_type.objectives,
         runs_training=runs_training,
     )
     config = {**config, "model": {**dict(config.get("model", {})), "path": model_path}}
@@ -404,7 +421,8 @@ def _load_deployment(
             raise
     if settings.pipeline_settings is not None or settings.activation_settings is not None:
         raise ValueError(
-            f"recipe {selected!r} is a preset: set its pipeline and activation sections in the preset file"
+            f"recipe {selected!r} is a preset: set its recipe.samples, recipe.jobs, pipeline and activation "
+            "sections in the preset file"
         )
     recipe, runtime = load_named_recipe(selected, env, default_runtime=_upstream_runtime(settings))
     return recipe, LiveObjects(runtime=runtime)
@@ -540,7 +558,7 @@ def open_scenario_storage(settings: ServiceSettings) -> tuple[ScenarioStorage, D
 
 
 def build_artifact_backend(settings: ServiceSettings) -> ConfigurableRepositoryBackendFactory:
-    """Build the artifact backend shared by control and inference."""
+    """Build the artifact backend that every service of the deployment uses."""
     artifact_backend = (
         {"module": GIT_LFS_ARTIFACT_BACKEND, "config": {"repository": settings.artifact_repository}}
         if settings.artifact_backend == "git_lfs"
@@ -749,7 +767,7 @@ def build_app(
     lifecycle: LifecycleSettings | None = None,
     components: frozenset[str] = frozenset(SERVICE_NAMES),
 ) -> web.Application:
-    """Build the complete HTTP service from settings: dispatcher, retention, retries, tokens and cleanup.
+    """Build the complete Reef server app from settings: dispatcher, retention, retries, tokens and cleanup.
 
     The app owns the dispatcher it builds and closes it on cleanup.
     ``inference_handler`` replaces the recipe runtime's handler for every
@@ -762,8 +780,8 @@ def build_app(
     closed child of a managed routing deployment and hands it the router's selection credential.
 
     ``components`` names the services that this process runs besides ``control``. With ``evaluation``, this
-    process's evaluation worker serves each candidate itself; without it, the evaluation service runs in another
-    process.
+    process runs the evaluation rollouts; without it, the evaluation service runs in another process. Either way, a
+    rollout asks inference to serve its candidate (``serve_artifact`` items of the ``serving`` queue).
     """
     routing = None
     preview = None
@@ -838,6 +856,8 @@ def build_app(
             ),
             harness_inference_url=settings.harness_inference_url,
             max_task_archive_bytes=settings.max_task_archive_bytes,
+            upstream_api_key=settings.upstream_api_key,
+            inference_timeout_s=settings.inference_timeout_s,
         )
     except BaseException:
         with suppress(Exception):

@@ -20,6 +20,7 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
+from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import ReportBase
@@ -29,11 +30,12 @@ from reef.observability.operations import OperationMetrics
 from reef.samples.context import PipelineContext
 from reef.samples.service import ProducedSamples, Selection
 from reef.samples.staleness import ServedArtifacts
+from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import used_record, used_records
 from reef.storage.scenario.records import RecordStore
-from reef.storage.scenario.samples import SAMPLE_KINDS, SampleKind, TrainerSamples, memory_samples
+from reef.storage.scenario.samples import TrainerSamples, memory_samples
 from reef.train.component import JobCheckPendingError, ScenarioRoot
 from reef.train.jobs import JobLoop, JobLoopState
 from reef.train.pipeline import TrainingPipeline
@@ -202,7 +204,7 @@ class Trainer:
         if trains and stage.job_samples is None:
             pipeline.close()
             raise PluginConfigError(
-                f"{type(stage).__name__} has no job_samples: set pipeline.sample2job.config.job_samples, "
+                f"{type(stage).__name__} has no job_samples: set recipe.jobs.job-samples, "
                 "the fewest samples one training job trains"
             )
         try:
@@ -312,7 +314,7 @@ class Trainer:
             }
             for name, value in pipeline_metrics.items():
                 if isinstance(value, (int, float)) and math.isfinite(value):
-                    values[f"processor/{name}"] = int(value) if isinstance(value, bool) else value
+                    values[f"pipeline/{name}"] = int(value) if isinstance(value, bool) else value
         finally:
             self._lock.release()
         return values
@@ -435,6 +437,15 @@ class Trainer:
     def pending_job_data(self) -> JobData | None:
         with self._lock:
             return None if self.pending_commit is None else self.pending_commit.data
+
+    @property
+    def pending_job_directory(self) -> JobDataRef | None:
+        """The job data directory that the pipeline wrote for the reserved data, or None when that data holds its
+        own samples. The job loop submits the job with it and writes no directory again."""
+        data = self.pending_job_data
+        if data is None or data.written_samples is None:
+            return None
+        return self._pipeline.pending_directory
 
     def job_data_ready(self) -> bool:
         """Whether reserved or buildable job data is waiting; a pending job commit holds no job data."""
@@ -717,6 +728,7 @@ class Trainer:
                             start=start,
                             train_from=None if start is None or data.request is None else data.request.train_from,
                             train_from_artifact_id=train_from_artifact_id,
+                            directory=self.pending_job_directory,
                         )
                         .result
                     )
@@ -827,7 +839,7 @@ class Trainer:
             request = None if pending.data is None else pending.data.request
             if request is not None:
                 # The step's own dict, when it wrote one, carries what its method added to ``requires``.
-                metrics.setdefault("training_request", {"id": request.id, **request.to_dict()})
+                metrics.setdefault("training_request", {"id": request.id, **request.to_json()})
             prepared = PreparedCommit(
                 algorithm_state=dict(result.state),
                 high_water_sequence=self._data_sequence,

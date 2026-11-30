@@ -1,5 +1,5 @@
 # Local inference (SGLang) — 1+ GPUs, recipe, no training.
-# Reef creates the SGLang and HTTP processes from the inference settings.
+# Reef creates the SGLang and Reef server processes from the inference settings.
 # Set CUDA_VISIBLE_DEVICES=0 to select a particular GPU.
 #
 # inference.model-path accepts a local HF model directory or an HF repo ID

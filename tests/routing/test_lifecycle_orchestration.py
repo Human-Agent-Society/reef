@@ -1,4 +1,4 @@
-"""The public managed configuration reaches orchestration and its HTTP child."""
+"""The public managed configuration reaches orchestration and its Reef server."""
 
 import json
 import os

@@ -1,4 +1,4 @@
-"""Opt-in browser access to a Reef service from explicitly trusted consoles."""
+"""Opt-in browser access to a Reef server from explicitly trusted consoles."""
 
 from collections.abc import Iterable
 from urllib.parse import urlsplit

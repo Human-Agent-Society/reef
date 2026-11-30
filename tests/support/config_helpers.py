@@ -20,6 +20,9 @@ def load_deployment(path):
             "REEF_AUTOENVSCALING_MODEL_PATH": os.environ.get("REEF_AUTOENVSCALING_MODEL_PATH") or "/tmp/reef-model",
             "REEF_AUTOENVSCALING_STATE_DIR": os.environ.get("REEF_AUTOENVSCALING_STATE_DIR") or "/tmp/reef-aes",
             "REEF_AUTOENVSCALING_SEEDS_PATH": os.environ.get("REEF_AUTOENVSCALING_SEEDS_PATH") or "/tmp/reef-seeds",
+            # The paths that the continual-environments Slime example reads from the shell.
+            "REEF_CONTINUAL_ENVS_MODEL_PATH": os.environ.get("REEF_CONTINUAL_ENVS_MODEL_PATH") or "/tmp/reef-model",
+            "REEF_CONTINUAL_ENVS_STATE_DIR": os.environ.get("REEF_CONTINUAL_ENVS_STATE_DIR") or "/tmp/reef-ce",
         },
     ):
         return resolve_deployment_config(load_config(path, interpolate_env=False), None, path)[0]
@@ -40,6 +43,9 @@ def deployment_layout(config):
             "REEF_AUTOENVSCALING_MODEL_PATH": os.environ.get("REEF_AUTOENVSCALING_MODEL_PATH") or "/tmp/reef-model",
             "REEF_AUTOENVSCALING_STATE_DIR": os.environ.get("REEF_AUTOENVSCALING_STATE_DIR") or "/tmp/reef-aes",
             "REEF_AUTOENVSCALING_SEEDS_PATH": os.environ.get("REEF_AUTOENVSCALING_SEEDS_PATH") or "/tmp/reef-seeds",
+            # The paths that the continual-environments Slime example reads from the shell.
+            "REEF_CONTINUAL_ENVS_MODEL_PATH": os.environ.get("REEF_CONTINUAL_ENVS_MODEL_PATH") or "/tmp/reef-model",
+            "REEF_CONTINUAL_ENVS_STATE_DIR": os.environ.get("REEF_CONTINUAL_ENVS_STATE_DIR") or "/tmp/reef-ce",
         },
     ):
         return resolve_deployment_config(config, None, Path(__file__).resolve().parents[2] / "<example>")[0]
@@ -53,10 +59,15 @@ def load_harness_deployment(path):
     return {**config, **recipe_config_from_file_layout(raw)}
 
 
-def connect_training_objects(settings, *, model_path, default_parameters):
+def connect_training_objects(settings, *, model_path, default_parameters, objectives=None):
     """The training component and the serving runtime that a training service builds for ``settings``
-    (``connect_weight_objects`` with ``runs_training``)."""
+    (``connect_weight_objects`` with ``runs_training``), for a recipe that provides ``objectives`` (none by default).
+    """
     live = connect_weight_objects(
-        settings, model_path=model_path, default_parameters=default_parameters, runs_training=True
+        settings,
+        model_path=model_path,
+        default_parameters=default_parameters,
+        objectives={} if objectives is None else objectives,
+        runs_training=True,
     )
     return live.training_component, live.runtime

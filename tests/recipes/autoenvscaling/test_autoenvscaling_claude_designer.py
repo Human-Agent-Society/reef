@@ -67,7 +67,7 @@ from reef.core.tasks.split import TaskSplit, extend_split_by_source
 from reef.execution.sandbox.e2b import E2BSession
 from reef.execution.sandbox.process import ProcessOutcome
 from reef.recipe.generated_tasks.generator import RolledOutTask
-from reef.recipe.generated_tasks.processor import split_source_ids
+from reef.recipe.generated_tasks.stages import split_source_ids
 
 # Claude Code's result text when the model provider refused the run's last model call.
 SAFEGUARDS_TEXT = (
@@ -700,7 +700,7 @@ def test_check_refuses_task_holding_token(tmp_path: Path, reef_url: str) -> None
         designed_in(tmp_path, reef_url, session, checks)
     [output] = session.check_outputs
     assert "holds this run's credential" in output and TOKEN not in output
-    assert checks.count == 0, "the generator service never saw the task"
+    assert checks.count == 0, "the generator never saw the task"
 
 
 @pytest.mark.unit

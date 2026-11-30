@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
@@ -24,7 +24,10 @@ from reef.control.scenario.live_objects import harness_served_model
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
 from reef.core.errors import ReefError
+from reef.core.messages import Message, MessageError, read_bool, read_text, read_texts
 from reef.core.requirements import required_by
+from reef.core.training_request import TrainingRequest
+from reef.core.values import JsonValue
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.sync import HarnessFiles, import_files, layer_install, merge_trees
 from reef.harness.tree import HarnessTree, validate_tree
@@ -34,6 +37,7 @@ from reef.train.harness_backend.records import read_job_records
 from reef.train.job_queue import job_records_content
 from reef.train.jobs import TRAINING_JOB_KEY, JobLoopState
 from reef.train.trainer import Trainer
+from reef.train.training_requests import request_of
 
 #: What each state means, in the words the page prints beside it.
 STATE_WORDS = {
@@ -113,11 +117,68 @@ def harness_manifest(
     return manifest
 
 
-def harness_import(dispatcher: Dispatcher, scenario_name: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+@dataclass(frozen=True)
+class HarnessImportAnswer(Message):
+    """The answer of a harness sync: the ``answer`` object of a ``HarnessSyncResult``, and the body of a
+    ``POST /reef/harness/import`` response.
+
+    JSON keys:
+
+    - ``parent_artifact_id`` (string): the non-empty ID of the active artifact that the sync merged the files onto.
+    - ``merged`` (boolean): whether the active tree differs from the tree of the artifact that the client installed,
+      so that the sync merged the client's changes onto a newer tree.
+    - ``files`` (list of string): the non-empty paths of the tree after the sync, sorted.
+    - ``ignored`` (list of string): the client's paths that no part of the harness takes, sorted; a path can be empty.
+    - ``artifact_id`` (string): the non-empty ID of the active harness artifact after the sync.
+    - ``changed`` (boolean): whether the sync published a new artifact; when false, ``artifact_id`` is
+      ``parent_artifact_id``.
+
+    Purpose: control makes it in ``harness_import``, and its ``HarnessSyncWorker`` stores it in a
+    ``HarnessSyncResult``; the harness service's ``import_answer`` reads it, and the harness routes send it to the
+    client.
+    """
+
+    artifact_id: str
+    parent_artifact_id: str
+    changed: bool
+    merged: bool
+    files: tuple[str, ...]
+    ignored: tuple[str, ...]
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {
+            "parent_artifact_id": self.parent_artifact_id,
+            "merged": self.merged,
+            "files": list(self.files),
+            "ignored": list(self.ignored),
+            "artifact_id": self.artifact_id,
+            "changed": self.changed,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        ignored = value.get("ignored")
+        # A client can send a file at the empty path, which no part takes.
+        if not isinstance(ignored, list) or not all(isinstance(path, str) for path in ignored):
+            raise MessageError("ignored must be a list of strings")
+        return cls(
+            read_text(value, "artifact_id"),
+            read_text(value, "parent_artifact_id"),
+            read_bool(value, "changed"),
+            read_bool(value, "merged"),
+            read_texts(value, "files"),
+            tuple(str(path) for path in ignored),
+        )
+
+
+def harness_import(
+    dispatcher: Dispatcher, scenario_name: str, files: Mapping[str, str], base_artifact_id: str | None
+) -> HarnessImportAnswer:
     """Commit a sync of a person's harness files: ``POST /reef/harness/import``.
 
-    ``payload["files"]`` maps each file's path under the adapter's render
-    roots to its text. ``payload["base_artifact_id"]`` identifies the installed artifact. The files become the tree that
+    ``files`` maps each file's path under the adapter's render
+    roots to its text. ``base_artifact_id`` identifies the installed artifact; when it is None, the call raises
+    ``ValueError`` after it found the scenario and its harness component. The files become the tree that
     ``reef.harness.sync.import_files`` reads against the base, and
     ``merge_trees`` puts the client's changes on the tree of the active
     artifact, not on the training start: a kept
@@ -133,18 +194,13 @@ def harness_import(dispatcher: Dispatcher, scenario_name: str, payload: Mapping[
     onto, whether it changed, whether it merged onto a newer snapshot than
     the base, the tree's paths, and the client's paths no part takes.
     """
-    files = payload.get("files")
-    if not isinstance(files, Mapping) or not all(
-        isinstance(path, str) and isinstance(text, str) for path, text in files.items()
-    ):
-        raise ValueError("files must map each path under the adapter's roots to the file's text")
     scenario = file_scenario(dispatcher, scenario_name)
     component = scenario.components.files_component
     if component is None:
         raise ArtifactNotFoundError(f"scenario {scenario.name!r} serves no harness component")
-    if payload.get("base_artifact_id") is None:
+    if base_artifact_id is None:
         raise ValueError("base_artifact_id must be the artifact the client installed")
-    base_artifact = harness_artifact(scenario, payload.get("base_artifact_id"))
+    base_artifact = harness_artifact(scenario, base_artifact_id)
     base_artifact_id = scenario.components.component_artifact(base_artifact, component).artifact_id
     descriptor = harness_descriptor(scenario)
     expected_selection = scenario.artifact_selection()
@@ -171,18 +227,11 @@ def harness_import(dispatcher: Dispatcher, scenario_name: str, payload: Mapping[
             "make each one match one side, or drop yours with sync --discard, then sync again"
         )
     tree = merge.tree
-    answer = {
-        "parent_artifact_id": active_manifest["artifact_id"],
-        "merged": base_tree != active,
-        "files": sorted(tree.files),
-        "ignored": list(imported.ignored),
-    }
+    parent_artifact_id = active_manifest["artifact_id"]
+    merged = base_tree != active
+    paths = tuple(sorted(tree.files))
     if tree == active:
-        return {
-            **answer,
-            "artifact_id": active_manifest["artifact_id"],
-            "changed": False,
-        }
+        return HarnessImportAnswer(parent_artifact_id, parent_artifact_id, False, merged, paths, imported.ignored)
     validation = validate_tree(tree, descriptor)
     if not validation.passed:
         raise ValueError(f"the synced harness fails validation: {validation.message()}")
@@ -210,11 +259,7 @@ def harness_import(dispatcher: Dispatcher, scenario_name: str, payload: Mapping[
         artifact.discard()
     _, selected = scenario.resolve_artifact(published.artifact_id, published.component)
     manifest = harness_manifest_for_artifact(scenario, selected, source=True)
-    return {
-        **answer,
-        "artifact_id": manifest["artifact_id"],
-        "changed": True,
-    }
+    return HarnessImportAnswer(manifest["artifact_id"], parent_artifact_id, True, merged, paths, imported.ignored)
 
 
 def harness_artifacts(dispatcher: Dispatcher, scenario_name: str) -> dict[str, Any]:
@@ -261,7 +306,7 @@ def harness_request_progress(dispatcher: Dispatcher, scenario_name: str, record_
     """
     scenario = file_scenario(dispatcher, scenario_name)
     rows = list(reversed(scenario.harness_rows()))
-    record = request_view(scenario, record_id, rows)
+    view = request_view(scenario, record_id, rows)
     step = settled_step(rows, record_id)
     if step is not None:
         return {
@@ -278,7 +323,7 @@ def harness_request_progress(dispatcher: Dispatcher, scenario_name: str, record_
     progress = step_progress(scenario)
     reserved = files_trainer(scenario).pending_job_data
     consumed = reserved is not None and reserved.request is not None and reserved.request.id == record_id
-    state = request_state(record, progress, consumed)
+    state = request_state(view, progress, consumed)
     mine = progress if progress is not None and progress.request_id == record_id else None
     return {
         "request_id": record_id,
@@ -408,27 +453,37 @@ def running_request_id(scenario: Scenario) -> str | None:
     return None if progress is None or progress.request_id is None else str(progress.request_id)
 
 
-def request_view(scenario: Scenario, request_id: str, rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
-    """The training request ``request_id`` of ``scenario`` as the request page reads it: ``agent_record_id``,
-    ``payload`` and ``created_at``.
+@dataclass(frozen=True)
+class RequestView:
+    """A filed training request as the request page and its JSON answer read it.
 
-    A queued or recent request comes from its queue item. One whose item control deleted after the work retention
-    comes from the catalog row that settled it, which records the request (``metrics["training_request"]``), without
-    ``created_at``. Raise ``ArtifactNotFoundError`` when neither holds it.
+    Values: ``request`` is the request, with its ID; ``created_at`` is when control queued it, in seconds since the
+    epoch, or None when only the catalog row that settled it still records the request.
+
+    Purpose: ``request_view`` makes it; ``harness_request_progress`` and ``reef.api.request_page`` read it.
+    """
+
+    request: TrainingRequest
+    created_at: float | None
+
+
+def request_view(scenario: Scenario, request_id: str, rows: Sequence[Mapping[str, Any]]) -> RequestView:
+    """The training request ``request_id`` of ``scenario`` as the request page reads it.
+
+    A queued or recent request comes from its queue item (``request_of``). One whose item control deleted after the
+    work retention comes from the catalog row that settled it, which records the request
+    (``metrics["training_request"]``, the request's JSON with its ``id``), without ``created_at``. Raise
+    ``ArtifactNotFoundError`` when neither holds it.
     """
     item = None if scenario.training_requests is None else scenario.training_requests.get(request_id)
     if item is not None:
-        return {"agent_record_id": item.id, "payload": dict(item.payload), "created_at": item.created_at}
+        return RequestView(request_of(item), item.created_at)
     step = settled_step(rows, request_id)
     metrics = rows[step].get("metrics") if step is not None else None
     request = metrics.get("training_request") if isinstance(metrics, Mapping) else None
     if not isinstance(request, Mapping):
         raise ArtifactNotFoundError(f"scenario {scenario.name!r} has no harness request {request_id!r}")
-    return {
-        "agent_record_id": request_id,
-        "payload": {key: value for key, value in request.items() if key != "id"},
-        "created_at": None,
-    }
+    return RequestView(TrainingRequest.from_json(request, request_id=request_id), None)
 
 
 def result_of(row: Mapping[str, Any]) -> str:
@@ -489,9 +544,9 @@ def settled_step(rows: Sequence[Mapping[str, object]], record_id: str) -> int | 
     return None
 
 
-def request_state(record: Mapping[str, object], progress: JobProgress | None, consumed: bool) -> str:
+def request_state(view: RequestView, progress: JobProgress | None, consumed: bool) -> str:
     """Read the backend phase or reserved job data; an unreserved request is queued."""
-    if progress is not None and progress.request_id == record["agent_record_id"]:
+    if progress is not None and progress.request_id == view.request.id:
         return progress.phase
     if consumed:
         return "running"

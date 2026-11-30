@@ -17,13 +17,11 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.repository import Repository, RepositoryBackendFactory
 from reef.control.scenario.binding import activate_snapshot
 from reef.control.scenario.live_objects import LiveObjects, scenario_components
-from reef.core.artifact_selection import ArtifactSelection
-from reef.core.served_models import ACTIVE, CACHE_SECONDS, ScheduledStop, ServedArtifact
-from reef.core.values import require_text
+from reef.core.messages import EmptyMessage
+from reef.core.served_models import ACTIVE, CACHE_SECONDS, ServedArtifact
 from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.inference.interfaces import InferenceOwnerLostError, InferenceRuntime
 from reef.inference.startup import (
-    PROGRESS_KEY,
     STARTUP_FAILED_PREFIX,
     StartupFailedError,
     StartupReporter,
@@ -35,25 +33,24 @@ from reef.inference.startup import (
 from reef.recipe.base import Recipe
 from reef.storage.coordination.served_models import (
     INFERENCE_OWNER_QUEUE,
-    REDEPLOY,
+    REPLACED,
     SERVE_ARTIFACT_KIND,
+    SERVE_ARTIFACT_KIND_CONTRACT,
+    SERVE_KIND_CONTRACT,
     SERVING_KIND,
     SERVING_QUEUE,
     STOP_SERVING_KIND,
+    STOP_SERVING_KIND_CONTRACT,
+    ServeArtifactRequest,
+    ServeArtifactResult,
+    ServeRequest,
+    ServeResult,
+    StartupReport,
 )
 from reef.storage.coordination.store import Coordination
-from reef.storage.coordination.work_queue import (
-    JsonValue,
-    LeaseExtender,
-    NewWork,
-    WorkItem,
-    WorkLeaseLostError,
-    WorkQueue,
-)
+from reef.storage.coordination.work_queue import JsonValue, LeaseExtender, WorkItem, WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
-#: The error of serving work that a newer request replaced; the queue gives queued work the same error.
-REPLACED = "a newer serving request replaced this work"
 #: How often held serving work looks whether a newer request replaced it.
 REPLACED_CHECK_SECONDS = 2.0
 
@@ -82,15 +79,6 @@ class ServingLease(LeaseExtender):
             self.runtime.shutdown()
 
 
-def serving_config_of(payload: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
-    """The override of the served component that a serving request carries (RFC #1097); ``{}`` when it carries
-    none, so the scenario serves with the deployment's values."""
-    value = payload.get("serving_config", {})
-    if not isinstance(value, dict):
-        raise ValueError("a serving request's serving_config must be a JSON object")
-    return dict(value)
-
-
 class QueueStartupReporter(StartupReporter):
     """Adds the startup reports of a serving work item to its progress, one progress entry each (RFC #1283).
 
@@ -105,11 +93,11 @@ class QueueStartupReporter(StartupReporter):
         self.number = len(item.progress)
         self.lock = threading.Lock()
 
-    def add(self, entry: Mapping[str, JsonValue]) -> None:
+    def add(self, report: StartupReport) -> None:
         with self.lock:
             try:
                 self.queue.append_progress(
-                    self.item.queue, self.item.id, self.worker_id, {PROGRESS_KEY: dict(entry)}, number=self.number
+                    self.item.queue, self.item.id, self.worker_id, report.to_json(), number=self.number
                 )
                 self.number += 1
             except Exception:
@@ -122,9 +110,11 @@ class ServingWorker(QueueWorker):
     ``live`` supplies the runtime, and ``recipe`` with ``live`` each scenario's components. ``backends`` resolves durable snapshots.
     ``coordination`` owns requests and routes. ``local_artifact_dir`` holds materialized snapshots, or uses the repository default.
     A long-lived work lease gives one worker runtime ownership, including health checks and idle periods.
-    Other replicas only read routes. The owner recovers completed selections before it takes new work: it opens the
-    runtime, offers it the routes from before (``InferenceRuntime.adopt``), keeps the routes that it took over, and
-    queues every completed selection again. ``owner`` is None before ownership. ``recovered`` becomes true after the
+    Other replicas only read routes. The owner recovers completed selections before it takes new work: it queues
+    every completed selection again, and it keeps a route from before only when the runtime takes it over. A route at
+    a URL that the runtime does not serve (``InferenceRuntime.handler_for``), such as one of a stopped stack, goes
+    before the runtime opens. The owner offers the other routes to the runtime after it opens
+    (``InferenceRuntime.adopt``). ``owner`` is None before ownership. ``recovered`` becomes true after the
     recovery. ``open_attempted`` becomes true before the first call that opens the runtime, and ``opened`` after a
     call that opened it: ``stop`` also shuts down a runtime that opened in part. ``release_due`` is whether a
     serving work ran since the runtime last released what no route uses
@@ -170,6 +160,9 @@ class ServingWorker(QueueWorker):
         self.recovered = False
         self.release_due = False
         self.activated: dict[str, str] = {}
+        # The last start of each candidate, by scenario and serve_artifact payload: when it began, and its result.
+        # Other serving work clears it, because a later start can give another endpoint.
+        self.candidate_starts: dict[tuple[str, str], tuple[float, ServeArtifactResult]] = {}
         # Retirement waits for serving work to commit its routes.
         self.serving_work_changed = threading.Condition()
         self.starting_items: set[int] = set()
@@ -189,7 +182,7 @@ class ServingWorker(QueueWorker):
             finally:
                 self.owner.stop()
             with contextlib.suppress(WorkLeaseLostError):
-                self.queue.finish(INFERENCE_OWNER_QUEUE, self.owner.item.id, self.worker_id, {})
+                self.queue.finish(INFERENCE_OWNER_QUEUE, self.owner.item.id, self.worker_id, EmptyMessage().to_json())
             logger.info("inference worker %s released runtime ownership", self.worker_id)
             self.owner = None
         self.repositories.clear()
@@ -202,7 +195,13 @@ class ServingWorker(QueueWorker):
             if runtime is None or not runtime.serves_requests:
                 return False
             self.requeue_expired()
-            self.queue.request(INFERENCE_OWNER_QUEUE, "inference", INFERENCE_OWNER_QUEUE, INFERENCE_OWNER_QUEUE, {})
+            self.queue.request(
+                INFERENCE_OWNER_QUEUE,
+                "inference",
+                INFERENCE_OWNER_QUEUE,
+                INFERENCE_OWNER_QUEUE,
+                EmptyMessage().to_json(),
+            )
             item = self.queue.take(INFERENCE_OWNER_QUEUE, self.worker_id, [INFERENCE_OWNER_QUEUE])
             if item is None:
                 return False
@@ -214,7 +213,13 @@ class ServingWorker(QueueWorker):
             return False
         if not self.recovered:
             previous = tuple(self.routes.all_served())
-            kept = self.adopted(previous) if previous else ()
+            # Routes at another URL go before the open.
+            own = tuple(served for served in previous if self.owner.runtime.handler_for(served.url) is not None)
+            if len(own) < len(previous):
+                self.routes.recover_completed(
+                    self.owner.item, self.worker_id, stop_delay_seconds=self.stop_delay_seconds, kept=own
+                )
+            kept = self.adopted(own) if previous else ()
             self.routes.recover_completed(
                 self.owner.item, self.worker_id, stop_delay_seconds=self.stop_delay_seconds, kept=kept
             )
@@ -225,16 +230,11 @@ class ServingWorker(QueueWorker):
                 len(previous),
             )
         for stop in self.routes.due_stops(time.time()):
-            payload: dict[str, JsonValue] = {"served": dict(stop.served.to_json()), "stop_after": stop.stop_after}
-            identifier = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+            identifier = hashlib.sha256(json.dumps(stop.to_json(), sort_keys=True).encode()).hexdigest()
+            # Every stop has the scenario "serving" and the serial key "serving": the stops run one at a time.
             self.queue.append(
-                NewWork(
-                    SERVING_QUEUE,
-                    f"stop:{identifier}",
-                    "serving",
-                    STOP_SERVING_KIND,
-                    payload=payload,
-                    serial_key=SERVING_QUEUE,
+                STOP_SERVING_KIND_CONTRACT.new_work(
+                    SERVING_QUEUE, f"stop:{identifier}", "serving", STOP_SERVING_KIND, stop, serial_key=SERVING_QUEUE
                 )
             )
         # With one serving slot, each work ran to its end in this thread, so none runs now.
@@ -340,12 +340,13 @@ class ServingWorker(QueueWorker):
                 self.open_runtime(runtime)
         if lease_lost.is_set() or self.owner.lease_lost.is_set():
             raise WorkLeaseLostError("the serving worker lost its lease")
+        if item.kind != SERVE_ARTIFACT_KIND:
+            self.candidate_starts.clear()
         if item.kind == STOP_SERVING_KIND:
-            served = ServedArtifact.from_json(item.payload["served"])
-            due = any(
-                stop.served == served and stop.stop_after == item.payload["stop_after"]
-                for stop in self.routes.due_stops(time.time())
-            )
+            # The payload is parsed before the comparison, so that a stop_after of another type fails the item.
+            asked = STOP_SERVING_KIND_CONTRACT.payload_of(item)
+            served = asked.served
+            due = any(stop == asked for stop in self.routes.due_stops(time.time()))
             refreshed = (served.url, served.model_name) in self.endpoints_served_during_retirement
             if due and not refreshed and not self.routes.is_referenced(served):
                 # A scenario that this endpoint served must activate the same artifact again to serve it again.
@@ -358,12 +359,31 @@ class ServingWorker(QueueWorker):
                 for scenario in stopped_scenarios:
                     self.activated.pop(scenario, None)
                 logger.info("stopped serving artifact %s at %s", served.artifact_id, served.url)
-            return {}
+            return EmptyMessage().to_json()
         if item.kind == SERVE_ARTIFACT_KIND:
-            return self.serve_artifact(item, runtime)
+            candidate = SERVE_ARTIFACT_KIND_CONTRACT.payload_of(item)
+            # Each rollout of an evaluation asks for its candidate, and the items of one candidate run one at a time.
+            # A start that began after an item was made serves that item too, so the item gets its result at once.
+            key = (item.scenario, json.dumps(candidate.to_json(), sort_keys=True))
+            start = self.candidate_starts.get(key)
+            if start is not None and item.created_at < start[0]:
+                return start[1].to_json()
+            began = time.time()
+            # An item that its rollout cancelled loses its lease: the runtime stops at its next check, and does not
+            # start the artifact for a rollout that is gone.
+            try:
+                with serving_work(lease_lost, redeploy=False):
+                    result = self.serve_artifact(item.scenario, candidate, runtime)
+            except StartupStoppedError as error:
+                raise WorkLeaseLostError("the serve item ended while inference started its artifact") from error
+            self.candidate_starts[key] = (began, result)
+            return result.to_json()
         selected = self.routes.current_request(item.scenario)
-        if selected is None or selected.id != item.id or not item.payload:
-            return {}
+        if selected is None or selected.id != item.id:
+            return ServeResult({}).to_json()
+        request = SERVE_KIND_CONTRACT.payload_of(item).request
+        if request is None:
+            return ServeResult({}).to_json()
         stop, done = threading.Event(), threading.Event()
         watcher = threading.Thread(
             target=self.watch_replaced,
@@ -373,8 +393,9 @@ class ServingWorker(QueueWorker):
         )
         watcher.start()
         try:
-            with serving_work(stop, redeploy=REDEPLOY in item.payload):
-                return self.start_request(item, runtime, lambda: self.check_stop(stop, lease_lost))
+            with serving_work(stop, redeploy=request.redeploy is not None):
+                routes = self.start_request(item, request, runtime, lambda: self.check_stop(stop, lease_lost))
+                return routes.to_json()
         except StartupStoppedError as error:
             self.check_stop(stop, lease_lost)
             raise ItemFailedError(REPLACED) from error
@@ -411,35 +432,27 @@ class ServingWorker(QueueWorker):
             raise ItemFailedError(REPLACED)
 
     def start_request(
-        self, item: WorkItem, runtime: InferenceRuntime, check_stop: Callable[[], None]
-    ) -> dict[str, JsonValue]:
-        """Activate the artifact of the serving request ``item`` and serve each artifact beside it, all at once when
-        the runtime has more than one slot; return the routes. ``check_stop`` raises when the work must stop."""
-        artifact_id = require_text(item.payload.get("artifact_id"), "artifact_id")
+        self, item: WorkItem, request: ServeRequest, runtime: InferenceRuntime, check_stop: Callable[[], None]
+    ) -> ServeResult:
+        """Activate the artifact of ``request``, the payload of the serving work ``item``, and serve each artifact
+        beside it, all at once when the runtime has more than one slot; return the routes. ``check_stop`` raises when
+        the work must stop."""
+        artifact_id = request.artifact_id
         repository = self.repository(item.scenario)
-
-        def selected_artifact(value: Mapping[str, object]) -> Artifact:
-            return repository.select(ArtifactSelection.from_dict(value["selection"]))
-
-        artifact = selected_artifact(item.payload)
+        artifact = repository.select(request.selection)
         components = scenario_components(self.recipe, self.live, item.scenario)
         # The runtime reports each artifact's startup phases to the item's progress (RFC #1283).
         reporter = QueueStartupReporter(self.queue, item, self.worker_id)
         # Before the activation, so that an engine that starts for the artifact starts with the override.
-        runtime.apply_serving_config(item.scenario, serving_config_of(item.payload))
+        serving_config = dict(request.serving_config)
+        runtime.apply_serving_config(item.scenario, serving_config)
         has_weight_component = components.loaded_component is not None
-        aliases = item.payload.get("aliases")
-        beside = item.payload.get("beside")
-        if not isinstance(aliases, list) or not isinstance(beside, dict):
-            raise ValueError("a serving request needs aliases and beside artifacts")
         # The artifacts are resolved here, so that the threads only call the runtime.
-        beside_artifacts: dict[str, Artifact] = {}
-        for name, value in beside.items():
-            if not isinstance(value, dict):
-                raise ValueError("a beside artifact needs its snapshot and component")
-            component = require_text(value.get("component"), "component")
-            if component == components.loaded_component:
-                beside_artifacts[name] = components.component_artifact(selected_artifact(value), component)
+        beside_artifacts: dict[str, Artifact] = {
+            name: components.component_artifact(repository.select(served.selection), served.component)
+            for name, served in request.beside.items()
+            if served.component == components.loaded_component
+        }
 
         def activate() -> None:
             if not has_weight_component:
@@ -465,7 +478,9 @@ class ServingWorker(QueueWorker):
 
         def serve_beside(name: str) -> ServedArtifact:
             with reporting_startup(reporter, name):
-                served = runtime.serve_artifact(beside_artifacts[name], scenario=item.scenario)
+                served = runtime.serve_artifact(
+                    beside_artifacts[name], scenario=item.scenario, serving_config=serving_config
+                )
             if served is None:
                 raise ValueError("the inference runtime provides no route for a beside artifact")
             return served
@@ -495,15 +510,15 @@ class ServingWorker(QueueWorker):
         if active is None:
             raise ValueError("the inference runtime provides no route for the selected artifact")
         models = {ACTIVE: active}
-        for alias in aliases:
-            models[require_text(alias, "model name")] = active
-        for beside_name in beside:
+        for alias in request.aliases:
+            models[alias] = active
+        for beside_name in request.beside:
             if has_weight_component:
                 models[beside_name] = beside_models.get(beside_name, active)
             else:
                 # The endpoint model answers this artifact too. Its route keeps the artifact's own ID.
                 models[beside_name] = ServedArtifact(beside_name, active.url, active.model_name)
-        return {name: dict(served.to_json()) for name, served in models.items()}
+        return ServeResult(models)
 
     def repository(self, scenario: str) -> Repository:
         """The repository of ``scenario``, which this worker keeps while its backend stays. Slots share it."""
@@ -518,40 +533,47 @@ class ServingWorker(QueueWorker):
             self.repositories[scenario] = repository
         return repository
 
-    def serve_artifact(self, item: WorkItem, runtime: InferenceRuntime) -> Mapping[str, JsonValue]:
-        """Serve the artifact that ``item`` names, with no route, and give its ``ServedArtifact``, or null for a runtime
-        with no address that another process can call. This worker is the only one that starts engines, one item at a
-        time, so a second item for a served artifact starts nothing."""
-        selection = ArtifactSelection.from_dict(item.payload["selection"])
-        component = require_text(item.payload.get("component"), "component")
-        components = scenario_components(self.recipe, self.live, item.scenario)
-        artifact = components.component_artifact(self.repository(item.scenario).select(selection), component)
-        runtime.apply_serving_config(item.scenario, self.routes.read_serving_config(item.scenario))
-        served = runtime.serve_artifact(artifact, scenario=item.scenario)
-        return {"served": None if served is None else dict(served.to_json())}
+    def serve_artifact(
+        self, scenario: str, candidate: ServeArtifactRequest, runtime: InferenceRuntime
+    ) -> ServeArtifactResult:
+        """Serve the artifact that ``candidate`` names for ``scenario``, with no route, and give its ``ServedArtifact``,
+        or None for a runtime with no address that another process can call. This worker is the only one that starts
+        engines, one item at a time, so a second item for a served artifact starts nothing."""
+        components = scenario_components(self.recipe, self.live, scenario)
+        artifact = components.component_artifact(
+            self.repository(scenario).select(candidate.selection), candidate.component
+        )
+        # The newest request of the scenario carries the config that a person set last. The published config is
+        # older until that request publishes its routes, and an artifact's engine must not start with it. The config
+        # goes to this call only: an evaluation does not change what serves the scenario.
+        current = self.routes.current_request(scenario)
+        request = None if current is None else SERVE_KIND_CONTRACT.payload_of(current).request
+        if request is not None:
+            config = dict(request.serving_config)
+        else:
+            config = dict(self.routes.read_serving_config(scenario))
+        return ServeArtifactResult(runtime.serve_artifact(artifact, scenario=scenario, serving_config=config))
 
     def finish_item(self, item: WorkItem, result: Mapping[str, JsonValue]) -> None:
         if self.owner is None or self.owner.lease_lost.is_set():
             raise WorkLeaseLostError("the serving worker lost runtime ownership")
         if item.kind == SERVE_ARTIFACT_KIND:
             super().finish_item(item, result)
+            served = ServeArtifactResult.from_json(result).served
             with self.serving_work_changed:
-                if self.retiring_item is not None and result["served"] is not None:
-                    served = ServedArtifact.from_json(result["served"])
+                if self.retiring_item is not None and served is not None:
                     self.endpoints_served_during_retirement.add((served.url, served.model_name))
             return
         if item.kind == STOP_SERVING_KIND:
-            moment = item.payload["stop_after"]
-            if not isinstance(moment, (int, float)):
-                raise ValueError("stop_after must be a time in seconds")
-            stop = ScheduledStop(ServedArtifact.from_json(item.payload["served"]), moment)
+            stop = STOP_SERVING_KIND_CONTRACT.payload_of(item)
             self.routes.complete_stop(item, self.worker_id, stop, owner=self.owner.item)
         else:
+            request = SERVE_KIND_CONTRACT.payload_of(item).request
             self.routes.complete_request(
                 item,
                 self.worker_id,
-                {name: ServedArtifact.from_json(value) for name, value in result.items()},
-                serving_config=serving_config_of(item.payload),
+                ServeResult.from_json(result).routes,
+                serving_config={} if request is None else request.serving_config,
                 stop_delay_seconds=self.stop_delay_seconds,
                 owner=self.owner.item,
             )

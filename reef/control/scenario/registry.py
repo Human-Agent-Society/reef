@@ -17,11 +17,12 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
+from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import replace
 from enum import Enum
 from pathlib import Path
-from threading import Lock, RLock
+from threading import Lock, RLock, Thread, current_thread
 from typing import Any
 
 from reef.artifact.repository import (
@@ -474,12 +475,33 @@ class ScenarioRegistry:
                 self._scenarios[scenario] = recovered
                 self.last_used_at[scenario] = time.monotonic()
             if dropped is not None:
-                # Close outside the state lock: teardown may join processor
+                # Close outside the state lock: teardown may join the stages'
                 # worker threads. Accepts reach the recovered instance, so
                 # nothing observes the dropped instance mid-close.
                 self.lifecycle.close_replaced(dropped)
             self.lifecycle.scenario_reloaded(recovered)
             return recovered
+
+    def load_newer(self, current: Scenario) -> bool:
+        """Load the scenario of ``current`` again from durable state, and put the new instance in place of
+        ``current``. A process that follows the commits of another process's control calls it (``CommitFollower``).
+
+        Unlike ``reload``, the load does not take the scenario's lock, so requests on ``current`` go on meanwhile;
+        only the swap takes the registry's state lock. Return True when the new instance replaced ``current``: a
+        request may still read ``current``, so the caller closes it under the scenario's lock (``close_replaced``).
+        Return False when ``current`` left the table meanwhile (an unload, a delete or another replace): the new
+        instance is closed, and the table does not change.
+        """
+        recovered = self._scenario_factory.load_or_create(current.name)
+        self.apply_stored_settings(recovered)
+        with self._lock:
+            replaced = self._scenarios.get(current.name) is current
+            if replaced:
+                self._scenarios[current.name] = recovered
+                self.last_used_at[current.name] = time.monotonic()
+        if not replaced:
+            recovered.close()
+        return replaced
 
     def remove(self, scenario: str) -> Scenario | None:
         """Drop every in-memory hold on the scenario; the instance, for the caller to close outside the state lock.
@@ -697,3 +719,77 @@ class ScenarioRegistry:
                 )
             with self._lock:
                 self.loading.add(scenario)
+
+
+class CommitFollower:
+    """The loads of newer scenario instances in a process that does not run control, at most one per scenario.
+
+    Control commits in another process, so the instance that this process loaded falls behind the scenario's commit
+    history. ``newer`` starts a load of the newer instance on a thread of its own (``ScenarioRegistry.load_newer``),
+    so the load holds no scenario lock: a request that needs the newest commit waits for the load, and any other
+    request goes on with the loaded instance.
+
+    Values: ``registry`` holds the loaded instances. ``loads`` maps each scenario whose load runs to the load's
+    future; a load leaves it before its future ends. ``threads`` holds the thread of each load until the thread
+    ends, after the close of the replaced instance. ``closed`` is set by ``close``, after which no load starts.
+    """
+
+    def __init__(self, registry: ScenarioRegistry) -> None:
+        self.registry = registry
+        self.lock = Lock()
+        self.loads: dict[str, Future[None]] = {}
+        self.threads: set[Thread] = set()
+        self.closed = False
+
+    def newer(self, current: Scenario) -> Future[None] | None:
+        """The load of the instance of ``current``'s scenario at its newest commit: the one that runs, else one that
+        starts now. None when ``current`` is at the newest commit, or after ``close``.
+
+        Call it under the scenario's lock, so that nothing closes ``current`` meanwhile. The future ends when the
+        new instance is in the registry's table, or when ``current`` left the table, and raises the load's error.
+        """
+        history = current.store.history()
+        if not history or history[-1].commit_number <= current.commit_number:
+            return None
+        with self.lock:
+            if self.closed:
+                return None
+            if current.name in self.loads:
+                return self.loads[current.name]
+            load: Future[None] = Future()
+            thread = Thread(target=self.load, args=(current, load), name=f"reef-follow-{current.name}", daemon=True)
+            self.loads[current.name] = load
+            self.threads.add(thread)
+            thread.start()
+            return load
+
+    def load(self, current: Scenario, load: Future[None]) -> None:
+        """Put the newer instance in place of ``current`` and end ``load``. Then close ``current`` once no request
+        holds the scenario's lock."""
+        try:
+            try:
+                replaced = self.registry.load_newer(current)
+            except BaseException as exc:
+                logger.exception("scenario %r: the load of its newest commit failed", current.name)
+                with self.lock:
+                    self.loads.pop(current.name)
+                load.set_exception(exc)
+                return
+            with self.lock:
+                self.loads.pop(current.name)
+            # End the load before the close: a request that waits for the load may hold the scenario's lock.
+            load.set_result(None)
+            if replaced:
+                with self.registry.lock_for(current.name):
+                    self.registry.lifecycle.close_replaced(current)
+        finally:
+            with self.lock:
+                self.threads.discard(current_thread())
+
+    def close(self) -> None:
+        """Start no load any more, and wait for the loads that run."""
+        with self.lock:
+            self.closed = True
+            threads = tuple(self.threads)
+        for thread in threads:
+            thread.join()

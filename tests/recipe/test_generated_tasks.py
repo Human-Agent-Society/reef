@@ -14,12 +14,14 @@ from tests.recipe.support import (
     DESCRIPTION,
     InlineWorker,
     ScriptedGenerator,
+    finished_job,
     generated,
     handed_out_names,
     job_data_stage,
     rounds,
     scenario_session,
     stage_settings,
+    submit_job,
     train_job,
 )
 from tests.support.runtime_stubs import StubFacts, StubTrainingComponent
@@ -46,7 +48,8 @@ from reef.recipe.generated_tasks.generator import (
     RolledOutTask,
     TaskValidationResult,
 )
-from reef.recipe.generated_tasks.processor import (
+from reef.recipe.generated_tasks.results import TaskRolloutResult, delivered_generations, rollout_results
+from reef.recipe.generated_tasks.stages import (
     DeliveryJob,
     GeneratedTaskSamples,
     GenerationJob,
@@ -54,7 +57,6 @@ from reef.recipe.generated_tasks.processor import (
     StoredGeneratorState,
     train_task_names,
 )
-from reef.recipe.generated_tasks.results import TaskRolloutResult, delivered_generations, rollout_results
 from reef.recipe.loading import load_recipe
 from reef.samples import NoSamples, Record2Sample, RecordSet, SampleResult
 from reef.samples.context import PipelineContext
@@ -158,7 +160,7 @@ def test_in_manual_mode_a_client_chooses_the_generated_tasks_that_train(tmp_path
         "artifact_id": "r-1",
         "samples": [stage_item_id("tasks", "generated-tasks/harbor-00000-001")],
     }
-    p.queue_requests([TrainingRequest.from_dict(payload, request_id="train-1")])
+    p.queue_requests([TrainingRequest.from_json(payload, request_id="train-1")])
     assert p.ready(BATCH_SIZE) and handed_out_names(p) == ["harbor-00000-001"]
     assert train_job(p) == ["harbor-00000-001"]
     assert set(rollout_results(p.record2sample.task_store)) == {"harbor-00000-001"}
@@ -534,7 +536,7 @@ class FailingGenerator(ScriptedGenerator):
 
     async def generate(self, request: TaskGenerationRequest) -> tuple[HarborTask, ...]:
         self.requests.append(request)
-        raise RuntimeError("the generator service is down")
+        raise RuntimeError("the generator is down")
 
 
 def test_a_generator_that_always_fails_stops_at_the_round_limit(tmp_path: Path) -> None:
@@ -657,6 +659,20 @@ def test_each_round_gives_the_generator_at_most_its_share_of_tagged_sessions(tmp
     assert store.generation(2).source_record_ids == ()
 
 
+def test_a_round_waits_until_its_least_share_of_sessions_waits(tmp_path: Path) -> None:
+    task_generator = ScriptedGenerator()
+    p, _ = rounds(tmp_path, task_generator, min_source_records_per_round=2, **SOURCES)
+    sessions(p, "a", "b", "c")
+    for _ in range(3):
+        looked(p)
+    # One session waits after the first round: no round starts with it alone, and none starts with no session.
+    assert [source_ids(request) for request in task_generator.requests] == [["rec-a", "rep-a", "rec-b", "rep-b"]]
+    assert p.operational_metrics()["waiting_source_sessions"] == 1
+    sessions(p, "d")
+    looked(p)
+    assert source_ids(task_generator.requests[-1]) == ["rec-c", "rep-c", "rec-d", "rep-d"]
+
+
 def test_a_source_sessions_records_stay_until_the_round_that_uses_it_finishes(tmp_path: Path) -> None:
     worker = DeferredWorker()
     p, _ = rounds(tmp_path, ScriptedGenerator(), worker=worker, **SOURCES)
@@ -721,9 +737,10 @@ def test_replayed_sessions_of_a_complete_generation_are_not_used_again_and_do_no
     ("config", "message"),
     [
         ({"buffer_size": 0}, "buffer_size must be None or a positive int"),
-        ({"rounds": 1, "description": "x"}, "pipeline.record2sample.config.generator"),
+        ({"rounds": 1, "description": "x"}, "recipe.samples.generator"),
         ({"source_records_per_round": 1}, "needs a source_tag"),
         ({"source_tag": "session"}, "name=value"),
+        ({**SOURCES, "min_source_records_per_round": 3}, "from 0 to source_records_per_round"),
     ],
 )
 def test_a_processor_configuration_that_cannot_train_is_refused(config: dict[str, int], message: str) -> None:
@@ -731,7 +748,7 @@ def test_a_processor_configuration_that_cannot_train_is_refused(config: dict[str
         processor(**config)
 
 
-def test_rounds_need_a_description_the_generator_service_and_task_storage() -> None:
+def test_rounds_need_a_description_the_generator_and_task_storage() -> None:
     def built(**config: object) -> GeneratedTaskSamples:
         context = PipelineContext("tasks")
         sample_settings, _ = stage_settings({"rounds": 1, **config})
@@ -883,7 +900,7 @@ def test_a_pipeline_section_that_names_no_usable_stage_is_refused(pipeline: Mapp
 @pytest.mark.parametrize(
     ("generator", "message"),
     [
-        (f"{SUPPORT_MODULE}:ScriptedGenerator.missing", "cannot import pipeline.record2sample.config.generator"),
+        (f"{SUPPORT_MODULE}:ScriptedGenerator.missing", "cannot import recipe.samples.generator"),
         ("reef.recipe.generated_tasks:GeneratedTaskRecipe", "must name a class that inherits TaskGenerator"),
         ("reef.recipe.generated_tasks:TaskGenerator", "names an abstract class"),
     ],
@@ -1123,6 +1140,28 @@ def test_the_end_of_the_next_job_gives_a_cancelled_jobs_tasks_a_failure(tmp_path
     saved = rollout_results(p.record2sample.task_store)
     assert saved["harbor-00000-001"].rollout_rewards == (1.0, 0.0)
     assert saved["harbor-00000-000"].infrastructure_failure and unfinished(p) == 0
+
+
+@pytest.mark.unit
+def test_a_job_end_saves_the_results_of_its_own_tasks_and_leaves_the_tasks_of_the_next_job(tmp_path: Path) -> None:
+    task_generator = ScriptedGenerator([generated(0, 0, 1, 2, 3)])
+    p, _ = rounds(tmp_path, task_generator, rounds=1)
+    looked(p)
+    assert submit_job(p) == ["harbor-00000-000", "harbor-00000-001"]
+    # The trainer submits the next job before the samples service reads the first job's end.
+    assert p.ready(BATCH_SIZE) and submit_job(p) == ["harbor-00000-002", "harbor-00000-003"]
+    p.job_ended(finished_job("job-1", {"harbor-00000-000": (1.0, 0.0), "harbor-00000-001": ()}))
+    store = p.record2sample.task_store
+    assert rollout_results(store) == {
+        "harbor-00000-000": TaskRolloutResult("harbor-00000-000", (1.0, 0.0)),
+        "harbor-00000-001": TaskRolloutResult(
+            "harbor-00000-001", error="no rollout of the task ran", infrastructure_failure=True
+        ),
+    }
+    assert unfinished(p) == 2 and task_generator.result_generations == [], "the next job's tasks wait for its end"
+    p.job_ended(finished_job("job-2", {"harbor-00000-002": (0.0, 1.0), "harbor-00000-003": (1.0, 1.0)}))
+    assert rollout_results(store)["harbor-00000-002"].rollout_rewards == (0.0, 1.0) and unfinished(p) == 0
+    assert task_generator.result_generations == [0]
 
 
 def test_a_task_that_trained_before_its_result_was_saved_gets_it_when_the_restart_repeats_the_end(

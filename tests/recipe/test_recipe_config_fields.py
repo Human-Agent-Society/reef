@@ -13,7 +13,7 @@ import pytest
 import yaml
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, live_objects
-from tests.support.threshold_processor import ThresholdJobData, ThresholdSamples
+from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import recipe_trainer
 
 from reef.api.training import training_recipe_config
@@ -269,7 +269,7 @@ def test_the_default_recipe_sends_the_configured_job_parameters_with_every_job()
 
 @pytest.mark.unit
 def test_a_weight_recipe_without_job_samples_fails_its_build() -> None:
-    with pytest.raises(PluginConfigError, match=r"set pipeline\.sample2job\.config\.job_samples"):
+    with pytest.raises(PluginConfigError, match=r"set recipe\.jobs\.job-samples"):
         recipe_trainer(StagedRecipe(), live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
 
 

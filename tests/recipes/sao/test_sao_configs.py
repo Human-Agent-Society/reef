@@ -5,7 +5,7 @@ Slime's argparse choices while the SAO config still passed it — the deployment
 could not boot, and nothing in CI noticed because no test ever
 re-parsed a cookbook YAML's flags. These tests close that hole: for each Slime
 deployment they build the Slime arguments exactly as ``reef serve`` and the
-HTTP service do (``SlimeDeployment.runtime_config`` and ``slime_arguments``),
+Reef server do (``SlimeDeployment.runtime_config`` and ``slime_arguments``),
 strip the retention and loss-family options exactly as
 ``start_slime_runner`` does, and then feed the remaining flags to the
 actual Slime argparse surface plus the recipe's ``validate_backend_args`` and
@@ -53,6 +53,7 @@ from unittest.mock import patch
 import pytest
 import yaml
 from tests.support.config_helpers import load_deployment
+from tests.support.objectives import SLIME_OBJECTIVES
 
 pytest.importorskip("torch")
 
@@ -98,13 +99,13 @@ EXAMPLE_DEPLOYMENTS = _discover_example_deployments()
 
 
 def _config_id(path: Path) -> str:
-    return str(path.relative_to(REPO_ROOT))
+    return path.relative_to(REPO_ROOT).as_posix()
 
 
 def _set_test_endpoints(config: dict) -> None:
     """Simulate endpoint publication after Ray chooses each service's host."""
     endpoints = config.setdefault("endpoints", {})
-    for service in config.get("services", []):
+    for service in config.get("processes", []):
         if service.get("endpoint"):
             endpoints[service["name"]] = service["endpoint"].format(host="127.0.0.1")
 
@@ -230,6 +231,19 @@ _CONFIG_ENV = {
 }
 
 
+# The examples whose docs give the training service PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True: the
+# AutoEnvScaling and continual-environments READMEs and serve.yaml files, and the docker-compose.yaml of SAO ceobench
+# and SDFT skill_stream. The others turn on no expandable segments.
+EXPANDABLE_SEGMENTS_EXAMPLES = frozenset(
+    {
+        "recipes/beta/autoenvscaling/examples/tmax_seeds/serve.yaml",
+        "recipes/beta/continual_envs/examples/terminalworld/serve.yaml",
+        "recipes/sao/examples/ceobench/serve.yaml",
+        "recipes/sdft/examples/skill_stream/serve.yaml",
+    }
+)
+
+
 def _install_slime_parser_stubs() -> None:
     """Make ``slime.utils.arguments`` importable without a GPU image.
 
@@ -277,7 +291,7 @@ def _build_slime_parser() -> argparse.ArgumentParser:
 
 
 def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
-    """The Slime arguments the HTTP service builds, the recipe reference and its loss family."""
+    """The Slime arguments the Reef server builds, the recipe reference and its loss family."""
     from reef.deploy.deployment_config import selected_weight_training
     from reef.deploy.service_config import service_config_from_mapping
     from reef.recipe.registry import recipe_class_for
@@ -290,11 +304,13 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     # As the service does: the recipe's defaults with the deployment's job_parameters over them.
     default_parameters = weight_type.configured_parameters(config["reef"].get("job_parameters"))
     runtime = SlimeDeployment().component_config(
-        asdict(service_config_from_mapping(config)), default_parameters=default_parameters
+        asdict(service_config_from_mapping(config)),
+        default_parameters=default_parameters,
+        objectives=weight_type.objectives,
     )
     loss_family = runtime["loss_family"]
     assert runtime["recipe"] == recipe
-    # The teacher's address reaches the HTTP service as an environment variable once its service is up.
+    # The teacher's address reaches the Reef server as an environment variable once its service is up.
     environ = {TEACHER_URL_ENV: "http://127.0.0.1:30010"}
     return slime_arguments(runtime["settings"], loss_family=loss_family, environ=environ), recipe, loss_family
 
@@ -327,7 +343,7 @@ def _parse_config(config_path: Path):
         config = load_deployment(config_path)
     _set_test_endpoints(config)
     tokens, recipe, loss_family = _slime_tokens(config)
-    spec = resolve_loss_family(loss_family)
+    spec = resolve_loss_family(loss_family, SLIME_OBJECTIVES)
 
     _, tokens = retention_options(tokens)
     options, tokens = spec.parse_driver_options(tokens)
@@ -377,12 +393,23 @@ def _apply_validation_derivations(args) -> None:
     if args.eps_clip_high is None:
         args.eps_clip_high = args.eps_clip
     # ppo implies a critic.
+    explicit_critic = args.use_critic
     args.use_critic = args.use_critic or args.advantage_estimator == "ppo"
-    # Without --colocate, which Reef refuses, both offload phases default to off.
+    # Slime offloads the trainer with --offload, with --colocate unless --no-offload-train, and with a ppo critic,
+    # and then turns off the CPU copy of its buffers; finalize_reef_slime_args offloads it with --use-critic unless
+    # --no-offload-train, and leaves the copy as it is.
+    resident = args.offload_train is False
+    if args.offload:
+        args.offload_train = args.offload_rollout = True
     if args.offload_train is None:
-        args.offload_train = False
+        args.offload_train = args.colocate
     if args.offload_rollout is None:
-        args.offload_rollout = False
+        args.offload_rollout = args.colocate
+    if args.advantage_estimator == "ppo":
+        args.offload_train = True
+    args.disable_grad_buffers_cpu_backup = args.disable_param_buffers_cpu_backup = args.offload_train
+    if explicit_critic:
+        args.offload_train = not resident
 
 
 @pytest.mark.unit
@@ -409,6 +436,7 @@ def test_cookbook_training_configs_are_discovered() -> None:
         "recipes/tttd/examples/tttd/serve.yaml",
         "recipes/tttd/examples/guidance_ttt/serve.yaml",
     }
+    assert paths >= EXPANDABLE_SEGMENTS_EXAMPLES
 
 
 @pytest.mark.unit
@@ -419,9 +447,11 @@ def test_user_facing_example_deployments_are_discovered() -> None:
         "recipes/beta/autoenvscaling/examples/recorded_sessions/serve-tinker.yaml",
         "recipes/beta/autoenvscaling/examples/tmax_seeds/serve-tinker.yaml",
         "recipes/beta/autoenvscaling/examples/tmax_seeds/serve.yaml",
+        "recipes/beta/continual_envs/examples/terminalworld/serve.yaml",
         "recipes/beta/coral/examples/coral_demo/serve.yaml",
         "recipes/beta/spade/examples/tinker/serve.yaml",
         "recipes/basic/local-sglang.yaml",
+        "recipes/minimal/examples/tinker/serve.yaml",
         "recipes/openclawrl/examples/openclawrl/serve.yaml",
         "recipes/tttd/examples/guidance_ttt/serve.yaml",
         "recipes/ace/examples/serve.yaml",
@@ -450,7 +480,7 @@ def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
     from reef.api.assembly import _recipe_owned_settings
     from reef.api.serving import inference_handler_factory_for
     from reef.api.training import training_recipe_config
-    from reef.deploy.execution import validate_services
+    from reef.deploy.execution import validate_processes
     from reef.deploy.service_config import service_config_from_mapping
     from reef.recipe import WeightTrainingRecipe, load_recipe_config
     from reef.recipe.registry import recipe_class_for
@@ -462,7 +492,7 @@ def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
     settings = service_config_from_mapping(config)
     if settings.inference_handler_factory is not None:
         assert callable(inference_handler_factory_for(settings.inference_handler_factory))
-    services = validate_services(config, config_path)
+    services = validate_processes(config, config_path)
     names = [service.get("name") for service in services]
     assert all(isinstance(name, str) and name for name in names)
     assert len(names) == len(set(names))
@@ -515,12 +545,18 @@ def test_tttd_deployment_anchors_git_and_checkpoint_state_to_absolute_root() -> 
 @pytest.mark.unit
 @pytest.mark.parametrize("config_path", TRAINING_CONFIGS, ids=_config_id)
 def test_cookbook_training_config_parses_and_validates(config_path: Path) -> None:
-    from reef.train.slime_backend.reef_adapters.preflight import validate_slime_args
+    from reef.train.slime_backend.loss_families import loss_family_reference
+    from reef.train.slime_backend.reef_adapters.preflight import (
+        validate_slime_args,
+        validate_training_worker_environment,
+    )
     from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
 
     args, spec, options, recipe = _parse_config(config_path)
     _apply_validation_derivations(args)
     spec.apply_driver_options(args, options)
+    # As prepare_slime_arguments does: the driver stamps the family's reference.
+    args.loss_family_ref = loss_family_reference(spec.loss_family, SLIME_OBJECTIVES)
     # Match start_slime_runner: family projection can intentionally re-enable
     # the Slime pre-train pass after the YAML's initial --disable flag.
     configure_reef_loss_args(args)
@@ -534,6 +570,11 @@ def test_cookbook_training_config_parses_and_validates(config_path: Path) -> Non
     else:
         validate_tokenizers.assert_not_called()
     validate_slime_args(args, spec)
+    # The workers get the environment that the docs give the service.
+    documented = _config_id(config_path) in EXPANDABLE_SEGMENTS_EXAMPLES
+    validate_training_worker_environment(
+        args, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"} if documented else {}
+    )
     with patch.dict(os.environ, _CONFIG_ENV, clear=False):
         job_parameters = load_deployment(config_path)["reef"].get("job_parameters", {})
     if "harbor" in job_parameters:
@@ -541,6 +582,27 @@ def test_cookbook_training_config_parses_and_validates(config_path: Path) -> Non
 
         # A task job's options pass the check that refuses them at its first submit.
         check_task_job_options(args)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "config",
+    [
+        "recipes/sao/examples/imo_answerbench/serve.yaml",
+        "recipes/sao/examples/imo_answerbench/serve-30b.yaml",
+        "recipes/sao/examples/imo_answerbench/serve-30b-multi.yaml",
+    ],
+)
+def test_an_example_whose_offloaded_critic_keeps_the_cpu_copy_keeps_expandable_segments(config: str) -> None:
+    from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
+
+    args, _, _, _ = _parse_config(REPO_ROOT / config)
+    _apply_validation_derivations(args)
+
+    # --use-critic offloads the trainer, but without --colocate, --offload or ppo its buffers keep the CPU copy.
+    assert args.offload_train is True
+    assert args.disable_grad_buffers_cpu_backup is False
+    validate_training_worker_environment(args, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
 
 
 @pytest.mark.unit
@@ -592,7 +654,7 @@ def test_critic_steps_per_actor_defaults_to_the_paper_k() -> None:
     args, _ = parser.parse_known_args(_REQUIRED_BASELINE)
 
     assert args.critic_steps_per_actor is None
-    bound = resolve_loss_family("sao").bind(critic_steps_per_actor=args.critic_steps_per_actor)
+    bound = resolve_loss_family("sao", SLIME_OBJECTIVES).bind(critic_steps_per_actor=args.critic_steps_per_actor)
     assert bound._schedule.critic_steps_per_actor == 2
 
 

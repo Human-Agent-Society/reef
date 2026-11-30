@@ -6,10 +6,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+from reef.core.job_data import SampleKind
 from reef.core.reports import ReportBase, TeacherContextReport
 from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.sft.processor import SFTJobData, SFTSamples
-from reef.storage.scenario.samples import SampleKind
+from reef.recipe.sft.stages import SFTJobData, SFTSamples
 from reef.train.pipeline import PipelineSpec
 
 
@@ -27,11 +27,11 @@ class SFTRecipe(WeightTrainingRecipe):
     with every agent turn that is not an ``is_copied_context`` step. The training component renders every sample
     with the model's chat template. The ``pipeline`` section of the deployment configures the stages:
 
-    * ``pipeline.record2sample.config``: ``target`` and ``max_tokens``.
-    * ``pipeline.sample2job.config.job_samples`` (required): the fewest
+    * ``recipe.samples``: ``target`` and ``max_tokens``.
+    * ``recipe.jobs.job_samples`` (required): the fewest
       samples of one job. Slime cuts a job's data into optimizer steps of
       ``--global-batch-size`` samples.
-    * ``pipeline.sample2job.config.buffer_size``: the most samples that one
+    * ``recipe.jobs.buffer_size``: the most samples that one
       job takes; later samples wait for later jobs.
     * ``recipe.config.job_parameters``: the parameters of every trajectory job, for
       example ``scheduling.packing_length`` to count steps in packs of tokens.

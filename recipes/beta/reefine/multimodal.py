@@ -2,11 +2,14 @@
 
 One gateway that serves images, embeddings, speech and decisions behind a
 single key: OpenRouter by default, or an OpenAI-compatible one (OrcaRouter,
-LiteLLM, ...). Reefine reads it from ``evolution.multimodal``, hands Reef a
-the gateway to its agent proposer: request bodies pass through unchanged, in the
-gateway's own format, and the preset only decides where each route lands and
-how an agent lists the models. Reef's inference service relays no multimodal
-call; only served models answer there.
+LiteLLM, ...). ``ReefineMethod`` reads it from ``evolution.method.config.multimodal``
+and gives it to the agent's loopback gateway (:mod:`recipes.beta.reefine.agent_gateway`),
+which the agent and its trials reach without a provider key. Request bodies pass
+through unchanged, in the gateway's own format; the preset only decides where each
+route lands and how an agent lists the models. Without a key, or for a route the
+preset does not serve (``openai-compatible`` has no decisions), the agent's call
+answers 501. Reef's inference service relays no multimodal call; only served models
+answer there.
 """
 
 from __future__ import annotations
@@ -90,8 +93,9 @@ class MultimodalSettings:
     def from_config(cls, section: Any, environ: Mapping[str, str]) -> MultimodalSettings | None:
         """``{preset, url, api_key}``: the preset (``openrouter`` by default), the gateway's address when not the
         preset's, and its key, as ``inference.upstream_api_key`` takes the chat key (``${REEF_MULTIMODAL_API_KEY}``
-        in the serve config, or ``--recipe.config.evolution.multimodal.api_key`` on the command line); empty is no key.
-        ``api_key_env`` names a variable instead, as for ``evolution.models``. No section is no settings."""
+        in the serve config, or ``--recipe.config.evolution.method.config.multimodal.api_key`` on the command
+        line); empty is no key. ``api_key_env`` names a variable instead, as for ``evolution.models``. No section
+        is no settings."""
         if section is None:
             return None
         if not isinstance(section, Mapping):

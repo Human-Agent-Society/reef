@@ -73,6 +73,12 @@ def test_recipe_symbols_are_removed_in_favor_of_processors_and_trainer() -> None
         # its store is RecordStore, both exported from their canonical modules.
         "reef.core.agent_record",
         "reef.api.routes.agent_record",
+        # The package holds the code of one run, not tasks: it is reef.harness.runs.
+        "reef.harness.tasks",
+        # A method's stages are in its ``stages`` module.
+        "reef.recipe.dataset.processor",
+        "reef.recipe.generated_tasks.processor",
+        "reef.recipe.sft.processor",
     ],
 )
 def test_old_naming_modules_are_removed(module: str) -> None:
@@ -205,10 +211,11 @@ def test_online_grpo_objective_and_recipe_are_removed() -> None:
     data recipe, with nothing in it addressing drift on a continually updated
     policy."""
     from reef.recipe.registry import recipe_class_for
+    from reef.train.objectives import NO_RECIPE_OBJECTIVES
     from reef.train.slime_backend.objectives import resolve_objective
 
     with pytest.raises(ValueError, match="unknown Slime objective"):
-        resolve_objective("online_grpo")
+        resolve_objective("online_grpo", NO_RECIPE_OBJECTIVES)
     assert recipe_class_for("online_grpo") is None
     assert recipe_class_for("online_rft") is None
 

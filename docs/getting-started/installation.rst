@@ -1,81 +1,53 @@
 Install Reef on a laptop or GPU server
 ======================================
 
-Installation depends on what you want Reef to evolve:
+Install Reef on a laptop, build the GPU image to train weights, or install only the client.
 
-- **A harness, against a hosted model.** Install the package on your
-  laptop; no GPU involved. See `Laptop, no GPU`_.
-- **Model weights, and optionally a harness.** Build the Docker image that
-  contains the GPU training stack. See `GPU image, for weight training`_.
-- **Neither — you only call a Reef deployment.** See `Client only`_.
+Before you start
+----------------
 
-Laptop, no GPU
---------------
+You need Python 3.12 or newer. The Reef server also needs Git LFS for its default artifact repository.
 
-Enough to serve, record, report, and evolve a harness against a hosted model.
-
-For a released version:
+Install Reef on a laptop
+------------------------
 
 .. code:: bash
 
-   pip install reef-infra        # the import package is `reef`
-
-Or, to work on Reef itself:
-
-.. code:: bash
-
-   git clone https://github.com/Human-Agent-Society/reef.git && cd reef
-   pip install -e .
    git lfs install
+   pip install reef-infra
 
-``git lfs`` is required: Reef keeps snapshot history in Git, with weight files
-under LFS. The checkout includes the core ``recipe`` example, the paper-backed
-methods under ``recipes/``, and the harness evolution demo under
-``tutorials/evolve-your-harness/``.
+For the bundled recipes and tutorials, install a checkout:
 
-GPU image, for weight training
-------------------------------
+.. code:: bash
 
-Weight training runs Ray, Slime, SGLang, and Reef together, against
-CUDA-specific builds of torch, SGLang, Megatron-Core, and FlashAttention. The
-supported way to get them is the image:
+   git clone https://github.com/Human-Agent-Society/reef.git
+   cd reef
+   pip install -e .
+
+To check it, run ``reef serve --help``.
+
+Build the GPU image for weight training
+---------------------------------------
+
+The image holds Slime and SGLang. From the checkout root:
 
 .. code:: bash
 
    docker build -f docker/Dockerfile.reef -t reef .
 
-`docker/README.md <../../docker/README.md>`__ covers the GPU prerequisites and
-how to start the container; `Evolve your model <../user-guide/evolve-your-model.rst>`__
-picks up from there.
+To check it, run ``docker image ls reef``. To start it, see the `GPU setup <../../docker/README.md>`__; to reinstall
+from source inside it, the `development guide <../contributing/development.rst#setup>`__.
 
-Inside the container, to install from source instead of using what the image
-already carries:
-
-.. code:: bash
-
-   git submodule update --init --recursive
-   pip install -e ".[slime]"
-   pip install --no-deps --group runtime
-
-Keep ``--no-deps``: the CUDA-specific packages are already in the image, and
-resolving them again replaces working builds. The ``slime`` extra installs only
-the Python-side dependencies; the ``runtime`` group pins the training runtime
-itself.
-
-Client only
------------
-
-For a harness that just needs to talk to a Reef deployment, install the
-stdlib-only wire client:
+Install the client only
+-----------------------
 
 .. code:: bash
 
    pip install reef-client
 
-Run your first request
-----------------------
+To check it, run ``reef-client harness --help``.
 
-Continue with the `inference and feedback quickstart <quickstart.rst>`__
-to start the service, capture a receipt, and submit feedback. If you installed
-the GPU image for weight training, follow `Train model weights from agent
-feedback <../user-guide/evolve-your-model.rst>`__ for the training stack.
+Related
+-------
+
+`Quickstart <quickstart.rst>`__.

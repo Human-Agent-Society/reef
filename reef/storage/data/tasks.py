@@ -627,7 +627,7 @@ class LocalTaskFileStore(TaskFileStore):
     The layout is ``<directory>/<scenario key>/<digest>/<task name>/``. The
     store writes a copy under ``<directory>/.staging`` first, and then renames
     it into place. The store never reads ``.staging``. An interrupted copy can
-    stay there. An operator can delete it while no Reef service runs. Without
+    stay there. An operator can delete it while no Reef server runs. Without
     a directory, the store uses a temporary directory and deletes it on
     ``close``. The store creates its directories on the first ``write``.
     """

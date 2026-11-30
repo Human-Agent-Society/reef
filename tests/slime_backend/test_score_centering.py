@@ -7,10 +7,12 @@ import math
 from types import SimpleNamespace
 
 import pytest
+from tests.support.objectives import SLIME_OBJECTIVES
 from tests.support.trajectories import policy_trajectory
 
 from reef.train.slime_backend.algorithm import PolicyGradientWeight
 from reef.train.slime_backend.distill import DistillAlgorithmSettings
+from reef.train.slime_backend.loss_families import loss_family_reference
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.slime_backend.score_centering import (
@@ -29,7 +31,8 @@ def log_probs_fixture(*probabilities: float) -> list[float]:
 
 
 def sao_args(**overrides: object) -> SimpleNamespace:
-    """The namespace fields ``configure_reef_loss_args`` reads for SAO with score centering on."""
+    """The namespace fields ``configure_reef_loss_args`` reads for SAO with score centering on, with the reference of
+    the family that the driver stamps."""
     values: dict[str, object] = {
         "loss_family": "sao",
         "custom_rollout_data_keys": None,
@@ -47,6 +50,7 @@ def sao_args(**overrides: object) -> SimpleNamespace:
         "reef_configured_advantage_estimator": None,
     }
     values.update(overrides)
+    values.setdefault("loss_family_ref", loss_family_reference(values["loss_family"], SLIME_OBJECTIVES))
     return SimpleNamespace(**values)
 
 
@@ -140,7 +144,7 @@ def test_driver_accepts_sampled_opd_and_ships_sampler_heads(family: str, cap: fl
     from reef.train.slime_backend.loss_families import resolve_loss_family
     from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
 
-    spec = resolve_loss_family(family)
+    spec = resolve_loss_family(family, SLIME_OBJECTIVES)
     args = sao_args(loss_family=family)
     settings = spec.settings_type(
         divergence="reverse",
@@ -213,11 +217,13 @@ def test_payload_carries_each_wire_rows_top_k_in_schedule_order() -> None:
     }
     batch = JobData("batch", tuple(samples))
     # Two epochs repeat every row: the columns follow the wire rows.
-    step = prepare_slime_job(batch, "sao", {}, StepScheduling(epochs=2), step_size=1, sampler_topk=True)
+    step = prepare_slime_job(
+        batch, "sao", {}, StepScheduling(epochs=2), step_size=1, objectives=SLIME_OBJECTIVES, sampler_topk=True
+    )
     assert step.payload is not None
     rows = [row[0] for row in step.payload["samples"]]
     assert [ids[0][1] for ids in step.payload[TOPK_INDICES_KEY]] == [int(row[1:]) for row in rows]
-    plain = prepare_slime_job(batch, "sao", {}, StepScheduling(), step_size=1)
+    plain = prepare_slime_job(batch, "sao", {}, StepScheduling(), step_size=1, objectives=SLIME_OBJECTIVES)
     assert plain.payload is not None and TOPK_INDICES_KEY not in plain.payload
 
 

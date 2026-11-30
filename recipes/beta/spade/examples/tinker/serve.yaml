@@ -1,7 +1,7 @@
 # SPADE on Tinker: the served model writes tasks as the Designer and trains on them as the Reasoning Agent.
 # The built-in generated-task recipe hands the tasks to Tinker, which rolls them out and trains; SPADE is the task generator.
 # Supply TINKER_API_KEY through the shell, never here; REEF_SPADE_STATE_DIR is where this deployment keeps its state.
-# The generator service runs under the same interpreter as Reef.
+# The generator runs under the same interpreter as Reef.
 reef:
   host: 127.0.0.1
   port: 8900
@@ -13,10 +13,10 @@ inference:
   model-path: Qwen/Qwen3-8B
   # An agent's rollout is many turns; a Designer call is one long reply.
   timeout-s: 1800
-# The generator service: writes and checks the Designer's tasks and plays their hint arms, on the host that has Docker and harbor.
+# The generator: writes and checks the Designer's tasks and plays their hint arms, on the host that has Docker and harbor.
 generator:
   tasks-root: ${REEF_SPADE_STATE_DIR}/tasks
-  # The agent of the generator service's own rollouts, thinking off.
+  # The agent of the generator's own rollouts, thinking off.
   agent:
     name: terminus-2
     model_name: openai/{model}
@@ -52,28 +52,24 @@ recipe:
               extra_body:
                 chat_template_kwargs:
                   enable_thinking: false
-# The config of the generated-task recipe's two stages. Each config is the stage's own, keyed as the stage reads it.
-pipeline:
-  # The rounds: one generation of tasks each, run through the generator service. The next round is due after
-  # jobs_per_round jobs trained.
-  record2sample:
-    config:
-      jobs_per_round: 2
-      generator_url: ${endpoints.generator}
-      rounds: 20
-      description: shell tasks with hidden state under /var and /etc
-      # The task generator: SPADE's Designer, count tasks for each round, a hint arm for each task with a hint.
-      generator:
-        module: recipes.beta.spade:SpadeTaskGenerator
-        config:
-          generator_url: ${endpoints.generator}
-          count: 8
-          hint_plays: 2
-          skills: [inspection, repair]
-  # One task job holds up to buffer_size saved tasks; Tinker rolls them out and trains on their task groups.
-  sample2job:
-    config:
-      buffer_size: 2
+  # The rounds: one generation of tasks each, run through the generator. The next round is due after
+  # jobs-per-round jobs trained.
+  samples:
+    jobs-per-round: 2
+    generator-url: ${endpoints.generator}
+    rounds: 20
+    description: shell tasks with hidden state under /var and /etc
+    # The task generator: SPADE's Designer, count tasks for each round, a hint arm for each task with a hint.
+    generator:
+      module: recipes.beta.spade:SpadeTaskGenerator
+      config:
+        generator_url: ${endpoints.generator}
+        count: 8
+        hint_plays: 2
+        skills: [inspection, repair]
+  # One task job holds up to buffer-size saved tasks; Tinker rolls them out and trains on their task groups.
+  jobs:
+    buffer-size: 2
 training:
   backend: tinker
   ready-timeout: 1800

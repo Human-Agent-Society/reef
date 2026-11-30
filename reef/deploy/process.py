@@ -1,4 +1,4 @@
-"""Service processes run inside an Executor worker, locally or on a remote node.
+"""The processes that ``reef serve`` starts run inside an Executor worker, locally or on a remote node.
 
 Only this boundary owns Popen, process groups and node-local readiness probes.
 The deployment orchestrator exchanges serializable metadata and RPCs.
@@ -46,9 +46,9 @@ def _with_path_entry(current: str | None, entry: Path) -> str:
 
 
 class ProcessWorker:
-    """Own a set of node-local service process trees (one per deployment worker).
+    """Own a set of node-local process trees (one per deployment worker).
 
-    ``routing_owner_descriptors`` lists, in start order, the write end of each managed routing REEF child's
+    ``routing_owner_descriptors`` lists, in start order, the write end of each managed routing Reef server's
     owner pipe; it starts empty and holds at most one per such child. The child inherits only the read end,
     so it sees end of file when this worker closes the write end or dies. ``shutdown`` closes and clears
     them after its termination attempts (SIGTERM, the grace period, SIGKILL and a bounded wait to reap each
@@ -58,26 +58,26 @@ class ProcessWorker:
     def __init__(
         self,
         config: dict[str, Any],
-        services: Sequence[dict[str, Any]],
+        processes: Sequence[dict[str, Any]],
         run_dir: Path,
         ready_timeout_default: int,
         config_path: str | Path,
         source_root: Path | None = None,
     ) -> None:
         self.config = config
-        self.services = services
+        self.processes = processes
         self.run_dir = run_dir.resolve()
         self.ready_timeout_default = ready_timeout_default
         self.config_path = Path(config_path).resolve()
         self.source_root = source_root
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
-        # Every POSIX service starts a fresh session, so its process-group ID
+        # Every POSIX process starts a fresh session, so its process-group ID
         # is the leader PID. Keep that identity after the leader exits:
         # launchers such as Ray and SGLang can leave workers alive after their
         # direct child has gone, and shutdown must still reach those workers.
         self._process_groups: dict[str, int] = {}
         self._log_fps: dict[str, TextIO] = {}
-        self._names = [svc["name"] for svc in services]
+        self._names = [process["name"] for process in processes]
         self.routing_owner_descriptors: list[int] = []
 
     def _pid_file(self, name: str) -> Path:
@@ -90,39 +90,39 @@ class ProcessWorker:
         proc = self._procs.get(name)
         return proc is not None and proc.poll() is None
 
-    def _service_env(self, svc: Mapping[str, Any]) -> dict[str, str]:
-        """The environment a service and its ready probe run under.
+    def _process_env(self, process: Mapping[str, Any]) -> dict[str, str]:
+        """The environment a process and its ready probe run under.
 
         Append the recipe source root so inherited packages keep precedence.
-        A service's explicit env map can still replace the whole variable.
+        A process's explicit env map can still replace the whole variable.
         """
         env = dict(os.environ)
         env["REEF_CONFIG"] = str(self.config_path)
         if self.source_root is not None:
             env["PYTHONPATH"] = _with_path_entry(env.get("PYTHONPATH"), self.source_root)
-        for k, v in (svc.get("env") or {}).items():
+        for k, v in (process.get("env") or {}).items():
             env[k] = interpolate_config(self.config, str(v))
-        cuda = svc.get("cuda")
+        cuda = process.get("cuda")
         if cuda is not None:
             env["CUDA_VISIBLE_DEVICES"] = interpolate_config(self.config, str(cuda))
         return env
 
-    def _start_service(self, svc: Mapping[str, Any]) -> None:
-        name = svc["name"]
+    def _start_process(self, process: Mapping[str, Any]) -> None:
+        name = process["name"]
         if self._is_alive(name):
             log_status(f"{name}: already running (pid {self._procs[name].pid})")
             return
-        command = _command_argv(self.config, svc["command"])
-        env = self._service_env(svc)
+        command = _command_argv(self.config, process["command"])
+        env = self._process_env(process)
         log_status(f"starting {name}: {shlex.join(command)}")
         # The handle outlives this scope (closed in stop()); a context manager
-        # would close it under the running service.
+        # would close it under the running process.
         log_fp = open(self._log_file(name), "a")  # noqa: SIM115
         self._log_fps[name] = log_fp
         # Logs stay on the worker node and are tailed through Executor RPC.
         read_descriptor: int | None = None
         write_descriptor: int | None = None
-        managed_http = name == "reef" and "REEF_ROUTING_CONTROL_FILE" in (svc.get("env") or {})
+        managed_http = name == "reef" and "REEF_ROUTING_CONTROL_FILE" in (process.get("env") or {})
         if managed_http:
             read_descriptor, write_descriptor = os.pipe()
             env["REEF_ROUTING_OWNER_FD"] = str(read_descriptor)
@@ -130,7 +130,7 @@ class ProcessWorker:
             proc = self._spawn(
                 command,
                 env=env,
-                cwd=interpolate_config(self.config, svc["cwd"]) if svc.get("cwd") else None,
+                cwd=interpolate_config(self.config, process["cwd"]) if process.get("cwd") else None,
                 stdout=log_fp,
                 stderr=subprocess.STDOUT,
                 start_new_session=os.name == "posix",
@@ -139,7 +139,7 @@ class ProcessWorker:
         except OSError as exc:
             if write_descriptor is not None:
                 os.close(write_descriptor)
-            raise OSError(exc.errno, f"service {name!r} could not start: {exc.strerror}", exc.filename) from exc
+            raise OSError(exc.errno, f"process {name!r} could not start: {exc.strerror}", exc.filename) from exc
         finally:
             if read_descriptor is not None:
                 os.close(read_descriptor)
@@ -154,8 +154,8 @@ class ProcessWorker:
         return subprocess.Popen(command, **options)
 
     def start(self) -> None:
-        for svc in self.services:
-            self._start_service(svc)
+        for process in self.processes:
+            self._start_process(process)
         log_status(f"stack up. logs: {self.run_dir}/*.log")
 
     def _safe_process_group(self, name: str, proc: subprocess.Popen[bytes]) -> int | None:
@@ -201,7 +201,7 @@ class ProcessWorker:
         return True
 
     def _signal_process_tree(self, name: str, proc: subprocess.Popen[bytes], signum: int) -> None:
-        """Signal one service's whole tree, with a direct-child test fallback."""
+        """Signal one process's whole tree, with a direct-child test fallback."""
         pgid = self._safe_process_group(name, proc)
         if pgid is not None:
             try:
@@ -218,7 +218,7 @@ class ProcessWorker:
                 proc.kill()
 
     def shutdown(self, grace: float = DEFAULT_GRACE_TIMEOUT_SECONDS) -> None:
-        """Kill service process groups in reverse order: SIGTERM → wait → SIGKILL."""
+        """Kill process groups in reverse order: SIGTERM → wait → SIGKILL."""
         deadline = time.monotonic() + max(0, grace)
         targets = []
         for name in reversed(self._names):
@@ -233,7 +233,7 @@ class ProcessWorker:
 
         # Every group gets the full grace window concurrently. Waiting for
         # leaders one by one would both miss descendants and let an early
-        # service consume the entire shared deadline.
+        # process consume the entire shared deadline.
         pending = targets
         while pending and time.monotonic() < deadline:
             pending = [(name, proc) for name, proc in pending if self._process_tree_alive(name, proc)]
@@ -279,7 +279,7 @@ class ProcessWorker:
         """Snapshot resolved endpoints on the execution node, before spawning."""
         self.config = config
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        managed_routing = any("REEF_ROUTING_CONTROL_FILE" in (service.get("env") or {}) for service in self.services)
+        managed_routing = any("REEF_ROUTING_CONTROL_FILE" in (process.get("env") or {}) for process in self.processes)
         if managed_routing:
             self.run_dir.chmod(0o700)
         self.config_path = self.run_dir / "runtime.yaml"
@@ -291,12 +291,12 @@ class ProcessWorker:
         return self.describe()
 
     def probe(self, name: str, timeout: float = 5.0) -> bool:
-        service = next(svc for svc in self.services if svc["name"] == name)
+        process = next(candidate for candidate in self.processes if candidate["name"] == name)
         if not self._is_alive(name):
             proc = self._procs.get(name)
             exit_status = f" (exit code {proc.returncode})" if proc is not None else ""
-            raise RuntimeError(f"service {name!r} exited before ready{exit_status}")
-        ready = service.get("ready")
+            raise RuntimeError(f"process {name!r} exited before ready{exit_status}")
+        ready = process.get("ready")
         if not ready:
             return True
         with subprocess.Popen(
@@ -304,8 +304,8 @@ class ProcessWorker:
             shell=isinstance(ready, str),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            env=self._service_env(service),
-            cwd=interpolate_config(self.config, service["cwd"]) if service.get("cwd") else None,
+            env=self._process_env(process),
+            cwd=interpolate_config(self.config, process["cwd"]) if process.get("cwd") else None,
             start_new_session=os.name == "posix",
         ) as probe:
             try:
@@ -348,18 +348,18 @@ class RayProcessWorker(ProcessWorker):
     def __init__(
         self,
         config: dict[str, Any],
-        services: Sequence[dict[str, Any]],
+        processes: Sequence[dict[str, Any]],
         run_dir: Path,
         ready_timeout_default: int,
         config_path: str | Path,
         source_root: Path | None = None,
     ) -> None:
         if os.name != "posix":
-            raise ValueError("Ray service process supervision requires POSIX")
+            raise ValueError("Ray process supervision requires POSIX")
         self._leases: list[int] = []
-        node_dir = Path(tempfile.mkdtemp(prefix="reef-service-"))
+        node_dir = Path(tempfile.mkdtemp(prefix="reef-process-"))
         super().__init__(
-            config, services, node_dir, ready_timeout_default, node_dir / "runtime.yaml", source_root=source_root
+            config, processes, node_dir, ready_timeout_default, node_dir / "runtime.yaml", source_root=source_root
         )
 
     def _spawn(self, command: Sequence[str], **options: Any) -> subprocess.Popen[bytes]:

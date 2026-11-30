@@ -36,6 +36,41 @@ def recipe_config_from_mapping(loaded: Any) -> dict[str, Any]:
     return config
 
 
+#: The keys of a file's ``recipe`` section that hold the config of a recipe's stage, and the stage of each key.
+RECIPE_STAGE_KEYS: Mapping[str, str] = {"samples": "record2sample", "jobs": "sample2job"}
+
+
+def stage_config_in_pipeline(config: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of ``config``, a file's sections, with ``recipe.samples`` and ``recipe.jobs`` moved into ``pipeline``.
+
+    ``recipe.samples`` becomes ``pipeline.record2sample.config``, the config of the recipe's sample stage, and
+    ``recipe.jobs`` becomes ``pipeline.sample2job.config``, the config of its job-data stage. The rest of the file
+    is copied as it is. ``RecipeConfigError``: ``recipe``, ``pipeline`` or a stage section is not an object, or the
+    file sets the config of one stage in both places.
+    """
+    resolved = dict(config)
+    recipe = resolved.get("recipe")
+    if not isinstance(recipe, Mapping) or not any(key in recipe for key in RECIPE_STAGE_KEYS):
+        return resolved
+    recipe = dict(recipe)
+    pipeline_section = resolved.get("pipeline") or {}
+    if not isinstance(pipeline_section, Mapping):
+        raise RecipeConfigError("pipeline must be an object")
+    pipeline = dict(pipeline_section)
+    for key, stage in RECIPE_STAGE_KEYS.items():
+        if key not in recipe:
+            continue
+        stage_section = pipeline.get(stage) or {}
+        if not isinstance(stage_section, Mapping):
+            raise RecipeConfigError(f"pipeline.{stage} must be an object")
+        if "config" in stage_section:
+            raise RecipeConfigError(f"recipe.{key} and pipeline.{stage}.config both set the {stage} config; keep one")
+        pipeline[stage] = {**stage_section, "config": recipe.pop(key)}
+    resolved["recipe"] = recipe
+    resolved["pipeline"] = pipeline
+    return resolved
+
+
 def recipe_config_from_section(section: Any, path: str, framework_sections: tuple[str, ...] = ()) -> dict[str, Any]:
     """Read a ``{implementation, config, runtime}`` section into a flat recipe config, before validation.
 
@@ -85,13 +120,14 @@ def recipe_config_from_file_layout(loaded: Any) -> dict[str, Any]:
     """Read a recipe file's public sections into a flat recipe config.
 
     The file selects its class under ``recipe.implementation``, its fields under
-    ``recipe.config`` and its runtime under ``recipe.runtime``. A standalone
-    file names its model in the ``inference`` section; a deployment supplies
-    its already resolved runtime instead.
+    ``recipe.config``, the config of its stages under ``recipe.samples`` and
+    ``recipe.jobs`` (``stage_config_in_pipeline``) and its runtime under
+    ``recipe.runtime``. A standalone file names its model in the ``inference``
+    section; a deployment supplies its already resolved runtime instead.
     """
     if not isinstance(loaded, Mapping):
         raise RecipeConfigError("recipe config must be a YAML object")
-    config = dict(loaded)
+    config = stage_config_in_pipeline(loaded)
     resolved = recipe_config_from_section(config.get("recipe"), "recipe")
     for section in ("execution", "executors", "pipeline", "activation"):
         if section in config:

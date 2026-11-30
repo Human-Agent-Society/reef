@@ -27,9 +27,8 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Literal
 
-from reef.core.atif_payloads import canonical_json
 from reef.core.job_data import TaskSample
-from reef.core.values import require_integer, require_text
+from reef.core.values import canonical_json, require_integer, require_text
 from reef.recipe.generated_tasks.generator import check_rewards
 from reef.recipe.generated_tasks.training import (
     USE_KEY_PREFIX,
@@ -66,7 +65,7 @@ class PoolReviewRule:
     deviation of the rewards that keeps a task; 0 turns this rule off. The defaults run no review, and each of
     their rules keeps every task. The constructor refuses other values.
     Purpose: ``GeneratedTaskSettings.review_rule`` makes it from the ``review_*`` keys of
-    ``pipeline.record2sample.config``; ``TrainingPool`` reads it in each review.
+    ``recipe.samples``; ``TrainingPool`` reads it in each review.
     """
 
     interval: int = 0

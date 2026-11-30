@@ -76,7 +76,7 @@ def test_recipe_class_resolver_has_no_method_short_names() -> None:
 def test_cookbook_weight_training_recipe_loss_family_mappings() -> None:
     mappings = {
         recipe_type.__name__: resolve_objective(
-            recipe_type.default_parameters()["trajectory"]["objective"]
+            recipe_type.default_parameters()["trajectory"]["objective"], recipe_type.objectives["slime"]
         ).loss_family
         for recipe_type in (OpenClawRLRecipe, SAORecipe, TTTDRecipe)
     }
@@ -155,11 +155,10 @@ def test_concrete_recipe_builds_its_processor_objective_and_report_type(
     assert trainer.pipeline.context.report_type is report_type
 
 
-def test_tttd_build_resolves_its_backend_registered_objective_in_a_fresh_process() -> None:
-    # A service process never imports the Slime driver, so the cookbook
-    # package must register its objective when the dotted recipe is imported.
-    # In-process tests cannot pin this (a sibling test may have imported the
-    # driver for the whole session), hence the subprocess.
+def test_tttd_build_resolves_its_declared_objective_in_a_fresh_process() -> None:
+    # A service process never imports the Slime driver: the objective resolves through the recipe class's
+    # declaration alone. In-process tests cannot pin this (a sibling test may have imported the objective's module
+    # for the whole session), hence the subprocess.
     subprocess.run(
         [
             sys.executable,
@@ -178,7 +177,7 @@ def test_tttd_build_resolves_its_backend_registered_objective_in_a_fresh_process
                 "trainer = recipe_trainer(recipe, live_objects(), 'math', memory_records('math'), root=STUB_ROOT)\n"
                 "assert trainer.pipeline.context.job_parameters['trajectory']['objective'] == 'tttd'\n"
                 "from reef.train.slime_backend.objectives import resolve_objective\n"
-                "assert resolve_objective('tttd').loss_family == 'tttd'\n"
+                "assert resolve_objective('tttd', TTTDRecipe.objectives['slime']).loss_family == 'tttd'\n"
             ),
         ],
         check=True,
@@ -424,7 +423,10 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
     second = first.with_metadata(source_agent_record_id="i2", reward=1.5)
     checked = set()
     for recipe_type in (OpenClawRLRecipe, SAORecipe, TTTDRecipe):
-        expected_family = resolve_objective(recipe_type.default_parameters()["trajectory"]["objective"]).loss_family
+        declared = recipe_type.objectives["slime"]
+        expected_family = resolve_objective(
+            recipe_type.default_parameters()["trajectory"]["objective"], declared
+        ).loss_family
         assert recipe_type.pipeline_spec().sample2job is not NoJobData
         if recipe_type is TTTDRecipe:
             batch = JobData(
@@ -443,11 +445,11 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
                     second,
                 ),
             )
-        objective = resolve_objective(recipe_type.default_parameters()["trajectory"]["objective"])
+        objective = resolve_objective(recipe_type.default_parameters()["trajectory"]["objective"], declared)
         signal = objective.prepare(batch, {})
         assert signal.action == "train"
         assert objective.loss_family == expected_family, recipe_type.__name__
-        assert resolve_loss_family(objective.loss_family).loss_family == expected_family
+        assert resolve_loss_family(objective.loss_family, declared).loss_family == expected_family
         checked.add(recipe_type.__name__)
     assert checked == {"OpenClawRLRecipe", "SAORecipe", "TTTDRecipe"}
 

@@ -5,13 +5,14 @@ from types import SimpleNamespace
 import pytest
 from tests.support.chat_templates import CharTemplate
 
-from recipes.opd import OPDRecipe, OPDSamples, OPDSettings
+from recipes.opd import OPDRecipe, OPDSamples
 from recipes.opd.slime import OpdObjective, OpdSettings
 from reef.core import AgentRecord, RequestType
 from reef.core.chat_rendering import TeacherRequest, rendered_job_data
 from reef.core.reports import TeacherContextReport
 from reef.recipe.loading import build_recipe
 from reef.samples.context import PipelineContext
+from reef.samples.distill import DistillSamplesSettings
 from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import DistillJobData
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
@@ -21,6 +22,9 @@ from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.types import JobData
 
+#: The objectives and loss families that the OPD recipe provides on Slime.
+OPD = OPDRecipe.objectives["slime"]
+
 QUESTION = [{"role": "user", "content": "Compute 1 + 1."}]
 REPLY = "2"
 
@@ -29,7 +33,7 @@ def opd_pipeline(max_teacher_tokens: int = 0) -> TrainingPipeline:
     context = PipelineContext("math", TeacherContextReport)
     return TrainingPipeline(
         context,
-        record2sample=OPDSamples(context, OPDSettings(max_teacher_tokens=max_teacher_tokens)),
+        record2sample=OPDSamples(context, DistillSamplesSettings(max_teacher_tokens=max_teacher_tokens)),
         sample2job=DistillJobData(context, 1, None),
     )
 
@@ -80,13 +84,13 @@ def test_exact_student_tokens_and_no_scalar_reward_reach_slime(processor: Traini
     rendered, left_out = rendered_job_data(batch, template)
     assert left_out == ()
     tokens = template.render([*QUESTION, {"role": "assistant", "content": REPLY}], None, prompt=False)
-    prepared = prepare_slime_job(rendered, "opd", {}, StepScheduling(), step_size=1)
+    prepared = prepare_slime_job(rendered, "opd", {}, StepScheduling(), step_size=1, objectives=OPD)
     payload = prepared.payload
     assert payload is not None
     assert "advantages" not in payload
     # No rollout log-probabilities: Slime recomputes them with the training weights.
     assert payload["samples"] == [["i1", tokens, [1], [], 0.0, tokens, 1.0]]
-    data = to_slime_rollout_data(payload)
+    data = to_slime_rollout_data(payload, OPD)
     assert data["teacher_tokens"] == data["tokens"] == [tokens]
     assert data["response_lengths"] == [1]
     assert data["distill_sample_weights"] == [1.0]
@@ -121,7 +125,7 @@ def test_recipe_resolves_and_rejects_multiple_epochs() -> None:
 
 @pytest.mark.unit
 def test_driver_parses_required_checkpoint_before_validating_defaults() -> None:
-    family = resolve_loss_family("opd")
+    family = resolve_loss_family("opd", OPD)
     settings, remaining = family.parse_driver_options(["--opd-teacher-checkpoint=/teacher", "--lr=0.00005"])
     assert isinstance(settings, OpdSettings)
     assert remaining == ["--lr=0.00005"]

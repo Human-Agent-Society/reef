@@ -23,10 +23,8 @@ import math
 from argparse import Namespace
 
 from reef.train.slime_backend.algorithm import PolicyGradientWeight, SlimeAlgorithm, is_finite_number
-from reef.train.slime_backend.loss_families import register_loss_family
 
 
-@register_loss_family
 class ImportanceSamplingAlgorithm(SlimeAlgorithm):
     """The ``importance_sampling`` family's spec: a custom loss on Reef's advantages, truncated at ``--tis-clip``."""
 

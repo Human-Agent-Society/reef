@@ -6,6 +6,7 @@ import logging
 import os
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -13,7 +14,7 @@ from aiohttp import web
 
 from reef.api.auth import normalize_tokens
 from reef.api.cors import configure_browser_access
-from reef.api.inference_service import InferenceReplica, ServedModelsCache
+from reef.api.inference_service import deployment_replica
 from reef.api.lifecycle import (
     LifecycleSettings,
     PendingWrites,
@@ -36,8 +37,7 @@ from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
-from reef.inference.engine_clients import DeploymentEngineClients
-from reef.inference.interfaces import FixedEngineClients, InferenceHandler
+from reef.inference.interfaces import InferenceHandler
 from reef.recipe import Recipe
 from reef.recipe.deployment import harness_adapter, refuses_images
 from reef.routing.manifest import RoutingAdapter, RoutingRequestError, RoutingSnapshot, check_policy_change
@@ -137,18 +137,24 @@ class RoutingPublication(RoutingPublisher):
 
 def maintain_data_store(app: web.Application, dispatcher: Dispatcher) -> None:
     """While ``app`` runs, call ``DataStore.maintain`` every ``DATA_STORE_MAINTENANCE_SECONDS``, when ``dispatcher``
-    runs the data service and has a data store. A failed call is logged, and the next call tries again."""
+    runs the data service and has a data store. A failed call is logged, and the next call tries again.
+
+    Every call runs on one thread that only the maintenance uses. The C allocator keeps the memory that a thread
+    frees for the next allocation of that thread. So calls on the threads that answer the routes would keep the
+    memory of a call once for each of those threads."""
     data_store = dispatcher.data_store
     if not dispatcher.services.runs_data or data_store is None:
         return
 
     async def maintain(app: web.Application):
         stopped = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        maintenance_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="reef-data-maintenance")
 
         async def run() -> None:
             while not stopped.is_set():
                 try:
-                    await asyncio.to_thread(data_store.maintain)
+                    await loop.run_in_executor(maintenance_thread, data_store.maintain)
                 except Exception:
                     logger.exception("data store maintenance failed; will retry on the next run")
                 try:
@@ -163,6 +169,7 @@ def maintain_data_store(app: web.Application, dispatcher: Dispatcher) -> None:
             # Let a running call finish before the dispatcher closes the data store.
             stopped.set()
             await task
+            maintenance_thread.shutdown()
 
     app.cleanup_ctx.append(maintain)
 
@@ -248,6 +255,8 @@ def create_app(
     artifact_imports: ArtifactImports | None = None,
     harness_inference_url: str | None = None,
     max_task_archive_bytes: int = DEFAULT_MAX_TASK_ARCHIVE_BYTES,
+    upstream_api_key: str | None = None,
+    inference_timeout_s: float = 300.0,
 ) -> web.Application:
     """Build the HTTP app around an existing dispatcher; close it only when requested.
 
@@ -276,9 +285,10 @@ def create_app(
     ``record_retention`` runs ``Dispatcher.prune_record_archives`` with it when the app starts and every 60 seconds
     after that; None runs no record retention.
 
-    Without routing, the app runs the inference routes in the same process (``reef.api.inference_service``): they read
-    ``served_models`` and reach each row's engine through the runtime that inference serves it with, or through
-    ``inference_handler`` when the caller gives one.
+    Without routing, the app serves control's routes and the routes of each other service that ``dispatcher`` runs
+    (``register_routes``). When it runs the inference service, the model routes answer through the replica of
+    ``deployment_replica``, with ``upstream_api_key`` and ``inference_timeout_s`` (``inference.upstream_api_key``,
+    ``inference.timeout_s``), or through ``inference_handler`` when the caller gives one.
     """
     # Read ``tokens`` once: an iterator is empty after one pass, and no tokens would turn authentication off.
     accepted_tokens = normalize_tokens(tokens)
@@ -346,27 +356,23 @@ def create_app(
     configure_browser_access(app, console_origins)
     artifact_evaluations = ArtifactEvaluations(dispatcher) if evaluations is None else evaluations
     if routing is None:
-        runtime = dispatcher.live.runtime
-        replica = InferenceReplica(
-            ServedModelsCache(dispatcher.coordination.served_models),
-            dispatcher.record_storage,
-            (
-                DeploymentEngineClients(
-                    runtime,
-                    provider_key=None if runtime is None else runtime.provider_key,
-                    timeout_seconds=300.0 if runtime is None else runtime.inference_timeout_s,
-                )
-                if inference_handler is None
-                else FixedEngineClients(inference_handler)
-            ),
-            timeout_seconds=300.0 if runtime is None else runtime.inference_timeout_s,
-            for_codex=harness_adapter(dispatcher.recipe) == "codex",
-            refuses_images=refuses_images(dispatcher.recipe),
-        )
         register_routes(
             app,
             request_handling=request_handling,
-            replica=replica,
+            replica=(
+                deployment_replica(
+                    dispatcher.coordination.served_models,
+                    dispatcher.record_storage,
+                    dispatcher.live.runtime,
+                    upstream_api_key=upstream_api_key,
+                    inference_timeout_s=inference_timeout_s,
+                    for_codex=harness_adapter(dispatcher.recipe) == "codex",
+                    refuses_images=refuses_images(dispatcher.recipe),
+                    inference_handler=inference_handler,
+                )
+                if dispatcher.services.runs_inference
+                else None
+            ),
             evaluations=artifact_evaluations,
             imports=(
                 ArtifactImports(

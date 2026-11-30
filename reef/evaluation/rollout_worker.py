@@ -1,7 +1,8 @@
 """The evaluation service's worker: it runs one rollout of an evaluation and writes its score.
 
-Control adds an evaluation to the ``evaluations`` queue as one ``evaluation`` item and one ``evaluation_rollout``
-item for each rollout (``reef.control.operations.artifact_evaluations``). An ``EvaluationRolloutWorker`` takes a rollout item,
+Control keeps an evaluation in the scenario's evaluation store, and adds one ``evaluation_rollout`` item for each of
+its rollouts to the ``evaluations`` queue (``reef.control.operations.artifact_evaluations``; the queue's items are
+defined by ``EVALUATIONS_CONTRACT``). An ``EvaluationRolloutWorker`` takes a rollout item,
 runs the task once with a Harbor agent against the candidate's model, and finishes the item with the rollout's
 ``RolloutScore``. Control reads the scores back when every rollout of the evaluation is final.
 
@@ -9,7 +10,8 @@ On ``e2b``, control first adds one ``evaluation_task_template`` item for each ta
 that item is final. A ``TaskTemplateWorker`` takes a template item and builds the task's sandbox templates for the
 owner of the scenario's items. So a rollout that waits for a template builder holds no rollout slot of its evaluation
 and no sandbox slot of a worker. A rollout of an evaluation that requires prepared templates runs no trial when its
-task's template item failed, and its trial builds no template.
+task's template item failed, and its trial builds no template. A builder can also give the task's verified images;
+then a trial starts each environment from its image when its template is missing, and builds nothing for it.
 
 A worker asks inference to serve the candidate before each trial (a ``serve_artifact`` item of the ``serving`` queue),
 and waits until the engine is ready. It answers the agent's model calls from that engine on a loopback endpoint
@@ -38,11 +40,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import Any, Self, TypeVar, cast
 
-from reef_client.serve import CapturedTurn
+from reef_client.serve import CapturedTurn, has_tools
 
-from reef.core.errors import ReefError
+from reef.core.artifact_selection import ArtifactSelection
+from reef.core.errors import ReefError, UpstreamLimit
 from reef.core.evaluation import (
     EvaluationCall,
     EvaluationCallSummary,
@@ -53,20 +56,41 @@ from reef.core.evaluation import (
     RolloutScore,
 )
 from reef.core.job_data import FILES_DIGEST_PATTERN
+from reef.core.messages import (
+    EmptyMessage,
+    Message,
+    MessageError,
+    read_bool,
+    read_int,
+    read_object,
+    read_optional_object,
+    read_optional_text,
+    read_string,
+    read_text,
+    read_text_map,
+)
 from reef.core.served_models import ServedArtifact
 from reef.core.values import require_text
-from reef.evaluation.artifact_endpoint import ArtifactEndpoint, CandidateArtifacts
+from reef.evaluation.artifact_endpoint import ArtifactEndpoint, CandidateArtifacts, ProviderCooldowns, refusal_limit
 from reef.evaluation.task_templates import TaskTemplateBuilder
 from reef.evaluation.trials import EvaluationTrial, TrialObserver
-from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
+from reef.execution.sandbox.prepared_images import PreparedImage, TaskImages, prepared_images_from_json
+from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
+from reef.execution.workers import ItemDeferredError, ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.harness.adapters import get_adapter
 from reef.harness.capture import CaptureObserver
 from reef.harness.harbor.agent import task_agent_tools, tree_agent, trial_directory
-from reef.harness.harbor.rollouts import DEFAULT_AGENT, TaskLab, TaskRolloutRunner
-from reef.harness.tasks.model_binding import token_limits
+from reef.harness.harbor.rollouts import DEFAULT_AGENT, TaskLab, TaskRolloutRunner, trial_exception_type
+from reef.harness.runs.model_binding import token_limits
 from reef.harness.tree import HarnessTree, render_tree
-from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND, SERVING_QUEUE
-from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.contracts import QueueContract, WorkKind
+from reef.storage.coordination.served_models import (
+    SERVE_ARTIFACT_KIND,
+    SERVE_ARTIFACT_KIND_CONTRACT,
+    SERVING_QUEUE,
+    ServeArtifactRequest,
+)
+from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +100,19 @@ EVALUATIONS_QUEUE = "evaluations"
 EVALUATION_ROLLOUT_KIND = "evaluation_rollout"
 #: The kind of the item that builds the sandbox templates of one task of an evaluation on e2b.
 TASK_TEMPLATE_KIND = "evaluation_task_template"
+#: The keys of a template item's result when its builder gave prepared images: their JSON list, and the task digest
+#: that the builder made them for. An item without them, such as one of an older Reef, gives no trial an image.
+PREPARED_IMAGES_RESULT = "prepared_images"
+PREPARED_DIGEST_RESULT = "task_digest"
+#: The metadata of a rollout item that counts the agent calls of each attempt: the attempt, as a decimal string, to the
+#: number of agent calls that its worker captured (``RolloutCalls``). The worker writes it before the attempt ends; the
+#: calls can still be on their way to the data store then (``agent_calls_kept``).
+AGENT_CALLS_METADATA = "agent_calls"
+#: The most captured calls that one evaluation worker holds for the data store. A rollout that ends waits while its
+#: worker holds more, so the memory of the calls stays bounded when the store is slower than the agents.
+MAX_PENDING_CALLS = 1000
+#: The metadata of a final rollout item that a retry or a resume runs again once ``max_concurrent_rollouts`` lets it.
+RETRY_WAIT_METADATA = "waits_for_retry"
 #: The address at which a task's container reaches this host, by default.
 DEFAULT_AGENT_HOST = "host.docker.internal"
 #: The longest wait for inference to serve a candidate, in seconds: a first start can quantize its weights.
@@ -93,6 +130,8 @@ LEASE_CHECK_S = 1.0
 ON_STOP_CHOICES = ("requeue", "finish")
 #: The limit of a tree agent's command, in seconds. Harbor's agent timeout of each task ends the run first.
 TREE_AGENT_TIMEOUT_S = 24 * 3600.0
+#: The variable of a tree harness's ``env`` that caps the agent's wall-clock time, in seconds.
+AGENT_TIMEOUT_ENV = "REEF_AGENT_TIMEOUT_SECONDS"
 #: The directory of a trial's verifier directory where the verifier writes its own model calls and trajectories: the
 #: task's ``/logs/verifier/judge/``, which Harbor downloads with the verifier directory (RFC #1293).
 VERIFIER_JUDGE_DIR = Path("verifier") / "judge"
@@ -106,6 +145,9 @@ MAX_VERIFIER_REWARDS = 64
 MAX_VERIFIER_CALLS = 2000
 #: The most bytes of verifier files that Reef reads for one attempt.
 MAX_VERIFIER_BYTES = 32 * 1024 * 1024
+#: The share of a rollout's model-call time that failed calls of the inference service may take before the rollout
+#: has no score: below it, the agent lost little time to the failures, and its score still judges the model.
+SERVICE_FAILURE_SHARE = 0.05
 
 
 def harbor_agent(harness: Mapping[str, Any] | None) -> Mapping[str, object]:
@@ -132,14 +174,45 @@ def agent_harness(agent: Mapping[str, object]) -> PolicyHarness:
     return PolicyHarness(name)
 
 
+def agent_timeout_seconds(env: Mapping[str, str]) -> float | None:
+    """Return the positive finite wall-clock timeout in seconds from ``AGENT_TIMEOUT_ENV`` in ``env``, or None when
+    unset. Raise ``ValueError`` for any other value."""
+    raw = env.get(AGENT_TIMEOUT_ENV)
+    if raw is None:
+        return None
+    try:
+        seconds = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{AGENT_TIMEOUT_ENV} must be a positive number of seconds, not {raw!r}") from exc
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"{AGENT_TIMEOUT_ENV} must be a positive number of seconds, not {raw!r}")
+    return seconds
+
+
+def task_agent_timeout_seconds(task_directory: Path) -> float | None:
+    """Return the positive finite ``[agent].timeout_sec`` parsed by Harbor from ``task_directory/task.toml``, or None
+    when the file or timeout is absent."""
+    task_file = task_directory / "task.toml"
+    if not task_file.is_file():
+        return None
+    from harbor.models.task.config import TaskConfig
+
+    timeout = TaskConfig.model_validate_toml(task_file.read_text(encoding="utf-8")).agent.timeout_sec
+    if timeout is None or not math.isfinite(timeout) or timeout <= 0:
+        return None
+    return float(timeout)
+
+
 @dataclass(frozen=True)
 class TreeHarness:
     """A harness tree that a rollout runs, read from an artifact item.
 
     Values: ``adapter`` is the name of an adapter, ``api`` the API dialect of the model calls, and ``files`` maps
     each path of the tree to its text. ``env`` maps the name of each variable that the agent's commands get to its
-    value; its token limits, when it sets them, are positive integers (``token_limits``). Purpose: control reads it
-    once when it accepts an evaluation, so that each rollout runs the same tree; a worker runs it.
+    value; its token limits, when it sets them, are positive integers (``token_limits``), and
+    ``REEF_AGENT_TIMEOUT_SECONDS``, when set, is a positive finite number of seconds (``agent_timeout_seconds``).
+    Purpose: control reads it once when it accepts an evaluation, so that each rollout runs the same tree; a worker
+    runs it.
     """
 
     adapter: str
@@ -157,25 +230,42 @@ class TreeHarness:
         ):
             raise TypeError("env maps non-empty variable names to text")
         token_limits(self.env)
+        agent_timeout_seconds(self.env)
 
     def policy_harness(self) -> PolicyHarness:
         """The harness side of the policy: the adapter, with the tree rendered with no model binding."""
         return PolicyHarness(self.adapter, render_tree(HarnessTree(self.files), get_adapter(self.adapter)))
 
-    def agent(self, directory: Path, *, bridge: bool = False) -> Mapping[str, object]:
+    def agent(
+        self, directory: Path, *, bridge: bool = False, task_directory: Path | None = None
+    ) -> Mapping[str, object]:
         """The Harbor agent configuration that runs the tree, with its files under ``directory``. ``bridge``
-        bridges the task container's loopback to the rollout's capture proxy (``tree_agent``)."""
+        bridges the task container's loopback to the rollout's capture proxy (``tree_agent``). When ``env`` sets
+        ``REEF_AGENT_TIMEOUT_SECONDS``, the cap overrides an unbounded task timeout or caps ``[agent].timeout_sec``
+        in ``task_directory/task.toml``, propagating to Harbor's ``override_timeout_sec``, the command timeout and
+        cloud sandbox lifetime."""
         tree_dir = directory / "tree"
         HarnessTree(self.files).write(tree_dir)
-        return tree_agent(
+        cap = agent_timeout_seconds(self.env)
+        if cap is None:
+            command_timeout = TREE_AGENT_TIMEOUT_S
+            override_timeout: float | None = None
+        else:
+            task_timeout = None if task_directory is None else task_agent_timeout_seconds(task_directory)
+            override_timeout = cap if task_timeout is None else min(task_timeout, cap)
+            command_timeout = float(math.ceil(override_timeout))
+        config = tree_agent(
             get_adapter(self.adapter),
             api=self.api,
             tree_dir=tree_dir,
             files_dir=directory / "rendered",
-            timeout=TREE_AGENT_TIMEOUT_S,
+            timeout=command_timeout,
             bridge=bridge,
             env=self.env,
         )
+        if override_timeout is not None:
+            return {**config, "override_timeout_sec": override_timeout}
+        return config
 
     def to_json(self) -> dict[str, JsonValue]:
         value: dict[str, JsonValue] = {"adapter": self.adapter, "api": self.api, "files": dict(self.files)}
@@ -184,30 +274,53 @@ class TreeHarness:
         return value
 
     @classmethod
-    def from_json(cls, value: Mapping[str, Any]) -> TreeHarness:
-        # A rollout stored before a tree harness had an env has none.
-        return cls(value["adapter"], value["api"], value["files"], value.get("env", {}))
+    def from_json(cls, value: Mapping[str, JsonValue]) -> TreeHarness:
+        """The tree harness of the JSON object that ``to_json`` gave. Raise ``MessageError`` for another value."""
+        try:
+            # A rollout stored before a tree harness had an env has none.
+            env = read_text_map(value, "env") if "env" in value else {}
+            return cls(read_text(value, "adapter"), read_text(value, "api"), read_text_map(value, "files"), env)
+        except (TypeError, ValueError) as error:
+            raise MessageError(f"tree: {error}") from error
 
 
 @dataclass(frozen=True)
-class EvaluationRollout:
-    """The input of one ``evaluation_rollout`` item.
+class EvaluationRollout(Message):
+    """The payload of an ``evaluation_rollout`` item, and of the ``evaluation_task_template`` item of its task: one
+    rollout of an evaluation.
 
-    Values: ``scenario`` and ``evaluation_id`` name the evaluation; ``artifact_id`` is the candidate artifact and
-    ``component`` the component of the scenario's artifacts that it is;
-    ``task_index`` is the task's position in the evaluation and ``task_name`` its name; ``repeat`` numbers the rollouts of one task from 0; ``model`` is the model that the
-    service serves for the candidate; ``agent`` is the Harbor agent configuration, or None when ``tree`` is the
-    harness; ``environment`` is the Harbor environment type; ``selection`` is the artifact selection that serves the
-    candidate, as ``ArtifactSelection.to_dict`` gives it; ``tree`` is the harness tree, or None when ``agent``
-    is the harness; ``log_probs`` is the evaluation's ``log_probs``. ``owner`` is, on ``e2b``, the owner that the
-    scenario's record stored when control accepted the evaluation, a non-empty string; it is None when the record
-    stored none, and on any other environment. With
-    ``requires_prepared_templates``, the rollout runs a trial only from its task's prepared templates; only a rollout
-    on ``e2b`` has it. The names are non-empty strings and the two numbers are non-negative integers. An item that an
-    older Reef queued has neither field: its owner is None, and it does not require prepared templates.
-    ``task_digest`` is the lowercase hex SHA-256 of the accepted task's files, or None for work without a pin.
+    Exactly one of ``agent`` and ``tree`` is not null, and both keys are always present. An item that an older Reef
+    queued has no ``log_probs``, ``owner``, ``requires_prepared_templates`` or ``task_digest``.
 
-    Purpose: control makes it when it adds an evaluation (``to_payload``); a worker reads it (``from_item``).
+    JSON keys:
+
+    - ``scenario`` (string): the non-empty name of the scenario of the evaluation.
+    - ``evaluation_id`` (string): the non-empty ID of the evaluation.
+    - ``artifact_id`` (string): the non-empty ID of the candidate artifact that the rollout evaluates.
+    - ``component`` (string): the non-empty name of the component of the scenario's artifacts that the candidate is.
+    - ``task_index`` (integer): the position of the task in the evaluation's task list, from 0.
+    - ``task_name`` (string): the non-empty name of the task.
+    - ``repeat`` (integer): the number of this rollout among the rollouts of its task, from 0; 0 in a template item.
+    - ``model`` (object): the model that inference serves for the candidate (``PolicyModel``): ``name`` (non-empty
+      string) and ``adapter`` (a non-empty string, the location of a LoRA adapter, or null).
+    - ``agent`` (object or null): the Harbor agent configuration; null when ``tree`` is the harness.
+    - ``environment`` (string): the non-empty Harbor environment type, such as ``docker`` or ``e2b``.
+    - ``selection`` (object): the artifact selection that serves the candidate: each component name mapped to an
+      artifact ID (a string).
+    - ``tree`` (object or null): the harness tree (``TreeHarness``); null when ``agent`` is the harness. Its keys are
+      ``adapter`` and ``api`` (non-empty strings), ``files`` (an object of path to text) and ``env`` (an object of
+      variable name to text, left out when empty; missing reads as ``{}``).
+    - ``log_probs`` (boolean): whether the model calls ask for log probabilities. Missing reads as false.
+    - ``owner`` (string or null): on ``e2b``, the non-empty owner that the scenario's record stored when control
+      accepted the evaluation; null when the record stored none, and on every other environment. Missing reads as
+      null.
+    - ``requires_prepared_templates`` (boolean): whether the rollout runs a trial only from its task's prepared
+      templates; true only on ``e2b``. Missing reads as false.
+    - ``task_digest`` (string): the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work
+      that pins no task files.
+
+    Purpose: control makes it in ``ArtifactEvaluations.accept`` when it adds the rollout and template items of an
+    evaluation; the evaluation service's workers and control read it from an item (``rollout_of``).
     """
 
     scenario: str
@@ -266,7 +379,7 @@ class EvaluationRollout:
         """The harness side of the policy that the rollout runs."""
         return agent_harness(self.agent) if self.agent is not None else cast(TreeHarness, self.tree).policy_harness()
 
-    def to_payload(self) -> dict[str, JsonValue]:
+    def to_json(self) -> dict[str, JsonValue]:
         return cast(
             dict[str, JsonValue],
             {
@@ -290,28 +403,37 @@ class EvaluationRollout:
         )
 
     @classmethod
-    def from_item(cls, item: WorkItem) -> EvaluationRollout:
-        payload = cast(Mapping[str, Any], item.payload)
-        return cls(
-            payload["scenario"],
-            payload["evaluation_id"],
-            payload["artifact_id"],
-            payload["component"],
-            payload["task_index"],
-            payload["task_name"],
-            payload["repeat"],
-            PolicyModel.from_json(payload["model"]),
-            payload["agent"],
-            payload["environment"],
-            payload["selection"],
-            None if payload["tree"] is None else TreeHarness.from_json(payload["tree"]),
-            # A rollout that an older Reef queued asks for no log probabilities, names no owner, and does not require
-            # prepared templates.
-            payload.get("log_probs", False),
-            payload.get("owner"),
-            payload.get("requires_prepared_templates", False),
-            payload.get("task_digest"),
-        )
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        for key in ("agent", "tree"):
+            # Both keys are always written, null too.
+            if key not in value:
+                raise MessageError(f"{key} must be a JSON object or null")
+        tree = read_optional_object(value, "tree")
+        try:
+            return cls(
+                read_text(value, "scenario"),
+                read_text(value, "evaluation_id"),
+                read_text(value, "artifact_id"),
+                read_text(value, "component"),
+                read_int(value, "task_index"),
+                read_text(value, "task_name"),
+                read_int(value, "repeat"),
+                PolicyModel.from_json(read_object(value, "model")),
+                read_optional_object(value, "agent"),
+                read_text(value, "environment"),
+                read_object(value, "selection"),
+                None if tree is None else TreeHarness.from_json(tree),
+                # A rollout that an older Reef queued asks for no log probabilities, names no owner, does not require
+                # prepared templates, and pins no task files.
+                read_bool(value, "log_probs", default=False),
+                read_optional_text(value, "owner"),
+                read_bool(value, "requires_prepared_templates", default=False),
+                read_optional_text(value, "task_digest"),
+            )
+        except MessageError:
+            raise
+        except (TypeError, ValueError) as error:
+            raise MessageError(str(error)) from error
 
 
 def rollout_item_id(evaluation_id: str, task_index: int, repeat: int) -> str:
@@ -322,6 +444,207 @@ def rollout_item_id(evaluation_id: str, task_index: int, repeat: int) -> str:
 def template_item_id(evaluation_id: str, task_index: int) -> str:
     """The ID of the template item of task ``task_index`` of an evaluation."""
     return f"{TASK_TEMPLATE_KIND}:{evaluation_id}:{task_index:05d}"
+
+
+def item_position(item_id: str) -> tuple[str, int, int]:
+    """The evaluation ID, the task index and the repeat that ``item_id`` names: the ID of a rollout item
+    (``rollout_item_id``) or of a template item (``template_item_id``), whose repeat is 0.
+
+    The ID repeats these keys of the item's payload, so a read of items without their payload gets them too. Raise
+    ``ValueError`` for an ID of another form."""
+    kind, rest = item_id.split(":", 1)
+    if kind == EVALUATION_ROLLOUT_KIND:
+        evaluation_id, task_index, repeat = rest.rsplit(":", 2)
+        return evaluation_id, int(task_index), int(repeat)
+    if kind == TASK_TEMPLATE_KIND:
+        evaluation_id, task_index = rest.rsplit(":", 1)
+        return evaluation_id, int(task_index), 0
+    raise ValueError(f"{item_id!r} is not the ID of an item of the evaluations queue")
+
+
+@dataclass(frozen=True)
+class RolloutResult(Message):
+    """The result of a finished ``evaluation_rollout`` item: the score of the rollout.
+
+    A result that an older Reef stored has no ``rewards`` and no ``error``.
+
+    JSON keys:
+
+    - ``score`` (number or string): the rollout's score, a finite number, or ``"failed"`` when the rollout ran and
+      gave no score (``RolloutScore``).
+    - ``rewards`` (object or null): the rewards of the task's verifier (``verifier_rewards``), reward name to number,
+      at most ``MAX_VERIFIER_REWARDS``; null when the verifier wrote none. A reader checks that it is an object, but
+      not its values: nothing scores with them. Missing reads as null.
+    - ``error`` (string or null): why a ``"failed"`` score has no value; null for a scored rollout. Missing reads as
+      null.
+
+    Purpose: the evaluation service's ``EvaluationRolloutWorker`` stores it; control reads the score to end the
+    evaluation, and the rollout routes show all three keys as they are stored.
+    """
+
+    score: RolloutScore
+    rewards: Mapping[str, JsonValue] | None = None
+    error: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.score, RolloutScore):
+            raise TypeError("score is a RolloutScore")
+        if self.rewards is not None and not isinstance(self.rewards, Mapping):
+            raise TypeError("rewards is a mapping or None")
+        if self.error is not None and not isinstance(self.error, str):
+            raise TypeError("error is a string or None")
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {
+            "score": self.score.to_json(),
+            "rewards": None if self.rewards is None else dict(self.rewards),
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        try:
+            score = RolloutScore.from_json(value.get("score"))
+        except ValueError as refused:
+            raise MessageError(f"score: {refused}") from refused
+        reason = None if value.get("error") is None else read_string(value, "error")
+        return cls(score, read_optional_object(value, "rewards"), reason)
+
+
+@dataclass(frozen=True)
+class TaskTemplateResult(Message):
+    """The result of a finished ``evaluation_task_template`` item: the prepared images that its builder gave, if any.
+
+    The object is ``{}`` when the builder gave no images, as for an item that an older Reef finished.
+    ``task_digest`` is present exactly when ``prepared_images`` is.
+
+    JSON keys:
+
+    - ``prepared_images`` (list of object): the images that the trials of the task can start (``PreparedImage``),
+      each with the keys ``directory``, ``source_image``, ``image``, ``template_id``, ``start`` and ``ready``. No two
+      of them have the same ``directory`` and ``source_image``. Left out when null, when the builder gave none.
+    - ``task_digest`` (string or null): the non-empty task digest that the builder made the images for; null when the
+      task resolver gave no digest. Missing reads as null.
+
+    Purpose: the evaluation service's ``TaskTemplateWorker`` stores it; a rollout of the task starts its images
+    (``prepared_task_images``). Control reads only the item's state and error.
+    """
+
+    prepared_images: tuple[PreparedImage, ...] | None = None
+    task_digest: str | None = None
+
+    def __post_init__(self) -> None:
+        images = self.prepared_images
+        if images is None:
+            if self.task_digest is not None:
+                raise ValueError("a template result without prepared images has no task digest")
+            return
+        if not isinstance(images, tuple) or not all(isinstance(image, PreparedImage) for image in images):
+            raise TypeError("prepared_images is a tuple of PreparedImage values")
+        if len({(image.directory, image.source_image) for image in images}) != len(images):
+            raise ValueError("two prepared images of a task have the same directory and source image")
+        if self.task_digest is not None and (not isinstance(self.task_digest, str) or not self.task_digest):
+            raise ValueError("task_digest is a non-empty string or None")
+
+    def to_json(self) -> dict[str, JsonValue]:
+        if self.prepared_images is None:
+            return {}
+        return {
+            PREPARED_IMAGES_RESULT: cast(list[JsonValue], [image.to_json() for image in self.prepared_images]),
+            PREPARED_DIGEST_RESULT: self.task_digest,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        if PREPARED_IMAGES_RESULT not in value:
+            return cls()
+        try:
+            images = prepared_images_from_json(value[PREPARED_IMAGES_RESULT])
+        except ValueError as error:
+            raise MessageError(f"{PREPARED_IMAGES_RESULT}: {error}") from error
+        return cls(images, read_optional_text(value, PREPARED_DIGEST_RESULT))
+
+
+#: The rollout items of the evaluations queue.
+EVALUATION_ROLLOUT_KIND_CONTRACT = WorkKind(
+    EVALUATION_ROLLOUT_KIND,
+    "Run one rollout of an evaluation: run one task once with the candidate's model and the evaluation's harness, "
+    "and store its score.",
+    EvaluationRollout,
+    RolloutResult,
+    EmptyMessage,
+)
+#: The template items of the evaluations queue: one for each task of an evaluation on e2b.
+TASK_TEMPLATE_KIND_CONTRACT = WorkKind(
+    TASK_TEMPLATE_KIND,
+    "Build the e2b sandbox templates of one task of an evaluation before its rollouts run; the payload is the task's "
+    "first rollout.",
+    EvaluationRollout,
+    TaskTemplateResult,
+    EmptyMessage,
+)
+#: The protocol of the evaluations queue.
+EVALUATIONS_CONTRACT = QueueContract(
+    EVALUATIONS_QUEUE,
+    "The rollouts of the artifact evaluations that control accepted, and on e2b the template builds of their tasks.",
+    producers=("control",),
+    consumers=("evaluation",),
+    kinds=(EVALUATION_ROLLOUT_KIND_CONTRACT, TASK_TEMPLATE_KIND_CONTRACT),
+    metadata={
+        RETRY_WAIT_METADATA: "true on a final rollout item that a retry or a resume runs again once "
+        "max_concurrent_rollouts lets it, else false or missing; control writes it and reads it.",
+        AGENT_CALLS_METADATA: "an object of each attempt, as a decimal string, to the number of agent calls that "
+        "it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls "
+        "check them against it (agent_calls_kept).",
+    },
+)
+
+
+def agent_calls_kept(item: WorkItem, kept: Mapping[int, int]) -> bool:
+    """Whether the data store keeps every agent call of the final rollout item ``item``: for each attempt that its
+    ``AGENT_CALLS_METADATA`` counts, ``kept`` maps the attempt to at least that many kept agent calls.
+
+    An attempt without a count captured no call, or its worker stopped before it wrote the count, or an older Reef
+    ran it and kept its calls before it ended the attempt. None of them sends a call later, so it counts as complete.
+    A count that is not an integer of at least 0 is no count.
+    """
+    counts = item.metadata.get(AGENT_CALLS_METADATA)
+    if not isinstance(counts, Mapping):
+        return True
+    for attempt, count in counts.items():
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0 or not str(attempt).isdecimal():
+            continue
+        if kept.get(int(attempt), 0) < count:
+            return False
+    return True
+
+
+def rollout_of(item: WorkItem) -> EvaluationRollout:
+    """The payload of ``item``, a rollout or a template item of the evaluations queue.
+
+    Raises:
+        MessageError: ``item`` is of another kind, or its payload is not a valid ``EvaluationRollout``.
+    """
+    rollout: EvaluationRollout = EVALUATIONS_CONTRACT.work_kind(item.kind).payload_of(item)
+    return rollout
+
+
+def prepared_task_images(template: WorkItem | None, task_digest: str | None) -> tuple[PreparedImage, ...]:
+    """The prepared images that the template item ``template`` gives a trial of the task files ``task_digest``.
+
+    They are the images of the item's result (``TaskTemplateResult``) when the item finished and its builder made
+    them for ``task_digest``, which is not None. Every other case gives none: no item, an item that did not finish,
+    an item whose builder gave none or that an older Reef finished, and images of another or an unknown version of
+    the task. Raise ``MessageError`` for a finished item whose result is not valid."""
+    if template is None or template.state != "finished" or task_digest is None:
+        return ()
+    result = TASK_TEMPLATE_KIND_CONTRACT.result_of(template)
+    if result is None or result.prepared_images is None:
+        return ()
+    if result.task_digest != task_digest:
+        logger.info("the prepared images of %s are for other task files; its trials do not start them", template.id)
+        return ()
+    return result.prepared_images
 
 
 @dataclass(frozen=True)
@@ -386,12 +709,13 @@ class LocalCandidateEndpoints(CandidateEndpoints):
     """The candidate's model, on loopback in the process of the evaluation worker: an ``ArtifactEndpoint`` that
     sends each call to the engine that inference started, or to its scenario's runtime for an engine with no address.
 
-    Values: ``artifacts`` finds the candidate of each rollout. Purpose: the evaluation worker opens it around each
-    rollout.
+    Values: ``artifacts`` finds the candidate of each rollout. ``cooldowns`` holds the rate-limit waits that the
+    endpoints of all its rollouts share. Purpose: the evaluation worker opens it around each rollout.
     """
 
     def __init__(self, artifacts: CandidateArtifacts) -> None:
         self.artifacts = artifacts
+        self.cooldowns = ProviderCooldowns()
 
     def task_directory(self, rollout: EvaluationRollout) -> Path:
         if rollout.task_digest is None:
@@ -421,7 +745,11 @@ class LocalCandidateEndpoints(CandidateEndpoints):
     @contextmanager
     def open(self, rollout: EvaluationRollout, served: ServedArtifact | None) -> Iterator[CandidateEndpoint]:
         runtime, artifact = self.artifacts.candidate(rollout.scenario, rollout.artifact_id, rollout.component)
-        with ArtifactEndpoint(runtime, artifact, served, log_probs=rollout.log_probs) as endpoint:
+        # Each rollout is its own conversation, also when the tasks of an evaluation start with the same messages.
+        session_key = f"evaluation:{rollout.evaluation_id}:{rollout.task_index}:{rollout.repeat}"
+        with ArtifactEndpoint(
+            runtime, artifact, served, log_probs=rollout.log_probs, cooldowns=self.cooldowns, session_key=session_key
+        ) as endpoint:
             yield CandidateEndpoint(endpoint.url, None)
 
     def add_call(self, rollout: EvaluationRollout, call: EvaluationCall) -> None:
@@ -483,12 +811,13 @@ def evaluation_call(turn: CapturedTurn, rollout: EvaluationRollout, attempt: int
 
     The call started ``turn.duration_s`` seconds before the proxy captured it at ``turn.at``. Its summary fields come
     from the reply of a 200 call (``reply_summary``); a failed call has none, and 0 tool calls. The kept response has
-    no ``training`` block: it holds token IDs for training, which nobody reads in a call log.
+    no ``training`` block: it holds token IDs for training, which nobody reads in a call log. A body that is not a
+    JSON object is kept as None.
     """
+    request = turn.request if isinstance(turn.request, Mapping) else None
+    response = turn.response if isinstance(turn.response, Mapping) else None
     prompt, completion, finish, tool_calls = (
-        reply_summary(turn.path, turn.response)
-        if turn.status == 200 and turn.response is not None
-        else (None, None, None, 0)
+        reply_summary(turn.path, response) if turn.status == 200 and response is not None else (None, None, None, 0)
     )
     summary = EvaluationCallSummary(
         task_index=rollout.task_index,
@@ -504,10 +833,9 @@ def evaluation_call(turn: CapturedTurn, rollout: EvaluationRollout, attempt: int
         finish_reason=finish,
         tool_calls=tool_calls,
     )
-    response = turn.response
     if response is not None and "training" in response:
         response = {key: value for key, value in response.items() if key != "training"}
-    return EvaluationCall(summary, turn.request, response)
+    return EvaluationCall(summary, request, response)
 
 
 def verifier_call(line: str, rollout: EvaluationRollout, attempt: int, index: int) -> EvaluationCall:
@@ -613,34 +941,181 @@ def verifier_rewards(rewards: Mapping[str, float]) -> dict[str, JsonValue] | Non
     return dict(list(kept.items())[:MAX_VERIFIER_REWARDS]) or None
 
 
+@dataclass(frozen=True)
+class ModelCallRefusal:
+    """A model call of a rollout that a provider's limit refused, as its capture shows it.
+
+    Values: ``limit`` is the ``UpstreamLimit`` of the refusal (``refusal_limit``), ``status`` the answer's HTTP status,
+    an int from 400 to 599, and ``retry_after_seconds`` the answer's ``Retry-After``, an int of at least 0, or None.
+    It holds no text of the answer. Purpose: ``RolloutCalls`` makes it for the last captured call, and
+    ``EvaluationRolloutWorker.score`` fails an unscored rollout with its ``reason``.
+    """
+
+    limit: UpstreamLimit
+    status: int
+    retry_after_seconds: int | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.limit, UpstreamLimit):
+            raise TypeError("limit is an UpstreamLimit")
+        if isinstance(self.status, bool) or not isinstance(self.status, int) or not 400 <= self.status < 600:
+            raise ValueError("status is an HTTP error status from 400 to 599")
+        wait = self.retry_after_seconds
+        if wait is not None and (isinstance(wait, bool) or not isinstance(wait, int) or wait < 0):
+            raise ValueError("retry_after_seconds is a number of seconds of at least 0, or None")
+
+    def reason(self) -> str:
+        """The error of a rollout that this refusal left with no score, made from the fields alone."""
+        text = f"the model provider refused the last model call with HTTP {self.status} ({self.limit.value})."
+        if self.retry_after_seconds is not None:
+            text += f" Retry after {self.retry_after_seconds} s."
+        if self.limit is UpstreamLimit.PAYMENT and self.status == 403:
+            text += " Check the provider's spending cap, or wait until it resets, before retrying."
+        elif self.limit is UpstreamLimit.PAYMENT:
+            text += " Check the provider balance or key limit, or reduce the request size before retrying."
+        return text
+
+
+class PendingCalls:
+    """The captured calls of one evaluation worker that the data store has not kept yet.
+
+    Values: ``count`` is their number, an integer from 0. ``changed`` guards it and wakes the threads that wait for a
+    lower count. Operations: ``add`` counts one more call; ``done`` counts one less and wakes the waiting threads;
+    ``wait_at_most(limit)`` returns when ``count`` is at most ``limit``.
+
+    Purpose: the worker gives one to each ``RolloutCalls``. A rollout that ends waits while more than
+    ``MAX_PENDING_CALLS`` calls wait, and the worker's ``stop`` waits until none waits, before its process closes
+    the data store.
+    """
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.changed = threading.Condition()
+
+    def add(self) -> None:
+        with self.changed:
+            self.count += 1
+
+    def done(self) -> None:
+        with self.changed:
+            self.count -= 1
+            self.changed.notify_all()
+
+    def wait_at_most(self, limit: int) -> None:
+        with self.changed:
+            self.changed.wait_for(lambda: self.count <= limit)
+
+
 class RolloutCalls(CaptureObserver):
     """Keeps each call of one attempt of an evaluation rollout in the data store, as the call ends.
 
     Values: ``endpoints`` keeps the calls (``CandidateEndpoints.add_call``). ``rollout`` is the rollout, and
     ``attempt`` the 1-based attempt of its work item. ``next_index`` is the number of calls captured so far, which is
-    the index of the next call. ``answered`` is the number of those calls that answered 200, from 0 to
-    ``next_index``.
+    the index of the next call. ``all_answered`` counts calls that answered 200 and ``all_last_refusal`` holds the
+    ``ModelCallRefusal`` of the call captured last, or None. ``tool_calls_seen`` is True once a call carried a
+    non-empty ``tools`` field (``has_tools``); ``tool_answered`` and ``tool_last_refusal`` track those tool-bearing
+    calls alone. ``answered`` and ``last_refusal`` read the tool-bearing counters when ``tool_calls_seen`` is True,
+    else the all-call counters, so auxiliary calls without tools (such as title generation) neither mask a main-loop
+    refusal nor fail a completed main loop. ``service_failures`` is the number of calls that the inference service
+    failed (an HTTP status of 500 or more), ``service_failure_seconds`` their total duration, and ``last_failed``
+    whether the call captured last was one. ``first_started_at`` and ``last_ended_at`` bound the calls in wall-clock
+    seconds; both are None before the first.
 
-    Purpose: ``EvaluationRolloutWorker.score`` gives one to the rollout's runner, and closes it when the rollout ends.
-    One writer thread keeps the calls in call order, so the agent does not wait for the store. A call that the store
-    does not keep is logged, and the rollout goes on.
+    ``pending`` counts the calls that the data store does not keep yet, with those of the worker's other rollouts.
+    ``submitted`` is the number of calls given to the writer thread, at most ``next_index``.
+
+    Purpose: ``EvaluationRolloutWorker.score`` gives one to the rollout's runner, and closes it when the trial ends.
+    One writer thread keeps the calls in call order, so neither the agent nor the end of the rollout waits for the
+    store. The worker writes ``submitted`` as the attempt's count of agent calls (``AGENT_CALLS_METADATA``), so the
+    readers of the kept calls know when they are complete. A call that the store does not keep is logged, and the
+    rollout goes on.
     """
 
-    def __init__(self, endpoints: CandidateEndpoints, rollout: EvaluationRollout, attempt: int) -> None:
+    def __init__(
+        self, endpoints: CandidateEndpoints, rollout: EvaluationRollout, attempt: int, pending: PendingCalls
+    ) -> None:
         self.endpoints = endpoints
         self.rollout = rollout
         self.attempt = attempt
+        self.pending = pending
         self.next_index = 0
-        self.answered = 0
+        self.submitted = 0
+        self.all_answered = 0
+        self.all_last_refusal: ModelCallRefusal | None = None
+        self.tool_calls_seen = False
+        self.tool_answered = 0
+        self.tool_last_refusal: ModelCallRefusal | None = None
+        self.service_failures = 0
+        self.service_failure_seconds = 0.0
+        self.last_failed = False
+        self.first_started_at: float | None = None
+        self.last_ended_at: float | None = None
         self.lock = threading.Lock()
         self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="reef-evaluation-calls")
 
+    @property
+    def answered(self) -> int:
+        with self.lock:
+            return self.tool_answered if self.tool_calls_seen else self.all_answered
+
+    @property
+    def last_refusal(self) -> ModelCallRefusal | None:
+        with self.lock:
+            return self.tool_last_refusal if self.tool_calls_seen else self.all_last_refusal
+
     def call_captured(self, turn: CapturedTurn) -> None:
+        # The proxy keeps whatever JSON the endpoint answered; only an object can name a refusal.
+        response = turn.response if isinstance(turn.response, Mapping) else None
+        limit = refusal_limit(turn.status, response)
+        error = response.get("error") if response is not None else None
+        wait = error.get("retry_after_seconds") if isinstance(error, Mapping) else None
+        if isinstance(wait, bool) or not isinstance(wait, int) or wait < 0:
+            wait = None
+        refusal = None if limit is None else ModelCallRefusal(limit, turn.status, wait)
+        is_tool_call = isinstance(turn.request, dict) and has_tools(turn.request) and bool(turn.request["tools"])
         with self.lock:
             index = self.next_index
             self.next_index += 1
-            self.answered += turn.status == 200
-            self.writer.submit(self.keep, evaluation_call(turn, self.rollout, self.attempt, index))
+            self.all_answered += turn.status == 200
+            self.all_last_refusal = refusal
+            if is_tool_call:
+                self.tool_calls_seen = True
+                self.tool_answered += turn.status == 200
+                self.tool_last_refusal = refusal
+            started = turn.at - turn.duration_s
+            self.first_started_at = started if self.first_started_at is None else min(self.first_started_at, started)
+            self.last_ended_at = turn.at if self.last_ended_at is None else max(self.last_ended_at, turn.at)
+            self.last_failed = turn.status >= 500
+            if self.last_failed:
+                self.service_failures += 1
+                self.service_failure_seconds += turn.duration_s
+            self.pending.add()
+            try:
+                self.writer.submit(self.keep, evaluation_call(turn, self.rollout, self.attempt, index))
+            except RuntimeError:
+                # A call that ends after ``close`` is not kept, and the attempt's count leaves it out.
+                self.pending.done()
+                logger.warning("call %d of rollout %s ended after its trial; not kept", index, self.rollout.item_id())
+                return
+            self.submitted += 1
+
+    def service_failure(self) -> str | None:
+        """The error of a rollout whose score would judge the inference service rather than the model, or None.
+
+        That is a rollout whose last model call the service failed, or whose failed calls took at least
+        ``SERVICE_FAILURE_SHARE`` of the time from its first call to the end of its last: the agent stopped on the
+        failure, or it waited out much of its time limit for answers that did not come."""
+        with self.lock:
+            if not self.service_failures or self.first_started_at is None or self.last_ended_at is None:
+                return None
+            span = max(self.last_ended_at - self.first_started_at, 0.0)
+            if not self.last_failed and self.service_failure_seconds < SERVICE_FAILURE_SHARE * span:
+                return None
+            last = ", the last one among them" if self.last_failed else ""
+            return (
+                f"the inference service failed {self.service_failures} of {self.next_index} model calls{last}, which "
+                f"took {self.service_failure_seconds:.0f} s of {span:.0f} s of model calls; the rollout has no score"
+            )
 
     def keep(self, call: EvaluationCall) -> None:
         try:
@@ -648,10 +1123,14 @@ class RolloutCalls(CaptureObserver):
         except Exception:
             # The call log is for people to read: a call that it misses must not change the rollout or its score.
             logger.exception("could not keep call %d of rollout %s", call.summary.index, self.rollout.item_id())
+        finally:
+            self.pending.done()
 
     def close(self) -> None:
-        """Wait until every captured call is kept or logged."""
-        self.writer.shutdown(wait=True)
+        """Take no new call, and return while the writer thread keeps the captured ones. Wait while the worker holds
+        more than ``MAX_PENDING_CALLS`` calls for the store."""
+        self.writer.shutdown(wait=False)
+        self.pending.wait_at_most(MAX_PENDING_CALLS)
 
 
 def check_finish_timeout(on_stop: str, finish_timeout_s: object, *, prefix: str = "") -> None:
@@ -714,7 +1193,10 @@ class EvaluationRolloutWorker(QueueWorker):
     to the queue, as with ``requeue``; a rollout whose trial has ended keeps its result. A failed rollout is retried: a
     trial fails for reasons outside its input, such as a sandbox that did not start. A rollout of a harness tree whose
     task needs what the tree's agent does not give it (``task_agent_tools``) fails for good, and so does a rollout
-    that requires prepared templates when its task's template item did not finish.
+    that requires prepared templates when its task's template item did not finish, one whose sandbox request the
+    sandbox service refused as invalid, and one that a provider's limit left with no score (``score``). A rollout
+    whose sandbox found no capacity goes back to the queue and waits (``ItemDeferredError``), and the worker goes on
+    with other rollouts.
 
     Purpose: the evaluation service starts one (``start``), lets it begin to stop as soon as the process begins to
     stop (``begin_stop``), and stops it (``stop``).
@@ -760,6 +1242,8 @@ class EvaluationRolloutWorker(QueueWorker):
         self.cancel_timer: threading.Timer | None = None
         #: Makes ``begin_stop`` one step, so that two calls start one timer.
         self.stop_lock = threading.Lock()
+        #: The captured calls of this worker's rollouts that the data store does not keep yet.
+        self.pending_calls = PendingCalls()
 
     def start(self) -> None:
         if self.thread is None:
@@ -799,10 +1283,15 @@ class EvaluationRolloutWorker(QueueWorker):
         self.rollouts_cancelled.set()
 
     def stop(self) -> None:
-        """Begin to stop (``begin_stop``), wait until each running rollout has finished or gone back to the queue, and
-        end the timer of ``finish_timeout_s``."""
+        """Begin to stop (``begin_stop``), wait until each running rollout has finished or gone back to the queue,
+        wait until the data store keeps each captured call (``pending_calls``), and end the timer of
+        ``finish_timeout_s``."""
         self.begin_stop()
         super().stop()
+        # The rollouts ended without waiting for their calls; the store keeps the last of them before it closes.
+        if self.pending_calls.count:
+            logger.info("evaluation worker %s waits for %d calls to be kept", self.worker_id, self.pending_calls.count)
+        self.pending_calls.wait_at_most(0)
         with self.stop_lock:
             timer, self.cancel_timer = self.cancel_timer, None
         if timer is not None:
@@ -810,30 +1299,46 @@ class EvaluationRolloutWorker(QueueWorker):
             timer.join()
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
-        score, rewards, error = self.score(EvaluationRollout.from_item(item), lease_lost, item.attempt_count)
-        return {"score": score.to_json(), "rewards": rewards, "error": error}
+        score, rewards, error = self.score(rollout_of(item), lease_lost, item.attempt_count)
+        return RolloutResult(score, rewards, error).to_json()
 
     def served_candidate(self, rollout: EvaluationRollout, lease_lost: threading.Event) -> ServedArtifact | None:
         """Ask inference to serve the candidate of ``rollout``, wait until it is ready, and return the value that
         reaches it: None for a runtime with no address. Raise ``ReefError`` when inference fails or takes too long, so
-        that the rollout fails and does not score 0."""
+        that the rollout fails and does not score 0.
+
+        The serve items of one candidate run one at a time, in order: the rollouts of an evaluation wait for one start
+        and do not fill each serving slot of inference with the same start. A rollout that stops waiting cancels its
+        item, so that inference does not start the candidate for a rollout that is gone."""
         item_id = f"{SERVE_ARTIFACT_KIND}:{uuid.uuid4().hex}"
-        payload: dict[str, JsonValue] = {"selection": dict(rollout.selection), "component": rollout.component}
-        self.queue.append(NewWork(SERVING_QUEUE, item_id, rollout.scenario, SERVE_ARTIFACT_KIND, payload))
+        candidate = ServeArtifactRequest(ArtifactSelection.from_dict(rollout.selection), rollout.component)
+        serial_key = f"{SERVE_ARTIFACT_KIND}:{rollout.scenario}:{rollout.artifact_id}"
+        self.queue.append(
+            SERVE_ARTIFACT_KIND_CONTRACT.new_work(
+                SERVING_QUEUE, item_id, rollout.scenario, SERVE_ARTIFACT_KIND, candidate, serial_key=serial_key
+            )
+        )
         deadline = time.monotonic() + SERVE_WAIT_S
-        while time.monotonic() < deadline:
-            if self.rollouts_cancelled.is_set():
-                raise WorkerStoppedError
-            if lease_lost.is_set():
-                raise WorkLeaseLostError("the evaluation worker lost its lease")
-            item = self.queue.read(SERVING_QUEUE, item_id)
-            if item is not None and item.final:
-                if item.state != "finished":
-                    raise ReefError(f"inference could not serve artifact {rollout.artifact_id}: {item.error}")
-                served = cast(Mapping[str, Any], item.result)["served"]
-                return None if served is None else ServedArtifact.from_json(served)
-            time.sleep(SERVE_POLL_S)
-        raise ReefError(f"inference did not serve artifact {rollout.artifact_id} in {SERVE_WAIT_S:.0f} s")
+        try:
+            while time.monotonic() < deadline:
+                if self.rollouts_cancelled.is_set():
+                    raise WorkerStoppedError
+                if lease_lost.is_set():
+                    raise WorkLeaseLostError("the evaluation worker lost its lease")
+                item = self.queue.read(SERVING_QUEUE, item_id)
+                if item is not None and item.final:
+                    if item.state != "finished":
+                        raise ReefError(f"inference could not serve artifact {rollout.artifact_id}: {item.error}")
+                    result = SERVE_ARTIFACT_KIND_CONTRACT.result_of(item)
+                    if result is None:
+                        raise ReefError(f"inference finished serving artifact {rollout.artifact_id} with no result")
+                    return result.served
+                time.sleep(SERVE_POLL_S)
+            raise ReefError(f"inference did not serve artifact {rollout.artifact_id} in {SERVE_WAIT_S:.0f} s")
+        except (WorkerStoppedError, WorkLeaseLostError, ReefError):
+            # A final item stays as it is.
+            self.queue.cancel(SERVING_QUEUE, item_id, "the evaluation rollout stopped waiting for the candidate")
+            raise
 
     def score(
         self, rollout: EvaluationRollout, lease_lost: threading.Event, attempt: int
@@ -843,9 +1348,24 @@ class EvaluationRolloutWorker(QueueWorker):
         1-based attempt of the rollout's work item; the rollout's calls are kept under it (``RolloutCalls``).
 
         A rollout that requires prepared templates runs only when its task's template item finished, and its trial
-        builds no template. Else it fails for good with the template item's error, before its candidate is served."""
+        builds no template. Else it fails for good with the template item's error, before its candidate is served.
+        On e2b, the trial starts the prepared images of the finished template item (``prepared_task_images``).
+
+        A sandbox capacity refusal raises ``ItemDeferredError``. An invalid sandbox request fails the rollout.
+        Both leave the score unset, even if the agent already called the model.
+
+        When a provider's limit refused the last model call (``RolloutCalls.last_refusal``), or refused a trailing
+        no-tools call on a trial that failed with an error (``RolloutCalls.all_last_refusal``), the rollout fails for
+        good with no score (``ModelCallRefusal.reason``). When a rollout makes tool-bearing calls, auxiliary calls
+        without tools do not mask a main-loop refusal and do not fail a trial that finished with no error. When the
+        inference service failed its model calls (``RolloutCalls.service_failure``), the attempt fails with no score,
+        and the rollout is retried as any other failed attempt."""
+        template = (
+            self.queue.read(EVALUATIONS_QUEUE, template_item_id(rollout.evaluation_id, rollout.task_index))
+            if rollout.environment == "e2b"
+            else None
+        )
         if rollout.requires_prepared_templates:
-            template = self.queue.read(EVALUATIONS_QUEUE, template_item_id(rollout.evaluation_id, rollout.task_index))
             unprepared = f"the templates of task {rollout.task_name!r} were not prepared"
             if template is None:
                 raise ItemFailedError(f"{unprepared}: the queue no longer holds its template item")
@@ -854,6 +1374,7 @@ class EvaluationRolloutWorker(QueueWorker):
         task_directory, task_digest = self.endpoints.task_version(rollout)
         if rollout.task_digest is not None and task_digest != rollout.task_digest:
             raise ItemFailedError("the task resolver returned different files from the pinned version")
+        prepared_images = prepared_task_images(template, task_digest)
         if rollout.tree is not None:
             # A retry runs the same task with the same tree, so a task that asks for what the tree's agent cannot
             # give fails for good, before its candidate is served.
@@ -866,7 +1387,7 @@ class EvaluationRolloutWorker(QueueWorker):
         served = self.served_candidate(rollout, lease_lost)
         # A tree in a remote environment reaches the capture proxy through the bridge, on loopback (RFC #986).
         bridged = rollout.tree is not None and rollout.environment != "docker"
-        calls = RolloutCalls(self.endpoints, rollout, attempt)
+        calls = RolloutCalls(self.endpoints, rollout, attempt, self.pending_calls)
         with (
             tempfile.TemporaryDirectory(prefix="reef-evaluation-") as work,
             self.endpoints.open(rollout, served) as endpoint,
@@ -878,7 +1399,11 @@ class EvaluationRolloutWorker(QueueWorker):
                 model_adapter=rollout.model.adapter,
                 token=endpoint.token,
                 work_dir=Path(work),
-                agent=rollout.tree.agent(Path(work), bridge=bridged) if rollout.tree is not None else rollout.agent,
+                agent=(
+                    rollout.tree.agent(Path(work), bridge=bridged, task_directory=task_directory)
+                    if rollout.tree is not None
+                    else rollout.agent
+                ),
                 # A tree's agent on Docker runs in the task's container, which reaches the capture proxy at this address.
                 agent_host=None if rollout.tree is None or bridged else self.agent_host,
                 environment=rollout.environment,
@@ -890,8 +1415,9 @@ class EvaluationRolloutWorker(QueueWorker):
                 # ``calls`` keeps each call as it lands, so the runner keeps no call body: an agent's request holds
                 # the whole conversation so far, and a long rollout's bodies reached hundreds of MiB.
                 keeps_turns=False,
-                # A template that was removed after its preparation fails the trial; the trial does not build it.
+                # Managed trials use the prepared template or its verified image.
                 builds_templates=not rollout.requires_prepared_templates,
+                task_images=TaskImages.of_task(task_directory, prepared_images) if prepared_images else None,
             )
             request = RolloutRequest(runner.harness, runner.policy_model, str(task_directory))
             try:
@@ -904,9 +1430,16 @@ class EvaluationRolloutWorker(QueueWorker):
                 )
             finally:
                 calls.close()
+                self.write_agent_calls(rollout, attempt, calls.submitted)
             # The trial directory is under ``work``, so read it before the block removes it.
             trial = trial_directory(result.trial_uri)
             self.keep_verifier_output(rollout, attempt, trial)
+            # A trial that the sandbox service refused for want of capacity waits in the queue for capacity and runs
+            # again, and the attempt does not count. That holds also after the agent called the model: a separate
+            # verifier that found no sandbox gave no score of the candidate. A sandbox request that the service
+            # refused as invalid fails the same way again, so the rollout fails for good, with the service's reason
+            # and no score.
+            exception_type = trial_exception_type(result.trial_uri)
             self.observe_trial(
                 rollout,
                 EvaluationTrial(
@@ -918,8 +1451,27 @@ class EvaluationRolloutWorker(QueueWorker):
                     attempt,
                     trial,
                     result.error,
+                    deferred=exception_type in SANDBOX_CAPACITY_ERRORS,
                 ),
             )
+            if exception_type in SANDBOX_CAPACITY_ERRORS:
+                raise ItemDeferredError(f"waiting for sandbox capacity: {result.error}")
+            if exception_type in SANDBOX_REQUEST_ERRORS:
+                raise ItemFailedError(f"the sandbox service refused the sandbox: {result.error}")
+            last_refusal = calls.last_refusal
+            if last_refusal is None and result.error:
+                # A required tool-less agent step (such as a native sub-agent with ``tools: []``) still fails the
+                # trial with ``result.error``; keep its terminal refusal rather than scoring 0.
+                last_refusal = calls.all_last_refusal
+            if last_refusal is not None:
+                # The agent stopped on a provider refusal, so a score, 0 above all, would judge the provider, and a
+                # new sandbox at once would meet the same refusal.
+                raise ItemFailedError(last_refusal.reason())
+            service_failure = calls.service_failure()
+            if service_failure is not None:
+                # The agent stopped on a failed call or lost much of its time to them, so a score, 0 above all, would
+                # judge the service. Another attempt can find the service well again.
+                raise ReefError(service_failure)
             if not calls.answered:
                 # A verifier can write a reward with no call, so that reward says nothing of the candidate's model. A
                 # trial whose sandbox did not start makes no call either, so the attempt fails with the reason, and
@@ -930,6 +1482,22 @@ class EvaluationRolloutWorker(QueueWorker):
                 # The rollout's item finishes with this score, so the item has no error; keep the reason in the result.
                 return score, None, result.error
             return score, verifier_rewards(result.rewards), None
+
+    def write_agent_calls(self, rollout: EvaluationRollout, attempt: int, count: int) -> None:
+        """Write that attempt ``attempt`` of ``rollout`` captured ``count`` agent calls (``AGENT_CALLS_METADATA``),
+        before the attempt ends. It writes with no lease: a worker that lost its lease still counts its own attempt.
+        A failed write is logged; a reader then takes the kept calls of the attempt as complete."""
+        try:
+            found = self.queue.read_items(EVALUATIONS_QUEUE, [rollout.item_id()], payload=False)
+            if not found:
+                return
+            item = found[0]
+            stored = item.metadata.get(AGENT_CALLS_METADATA)
+            counts = dict(stored) if isinstance(stored, Mapping) else {}
+            counts[str(attempt)] = count
+            self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, AGENT_CALLS_METADATA, counts)
+        except Exception:
+            logger.exception("could not count the agent calls of attempt %d of rollout %s", attempt, rollout.item_id())
 
     def observe_trial(self, rollout: EvaluationRollout, trial: EvaluationTrial) -> None:
         """Give ``trial`` of ``rollout`` to the trial observer, when there is one. Its failure is logged, and the
@@ -979,7 +1547,8 @@ class TaskTemplateWorker(QueueWorker):
     Reef queued names no owner, so the record's owner alone counts. Every failure of a build is retryable, until the
     item uses up its attempts. Control adds a task's rollouts once its item is final, also when the build failed. The
     trial then builds the template itself, and its failure is the rollout's failure; but a rollout that requires
-    prepared templates fails with the item's error, and runs no trial.
+    prepared templates fails with the item's error, and runs no trial. When the builder gives prepared images, the item
+    finishes with them and the task digest that the builder got (``TaskTemplateResult``); else with an empty result. The trials of that digest start the images (``prepared_task_images``).
 
     Purpose: the evaluation service starts one beside its ``EvaluationRolloutWorker``. A wait for a template builder
     then holds a slot of this worker, not a rollout slot of the evaluation or a sandbox slot.
@@ -1013,7 +1582,7 @@ class TaskTemplateWorker(QueueWorker):
         self.stopped.set()
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
-        rollout = EvaluationRollout.from_item(item)
+        rollout = rollout_of(item)
         owner = self.endpoints.task_owner(rollout)
         if rollout.owner is not None and owner != rollout.owner:
             # The scenario was replaced by one of another owner, or removed: its templates are not this item's.
@@ -1027,30 +1596,34 @@ class TaskTemplateWorker(QueueWorker):
         task_directory, task_digest = self.endpoints.task_version(rollout)
         if rollout.task_digest is not None and task_digest != rollout.task_digest:
             raise ItemFailedError("the task resolver returned different files from the pinned version")
-        asyncio.run(
+        images = asyncio.run(
             run_while_held(
                 self.build_task_template(owner, rollout, task_directory, task_digest),
                 lease_lost,
                 self.stopped,
             )
         )
-        return {}
+        if images is None:
+            return TaskTemplateResult().to_json()
+        return TaskTemplateResult(images, task_digest).to_json()
 
     async def build_task_template(
         self, owner: str | None, rollout: EvaluationRollout, task_directory: Path, task_digest: str | None
-    ) -> None:
+    ) -> tuple[PreparedImage, ...] | None:
         """Make the e2b templates of the task of ``rollout``, at ``task_directory``, ready for ``owner`` with
-        ``builder``. A build that found no free builder in the task's build time limit (``TimeoutError``) waits again,
-        at most ``TEMPLATE_WAIT_S`` in all. Then raise ``ReefError``, so the attempt fails and the item is retried.
-        Any other failure of the build fails the attempt in the same way."""
+        ``builder``, and return the prepared images that the builder gave, or None when it gave none. A build that
+        found no free builder in the task's build time limit (``TimeoutError``) waits again, at most
+        ``TEMPLATE_WAIT_S`` in all. Then raise ``ReefError``, so the attempt fails and the item is retried. Any other
+        failure of the build fails the attempt in the same way, and so does an invalid list of prepared images
+        (``ValueError``)."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + TEMPLATE_WAIT_S
         while True:
             try:
-                await self.builder.build_for_version(
+                images = await self.builder.build_for_version(
                     owner, rollout.scenario, rollout.task_name, task_directory, task_digest=task_digest
                 )
-                return
+                return None if images is None else prepared_images_from_json(images)
             except TimeoutError as error:
                 if loop.time() >= deadline:
                     raise ReefError(
@@ -1061,11 +1634,20 @@ class TaskTemplateWorker(QueueWorker):
 
 
 __all__ = [
+    "AGENT_CALLS_METADATA",
+    "AGENT_TIMEOUT_ENV",
+    "EVALUATIONS_CONTRACT",
     "EVALUATIONS_QUEUE",
     "EVALUATION_ROLLOUT_KIND",
+    "EVALUATION_ROLLOUT_KIND_CONTRACT",
+    "MAX_PENDING_CALLS",
     "MAX_VERIFIER_BYTES",
     "MAX_VERIFIER_CALLS",
+    "PREPARED_DIGEST_RESULT",
+    "PREPARED_IMAGES_RESULT",
+    "RETRY_WAIT_METADATA",
     "TASK_TEMPLATE_KIND",
+    "TASK_TEMPLATE_KIND_CONTRACT",
     "VERIFIER_CALLS_FILE",
     "VERIFIER_JUDGE_DIR",
     "VERIFIER_TRAJECTORY_FILES",
@@ -1074,15 +1656,24 @@ __all__ = [
     "EvaluationRollout",
     "EvaluationRolloutWorker",
     "LocalCandidateEndpoints",
+    "ModelCallRefusal",
+    "PendingCalls",
     "RolloutCalls",
+    "RolloutResult",
+    "TaskTemplateResult",
     "TaskTemplateWorker",
     "TreeHarness",
+    "agent_calls_kept",
     "agent_harness",
+    "agent_timeout_seconds",
     "check_finish_timeout",
     "evaluation_call",
     "harbor_agent",
+    "item_position",
+    "prepared_task_images",
     "reply_summary",
     "rollout_item_id",
+    "rollout_of",
     "template_item_id",
     "verifier_call",
     "verifier_output",

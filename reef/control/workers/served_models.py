@@ -7,7 +7,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import cast
+from dataclasses import replace
 
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
@@ -15,9 +15,15 @@ from reef.core.errors import ReefError
 from reef.core.served_models import CACHE_SECONDS
 from reef.execution.workers import ServiceWorker
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
-from reef.storage.coordination.served_models import AUTOMATIC_RETRIES, REDEPLOY, ControlLeaseConflictError
+from reef.storage.coordination.served_models import (
+    WITHDRAWAL,
+    ControlLeaseConflictError,
+    ServePayload,
+    ServeRequest,
+    automatic_retry_count,
+)
 from reef.storage.coordination.store import Coordination
-from reef.storage.coordination.work_queue import JsonValue, WorkItem, clock
+from reef.storage.coordination.work_queue import clock
 
 logger = logging.getLogger(__name__)
 
@@ -28,16 +34,6 @@ FIRST_RETRY_DELAY_SECONDS = 60.0
 #: The longest wait between automatic retries. A failure that every retry repeats costs at most 24 startups a day,
 #: and a cause that goes away heals within an hour.
 MAX_RETRY_DELAY_SECONDS = 3600.0
-
-
-def automatic_retry_count(request: WorkItem) -> int:
-    """The number of automatic retries in a row that ``request``, a serving request, continues:
-    ``metadata[AUTOMATIC_RETRIES]``, or 0 without the key. Raise ``ReefError`` for a value that is no non-negative
-    int."""
-    count = request.metadata.get(AUTOMATIC_RETRIES, 0)
-    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-        raise ReefError(f"serving request {request.id} has an invalid automatic retry count {count!r}")
-    return count
 
 
 def retry_delay_seconds(retries: int) -> float:
@@ -154,29 +150,24 @@ class ServedModelsPublisher(ServiceWorker):
                 logger.exception("could not queue serving requests")
             self.stopped.wait(self.interval_seconds)
 
-    def desired(self, scenario: str) -> dict[str, JsonValue]:
+    def desired(self, scenario: str) -> ServePayload:
         """The selected snapshot, the route names and the serving config of the served component, without opening
-        or calling an engine; empty for a scenario that serves nothing (``Scenario.serves`` is false)."""
+        or calling an engine; ``WITHDRAWAL`` for a scenario that serves nothing (``Scenario.serves`` is false)."""
         current = self.registry.get_loaded(scenario)
         if current is None or current.runtime is None or not current.runtime.serves_requests or not current.serves:
-            return {}
-        aliases: list[JsonValue] = [
+            return WITHDRAWAL
+        aliases = tuple(
             status["active"] for status in current.artifact_status().values() if status["active"] is not None
-        ]
-        beside: dict[str, JsonValue] = {
-            artifact_id: {
-                "selection": cast(dict[str, JsonValue], served.selection.to_dict()),
-                "component": served.component,
-            }
-            for artifact_id, served in current.served_beside().items()
-        }
-        return {
-            "artifact_id": current.serving_artifact_id(),
-            "selection": cast(dict[str, JsonValue], current.artifact_selection().to_dict()),
-            "aliases": aliases,
-            "beside": beside,
-            "serving_config": current.served_serving_config(),
-        }
+        )
+        return ServePayload(
+            ServeRequest(
+                current.serving_artifact_id(),
+                current.artifact_selection(),
+                aliases,
+                dict(current.served_beside()),
+                current.served_serving_config(),
+            )
+        )
 
     def write_traffic_weights(self, scenario: str, weights: Mapping[str, int]) -> None:
         """Make ``weights`` the traffic split of ``scenario`` (``ServedModelsWriter.write_traffic_weights``)."""
@@ -200,7 +191,7 @@ class ServedModelsPublisher(ServiceWorker):
 
         Without ``failed``, a desired payload that equals the current request's changes nothing, and another
         payload replaces it with a new request. With ``redeploy`` (a person asks to deploy again, RFC #1299), a new
-        request with the desired payload and a new ``REDEPLOY`` number replaces the current one in any state. A
+        request with the desired payload and a new ``redeploy`` number replaces the current one in any state. A
         scenario that serves nothing queues no request.
         """
         moment = clock(now)
@@ -208,8 +199,8 @@ class ServedModelsPublisher(ServiceWorker):
             if not self.held:
                 return
             desired = self.desired(current.name)
-            if redeploy and desired:
-                desired[REDEPLOY] = time.time_ns()
+            if redeploy and desired.request is not None:
+                desired = ServePayload(replace(desired.request, redeploy=time.time_ns()))
             retries = 0
             if not retry_failed:
                 failed = self.coordination.served_models.current_request(current.name)
@@ -244,7 +235,7 @@ class ServedModelsPublisher(ServiceWorker):
                 )
             self.coordination.served_models.request(
                 scenario,
-                {},
+                WITHDRAWAL,
                 control_lease_number=self.lease_number,
                 stop_delay_seconds=self.stop_delay_seconds,
                 now=now,
@@ -273,7 +264,6 @@ __all__ = [
     "MAX_RETRY_DELAY_SECONDS",
     "ControlInstance",
     "ServedModelsPublisher",
-    "automatic_retry_count",
     "retry_delay_seconds",
     "take_control_lease",
     "wait_for_control_lease",

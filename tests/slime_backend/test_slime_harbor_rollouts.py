@@ -392,6 +392,53 @@ def test_a_failed_build_removes_the_tasks_samples_after_a_second_try(tmp_path, s
     assert lab.builds == ["add", "add"] and lab.runs == 0
 
 
+class EnvironmentLab(AgentLab):
+    """An ``AgentLab`` that keeps the Harbor environment config of each rollout in ``environments``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.environments: list[dict[str, Any]] = []
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        self.environments.append(overrides["environment"])
+        return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("listed", [True, False])
+def test_rollouts_of_a_task_with_prepared_images_start_with_no_build_first(
+    tmp_path, sessions, monkeypatch, listed
+) -> None:
+    source = source_of(tmp_path, environment="e2b", concurrency=2)
+    ((name, path),) = source.tasks
+    image = {
+        "directory": "environment",
+        "source_image": None,
+        "image": "registry.example/tasks/add@sha256:" + "b" * 64,
+        "template_id": None,
+        "start": None,
+        "ready": None,
+    }
+    images_file = tmp_path / "task-images.json"
+    images_file.write_text(json.dumps({path if listed else str(tmp_path / "other" / "add"): [image]}))
+    monkeypatch.setenv("REEF_AGENTENV_TASK_IMAGES", str(images_file))
+    lab = EnvironmentLab()
+    session = sessions(source, lab)
+
+    async def scenario() -> list[SampleFields]:
+        return list(await asyncio.gather(*(session.run(name, Path(path), index) for index in range(3))))
+
+    results = asyncio.run(scenario())
+    # The image is ready to start: the rollouts of the task, also three at once, make no extra start before theirs.
+    assert lab.builds == []
+    if listed:
+        assert lab.runs == 3 and not any(fields.remove_sample for fields in results)
+        assert [environment["kwargs"]["prepared_images"] for environment in lab.environments] == [[image]] * 3
+    else:
+        # A task that the deployment's file does not list runs no rollout.
+        assert lab.runs == 0 and all("list no task at" in fields.error for fields in results)
+
+
 class Args(SimpleNamespace):
     """Slime's options that a task job reads, with the values that work."""
 
@@ -727,3 +774,125 @@ def test_slime_gives_a_lone_rollout_of_a_group_no_advantage() -> None:
     builder = slime_builder()
     samples = slime_samples([assembled(1.0), removed_fields("a", 0), removed_fields("b", 0)])
     assert builder.convert(samples)["rewards"] == [0.0, 0.0, 0.0]
+
+
+def build_on_own_loops(locks: dict, rollouts: int) -> tuple[list[BaseException], int]:
+    """Rollouts of one task on loops of their own threads, each holding Harbor's build lock of the task's image as
+    ``DockerEnvironment.start`` does. Returns the errors and the most holders at one time."""
+    errors: list[BaseException] = []
+    holders, most, guard = 0, 0, threading.Lock()
+
+    async def build() -> None:
+        nonlocal holders, most
+        async with locks.setdefault("traffic-generated-tasks-fail-x", asyncio.Lock()):
+            with guard:
+                holders += 1
+                most = max(most, holders)
+            await asyncio.sleep(0.02)
+            with guard:
+                holders -= 1
+
+    def rollout() -> None:
+        try:
+            asyncio.run(build())
+        except RuntimeError as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=rollout) for _ in range(rollouts)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return errors, most
+
+
+def test_rollouts_on_their_own_loops_share_harbors_image_build_lock(monkeypatch) -> None:
+    from harbor.environments.docker.docker import DockerEnvironment
+
+    # Harbor's own ``asyncio.Lock`` raises "is bound to a different event loop" for a waiter of a second loop, or
+    # leaves it waiting for good; a session's locks hold one build at a time, and every rollout builds.
+    monkeypatch.setattr(DockerEnvironment, "_image_build_locks", {})
+    harbor_rollouts.use_loop_free_build_locks()
+    assert isinstance(DockerEnvironment._image_build_locks, harbor_rollouts.LoopFreeLocks)
+    errors, most = build_on_own_loops(DockerEnvironment._image_build_locks, 8)
+    assert errors == [] and most == 1
+
+
+def log_on_own_loops(threads: int, rollouts: int, calls: int) -> tuple[list[object], list[tuple[int, int, int]]]:
+    """Rollouts on loops of their own, ``rollouts`` one after another on each of ``threads`` threads, as
+    ``on_own_loop`` runs them. Each model call queues a success callback on litellm's process worker, as litellm does
+    after each completion. Returns the errors that the loops report and the callbacks that ran."""
+    from litellm.litellm_core_utils import logging_worker
+
+    errors: list[object] = []
+    ran: list[tuple[int, int, int]] = []
+    guard = threading.Lock()
+
+    async def success_callback(call: tuple[int, int, int]) -> None:
+        await asyncio.sleep(0)
+        with guard:
+            ran.append(call)
+
+    async def rollout(thread: int, index: int) -> None:
+        asyncio.get_running_loop().set_exception_handler(
+            lambda _, context: errors.append(context.get("exception") or context["message"])
+        )
+        for call in range(calls):
+            logging_worker.GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
+                success_callback((thread, index, call))
+            )
+            await asyncio.sleep(0.001)
+
+    def run(thread: int) -> None:
+        for index in range(rollouts):
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(rollout(thread, index))
+            finally:
+                # As ``on_own_loop`` does: the tasks that the rollout leaves end with its loop.
+                left = asyncio.all_tasks(loop)
+                for leftover in left:
+                    leftover.cancel()
+                loop.run_until_complete(asyncio.gather(*left, return_exceptions=True))
+                loop.close()
+
+    workers = [threading.Thread(target=run, args=(thread,)) for thread in range(threads)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    return errors, ran
+
+
+def test_rollouts_on_their_own_loops_share_litellms_logging_worker(monkeypatch) -> None:
+    from litellm.litellm_core_utils import logging_worker
+
+    # litellm's one worker of the process moves its queue to the loop of each caller: concurrent loops took it from
+    # each other and logged "is bound to a different event loop", "cannot reuse already awaited coroutine" and "Task
+    # was destroyed but it is pending!". With a worker for each thread, each callback runs once and no loop errs.
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", logging_worker.GLOBAL_LOGGING_WORKER)
+    harbor_rollouts.use_thread_logging_workers()
+    harbor_rollouts.use_thread_logging_workers()
+    assert isinstance(logging_worker.GLOBAL_LOGGING_WORKER, harbor_rollouts.ThreadLoggingWorker)
+    errors, ran = log_on_own_loops(threads=8, rollouts=10, calls=3)
+    assert errors == []
+    assert sorted(ran) == [(thread, index, call) for thread in range(8) for index in range(10) for call in range(3)]
+
+
+def test_a_session_gives_stdout_its_own_write_back_from_wandbs_capture(monkeypatch) -> None:
+    import io
+    import sys
+
+    from reef.observability.wandb import release_console_writes
+
+    console_capture = pytest.importorskip("wandb.sdk.lib.console_capture")
+
+    stream = io.StringIO()
+    original = stream.write
+    console_capture._patch(stream, {})
+    assert stream.write.__code__.co_name == "write_with_callbacks"
+    monkeypatch.setattr(sys, "stdout", stream)
+    release_console_writes()
+    assert stream.write == original
+    stream.write("plain\n")
+    assert stream.getvalue() == "plain\n"

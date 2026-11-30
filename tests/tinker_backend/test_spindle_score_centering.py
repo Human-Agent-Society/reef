@@ -9,6 +9,7 @@ import urllib.request
 
 import pytest
 from tests.support.job_data import job_data_ref
+from tests.support.objectives import TINKER_OBJECTIVES
 from tests.tinker_backend.test_spindle_full import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient
 
 from reef.core.errors import DeployConfigError
@@ -16,6 +17,7 @@ from reef.core.evaluation import RolloutScore, RolloutScores
 from reef.core.job_data import JobData, TaskSample, TrajectorySample
 from reef.tinker.sampling import SampleResult, TinkerSampler
 from reef.train.component import TrainingJob
+from reef.train.objectives import RecipeObjectives
 from reef.train.task_rollouts import ChatEndpoint, RolloutTokens, TaskJobRollouts
 from reef.train.tinker_backend import component as component_module
 from reef.train.tinker_backend.config import ScoreCentering, SpindleFullSettings
@@ -28,7 +30,7 @@ from reef.train.tinker_backend.losses import (
     ScoreCenteredLoss,
     TokenRow,
 )
-from reef.train.tinker_backend.objectives import TinkerObjective, register_objective, unregister_objective
+from reef.train.tinker_backend.objectives import TinkerObjective
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.rollout import SamplerChat
 from reef.train.tinker_backend.schedule import StepScheduling
@@ -75,16 +77,16 @@ class TttdObjective(TinkerObjective):
         return TrainingSignal("train", {}, advantages=tuple(1.0 for _ in batch.samples))
 
 
+#: The declaration of a recipe that provides the test objectives, with the cookbook's ``tttd`` loss family.
+OBJECTIVES = RecipeObjectives(
+    {value.name: f"{__name__}:{value.__name__}" for value in (Objective, SftObjective, TttdObjective)},
+    TINKER_OBJECTIVES.loss_families,
+)
+
+
 @pytest.fixture
 def objectives():
-    import recipes.tttd  # noqa: F401 - registers the tttd loss family
-
-    values = (Objective(), SftObjective(), TttdObjective())
-    for value in values:
-        register_objective(value.name, value)
-    yield values
-    for value in values:
-        unregister_objective(value.name)
+    return Objective(), SftObjective(), TttdObjective()
 
 
 def prepare(objective: TinkerObjective, *items: TrajectorySample):
@@ -96,6 +98,7 @@ def prepare(objective: TinkerObjective, *items: TrajectorySample):
         batch_size=len(items),
         kl_coef=0.0,
         score_centering=CENTERING,
+        objectives=OBJECTIVES,
     )
 
 
@@ -263,7 +266,12 @@ def test_a_task_job_samples_the_head_and_trains_score_centered_cispo(tmp_path, m
     monkeypatch.setattr(component_module, "run_train_tasks", fake_roll_out)
     client = Client()
     component = SpindleFullTrainingComponent(
-        MODEL, spindle(tmp_path, score_centering=True, score_centering_top_k=3), client, Exporter(), sampler=client
+        MODEL,
+        spindle(tmp_path, score_centering=True, score_centering_top_k=3),
+        client,
+        Exporter(),
+        sampler=client,
+        objectives=OBJECTIVES,
     )
     component.start_jobs()
     try:

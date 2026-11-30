@@ -15,7 +15,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.train.slime_backend.distill import DistillAlgorithm, DistillAlgorithmSettings
-from reef.train.slime_backend.loss_families import register_loss_family
 from reef.train.slime_backend.objectives import SlimeObjective
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
@@ -44,7 +43,6 @@ class SdpoSettings(DistillAlgorithmSettings):
     importance_sampling_level: str = "token"
 
 
-@register_loss_family
 class SdpoAlgorithm(DistillAlgorithm):
     """The feedback-conditioned self-teacher family: one optimizer step per complete sampling step.
 

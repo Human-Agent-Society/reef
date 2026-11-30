@@ -41,8 +41,8 @@ from tests.support.runtime_stubs import (
 )
 from tests.support.samples_service import make_samples as produce_samples
 from tests.support.serving import wait_for_serving
-from tests.support.threshold_processor import ThresholdJobData, ThresholdSamples, threshold_pipeline
-from tests.train.test_harness_evolve_processor import harness_stages, records_pipeline, reports_pipeline
+from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples, threshold_pipeline
+from tests.train.test_harness_evolve_stages import harness_stages, records_pipeline, reports_pipeline
 
 from reef.api.app import create_app
 from reef.artifact.artifact import ArtifactNotFoundError
@@ -50,7 +50,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core import AgentRecord, RequestType
-from reef.core.training_request import TrainingRequest, normalize_training_request_payload
+from reef.core.training_request import TrainingRequest
 from reef.core.trajectories import source_record_id
 from reef.harness.tree import TreePatch
 from reef.recipe import Recipe
@@ -100,8 +100,7 @@ def train_body(receipt, samples=()):
 
 def request(receipt, samples=()):
     """The request ``receipt`` as the scenario gives it to a pipeline."""
-    payload = normalize_training_request_payload(train_body(receipt, samples))
-    return TrainingRequest.from_dict(payload, request_id=receipt)
+    return TrainingRequest.from_json(train_body(receipt, samples), request_id=receipt)
 
 
 #: The training request queue of the running test (the ``requests`` fixture); ``make_samples`` gives it to a trainer,
@@ -171,7 +170,7 @@ def training_requests():
 
 def file(training_requests, receipt, samples=()):
     """Queue the request ``receipt``, which names ``samples``, as ``POST /reef/train`` does."""
-    return training_requests.file(receipt, normalize_training_request_payload(train_body(receipt, samples)))
+    return training_requests.file(request(receipt, samples))
 
 
 @pytest.fixture
@@ -1548,16 +1547,21 @@ def test_every_mode_keeps_the_samples_beyond_the_next_job_for_later_jobs(caplog,
             # The client chooses the oldest sample for each request.
             processor.queue_requests([request("do-it", sample_ids_of(processor, "inf-0"))])
         reserved = processor.build_job_data(1)
+        # A stage that builds job data in batches writes the rows and keeps none, so read what the job trains.
+        directory = processor.pending_directory
+        rows = reserved.samples if directory is None else directory.read().samples
         fail(20)
         fail(21)
         # The handed-out job data keeps the oldest sample; the other samples wait for later jobs.
-        assert [source_record_id(sample) for sample in reserved.samples] == ["inf-0"]
+        assert [source_record_id(sample) for sample in rows] == ["inf-0"]
         request_ids = {"do-it"} if mode == "manual" else set()
         assert processor.acknowledge(reserved.data_id) == frozenset({"sample:s.rep-0:0", *request_ids})
         if mode == "manual":
             processor.queue_requests([request("again", sample_ids_of(processor, "inf-1"))])
         following = processor.build_job_data(1)
-        assert [source_record_id(sample) for sample in following.samples] == ["inf-1"]
+        next_directory = processor.pending_directory
+        next_rows = following.samples if next_directory is None else next_directory.read().samples
+        assert [source_record_id(sample) for sample in next_rows] == ["inf-1"]
         assert len(processor.held) == (0 if mode == "manual" else 21)
 
 

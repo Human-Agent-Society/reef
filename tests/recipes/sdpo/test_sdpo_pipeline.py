@@ -18,8 +18,8 @@ from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT
 
 from recipes.sdpo import SDPOJobData, SDPORecipe, SDPOReport, SDPOSamples
-from recipes.sdpo.processor import SDPODemonstrationSettings, SDPOSettings
 from recipes.sdpo.slime import SdpoAlgorithm, SdpoSettings
+from recipes.sdpo.stages import SDPODemonstrationSettings, SDPOSettings
 from reef.api.training import training_recipe_config
 from reef.core import AgentRecord, RequestType
 from reef.core.chat_rendering import rendered_job_data
@@ -32,6 +32,9 @@ from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.distill.algorithm import settings_from_args
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.types import JobData
+
+#: The objectives and loss families that the SDPO recipe provides on Slime.
+SDPO = SDPORecipe.objectives["slime"]
 
 QUESTION = [{"role": "user", "content": "What is the boiling point of water?"}]
 TOOLS = [
@@ -265,7 +268,7 @@ def recipe_from(config: Mapping[str, Any]) -> SDPORecipe:
 def test_sdpo_recipe_trains_samples_from_the_paper_grid() -> None:
     recipe = recipe_from({})
     assert recipe.report_type is SDPOReport
-    assert resolve_objective(recipe.default_parameters()["trajectory"]["objective"]).rollout_unit == "sample"
+    assert resolve_objective(recipe.default_parameters()["trajectory"]["objective"], SDPO).rollout_unit == "sample"
     pipeline = recipe.stages().build(PipelineContext("science", SDPOReport))
     record2sample, sample2job = pipeline.record2sample, pipeline.sample2job
     assert isinstance(record2sample, SDPOSamples)
@@ -274,7 +277,7 @@ def test_sdpo_recipe_trains_samples_from_the_paper_grid() -> None:
     assert (record2sample.max_teacher_prompt_tokens, record2sample.max_teacher_tokens) == (10240, 18432)
     assert sample2job.allow_own_success_as_demonstration is False
     assert sample2job.max_job_samples == 256, "a batch is at most one grid of 32 groups of 8 rollouts"
-    with pytest.raises(RecipeConfigError, match=r"training\.options"):
+    with pytest.raises(RecipeConfigError, match=r"recipe\.objective"):
         recipe_from({"optimization": {"divergence": "forward"}})
 
 
@@ -342,7 +345,7 @@ def wire(weights: list[float]) -> dict[str, Any]:
 @pytest.mark.unit
 @pytest.mark.parametrize("weights", [[1.0, 1.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]])
 def test_the_sample_weight_rides_the_shared_wire_row(weights: list[float]) -> None:
-    data = to_slime_rollout_data(wire(weights))
+    data = to_slime_rollout_data(wire(weights), SDPO)
     assert data["distill_sample_weights"] == weights
     assert data["loss_masks"] == [[1, 1], [1]]
     assert data["teacher_tokens"] == [[7, 1, 2], [7, 3]]

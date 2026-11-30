@@ -2,7 +2,7 @@
 
 Nothing here calls a model or launches Pi: the scorer and the feedback hook run
 on synthetic run results, and the driver's record lookup and
-report run against a real embedded Reef service with a stubbed inference
+report run against a real embedded Reef server with a stubbed inference
 backend, exactly as the campaign driver's suite does.
 """
 
@@ -28,7 +28,7 @@ from reef.control.scenario.live_objects import harness_models
 from reef.core.evaluation import PolicyHarness, RolloutRequest
 from reef.harness import TaskResult
 from reef.harness.adapters import get_adapter
-from reef.harness.tasks.model_binding import ModelBinding
+from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree import HarnessTree
 from reef.train.backend import ComponentArtifacts
 

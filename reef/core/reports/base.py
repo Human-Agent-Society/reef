@@ -9,7 +9,8 @@ The declaration is shared by every party that touches the wire:
 
 - Producers build the exact report body with :meth:`ReportBase.to_dict`.
 - The service parses a recipe's declared type before durable storage.
-- Processors receive the parsed instance through their report context and
+- Clients read its JSON Schema (:meth:`ReportBase.json_schema`) in ``GET /reef/scenarios/{scenario}/contract``.
+- Record-to-sample stages receive the parsed instance through their report context and
   rehydrate the same type during durable replay.
 
 The report type is a floor, not a ceiling: parsing validates declared fields
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import inspect
 import math
 import types
 import typing
@@ -37,6 +39,11 @@ __all__ = [
 ]
 
 _MISSING = object()
+
+#: The JSON Schema dialect of ``ReportBase.json_schema``.
+JSON_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
+#: The JSON Schema type of each normalized report annotation (``_report_annotation``).
+JSON_SCHEMA_TYPES: dict[type, str] = {float: "number", int: "integer", str: "string", bool: "boolean", dict: "object"}
 
 
 class ReportValidationError(ReefError):
@@ -68,7 +75,7 @@ class ReportBase:
     ``str``, ``bool``, ``Mapping[str, str]``, each optionally ``| None``.
     Parsing is pure, cheap, and payload-only; deployment-relative checks (does
     the announced value match this scenario's configuration?) belong to the
-    processor.
+    record-to-sample stage.
 
     A subclass is a frozen dataclass. A field without a default is required.
     A ``float`` field takes any JSON number, and an ``int`` field takes a
@@ -127,11 +134,84 @@ class ReportBase:
         return body
 
     @classmethod
+    def json_schema(cls) -> dict[str, Any]:
+        """The JSON Schema (draft 2020-12) of the ``POST /reef/report`` bodies that control takes for this type.
+
+        Control's rules for every report: each key is optional, and other keys pass. ``references`` is a list of
+        distinct strings. ``score`` is a number or ``null``, ``feedback`` a string, an object or ``null``, and
+        ``agent_record_id`` a string that is not blank. ``metadata`` is an object without ``training.eligible``.
+
+        Each declared field then sets its key: ``score`` at the top level, another field under ``metadata``. The key
+        takes the field's JSON type, also ``null`` for a ``| None`` field, and the default as ``default``. A field
+        without a default is required; ``metadata`` is then required too. A ``null`` score counts as no score, so it
+        passes when ``score`` has a default and fails when it has none.
+
+        ``title`` is the class name, and ``description`` the first paragraph of the class docstring, when it has one.
+        The schema cannot express these rules of control: the rules of ``validate()``, a finite number, and a
+        reference that names a stored inference of the scenario and no call inside another referenced trajectory.
+        Control refuses each body that the schema refuses, and it can also refuse a valid body for these rules.
+        """
+        metadata: dict[str, Any] = {
+            "type": "object",
+            "not": {
+                "required": ["training"],
+                "properties": {"training": {"type": "object", "required": ["eligible"]}},
+            },
+        }
+        properties: dict[str, Any] = {
+            "references": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
+            "score": {"type": ["number", "null"]},
+            "feedback": {"type": ["string", "object", "null"]},
+            "metadata": metadata,
+            "agent_record_id": {"type": "string", "pattern": "\\S"},
+        }
+        required: list[str] = []
+        metadata_properties: dict[str, Any] = {}
+        metadata_required: list[str] = []
+        for spec in cls._wire_specs():
+            json_type = JSON_SCHEMA_TYPES[spec.annotation]
+            # The service drops a null score before parsing, so null means the default.
+            nullable = not spec.required if spec.name == "score" else spec.nullable
+            field_schema: dict[str, Any] = {"type": [json_type, "null"] if nullable else json_type}
+            if spec.annotation is dict:
+                field_schema["additionalProperties"] = {"type": "string"}
+            if not spec.required:
+                field_schema["default"] = dict(spec.default) if isinstance(spec.default, Mapping) else spec.default
+            if spec.name == "score":
+                properties["score"] = field_schema
+                if spec.required:
+                    required.append("score")
+            else:
+                metadata_properties[spec.name] = field_schema
+                if spec.required:
+                    metadata_required.append(spec.name)
+        if metadata_properties:
+            metadata["properties"] = metadata_properties
+        if metadata_required:
+            metadata["required"] = metadata_required
+            required.append("metadata")
+        schema: dict[str, Any] = {"$schema": JSON_SCHEMA_DIALECT, "title": cls.__name__}
+        # dataclass() writes the signature as the docstring of a class that has none.
+        if cls.__doc__ and not cls.__doc__.startswith(f"{cls.__name__}("):
+            schema["description"] = " ".join(inspect.cleandoc(cls.__doc__).split("\n\n")[0].split())
+        schema["type"] = "object"
+        schema["properties"] = properties
+        if required:
+            schema["required"] = required
+        return schema
+
+    @classmethod
     @functools.cache
     def _wire_specs(cls) -> tuple[_WireSpec, ...]:
         hints = typing.get_type_hints(cls)
         specs = []
         for field in dataclasses.fields(cls):
+            if field.default is not dataclasses.MISSING:
+                default = field.default
+            elif field.default_factory is not dataclasses.MISSING:
+                default = field.default_factory()
+            else:
+                default = None
             annotation, nullable = _report_annotation(hints[field.name], f"{cls.__name__}.{field.name}")
             specs.append(
                 _WireSpec(
@@ -140,7 +220,7 @@ class ReportBase:
                     annotation=annotation,
                     nullable=nullable,
                     required=field.default is dataclasses.MISSING and field.default_factory is dataclasses.MISSING,
-                    default=None if field.default is dataclasses.MISSING else field.default,
+                    default=default,
                 )
             )
         return tuple(specs)

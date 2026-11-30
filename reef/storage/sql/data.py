@@ -16,6 +16,10 @@ ones.
 
 A delete moves the item's row from ``data_item`` into ``data_deleted_item``, and a restore moves it back. A deleted
 item keeps its trajectory node and its segment line until a purge removes its row.
+
+``data_evaluation_call_total`` keeps the call totals of each evaluation rollout (RFC #1770), so that a read of the
+rollouts of an evaluation reads no call. The writes of the calls change it in their transaction. The calls that the
+database kept before the table are added by ``maintain`` (``fill_call_totals``).
 """
 
 from __future__ import annotations
@@ -27,12 +31,12 @@ import time
 import uuid
 from abc import abstractmethod
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import batched
 from pathlib import Path
 from threading import Event, Lock, RLock
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from sqlalchemy import (
     URL,
@@ -76,11 +80,20 @@ from sqlalchemy.sql.elements import ColumnElement
 from reef.core.atif_payloads import call_shape, provider_payload
 from reef.core.config import config_metadata, config_option
 from reef.core.errors import ReefError
+from reef.core.evaluation import EvaluationCallTotals
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.records_types import RecordLoss
-from reef.core.trajectory_index import call_key
+from reef.core.trajectory_index import ParentCandidate, call_key
+from reef.core.values import canonical_json
 from reef.storage.data.item_kinds import TaskFilesReference, task_partition
-from reef.storage.data.segments import LocalSegmentStore, SegmentLine, SegmentPartition, SegmentStore, segment_lines
+from reef.storage.data.segments import (
+    LocalSegmentStore,
+    SegmentLine,
+    SegmentNotFoundError,
+    SegmentPartition,
+    SegmentStore,
+    segment_lines,
+)
 from reef.storage.data.store import (
     HOLD_ITEM_KINDS,
     JOB_DIRECTORY_TTL_SECONDS,
@@ -95,6 +108,7 @@ from reef.storage.data.store import (
     ItemUse,
     NewItem,
     RecordLink,
+    RolloutCallTotals,
     ScenarioArchivedError,
     ScenarioHold,
     StoredItem,
@@ -102,6 +116,7 @@ from reef.storage.data.store import (
     check_filters,
     check_groups,
     check_hold,
+    check_item_id,
     check_owner,
     check_query,
     check_sets,
@@ -112,6 +127,7 @@ from reef.storage.data.store import (
     record_link_scope,
     replaced_task_digest,
     replaced_trajectory_digest,
+    sum_evaluation_calls,
 )
 from reef.storage.data.task_collections import TaskCollection
 from reef.storage.data.tasks import TaskFileStore
@@ -132,6 +148,8 @@ from reef.storage.sql.setup import enable_wal, postgres_url, prefix_range, valid
 
 #: The content bytes that an owner's rows hold before ``maintain`` moves them into one segment.
 PACK_BYTES = 64 * 2**20
+#: The rows that ``pack`` reads from the database at a time.
+PACK_READ_ROWS = 16
 #: The content bytes of the new trajectory items of one ``create`` call from which the call writes them as a segment.
 CREATE_SEGMENT_BYTES = 2**20
 #: The age in seconds after which ``maintain`` deletes a segment that no row uses. A new segment has no rows
@@ -143,11 +161,39 @@ PRUNE_PAGE_SIZE = 256
 GROUP_COMMIT_ITEMS = 200
 #: The table of the uses of items by scenarios.
 USES_TABLE = "data_item_use"
+#: The item sequences that one transaction of ``fill_call_totals`` reads.
+CALL_TOTAL_FILL_SEQUENCES = 20_000
+#: The seconds that one ``maintain`` gives ``fill_call_totals``; the next call goes on where it stopped.
+CALL_TOTAL_FILL_SECONDS = 240.0
+#: The columns of ``data_evaluation_call_total`` that a call adds to, and the field of ``EvaluationCallTotals`` of each.
+CALL_TOTAL_COLUMNS = (
+    ("call_count", "count"),
+    ("failed_count", "failed"),
+    ("prompt_tokens", "prompt_tokens"),
+    ("completion_tokens", "completion_tokens"),
+)
+#: The key of a row of ``data_evaluation_call_total``.
+CALL_TOTAL_KEY = ("owner", "scenario", "evaluation_id", "task_index", "repeat", "attempt", "caller")
 #: The table of the version of the data tables (``reef.storage.sql.schema_upgrades``).
 VERSION_TABLE = "data_schema_version"
 #: The name of the lock that serializes the writes of the holds of an owner and of the benchmarks of its items. No
 #: scenario has this name.
 HOLDS_LOCK = "\x00benchmark-holds"
+
+
+def trajectory_batches[T](values: Iterable[tuple[T, int]]) -> Iterator[list[T]]:
+    """Yield a batch when it reaches the byte or item limit. Keep each trajectory in one batch."""
+    batch: list[T] = []
+    size = 0
+    for value, length in values:
+        batch.append(value)
+        size += length
+        if size >= CREATE_SEGMENT_BYTES or len(batch) >= GROUP_COMMIT_ITEMS:
+            yield batch
+            batch = []
+            size = 0
+    if batch:
+        yield batch
 
 
 def item_evaluation_id(items: Table, *, sqlite: bool) -> ColumnElement[Any]:
@@ -236,10 +282,16 @@ def item_columns() -> list[Column[Any]]:
 
 def data_tables(
     metadata: MetaData, *, sqlite: bool
-) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
+) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
     """Define ``data_item``, ``data_item_use``, ``data_record_node``, ``data_segment``, ``data_job_directory``,
-    ``data_scenario``, ``data_record_loss``, ``data_collection``, ``data_scenario_hold``, ``data_item_set`` and
-    ``data_deleted_item`` in ``metadata``. ``data_deleted_item`` has the columns of ``data_item`` and
+    ``data_scenario``, ``data_record_loss``, ``data_collection``, ``data_scenario_hold``, ``data_item_set``,
+    ``data_deleted_item``, ``data_evaluation_call_total`` and ``data_evaluation_call_total_fill`` in ``metadata``.
+    ``data_evaluation_call_total`` has one row for each attempt and ``Caller`` of an evaluation rollout with a counted
+    call: the key ``CALL_TOTAL_KEY``, where ``scenario`` is the origin of the calls, and the ``EvaluationCallTotals``
+    of these calls in ``CALL_TOTAL_COLUMNS``, with ``call_count`` from 1. ``data_evaluation_call_total_fill`` has at
+    most one row, ``id`` 1: ``end_sequence``, the largest item sequence when a store first kept the totals, and
+    ``through_sequence``, from 0 to ``end_sequence``, up to which ``fill_call_totals`` counted the earlier calls. A
+    call is counted when its sequence is at most ``through_sequence`` or above ``end_sequence``. ``data_deleted_item`` has the columns of ``data_item`` and
     ``deleted_at``, one row per deleted item (``DataStore.delete``): the row that the item had, and the time of the
     delete in seconds since the epoch. Its ``sequence`` is the item's, not a new one. ``data_item_set`` has one row
     for each set that an item is in (``held_sets``): the owner, the
@@ -400,7 +452,41 @@ def data_tables(
         Index("data_deleted_item_by_segment", "owner", "segment_id"),
         Index("data_deleted_item_by_time", "deleted_at"),
     )
-    return items, uses, nodes, segments, job_directories, generations, losses, collections, holds, item_sets, deleted
+    call_totals = Table(
+        "data_evaluation_call_total",
+        metadata,
+        Column("owner", Text, nullable=False),
+        Column("scenario", Text, nullable=False),
+        Column("evaluation_id", Text, nullable=False),
+        Column("task_index", Integer, nullable=False),
+        Column("repeat", Integer, nullable=False),
+        Column("attempt", Integer, nullable=False),
+        Column("caller", String(16), nullable=False),
+        *(Column(name, BigInteger, nullable=False) for name, _ in CALL_TOTAL_COLUMNS),
+        PrimaryKeyConstraint(*CALL_TOTAL_KEY),
+    )
+    call_total_fill = Table(
+        "data_evaluation_call_total_fill",
+        metadata,
+        Column("id", Integer, primary_key=True, autoincrement=False),
+        Column("end_sequence", BigInteger, nullable=False),
+        Column("through_sequence", BigInteger, nullable=False),
+    )
+    return (
+        items,
+        uses,
+        nodes,
+        segments,
+        job_directories,
+        generations,
+        losses,
+        collections,
+        holds,
+        item_sets,
+        deleted,
+        call_totals,
+        call_total_fill,
+    )
 
 
 class UsesWithHeldSets(SchemaStep):
@@ -639,10 +725,6 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
 )
 
 
-def canonical_json(value: Mapping[str, Any]) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
 def deleted_item(row: RowMapping) -> DeletedItem:
     """The ``DeletedItem`` of a row of ``data_deleted_item``, without content."""
     return DeletedItem(
@@ -662,14 +744,39 @@ def scenarios_of(metadata: Iterable[Mapping[str, Any]]) -> set[str]:
     return names
 
 
+def shared_scenarios(metadata: Iterable[Mapping[str, Any]]) -> set[str]:
+    """The scenarios that a create of items with ``metadata`` can lock shared: the origin of each record item whose
+    nodes are in a scope of its own, such as an evaluation call (``record_link_scope``), and that no item of the
+    create uses or links in the origin's scope.
+
+    Such an item is in no listing of a scenario, so the order of its commit does not matter to a reader that pages
+    with ``after``. Two writes of one scope at once each read their parents before the lock, as every create does,
+    so a node can get a shorter parent than it would after the other write; its entries are still complete
+    (``TrajectoryNodes.append_many``). So these writes need not wait for each other. The shared lock still waits for
+    a write that locks the scenario alone: a write of the scenario's own items, a release of its nodes, or the end
+    of its generation.
+    """
+    values = list(metadata)
+    scoped = {value["origin"]["scenario"] for value in values if value["kind"] == "record"}
+    own: set[str] = set()
+    for value in values:
+        own.update(value.get("scenarios", {}))
+        if value["kind"] == "record" and record_link_scope(value) == value["origin"]["scenario"]:
+            own.add(value["origin"]["scenario"])
+    return scoped - own
+
+
 @dataclass
 class PendingCreate:
-    """A ``create`` call whose rows are ready, and that waits for a transaction that writes them."""
+    """A ``create`` call whose rows are ready, and that waits for a transaction that writes them. ``parents`` holds
+    the stored nodes that can be the parent of a node in ``calls`` (``TrajectoryNodes.candidates``), read before the
+    lock."""
 
     prepared: list[tuple[NewItem, dict[str, Any], str]]
     values: dict[str, dict[str, Any]]
     calls: dict[str, NewNode]
     generation: tuple[str, str] | None
+    parents: dict[tuple[str, str], list[ParentCandidate]] = field(default_factory=dict)
     done: Event = field(default_factory=Event)
     lead: bool = False
     outcome: tuple[StoredItem, ...] | Exception | None = None
@@ -694,7 +801,7 @@ class SQLDataStore(DataStore):
 
     def __init__(
         self,
-        tables: tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table],
+        tables: tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table],
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directories: SegmentStore | None = None,
@@ -712,6 +819,8 @@ class SQLDataStore(DataStore):
             self.holds_table,
             self.item_sets_table,
             self.deleted_table,
+            self.call_totals_table,
+            self.call_total_fill_table,
         ) = tables
         self.task_files = task_files
         self.segments = segments
@@ -739,11 +848,14 @@ class SQLDataStore(DataStore):
 
     @abstractmethod
     @contextmanager
-    def transaction(self, *, read_only: bool = False) -> Iterator[Connection]:
+    def transaction(
+        self, *, read_only: bool = False, segment_access: Literal["read", "reclaim"] | None = None
+    ) -> Iterator[Connection]:
         """One transaction: commit when the block ends, roll back when it raises.
 
         A ``read_only`` transaction reads one snapshot in all its statements, so a concurrent ``delete`` cannot
-        remove a row between two of them."""
+        remove a row between two of them. A segment read protects its selected files through that snapshot.
+        Reclamation excludes those readers and rechecks the catalog before deleting a file."""
 
     @abstractmethod
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
@@ -754,12 +866,16 @@ class SQLDataStore(DataStore):
         and the caller compares digests after the insert.
         """
 
-    def lock_scenarios(self, connection: Connection, owner: str, scenarios: Iterable[str]) -> None:
+    def lock_scenarios(
+        self, connection: Connection, owner: str, scenarios: Iterable[str], *, shared: Iterable[str] = ()
+    ) -> None:
         """Serialize the writes that name each of ``scenarios`` of ``owner``, until the transaction ends. Take the locks
         in sorted order, so that writers do not deadlock.
 
-        Sequence order is then commit order, so a reader that pages with ``after`` misses no item. The default
-        does nothing, for a store whose transactions already run one at a time.
+        Sequence order is then commit order, so a reader that pages with ``after`` misses no item. ``shared`` names
+        the scenarios that this write locks shared (``shared_scenarios``): such writes do not wait for each other,
+        and each waits for the writes that lock that scenario alone. The default does nothing, for a store whose
+        transactions already run one at a time.
         """
 
     @abstractmethod
@@ -890,6 +1006,27 @@ class SQLDataStore(DataStore):
         """The trajectory nodes of the record items of ``owner``."""
         return TrajectoryNodes(ScopedTable(self.nodes_table, {"owner": owner}), self.partition(owner))
 
+    def check_segments(self, connection: Connection, owner: str, segment_ids: Iterable[str]) -> None:
+        """Keep each staged file available until its publication commits.
+
+        Cleanup can unlink a file and then lose its database transaction. Its catalog entry survives that rollback.
+        Check one byte of each file while holding the row locks that exclude cleanup.
+        """
+        segment = self.segment_table
+        for batch in batches(sorted(set(segment_ids))):
+            held = connection.scalars(
+                select(segment.c.segment_id)
+                .where(segment.c.owner == owner, segment.c.segment_id.in_(batch))
+                .order_by(segment.c.segment_id)
+                .with_for_update(read=True)
+            )
+            missing = set(batch).difference(held)
+            if missing:
+                raise SegmentNotFoundError(f"segment {min(missing)!r} of {owner!r} was reclaimed before publication")
+            if self.segments is None:
+                raise ReefError("a segment pointer needs a segment store")
+            self.segments.read(owner, [SegmentLine(segment_id, 0, 1) for segment_id in batch])
+
     def write_segment(self, partition: SegmentPartition, lines: Sequence[str]) -> tuple[SegmentLine, ...]:
         """Write ``lines`` as a new segment of ``partition``, and return the place of each line.
 
@@ -904,7 +1041,16 @@ class SQLDataStore(DataStore):
                     owner=partition.partition, segment_id=segment_id, created_at=time.time(), byte_count=len(data)
                 )
             )
-        partition.store.write(partition.partition, segment_id, data)
+        with self.transaction() as connection:
+            segment = self.segment_table
+            staged = connection.scalar(
+                select(segment.c.segment_id)
+                .where(segment.c.owner == partition.partition, segment.c.segment_id == segment_id)
+                .with_for_update(read=True)
+            )
+            if staged is None:
+                raise SegmentNotFoundError(f"segment {segment_id!r} was reclaimed before its write")
+            partition.store.write(partition.partition, segment_id, data)
         return places
 
     def stored_items(
@@ -1061,13 +1207,15 @@ class SQLDataStore(DataStore):
             self.lock_scenarios(connection, owner, [HOLDS_LOCK])
             holds = self.holds_of(connection, owner, sets)
         holding = {scenario for held in holds.values() for scenario, _ in held}
-        self.lock_scenarios(connection, owner, scenarios_of(values) | holding)
+        shared = shared_scenarios(values) - holding
+        self.lock_scenarios(connection, owner, (scenarios_of(values) | holding) - shared, shared=shared)
         return holds
 
-    def create(self, owner: str, items: Sequence[NewItem], *, generation: str | None = None) -> tuple[StoredItem, ...]:
+    def prepare_create(self, owner: str, items: Sequence[NewItem], generation: str | None) -> PendingCreate:
+        """Validate a create and prepare its rows and segments before taking the transaction's write locks."""
         prepared = prepared_items(owner, items, self.task_files)
         if not prepared:
-            return ()
+            return PendingCreate(prepared, {}, {}, None)
         origin = generation_origin(prepared, generation)
         item_ids = [entry[0].item_id for entry in prepared]
         places: dict[str, SegmentLine] = {}
@@ -1125,8 +1273,20 @@ class SQLDataStore(DataStore):
                 "segment_offset": None if place is None else place.offset,
                 "segment_length": None if place is None else place.length,
             }
-        pending = PendingCreate(prepared, values, calls, None if origin is None else (origin, str(generation)))
-        group = (owner, frozenset(scenarios_of(metadata for _, metadata, _ in prepared)))
+        parents: dict[tuple[str, str], list[ParentCandidate]] = {}
+        if calls:
+            # The parents are read here, so the transaction that holds the lock does not wait for these reads.
+            with self.transaction(read_only=True) as connection:
+                parents = self.trajectory_nodes(owner).candidates(connection, list(calls.values()))
+        return PendingCreate(
+            prepared, values, calls, None if origin is None else (origin, str(generation)), parents=parents
+        )
+
+    def create(self, owner: str, items: Sequence[NewItem], *, generation: str | None = None) -> tuple[StoredItem, ...]:
+        pending = self.prepare_create(owner, items, generation)
+        if not pending.prepared:
+            return ()
+        group = (owner, frozenset(scenarios_of(metadata for _, metadata, _ in pending.prepared)))
         with self.group_lock:
             pending.lead = group not in self.waiting
             self.waiting.setdefault(group, []).append(pending)
@@ -1139,6 +1299,52 @@ class SQLDataStore(DataStore):
         if pending.outcome is None:
             raise ReefError("the transaction of this create stopped before it wrote the items")
         return pending.outcome
+
+    def replace_trajectories(self, owner: str, items: Iterable[NewItem], previous_ids: Sequence[str]) -> None:
+        """Prepare each trajectory without locking readers or retaining the other documents. Write the prepared
+        rows and remove the previous items in one transaction. Segment files from an interrupted preparation are
+        reclaimed by the store's ordinary unused-segment cleanup."""
+        check_owner(owner)
+        old = {check_item_id(item_id) for item_id in previous_ids}
+        seen: set[str] = set()
+
+        def input_sizes() -> Iterator[tuple[NewItem, int]]:
+            for item in items:
+                if item.metadata.get("kind") != "trajectory" or not isinstance(item.content, Mapping):
+                    raise ValueError("a replacement must contain only trajectories")
+                if item.item_id in old or item.item_id in seen:
+                    raise ValueError("the new trajectory IDs must be unique and disjoint from the previous IDs")
+                seen.add(item.item_id)
+                yield item, len(canonical_json(item.content).encode("utf-8"))
+
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as staged:
+            for batch in trajectory_batches(input_sizes()):
+                pending = self.prepare_create(owner, batch, None)
+                for row in pending.values.values():
+                    staged.write(canonical_json(row) + "\n")
+            staged.seek(0)
+            with self.transaction() as connection:
+                for lines in trajectory_batches((line, len(line.encode("utf-8"))) for line in staged):
+                    prepared = []
+                    values = {}
+                    for line in lines:
+                        row = json.loads(line)
+                        item_id = row["item_id"]
+                        metadata = json.loads(row["metadata_json"])
+                        # The prepared row owns the inline content or the immutable segment reference.
+                        prepared.append((NewItem(item_id, {}, metadata), metadata, row["digest"]))
+                        values[item_id] = row
+                    pending = PendingCreate(prepared, values, {}, None)
+                    self.write_creates(owner, [pending], nullcontext(connection))
+                for item_id in sorted(old):
+                    kind = connection.scalar(
+                        select(self.items_table.c.kind).where(
+                            self.items_table.c.owner == owner, self.items_table.c.item_id == item_id
+                        )
+                    )
+                    if kind is not None and kind != "trajectory":
+                        raise ValueError("the previous revision contains a non-trajectory item")
+                    self.delete_item(owner, item_id, nullcontext(connection))
 
     def commit_group(self, group: tuple[str, frozenset[str]]) -> None:
         """Write the first waiting creates of ``group``, up to ``GROUP_COMMIT_ITEMS`` items, in one transaction, and
@@ -1180,9 +1386,15 @@ class SQLDataStore(DataStore):
 
         An ID in two creates gets the row of the first; another digest in the later one is an ``ItemConflictError``.
         """
+        return self.write_creates(owner, batch, self.transaction())
+
+    def write_creates(
+        self, owner: str, batch: Sequence[PendingCreate], transaction: AbstractContextManager[Connection]
+    ) -> list[tuple[StoredItem, ...]]:
         prepared = [entry for pending in batch for entry in pending.prepared]
         values: dict[str, dict[str, Any]] = {}
         calls: dict[str, NewNode] = {}
+        parents: dict[tuple[str, str], dict[int, ParentCandidate]] = {}
         first: dict[str, PendingCreate] = {}
         for pending in batch:
             for item_id, value in pending.values.items():
@@ -1190,7 +1402,9 @@ class SQLDataStore(DataStore):
                 first.setdefault(item_id, pending)
             for item_id, call in pending.calls.items():
                 calls.setdefault(item_id, call)
-        with self.transaction() as connection:
+            for key, found in pending.parents.items():
+                parents.setdefault(key, {}).update((candidate.sequence, candidate) for candidate in found)
+        with transaction as connection:
             holds = self.lock_uses(connection, owner, [metadata for _, metadata, _ in prepared])
             # The archive ends a generation under the same lock, so no write of an ended generation commits.
             checked = {pending.generation for pending in batch if pending.generation is not None}
@@ -1198,11 +1412,13 @@ class SQLDataStore(DataStore):
             for origin, generation in checked:
                 if current[origin] != generation:
                     raise ScenarioArchivedError(f"generation {generation!r} of {origin!r} is no longer current")
+            self.check_segments(connection, owner, (row["segment_id"] for row in values.values() if row["segment_id"]))
             sequences = self.write_new_items(connection, list(values.values()))
             metadata_of = {entry[0].item_id: entry[1] for entry in reversed(prepared)}
             inserted = {item_id: (sequence, metadata_of[item_id]) for item_id, sequence in sequences.items()}
             self.write_uses(connection, owner, inserted, holds)
             self.insert_sets(connection, owner, inserted)
+            self.add_call_totals(connection, owner, [metadata for _, metadata in inserted.values()])
             self.trajectory_nodes(owner).append_many(
                 connection,
                 [
@@ -1210,6 +1426,7 @@ class SQLDataStore(DataStore):
                     for item_id, sequence in sorted(sequences.items(), key=lambda pair: pair[1])
                     if item_id in calls
                 ],
+                {key: list(found.values()) for key, found in parents.items()},
             )
             # An ID that was stored before, or that a concurrent create stored first, keeps its row; another digest
             # there is a conflict, and the rollback removes the rows that this call inserted. A row of this call has
@@ -1253,7 +1470,7 @@ class SQLDataStore(DataStore):
     def read_many(self, owner: str, item_ids: Sequence[str], *, content: bool = True) -> tuple[StoredItem, ...]:
         check_owner(owner)
         unique_ids = list(dict.fromkeys(item_ids))
-        with self.transaction(read_only=True) as connection:
+        with self.transaction(read_only=True, segment_access="read" if content else None) as connection:
             # One query for the rows, and one segment read for the content of all of them.
             rows = self.rows(connection, owner, unique_ids)
             found = [rows[item_id] for item_id in unique_ids if item_id in rows]
@@ -1321,10 +1538,17 @@ class SQLDataStore(DataStore):
             statement = statement.where(self.has_id_prefix(id_prefix))
         # A page before a sequence reads backward from it, newest first. ``sequence`` is the column of the item
         # sequence that ``filtered`` reads in order: the use's for a scenario, else the item's.
-        order = sequence if before is None else sequence.desc()
+        # A read of an ID prefix alone, such as the calls of one rollout, sorts the rows of the prefix's index range:
+        # ordered by ``sequence`` itself, PostgreSQL can walk the primary key for a prefix whose row count it
+        # overestimates, and read every row of the table.
+        prefix_only = id_prefix is not None and all(
+            value is None for value in (kind, scenario, origin, request_type, group, benchmark, trajectory_set)
+        )
+        ordered = sequence + 0 if prefix_only else sequence
+        order = ordered if before is None else ordered.desc()
         if before is not None:
             statement = statement.where(sequence < before)
-        with self.transaction(read_only=True) as connection:
+        with self.transaction(read_only=True, segment_access="read" if content else None) as connection:
             found = connection.execute(statement.order_by(order).limit(limit)).mappings().all()
             return self.stored_items(connection, owner, found, content=content)
 
@@ -1476,6 +1700,9 @@ class SQLDataStore(DataStore):
     ) -> tuple[ItemUse, ...]:
         check_query(owner, None, scenario, after, limit)
         items, uses = self.items_table, self.uses_table
+        # The join reads each item by ``item_sequence``, the primary key of ``data_item``, as ``filtered`` does.
+        # A join on (``owner``, ``item_id``) made the database read every use of the scenario, of any kind, and
+        # discard the uses of the other kinds after the join.
         statement = (
             select(
                 items,
@@ -1483,16 +1710,20 @@ class SQLDataStore(DataStore):
                 uses.c.split.label("use_split"),
                 uses.c.held_set.label("use_held_set"),
             )
-            .join(uses, (uses.c.owner == items.c.owner) & (uses.c.item_id == items.c.item_id))
+            .select_from(uses.join(items, items.c.sequence == uses.c.item_sequence))
             .where(
-                uses.c.owner == owner, uses.c.scenario == scenario, uses.c.sequence > after, items.c.kind.in_(kinds)
+                items.c.owner == owner,
+                uses.c.owner == owner,
+                uses.c.scenario == scenario,
+                uses.c.sequence > after,
+                items.c.kind.in_(kinds),
             )
             .order_by(uses.c.sequence)
             .limit(limit)
         )
         if excluding_origin is not None:
             statement = statement.where(~uses.c.item_id.startswith(f"{excluding_origin}/", autoescape=True))
-        with self.transaction(read_only=True) as connection:
+        with self.transaction(read_only=True, segment_access="read" if content else None) as connection:
             found = connection.execute(statement).mappings().all()
             stored = self.stored_items(connection, owner, found, content=content)
         return tuple(
@@ -1842,6 +2073,166 @@ class SQLDataStore(DataStore):
             *(int(row[name]) for name in ("record_count", "body_bytes", "first_sequence", "last_sequence"))
         )
 
+    def start_call_total_fill(self, connection: Connection) -> None:
+        """Give ``data_evaluation_call_total_fill`` its row when it has none: the store keeps the call totals from now
+        on, and ``fill_call_totals`` counts the calls up to the largest sequence that the database holds now. A new
+        database holds none, so its row is complete at once. The caller holds the lock of the stores that open the
+        database together."""
+        fill = self.call_total_fill_table
+        if connection.execute(select(fill.c.id)).first() is not None:
+            return
+        end = int(connection.execute(select(func.coalesce(func.max(self.items_table.c.sequence), 0))).scalar_one())
+        connection.execute(insert(fill).values(id=1, end_sequence=end, through_sequence=0))
+
+    def call_fill_state(self, connection: Connection, *, lock: bool = False) -> tuple[int, int]:
+        """``(end_sequence, through_sequence)`` of ``data_evaluation_call_total_fill``. With ``lock``, the row stays
+        locked shared until the transaction ends, so that no fill counts a page meanwhile."""
+        fill = self.call_total_fill_table
+        statement = select(fill.c.end_sequence, fill.c.through_sequence)
+        row = connection.execute(statement.with_for_update(read=True) if lock else statement).first()
+        if row is None:
+            raise ReefError("the data store has no state of its call totals")
+        return int(row.end_sequence), int(row.through_sequence)
+
+    def add_call_totals(
+        self, connection: Connection, owner: str, metadata: Iterable[Mapping[str, Any]], *, sign: int = 1
+    ) -> None:
+        """Add the evaluation calls among the items of ``owner`` with ``metadata`` to their rows of
+        ``data_evaluation_call_total`` (``sum_evaluation_calls``), or subtract them with ``sign`` -1. An upsert
+        adds to each row in key order, so that concurrent writes of the calls of one evaluation do not deadlock. A
+        row whose count reaches 0 goes."""
+        summed = sum_evaluation_calls(metadata)
+        rows = sorted(
+            (
+                {
+                    "owner": owner,
+                    "scenario": scenario,
+                    "evaluation_id": evaluation_id,
+                    "task_index": task_index,
+                    "repeat": repeat,
+                    "attempt": attempt,
+                    "caller": caller,
+                    **{name: sign * getattr(found, field) for name, field in CALL_TOTAL_COLUMNS},
+                }
+                for (scenario, evaluation_id, task_index, repeat), rollout in summed.items()
+                for (attempt, caller), found in rollout.items()
+            ),
+            key=lambda row: tuple(row[name] for name in CALL_TOTAL_KEY),
+        )
+        if not rows:
+            return
+        table = self.call_totals_table
+        upsert = (postgresql_insert if connection.dialect.name == "postgresql" else sqlite_insert)(table).values(rows)
+        connection.execute(
+            upsert.on_conflict_do_update(
+                index_elements=list(CALL_TOTAL_KEY),
+                set_={name: table.c[name] + upsert.excluded[name] for name, _ in CALL_TOTAL_COLUMNS},
+            )
+        )
+        if sign < 0:
+            for row in rows:
+                connection.execute(
+                    delete(table).where(
+                        *(table.c[name] == row[name] for name in CALL_TOTAL_KEY), table.c.call_count <= 0
+                    )
+                )
+
+    def fill_call_totals(self, seconds: float) -> bool:
+        """Count the calls that the database kept before the store kept their totals, ``CALL_TOTAL_FILL_SEQUENCES``
+        item sequences at a time, for at most about ``seconds``; return whether all are counted.
+
+        Each page reads its items and adds their calls in one transaction that locks the row of
+        ``data_evaluation_call_total_fill``, so two processes never count one page. A call that a writer of an
+        older Reef kept after ``end_sequence`` is not counted: a reader repairs its rollout
+        (``write_rollout_call_totals``)."""
+        items, fill = self.items_table, self.call_total_fill_table
+        deadline = time.monotonic() + seconds
+        while True:
+            with self.transaction() as connection:
+                row = connection.execute(
+                    select(fill.c.end_sequence, fill.c.through_sequence).with_for_update()
+                ).first()
+                if row is None or row.through_sequence >= row.end_sequence:
+                    return True
+                upper = min(int(row.through_sequence) + CALL_TOTAL_FILL_SEQUENCES, int(row.end_sequence))
+                found = connection.execute(
+                    select(items.c.owner, items.c.metadata_json).where(
+                        items.c.sequence > row.through_sequence, items.c.sequence <= upper, items.c.kind == "record"
+                    )
+                ).all()
+                by_owner: dict[str, list[dict[str, Any]]] = {}
+                for owner, text in found:
+                    # Only an evaluation call has this key, so the other records need no parse.
+                    if '"evaluation_id"' in text:
+                        by_owner.setdefault(owner, []).append(json.loads(text))
+                for owner, metadata in by_owner.items():
+                    self.add_call_totals(connection, owner, metadata)
+                connection.execute(update(fill).values(through_sequence=upper))
+            if upper >= row.end_sequence:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+
+    def rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollouts: Sequence[tuple[int, int]] | None
+    ) -> dict[tuple[int, int], RolloutCallTotals] | None:
+        check_owner(owner)
+        table = self.call_totals_table
+        statement = select(table).where(
+            table.c.owner == owner, table.c.scenario == scenario, table.c.evaluation_id == evaluation_id
+        )
+        wanted = None if rollouts is None else set(rollouts)
+        if wanted is not None:
+            statement = statement.where(table.c.task_index.in_(sorted({task_index for task_index, _ in wanted})))
+        with self.transaction(read_only=True) as connection:
+            end, through = self.call_fill_state(connection)
+            if through < end:
+                return None
+            rows = connection.execute(statement).mappings().all()
+        found: dict[tuple[int, int], RolloutCallTotals] = {}
+        for row in rows:
+            rollout = (int(row["task_index"]), int(row["repeat"]))
+            if wanted is None or rollout in wanted:
+                found.setdefault(rollout, {})[(int(row["attempt"]), row["caller"])] = EvaluationCallTotals(
+                    *(int(row[name]) for name, _ in CALL_TOTAL_COLUMNS)
+                )
+        return found
+
+    def write_rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollout: tuple[int, int], totals: RolloutCallTotals
+    ) -> None:
+        check_owner(owner)
+        table = self.call_totals_table
+        task_index, repeat = rollout
+        with self.transaction() as connection:
+            end, through = self.call_fill_state(connection, lock=True)
+            if through < end:
+                return
+            connection.execute(
+                delete(table).where(
+                    table.c.owner == owner,
+                    table.c.scenario == scenario,
+                    table.c.evaluation_id == evaluation_id,
+                    table.c.task_index == task_index,
+                    table.c.repeat == repeat,
+                )
+            )
+            rows = [
+                {
+                    "owner": owner,
+                    "scenario": scenario,
+                    "evaluation_id": evaluation_id,
+                    "task_index": task_index,
+                    "repeat": repeat,
+                    "attempt": attempt,
+                    "caller": caller,
+                    **{name: getattr(found, field) for name, field in CALL_TOTAL_COLUMNS},
+                }
+                for (attempt, caller), found in sorted(totals.items())
+            ]
+            if rows:
+                connection.execute(insert(table), rows)
+
     def current_generation(self, connection: Connection, owner: str, scenario: str) -> str | None:
         """The current generation of ``scenario`` of ``owner``, or None when it has none."""
         generations = self.generations_table
@@ -1959,6 +2350,8 @@ class SQLDataStore(DataStore):
             stored = StoredItem(row["sequence"], owner, item_id, json.loads(row["metadata_json"]), row["digest"])
             if digest == stored.digest:
                 return stored
+            if place is not None:
+                self.check_segments(connection, owner, [place.segment_id])
             items = self.items_table
             connection.execute(
                 update(items)
@@ -1997,9 +2390,12 @@ class SQLDataStore(DataStore):
             connection.execute(insert(uses), begun)
 
     def delete(self, owner: str, item_id: str) -> bool:
+        return self.delete_item(owner, item_id, self.transaction())
+
+    def delete_item(self, owner: str, item_id: str, transaction: AbstractContextManager[Connection]) -> bool:
         check_owner(owner)
         items, deleted = self.items_table, self.deleted_table
-        with self.transaction() as connection:
+        with transaction as connection:
             row = self.rows(connection, owner, [item_id]).get(item_id)
             if row is None:
                 return False
@@ -2025,7 +2421,15 @@ class SQLDataStore(DataStore):
                 )
             )
             connection.execute(delete(items).where(items.c.owner == owner, items.c.item_id == item_id))
+            if row["kind"] == "record" and self.counts_call(connection, int(row["sequence"])):
+                self.add_call_totals(connection, owner, [json.loads(row["metadata_json"])], sign=-1)
         return True
+
+    def counts_call(self, connection: Connection, sequence: int) -> bool:
+        """Whether ``data_evaluation_call_total`` counts the call with ``sequence``: it is above ``end_sequence``, or
+        ``fill_call_totals`` counted it. The fill row stays locked shared, so that no fill counts it meanwhile."""
+        end, through = self.call_fill_state(connection, lock=True)
+        return sequence <= through or sequence > end
 
     def deleted_rows(self, connection: Connection, owner: str, item_ids: Sequence[str]) -> dict[str, RowMapping]:
         """The rows of ``data_deleted_item`` of ``item_ids`` by item ID."""
@@ -2105,6 +2509,12 @@ class SQLDataStore(DataStore):
             restored = {item_id: (int(rows[item_id]["sequence"]), metadata[item_id]) for item_id in wanted}
             self.write_uses(connection, owner, restored, holds)
             self.insert_sets(connection, owner, restored)
+            counted = [
+                value
+                for sequence, value in restored.values()
+                if value["kind"] == "record" and self.counts_call(connection, sequence)
+            ]
+            self.add_call_totals(connection, owner, counted)
         return tuple(deleted_item(rows[item_id]).item for item_id in wanted)
 
     def purge(self, owner: str, item_id: str) -> bool:
@@ -2168,57 +2578,61 @@ class SQLDataStore(DataStore):
             is_items = table is self.items_table
             key = table.c.sequence if is_items else table.c.node_sequence
             texts = (
-                (table.c.content_json,) if is_items else (table.c.entries_json, table.c.shape_json, table.c.call_json)
+                (table.c.content_json, table.c.digest)
+                if is_items
+                else (table.c.entries_json, table.c.shape_json, table.c.call_json)
             )
             condition = and_(table.c.owner == owner, waiting)
             while True:
-                rows: list[RowMapping] = []
+                rows: list[dict[str, object]] = []
+                lines: list[str] = []
                 total = 0
                 with self.transaction() as connection:
                     if (connection.scalar(select(func.sum(size)).where(condition)) or 0) < PACK_BYTES:
                         break
+                    # The query selects all the waiting content of the owner, which can fill many segments. The
+                    # rows come ``PACK_READ_ROWS`` at a time, so the process holds the content of one segment only.
                     result = connection.execute(
-                        select(key.label("key"), size.label("size"), *texts).where(condition).order_by(key)
+                        select(key.label("key"), size.label("size"), *texts).where(condition).order_by(key),
+                        execution_options={"yield_per": PACK_READ_ROWS},
                     ).mappings()
                     for row in result:
-                        rows.append(row)
+                        parameters = {"row_key": row["key"]}
+                        rows.append(parameters)
+                        if is_items:
+                            parameters["expected_digest"] = row["digest"]
+                            lines.append(row["content_json"])
+                        else:
+                            lines.append(node_line(row["entries_json"], row["shape_json"], row["call_json"]))
                         total += int(row["size"])
                         if total >= PACK_BYTES:
                             break
                     result.close()
-                lines = [
-                    (
-                        row["content_json"]
-                        if is_items
-                        else node_line(row["entries_json"], row["shape_json"], row["call_json"])
-                    )
-                    for row in rows
-                ]
+                if not rows:
+                    break
                 places = self.write_segment(partition, lines)
                 cleared = (
                     {"content_json": None}
                     if is_items
                     else {"entries_json": None, "shape_json": None, "call_json": None}
                 )
-                with self.transaction() as connection:
-                    connection.execute(
-                        update(table)
-                        .where(condition, key == bindparam("row_key"))
-                        .values(
-                            **cleared,
-                            **{name: bindparam(f"new_{name}") for name in SEGMENT_COLUMNS},
-                        ),
-                        [
-                            {
-                                "row_key": row["key"],
-                                "new_segment_id": place.segment_id,
-                                "new_segment_offset": place.offset,
-                                "new_segment_length": place.length,
-                            }
-                            for row, place in zip(rows, places, strict=True)
-                        ],
+                matches = condition & (key == bindparam("row_key"))
+                if is_items:
+                    matches &= table.c.digest == bindparam("expected_digest")
+                for parameters, place in zip(rows, places, strict=True):
+                    parameters.update(
+                        new_segment_id=place.segment_id,
+                        new_segment_offset=place.offset,
+                        new_segment_length=place.length,
                     )
-                moved += len(rows)
+                with self.transaction() as connection:
+                    self.check_segments(connection, owner, [places[0].segment_id])
+                    moved += connection.execute(
+                        update(table)
+                        .where(matches)
+                        .values(**cleared, **{name: bindparam(f"new_{name}") for name in SEGMENT_COLUMNS}),
+                        rows,
+                    ).rowcount
         return moved
 
     def small_segment_items(self) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
@@ -2235,8 +2649,7 @@ class SQLDataStore(DataStore):
         of at least ``PACK_BYTES``, oldest first, while at least ``PACK_BYTES`` of it is there; return the number of
         rows moved. A read of many items then sends fewer requests to the segment store.
 
-        A reader that holds the old place of a line still reads it: ``delete_unused_segments`` keeps the old
-        segment for ``UNUSED_SEGMENT_SECONDS``. The caller holds ``pack_lock(owner)``.
+        A reader keeps its snapshot and its segment lines until the read transaction ends. The caller holds ``pack_lock(owner)``.
         """
         partition = self.partition(owner)
         if partition is None:
@@ -2249,7 +2662,7 @@ class SQLDataStore(DataStore):
         while True:
             rows: list[RowMapping] = []
             total = 0
-            with self.transaction() as connection:
+            with self.transaction(read_only=True, segment_access="read") as connection:
                 waiting = select(func.sum(items.c.segment_length)).select_from(source).where(condition)
                 if (connection.scalar(waiting) or 0) < PACK_BYTES:
                     break
@@ -2265,13 +2678,18 @@ class SQLDataStore(DataStore):
                     if total >= PACK_BYTES:
                         break
                 result.close()
-            lines = [
-                SegmentLine(row["segment_id"], int(row["segment_offset"]), int(row["segment_length"])) for row in rows
-            ]
-            places = self.write_segment(partition, partition.read_text(lines))
+                lines = [
+                    SegmentLine(row["segment_id"], int(row["segment_offset"]), int(row["segment_length"]))
+                    for row in rows
+                ]
+                if not lines:
+                    break
+                text = partition.read_text(lines)
+            places = self.write_segment(partition, text)
             with self.transaction() as connection:
+                self.check_segments(connection, owner, [places[0].segment_id])
                 # A row that another write moved meanwhile keeps its new place.
-                connection.execute(
+                moved += connection.execute(
                     update(items)
                     .where(
                         items.c.owner == owner,
@@ -2289,12 +2707,12 @@ class SQLDataStore(DataStore):
                         }
                         for row, place in zip(rows, places, strict=True)
                     ],
-                )
-            moved += len(rows)
+                ).rowcount
         return moved
 
     def maintain(self) -> None:
         super().maintain()
+        self.fill_call_totals(CALL_TOTAL_FILL_SECONDS)
         if self.segments is None:
             return
         owners: set[str] = set()
@@ -2331,26 +2749,29 @@ class SQLDataStore(DataStore):
         """Delete each segment older than ``UNUSED_SEGMENT_SECONDS`` that no item, deleted item or node uses; return
         the count.
 
-        New rows only use new segments, so a segment that is old and unused stays unused. A restore moves a row
-        with its segment line, so a segment that a deleted item uses stays used until the purge.
+        Recheck references after acquiring the cleanup lock. Active readers finish before the file is removed.
         """
         if self.segments is None:
             return 0
         segment, items, nodes, deleted = self.segment_table, self.items_table, self.nodes_table, self.deleted_table
-        with self.transaction() as connection:
-            unused = connection.execute(
-                select(segment.c.owner, segment.c.segment_id).where(
-                    segment.c.created_at < time.time() - UNUSED_SEGMENT_SECONDS,
-                    ~exists().where(items.c.owner == segment.c.owner, items.c.segment_id == segment.c.segment_id),
-                    ~exists().where(deleted.c.owner == segment.c.owner, deleted.c.segment_id == segment.c.segment_id),
-                    ~exists().where(nodes.c.owner == segment.c.owner, nodes.c.segment_id == segment.c.segment_id),
-                )
-            ).all()
+        candidates = select(segment.c.owner, segment.c.segment_id).where(
+            segment.c.created_at < time.time() - UNUSED_SEGMENT_SECONDS,
+            ~exists().where(items.c.owner == segment.c.owner, items.c.segment_id == segment.c.segment_id),
+            ~exists().where(deleted.c.owner == segment.c.owner, deleted.c.segment_id == segment.c.segment_id),
+            ~exists().where(nodes.c.owner == segment.c.owner, nodes.c.segment_id == segment.c.segment_id),
+        )
+        with self.transaction(read_only=True) as connection:
+            unused = connection.execute(candidates).all()
+        removed = 0
         for owner, segment_id in unused:
-            self.segments.delete(owner, segment_id)
-            with self.transaction() as connection:
-                connection.execute(delete(segment).where(segment.c.owner == owner, segment.c.segment_id == segment_id))
-        return len(unused)
+            key = and_(segment.c.owner == owner, segment.c.segment_id == segment_id)
+            with self.transaction(segment_access="reclaim") as connection:
+                if connection.execute(candidates.where(key)).first() is None:
+                    continue
+                self.segments.delete(owner, segment_id)
+                connection.execute(delete(segment).where(key))
+                removed += 1
+        return removed
 
     def task_path(self, item: StoredItem) -> Path:
         if item.kind != "task":
@@ -2429,6 +2850,7 @@ class SQLiteDataStore(SQLDataStore):
             upgrade_schema(
                 self.connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
             )
+            self.start_call_total_fill(self.connection)
 
     @classmethod
     def from_config(
@@ -2447,7 +2869,9 @@ class SQLiteDataStore(SQLDataStore):
         return cls(directory, task_files, segments, job_directory_ttl_seconds=job_directory_ttl_seconds)
 
     @contextmanager
-    def transaction(self, *, read_only: bool = False) -> Iterator[Connection]:
+    def transaction(
+        self, *, read_only: bool = False, segment_access: Literal["read", "reclaim"] | None = None
+    ) -> Iterator[Connection]:
         # The lock and the write lock already run each transaction alone, so a read sees one state.
         with self.lock:
             if self.connection is None:
@@ -2455,7 +2879,10 @@ class SQLiteDataStore(SQLDataStore):
             with self.connection.begin():
                 # Another process can hold the file: take the write lock now, within the busy timeout, so a read
                 # never has to upgrade to a write, which SQLite refuses at once under contention.
-                self.connection.exec_driver_sql("BEGIN IMMEDIATE")
+                begin = (
+                    "BEGIN" if read_only and (self.segments is None or segment_access is None) else "BEGIN IMMEDIATE"
+                )
+                self.connection.exec_driver_sql(begin)
                 yield self.connection
 
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
@@ -2534,6 +2961,7 @@ class PostgresDataStore(SQLDataStore):
             upgrade_schema(
                 connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
             )
+            self.start_call_total_fill(connection)
 
     @classmethod
     def from_config(
@@ -2555,11 +2983,18 @@ class PostgresDataStore(SQLDataStore):
         )
 
     @contextmanager
-    def transaction(self, *, read_only: bool = False) -> Iterator[Connection]:
+    def transaction(
+        self, *, read_only: bool = False, segment_access: Literal["read", "reclaim"] | None = None
+    ) -> Iterator[Connection]:
         if self.engine is None:
             raise ReefError("the data store is closed")
         isolation = "REPEATABLE READ" if read_only else "READ COMMITTED"
         with self.engine.connect().execution_options(isolation_level=isolation) as connection, connection.begin():
+            if self.segments is not None and segment_access is not None:
+                # LOCK precedes the first snapshot. Readers and publishers can overlap. Only reclamation waits.
+                mode = "EXCLUSIVE" if segment_access == "reclaim" else "ROW SHARE"
+                table = connection.dialect.identifier_preparer.format_table(self.segment_table)
+                connection.exec_driver_sql(f"LOCK TABLE {table} IN {mode} MODE")
             yield connection
 
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
@@ -2605,15 +3040,20 @@ class PostgresDataStore(SQLDataStore):
                     connection.execute(select(func.pg_advisory_unlock(key)))
                     connection.commit()
 
-    def lock_scenarios(self, connection: Connection, owner: str, scenarios: Iterable[str]) -> None:
+    def lock_scenarios(
+        self, connection: Connection, owner: str, scenarios: Iterable[str], *, shared: Iterable[str] = ()
+    ) -> None:
         # Identity values are given at insert time, not at commit time. A lock per scenario makes the two orders the
         # same within the scenario, also across deployments that share the schema. A commit makes its rows visible
         # before it releases the lock, so a reader of one scenario misses none. A sequence means nothing across
-        # scenarios, so no reader may keep one cursor over several (RFC #1219).
-        for scenario in sorted(set(scenarios)):
+        # scenarios, so no reader may keep one cursor over several (RFC #1219). The items of a shared write are in
+        # no listing of the scenario, so their order does not matter to such a reader.
+        alone = set(scenarios)
+        for scenario in sorted(alone | set(shared)):
             name = f"reef-data-use:{self.schema}:{owner}:{scenario}"
             key = int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big", signed=True)
-            connection.execute(select(func.pg_advisory_xact_lock(key)))
+            lock = func.pg_advisory_xact_lock(key) if scenario in alone else func.pg_advisory_xact_lock_shared(key)
+            connection.execute(select(lock))
 
     def close(self) -> None:
         if self.engine is not None:

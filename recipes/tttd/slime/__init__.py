@@ -10,14 +10,12 @@ from typing import Any
 
 from recipes.tttd.objective import tttd_advantages
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.loss_families import register_loss_family
 from reef.train.slime_backend.objectives import SlimeObjective
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
 from reef.train.types import JobData
 
 
-@register_loss_family
 class TttdAlgorithm(SlimeAlgorithm):
     loss_family = "tttd"
     loss_type = "custom_loss"

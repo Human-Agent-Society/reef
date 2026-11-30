@@ -1,6 +1,6 @@
 # The recipe the AIME driver boots: run.py loads this file, fills
 # evolution.evaluation.tasks with the pinned validation split, builds the
-# implementation below, and serves it from its own embedded Reef service. The
+# implementation below, and serves it from its own embedded Reef server. The
 # Pi runs the driver runs point at that service, so the problems it solves
 # are recorded traffic and the method reflects on the served tree's own
 # transcripts.
@@ -66,13 +66,10 @@ recipe:
         # the served tree's. The served tree's scores come from the score cache.
         policy: compare
         statistic: mean
-
-pipeline:
-  sample2job:
-    config:
-      # The third report closes the minibatch: set it to minibatch_size. Both
-      # correct and incorrect transcripts contribute to reflection.
-      job_samples: 3
+  jobs:
+    # The third report closes the minibatch: set it to minibatch_size. Both
+    # correct and incorrect transcripts contribute to reflection.
+    job-samples: 3
 
 inference:
   upstream-model: ${REEF_MODEL}
