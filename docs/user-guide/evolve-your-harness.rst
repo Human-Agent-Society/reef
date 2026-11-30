@@ -30,7 +30,7 @@ To check it, read ``GET /reef/harness/artifacts``; a tied or unchanged tree keep
 Learn from live sessions
 ------------------------
 
-A step starts after each scored report (``pipeline.sample2job.config.job_samples`` defaults to 1). For unscored
+A step starts after each scored report (``recipe.jobs.job-samples`` defaults to 1). For unscored
 traffic, set ``pipeline.record2sample.module: reef.samples.traces:InferenceSamples``. For explicit instructions, send a
 `manual training request <../reference/http-api-training.rst#post-reef-train>`__.
 To check it, ``GET /reef/harness/artifacts`` lists a new step after a report.
@@ -49,10 +49,10 @@ To train and evaluate on Harbor task directories:
            imported_tasks: true
            scorer: reef.evaluation.harness:VerifierRewardScorer
            policy: compare
+     jobs: {buffer-size: 4}
    pipeline:
      sample2job:
        module: reef.train.sample2job.traces:TrainTaskJobData
-       config: {buffer_size: 4}
 
 `Upload the task directories <../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__ with the scenario and a
 ``train`` or ``eval`` assignment, evaluation tasks first: the first train task can start a step. Reef runs each train

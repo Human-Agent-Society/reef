@@ -243,6 +243,17 @@ class ServiceSettings:
             public_path=("training", "options"),
         ),
     )
+    objective_options: Mapping[str, Any] = field(
+        default_factory=dict,
+        metadata=config_metadata(
+            (
+                "Options of the recipe's objective, by name. On Slime, each option is the flag "
+                "<loss family>-<name> of the objective's loss family, and Reef also sets loss-type to the "
+                "family's. Other backends take no objective options."
+            ),
+            public_path=("recipe", "objective"),
+        ),
+    )
     #: The OpenAI-compatible provider no-update recipes proxy to (no ``/v1``
     #: suffix), its credential, and the model name to request from it. The
     #: only place the upstream is named: the Reef server forwards to it, and
@@ -644,8 +655,8 @@ class ServiceSettings:
         metadata=config_metadata(
             (
                 "Pipeline stages as a JSON/YAML object: record2sample and sample2job, each with "
-                "config and an optional module, a package.module:ClassName. Without module, the stage"
-                " is the recipe's own class."
+                "an optional module, a package.module:ClassName. Without module, the stage is the recipe's"
+                " own class. A file sets each stage's config in recipe.samples and recipe.jobs."
             ),
             path=("pipeline",),
         ),

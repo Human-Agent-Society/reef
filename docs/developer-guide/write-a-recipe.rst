@@ -73,7 +73,7 @@ A client reports every run with the score of its own check, and the recipe train
 
    @dataclass(frozen=True)
    class PassedRunsSettings(PluginSettings):
-       """The config of ``PassedRuns``, under ``pipeline.record2sample.config``: the lowest score that trains."""
+       """The config of ``PassedRuns``, under ``recipe.samples``: the lowest score that trains."""
 
        min_score: float = config_option(1.0, help="The lowest report score whose run trains; a lower one trains nothing.")
 
@@ -139,15 +139,12 @@ The deployment file of its example, on Tinker:
      model-path: Qwen/Qwen3-8B
    recipe:
      implementation: recipes.minimal.recipe:MinimalRecipe
-   pipeline:
-     record2sample:
-       config:
-         # A run trains when its check scores it 1 or more.
-         min-score: 1.0
-     sample2job:
-       config:
-         # A job starts when four runs that passed wait.
-         job-samples: 4
+     samples:
+       # A run trains when its check scores it 1 or more.
+       min-score: 1.0
+     jobs:
+       # A job starts when four runs that passed wait.
+       job-samples: 4
    training:
      backend: tinker
      options:
@@ -161,10 +158,13 @@ The deployment file of its example, on Tinker:
      agent-record-dir: ${REEF_MINIMAL_STATE_DIR}/agent-record
 
 - ``recipe.implementation`` names the class as ``package.module:ClassName``.
-- ``pipeline.record2sample.config`` holds the settings of the part 2 stage, here ``min-score``.
-- ``pipeline.sample2job.config.job-samples`` is the job size: an automatic job starts when this many samples wait.
+- ``recipe.samples`` holds the settings of the part 2 stage, here ``min-score``.
+- ``recipe.jobs.job-samples`` is the job size: an automatic job starts when this many samples wait.
   A weight recipe has no default. ``buffer-size`` is the most samples that one automatic job takes;
   it defaults to ``job-samples``.
+- ``recipe.objective`` holds the options of the objective, on Slime. The minimal recipe's ``sft`` has none.
+  The ``recipe`` section holds every setting of a recipe:
+  `Recipe configuration <../reference/configuration-recipe.rst>`__ lists its keys.
 - ``training.backend`` selects the backend, such as ``slime`` or ``tinker``, and ``training.options`` holds its options.
   The backend cuts a job's data into optimizer steps (``batch-size`` on Tinker, ``global-batch-size`` on Slime).
   See `Train model weights <../user-guide/evolve-your-model.rst>`__ and `Train with Tinker <../user-guide/tinker.rst>`__.
@@ -220,7 +220,7 @@ checks. ``make_sample`` runs on the samples service's thread, so it makes no net
 A stage that asks a model judge subclasses ``JudgedSamples``, which runs the judge on its own worker.
 
 The stage's settings are a ``PluginSettings`` dataclass of ``config_option`` fields, which ``from_config`` parses.
-A deployment writes them under ``pipeline.record2sample.config``. An unknown key fails the deployment at startup.
+A deployment writes them under ``recipe.samples``. An unknown key fails the deployment at startup.
 
 Part 3: the objective
 ---------------------
@@ -280,7 +280,10 @@ An objective obeys these rules:
 - A job with more than one epoch needs ``supports_multiple_epochs = True``.
 - The training service renders trajectory samples with the model's chat template. Match the
   `serving template arguments <../reference/configuration-inference.rst#chat-template-arguments>`__.
-  On Slime, the ``sft`` family needs ``training.options.loss-type: sft_loss``.
+
+The options of an objective are the flags of its loss family on Slime, such as ``--sdft-divergence``.
+A deployment sets them in ``recipe.objective`` without the prefix, such as ``divergence: forward``.
+Reef also sets the loss family's ``loss-type``.
 
 Test the recipe without a GPU
 -----------------------------
@@ -397,6 +400,7 @@ Each of these parts has a default, and most recipes keep it.
      - A field of the recipe class with ``config_field(default, help=...)``, under ``recipe.config``
 
 A deployment can replace a stage class with ``pipeline.record2sample.module`` or ``pipeline.sample2job.module``.
+The stage's settings stay in ``recipe.samples`` or ``recipe.jobs``.
 The docstring of each base class is its full contract.
 
 Each part runs in one process. A split deployment needs the recipe package in each of them:

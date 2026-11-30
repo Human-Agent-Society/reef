@@ -421,7 +421,8 @@ def _load_deployment(
             raise
     if settings.pipeline_settings is not None or settings.activation_settings is not None:
         raise ValueError(
-            f"recipe {selected!r} is a preset: set its pipeline and activation sections in the preset file"
+            f"recipe {selected!r} is a preset: set its recipe.samples, recipe.jobs, pipeline and activation "
+            "sections in the preset file"
         )
     recipe, runtime = load_named_recipe(selected, env, default_runtime=_upstream_runtime(settings))
     return recipe, LiveObjects(runtime=runtime)

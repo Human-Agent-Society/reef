@@ -367,7 +367,7 @@ def test_build_dispatcher_hands_the_activation_section_to_the_recipe(
 
 @pytest.mark.unit
 def test_build_dispatcher_refuses_an_activation_section_for_a_preset(stub_repository, tmp_path) -> None:
-    with pytest.raises(ValueError, match="set its pipeline and activation sections in the preset file"):
+    with pytest.raises(ValueError, match="pipeline and activation sections in the preset file"):
         build(tmp_path, recipe="recipe", activation_settings={"module": "never"})
 
 
@@ -403,7 +403,7 @@ def test_build_dispatcher_hands_the_pipeline_section_to_the_recipe(stub_reposito
         # A recipe that trains no weights reads the section too, and refuses the same mistake.
         ("reef.recipe.base:Recipe", RecipeConfigError, "must name a class that inherits Record2Sample"),
         # A preset sets its pipeline section in its own file.
-        ("recipe", ValueError, "set its pipeline and activation sections in the preset file"),
+        ("recipe", ValueError, "pipeline and activation sections in the preset file"),
     ],
 )
 def test_build_dispatcher_rejects_a_pipeline_section_it_cannot_use(
@@ -954,8 +954,8 @@ def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, c
     assert args.teacher_model_path == "/models/qwen3-32b"
     assert args.teacher_num_gpus == 2
     flags = native_arguments(config["reef"]["training_backend_options"])
-    assert "--opd-teacher=separate" in flags
-    assert "--opd-top-k=1" in flags
+    objective = config["reef"]["objective_options"]
+    assert (objective["teacher"], objective["top-k"]) == ("separate", "1")
+    assert "teacher-checkpoint" not in objective
     assert "--rollout-temperature=1.0" in flags
     assert "--megatron-lora-rank=128" in flags
-    assert not any(flag.startswith("--opd-teacher-checkpoint") for flag in flags)

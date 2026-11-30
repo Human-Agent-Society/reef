@@ -48,7 +48,7 @@ class ScenarioSettings:
     the artifacts beside it. When it is false, the scenario serves nothing: control withdraws its routes, and no
     artifact answers its inference requests. ``record2sample_config`` maps the name of a component of the scenario
     to a JSON object. Each key of that object replaces the same key of the deployment's
-    ``pipeline.record2sample.config`` for the trainer of that component. An empty mapping changes no trainer.
+    ``recipe.samples`` for the trainer of that component. An empty mapping changes no trainer.
     Construction checks these types, and keeps its own copies of ``record2sample_config``.
 
     Purpose: the scenario registry and the dispatcher write the settings

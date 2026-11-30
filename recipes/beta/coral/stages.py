@@ -112,7 +112,7 @@ class CoralSettings(SampleAssemblySettings):
 
     Values: ``group_size`` is an int of at least two; the other keys are as in ``SampleAssemblySettings``, with
     multi-turn samples on by default. The constructor refuses other values.
-    Purpose: ``CoralSamples.from_config`` parses it from ``pipeline.record2sample.config``.
+    Purpose: ``CoralSamples.from_config`` parses it from ``recipe.samples``.
     """
 
     group_size: int = config_option(
@@ -171,7 +171,7 @@ class CoralJobData(Sample2Job):
     """Complete CORAL sibling groups, one job's data: the siblings of one parent are one relative-reward group.
 
     ``CoralSamples`` decides when a group is complete (``group_size`` in
-    ``pipeline.record2sample.config``); a group is fixed when it is first ready, and later siblings form a new
+    ``recipe.samples``); a group is fixed when it is first ready, and later siblings form a new
     group. Job data takes up to ``buffer_size`` samples and the rest of each group that those touch. Config:
     ``buffer_size`` and ``job_samples``.
     """

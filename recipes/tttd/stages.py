@@ -3,7 +3,7 @@
 ``TTTDSamples`` owns the step grid (``groups_per_step`` x
 ``rollouts_per_group``). ``TTTDJobData`` reads the grid from the sample stage
 that it receives, so the deployment writes it once, in
-``pipeline.record2sample.config``.
+``recipe.samples``.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ class TTTDSettings(SampleAssemblySettings):
 
     Values: ``groups_per_step`` is a positive int; ``rollouts_per_group`` is an int of at least two; the other keys
     are as in ``SampleAssemblySettings``. The constructor refuses other values.
-    Purpose: ``TTTDSamples.from_config`` parses it from ``pipeline.record2sample.config``.
+    Purpose: ``TTTDSamples.from_config`` parses it from ``recipe.samples``.
     """
 
     groups_per_step: int = config_option(8, help="The comparison groups in one step.")

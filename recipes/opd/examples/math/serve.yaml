@@ -35,14 +35,17 @@ inference:
       max_new_tokens: 16384
 recipe:
   implementation: recipes.opd.recipe:OPDRecipe
-pipeline:
-  record2sample:
-    config:
-      max_teacher_tokens: 32768
-  sample2job:
-    config:
-      # The fewest samples of one job: one optimizer step of Slime's global batch.
-      job_samples: ${training.config.global_batch_size}
+  samples:
+    max-teacher-tokens: 32768
+  jobs:
+    # The fewest samples of one job: one optimizer step of Slime's global batch.
+    job-samples: ${training.config.global_batch_size}
+  objective:
+    teacher: separate
+    teacher-update-rate: '0'
+    divergence: reverse
+    top-k: '1'
+    importance-sampling-cap: '0'
 training:
   backend: slime
   ready-timeout: 1800
@@ -112,13 +115,7 @@ training:
     clip-grad: '1.0'
     adam-beta1: '0.9'
     adam-beta2: '0.95'
-    loss-type: custom_loss
     disable-compute-advantages-and-returns: true
-    opd-teacher: separate
-    opd-teacher-update-rate: '0'
-    opd-divergence: reverse
-    opd-top-k: '1'
-    opd-importance-sampling-cap: '0'
     n-samples-per-prompt: '1'
     rollout-temperature: '1.0'
     megatron-lora-rank: 128

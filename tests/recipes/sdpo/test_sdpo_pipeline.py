@@ -277,7 +277,7 @@ def test_sdpo_recipe_trains_samples_from_the_paper_grid() -> None:
     assert (record2sample.max_teacher_prompt_tokens, record2sample.max_teacher_tokens) == (10240, 18432)
     assert sample2job.allow_own_success_as_demonstration is False
     assert sample2job.max_job_samples == 256, "a batch is at most one grid of 32 groups of 8 rollouts"
-    with pytest.raises(RecipeConfigError, match=r"training\.options"):
+    with pytest.raises(RecipeConfigError, match=r"recipe\.objective"):
         recipe_from({"optimization": {"divergence": "forward"}})
 
 

@@ -14,6 +14,7 @@ import yaml
 reef_recipe = pytest.importorskip("reef.recipe.base", reason="requires a reef checkout")
 
 from reef.core.plugins import PluginConfigError
+from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import load_recipe
 from reef.samples.context import PipelineContext
@@ -64,7 +65,8 @@ def test_example_pipeline_section_builds_the_coral_stages():
     from recipes.beta.coral.stages import CoralGrouping, CoralJobData, CoralSamples
 
     deployment = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
-    pipeline = coral_recipe({"pipeline": deployment["pipeline"]}).stages().build(PipelineContext("coral-demo"))
+    stages = stage_config_in_pipeline(deployment)["pipeline"]
+    pipeline = coral_recipe({"pipeline": stages}).stages().build(PipelineContext("coral-demo"))
 
     assert isinstance(pipeline.record2sample, CoralSamples)
     assert isinstance(pipeline.record2sample.grouping, CoralGrouping)

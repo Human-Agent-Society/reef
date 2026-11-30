@@ -12,6 +12,7 @@ from reef.deploy.inference import INFERENCE_COMPONENT_PROCESS
 from reef.deploy.service_config import service_config_from_mapping
 from reef.execution.executor.config import role_executor_settings, select_executor
 from reef.recipe.config import recipe_config_from_file_layout
+from reef.recipe.registry import recipe_class_for
 from reef.train.slime_backend.launch import SlimeDeployment, slime_arguments
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -46,7 +47,10 @@ TRAINING_CONFIGS = (
 def slime_flags(config):
     """The ``--name=value`` arguments the Reef server gives Slime for a resolved example."""
     settings = asdict(service_config_from_mapping(config))
-    runtime = SlimeDeployment().component_config(settings, default_parameters={}, objectives={})
+    recipe = recipe_class_for(settings["recipe"])
+    runtime = SlimeDeployment().component_config(
+        settings, default_parameters=recipe.default_parameters(), objectives=recipe.objectives
+    )
     arguments = slime_arguments(runtime["settings"], loss_family="", environ={})
     return dict(argument.removeprefix("--").split("=", 1) for argument in arguments if "=" in argument)
 
@@ -148,8 +152,8 @@ def test_openclawrl_isolates_external_models_from_reef_training():
         assert "RAY_ADDRESS" not in compose[name].get("environment", {})
     prm = compose["prm"]["command"]
     judging = config["pipeline"]["record2sample"]["config"]
-    assert judging["prm_url"] == f"http://127.0.0.1:{prm[prm.index('--port') + 1]}"
-    assert judging["prm_tokenizer_path"] == prm[prm.index("--model-path") + 1]
+    assert judging["prm-url"] == f"http://127.0.0.1:{prm[prm.index('--port') + 1]}"
+    assert judging["prm-tokenizer-path"] == prm[prm.index("--model-path") + 1]
     assert compose["reef"]["depends_on"] == {"prm": {"condition": "service_healthy"}}
     flags = slime_flags(config)
     training_gpus = int(flags.get("actor-num-nodes", "1")) * int(flags["actor-num-gpus-per-node"])

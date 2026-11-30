@@ -42,14 +42,14 @@ simulated student. Each session's result is in `~/reef-run/lab/trials/gsm8k-sNNN
 
 - The `x-reef-tag-session` request header: the agent sends one value for each conversation, unique in the
   scenario. Without it, the stage matches transcripts; identical histories or compaction can break the match.
-- `pipeline.record2sample.config.prm-url` and `prm-tokenizer-path`: the judge. With an empty `prm-url` the stage
+- `recipe.samples.prm-url` and `prm-tokenizer-path`: the judge. With an empty `prm-url` the stage
   rebuilds sessions and trains nothing.
-- `pipeline.record2sample.config`: the judge's limits and `session-ttl-s`
+- `recipe.samples`: the judge's limits and `session-ttl-s`
   ([`OpenClawRLJudgingSettings`](judging.py)).
-- `pipeline.sample2job.config.job-samples`: set it to Slime's `global-batch-size`.
-- `pipeline.sample2job.config.prm-record-file`: a JSON line of the judged turns for each job.
-- `training.options`: the `--openclawrl-*` flags of [`slime/__init__.py`](slime/__init__.py). Serving and
-  training use one chat template.
+- `recipe.jobs.job-samples`: set it to Slime's `global-batch-size`.
+- `recipe.jobs.prm-record-file`: a JSON line of the judged turns for each job.
+- `recipe.objective`: the options of [`slime/__init__.py`](slime/__init__.py), each the Slime flag
+  `openclawrl-<name>`. Serving and training use one chat template.
 
 A turn trains when the judge scores it +1 or -1 or accepts a hint. The
 [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys.

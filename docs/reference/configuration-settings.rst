@@ -446,11 +446,14 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.implementation`` : string : recipe
        Recipe of the deployment: recipe (records only), a package.module:ClassName, or the name of a YAML preset under REEF_RECIPE_CONFIG_DIR.
 
+   ``recipe.objective`` : object : {}
+       Options of the recipe's objective, by name. On Slime, each option is the flag <loss family>-<name> of the objective's loss family, and Reef also sets loss-type to the family's. Other backends take no objective options.
+
    ``activation`` : object : unset
        Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated or a package.module:ClassName) and config (review_kinds for always, min_mean_score for evaluated). Omitted is always.
 
    ``pipeline`` : object : unset
-       Pipeline stages as a JSON/YAML object: record2sample and sample2job, each with config and an optional module, a package.module:ClassName. Without module, the stage is the recipe's own class.
+       Pipeline stages as a JSON/YAML object: record2sample and sample2job, each with an optional module, a package.module:ClassName. Without module, the stage is the recipe's own class. A file sets each stage's config in recipe.samples and recipe.jobs.
 
 **recipe.config.** Every recipe has ``training-mode``.
 

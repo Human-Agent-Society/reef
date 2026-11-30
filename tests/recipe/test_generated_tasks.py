@@ -737,7 +737,7 @@ def test_replayed_sessions_of_a_complete_generation_are_not_used_again_and_do_no
     ("config", "message"),
     [
         ({"buffer_size": 0}, "buffer_size must be None or a positive int"),
-        ({"rounds": 1, "description": "x"}, "pipeline.record2sample.config.generator"),
+        ({"rounds": 1, "description": "x"}, "recipe.samples.generator"),
         ({"source_records_per_round": 1}, "needs a source_tag"),
         ({"source_tag": "session"}, "name=value"),
         ({**SOURCES, "min_source_records_per_round": 3}, "from 0 to source_records_per_round"),
@@ -900,7 +900,7 @@ def test_a_pipeline_section_that_names_no_usable_stage_is_refused(pipeline: Mapp
 @pytest.mark.parametrize(
     ("generator", "message"),
     [
-        (f"{SUPPORT_MODULE}:ScriptedGenerator.missing", "cannot import pipeline.record2sample.config.generator"),
+        (f"{SUPPORT_MODULE}:ScriptedGenerator.missing", "cannot import recipe.samples.generator"),
         ("reef.recipe.generated_tasks:GeneratedTaskRecipe", "must name a class that inherits TaskGenerator"),
         ("reef.recipe.generated_tasks:TaskGenerator", "names an abstract class"),
     ],

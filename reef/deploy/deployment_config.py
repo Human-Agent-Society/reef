@@ -21,6 +21,8 @@ from reef.deploy.config_utils import config_value, interpolate_config, interpola
 from reef.execution.executor.config import ExecutorSettings, WorkerResources, executor_settings
 from reef.inference.registry import runtime_factory_for
 from reef.recipe.base import Recipe, WeightTrainingRecipe
+from reef.recipe.config import RECIPE_STAGE_KEYS, stage_config_in_pipeline
+from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import weight_training_selection
 from reef.recipe.registry import recipe_class_for
 
@@ -102,7 +104,10 @@ def _unknown(values: Mapping[str, Any], prefix: str = "") -> list[str]:
 
 def translate_layout(config: Mapping[str, Any]) -> dict[str, Any]:
     """Translate a configuration file's public sections to the resolved deployment layout."""
-    pending = copy.deepcopy(dict(config))
+    try:
+        pending = copy.deepcopy(stage_config_in_pipeline(config))
+    except RecipeConfigError as exc:
+        raise DeployConfigError(str(exc)) from exc
     known_sections = {
         "reef",
         "inference",
@@ -147,6 +152,16 @@ def translate_layout(config: Mapping[str, Any]) -> dict[str, Any]:
             paths = _unknown({section: content}) or [f"{section}.{key}" for key in content]
             raise DeployConfigError(f"unknown config fields: {', '.join(paths)}; {LAYOUT_HINT}")
     return resolved
+
+
+def translate_override_key(key: str) -> str:
+    """The resolved spelling of the command-line override ``key``: ``recipe.samples.<path>`` and
+    ``recipe.jobs.<path>`` name the config of the recipe's stages, under ``pipeline``; another key is unchanged."""
+    for name, stage in RECIPE_STAGE_KEYS.items():
+        prefix = f"recipe.{name}."
+        if key.startswith(prefix):
+            return f"pipeline.{stage}.config.{key.removeprefix(prefix)}"
+    return key
 
 
 def public_name(argument: ConfigArgument) -> str:
@@ -214,6 +229,7 @@ def translate_references(config: dict[str, Any], arguments: tuple[ConfigArgument
         for argument in (*service_config_arguments(), *arguments)
     }
     paths.update({".".join(public): ".".join(internal) for public, internal in RECIPE_SECTION_PATHS.items()})
+    paths.update({f"recipe.{key}": f"pipeline.{stage}.config" for key, stage in RECIPE_STAGE_KEYS.items()})
 
     def convert(value: Any) -> Any:
         if isinstance(value, str):

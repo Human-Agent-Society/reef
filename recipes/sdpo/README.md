@@ -44,17 +44,17 @@ the test split every five steps. `SDPO_STEPS=2 ./run.sh` checks the stack.
 
 ## Configuration
 
-- `pipeline.record2sample.config.groups-per-step` and `rollouts-per-group`: the grid (32 by 8 by default).
+- `recipe.samples.groups-per-step` and `rollouts-per-group`: the grid (32 by 8 by default).
   The harness must send the same grid.
-- `pipeline.record2sample.config.max-teacher-tokens` and `max-teacher-prompt-tokens`: fit them to the trainer's
+- `recipe.samples.max-teacher-tokens` and `max-teacher-prompt-tokens`: fit them to the trainer's
   `seq-length`.
-- `pipeline.sample2job.config.job-samples`: set it, and Slime's `global-batch-size`, to groups times rollouts.
+- `recipe.jobs.job-samples`: set it, and Slime's `global-batch-size`, to groups times rollouts.
   Sample the next grid after the new artifact serves.
-- `pipeline.sample2job.config.success-reward-threshold`: the score of a correct attempt (0.5 by default). The same
-  section chooses the demonstration and the environment feedback ([`SDPODemonstrationSettings`](stages.py)).
-- `training.options`: the `--sdpo-*` flags of the
-  [distillation base](../../reef/train/slime_backend/distill/algorithm.py), and `attention-dropout: 0` and
-  `hidden-dropout: 0`. The recipe refuses an `optimization` section.
+- `recipe.jobs.success-reward-threshold`: the score of a correct attempt (0.5 by default). `recipe.jobs` also
+  chooses the demonstration and the environment feedback ([`SDPODemonstrationSettings`](stages.py)).
+- `recipe.objective`: the options of the
+  [distillation base](../../reef/train/slime_backend/distill/algorithm.py), each the Slime flag `sdpo-<name>`.
+- `training.options`: `attention-dropout: 0` and `hidden-dropout: 0`. The recipe refuses an `optimization` section.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys.
 

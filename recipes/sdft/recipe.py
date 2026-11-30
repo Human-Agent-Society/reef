@@ -26,15 +26,15 @@ class SDFTRecipe(WeightTrainingRecipe):
     a Slime ``--global-batch-size`` of 1 a report trains as soon as it arrives.
 
     The recipe binds the objective, the step schedule, and the report
-    contract. Its stages are ``SDFTSamples`` and ``DistillJobData``; the deployment's ``pipeline`` section gives their config.
-    ``pipeline.record2sample.config`` takes ``max_teacher_tokens`` and
+    contract. Its stages are ``SDFTSamples`` and ``DistillJobData``.
+    ``recipe.samples`` takes ``max_teacher_tokens`` and
     ``context_template``; the training component renders the student and the
     teacher sequences with the model's chat template. A batch holds Slime's
     ``--global-batch-size`` of samples; each sample is its own DP
     unit.
 
-    Objective settings such as the KL direction belong to the training
-    backend; for Slime they are ``--sdft-*`` flags in ``training.options``.
+    The objective's options, such as the KL direction, are the ``--sdft-*``
+    flags of Slime; a deployment sets them in ``recipe.objective``.
     """
 
     name: str = "sdft"
@@ -44,9 +44,7 @@ class SDFTRecipe(WeightTrainingRecipe):
         ),
     }
     refused_sections: ClassVar[Mapping[str, str]] = {
-        "optimization": (
-            "SDFT objective options are backend-owned; configure the Slime implementation with training.options"
-        )
+        "optimization": "set the SDFT objective's options in recipe.objective"
     }
 
     @property
