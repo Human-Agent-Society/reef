@@ -104,6 +104,8 @@ def test_a_work_queue_that_an_earlier_reef_made_gets_the_later_indexes(backend, 
         with database.connection(write=True) as connection:
             for name in added:
                 connection.exec_driver_sql(f"DROP INDEX {prefix}{name}")
+            connection.exec_driver_sql(f"ALTER TABLE {prefix}work_item DROP COLUMN claim_group")
+            connection.exec_driver_sql(f"DROP TABLE {prefix}work_claim_limit")
         assert not added & index_names(database)
     with closing(opened()) as database:
         assert index_names(database) >= added
@@ -1381,3 +1383,79 @@ def test_a_producer_queues_a_final_item_again_and_it_gets_one_more_attempt(open_
     # An item that is not final stays as it is, and an unknown item is None.
     assert queue.retry("jobs", "b", now=11) == rerun
     assert queue.retry("jobs", "missing") is None
+
+
+def test_claim_group_rechecks_capacity_and_skips_saturated_groups(open_coordination):
+    queue = open_coordination().queue
+    kind = "grouped_rollout"
+    first, second = [NewWork("q", name, "s", kind, claim_group="g") for name in ("first", "second")]
+    queue.append(first, now=0)
+    queue.append(second, now=0)
+    assert queue.take("q", "missing-policy", [kind], now=0) is None
+    queue.set_claim_limit("q", "s", "g", revision=1, limit=1)
+    assert queue.take("q", "legacy", ["rollout"], now=0) is None
+    assigned = queue.take("q", "one", [kind], now=0)
+    assert assigned.id == first.id
+    queue.give_back("q", first.id, "one", attempt=1, available_at=10, error="capacity", deferred=True, now=1)
+    sibling = queue.take("q", "two", [kind], now=2)
+    assert sibling.id == second.id
+    queue.start("q", second.id, "two", now=3)
+    other = NewWork("q", "other", "other-scenario", kind, claim_group="g")
+    queue.set_claim_limit("q", "other-scenario", "g", revision=1, limit=1)
+    queue.append(other, now=4)
+    assert queue.take("q", "three", [kind], now=10).id == other.id
+    assert queue.take("q", "blocked", [kind], now=10) is None
+    queue.finish("q", second.id, "two", {}, now=11)
+    claimed = queue.take("q", "four", [kind], now=11)
+    assert (claimed.id, claimed.attempt_count, claimed.deferred_attempt_count) == (first.id, 2, 1)
+
+
+def test_claim_group_limit_revisions_and_replay_preserve_leases(open_coordination):
+    queue = open_coordination().queue
+    items = [NewWork("q", str(i), "s", "grouped", claim_group="g") for i in range(4)]
+    queue.set_claim_limit("q", "s", "g", revision=1, limit=2)
+    for work in items:
+        queue.append(work, now=0)
+    for i in range(2):
+        assert queue.take("q", str(i), ["grouped"], now=0).id == str(i)
+    queue.set_claim_limit("q", "s", "g", revision=2, limit=1)
+    queue.set_claim_limit("q", "s", "g", revision=1, limit=2)
+    queue.set_claim_limit("q", "s", "g", revision=2, limit=1)
+    with pytest.raises(WorkConflictError):
+        queue.set_claim_limit("q", "s", "g", revision=2, limit=3)
+    with pytest.raises(WorkConflictError):
+        queue.append(NewWork("q", "0", "s", "legacy"))
+    with pytest.raises(WorkConflictError):
+        queue.append(NewWork("q", "0", "other", "grouped", claim_group="g"))
+    assert queue.append(items[0]).worker_id == "0"
+    assert queue.take("q", "blocked", ["grouped"], now=1) is None
+    queue.finish("q", "0", "0", {}, now=2)
+    assert queue.take("q", "still-blocked", ["grouped"], now=2) is None
+    queue.cancel("q", "1", "stopped")
+    assert queue.take("q", "next", ["grouped"], now=4).id == "2"
+    queue.set_claim_limit("q", "s", "g", revision=3, limit=None)
+    assert queue.take("q", "unlimited", ["grouped"], now=5).id == "3"
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_concurrent_claims_count_a_group_lease_until_requeued_or_finished(open_coordination, limit):
+    queue = open_coordination(lease_seconds=5).queue
+    queue.set_claim_limit("q", "s", "g", revision=1, limit=limit)
+    for index in range(limit + 1):
+        queue.append(NewWork("q", str(index), "s", "grouped", claim_group="g"), now=0)
+    first = queue.take("q", "placement", ["grouped"], now=0)
+    queue.give_back("q", first.id, "placement", attempt=1, available_at=1, error="capacity", deferred=True, now=0)
+    barrier = threading.Barrier(limit + 1, timeout=5)
+
+    def claim(index):
+        barrier.wait()
+        return queue.take("q", str(index), ["grouped"], now=1)
+
+    with ThreadPoolExecutor(max_workers=limit + 1) as pool:
+        held = {item.id: item for item in pool.map(claim, range(limit + 1)) if item is not None}
+    assert len(held) == limit
+    assert all(item.state == "assigned" for item in held.values())
+    assert (held[first.id].attempt_count, held[first.id].deferred_attempt_count) == (2, 1)
+    assert queue.take("q", "before-recovery", ["grouped"], now=7) is None
+    assert {item.id for item in queue.requeue_expired(now=7)} == held.keys()
+    assert queue.take("q", "after-recovery", ["grouped"], now=7) is not None

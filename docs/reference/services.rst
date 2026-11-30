@@ -533,6 +533,59 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
    ``error`` : string or null
        why a ``"failed"`` score has no value; null for a scored rollout. Missing reads as null.
 
+``evaluation_rollout_grouped`` items
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Run one evaluation rollout after the queue grants a lease within the active limit for that evaluation.
+
+**Payload**
+
+.. container:: config
+
+   ``scenario`` : string
+       the non-empty name of the scenario of the evaluation.
+   ``evaluation_id`` : string
+       the non-empty ID of the evaluation.
+   ``artifact_id`` : string
+       the non-empty ID of the candidate artifact that the rollout evaluates.
+   ``component`` : string
+       the non-empty name of the component of the scenario's artifacts that the candidate is.
+   ``task_index`` : integer
+       the position of the task in the evaluation's task list, from 0.
+   ``task_name`` : string
+       the non-empty name of the task.
+   ``repeat`` : integer
+       the number of this rollout among the rollouts of its task, from 0; 0 in a template item.
+   ``model`` : object
+       the model that inference serves for the candidate (``PolicyModel``): ``name`` (non-empty string) and ``adapter`` (a non-empty string, the location of a LoRA adapter, or null).
+   ``agent`` : object or null
+       the Harbor agent configuration; null when ``tree`` is the harness.
+   ``environment`` : string
+       the non-empty Harbor environment type, such as ``docker`` or ``e2b``.
+   ``selection`` : object
+       the artifact selection that serves the candidate: each component name mapped to an artifact ID (a string).
+   ``tree`` : object or null
+       the harness tree (``TreeHarness``); null when ``agent`` is the harness. Its keys are ``adapter`` and ``api`` (non-empty strings), ``files`` (an object of path to text) and ``env`` (an object of variable name to text, left out when empty; missing reads as ``{}``).
+   ``log_probs`` : boolean
+       whether the model calls ask for log probabilities. Missing reads as false.
+   ``owner`` : string or null
+       on ``e2b``, the non-empty owner that the scenario's record stored when control accepted the evaluation; null when the record stored none, and on every other environment. Missing reads as null.
+   ``requires_prepared_templates`` : boolean
+       whether the rollout runs a trial only from its task's prepared templates; true only on ``e2b``. Missing reads as false.
+   ``task_digest`` : string
+       the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work that pins no task files.
+
+**Result**
+
+.. container:: config
+
+   ``score`` : number or string
+       the rollout's score, a finite number, or ``"failed"`` when the rollout ran and gave no score (``RolloutScore``).
+   ``rewards`` : object or null
+       the rewards of the task's verifier (``verifier_rewards``), reward name to number, at most ``MAX_VERIFIER_REWARDS``; null when the verifier wrote none. A reader checks that it is an object, but not its values: nothing scores with them. Missing reads as null.
+   ``error`` : string or null
+       why a ``"failed"`` score has no value; null for a scored rollout. Missing reads as null.
+
 ``evaluation_task_template`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

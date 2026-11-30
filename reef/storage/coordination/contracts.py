@@ -72,13 +72,14 @@ class WorkKind(Generic[PayloadT, ResultT, ProgressT]):
         *,
         serial_key: str | None = None,
         available_at: float | None = None,
+        claim_group: str | None = None,
     ) -> NewWork:
         """The ``NewWork`` of an item of this kind with ``payload``."""
         if not self.matches(kind):
             raise ValueError(f"{kind!r} is not a kind of {self.kind!r}")
         if not isinstance(payload, self.payload):
             raise TypeError(f"the payload of {self.kind!r} is a {self.payload.__name__}")
-        return NewWork(queue, item_id, scenario, kind, payload.to_json(), serial_key, available_at)
+        return NewWork(queue, item_id, scenario, kind, payload.to_json(), serial_key, available_at, claim_group)
 
     def payload_of(self, item: WorkItem) -> PayloadT:
         """The payload message of ``item``.

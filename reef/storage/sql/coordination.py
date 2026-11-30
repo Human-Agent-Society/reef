@@ -53,7 +53,9 @@ from sqlalchemy import (
     insert,
     literal,
     not_,
+    or_,
     select,
+    tuple_,
     update,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -110,7 +112,7 @@ from reef.storage.sql.setup import enable_wal, postgres_url, prefix_range, valid
 class CoordinationTables:
     """The tables of one coordination database.
 
-    Values: eight ``Table`` objects of one ``MetaData``, defined by ``coordination_tables``.
+    Values: the ``Table`` objects of one ``MetaData``, defined by ``coordination_tables``.
 
     Purpose: a ``CoordinationDatabase`` makes it; the coordination stores query it.
     """
@@ -123,10 +125,13 @@ class CoordinationTables:
     control_lease: Table
     work_item: Table
     work_log: Table
+    claim_limit: Table
 
 
 #: The indexes of ``work_item`` that a database of an earlier Reef can lack (``CoordinationDatabase.create``).
-ADDED_INDEXES = frozenset({"work_item_by_state", "work_item_by_lease", "work_item_by_scenario", "work_item_by_id"})
+ADDED_INDEXES = frozenset(
+    {"work_item_by_state", "work_item_by_lease", "work_item_by_scenario", "work_item_by_id", "work_item_by_held_group"}
+)
 
 
 def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTables:
@@ -179,6 +184,16 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         Column("number", BigInteger, nullable=False),
         Column("expires_at", Float, nullable=False),
     )
+    claim_limit = Table(
+        "work_claim_limit",
+        metadata,
+        Column("queue", Text, nullable=False),
+        Column("scenario", Text, nullable=False),
+        Column("group_id", Text, nullable=False),
+        Column("revision", BigInteger, nullable=False),
+        Column("max_active", BigInteger, nullable=True),
+        PrimaryKeyConstraint("queue", "scenario", "group_id"),
+    )
     work_item = Table(
         "work_item",
         metadata,
@@ -189,6 +204,7 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         Column("payload_json", Text, nullable=False),
         Column("state", String(16), nullable=False),
         Column("serial_key", Text, nullable=True, index=True),
+        Column("claim_group", Text, nullable=True),
         Column("available_at", Float, nullable=False),
         Column("created_at", Float, nullable=False),
         Column("changed_at", Float, nullable=False),
@@ -212,6 +228,15 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         # The items of one scenario of a queue, newest first (``page``), and their counts by state (``counts``).
         Index("work_item_by_scenario", "queue", "scenario", "created_sequence"),
     )
+    held_group = and_(work_item.c.claim_group.is_not(None), work_item.c.worker_id.is_not(None))
+    Index(
+        "work_item_by_held_group",
+        work_item.c.queue,
+        work_item.c.scenario,
+        work_item.c.claim_group,
+        sqlite_where=held_group,
+        postgresql_where=held_group,
+    )
     if not sqlite:
         # The items of an ID prefix are a range of IDs in code point order (``WorkQueue.items``). The primary key has
         # the database's collation, whose order is another one; SQLite's is that order already.
@@ -230,7 +255,15 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         PrimaryKeyConstraint("queue", "item_id", "attempt", "number"),
     )
     return CoordinationTables(
-        sequence, served_model, serving_config, traffic_weights, scheduled_stop, control_lease, work_item, work_log
+        sequence,
+        served_model,
+        serving_config,
+        traffic_weights,
+        scheduled_stop,
+        control_lease,
+        work_item,
+        work_log,
+        claim_limit,
     )
 
 
@@ -293,6 +326,11 @@ class CoordinationDatabase(CoordinationResource):
 
     def create(self, connection: Connection, metadata: MetaData) -> None:
         metadata.create_all(connection)
+        item = self.tables.work_item
+        columns = sqlalchemy.inspect(connection).get_columns(item.name, schema=item.schema)
+        if not any(column["name"] == "claim_group" for column in columns):
+            table = connection.dialect.identifier_preparer.format_table(item)
+            connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN claim_group TEXT")
         # ``create_all`` makes the missing tables only: a work_item table that an earlier Reef made gets the later
         # indexes here.
         for index in self.tables.work_item.indexes:
@@ -984,6 +1022,7 @@ def item_from_row(row: RowMapping) -> WorkItem:
         metadata=json.loads(row["metadata_json"]),
         created_sequence=int(row["created_sequence"]),
         changed_sequence=int(row["changed_sequence"]),
+        claim_group=row["claim_group"],
     )
 
 
@@ -1055,10 +1094,37 @@ class SQLWorkQueue(WorkQueue):
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             existing = self.row(connection, work.queue, work.id)
             if existing is not None:
+                if (existing.claim_group is not None or work.claim_group is not None) and (
+                    existing.claim_group != work.claim_group
+                    or existing.scenario != work.scenario
+                    or existing.kind != work.kind
+                ):
+                    raise WorkConflictError(f"{work.queue}/{work.id} exists with a different claim group or work kind")
                 if canonical_json(dict(existing.payload)) != payload:
                     raise WorkConflictError(f"{work.queue}/{work.id} exists with a different payload")
                 return existing
             return self.append_item(connection, work, counter.next(), moment)
+
+    def set_claim_limit(self, queue: str, scenario: str, group: str, *, revision: int, limit: int | None) -> None:
+        table = self.database.tables.claim_limit
+        key = {
+            "queue": require_text(queue, "queue"),
+            "scenario": require_text(scenario, "scenario"),
+            "group_id": require_text(group, "group"),
+        }
+        if type(revision) is not int or revision < 1:
+            raise ValueError("revision must be a positive integer")
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError("limit must be a positive integer or None")
+        with self.database.write(WORK_SEQUENCE) as (connection, _counter):
+            found = connection.execute(select(table).filter_by(**key)).mappings().one_or_none()
+            values = {"revision": revision, "max_active": limit}
+            if found is None:
+                connection.execute(insert(table).values(**key, **values))
+            elif found["revision"] < revision:
+                connection.execute(update(table).filter_by(**key).values(**values))
+            elif found["revision"] == revision and found["max_active"] != limit:
+                raise WorkConflictError(f"claim group {group!r} has another limit at revision {revision}")
 
     def request(
         self,
@@ -1109,6 +1175,7 @@ class SQLWorkQueue(WorkQueue):
                 payload_json=canonical_json(dict(work.payload)),
                 state="queued",
                 serial_key=work.serial_key,
+                claim_group=work.claim_group,
                 available_at=moment if work.available_at is None else work.available_at,
                 created_at=moment,
                 changed_at=moment,
@@ -1178,6 +1245,35 @@ class SQLWorkQueue(WorkQueue):
                 earlier.c.state.not_in(sorted(FINAL_STATES)),
             )
         )
+        policy = self.database.tables.claim_limit
+        # Assigned and running items have a worker ID until the queue releases their lease.
+        held = item.alias("held")
+        saturated = (
+            select(held.c.scenario, held.c.claim_group)
+            .join(
+                policy,
+                and_(
+                    policy.c.queue == held.c.queue,
+                    policy.c.scenario == held.c.scenario,
+                    policy.c.group_id == held.c.claim_group,
+                ),
+            )
+            .where(
+                held.c.queue == queue,
+                held.c.claim_group.is_not(None),
+                held.c.worker_id.is_not(None),
+                policy.c.max_active.is_not(None),
+            )
+            .group_by(held.c.scenario, held.c.claim_group, policy.c.max_active)
+            .having(func.count() >= policy.c.max_active)
+        )
+        registered = exists(
+            select(policy.c.group_id).where(
+                policy.c.queue == item.c.queue,
+                policy.c.scenario == item.c.scenario,
+                policy.c.group_id == item.c.claim_group,
+            )
+        )
         query = (
             select(item)
             .where(
@@ -1185,6 +1281,10 @@ class SQLWorkQueue(WorkQueue):
                 item.c.state == "queued",
                 item.c.kind.in_(list(kinds)),
                 item.c.available_at <= moment,
+                or_(
+                    item.c.claim_group.is_(None),
+                    and_(tuple_(item.c.scenario, item.c.claim_group).not_in(saturated), registered),
+                ),
                 not_(and_(item.c.serial_key.is_not(None), blocked)),
             )
             .order_by(item.c.created_sequence)

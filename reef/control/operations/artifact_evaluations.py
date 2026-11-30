@@ -70,7 +70,8 @@ from reef.core.values import deep_merge
 from reef.evaluation.activation import EvaluatedActivation
 from reef.evaluation.rollout_worker import (
     EVALUATION_ROLLOUT_KIND,
-    EVALUATION_ROLLOUT_KIND_CONTRACT,
+    GROUPED_ROLLOUT_KIND,
+    ROLLOUT_KINDS,
     EVALUATIONS_QUEUE,
     RETRY_WAIT_METADATA,
     TASK_TEMPLATE_KIND,
@@ -206,7 +207,10 @@ def request_settings(body: object) -> tuple[str, ArtifactEvaluationSettings]:
 
 def rollout_result(item: WorkItem) -> RolloutResult:
     """The result of ``item``, a finished rollout. Raise ``MessageError`` for an item without a valid result."""
-    result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item)
+    contract = ROLLOUT_KINDS.get(item.kind)
+    if contract is None:
+        raise MessageError(f"work item {item.id!r} is not an evaluation rollout")
+    result = contract.result_of(item)
     if result is None:
         raise MessageError(f"rollout {item.id} has no result")
     return result
@@ -467,10 +471,16 @@ def planned_rollout(
     )
 
 
-def rollout_work(rollout: EvaluationRollout) -> NewWork:
+def rollout_work(rollout: EvaluationRollout, *, grouped: bool = False) -> NewWork:
     """The work item of ``rollout`` in the evaluations queue."""
-    return EVALUATION_ROLLOUT_KIND_CONTRACT.new_work(
-        EVALUATIONS_QUEUE, rollout.item_id(), rollout.scenario, EVALUATION_ROLLOUT_KIND, rollout
+    kind = GROUPED_ROLLOUT_KIND if grouped else EVALUATION_ROLLOUT_KIND
+    return ROLLOUT_KINDS[kind].new_work(
+        EVALUATIONS_QUEUE,
+        rollout.item_id(),
+        rollout.scenario,
+        kind,
+        rollout,
+        claim_group=rollout.evaluation_id if grouped else None,
     )
 
 
@@ -636,7 +646,7 @@ def iter_attempt_trajectories(
 ) -> Iterator[dict[str, Any]]:
     """Yield the trajectories described by ``attempt_trajectories``, assembling one conversation at a time."""
     rollout = rollout_of(item)
-    result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
+    result = rollout_result(item) if item.state == "finished" else None
     finished = result is not None
     score = None if result is None else result.score.value
     indexes: dict[int, TrajectoryIndex] = {}
@@ -765,10 +775,10 @@ class EvaluationResults:
         out, so it does not grow with the size of the harness. The ID of such an item gives its task and repeat
         (``item_position``); the item gives no ``EvaluationRollout``."""
         prefix = rollout_item_id(evaluation_id, 0, 0).rsplit(":", 2)[0] + ":"
-        found = self.queue.items(
-            EVALUATIONS_QUEUE, scenario=scenario, kind=EVALUATION_ROLLOUT_KIND, id_prefix=prefix, payload=payload
+        found = self.queue.items(EVALUATIONS_QUEUE, scenario=scenario, id_prefix=prefix, payload=payload)
+        return tuple(
+            sorted((item for item in found if item.kind in ROLLOUT_KINDS), key=lambda item: item_position(item.id)[1:])
         )
-        return tuple(sorted(found, key=lambda item: item_position(item.id)[1:]))
 
     def templates(self, evaluation_id: str, scenario: str, *, payload: bool = True) -> dict[int, WorkItem]:
         """The template items of one evaluation (``template_work``), by task index. Only an evaluation on e2b has
@@ -799,7 +809,7 @@ class EvaluationResults:
             states: dict[str, dict[str, tuple[str, int, bool]]] = {}
             for item in changes:
                 sequence = item.changed_sequence
-                if item.kind not in (EVALUATION_ROLLOUT_KIND, TASK_TEMPLATE_KIND):
+                if item.kind != TASK_TEMPLATE_KIND and item.kind not in ROLLOUT_KINDS:
                     continue
                 if settled.get(item.id) != settled_state(item):
                     # The ID names the evaluation, as the payload does.
@@ -1768,13 +1778,16 @@ class ArtifactEvaluations:
                 evaluations = current.store.evaluations
                 if not isinstance(evaluations, KeyedEvaluationStore):
                     raise NotImplementedError("the scenario store does not support evaluation start IDs")
+                first_work_fields = asdict(first_work)
+                if first_work.claim_group is None:
+                    del first_work_fields["claim_group"]  # Older readers replay this record with NewWork(**fields).
                 stored = evaluations.create(
                     evaluation_id=evaluation_id,
                     owner=QUEUE_OWNER,
                     request=request,
                     created_at=time.time(),
                     state=state,
-                    start=EvaluationStart(*start, json.dumps(asdict(first_work), ensure_ascii=True)),
+                    start=EvaluationStart(*start, json.dumps(first_work_fields, ensure_ascii=True)),
                 )
                 self.queue.append(first_work)
                 evaluations.complete_start(evaluation_id)
@@ -1936,9 +1949,7 @@ class ArtifactEvaluations:
             # The items can come without their payload, so the ID gives the rollout's task and repeat.
             _, task_index, repeat = item_position(item.id)
             waits = rollout_waits(item)
-            result = (
-                EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" and not waits else None
-            )
+            result = rollout_result(item) if item.state == "finished" and not waits else None
             views[task_index, repeat] = {
                 "task": stored.request.task_names[task_index],
                 "task_index": task_index,

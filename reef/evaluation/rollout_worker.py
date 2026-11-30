@@ -38,7 +38,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import replace, dataclass, field
 from pathlib import Path
 from typing import Any, Self, TypeVar, cast
 
@@ -98,6 +98,7 @@ logger = logging.getLogger(__name__)
 EVALUATIONS_QUEUE = "evaluations"
 #: The kind of the item of one rollout.
 EVALUATION_ROLLOUT_KIND = "evaluation_rollout"
+GROUPED_ROLLOUT_KIND = "evaluation_rollout_grouped"
 #: The kind of the item that builds the sandbox templates of one task of an evaluation on e2b.
 TASK_TEMPLATE_KIND = "evaluation_task_template"
 #: The keys of a template item's result when its builder gave prepared images: their JSON list, and the task digest
@@ -574,6 +575,14 @@ EVALUATION_ROLLOUT_KIND_CONTRACT = WorkKind(
     RolloutResult,
     EmptyMessage,
 )
+ROLLOUT_KINDS = {
+    EVALUATION_ROLLOUT_KIND: EVALUATION_ROLLOUT_KIND_CONTRACT,
+    GROUPED_ROLLOUT_KIND: replace(
+        EVALUATION_ROLLOUT_KIND_CONTRACT,
+        kind=GROUPED_ROLLOUT_KIND,
+        summary="Run one evaluation rollout after the queue grants a lease within the active limit for that evaluation.",
+    ),
+}
 #: The template items of the evaluations queue: one for each task of an evaluation on e2b.
 TASK_TEMPLATE_KIND_CONTRACT = WorkKind(
     TASK_TEMPLATE_KIND,
@@ -589,7 +598,7 @@ EVALUATIONS_CONTRACT = QueueContract(
     "The rollouts of the artifact evaluations that control accepted, and on e2b the template builds of their tasks.",
     producers=("control",),
     consumers=("evaluation",),
-    kinds=(EVALUATION_ROLLOUT_KIND_CONTRACT, TASK_TEMPLATE_KIND_CONTRACT),
+    kinds=(*ROLLOUT_KINDS.values(), TASK_TEMPLATE_KIND_CONTRACT),
     metadata={
         RETRY_WAIT_METADATA: "true on a final rollout item that a retry or a resume runs again once "
         "max_concurrent_rollouts lets it, else false or missing; control writes it and reads it.",
@@ -1224,7 +1233,7 @@ class EvaluationRolloutWorker(QueueWorker):
         super().__init__(
             queue,
             EVALUATIONS_QUEUE,
-            [EVALUATION_ROLLOUT_KIND],
+            list(ROLLOUT_KINDS),
             worker_id=worker_id,
             poll_seconds=poll_seconds,
             slots=slots,
@@ -1640,12 +1649,14 @@ __all__ = [
     "EVALUATIONS_QUEUE",
     "EVALUATION_ROLLOUT_KIND",
     "EVALUATION_ROLLOUT_KIND_CONTRACT",
+    "GROUPED_ROLLOUT_KIND",
     "MAX_PENDING_CALLS",
     "MAX_VERIFIER_BYTES",
     "MAX_VERIFIER_CALLS",
     "PREPARED_DIGEST_RESULT",
     "PREPARED_IMAGES_RESULT",
     "RETRY_WAIT_METADATA",
+    "ROLLOUT_KINDS",
     "TASK_TEMPLATE_KIND",
     "TASK_TEMPLATE_KIND_CONTRACT",
     "VERIFIER_CALLS_FILE",

@@ -451,10 +451,15 @@ def test_a_rollout_item_round_trips_and_names_its_place_in_the_evaluation():
 
 
 @pytest.mark.unit
-def test_a_rollout_that_cannot_reach_its_candidate_is_retried_then_fails():
+@pytest.mark.parametrize("grouped", [False, True])
+def test_a_rollout_that_cannot_reach_its_candidate_is_retried_then_fails(grouped):
+    from reef.control.operations.artifact_evaluations import rollout_work
+
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 2})
     value = rollout()
-    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
+    queue.append(rollout_work(value, grouped=grouped))
+    if grouped:
+        queue.set_claim_limit(EVALUATIONS_QUEUE, value.scenario, value.evaluation_id, revision=1, limit=1)
     worker = ServedWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")
 
     assert worker.run_once() is True

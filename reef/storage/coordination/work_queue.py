@@ -61,6 +61,7 @@ class WorkItem:
     - ``scenario`` names the scenario the work belongs to. ``kind`` is a non-empty string that workers filter on.
     - ``payload`` is a JSON object, the input of the work.
     - ``serial_key`` is None or a non-empty string (see the module docstring).
+    - ``claim_group`` optionally names a lease limit shared by items of the same queue and scenario.
     - ``available_at`` and ``created_at`` are finite times in seconds.
     - ``started_at`` is None or a finite time: when a worker first took the item. It is None while
       ``attempt_count`` is 0, and also for an item that a store took before it recorded this time.
@@ -106,6 +107,7 @@ class WorkItem:
     metadata: Mapping[str, JsonValue] = field(default_factory=dict)
     created_sequence: int = 1
     changed_sequence: int = 1
+    claim_group: str | None = None
 
     def __post_init__(self) -> None:
         for value, name in ((self.queue, "queue"), (self.id, "id"), (self.scenario, "scenario"), (self.kind, "kind")):
@@ -116,6 +118,8 @@ class WorkItem:
             raise ValueError(f"a work item's state is one of {WORK_STATES}, not {self.state!r}")
         if self.serial_key is not None:
             require_text(self.serial_key, "serial_key")
+        if self.claim_group is not None:
+            require_text(self.claim_group, "claim_group")
         for time_value, name in ((self.available_at, "available_at"), (self.created_at, "created_at")):
             if not is_finite_time(time_value):
                 raise ValueError(f"{name} is a finite time")
@@ -216,6 +220,7 @@ class NewWork:
     payload: Mapping[str, JsonValue] = field(default_factory=dict)
     serial_key: str | None = None
     available_at: float | None = None
+    claim_group: str | None = None
 
     def __post_init__(self) -> None:
         for value, name in ((self.queue, "queue"), (self.id, "id"), (self.scenario, "scenario"), (self.kind, "kind")):
@@ -224,6 +229,8 @@ class NewWork:
             raise TypeError("a work item's payload is a JSON object")
         if self.serial_key is not None:
             require_text(self.serial_key, "serial_key")
+        if self.claim_group is not None:
+            require_text(self.claim_group, "claim_group")
         if self.available_at is not None and not is_finite_time(self.available_at):
             raise ValueError("available_at is a finite time or None")
 
@@ -272,7 +279,16 @@ class WorkQueue(ABC):
     @abstractmethod
     def append(self, work: NewWork, *, now: float | None = None) -> WorkItem:
         """Add ``work`` as a queued item and return it. When an item with the same queue and ID exists, return it
-        unchanged if its payload equals ``work.payload``, else raise ``WorkConflictError``."""
+        unchanged if its payload equals ``work.payload``, else raise ``WorkConflictError``.
+        Replaying grouped work must also preserve its group, scenario and work kind."""
+
+    def set_claim_limit(self, queue: str, scenario: str, group: str, *, revision: int, limit: int | None) -> None:
+        """Publish the group's active lease limit. Older revisions have no effect. None removes the limit.
+
+        Grouped items wait for the first published revision. A decrease preserves existing leases.
+        Reusing a revision with a different limit raises WorkConflictError.
+        """
+        raise NotImplementedError("this queue does not support claim groups")
 
     @abstractmethod
     def request(
