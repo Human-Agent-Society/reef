@@ -49,7 +49,6 @@ from tenacity import (
     retry_if_not_exception_type,
     stop_after_attempt,
     wait_exponential,
-    wait_random,
 )
 
 from reef.core.errors import InternalError
@@ -68,7 +67,6 @@ from reef.execution.sandbox.agentenv.compose import (
     ComposeHost,
     ComposeSandbox,
     ImageNotFoundError,
-    TransientStartError,
     compose_mode,
     compose_project,
     main_image,
@@ -77,7 +75,10 @@ from reef.execution.sandbox.agentenv.images import (
     ColdSandbox,
     ColdSandboxError,
     PreparedImageHost,
+    SandboxCreateError,
+    create_sandbox,
     is_missing_snapshot,
+    network_body,
     start_prepared_image,
 )
 from reef.execution.sandbox.prepared_images import (
@@ -176,9 +177,8 @@ def dockerfile_with_copy_modes(dockerfile: str, context_dir: Path) -> str:
 #: The part of a session ID that Harbor gives a separate verifier environment of a trial
 #: (``Trial._separate_verifier_session_id`` in Harbor 0.25).
 VERIFIER_SESSION_MARKER = "__verifier__"
-#: The share of an environment's start time limit (``build_timeout_sec``) in which a verifier environment waits for
-#: sandbox capacity. The rest is for its other start steps, so the wait ends before Harbor's limit.
-VERIFIER_CAPACITY_WAIT_SHARE = 0.8
+#: The share of startup time available for placement. Leave the rest for attach and readiness.
+CAPACITY_WAIT_SHARE = 0.8
 #: The first and the longest pause between two create calls of a verifier environment that waits for capacity.
 VERIFIER_CAPACITY_FIRST_PAUSE_SECONDS = 15.0
 VERIFIER_CAPACITY_MAX_PAUSE_SECONDS = 120.0
@@ -230,6 +230,11 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
     image on AgentENV (``start_prepared_image`` of ``reef.execution.sandbox.agentenv.images``), through this class's
     ``PreparedImageHost`` operations. When a later step of its ``start`` fails or is cancelled, the start deletes that
     sandbox.
+
+    When ``creates_on_agentenv`` holds, Reef sends the sandbox's create call to AgentENV itself (``create_sandbox`` of
+    ``reef.execution.sandbox.agentenv.images``), with the E2B SDK's body, and then connects the SDK to the sandbox.
+    The call waits for capacity for ``CAPACITY_WAIT_SHARE`` of the start time limit, and is not sent again after an
+    answer that can leave a sandbox. Else the SDK sends it, as Harbor's class does.
 
     Purpose: Harbor's ``EnvironmentFactory`` makes one for an ``e2b`` trial whose environment config names this class
     as its ``import_path``, and one for each separate verifier environment of the trial, from the same config.
@@ -340,16 +345,16 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
             startup_seconds=min(max(math.ceil(self.task_env_config.build_timeout_sec), 1), 86400),
         )
         if self.prepared_image is not None:
-            sandbox_id = await self.start_compose_sandbox(sandbox, templates)
+            sandbox_id = await sandbox.start(templates)
         elif force_build:
             await self._create_template()
-            sandbox_id = await self.start_compose_sandbox(sandbox, templates)
+            sandbox_id = await sandbox.start(templates)
         else:
             try:
-                sandbox_id = await self.start_compose_sandbox(sandbox, templates)
+                sandbox_id = await sandbox.start(templates)
             except ImageNotFoundError:
                 await self._create_template()
-                sandbox_id = await self.start_compose_sandbox(sandbox, templates)
+                sandbox_id = await sandbox.start(templates)
         try:
             await prepare_guest(templates, sandbox_id)
             self._sandbox: AsyncSandbox | None = await AsyncSandbox.connect(sandbox_id, timeout=self._sandbox_timeout)
@@ -361,17 +366,6 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
             await self._apply_network_policy(self.network_policy)
         await self.ensure_dirs(self._mount_targets(writable_only=True))
         await self._upload_environment_dir_after_start()
-
-    @retry(
-        retry=retry_if_exception_type(TransientStartError),
-        stop=stop_after_attempt(4),
-        wait=wait_exponential(multiplier=2, min=2, max=30) + wait_random(0, 2),
-        reraise=True,
-    )
-    async def start_compose_sandbox(self, sandbox: ComposeSandbox, templates: AgentEnvTemplates) -> str:
-        """``sandbox.start(templates)``, run again after a temporary failure of the AgentENV API, four times at
-        most, with jittered exponential backoff."""
-        return await sandbox.start(templates)
 
     @override
     async def host_exec(self, command: str, timeout_sec: int | None = None) -> ExecResult:
@@ -463,6 +457,14 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
         """Whether ``aenv build`` builds this trial's template: the task builds from a Dockerfile, and
         ``REEF_E2B_DOCKERFILE_BUILD`` is ``aenv``."""
         return self.dockerfile_build == "aenv" and not self.task_env_config.docker_image
+
+    @property
+    def creates_on_agentenv(self) -> bool:
+        """Whether AgentENV's own create call (``create_sandbox``) creates this environment's sandbox: the environment
+        has a prepared image, or ``dockerfile_build`` is ``aenv``. Either needs an AgentENV deployment at
+        ``E2B_API_URL`` (``AgentEnvTemplates.from_environ``), which is the only address that gets the call and its
+        ``Prefer`` header."""
+        return self.prepared_image is not None or self.dockerfile_build == "aenv"
 
     @override
     async def _does_template_exist(self) -> bool:
@@ -564,35 +566,38 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
 
     # Harbor 0.25.0 names this method and the attributes that it reads; an override cannot rename them. The decorator
     # preserves Harbor's retry for transient failures. Bad requests and capacity refusals fail immediately:
-    # verifiers already wait for capacity inside this method, and agent rollouts defer in the queue. A failed cold
-    # start fails immediately too (``ColdSandbox.create`` retries only HTTP 503 in place, and every other answer is
-    # sent once because a sandbox can still start after an unreadable or gateway-timed-out answer).
-    # The create call, in create_from_template, is Harbor's call with one more argument.
-    # When Harbor adds an argument to the call, add it there too: the parity test in
-    # tests/sandbox/test_task_environment.py compares the two calls. A refusal for want of capacity becomes
-    # ``SandboxCapacityError``, so that an evaluation waits for capacity instead of failing, and a bad request becomes
-    # ``SandboxRequestError``.
+    # verifiers already wait for capacity inside this method, and agent rollouts defer in the queue. On AgentENV, an
+    # answer that can leave a sandbox (``SandboxCreateError``) and a failed cold start fail immediately too: each
+    # create call is sent once (``create_sandbox``), because a sandbox can still start after an unreadable,
+    # unstructured or gateway-timed-out answer.
+    # The SDK's create call, in create_from_template, is Harbor's call with one more argument.
+    # When Harbor adds an argument to the call, add it there too, and to AgentENV's body: the parity tests in
+    # tests/sandbox/test_task_environment.py and tests/sandbox/test_agentenv_trial.py compare the calls. A refusal for
+    # want of capacity becomes ``SandboxCapacityError``, so that an evaluation waits for capacity instead of failing,
+    # and a bad request becomes ``SandboxRequestError``.
     @retry(
         retry=retry_if_exception_type(Exception)
-        & retry_if_not_exception_type((SandboxCapacityError, SandboxRequestError, ColdSandboxError)),
+        & retry_if_not_exception_type(
+            (SandboxCapacityError, SandboxRequestError, SandboxCreateError, ColdSandboxError)
+        ),
         stop=stop_after_attempt(2),
         wait=wait_exponential(multiplier=1, min=1, max=10),
         reraise=True,
     )
     @override
     async def _create_sandbox(self) -> None:
-        """Create the sandbox. A separate verifier environment runs after the agent, so it does not give up the
-        agent's work at the first refusal for want of capacity: it calls again, with pauses of 15 s doubling to 2 min,
-        until ``VERIFIER_CAPACITY_WAIT_SHARE`` of its start time limit has passed since ``start``. Then it raises the
-        last ``SandboxCapacityError``. Another environment raises it at once. Any environment raises a
-        ``SandboxRequestError`` at once."""
+        """AgentENV handles placement within a single create request. On hosted E2B, a separate verifier may
+        retry a capacity refusal within its original startup budget."""
+        if self.creates_on_agentenv:
+            await self.create_sandbox_once(self.agentenv_create_deadline())
+            return
         verifier = VERIFIER_SESSION_MARKER in self.session_id
         started_at = time.monotonic() if self.started_at is None else self.started_at
-        wait_ends_at = started_at + VERIFIER_CAPACITY_WAIT_SHARE * self.task_env_config.build_timeout_sec
+        wait_ends_at = started_at + CAPACITY_WAIT_SHARE * self.task_env_config.build_timeout_sec
         pause_seconds = VERIFIER_CAPACITY_FIRST_PAUSE_SECONDS
         while True:
             try:
-                await self.create_sandbox_once()
+                await self.create_sandbox_once(wait_ends_at)
                 return
             except SandboxCapacityError as exc:
                 if not verifier or time.monotonic() + pause_seconds > wait_ends_at:
@@ -601,21 +606,60 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
                 await asyncio.sleep(pause_seconds)
                 pause_seconds = min(2 * pause_seconds, VERIFIER_CAPACITY_MAX_PAUSE_SECONDS)
 
-    async def create_sandbox_once(self) -> None:
+    def agentenv_create_deadline(self) -> float:
+        """Reserve a share of the remaining startup time for attach and readiness after placement."""
+        now = time.monotonic()
+        started = now if self.started_at is None else self.started_at
+        return now + CAPACITY_WAIT_SHARE * max(0.0, started + self.task_env_config.build_timeout_sec - now)
+
+    async def create_sandbox_once(self, create_deadline: float) -> None:
         """Ask the sandbox service for the sandbox once: from the prepared image when the environment has one, by the
         end of the start time limit (``build_timeout_sec``) counted from ``start``, or from now before it
-        (``start_prepared_image``); else from the environment's template (``create_from_template``)."""
+        (``start_prepared_image``); else from the environment's template (``create_from_template``). On AgentENV, each
+        create call waits for capacity and for its answer until ``create_deadline``, a ``time.monotonic()`` time."""
         if self.prepared_image is None:
-            await self.create_from_template(self._template_name)
+            await self.create_from_template(self._template_name, create_deadline)
             return
         started_at = time.monotonic() if self.started_at is None else self.started_at
         deadline = started_at + self.task_env_config.build_timeout_sec
-        await start_prepared_image(self, AgentEnvTemplates.from_environ(os.environ), self.prepared_image, deadline)
+        await start_prepared_image(
+            self, AgentEnvTemplates.from_environ(os.environ), self.prepared_image, deadline, create_deadline
+        )
 
-    async def create_from_template(self, template: str) -> None:
+    async def create_from_template(self, template: str, create_deadline: float) -> None:
         """Create the sandbox from the template ``template`` once. Raise ``SandboxCapacityError`` when the service
         refused it for want of capacity, and ``SandboxRequestError`` with the service's reason when it answered that
-        the request is bad (HTTP 400)."""
+        the request is bad (HTTP 400).
+
+        With ``creates_on_agentenv``, ``create_sandbox`` sends E2B's create call with the body that the SDK sends for
+        the call below, by ``create_deadline``, and the SDK then connects to the new sandbox. That raises what
+        ``create_sandbox`` raises, and ``SandboxCreateError`` when the connect fails, after it deleted the sandbox.
+        Else the SDK sends the call, with its own request timeout, and ``create_deadline`` is not read."""
+        if self.creates_on_agentenv:
+            body: dict[str, object] = {
+                "templateID": template,
+                "timeout": self._sandbox_timeout,
+                # The SDK's lifecycle {"on_timeout": "kill"}: AgentENV deletes the sandbox at its timeout.
+                "autoPause": False,
+                "secure": True,
+                "allow_internet_access": self.network_policy.network_mode != NetworkMode.NO_NETWORK,
+                "metadata": {"environment_name": self.environment_name, "session_id": self.session_id},
+                "envVars": self._startup_env(),
+            }
+            network = self._sandbox_create_network_options()
+            if network is not None:
+                body["network"] = network_body(network)
+            templates = AgentEnvTemplates.from_environ(os.environ)
+            sandbox_id = await create_sandbox(templates, "/sandboxes", body, create_deadline)
+            try:
+                await self.attach_sandbox(sandbox_id)
+            except BaseException as error:
+                # Harbor's stop deletes only a sandbox that the environment holds.
+                await self.discard_sandbox(sandbox_id)
+                if not isinstance(error, Exception):
+                    raise
+                raise SandboxCreateError(f"could not connect to the new sandbox {sandbox_id}: {error}", 201) from error
+            return
         # Keep these optional SDK imports inside sandbox creation.
         import httpx
         from e2b import AsyncSandbox, RateLimitException, SandboxException, ServiceBusyException
@@ -651,16 +695,16 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
 
     @override
     async def start_from_template(self, template_id: str) -> bool:
-        # Keep this optional SDK import inside sandbox creation.
-        from e2b import SandboxException
-
+        # An environment with a prepared image creates on AgentENV (``creates_on_agentenv``).
+        create_deadline = self.agentenv_create_deadline()
         try:
-            await self.create_from_template(template_id)
-        except (SandboxRequestError, SandboxException) as error:
-            # create_from_template keeps the SDK's error of a refused request as the cause of its own.
+            await self.create_from_template(template_id, create_deadline)
+        except (SandboxRequestError, SandboxCreateError) as error:
+            # create_sandbox keeps AgentENV's answer of a bad request as the cause of its error. Only the answer's
+            # status and the ``message`` of its JSON body are read.
             answer = error.__cause__ if isinstance(error, SandboxRequestError) else error
-            if not isinstance(answer, SandboxException) or not is_missing_snapshot(
-                answer.status_code, str(answer), template_id
+            if not isinstance(answer, SandboxCreateError) or not is_missing_snapshot(
+                answer.status, answer.detail, template_id
             ):
                 raise
             return False

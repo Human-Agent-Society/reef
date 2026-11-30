@@ -55,6 +55,10 @@ Harbor reads CPU, memory and time limits from ``task.toml``. `environment_config
 builds a trial's ``environment`` section, and `ExecutorEnvironment <../../reef/execution/sandbox/environment.py>`__
 gives a program executor Harbor's environment interface without an image build.
 
+On AgentENV, launches from a ready template or an image can wait for a worker within the task's startup deadline.
+An invalid or oversized sandbox request returns HTTP 400. Reef can requeue a rollout when capacity is still
+unavailable. If the response is lost, Reef ends the attempt because the sandbox may already be running.
+
 Rules
 -----
 

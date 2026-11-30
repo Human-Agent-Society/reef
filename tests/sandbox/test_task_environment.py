@@ -1153,6 +1153,27 @@ def test_on_agentenv_a_task_with_a_compose_file_runs_its_project_and_the_trial_w
 
 
 @pytest.mark.unit
+def test_compose_forwards_the_placement_deadline_without_restarting_the_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.execution.sandbox.agentenv.compose import ComposeSandbox
+
+    environment = compose_environment(tmp_path, monkeypatch, builds_templates=False)
+    compose_stand_ins(monkeypatch, image_exists=True)
+    starts = 0
+
+    async def no_capacity(*args: object) -> str:
+        nonlocal starts
+        starts += 1
+        raise TransientStartError("HTTP 503: no nodes available")
+
+    monkeypatch.setattr(ComposeSandbox, "start", no_capacity)
+    with pytest.raises(TransientStartError):
+        asyncio.run(environment.start(force_build=False))
+    assert starts == 1
+
+
+@pytest.mark.unit
 def test_a_compose_trial_that_builds_no_template_needs_the_image_of_main(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
