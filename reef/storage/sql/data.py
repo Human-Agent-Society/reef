@@ -16,6 +16,10 @@ ones.
 
 A delete moves the item's row from ``data_item`` into ``data_deleted_item``, and a restore moves it back. A deleted
 item keeps its trajectory node and its segment line until a purge removes its row.
+
+``data_evaluation_call_total`` keeps the call totals of each evaluation rollout (RFC #1770), so that a read of the
+rollouts of an evaluation reads no call. The writes of the calls change it in their transaction. The calls that the
+database kept before the table are added by ``maintain`` (``fill_call_totals``).
 """
 
 from __future__ import annotations
@@ -76,6 +80,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from reef.core.atif_payloads import call_shape, provider_payload
 from reef.core.config import config_metadata, config_option
 from reef.core.errors import ReefError
+from reef.core.evaluation import EvaluationCallTotals
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory_index import ParentCandidate, call_key
@@ -103,6 +108,7 @@ from reef.storage.data.store import (
     ItemUse,
     NewItem,
     RecordLink,
+    RolloutCallTotals,
     ScenarioArchivedError,
     ScenarioHold,
     StoredItem,
@@ -121,6 +127,7 @@ from reef.storage.data.store import (
     record_link_scope,
     replaced_task_digest,
     replaced_trajectory_digest,
+    sum_evaluation_calls,
 )
 from reef.storage.data.task_collections import TaskCollection
 from reef.storage.data.tasks import TaskFileStore
@@ -154,6 +161,19 @@ PRUNE_PAGE_SIZE = 256
 GROUP_COMMIT_ITEMS = 200
 #: The table of the uses of items by scenarios.
 USES_TABLE = "data_item_use"
+#: The item sequences that one transaction of ``fill_call_totals`` reads.
+CALL_TOTAL_FILL_SEQUENCES = 20_000
+#: The seconds that one ``maintain`` gives ``fill_call_totals``; the next call goes on where it stopped.
+CALL_TOTAL_FILL_SECONDS = 240.0
+#: The columns of ``data_evaluation_call_total`` that a call adds to, and the field of ``EvaluationCallTotals`` of each.
+CALL_TOTAL_COLUMNS = (
+    ("call_count", "count"),
+    ("failed_count", "failed"),
+    ("prompt_tokens", "prompt_tokens"),
+    ("completion_tokens", "completion_tokens"),
+)
+#: The key of a row of ``data_evaluation_call_total``.
+CALL_TOTAL_KEY = ("owner", "scenario", "evaluation_id", "task_index", "repeat", "attempt", "caller")
 #: The table of the version of the data tables (``reef.storage.sql.schema_upgrades``).
 VERSION_TABLE = "data_schema_version"
 #: The name of the lock that serializes the writes of the holds of an owner and of the benchmarks of its items. No
@@ -262,10 +282,16 @@ def item_columns() -> list[Column[Any]]:
 
 def data_tables(
     metadata: MetaData, *, sqlite: bool
-) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
+) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
     """Define ``data_item``, ``data_item_use``, ``data_record_node``, ``data_segment``, ``data_job_directory``,
-    ``data_scenario``, ``data_record_loss``, ``data_collection``, ``data_scenario_hold``, ``data_item_set`` and
-    ``data_deleted_item`` in ``metadata``. ``data_deleted_item`` has the columns of ``data_item`` and
+    ``data_scenario``, ``data_record_loss``, ``data_collection``, ``data_scenario_hold``, ``data_item_set``,
+    ``data_deleted_item``, ``data_evaluation_call_total`` and ``data_evaluation_call_total_fill`` in ``metadata``.
+    ``data_evaluation_call_total`` has one row for each attempt and ``Caller`` of an evaluation rollout with a counted
+    call: the key ``CALL_TOTAL_KEY``, where ``scenario`` is the origin of the calls, and the ``EvaluationCallTotals``
+    of these calls in ``CALL_TOTAL_COLUMNS``, with ``call_count`` from 1. ``data_evaluation_call_total_fill`` has at
+    most one row, ``id`` 1: ``end_sequence``, the largest item sequence when a store first kept the totals, and
+    ``through_sequence``, from 0 to ``end_sequence``, up to which ``fill_call_totals`` counted the earlier calls. A
+    call is counted when its sequence is at most ``through_sequence`` or above ``end_sequence``. ``data_deleted_item`` has the columns of ``data_item`` and
     ``deleted_at``, one row per deleted item (``DataStore.delete``): the row that the item had, and the time of the
     delete in seconds since the epoch. Its ``sequence`` is the item's, not a new one. ``data_item_set`` has one row
     for each set that an item is in (``held_sets``): the owner, the
@@ -426,7 +452,41 @@ def data_tables(
         Index("data_deleted_item_by_segment", "owner", "segment_id"),
         Index("data_deleted_item_by_time", "deleted_at"),
     )
-    return items, uses, nodes, segments, job_directories, generations, losses, collections, holds, item_sets, deleted
+    call_totals = Table(
+        "data_evaluation_call_total",
+        metadata,
+        Column("owner", Text, nullable=False),
+        Column("scenario", Text, nullable=False),
+        Column("evaluation_id", Text, nullable=False),
+        Column("task_index", Integer, nullable=False),
+        Column("repeat", Integer, nullable=False),
+        Column("attempt", Integer, nullable=False),
+        Column("caller", String(16), nullable=False),
+        *(Column(name, BigInteger, nullable=False) for name, _ in CALL_TOTAL_COLUMNS),
+        PrimaryKeyConstraint(*CALL_TOTAL_KEY),
+    )
+    call_total_fill = Table(
+        "data_evaluation_call_total_fill",
+        metadata,
+        Column("id", Integer, primary_key=True, autoincrement=False),
+        Column("end_sequence", BigInteger, nullable=False),
+        Column("through_sequence", BigInteger, nullable=False),
+    )
+    return (
+        items,
+        uses,
+        nodes,
+        segments,
+        job_directories,
+        generations,
+        losses,
+        collections,
+        holds,
+        item_sets,
+        deleted,
+        call_totals,
+        call_total_fill,
+    )
 
 
 class UsesWithHeldSets(SchemaStep):
@@ -741,7 +801,7 @@ class SQLDataStore(DataStore):
 
     def __init__(
         self,
-        tables: tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table],
+        tables: tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table],
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directories: SegmentStore | None = None,
@@ -759,6 +819,8 @@ class SQLDataStore(DataStore):
             self.holds_table,
             self.item_sets_table,
             self.deleted_table,
+            self.call_totals_table,
+            self.call_total_fill_table,
         ) = tables
         self.task_files = task_files
         self.segments = segments
@@ -1356,6 +1418,7 @@ class SQLDataStore(DataStore):
             inserted = {item_id: (sequence, metadata_of[item_id]) for item_id, sequence in sequences.items()}
             self.write_uses(connection, owner, inserted, holds)
             self.insert_sets(connection, owner, inserted)
+            self.add_call_totals(connection, owner, [metadata for _, metadata in inserted.values()])
             self.trajectory_nodes(owner).append_many(
                 connection,
                 [
@@ -1475,7 +1538,14 @@ class SQLDataStore(DataStore):
             statement = statement.where(self.has_id_prefix(id_prefix))
         # A page before a sequence reads backward from it, newest first. ``sequence`` is the column of the item
         # sequence that ``filtered`` reads in order: the use's for a scenario, else the item's.
-        order = sequence if before is None else sequence.desc()
+        # A read of an ID prefix alone, such as the calls of one rollout, sorts the rows of the prefix's index range:
+        # ordered by ``sequence`` itself, PostgreSQL can walk the primary key for a prefix whose row count it
+        # overestimates, and read every row of the table.
+        prefix_only = id_prefix is not None and all(
+            value is None for value in (kind, scenario, origin, request_type, group, benchmark, trajectory_set)
+        )
+        ordered = sequence + 0 if prefix_only else sequence
+        order = ordered if before is None else ordered.desc()
         if before is not None:
             statement = statement.where(sequence < before)
         with self.transaction(read_only=True, segment_access="read" if content else None) as connection:
@@ -1996,6 +2066,166 @@ class SQLDataStore(DataStore):
             *(int(row[name]) for name in ("record_count", "body_bytes", "first_sequence", "last_sequence"))
         )
 
+    def start_call_total_fill(self, connection: Connection) -> None:
+        """Give ``data_evaluation_call_total_fill`` its row when it has none: the store keeps the call totals from now
+        on, and ``fill_call_totals`` counts the calls up to the largest sequence that the database holds now. A new
+        database holds none, so its row is complete at once. The caller holds the lock of the stores that open the
+        database together."""
+        fill = self.call_total_fill_table
+        if connection.execute(select(fill.c.id)).first() is not None:
+            return
+        end = int(connection.execute(select(func.coalesce(func.max(self.items_table.c.sequence), 0))).scalar_one())
+        connection.execute(insert(fill).values(id=1, end_sequence=end, through_sequence=0))
+
+    def call_fill_state(self, connection: Connection, *, lock: bool = False) -> tuple[int, int]:
+        """``(end_sequence, through_sequence)`` of ``data_evaluation_call_total_fill``. With ``lock``, the row stays
+        locked shared until the transaction ends, so that no fill counts a page meanwhile."""
+        fill = self.call_total_fill_table
+        statement = select(fill.c.end_sequence, fill.c.through_sequence)
+        row = connection.execute(statement.with_for_update(read=True) if lock else statement).first()
+        if row is None:
+            raise ReefError("the data store has no state of its call totals")
+        return int(row.end_sequence), int(row.through_sequence)
+
+    def add_call_totals(
+        self, connection: Connection, owner: str, metadata: Iterable[Mapping[str, Any]], *, sign: int = 1
+    ) -> None:
+        """Add the evaluation calls among the items of ``owner`` with ``metadata`` to their rows of
+        ``data_evaluation_call_total`` (``sum_evaluation_calls``), or subtract them with ``sign`` -1. An upsert
+        adds to each row in key order, so that concurrent writes of the calls of one evaluation do not deadlock. A
+        row whose count reaches 0 goes."""
+        summed = sum_evaluation_calls(metadata)
+        rows = sorted(
+            (
+                {
+                    "owner": owner,
+                    "scenario": scenario,
+                    "evaluation_id": evaluation_id,
+                    "task_index": task_index,
+                    "repeat": repeat,
+                    "attempt": attempt,
+                    "caller": caller,
+                    **{name: sign * getattr(found, field) for name, field in CALL_TOTAL_COLUMNS},
+                }
+                for (scenario, evaluation_id, task_index, repeat), rollout in summed.items()
+                for (attempt, caller), found in rollout.items()
+            ),
+            key=lambda row: tuple(row[name] for name in CALL_TOTAL_KEY),
+        )
+        if not rows:
+            return
+        table = self.call_totals_table
+        upsert = (postgresql_insert if connection.dialect.name == "postgresql" else sqlite_insert)(table).values(rows)
+        connection.execute(
+            upsert.on_conflict_do_update(
+                index_elements=list(CALL_TOTAL_KEY),
+                set_={name: table.c[name] + upsert.excluded[name] for name, _ in CALL_TOTAL_COLUMNS},
+            )
+        )
+        if sign < 0:
+            for row in rows:
+                connection.execute(
+                    delete(table).where(
+                        *(table.c[name] == row[name] for name in CALL_TOTAL_KEY), table.c.call_count <= 0
+                    )
+                )
+
+    def fill_call_totals(self, seconds: float) -> bool:
+        """Count the calls that the database kept before the store kept their totals, ``CALL_TOTAL_FILL_SEQUENCES``
+        item sequences at a time, for at most about ``seconds``; return whether all are counted.
+
+        Each page reads its items and adds their calls in one transaction that locks the row of
+        ``data_evaluation_call_total_fill``, so two processes never count one page. A call that a writer of an
+        older Reef kept after ``end_sequence`` is not counted: a reader repairs its rollout
+        (``write_rollout_call_totals``)."""
+        items, fill = self.items_table, self.call_total_fill_table
+        deadline = time.monotonic() + seconds
+        while True:
+            with self.transaction() as connection:
+                row = connection.execute(
+                    select(fill.c.end_sequence, fill.c.through_sequence).with_for_update()
+                ).first()
+                if row is None or row.through_sequence >= row.end_sequence:
+                    return True
+                upper = min(int(row.through_sequence) + CALL_TOTAL_FILL_SEQUENCES, int(row.end_sequence))
+                found = connection.execute(
+                    select(items.c.owner, items.c.metadata_json).where(
+                        items.c.sequence > row.through_sequence, items.c.sequence <= upper, items.c.kind == "record"
+                    )
+                ).all()
+                by_owner: dict[str, list[dict[str, Any]]] = {}
+                for owner, text in found:
+                    # Only an evaluation call has this key, so the other records need no parse.
+                    if '"evaluation_id"' in text:
+                        by_owner.setdefault(owner, []).append(json.loads(text))
+                for owner, metadata in by_owner.items():
+                    self.add_call_totals(connection, owner, metadata)
+                connection.execute(update(fill).values(through_sequence=upper))
+            if upper >= row.end_sequence:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+
+    def rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollouts: Sequence[tuple[int, int]] | None
+    ) -> dict[tuple[int, int], RolloutCallTotals] | None:
+        check_owner(owner)
+        table = self.call_totals_table
+        statement = select(table).where(
+            table.c.owner == owner, table.c.scenario == scenario, table.c.evaluation_id == evaluation_id
+        )
+        wanted = None if rollouts is None else set(rollouts)
+        if wanted is not None:
+            statement = statement.where(table.c.task_index.in_(sorted({task_index for task_index, _ in wanted})))
+        with self.transaction(read_only=True) as connection:
+            end, through = self.call_fill_state(connection)
+            if through < end:
+                return None
+            rows = connection.execute(statement).mappings().all()
+        found: dict[tuple[int, int], RolloutCallTotals] = {}
+        for row in rows:
+            rollout = (int(row["task_index"]), int(row["repeat"]))
+            if wanted is None or rollout in wanted:
+                found.setdefault(rollout, {})[(int(row["attempt"]), row["caller"])] = EvaluationCallTotals(
+                    *(int(row[name]) for name, _ in CALL_TOTAL_COLUMNS)
+                )
+        return found
+
+    def write_rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollout: tuple[int, int], totals: RolloutCallTotals
+    ) -> None:
+        check_owner(owner)
+        table = self.call_totals_table
+        task_index, repeat = rollout
+        with self.transaction() as connection:
+            end, through = self.call_fill_state(connection, lock=True)
+            if through < end:
+                return
+            connection.execute(
+                delete(table).where(
+                    table.c.owner == owner,
+                    table.c.scenario == scenario,
+                    table.c.evaluation_id == evaluation_id,
+                    table.c.task_index == task_index,
+                    table.c.repeat == repeat,
+                )
+            )
+            rows = [
+                {
+                    "owner": owner,
+                    "scenario": scenario,
+                    "evaluation_id": evaluation_id,
+                    "task_index": task_index,
+                    "repeat": repeat,
+                    "attempt": attempt,
+                    "caller": caller,
+                    **{name: getattr(found, field) for name, field in CALL_TOTAL_COLUMNS},
+                }
+                for (attempt, caller), found in sorted(totals.items())
+            ]
+            if rows:
+                connection.execute(insert(table), rows)
+
     def current_generation(self, connection: Connection, owner: str, scenario: str) -> str | None:
         """The current generation of ``scenario`` of ``owner``, or None when it has none."""
         generations = self.generations_table
@@ -2184,7 +2414,15 @@ class SQLDataStore(DataStore):
                 )
             )
             connection.execute(delete(items).where(items.c.owner == owner, items.c.item_id == item_id))
+            if row["kind"] == "record" and self.counts_call(connection, int(row["sequence"])):
+                self.add_call_totals(connection, owner, [json.loads(row["metadata_json"])], sign=-1)
         return True
+
+    def counts_call(self, connection: Connection, sequence: int) -> bool:
+        """Whether ``data_evaluation_call_total`` counts the call with ``sequence``: it is above ``end_sequence``, or
+        ``fill_call_totals`` counted it. The fill row stays locked shared, so that no fill counts it meanwhile."""
+        end, through = self.call_fill_state(connection, lock=True)
+        return sequence <= through or sequence > end
 
     def deleted_rows(self, connection: Connection, owner: str, item_ids: Sequence[str]) -> dict[str, RowMapping]:
         """The rows of ``data_deleted_item`` of ``item_ids`` by item ID."""
@@ -2264,6 +2502,12 @@ class SQLDataStore(DataStore):
             restored = {item_id: (int(rows[item_id]["sequence"]), metadata[item_id]) for item_id in wanted}
             self.write_uses(connection, owner, restored, holds)
             self.insert_sets(connection, owner, restored)
+            counted = [
+                value
+                for sequence, value in restored.values()
+                if value["kind"] == "record" and self.counts_call(connection, sequence)
+            ]
+            self.add_call_totals(connection, owner, counted)
         return tuple(deleted_item(rows[item_id]).item for item_id in wanted)
 
     def purge(self, owner: str, item_id: str) -> bool:
@@ -2461,6 +2705,7 @@ class SQLDataStore(DataStore):
 
     def maintain(self) -> None:
         super().maintain()
+        self.fill_call_totals(CALL_TOTAL_FILL_SECONDS)
         if self.segments is None:
             return
         owners: set[str] = set()
@@ -2598,6 +2843,7 @@ class SQLiteDataStore(SQLDataStore):
             upgrade_schema(
                 self.connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
             )
+            self.start_call_total_fill(self.connection)
 
     @classmethod
     def from_config(
@@ -2708,6 +2954,7 @@ class PostgresDataStore(SQLDataStore):
             upgrade_schema(
                 connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
             )
+            self.start_call_total_fill(connection)
 
     @classmethod
     def from_config(

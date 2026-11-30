@@ -92,7 +92,7 @@ from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem
 from reef.storage.data.item_kinds import evaluation_call_id
-from reef.storage.data.store import DataStore, StoredItem, record_source
+from reef.storage.data.store import DataStore, RolloutCallTotals, StoredItem, record_source, sum_evaluation_calls
 from reef.storage.data.task_collections import CollectionNotFoundError
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import (
@@ -365,65 +365,14 @@ class EndedProgress:
                 self.entries.popitem(last=False)
 
 
-#: The most ended rollouts whose call totals one ``EndedCallTotals`` keeps.
-ENDED_CALL_TOTALS_ENTRIES = 100_000
-#: The most rollouts whose calls a read of every rollout of an evaluation reads one rollout at a time. Above it, the
-#: read takes all the calls of the evaluation in one pass.
+#: The most rollouts whose calls a read of every rollout of an evaluation reads one rollout at a time, while the
+#: data store does not know the call totals yet. Above it, the read takes all the calls of the evaluation in one pass.
 SINGLE_ROLLOUT_READS = 256
 
 
-class EndedCallTotals:
-    """The call totals of ended rollouts, so that a read of the rollouts does not add up their calls again.
-
-    Values: ``entries`` maps the key ``(scenario, evaluation_id, task_index, repeat)`` of a rollout to
-    ``(attempt_count, ended_at, totals)``: the two values of its item when it ended, and the
-    ``EvaluationCallTotals`` of its kept calls by caller, without the callers that have no call. It holds at most
-    ``ENDED_CALL_TOTALS_ENTRIES`` keys, in the order of their last use. ``lock`` guards ``entries`` for the threads
-    of concurrent routes.
-
-    A worker writes how many agent calls each attempt captured before it ends the rollout's item, and keeps them
-    after (``reef.evaluation.rollout_worker.AGENT_CALLS_METADATA``). So ``rollout_views`` adds an entry only once the
-    store keeps that many (``agent_calls_kept``); after that, the rollout gets no new call until a retry or a resume
-    runs it again. Its next end has a higher ``attempt_count``, so an entry describes the calls of one end of the
-    rollout.
-
-    Operations: ``read(scenario, evaluation_id, item)`` is the totals of the entry of the rollout item ``item`` when
-    ``item`` ended (``rollout_ended``) with the entry's ``attempt_count`` and ``ended_at``; else None.
-    ``add(scenario, evaluation_id, item, totals)`` keeps ``totals`` for ``item`` when ``item`` ended; else it keeps
-    nothing. Above ``ENDED_CALL_TOTALS_ENTRIES``, the least recently used key goes.
-
-    Purpose: ``ArtifactEvaluations.rollout_views`` reads an entry before it reads a rollout's calls, and adds one
-    after it added up the calls of an ended rollout.
-    """
-
-    def __init__(self) -> None:
-        self.entries: OrderedDict[
-            tuple[str, str, int, int], tuple[int, float | None, Mapping[Caller, EvaluationCallTotals]]
-        ] = OrderedDict()
-        self.lock = threading.Lock()
-
-    def read(self, scenario: str, evaluation_id: str, item: WorkItem) -> Mapping[Caller, EvaluationCallTotals] | None:
-        if not rollout_ended(item):
-            return None
-        key = (scenario, evaluation_id, *item_position(item.id)[1:])
-        with self.lock:
-            entry = self.entries.get(key)
-            if entry is None or entry[:2] != (item.attempt_count, item.ended_at):
-                return None
-            self.entries.move_to_end(key)
-            return entry[2]
-
-    def add(
-        self, scenario: str, evaluation_id: str, item: WorkItem, totals: Mapping[Caller, EvaluationCallTotals]
-    ) -> None:
-        if not rollout_ended(item):
-            return
-        key = (scenario, evaluation_id, *item_position(item.id)[1:])
-        with self.lock:
-            self.entries[key] = (item.attempt_count, item.ended_at, totals)
-            self.entries.move_to_end(key)
-            if len(self.entries) > ENDED_CALL_TOTALS_ENTRIES:
-                self.entries.popitem(last=False)
+def agent_counts(totals: RolloutCallTotals) -> dict[int, int]:
+    """The number of agent calls of each attempt in ``totals``, by attempt, as ``agent_calls_kept`` reads them."""
+    return {attempt: found.count for (attempt, caller), found in totals.items() if caller == "agent"}
 
 
 def evaluation_summary(view: Mapping[str, object]) -> dict[str, object]:
@@ -1178,7 +1127,6 @@ class ArtifactEvaluations:
         self.queue = dispatcher.queue
         self.results = EvaluationResults(dispatcher)
         self.ended_progress = EndedProgress()
-        self.ended_call_totals = EndedCallTotals()
         self.ended_summaries: OrderedDict[tuple[str, str, float], dict[str, object]] = OrderedDict()
         self.ended_summaries_lock = threading.Lock()
         self.reader: threading.Thread | None = None
@@ -1926,8 +1874,10 @@ class ArtifactEvaluations:
         of its verifier (``verifier_rewards``, RFC #1297), and null when it has none, as for a rollout that finished
         before Reef kept them; ``error`` is the reason of a failed rollout, else null. ``calls`` is the ``EvaluationCallTotals`` of the rollout's kept agent calls as JSON,
         or null when the data store keeps no agent call of it; ``verifier_calls`` is the same for its verifier calls.
-        It reads the metadata of the evaluation's calls, not their content. With ``calls`` false, the views have no
-        ``calls`` and no ``verifier_calls``, and it reads the queue only, so the read does not grow with the calls.
+        It reads the call totals that the data store keeps (``DataStore.rollout_call_totals``), and the calls of an
+        ended rollout whose totals miss agent calls, which it repairs; until the store knows every total, it reads
+        the metadata of the calls. With ``calls`` false, the views have no ``calls`` and no ``verifier_calls``, and it
+        reads the queue only.
         """
         stored = self.get(scenario, evaluation_id)
         if stored is None:
@@ -2007,60 +1957,88 @@ class ArtifactEvaluations:
             return listed
         evaluation_id = stored.evaluation_id
         by_position = {item_position(item.id)[1:]: item for item in items}
-        totals: dict[tuple[int, int], Mapping[Caller, EvaluationCallTotals]] = {}
+        place = self.call_store(scenario)
+        wanted = None if positions is None else [(view["task_index"], view["repeat"]) for view in listed]
+        kept = None if place is None else place[0].rollout_call_totals(place[1], scenario, evaluation_id, wanted)
+        if kept is None:
+            kept = self.added_up_calls(scenario, stored, listed, by_position, every_rollout=positions is None)
+        elif place is not None:
+            for view in listed:
+                position = (view["task_index"], view["repeat"])
+                queued = by_position.get(position)
+                if (
+                    queued is None
+                    or not rollout_ended(queued)
+                    or agent_calls_kept(queued, agent_counts(kept.get(position, {})))
+                ):
+                    continue
+                # An ended rollout whose totals miss agent calls: an older writer kept them without totals.
+                summed = sum_evaluation_calls(
+                    item.metadata
+                    for item in evaluation_call_items(*place, scenario, evaluation_id, content=False, rollout=position)
+                )
+                totals = summed.get((scenario, evaluation_id, *position), {})
+                kept[position] = totals
+                if agent_calls_kept(queued, agent_counts(totals)):
+                    place[0].write_rollout_call_totals(place[1], scenario, evaluation_id, position, totals)
+        fields: tuple[tuple[Caller, str], ...] = (("agent", "calls"), ("verifier", "verifier_calls"))
+        for view in listed:
+            of_rollout = kept.get((view["task_index"], view["repeat"]), {})
+            for caller, field in fields:
+                parts = [found for (_, of_caller), found in of_rollout.items() if of_caller == caller]
+                view[field] = (
+                    None
+                    if not parts
+                    else EvaluationCallTotals(
+                        sum(part.count for part in parts),
+                        sum(part.failed for part in parts),
+                        sum(part.prompt_tokens for part in parts),
+                        sum(part.completion_tokens for part in parts),
+                    ).to_json()
+                )
+        return listed
+
+    def added_up_calls(
+        self,
+        scenario: str,
+        stored: StoredEvaluation,
+        listed: Sequence[Mapping[str, Any]],
+        by_position: Mapping[tuple[int, int], WorkItem],
+        *,
+        every_rollout: bool,
+    ) -> dict[tuple[int, int], RolloutCallTotals]:
+        """The ``RolloutCallTotals`` of the rollouts ``listed`` of ``stored``, from their kept calls, while the data
+        store does not know the call totals yet. A rollout that no worker took has no call, so it is not read. With
+        ``every_rollout`` and more than ``SINGLE_ROLLOUT_READS`` rollouts to read, one pass reads all the calls of
+        the evaluation."""
+        place = self.call_store(scenario)
         unread: list[tuple[int, int]] = []
         for view in listed:
             position = (view["task_index"], view["repeat"])
             queued = by_position.get(position)
-            ended_totals = None if queued is None else self.ended_call_totals.read(scenario, evaluation_id, queued)
-            if ended_totals is not None:
-                totals[position] = ended_totals
-            # No worker took the rollout yet, so it has no call: its item waits in the queue, or the evaluation
-            # runs and has not added the item. An ended evaluation can outlive its items, and keeps their calls.
-            elif not (queued.attempt_count == 0 if queued is not None else stored.finished_at is None):
+            # An ended evaluation can outlive its items, and keeps their calls.
+            if not (queued.attempt_count == 0 if queued is not None else stored.finished_at is None):
                 unread.append(position)
-        place = self.call_store(scenario)
-        if place is not None and unread:
-            kept: Iterator[StoredItem]
-            if positions is None and len(unread) > SINGLE_ROLLOUT_READS:
-                kept = evaluation_call_items(*place, scenario, evaluation_id, content=False)
-            else:
-                kept = (
-                    call_item
-                    for position in unread
-                    for call_item in evaluation_call_items(
-                        *place, scenario, evaluation_id, content=False, rollout=position
-                    )
+        if place is None or not unread:
+            return {}
+        evaluation_id = stored.evaluation_id
+        kept: Iterator[StoredItem]
+        if every_rollout and len(unread) > SINGLE_ROLLOUT_READS:
+            kept = evaluation_call_items(*place, scenario, evaluation_id, content=False)
+        else:
+            kept = (
+                call_item
+                for position in unread
+                for call_item in evaluation_call_items(
+                    *place, scenario, evaluation_id, content=False, rollout=position
                 )
-            read: dict[tuple[int, int], dict[Caller, EvaluationCallTotals]] = {position: {} for position in unread}
-            agent_calls: dict[tuple[int, int], Counter[int]] = {position: Counter() for position in unread}
-            for call_item in kept:
-                summary = evaluation_call_summary(call_item)
-                of_rollout = read.get((summary.task_index, summary.repeat))
-                if of_rollout is None:
-                    continue
-                if summary.caller == "agent":
-                    agent_calls[(summary.task_index, summary.repeat)][summary.attempt] += 1
-                found = of_rollout.get(summary.caller)
-                of_rollout[summary.caller] = EvaluationCallTotals(
-                    (0 if found is None else found.count) + 1,
-                    (0 if found is None else found.failed) + (summary.status != 200),
-                    (0 if found is None else found.prompt_tokens) + (summary.prompt_tokens or 0),
-                    (0 if found is None else found.completion_tokens) + (summary.completion_tokens or 0),
-                )
-            for position, of_rollout in read.items():
-                totals[position] = of_rollout
-                queued = by_position.get(position)
-                # Totals that miss calls on their way to the store are read again until the store keeps them all.
-                if queued is not None and agent_calls_kept(queued, agent_calls[position]):
-                    self.ended_call_totals.add(scenario, evaluation_id, queued, of_rollout)
-        fields: tuple[tuple[Caller, str], ...] = (("agent", "calls"), ("verifier", "verifier_calls"))
-        for view in listed:
-            of_view = totals.get((view["task_index"], view["repeat"]), {})
-            for caller, field in fields:
-                found = of_view.get(caller)
-                view[field] = None if found is None else found.to_json()
-        return listed
+            )
+        summed = sum_evaluation_calls(item.metadata for item in kept)
+        return {
+            position: summed[(scenario, evaluation_id, *position)]
+            for position in unread
+            if (scenario, evaluation_id, *position) in summed
+        }
 
     def call_store(self, scenario: str) -> tuple[DataStore, str] | None:
         """The data store that keeps the evaluation calls of ``scenario``, and the scenario's owner; None for a
