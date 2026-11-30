@@ -816,3 +816,22 @@ def test_rollouts_on_their_own_loops_share_harbors_image_build_lock(monkeypatch)
     assert isinstance(DockerEnvironment._image_build_locks, harbor_rollouts.LoopFreeLocks)
     errors, most = build_on_own_loops(DockerEnvironment._image_build_locks, 8)
     assert errors == [] and most == 1
+
+
+def test_a_session_gives_stdout_its_own_write_back_from_wandbs_capture(monkeypatch) -> None:
+    import io
+    import sys
+
+    from reef.observability.wandb import release_console_writes
+
+    console_capture = pytest.importorskip("wandb.sdk.lib.console_capture")
+
+    stream = io.StringIO()
+    original = stream.write
+    console_capture._patch(stream, {})
+    assert stream.write.__code__.co_name == "write_with_callbacks"
+    monkeypatch.setattr(sys, "stdout", stream)
+    release_console_writes()
+    assert stream.write == original
+    stream.write("plain\n")
+    assert stream.getvalue() == "plain\n"
