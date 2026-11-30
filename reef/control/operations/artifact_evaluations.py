@@ -633,7 +633,13 @@ def iter_attempt_trajectories(
             for _ in group_positions:
                 builder.add(call_record(scenario, evaluation_id, next(members)))
             is_auxiliary = attempt_has_primary and group_is_auxiliary[conversation]
-            scored = caller == "agent" and finished and attempt == item.attempt_count and not is_auxiliary
+            scored = (
+                caller == "agent"
+                and finished
+                and score is not None
+                and attempt == item.attempt_count
+                and not is_auxiliary
+            )
             trajectory = builder.sample(reward=score if scored else None).trajectory
             evaluation = {
                 "evaluation_id": evaluation_id,
