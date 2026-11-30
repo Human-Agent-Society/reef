@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -17,6 +18,7 @@ from tests.support.slime_component import finished
 
 from reef.core.job_data import JobData, TaskSample
 from reef.execution.executor.placement import GpuBundles
+from reef.storage.data.job_data import LocalJobData
 from reef.storage.durable_files import read_json
 from reef.train.component import TrainingJob
 from reef.train.slime_backend import rollout_group as rollout_group_module
@@ -141,6 +143,24 @@ def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tm
     assert (record["skip_rollouts"], record["harbor"]["environment"]) == (0, "modal")
     assert status.metrics["rollout_rewards"] == {"task-0": [1.0] * 4, "task-1": [], "task-2": []}
     assert (status.metrics["rollout_samples"], status.metrics["removed_rollouts"]) == (4, 0)
+
+
+@pytest.mark.unit
+def test_a_task_reached_through_a_link_keeps_the_path_of_its_link(tmp_path, task_stack) -> None:
+    # A launcher links copied task files into the directory of the job's mounts, and gives the job that path
+    # (LocalJobData). Prepared task images name each task by it (TaskImages.for_task), not by the copy's real path.
+    stack, _, group = task_stack
+    copied = task(tmp_path / "copied", "task-0")
+    (tmp_path / "mounts").mkdir()
+    (tmp_path / "mounts" / "partition").symlink_to(tmp_path / "copied")
+    linked = tmp_path / "mounts" / "partition" / "task-0"
+    data = job_data_ref(JobData("tasks", (copied,)))
+    data = replace(data, reader=LocalJobData(data.path, (linked,)))
+    job = TrainingJob("job-0", "slime", stack.start, data, {"objective": OBJECTIVE, "harbor": HARBOR}, scenario="s")
+    stack.component.submit(job)
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    assert group.records[0]["tasks"] == [["task-0", str(linked)]]
 
 
 @pytest.mark.unit
