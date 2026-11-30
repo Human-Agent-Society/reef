@@ -648,7 +648,8 @@ class SlimeJobRunner(SlimeJobs):
         """
         done = self.resume_slime_loop(job, directory)
         tasks = tuple(
-            (task_name(item), str(item.task_path.resolve()))
+            # The task's path keeps its links: prepared task images name each task by its os.path.abspath.
+            (task_name(item), os.path.abspath(item.task_path))
             for item in job.read_data().samples
             if isinstance(item, TaskSample)
         )
