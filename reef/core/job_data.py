@@ -356,7 +356,7 @@ class JobData:
                         "files": None if sample.files is None else dataclasses.asdict(sample.files),
                     }
                 )
-        request = None if self.request is None else {"id": self.request.id, **self.request.to_dict()}
+        request = None if self.request is None else {"id": self.request.id, **self.request.to_json()}
         value: dict[str, Any] = {"data_id": self.data_id, "samples": samples, "request": request}
         if self.delayed:
             value["delayed"] = [item.to_dict() for item in self.delayed]
@@ -390,10 +390,7 @@ class JobData:
             request = (
                 None
                 if request_value is None
-                else TrainingRequest.from_dict(
-                    {key: field_value for key, field_value in request_value.items() if key != "id"},
-                    request_id=request_value["id"],
-                )
+                else TrainingRequest.from_json(request_value, request_id=request_value["id"])
             )
             delayed = tuple(DelayedSample.from_dict(entry) for entry in value.get("delayed", ()))
             return cls(value["data_id"], tuple(samples), request=request, delayed=delayed)

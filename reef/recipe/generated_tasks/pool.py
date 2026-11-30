@@ -65,7 +65,7 @@ class PoolReviewRule:
     deviation of the rewards that keeps a task; 0 turns this rule off. The defaults run no review, and each of
     their rules keeps every task. The constructor refuses other values.
     Purpose: ``GeneratedTaskSettings.review_rule`` makes it from the ``review_*`` keys of
-    ``pipeline.record2sample.config``; ``TrainingPool`` reads it in each review.
+    ``recipe.samples``; ``TrainingPool`` reads it in each review.
     """
 
     interval: int = 0

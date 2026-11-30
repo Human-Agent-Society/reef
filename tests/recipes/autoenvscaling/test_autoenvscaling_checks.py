@@ -74,7 +74,7 @@ def closed_with(generator: AutoEnvScalingGenerator, task: HarborTask, errors: tu
         result = RejectedTask(task, "; ".join(errors))
     else:
         # The recipe writes a valid task again to run it.
-        asyncio.run(generator.service.write_task(task))
+        asyncio.run(generator.generator_client.write_task(task))
         result = RolledOutTask(task, (0.0, 1.0))
     asyncio.run(generator.record_results((result,), generation=0))
     document = generator.state.read(f"report/{generator.generation:05d}")
@@ -220,7 +220,7 @@ def test_the_configured_review_refuses_by_default_and_only_a_refusing_one_reache
             environ={"E2B_API_KEY": "e2b-test"},
             state=state(tmp_path),
         )
-        # The agent and the generator service are stand-ins; the review is the configured one.
+        # The agent and the generator are stand-ins; the review is the configured one.
         designer = StandInDesigner()
         monkeypatch.setattr(generator, "designer", designer)
         task, errors = validated(generator)
@@ -310,7 +310,7 @@ def calibrated(
 ) -> tuple[ScriptedRollouts, tuple[str, ...], dict[str, Any]]:
     """Generate one task, calibrate it on ``outcomes`` as its last check, and close the generation.
 
-    Returns the generator service, the validation errors and the generation report.
+    Returns the generator, the validation errors and the generation report.
     """
     service = ScriptedRollouts(tmp_path / "tasks", outcomes)
     generator = autoenvscaling(
@@ -367,7 +367,7 @@ def test_calibration_runs_only_after_the_other_checks_pass(
 def test_a_task_inside_the_band_with_variance_is_kept_after_the_first_rollouts(tmp_path: Path) -> None:
     service, errors, document = calibrated(tmp_path, [0.0, 1.0, 1.0, 0.0])
     assert errors == ()
-    # The rollouts run on the written copy, on the calibration arm, with the model the generator service serves.
+    # The rollouts run on the written copy, on the calibration arm, with the model the generator serves.
     assert service.rollout_requests == [
         {"task": NAMES[0], "arm": "calibration", "count": 4, "tags": {"role": "calibration"}, "model": None}
     ]
@@ -873,7 +873,7 @@ def test_generator_rejects_a_calibration_with_a_different_band(tmp_path: Path) -
     with pytest.raises(ValueError, match="same pass-rate band"):
         type(generator)(
             scenario=generator.scenario,
-            service=service,
+            generator_client=service,
             designer=generator.designer,
             sources=generator.sources,
             state=generator.state,

@@ -1,7 +1,7 @@
 """Reef-side SDFT pipeline: the demonstration composition, the recipe and the Slime wire payload.
 
 Everything here is torch/ray free so it runs in the minimal CI gate; the
-shared processor is covered in ``test_distill_processor.py`` and the tensor
+shared processor is covered in ``test_distill_stage.py`` and the tensor
 kernels in ``test_distill_parity.py``. The record-to-sample stage renders
 nothing; ``CharTemplate`` stands in for the training component's chat template
 to check the teacher sequence the component renders from a sample.
@@ -17,8 +17,8 @@ import pytest
 from tests.support.chat_templates import CharTemplate
 
 from recipes.sdft import SDFTRecipe
-from recipes.sdft.processor import DEFAULT_CONTEXT_TEMPLATE, SDFTSamples, SDFTSettings
 from recipes.sdft.slime import SdftObjective, SdftSettings
+from recipes.sdft.stages import DEFAULT_CONTEXT_TEMPLATE, SDFTSamples, SDFTSettings
 from reef.api.training import training_recipe_config
 from reef.core import AgentRecord, RequestType
 from reef.core.chat_rendering import TeacherRequest, rendered_job_data
@@ -37,6 +37,9 @@ from reef.train.slime_backend.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.types import JobData
+
+#: The objectives and loss families that the SDFT recipe provides on Slime.
+SDFT = SDFTRecipe.objectives["slime"]
 
 QUESTION = "What is the boiling point of water?"
 REPLY = "About 90 degrees."
@@ -240,7 +243,7 @@ def test_sdft_recipe_refuses_a_tokenizer_path_and_backend_objective_config() -> 
     recipe = sdft_recipe({"pipeline": {"record2sample": {"config": {"tokenizer_path": "/models/served"}}}})
     with pytest.raises(PluginConfigError, match="unknown config fields: tokenizer_path"):
         recipe.stages().build(PipelineContext("science", TeacherContextReport))
-    with pytest.raises(RecipeConfigError, match=r"training\.options"):
+    with pytest.raises(RecipeConfigError, match=r"recipe\.objective"):
         sdft_recipe({"optimization": {"kl_direction": "reverse"}})
 
 
@@ -281,7 +284,7 @@ def test_slime_payload_carries_the_teacher_sequence_beside_the_policy_row() -> N
     (sample,) = rendered.samples
     tokens, loss_mask, teacher_tokens = (sample.training[key] for key in ("tokens", "loss_mask", "teacher_tokens"))
 
-    prepared = prepare_slime_job(rendered, "sdft", {}, StepScheduling(), step_size=1)
+    prepared = prepare_slime_job(rendered, "sdft", {}, StepScheduling(), step_size=1, objectives=SDFT)
     payload = prepared.payload
     assert payload is not None
     assert payload["loss"] == "sdft"
@@ -289,7 +292,7 @@ def test_slime_payload_carries_the_teacher_sequence_beside_the_policy_row() -> N
     # No rollout log-probabilities: Slime recomputes them with the training weights.
     assert payload["samples"] == [["i1", tokens, loss_mask, [], 0.0, teacher_tokens, 1.0]]
 
-    data = to_slime_rollout_data(payload)
+    data = to_slime_rollout_data(payload, SDFT)
     assert data["loss"] == "sdft"
     assert data["tokens"] == [tokens]
     assert data["response_lengths"] == [len(REPLY)]
@@ -307,11 +310,11 @@ def wire_payload(teacher_tokens: list[Any], **overrides: Any) -> dict[str, Any]:
 @pytest.mark.unit
 def test_slime_payload_rejects_a_teacher_sequence_that_does_not_end_with_the_response() -> None:
     with pytest.raises(ValueError, match="end with the student's response ids"):
-        to_slime_rollout_data(wire_payload([9, 9, 1, 2, 4]))
+        to_slime_rollout_data(wire_payload([9, 9, 1, 2, 4]), SDFT)
     with pytest.raises(ValueError, match="carry a prompt"):
-        to_slime_rollout_data(wire_payload([1, 2, 3]))
+        to_slime_rollout_data(wire_payload([1, 2, 3]), SDFT)
     with pytest.raises(ValueError, match="sequence of integers"):
-        to_slime_rollout_data(wire_payload([9, "1", 2, 3]))
+        to_slime_rollout_data(wire_payload([9, "1", 2, 3]), SDFT)
     with pytest.raises(ValueError, match="must be \\[source_id"):
         to_slime_rollout_data(
             {
@@ -319,15 +322,16 @@ def test_slime_payload_rejects_a_teacher_sequence_that_does_not_end_with_the_res
                 "rollout_ids": [0],
                 "loss": "sdft",
                 "external_step_sizes": [1],
-            }
+            },
+            SDFT,
         )
     with pytest.raises(ValueError, match="must omit advantages"):
-        to_slime_rollout_data(wire_payload([9, 1, 2, 3], advantages=[1.0]))
+        to_slime_rollout_data(wire_payload([9, 1, 2, 3], advantages=[1.0]), SDFT)
 
 
 @pytest.mark.unit
 def test_sdft_driver_options_travel_from_argv_onto_args() -> None:
-    family = resolve_loss_family("sdft")
+    family = resolve_loss_family("sdft", SDFT)
     settings, remaining = family.parse_driver_options(
         [
             "--sdft-divergence=reverse",
@@ -395,7 +399,7 @@ def test_sdft_settings_reject_invalid_values(name: str, value: Any) -> None:
 
 @pytest.mark.unit
 def test_sdft_backend_validation_pins_the_loss_type_and_one_step_per_rollout() -> None:
-    family = resolve_loss_family("sdft")
+    family = resolve_loss_family("sdft", SDFT)
     accepted = {"loss_type": "custom_loss", "use_rollout_logprobs": False, "num_steps_per_rollout": 1}
 
     def _args(**changes: Any) -> SimpleNamespace:

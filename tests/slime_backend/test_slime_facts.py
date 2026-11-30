@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from tests.slime_backend.test_slime_component import worker_args
-from tests.slime_backend.test_slime_launch import MODEL, SAO, deployment_config, settings_of
+from tests.slime_backend.test_slime_launch import MODEL, SAO, SAO_OBJECTIVES, deployment_config, settings_of
 from tests.support.carrying_objective import CARRYING_OBJECTIVE, CARRYING_OPTIONS
 
 from reef.artifact.artifact import Artifact
@@ -17,6 +17,7 @@ from reef.core.errors import RuntimeConfigError
 from reef.core.snapshot import RootSource
 from reef.core.weight_layout import ArtifactFormat
 from reef.train.component import ScenarioRoot, training_backend_facts
+from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.launch import SlimeDeployment, component_factory
@@ -34,7 +35,7 @@ LORA_PARSED = {
 def component_config(tmp_path: Path, options: dict) -> dict:
     """The component config of a Slime deployment whose training options add ``options``."""
     config = deployment_config(tmp_path, training={"options": {"global-batch-size": 4, "lr": 1e-6, **options}})
-    return SlimeDeployment().component_config(settings_of(config), default_parameters=SAO)
+    return SlimeDeployment().component_config(settings_of(config), default_parameters=SAO, objectives=SAO_OBJECTIVES)
 
 
 @pytest.fixture
@@ -171,6 +172,32 @@ def test_the_component_refuses_task_jobs_whose_written_delayed_sample_limit_diff
         component.check_task_jobs(NOT_CARRYING)
     finally:
         component.close()
+
+
+@pytest.mark.unit
+def test_the_facts_resolve_a_carrying_objective_by_the_name_that_the_recipe_declares(tmp_path, parsed) -> None:
+    """Control states a task job's delayed sample limit from the facts, so the facts resolve the job's objective
+    through the recipe's Slime objectives, as the component does."""
+    sao = SAO_OBJECTIVES["slime"]
+    declared = RecipeObjectives({**sao.objectives, "test-carrying": CARRYING_OBJECTIVE}, sao.loss_families)
+    settings = settings_of(deployment_config(tmp_path, training={"options": {"lr": 1e-6, **CARRYING_WRITTEN}}))
+    config = SlimeDeployment().component_config(settings, default_parameters=SAO, objectives={"slime": declared})
+    named = {"objective": "test-carrying", "harbor": HARBOR}
+    facts = training_backend_facts(config, model_path=MODEL, environ={})
+    parsed(**CARRYING_PARSED)
+    component = component_factory(config, MODEL, {})
+    try:
+        limit = facts.delayed_sample_limit(named)
+        assert limit is not None
+        assert component.delayed_sample_limit(named) == limit
+        component.check_task_jobs(named)
+    finally:
+        component.close()
+    undeclared = training_backend_facts(
+        {**config, "objectives": NO_RECIPE_OBJECTIVES.to_json()}, model_path=MODEL, environ={}
+    )
+    with pytest.raises(ValueError, match="unknown Slime objective 'test-carrying'"):
+        undeclared.delayed_sample_limit(named)
 
 
 @pytest.mark.unit

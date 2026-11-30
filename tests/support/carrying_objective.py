@@ -1,8 +1,8 @@
 """A Slime objective that carries delayed samples, and Slime's options with which its task jobs run.
 
 ``CARRYING_OBJECTIVE`` is the dotted ``module:Objective`` reference that the resolver
-(``reef.train.slime_backend.objectives.resolve_objective``) accepts, so that the Slime suites share one class under
-the objective's name.
+(``reef.train.slime_backend.objectives.resolve_objective``) accepts without a recipe declaration, so that the Slime
+suites share one class.
 """
 
 from __future__ import annotations

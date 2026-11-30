@@ -6,7 +6,6 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from recipes.tttd.objective import tttd_advantages
-from reef.train.tinker_backend.loss_families import register_loss_family
 from reef.train.tinker_backend.losses import MatrixInput, TinkerLoss, TokenRow
 from reef.train.tinker_backend.objectives import TinkerObjective
 from reef.train.tinker_backend.schedule import next_steps
@@ -24,7 +23,6 @@ class TttdTinkerObjective(TinkerObjective):
         return TrainingSignal("train", {"steps": steps}, {**metrics, "steps": steps}, advantages)
 
 
-@register_loss_family
 class TttdTinkerLoss(TinkerLoss):
     loss_family = "tttd"
     needs_base_logprobs = True

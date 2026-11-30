@@ -774,3 +774,64 @@ def test_slime_gives_a_lone_rollout_of_a_group_no_advantage() -> None:
     builder = slime_builder()
     samples = slime_samples([assembled(1.0), removed_fields("a", 0), removed_fields("b", 0)])
     assert builder.convert(samples)["rewards"] == [0.0, 0.0, 0.0]
+
+
+def build_on_own_loops(locks: dict, rollouts: int) -> tuple[list[BaseException], int]:
+    """Rollouts of one task on loops of their own threads, each holding Harbor's build lock of the task's image as
+    ``DockerEnvironment.start`` does. Returns the errors and the most holders at one time."""
+    errors: list[BaseException] = []
+    holders, most, guard = 0, 0, threading.Lock()
+
+    async def build() -> None:
+        nonlocal holders, most
+        async with locks.setdefault("traffic-generated-tasks-fail-x", asyncio.Lock()):
+            with guard:
+                holders += 1
+                most = max(most, holders)
+            await asyncio.sleep(0.02)
+            with guard:
+                holders -= 1
+
+    def rollout() -> None:
+        try:
+            asyncio.run(build())
+        except RuntimeError as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=rollout) for _ in range(rollouts)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return errors, most
+
+
+def test_rollouts_on_their_own_loops_share_harbors_image_build_lock(monkeypatch) -> None:
+    from harbor.environments.docker.docker import DockerEnvironment
+
+    # Harbor's own ``asyncio.Lock`` raises "is bound to a different event loop" for a waiter of a second loop, or
+    # leaves it waiting for good; a session's locks hold one build at a time, and every rollout builds.
+    monkeypatch.setattr(DockerEnvironment, "_image_build_locks", {})
+    harbor_rollouts.use_loop_free_build_locks()
+    assert isinstance(DockerEnvironment._image_build_locks, harbor_rollouts.LoopFreeLocks)
+    errors, most = build_on_own_loops(DockerEnvironment._image_build_locks, 8)
+    assert errors == [] and most == 1
+
+
+def test_a_session_gives_stdout_its_own_write_back_from_wandbs_capture(monkeypatch) -> None:
+    import io
+    import sys
+
+    from reef.observability.wandb import release_console_writes
+
+    console_capture = pytest.importorskip("wandb.sdk.lib.console_capture")
+
+    stream = io.StringIO()
+    original = stream.write
+    console_capture._patch(stream, {})
+    assert stream.write.__code__.co_name == "write_with_callbacks"
+    monkeypatch.setattr(sys, "stdout", stream)
+    release_console_writes()
+    assert stream.write == original
+    stream.write("plain\n")
+    assert stream.getvalue() == "plain\n"

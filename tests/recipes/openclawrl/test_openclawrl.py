@@ -15,8 +15,8 @@ from tests.support.trajectories import policy_trajectory
 from recipes.openclawrl import OpenClawRLJobData, OpenClawRLRecipe
 from recipes.openclawrl.judging import OpenClawRLJudgingSettings
 from recipes.openclawrl.prm import PRMJudge
-from recipes.openclawrl.processor import OpenClawRLJobSettings, OpenClawRLSamples
 from recipes.openclawrl.sessions import SessionIndex
+from recipes.openclawrl.stages import OpenClawRLJobSettings, OpenClawRLSamples
 from recipes.openclawrl.turns import TurnJudgment
 from reef.api.training import training_recipe_config
 from reef.control.scenario.live_objects import scenario_components
@@ -33,6 +33,9 @@ from reef.train.pipeline import TrainingPipeline
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.types import JobData
+
+#: The objectives and loss families that the OpenClaw-RL recipe provides on Slime.
+OPENCLAWRL = OpenClawRLRecipe.objectives["slime"]
 
 
 class FakeWorker:
@@ -319,7 +322,7 @@ def test_backend_passes_raw_rewards_through_without_normalization() -> None:
         for index, reward in enumerate((1.0, -1.0, 0.0, 1.0))
     )
     batch = JobData("s:openclawrl:1", tuple(sample for sample in samples))
-    result = prepare_slime_job(batch, "openclawrl", {}, StepScheduling(), step_size=4)
+    result = prepare_slime_job(batch, "openclawrl", {}, StepScheduling(), step_size=4, objectives=OPENCLAWRL)
     assert result.payload is not None
     assert result.payload["advantages"] == [1.0, -1.0, 0.0, 1.0]
     assert result.payload["loss"] == "openclawrl"

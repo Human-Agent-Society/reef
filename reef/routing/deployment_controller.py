@@ -94,7 +94,7 @@ class RoutingDeploymentController:
     only set stop intent. No monitor thread may mutate the container deployment. The startup future is joined
     before cleanup.
 
-    ``policy`` holds the router's settings. ``service`` holds the settings of the REEF service that the controller
+    ``policy`` holds the router's settings. ``service`` holds the settings of the Reef server that the controller
     reads.
 
     A new controller is not prepared: ``ownership``, ``control``, ``management``, ``event_stream`` and

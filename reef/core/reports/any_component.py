@@ -6,7 +6,7 @@ import functools
 from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar
 
-from reef.core.reports.base import ReportBase, ReportValidationError
+from reef.core.reports.base import JSON_SCHEMA_DIALECT, ReportBase, ReportValidationError
 
 __all__ = ["AnyComponentReport", "any_component_report", "shared_report_type"]
 
@@ -36,6 +36,21 @@ class AnyComponentReport(ReportBase):
             except ReportValidationError as exc:
                 refusals.append(f"{report_type.__name__}: {exc}")
         raise ReportValidationError("no component accepts this report: " + "; ".join(refusals))
+
+    @classmethod
+    def json_schema(cls) -> dict[str, Any]:
+        """The JSON Schema of the bodies that any of ``report_types`` takes: ``anyOf`` their schemas, without their
+        ``$schema`` keys, and ``title`` the class name. With no ``report_types``, the schema takes no body."""
+        schema: dict[str, Any] = {"$schema": JSON_SCHEMA_DIALECT, "title": cls.__name__}
+        members = [
+            {key: value for key, value in report_type.json_schema().items() if key != "$schema"}
+            for report_type in cls.report_types
+        ]
+        if members:
+            schema["anyOf"] = members
+        else:
+            schema["not"] = {}
+        return schema
 
 
 @functools.cache

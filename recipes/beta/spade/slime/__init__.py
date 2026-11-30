@@ -1,7 +1,8 @@
 """SPADE's Slime objective: task jobs that center the plays by SPADE's rule and carry the Designer's replies.
 
-Only Slime's training driver and the workers resolve this package, through the reference that the method package
-registers. It imports no torch, Ray or Slime.
+Slime resolves this package by the reference that the deployment names as its task objective
+(``recipe.config.job_parameters.objective``). It imports no torch, Ray or Slime, so a process without the GPU stack
+resolves it too.
 """
 
 from __future__ import annotations

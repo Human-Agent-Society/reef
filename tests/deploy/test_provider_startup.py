@@ -22,8 +22,8 @@ import reef
 from reef.cli import main
 from reef.deploy import orchestrator
 from reef.deploy.config_utils import DeployConfigError, load_config
-from reef.deploy.execution import validate_services
-from reef.deploy.inference import assemble_provider_services
+from reef.deploy.execution import validate_processes
+from reef.deploy.inference import assemble_provider_processes
 from reef.deploy.service_config import service_config_from_mapping
 
 
@@ -89,7 +89,7 @@ def test_provider_settings_use_shared_types_and_reach_the_child(tmp_path, monkey
     assert settings.port == 9001 and settings.host == "127.0.0.1"
     assert settings.allow_implicit_scenario_creation is False
     assert settings.recipe == "recipe" and settings.model_path is None
-    assert config["services"][0]["ready"][-1] == "http://127.0.0.1:9001/healthz"
+    assert config["processes"][0]["ready"][-1] == "http://127.0.0.1:9001/healthz"
     assert captured_stack["run_dir"] == tmp_path / ".reef/run"
     assert captured_stack["started"] and captured_stack["stopped"]
     assert not captured_stack["path"].exists()
@@ -183,7 +183,7 @@ def test_provider_temp_config_is_removed_if_stack_preparation_fails(tmp_path, mo
 @pytest.mark.parametrize("ready", [[], [1], [""], 42, {}])
 def test_invalid_readiness_commands_are_rejected(ready):
     with pytest.raises(DeployConfigError, match="ready must be"):
-        validate_services({"services": [{"name": "reef", "command": ["python"], "ready": ready}]}, "stack.yaml")
+        validate_processes({"processes": [{"name": "reef", "command": ["python"], "ready": ready}]}, "stack.yaml")
 
 
 @pytest.mark.usefixtures("provider_environment")
@@ -234,8 +234,8 @@ def test_provider_probe_uses_a_reachable_bind_address(host, probe_host):
             "upstream_model": "demo",
         }
     }
-    assemble_provider_services(config)
-    services = validate_services(config, "<command line>")
+    assemble_provider_processes(config)
+    services = validate_processes(config, "<command line>")
     assert services[0]["ready"][-1] == f"http://{probe_host}:8900/healthz"
 
 
@@ -244,16 +244,16 @@ def provider_config(**reef):
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.10", "reef.internal"])
-def test_a_service_that_other_machines_can_reach_requires_a_token(host):
+def test_a_reef_server_that_other_machines_can_reach_requires_a_token(host):
     with pytest.raises(DeployConfigError, match=r"reef\.tokens is empty"):
-        assemble_provider_services(provider_config(host=host))
+        assemble_provider_processes(provider_config(host=host))
     # An explicit choice serves without authentication.
-    assemble_provider_services(provider_config(host=host, allow_unauthenticated=True))
+    assemble_provider_processes(provider_config(host=host, allow_unauthenticated=True))
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost"])
-def test_a_loopback_service_starts_without_a_token(host):
-    assemble_provider_services(provider_config(host=host))
+def test_a_loopback_reef_server_starts_without_a_token(host):
+    assemble_provider_processes(provider_config(host=host))
 
 
 @pytest.fixture
@@ -275,7 +275,7 @@ def provider_service(tmp_path):
         def log_message(self, *args):
             pass
 
-    # Fail any optional training import in both the launcher and HTTP child.
+    # Fail any optional training import in both the launcher and the Reef server process.
     (tmp_path / "sitecustomize.py").write_text(
         "import sys\n"
         "class NoTrainingImports:\n"
@@ -385,7 +385,7 @@ def test_provider_cli_serves_and_records_feedback_without_yaml_or_gpu_imports(pr
 
 
 @pytest.mark.integration
-def test_readme_client_example_runs_twice_on_one_service(provider_service):
+def test_readme_client_example_runs_twice_on_one_reef_server(provider_service):
     pytest.importorskip("httpx", reason="the README example uses httpx")
     base_url, requests, log_path = provider_service
     root = Path(__file__).resolve().parents[2]

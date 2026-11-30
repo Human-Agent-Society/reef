@@ -41,7 +41,7 @@ class Sample2JobSettings(PluginSettings):
     Values: ``buffer_size`` and ``job_samples`` are each None or a positive
     int. The constructor refuses other values.
     Purpose: a stage's ``from_config`` parses it from
-    ``pipeline.sample2job.config`` and gives both fields to
+    ``recipe.jobs`` and gives both fields to
     ``Sample2Job.__init__``, where None means the default. A stage settings
     class that has more keys extends it.
     """

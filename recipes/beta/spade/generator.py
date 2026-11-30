@@ -1,17 +1,17 @@
 """The SPADE task generator: the Environment Designer's generations, with the hint based regret as its signal.
 
 One ``generate`` call is one generation: ``count`` proposals across the configured ``skills``, each a
-Designer call through the generator service (``reef.samples.generator``), with the last generation's
+Designer call through the generator (``reef.samples.generator``), with the last generation's
 results in the prompt as SPADE's experience section.
 
-``validate`` writes the task under the service's tasks root, runs Harbor's oracle and nop agents on it,
+``validate`` writes the task under the generator's tasks root, runs Harbor's oracle and nop agents on it,
 and removes it again: the generated-task recipe writes the valid task once more to run it.
 
 The generator keeps its state in its ``GeneratorState``, which is in the scenario's task store, and keeps no
 file of its own. ``generate`` keeps the open generation, its proposals and refusals, in the document
 ``open/<generation>``, named by the recipe's generation number as five digits. ``record_results`` closes it,
 also after later generations started or after a restart. For each train task that the recipe ran and that has
-``solution/hint.txt``, it plays the task ``hint_plays`` more times through the generator service, with that
+``solution/hint.txt``, it plays the task ``hint_plays`` more times through the generator, with that
 file appended to the instruction. These plays report on the ``hint`` arm, so the recipe does not train on
 them. It reports each proposal's score against the Designer's receipt: the mix of the task's plateau reward and
 its floored regret (``designer_score``), 0 for a refused one. It keeps the generation report in the document
@@ -20,7 +20,7 @@ trains (``centered_advantages``). Eval tasks and tasks that could not run get no
 and do not go into the experience. A second call for a closed generation does nothing. A restart reads the last
 report for the experience, and continues numbering after the reports and open generations.
 
-With ``train_designer``, each Designer call asks the generator service to keep the reply's sampled tokens in its
+With ``train_designer``, each Designer call asks the generator to keep the reply's sampled tokens in its
 inference record, and ``designer_advantages`` gives the recipe the advantages that the generation's report keeps.
 """
 
@@ -174,7 +174,7 @@ def saved_designer_advantages(state: GeneratorState, recipe_generation: int) -> 
 
 
 class SpadeTaskGenerator(TaskGenerator):
-    """The Designer's generations through the generator service, adapted by the regret of the last one.
+    """The Designer's generations through the generator, adapted by the regret of the last one.
 
     ``state`` holds the document ``open/<generation>`` of each open generation and the document
     ``report/<number>`` of each closed one, with each number as five digits. ``score_settings`` score each train
@@ -187,7 +187,7 @@ class SpadeTaskGenerator(TaskGenerator):
         self,
         *,
         scenario: str,
-        service: Generator,
+        generator_client: Generator,
         state: GeneratorState,
         count: int = DEFAULT_COUNT,
         skills: tuple[str, ...] = (),
@@ -215,7 +215,7 @@ class SpadeTaskGenerator(TaskGenerator):
         if turn_limit < 2:
             raise ValueError("turn_limit must be at least 2")
         self.scenario = scenario
-        self.service = service
+        self.generator_client = generator_client
         self.state = state
         self.count = count
         self.skills = skills
@@ -261,7 +261,7 @@ class SpadeTaskGenerator(TaskGenerator):
         try:
             return cls(
                 scenario=scenario,
-                service=HttpGenerator(generator_url),
+                generator_client=HttpGenerator(generator_url),
                 state=state,
                 count=int(config.get("count", DEFAULT_COUNT)),
                 skills=tuple(str(skill).strip() for skill in skill_names if str(skill).strip()),
@@ -280,7 +280,7 @@ class SpadeTaskGenerator(TaskGenerator):
             raise PluginConfigError(f"invalid SpadeTaskGenerator config: {exc}") from exc
 
     async def generate(self, request: TaskGenerationRequest) -> tuple[HarborTask, ...]:
-        """One generation: ``count`` Designer proposals; a failed service call ends it with what ran."""
+        """One generation: ``count`` Designer proposals; a failed generator call ends it with what ran."""
         if any(record.scenario != self.scenario for record in request.source_records):
             raise ValueError("source records must belong to the generator's scenario")
         # The recipe keeps its generation numbers when an upgrade drops this generator's state: never number below
@@ -331,7 +331,7 @@ class SpadeTaskGenerator(TaskGenerator):
             experience_text=experience_text(experience_for(self.experience, skill)),
         )
         tags = {"role": "designer", "generation": str(self.generation), **skill_tag(skill)}
-        return await self.service.propose(
+        return await self.generator_client.propose(
             designer_request,
             scenario=self.scenario,
             generation=self.generation,
@@ -355,13 +355,13 @@ class SpadeTaskGenerator(TaskGenerator):
         except (DuplicateTaskError, TaskNameConflictError) as exc:
             return TaskValidationResult((f"refused: {exc}",))
         try:
-            oracle = await self.service.check(written.path)
+            oracle = await self.generator_client.check(written.path)
         except GeneratorError as exc:
             self.save_error(task.name, str(exc))
             raise
         # A copy that was already staged belongs to its writer, which may be running it.
         if written.created:
-            await self.service.delete_task(task.name)
+            await self.generator_client.delete_task(task.name)
         return TaskValidationResult(() if oracle.is_solvable else (f"oracle check refused: {oracle.reason}",))
 
     async def hint_rewards(self, task: HarborTask, *, generation: int) -> tuple[float, ...]:
@@ -370,8 +370,8 @@ class SpadeTaskGenerator(TaskGenerator):
         Staging the task again returns the copy that the recipe ran. The plays report on the ``hint`` arm,
         which the recipe does not train on.
         """
-        rollouts = await self.service.run_rollouts(
-            (await self.service.write_task(task)).path,
+        rollouts = await self.generator_client.run_rollouts(
+            (await self.generator_client.write_task(task)).path,
             scenario=self.scenario,
             arm=HINT_ARM,
             count=self.hint_plays,
@@ -384,13 +384,13 @@ class SpadeTaskGenerator(TaskGenerator):
     async def write(self, task: HarborTask) -> WrittenTask:
         """Write a task; only a description-based generation's rerun may replace a conflicting name."""
         try:
-            return await self.service.write_task(task)
+            return await self.generator_client.write_task(task)
         except TaskNameConflictError:
             if "designer_record_id" in task.metadata:
                 raise
             # A reload cancelled this generation's earlier attempt; what it wrote under the name gives way.
-            await self.service.delete_task(task.name)
-            return await self.service.write_task(task)
+            await self.generator_client.delete_task(task.name)
+            return await self.generator_client.write_task(task)
 
     async def record_results(self, results: tuple[GeneratedTaskResult, ...], *, generation: int) -> None:
         """Close an open generation: save its report and experience, and report Designer rewards for train tasks."""
@@ -511,7 +511,7 @@ class SpadeTaskGenerator(TaskGenerator):
             metadata["regret"] = measure.regret
             metadata["return_without_hint"] = measure.record.return_without_hint
             metadata["return_with_hint"] = measure.record.return_with_hint
-        report_id = await self.service.report_proposal(
+        report_id = await self.generator_client.report_proposal(
             proposal.designer_record_id, scenario=self.scenario, score=score, metadata=metadata
         )
         return replace(proposal, designer_report_id=report_id)

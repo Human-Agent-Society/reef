@@ -1,23 +1,83 @@
-# sao
+# SAO
 
-Reproduction of [Single-Rollout Asynchronous Optimization](https://arxiv.org/abs/2607.07508) as a Reef weight-training recipe. SAO samples one rollout per prompt and grades each on its own: there is no comparison group and no barrier, a scored rollout joins the next optimizer step without waiting for siblings, and the next request is served by the updated weights. The package holds the method; the loop that drives it lives in [examples/imo_answerbench](examples/imo_answerbench/README.md).
+Single-Rollout Asynchronous Optimization ([arXiv:2607.07508](https://arxiv.org/abs/2607.07508)) trains on one scored
+rollout per prompt. A scored rollout joins the next optimizer step without waiting for other rollouts.
 
-- Paper: [arXiv:2607.07508](https://arxiv.org/abs/2607.07508)
-- Pins: `slime` pinned to `THUDM/slime@8a53b680e82932dabb48cbfcd34f749854400857` (via `pyproject.toml` `dependency-groups.runtime`); the completed comparison, on Slime `41014d1f`, trained `Qwen3-30B-A3B-Thinking-2507` on DeepMath pools at the paper's batch of 128 rollouts per step, without tools, and evaluated held-out AIME 2025, HMMT February 2025 and IMO-AnswerBench
-- Claim scope: in this setting SAO trained stably for 99 steps and gained 2 to 4 points on AIME and IMO-AnswerBench, within per-checkpoint intervals, while a GRPO(+DIS) control (reported, not shipped) matched it through step 40 and then shortened its responses until held-out accuracy collapsed. Two SAO seeds and two control runs, about 130 steps each; the paper's tool-integrated numbers are out of reach here, as the example README's Limitations explain.
+## What it trains
 
-## Layout
+The served model's weights. Each report gives one rollout's receipt and its score:
+
+```json
+{"references": ["<inference receipt>"], "score": 1.0}
+```
+
+The `sao` objective trains a critic (value model) beside the policy. It calibrates the policy gradient with the DIS
+ratio against the log-probabilities that the serving engine recorded for the rollout. One job holds `job-samples`
+rollouts from as many prompts.
+
+## When to use it
+
+- Each prompt gets one scored attempt, such as a math problem with a checker.
+- Each rollout should train as soon as it is scored, while the model keeps serving.
+
+For several scored attempts at each question, use [SDPO](../sdpo/README.md). For many attempts at one problem
+without a known answer, use [TTT-Discover](../tttd/README.md).
+
+## Requirements
+
+- The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
+- Docker: Harbor runs each task's verifier in a container.
+- Two GPUs for the example: the actor and the critic share one, the serving engine uses the other.
+
+## Run the example
+
+```bash
+cd recipes/sao/examples/imo_answerbench
+uv pip install -e .
+hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ~/models/Qwen2.5-1.5B-Instruct
+./run.sh
+```
+
+`run.py` solves three IMOAnswerBench problems in order, six scored rollouts each. With a batch of one, each rollout
+makes one job and one snapshot. The first ten steps train only the critic. The service log is `work/reef.log`.
+[SAO on IMOAnswerBench](examples/imo_answerbench/README.md) also has the paper-scale configurations, and
+[SAO on CEO-Bench](examples/ceobench/README.md) trains on long conversations.
+
+## Configuration
+
+- `recipe.jobs.job-samples`: the rollouts of one job. Set it to Slime's `global-batch-size`
+  (the paper uses 128, the smoke example 1).
+- `recipe.samples.max-artifact-lag`: how many artifacts a rollout may lag behind the served one and
+  still train ([`SAOSettings`](stages.py); 0 by default, 18 in the example).
+- `recipe.objective`: the options of [`slime/__init__.py`](slime/__init__.py), such as `length-adaptive-lambda` and
+  `lambda-alpha`, each the Slime flag `sao-<name>`.
+- `training.options`: the objective's Slime flags: `use-critic`, `eps-clip` and `eps-clip-high` (the DIS mask),
+  `critic-lr`, `critic-steps-per-actor` and `num-critic-only-steps`. The recipe refuses an `optimization` section.
+- `training.options` model flags, such as `padded-vocab-size` and `add-qkv-bias`: match them to the model family.
+
+The [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys.
+
+## Results
+
+- [IMOAnswerBench comparison](examples/imo_answerbench/README.md#results): Qwen3-30B-A3B-Thinking-2507, 128
+  rollouts per step, no tools. SAO trained stably for 99 steps and gained 2 to 4 points on AIME 2025 and
+  IMO-AnswerBench, within the per-checkpoint intervals. A GRPO(+DIS) control fell to 9.6% on AIME 2025 by step 140.
+- [CEO-Bench](examples/ceobench/README.md#results): one rollout of Qwen3.6-27B trained in the run completed the
+  game with $257,682; the untrained rollout went bankrupt on day 255.
+
+## Files
 
 ```text
 sao/
-  recipe.py       SAORecipe: default objective, loss family "sao", default stages
-  processor.py    SAOSamples and SAOJobData: one scored rollout is one unit, the global batch size of units a step
-  slime/          the Slime objective and the loss family: DIS ratio, critic (value model)
+  __init__.py            exports the recipe and its stages; registers the sao objective
+  recipe.py              SAORecipe: the report contract ScoredRolloutReport, the sao objective, the stages
+  stages.py              SAOSamples (one scored rollout, one sample) and SAOJobData
+  slime/
+    __init__.py          the Slime loss family: the DIS ratio, the critic schedule, the --sao-* flags
+    objective.py         the torch objective that Slime's workers load
   examples/
-    imo_answerbench/  the runnable loop: three IMOAnswerBench problems as Harbor tasks
-    ceobench/         CEO-Bench through Reef, trained by the rollout
+    imo_answerbench/     three IMOAnswerBench problems as Harbor tasks, and the batch-128 comparison
+    ceobench/            CEO-Bench through Reef, trained in the rollout
 ```
 
-## Where the rest is documented
-
-[The sao recipe page](../../docs/user-guide/recipes/sao.rst) covers configuration (the `pipeline` section) and runtime metrics, [Evolve your model](../../docs/user-guide/evolve-your-model.rst) walks the training stack, and the [example README](examples/imo_answerbench/README.md) records implementation details, distance from the paper's protocol, and the completed comparison.
+The tests are in [`tests/recipes/sao/`](../../tests/recipes/sao/).

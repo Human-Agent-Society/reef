@@ -28,10 +28,11 @@ from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
 from reef.tinker.weights import TinkerSamplerWeights
 from reef.train.component import TrainingJob, job_id_for
+from reef.train.objectives import RecipeObjectives
 from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.component import TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment
-from reef.train.tinker_backend.objectives import TinkerObjective, register_objective, unregister_objective
+from reef.train.tinker_backend.objectives import TinkerObjective
 from reef.train.tinker_backend.signals import TrainingSignal
 from reef.train.types import JobData, TrajectorySample
 
@@ -126,12 +127,13 @@ class SampleObjective(TinkerObjective):
         )
 
 
+#: The declaration of a recipe that provides ``SampleObjective`` on Tinker.
+OBJECTIVES = {"tinker": RecipeObjectives({SampleObjective.name: f"{__name__}:SampleObjective"})}
+
+
 @pytest.fixture
 def objective():
-    value = SampleObjective()
-    register_objective(value.name, value)
-    yield value
-    unregister_objective(value.name)
+    return SampleObjective()
 
 
 @pytest.fixture(autouse=True)
@@ -206,12 +208,12 @@ def remote_engine_config(tmp_path):
 
 
 def serving_config(config):
-    """The serving runtime config that the HTTP service builds for the deployment ``config``."""
+    """The serving runtime config that the Reef server builds for the deployment ``config``."""
     return serving_runtime_config(service_config_from_mapping(config), TinkerDeployment(), None)
 
 
 def build(config, monkeypatch, engines):
-    """The component and serving runtime the HTTP service builds, over the SDK double and the engine double."""
+    """The component and serving runtime the Reef server builds, over the SDK double and the engine double."""
     monkeypatch.setattr("reef.train.tinker_backend.client.TinkerSDKClient", RemoteClient)
     monkeypatch.setattr("reef.tinker.sampling.TinkerSDKSampler", UnusedSampler)
     seen = {}
@@ -228,7 +230,7 @@ def build(config, monkeypatch, engines):
 
     monkeypatch.setattr(RemoteServingRuntimeFactory, "__call__", serve)
     component, inference = connect_training_objects(
-        service_config_from_mapping(config), model_path="Qwen/Qwen3-8B", default_parameters={}
+        service_config_from_mapping(config), model_path="Qwen/Qwen3-8B", default_parameters={}, objectives=OBJECTIVES
     )
     # The test runs the jobs in this process, as the training service does.
     component.start_jobs()
@@ -253,7 +255,7 @@ def train(component, inference, objective, scenario, sample, start=None):
 
 def test_local_engines_run_on_an_inference_component_that_reef_serve_starts(tmp_path):
     config, _ = resolve_deployment_config(local_engine_config(tmp_path), None, tmp_path / "serve.yaml")
-    component, http = config["services"]
+    component, http = config["processes"]
     assert (component["name"], http["name"], http["depends_on"]) == ("inference", "reef", ["inference"])
     url = config["reef"]["inference_remote"]["url"]
     port = url.rsplit(":", 1)[1]
@@ -269,7 +271,7 @@ def test_local_engines_run_on_an_inference_component_that_reef_serve_starts(tmp_
         port,
     ]
     assert component["ready"][-1] == port
-    # The HTTP service starts the engines before it serves.
+    # The Reef server starts the engines before it serves.
     assert config["ready_timeout"] >= component["ready_timeout"]
     # Both children inherit generated tokens; none is written into the configuration.
     import os
@@ -287,7 +289,7 @@ def test_local_engines_run_on_an_inference_component_that_reef_serve_starts(tmp_
 
 def test_remote_engines_keep_the_section_and_start_no_local_component(tmp_path):
     config, _ = resolve_deployment_config(remote_engine_config(tmp_path), None, tmp_path / "serve.yaml")
-    assert [service["name"] for service in config["services"]] == ["reef"]
+    assert [service["name"] for service in config["processes"]] == ["reef"]
     assert config["reef"]["inference_remote"] == {
         "url": "https://gpu-host.example",
         "control_token_env": "REEF_REMOTE_CONTROL_TOKEN",
@@ -406,7 +408,7 @@ def test_tinker_samples_in_process_without_engines(tmp_path):
     raw = local_engine_config(tmp_path)
     raw["inference"] = {"model-path": "Qwen/Qwen3-8B"}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
-    assert [service["name"] for service in config["services"]] == ["reef"]
+    assert [service["name"] for service in config["processes"]] == ["reef"]
     assert not local_model_required(config)
     assert not TinkerDeployment.requires_local_model
     assert serving_config(config)["type"] == "tinker"

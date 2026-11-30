@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ReportBase, ScoredRolloutReport
 from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.generated_tasks.processor import GeneratedTaskJobData, GeneratedTaskSamples, GeneratedTaskSettings
+from reef.recipe.generated_tasks.stages import GeneratedTaskJobData, GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples import Record2Sample
 from reef.train.pipeline import PipelineSpec
 
@@ -19,7 +19,7 @@ class GeneratedTaskRecipe(WeightTrainingRecipe):
     The recipe binds the report contract and names no objective. Its stages are
     ``GeneratedTaskSamples`` and ``GeneratedTaskJobData``; the deployment's
     ``pipeline`` section gives their config: the rounds, their pace, the source
-    sessions, the task generator, and the generator service in
+    sessions, the task generator, and the generator in
     ``record2sample``, and the tasks of one job in ``sample2job``. Without
     ``rounds``, no round runs, and the recipe trains only the train tasks that
     earlier generations saved. Each job is a task job: the
@@ -27,7 +27,7 @@ class GeneratedTaskRecipe(WeightTrainingRecipe):
     says in the backend's own shape: ``objective``, a dotted reference to a method
     that the deployment provides, and the rollouts (``rollout`` on Tinker, ``harbor``
     on Slime). The recipe requires both: the deployment's training component checks them
-    (``reef.control.scenario.live_objects.check_recipe_objects``). With ``designer_delay``
+    (``reef.control.scenario.live_objects.check_recipe_objects``). With ``recipe.samples.designer_delay``
     above 0, the task jobs also train the Designer's replies (``carries_delayed_samples``),
     so the training backend and the objective must train delayed samples: ``check_recipe_objects``
     refuses the deployment otherwise, and the stages build only the delayed samples that the

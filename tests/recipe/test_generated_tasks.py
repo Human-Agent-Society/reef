@@ -50,7 +50,7 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.generated_tasks import GeneratedTaskJobData, GeneratedTaskRecipe
-from reef.recipe.generated_tasks import processor as processor_module
+from reef.recipe.generated_tasks import stages as stages_module
 from reef.recipe.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
@@ -59,7 +59,14 @@ from reef.recipe.generated_tasks.generator import (
     RolledOutTask,
     TaskValidationResult,
 )
-from reef.recipe.generated_tasks.processor import (
+from reef.recipe.generated_tasks.results import (
+    DesignerReplies,
+    TaskRolloutResult,
+    delivered_generations,
+    designer_replies,
+    rollout_results,
+)
+from reef.recipe.generated_tasks.stages import (
     DELIVERY_RECEIPT,
     DeliveryJob,
     DeliveryOutcome,
@@ -69,13 +76,6 @@ from reef.recipe.generated_tasks.processor import (
     GenerationOutcome,
     StoredGeneratorState,
     train_task_names,
-)
-from reef.recipe.generated_tasks.results import (
-    DesignerReplies,
-    TaskRolloutResult,
-    delivered_generations,
-    designer_replies,
-    rollout_results,
 )
 from reef.recipe.loading import load_recipe
 from reef.samples import NoSamples, Record2Sample, RecordSet, SampleResult
@@ -182,7 +182,7 @@ def test_in_manual_mode_a_client_chooses_the_generated_tasks_that_train(tmp_path
         "artifact_id": "r-1",
         "samples": [stage_item_id("tasks", "generated-tasks/harbor-00000-001")],
     }
-    p.queue_requests([TrainingRequest.from_dict(payload, request_id="train-1")])
+    p.queue_requests([TrainingRequest.from_json(payload, request_id="train-1")])
     assert p.ready(BATCH_SIZE) and handed_out_names(p) == ["harbor-00000-001"]
     assert train_job(p) == ["harbor-00000-001"]
     assert set(rollout_results(p.record2sample.task_store)) == {"harbor-00000-001"}
@@ -558,7 +558,7 @@ class FailingGenerator(ScriptedGenerator):
 
     async def generate(self, request: TaskGenerationRequest) -> tuple[HarborTask, ...]:
         self.requests.append(request)
-        raise RuntimeError("the generator service is down")
+        raise RuntimeError("the generator is down")
 
 
 def test_a_generator_that_always_fails_stops_at_the_round_limit(tmp_path: Path) -> None:
@@ -759,7 +759,7 @@ def test_replayed_sessions_of_a_complete_generation_are_not_used_again_and_do_no
     ("config", "message"),
     [
         ({"buffer_size": 0}, "buffer_size must be None or a positive int"),
-        ({"rounds": 1, "description": "x"}, "pipeline.record2sample.config.generator"),
+        ({"rounds": 1, "description": "x"}, "recipe.samples.generator"),
         ({"source_records_per_round": 1}, "needs a source_tag"),
         ({"source_tag": "session"}, "name=value"),
         ({**SOURCES, "min_source_records_per_round": 3}, "from 0 to source_records_per_round"),
@@ -770,7 +770,7 @@ def test_a_processor_configuration_that_cannot_train_is_refused(config: dict[str
         processor(**config)
 
 
-def test_rounds_need_a_description_the_generator_service_and_task_storage() -> None:
+def test_rounds_need_a_description_the_generator_and_task_storage() -> None:
     def built(**config: object) -> GeneratedTaskSamples:
         context = PipelineContext("tasks")
         sample_settings, _ = stage_settings({"rounds": 1, **config})
@@ -986,7 +986,7 @@ def test_a_pipeline_section_that_names_no_usable_stage_is_refused(pipeline: Mapp
 @pytest.mark.parametrize(
     ("generator", "message"),
     [
-        (f"{SUPPORT_MODULE}:ScriptedGenerator.missing", "cannot import pipeline.record2sample.config.generator"),
+        (f"{SUPPORT_MODULE}:ScriptedGenerator.missing", "cannot import recipe.samples.generator"),
         ("reef.recipe.generated_tasks:GeneratedTaskRecipe", "must name a class that inherits TaskGenerator"),
         ("reef.recipe.generated_tasks:TaskGenerator", "names an abstract class"),
     ],
@@ -1848,7 +1848,7 @@ def test_a_designer_reply_store_that_fails_leaves_the_generation_for_a_later_del
     def unsaved(*args: object) -> None:
         raise OSError("the task store is read-only")
 
-    monkeypatch.setattr(processor_module, "save_designer_replies", unsaved)
+    monkeypatch.setattr(stages_module, "save_designer_replies", unsaved)
     train_job(p)
     looked(p)
     store = stage_of(p).task_store

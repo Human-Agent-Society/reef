@@ -53,7 +53,7 @@ with truncated importance sampling capped at 2 and it skips the first three
 response tokens.
 
 The teacher is a frozen copy (EMA=0) of the stage's initial weights
-(`sdft-teacher-update-rate: 0`). With non-zero EMA, we did observe SDFT training collapse with model drifting.
+(`recipe.objective.teacher-update-rate: 0`). With non-zero EMA, we did observe SDFT training collapse with model drifting.
 
 `run.py` starts each stage from the previous stage's HF export and the first
 stage starts from the base model. The stack uses eight GPUs: four for the

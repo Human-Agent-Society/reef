@@ -88,6 +88,11 @@ def test_the_family_declares_its_truncation_so_score_centering_can_correct_it() 
         with pytest.raises(RuntimeError, match="--tis-clip, which must be finite and > 0"):
             spec.validate_specific_args(SimpleNamespace(tis_clip=cap), "the recipe")
 
-    args = sao_args(loss_family="importance_sampling", tis_clip=2.0)
+    # The driver stamps a built-in family's reference too.
+    args = sao_args(
+        loss_family="importance_sampling",
+        loss_family_ref="reef.train.slime_backend.importance_sampling:ImportanceSamplingAlgorithm",
+        tis_clip=2.0,
+    )
     configure_reef_loss_args(args)
     assert set(ROLLOUT_KEYS) <= set(args.custom_rollout_data_keys)

@@ -25,7 +25,7 @@ from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.core.prompts import untrusted_text
 from reef.core.trajectories import atif_messages
-from reef.harness.tasks.model_binding import ModelBinding
+from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree import TreePatch
 from reef.harness.tree.checks import directive_shaped, secret_shaped
 from reef.train.harness_backend import Method, MethodJob, Trace
@@ -224,8 +224,10 @@ class ACE(Method):
     A job reads the runs of its material, the traces with a score or a reply, in order and at most
     ``max_traces_per_step`` of them. For each run, the Reflector's tags add to the counts of the bullets, and the
     Curator's ``ADD`` operations add bullets. Then the job removes the harmful bullets and the bullets past the
-    cap, writes ``state/playbook.json``, and renders the playbook into ``rules.md``. The job's notes count what
-    happened:
+    cap, writes ``state/playbook.json``, and renders the playbook into ``rules.md``. A Reflector reply that is not
+    the asked JSON skips its run; a Curator reply that is not adds no bullet, but the run's tags still count. When
+    the new tree fails ``services.check``, the job writes neither file. The job reads traces only: the text of a
+    training request reaches neither the Reflector nor the Curator. The job's notes count what happened:
 
     ``traces``, ``runs``, ``read``
         The traces of the job's material, the runs among them, and the runs that the Reflector read.

@@ -22,7 +22,6 @@ from __future__ import annotations
 from argparse import Namespace
 
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.loss_families import register_loss_family
 from reef.train.slime_backend.task_advantages import TASK_ADVANTAGES_PATH
 
 #: The data source that serves a dataset job's or a task job's prompts to Slime's rollout manager.
@@ -31,7 +30,6 @@ DATASET_SOURCE_PATH = "reef.train.slime_backend.dataset_source.ReefDatasetSource
 SLIME_DEFAULT_SOURCE_PATH = "slime.data.data_source.RolloutDataSourceWithBuffer"
 
 
-@register_loss_family
 class SlimeNativeAlgorithm(SlimeAlgorithm):
     """Slime's ``policy_loss`` on the advantages that Slime computes from its own rollouts' rewards."""
 

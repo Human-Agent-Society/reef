@@ -1,6 +1,6 @@
 """Process orchestrator behind ``reef serve``.
 
-Starts independent services concurrently while honoring readiness dependencies,
+Starts the processes of a deployment concurrently while honoring readiness dependencies,
 mirrors child output, watches for unexpected exits, and tears the stack down
 in reverse order on signal. Assembly of the Reef HTTP application itself
 lives in :mod:`reef.api.assembly`; CLI syntax lives in :mod:`reef.deploy.cli`.
@@ -51,15 +51,16 @@ from reef.deploy.deployment_config import (
     reject_null_settings,
     selected_weight_training,
     translate_layout,
+    translate_override_key,
     translate_references,
 )
 from reef.deploy.diagnostics import startup_report
-from reef.deploy.execution import service_executor_config, service_executor_selection, validate_services
-from reef.deploy.generator import attach_generator_service
-from reef.deploy.inference import assemble_provider_services, command_line_config, resolve_model_paths
+from reef.deploy.execution import process_executor_config, process_executor_selection, validate_processes
+from reef.deploy.generator import attach_generator_process
+from reef.deploy.inference import assemble_provider_processes, command_line_config, resolve_model_paths
 from reef.deploy.process import DEFAULT_GRACE_TIMEOUT_SECONDS, log_status
 from reef.deploy.service_config import normalize_service_config, service_config_from_mapping, service_override
-from reef.deploy.training import assemble_training_services, local_model_required
+from reef.deploy.training import assemble_training_processes, local_model_required
 from reef.execution.executor import Executor
 from reef.execution.executor.config import ExecutorSelection, role_executor_settings, select_executor
 from reef.execution.executor.ray import RayExecutor
@@ -91,17 +92,17 @@ class _Stack:
     """Dependency orchestration over Executor RPCs, independent of placement.
 
     ``routing_controller`` is None for an ordinary deployment, which keeps its behavior unchanged. Otherwise
-    the stack begins router startup in the background (``begin_start``) before it launches the services, so
+    the stack begins router startup in the background (``begin_start``) before it launches the processes, so
     the router may still be starting while they launch; once they are ready, ``complete_start`` joins that
     startup and opens admission. The stack ticks the controller while running, forwards stop intent to it,
     and shuts it down before the executors. Controller shutdown releases its registry lock. The outer
-    orchestrator releases the separate control directory after service-executor shutdown.
+    orchestrator releases the separate control directory after the executors of the processes shut down.
     """
 
     def __init__(
         self,
         config: dict[str, Any],
-        services: Sequence[dict[str, Any]],
+        processes: Sequence[dict[str, Any]],
         run_dir: Path,
         ready_timeout_default: int,
         config_path: str | Path,
@@ -109,12 +110,12 @@ class _Stack:
         routing_controller: RoutingDeploymentController | None = None,
     ) -> None:
         self.config = copy.deepcopy(config)
-        self.services = services
+        self.processes = processes
         self.run_dir = run_dir
         self.ready_timeout_default = ready_timeout_default
         self.config_path = Path(config_path)
         # Where the deployment's dotted recipe package lives (see
-        # ``recipe_source_root``); every service gets it on ``PYTHONPATH``.
+        # ``recipe_source_root``); every process gets it on ``PYTHONPATH``.
         self.source_root = source_root
         self.routing_controller = routing_controller
         self._executors: dict[str, Executor] = {}
@@ -142,33 +143,33 @@ class _Stack:
                 handle.write(content)
             print(content, end="", flush=True)
 
-    def _wait_ready(self, service: Mapping[str, Any], executor: Executor, deadline: float) -> None:
+    def _wait_ready(self, process: Mapping[str, Any], executor: Executor, deadline: float) -> None:
         while not self._stopping.is_set() and not self.stop_requested:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                timeout = service.get("ready_timeout", self.ready_timeout_default)
-                raise TimeoutError(f"service {service['name']!r} did not become ready within {timeout}s")
+                timeout = process.get("ready_timeout", self.ready_timeout_default)
+                raise TimeoutError(f"process {process['name']!r} did not become ready within {timeout}s")
             try:
                 ready = executor.rpc(
-                    0, "probe", args=(service["name"], min(5, remaining)), timeout=min(5, remaining) + 2
+                    0, "probe", args=(process["name"], min(5, remaining)), timeout=min(5, remaining) + 2
                 )
             except Exception:
                 # A failed probe can be the first observation of a child's exit.
                 # Preserve its last output without replacing the startup error.
                 with suppress(Exception):
-                    self._drain_log(service["name"])
+                    self._drain_log(process["name"])
                 raise
-            self._drain_log(service["name"])
+            self._drain_log(process["name"])
             if ready:
                 return
             self._stopping.wait(min(0.25, max(0, deadline - time.monotonic())))
         raise InterruptedError("stack stopped during startup")
 
-    def _prepare_services(self, services: Sequence[dict[str, Any]]) -> None:
-        # Only prepare eligible services: an explicitly managed Ray head may
+    def _prepare_processes(self, processes: Sequence[dict[str, Any]]) -> None:
+        # Only prepare eligible processes: an explicitly managed Ray head may
         # itself be an upstream dependency. Placement does not load models.
-        selections = [service_executor_selection(self.config, service) for service in services]
-        ray_services = any(
+        selections = [process_executor_selection(self.config, process) for process in processes]
+        ray_processes = any(
             issubclass(Executor.get_class(selection.settings.backend), RayExecutor) for selection in selections
         )
         ray_roles = any(
@@ -176,33 +177,33 @@ class _Stack:
             for role in ("training", "rollout")
             if role in self.config.get("execution", {})
         )
-        if services and self._ray_runtime is None and (ray_services or ray_roles):
+        if processes and self._ray_runtime is None and (ray_processes or ray_roles):
             address = os.environ.get("RAY_ADDRESS") or self.config.get("reef", {}).get("ray_address")
             address = interpolate_config(self.config, address) if address else None
             # Local Slime drivers connect to an explicitly supplied cluster
             # themselves, after their dependencies (possibly a Ray head) are ready.
             # Without an address, own one runtime without reserving driver GPUs.
-            if ray_services or not address or address == "local":
+            if ray_processes or not address or address == "local":
                 self._ray_runtime = acquire_ray_runtime(address)
                 address = self._ray_runtime.address
             self.config.setdefault("reef", {})["ray_address"] = address
         # Publish all eligible endpoints before any of their processes start.
-        for service, selection in zip(services, selections, strict=True):
-            self._prepare_service(service, selection)
+        for process, selection in zip(processes, selections, strict=True):
+            self._prepare_process(process, selection)
 
-    def _prepare_service(self, service: Mapping[str, Any], selection: ExecutorSelection) -> None:
-        name = service["name"]
-        for dependency in service.get("depends_on") or []:
+    def _prepare_process(self, process: Mapping[str, Any], selection: ExecutorSelection) -> None:
+        name = process["name"]
+        for dependency in process.get("depends_on") or []:
             if not self._is_alive(dependency):
-                raise RuntimeError(f"service {name!r} requires healthy dependency {dependency!r}")
+                raise RuntimeError(f"process {name!r} requires healthy dependency {dependency!r}")
         log_status(f"{name}: executor={selection.settings.backend} ({selection.reason})")
         address = self.config.get("reef", {}).get("ray_address")
         if address:
-            service = {**service, "env": {"RAY_ADDRESS": address, **service.get("env", {})}}
+            process = {**process, "env": {"RAY_ADDRESS": address, **process.get("env", {})}}
         executor = Executor.create(
-            service_executor_config(
+            process_executor_config(
                 self.config,
-                service,
+                process,
                 self.run_dir / name,
                 self.ready_timeout_default,
                 self.config_path,
@@ -213,27 +214,27 @@ class _Stack:
         # Register immediately: prepare/start/readiness failures must release it.
         self._executors[name] = executor
         info = executor.rpc(0, "describe", timeout=30)
-        endpoint = service.get("endpoint")
+        endpoint = process.get("endpoint")
         if endpoint:
-            host = interpolate_config(self.config, service.get("advertise_host", info["host"]))
+            host = interpolate_config(self.config, process.get("advertise_host", info["host"]))
             host = f"[{host}]" if ":" in host and not host.startswith("[") else host
             endpoint = interpolate_config(self.config, endpoint).replace("{host}", host)
             self.config.setdefault("endpoints", {})[name] = endpoint
 
-    def _start_service(self, service: Mapping[str, Any], config: dict[str, Any]) -> None:
-        name = service["name"]
+    def _start_process(self, process: Mapping[str, Any], config: dict[str, Any]) -> None:
+        name = process["name"]
         executor = self._executors[name]
         if self._stopping.is_set() or self.stop_requested:
             raise InterruptedError("stack stopped during startup")
         executor.rpc(0, "prepare", args=(config,), timeout=30)
         if self._stopping.is_set() or self.stop_requested:
             raise InterruptedError("stack stopped during startup")
-        deadline = time.monotonic() + float(service.get("ready_timeout", self.ready_timeout_default))
+        deadline = time.monotonic() + float(process.get("ready_timeout", self.ready_timeout_default))
         executor.rpc(0, "start", timeout=30)
         info = executor.rpc(0, "describe", timeout=30)
         with (self.run_dir / f"{name}.worker.json").open("w") as handle:
             json.dump(info, handle)
-        self._wait_ready(service, executor, deadline)
+        self._wait_ready(process, executor, deadline)
         endpoint = config.get("endpoints", {}).get(name)
         log_status(f"{name}: ready" + (f" at {endpoint}" if endpoint else ""))
 
@@ -243,29 +244,29 @@ class _Stack:
                 self.routing_controller.begin_start()
             # Launch/readiness tasks never mutate the deployment config. The
             # coordinator alone publishes addresses and unlocks dependents.
-            with ThreadPoolExecutor(max_workers=max(1, len(self.services)), thread_name_prefix="reef-start") as pool:
+            with ThreadPoolExecutor(max_workers=max(1, len(self.processes)), thread_name_prefix="reef-start") as pool:
                 try:
-                    pending = list(self.services)
+                    pending = list(self.processes)
                     running: dict[Future[None], str] = {}
                     ready: set[str] = set()
                     while pending or running:
                         if self._stopping.is_set() or self.stop_requested:
                             raise InterruptedError("stack stopped during startup")
                         eligible = [svc for svc in pending if ready.issuperset(svc.get("depends_on", []))]
-                        self._prepare_services(eligible)
-                        for service in eligible:
-                            pending.remove(service)
-                            future = pool.submit(self._start_service, service, copy.deepcopy(self.config))
-                            running[future] = service["name"]
+                        self._prepare_processes(eligible)
+                        for process in eligible:
+                            pending.remove(process)
+                            future = pool.submit(self._start_process, process, copy.deepcopy(self.config))
+                            running[future] = process["name"]
                         done, _ = wait(running, timeout=0.25, return_when=FIRST_COMPLETED)
                         for future in done:
                             future.result()
                             ready.add(running.pop(future))
                         # Readiness is not a permanent liveness guarantee. A
-                        # previously ready service may die while peers load.
+                        # previously ready process may die while peers load.
                         for name in ready:
                             if not self._is_alive(name):
-                                raise RuntimeError(f"service {name!r} exited during startup")
+                                raise RuntimeError(f"process {name!r} exited during startup")
                 except BaseException:
                     # Wake peer readiness loops before joining launch tasks.
                     # Join first so none can create a process after cleanup.
@@ -427,6 +428,7 @@ def resolve_deployment_config(
     """Resolve a public layout and its selected schemas without starting processes or downloading models."""
     resolved_config_path = Path(source).resolve()
     config = translate_layout(config)
+    overrides = {translate_override_key(key): value for key, value in (overrides or {}).items()}
     selected, source_root = _component_selection(config, overrides or {}, resolved_config_path)
     if source_root is not None:
         log_status(f"recipe package resolves from {source_root}")
@@ -454,10 +456,10 @@ def resolve_deployment_config(
                 raise DeployConfigError(f"--{flag} must be non-empty")
         normalized_config = normalize_component_config(normalize_service_config(config), arguments)
         if training:
-            assemble_training_services(normalized_config)
+            assemble_training_processes(normalized_config)
         else:
-            assemble_provider_services(normalized_config)
-        attach_generator_service(normalized_config)
+            assemble_provider_processes(normalized_config)
+        attach_generator_process(normalized_config)
     except DeployConfigError:
         raise
     except ValueError as exc:
@@ -479,7 +481,7 @@ class LoadedDeployment:
     Values: ``path`` is the resolved config file, or ``<cwd>/<command line>`` for a configuration from the command
     line (``from_file`` false). ``given`` is the configuration as written; ``resolved`` is it in the resolved layout
     with ``overrides`` (``resolve_deployment_config``), and ``source_root`` the directory its relative paths
-    name, or None. ``services`` are the deployment's services (``validate_services``). ``source`` names the configuration
+    name, or None. ``processes`` are the processes that ``reef serve`` starts (``validate_processes``). ``source`` names the configuration
     for the startup log.
 
     Purpose: ``load_deployment`` makes it for both ``reef serve`` and ``reef serve --service``, so that one
@@ -491,26 +493,26 @@ class LoadedDeployment:
     given: Mapping[str, Any]
     resolved: dict[str, Any]
     source_root: Path | None
-    services: list[dict[str, Any]]
+    processes: list[dict[str, Any]]
     source: str
 
 
 def load_deployment(config_path: str | None, overrides: dict[str, str] | None) -> LoadedDeployment:
     """Read the configuration at ``config_path``, or from the command line, apply ``overrides`` and check the
-    services; raise as ``resolve_deployment_config`` and ``validate_services``."""
+    processes; raise as ``resolve_deployment_config`` and ``validate_processes``."""
     path = Path(config_path).expanduser().resolve() if config_path else Path.cwd() / "<command line>"
     given = load_config(path, interpolate_env=False) if config_path else command_line_config(os.environ)
     source = _config_source(path if config_path else None)
     resolved, source_root = resolve_deployment_config(given, overrides, path)
     return LoadedDeployment(
-        path, config_path is not None, given, resolved, source_root, validate_services(resolved, path), source
+        path, config_path is not None, given, resolved, source_root, validate_processes(resolved, path), source
     )
 
 
 def run_one_service(config_path: str | None, overrides: dict[str, str] | None, service: str) -> int:
     """Run the one service ``service`` of the deployment in this process, until a signal stops it.
 
-    The process starts no other child: the inference engines, the other services and the shared store run on
+    The process starts no other process: the inference engines, the other services and the shared store run on
     their own. It reads and checks the configuration as ``reef serve`` does (``load_deployment``).
     """
     loaded = load_deployment(config_path, overrides)
@@ -553,20 +555,20 @@ def _run_orchestrator(
         return 0
     for line in report:
         log_status(line)
-    config, services, source_root = loaded.resolved, loaded.services, loaded.source_root
+    config, processes, source_root = loaded.resolved, loaded.processes, loaded.source_root
     if local_model_required(config):
         resolve_model_paths(config)
     temp_config_path: Path | None = None
     routing_controller: RoutingDeploymentController | None = None
-    # Routing is always owned by this process: it runs the router container and the REEF child together.
+    # Routing is always owned by this process: it runs the router container and the Reef server together.
     if config_value(config, "reef", "routing_manifest"):
         settings = service_config_from_mapping(config)
         if settings.routing_deployment.lifecycle != "managed":
             raise DeployConfigError("external routing runs only with reef serve --service inference")
-        if any(service_executor_selection(config, service).settings.backend != "uni" for service in services):
-            raise DeployConfigError("managed routing requires uni execution for every native service")
-        if len(services) != 1 or services[0]["name"] != "reef":
-            raise DeployConfigError("managed routing requires a record-only REEF service with external providers")
+        if any(process_executor_selection(config, process).settings.backend != "uni" for process in processes):
+            raise DeployConfigError("managed routing requires uni execution for every process")
+        if len(processes) != 1 or processes[0]["name"] != "reef":
+            raise DeployConfigError("managed routing requires a record-only Reef server with external providers")
         routing_controller = RoutingDeploymentController(
             settings.routing_deployment, settings.routed_service(), DockerComposeRuntime()
         )
@@ -595,10 +597,10 @@ def _run_orchestrator(
             if routing_controller.stop_requested:
                 raise DeployStartupError("routing deployment interrupted during preparation")
             config["reef"]["routing_manifest"] = str(routing_controller.directory / "manifest.yaml")
-            services[0].setdefault("env", {})["REEF_ROUTING_CONTROL_FILE"] = str(
+            processes[0].setdefault("env", {})["REEF_ROUTING_CONTROL_FILE"] = str(
                 routing_controller.directory / "control.json"
             )
-        # Children read the resolved layout, never the public file; a routed child reads the rendered manifest.
+        # Processes read the resolved layout, never the public file; a routed Reef server reads the rendered manifest.
         temp_config_path = _write_resolved_config(config)
         resolved_config_path = temp_config_path
         run_dir = Path(config_value(config, "run_dir", default="/tmp/reef-stack") or "/tmp/reef-stack")
@@ -607,7 +609,7 @@ def _run_orchestrator(
 
         stack = _Stack(
             config,
-            services,
+            processes,
             run_dir,
             ready_timeout_default,
             resolved_config_path,
@@ -624,7 +626,7 @@ def _run_orchestrator(
                 log_status("received signal during startup, shutting down")
                 raise KeyboardInterrupt
 
-        # block() installs the steady-state handler only after every service is
+        # block() installs the steady-state handler only after every process is
         # ready. Until then, interruption must unwind start() and stop its peers.
         previous_sigterm = signal.signal(signal.SIGTERM, interrupt_startup)
         previous_sigint = signal.getsignal(signal.SIGINT)
@@ -654,7 +656,7 @@ def _run_orchestrator(
                 routing_controller.shutdown()
         finally:
             if routing_controller is not None:
-                # The REEF child has stopped by now; its control socket directory can go.
+                # The Reef server has stopped by now; its control socket directory can go.
                 try:
                     routing_controller.release_control_directory()
                 except (OSError, RoutingDeploymentError) as exc:
@@ -743,10 +745,10 @@ def main(argv: Sequence[str] | None = None) -> None:
 
 
 def run_service(config_path: str | Path | None = None) -> int:
-    """Run the internal Reef HTTP child from the orchestrator's config."""
+    """Run the Reef server process from the orchestrator's config (``REEF_CONFIG``)."""
     selected_config = config_path or os.environ.get("REEF_CONFIG")
     if selected_config is None:
-        raise SystemExit("[reef] ERROR: internal service requires REEF_CONFIG")
+        raise SystemExit("[reef] ERROR: the Reef server process requires REEF_CONFIG")
     settings = service_config_from_mapping(load_config(selected_config))
     from reef.api.assembly import build_app
     from reef.api.lifecycle import LifecycleSettings
@@ -754,7 +756,7 @@ def run_service(config_path: str | Path | None = None) -> int:
     control_file = os.environ.get("REEF_ROUTING_CONTROL_FILE")
     lifecycle = LifecycleSettings.load(Path(control_file)) if control_file else None
     if settings.routing_manifest is not None and lifecycle is None:
-        raise ValueError("managed REEF HTTP service requires its orchestrator control file")
+        raise ValueError("a managed Reef server requires its orchestrator control file")
     app = build_app(settings, lifecycle=lifecycle)
     from aiohttp import web
 

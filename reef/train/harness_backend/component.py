@@ -60,9 +60,9 @@ from reef.evaluation.harness import (
 from reef.execution.sandbox.config import build_executor
 from reef.execution.sandbox.process import ProgramExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.harness.tasks.harness_models import HarnessModels
-from reef.harness.tasks.model_binding import ModelBindings
-from reef.harness.tasks.vendor_install import AdapterProgram
+from reef.harness.runs.harness_models import HarnessModels
+from reef.harness.runs.model_binding import ModelBindings
+from reef.harness.runs.vendor_install import AdapterProgram
 from reef.harness.tree import HarnessTree
 from reef.storage.data.job_data import DELAYED_FILE, JobDataKind
 from reef.storage.durable_files import read_json, write_json
@@ -426,7 +426,7 @@ class HarnessTrainingComponent(LocalJobComponent):
         request = request_from_parameters(parameters)
         data = replace(job.read_data(), request=request)
         # The row of a request's job names the request, so its request page settles on that row.
-        named = {} if request is None else {"training_request": {"id": request.id, **request.to_dict()}}
+        named = {} if request is None else {"training_request": {"id": request.id, **request.to_json()}}
         component = job_component(job)
         backend = self.backend_for(job.scenario, component)
         ended_jobs, state = self.state_after(job.previous_job_id or parameters.get("previous_job"))

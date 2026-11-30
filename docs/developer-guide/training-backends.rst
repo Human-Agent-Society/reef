@@ -1,18 +1,49 @@
-Training backends
-=================
+Write a training backend
+========================
 
-Add a backend for a framework or hosted training service.
-Method authors normally need only an `objective <recipe-training-service.rst>`__.
+A training backend runs training jobs with a framework or a hosted service, and saves their checkpoints.
+Reef ships ``slime`` and ``tinker``. To change only the loss, write an `objective <write-a-recipe.rst#part-3-the-objective>`__
+or a `loss family <loss-families.rst>`__.
 
-Deployment and factory
-----------------------
+What you implement
+------------------
 
-``TrainingDeployment`` describes startup without downloading models or allocating devices.
-``prepare(config, settings)`` validates settings and returns service definitions.
-``component_config(settings, *, default_parameters)`` names a ``TrainingComponentFactory``.
-Only the training service builds its component.
+Deployment
+~~~~~~~~~~
 
-For in-process backends:
+- **Hook:** ``TrainingDeployment``: ``prepare`` and ``component_config``. ``InProcessTrainingDeployment`` needs only ``component_type``.
+- **Called by:** ``reef serve``, before it starts any process.
+- **Selected by:** ``training.backend``: a bundled name, a ``reef.training_backends`` entry point, or ``package.module:ClassName``.
+- **Contract:** `deployment.py <../../reef/train/deployment.py>`__.
+
+Component factory and facts
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- **Hook:** ``TrainingComponentFactory``: ``config_type``, ``__call__`` and ``facts``.
+- **Called by:** the `training service <../reference/services.rst#training>`__ builds the component;
+  the other services read only the facts.
+- **Selected by:** the ``type`` that ``component_config`` returns.
+- **Contract:** ``TrainingComponentFactory`` and ``TrainingBackendFacts`` in `component.py <../../reef/train/component.py>`__.
+
+Training component
+~~~~~~~~~~~~~~~~~~
+
+- **Hook:** ``TrainingComponent``: ``import_start``, ``submit``, ``status`` and ``cancel``.
+  ``LocalJobComponent`` runs jobs in threads and needs only ``check_job`` and ``run``.
+- **Called by:** the training service: ``check_job`` before a job enters the queue, then ``submit`` and ``status``.
+- **Selected by:** the factory.
+- **Contract:** `component.py <../../reef/train/component.py>`__ and `local_jobs.py <../../reef/train/local_jobs.py>`__.
+
+Training manager (optional)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- **Hook:** ``TrainingManager.actions(view)``: ``Train``, ``TrainFrom`` or ``Cancel``.
+- **Called by:** control, at an interval, for each trainer in ``auto`` mode, in place of the ``job_samples`` rule.
+- **Selected by:** ``training.manager``.
+- **Contract:** `manager.py <../../reef/train/manager.py>`__.
+
+A minimal example
+-----------------
 
 .. code:: python
 
@@ -22,81 +53,23 @@ For in-process backends:
    class Deployment(InProcessTrainingDeployment):
        component_type = "my_backend.runtime:factory"
 
-``factory`` is a ``TrainingComponentFactory`` instance.
-Its ``config_type()`` validates ``training.options``.
-Import execution dependencies only when building the component.
-This deployment rejects training executor settings and overrides of managed fields.
+``factory`` is a ``TrainingComponentFactory`` instance. Select ``my_backend.launch:Deployment`` in ``training.backend``.
 
-Select ``my_backend.launch:Deployment`` in ``training.backend``, or register
-it under the ``reef.training_backends`` entry-point group.
-Unknown or ambiguous names fail without fallback.
-See `deployment contracts <../../reef/train/deployment.py>`__ for optional capabilities.
+Rules
+-----
 
-The component contract
-----------------------
+- Prepare without downloads or device allocation. Import the framework only when the factory builds the component.
+- ``facts`` makes no component, no network call and no framework import, and matches the live component.
+- A backend whose task jobs train delayed samples (``JobData.delayed``) states their ``DelayedSampleLimit`` in
+  ``delayed_sample_limit`` of both the facts and the component, the same for each task job. Every service refuses
+  ``recipe.samples.designer-delay`` when the facts give None or raise ``ValueError``.
+- A refused job consumes no sample. A submitted job uses up its samples, also when it fails.
+- Keep objective state in the checkpoints, so that a job that starts from one continues it.
+- Read job data with ``job.read_data()`` in process, or send ``job.data_uri`` to a remote service. Do not change job or task directories.
+- A manager decides quickly (managers share one thread) and cannot change what serves. Reef checks each action when it runs.
 
-``TrainingComponent`` owns the training loop:
+Test it
+-------
 
-- ``check_job(job)`` rejects unsupported jobs with ``ValueError`` before sample consumption.
-- ``submit(job)`` durably starts asynchronous work; duplicate IDs are no-ops.
-- ``status(job_id)`` returns running/finished/failed, checkpoints and metrics.
-  Unknown IDs raise ``KeyError``. Restart must resume or fail unfinished jobs.
-- ``cancel(job_id)`` stops work and reports failure.
-- ``import_start(directory)`` returns a stable start for compatible weights.
-- ``root_start(root)`` resolves initial training state.
-- ``start_jobs()`` acquires exclusive persistent-state ownership and starts/resumes work.
-
-``shares_scenarios`` and ``concurrent_jobs`` default false.
-Enable them only with independent scenario state and independent starting checkpoints.
-
-``SavedCheckpoint.path`` names the next training start;
-``artifact_path`` contains publishable weights without training state.
-Reported artifacts are immutable. ``step`` is nonnegative within the job;
-metrics must encode as JSON.
-``LocalJobComponent`` supplies persistence and background execution; implement ``check_job`` and ``run``.
-
-Backend facts
--------------
-
-Factories implement ``facts(config, model_path, environ)`` without components,
-network calls or training-framework imports.
-Facts must match live capabilities and define default roots, schemas and read-only import checks.
-
-``default_start`` returns small files and determining inputs without weights.
-``start_files`` narrows validation reads. Unsupported starts raise ``ValueError``.
-``check_artifact`` returns ``None`` for local acceptance or JSON for the component's remote check.
-``delayed_sample_limit(parameters)`` returns the ``DelayedSampleLimit`` of a task job's ``JobData.delayed`` (count and sampling distribution), or ``None`` when it trains none.
-Every service refuses a recipe whose task jobs carry delayed samples (``designer_delay``) when it returns ``None`` or raises ``ValueError``.
-The component's limit must equal the facts' for every task job it accepts; Slime's ``check_task_jobs`` checks this.
-See `TrainingBackendFacts <../../reef/train/component.py>`__.
-
-Jobs and data
--------------
-
-Control submits through queues and commits every saved checkpoint.
-Submission consumes samples; failure does not return them.
-Activation selects serving independently of training state.
-Only one job advances the shared start; per-request train-from jobs never advance it.
-
-Use ``job.read_data()`` locally or transfer ``job.data_uri`` remotely.
-Fetch referenced task files separately; never use host-local paths remotely.
-Job/task directories are immutable. Retention must cover the longest job and restart reads.
-
-Decide what a scenario trains
------------------------------
-
-A ``TrainingManager.actions(view)`` replaces sample-count scheduling.
-Return ordered ``Train``, ``TrainFrom`` or ``Cancel`` actions.
-Reef revalidates stale views; managers cannot change serving.
-``job_limit`` defaults to one waiting/running request.
-Keep decisions short because managers share a thread.
-See `manager contracts <../../reef/train/manager.py>`__.
-
-Slime constraints
------------------
-
-Slime supports one scenario and one continuing save root; it rejects train-from.
-Sample jobs count optimizer steps in ``save_interval`` and checkpoint steps.
-Task and dataset jobs count rollout iterations.
-Only the final checkpoint retains next objective state; skipped jobs retain no new state.
-``colocate`` shares training/rollout GPUs, never production inference GPUs.
+`tests/train/ <../../tests/train>`__ and `tests/tinker_backend/ <../../tests/tinker_backend>`__ run the built-in components without a GPU.
+`Operate a deployment <../user-guide/operate.rst>`__ covers the checkpoint and train-from rules of Slime.

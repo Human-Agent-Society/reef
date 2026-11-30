@@ -1,12 +1,21 @@
 # SPADE on Slime: the served model writes tasks as the Designer and trains on them as the Reasoning Agent, and each
-# task job also trains the Designer's replies of the generation before (designer_delay 1, train_designer).
+# task job also trains the Designer's replies of the generation before (designer-delay 1, train_designer).
 # The method settings follow the reference code's Qwen3-4B paper run (cmd/slime/qwen3_4b_instruct/0617/
 # train_plateau_6skill.sh): 24 environments a generation over three skills, the plateau band 0.2 to 0.4 with ramp
 # 0.2, the weights 0.6 and 0.4, regret_scale 0.15, 16 hint plays, temperature 0.6, TIS clipped at 2, and eps-clip
-# 0.2/0.28. See the README for what differs from the paper.
+# 0.2/0.28. These parts differ from that run:
+# - The win rate uses the 8 plays of one task job, not 32 plays over 4 steps, so the Designer's scale is 8, not 32.
+# - The Designer's replies train one task job after their generation, not 4 steps after it.
+# - The hint plays run after the task job, on the artifact that the job published.
+# - The hint is part of the Designer's reply, so it trains with the reply.
+# - Both roles sample at temperature 0.6, top_p 1 and top_k -1, the distribution that the trainer reads. The
+#   reference code samples both roles at 0.6, top_p 0.95 and top_k 20, and its trainer reads temperature 1.0.
+# - A play that fails in the infrastructure leaves its task's group. The reference code counts it as -1.
+# - The score has no learning progress or frontier term. The paper runs set both weights to 0.
+# - The generator's defaults score the regret alone. This example sets the paper's weights and band.
 # Eight GPUs: one for Reef's serving engine, which answers the Designer and the hint plays, and four actor GPUs whose
 # Slime engines run the task rollouts (colocated). REEF_SPADE_STATE_DIR is where this deployment keeps its state.
-# The generator service runs under the same interpreter as Reef; its host needs Docker and the harbor command line.
+# The generator runs under the same interpreter as Reef; its host needs Docker and the harbor command line.
 reef:
   host: 127.0.0.1
   port: 8900
@@ -31,7 +40,7 @@ inference:
       top_p: 1.0
       top_k: -1
       max_new_tokens: 16384
-# The generator service: writes and checks the Designer's tasks and plays their hint arms.
+# The generator: writes and checks the Designer's tasks and plays their hint arms.
 generator:
   tasks-root: ${REEF_SPADE_STATE_DIR}/tasks
   concurrency: 8
@@ -41,7 +50,7 @@ generator:
     temperature: 0.6
     top_p: 1.0
     top_k: -1
-  # The agent of the generator service's own rollouts, the hint plays.
+  # The agent of the generator's own rollouts, the hint plays.
   agent:
     name: terminus-2
     model_name: openai/{model}
@@ -67,36 +76,33 @@ recipe:
             api_base: "{base_url}/v1"
             llm_kwargs:
               api_key: "{api_key}"
-pipeline:
-  record2sample:
-    config:
-      # One generation for each task job; the next round starts when the job ends.
-      jobs_per_round: 1
-      generator_url: ${endpoints.generator}
-      rounds: 100
-      description: shell tasks with hidden state under /var and /etc
-      # The Designer replies of generation g train in the first task job of round g + 1.
-      designer_delay: 1
-      # A carried reply is one artifact behind the job that trains it; it trains while at most two behind.
-      max_artifact_lag: 2
-      generator:
-        module: recipes.beta.spade:SpadeTaskGenerator
-        config:
-          generator_url: ${endpoints.generator}
-          count: 24
-          skills: [inspection, repair, configuration]
-          hint_plays: 16
-          plateau_low: 0.2
-          plateau_high: 0.4
-          plateau_ramp: 0.2
-          plateau_weight: 0.6
-          regret_weight: 0.4
-          regret_scale: 0.15
-          train_designer: true
+  # The rounds: one generation for each task job; the next round starts when the job ends.
+  samples:
+    jobs-per-round: 1
+    generator-url: ${endpoints.generator}
+    rounds: 100
+    description: shell tasks with hidden state under /var and /etc
+    # The Designer replies of generation g train in the first task job of round g + 1.
+    designer-delay: 1
+    # A carried reply is one artifact behind the job that trains it; it trains while at most two behind.
+    max-artifact-lag: 2
+    generator:
+      module: recipes.beta.spade:SpadeTaskGenerator
+      config:
+        generator_url: ${endpoints.generator}
+        count: 24
+        skills: [inspection, repair, configuration]
+        hint_plays: 16
+        plateau_low: 0.2
+        plateau_high: 0.4
+        plateau_ramp: 0.2
+        plateau_weight: 0.6
+        regret_weight: 0.4
+        regret_scale: 0.15
+        train_designer: true
   # One task job holds one generation's train tasks.
-  sample2job:
-    config:
-      buffer_size: 24
+  jobs:
+    buffer-size: 24
 training:
   backend: slime
   ready-timeout: 1800
@@ -165,7 +171,6 @@ training:
     lr-decay-style: constant
     weight-decay: '0.0'
     clip-grad: '1.0'
-    loss-type: policy_loss
     advantage-estimator: grpo
     # The carried replies were sampled by an earlier artifact: TIS weighs each token by min(p_old / q, 2).
     use-tis: true

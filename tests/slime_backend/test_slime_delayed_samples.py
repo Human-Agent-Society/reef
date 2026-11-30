@@ -23,6 +23,7 @@ from tests.support.job_data import delayed_sample
 from reef.core.job_data import DelayedSampleLimit
 from reef.core.training_capture import SamplingDistribution
 from reef.storage.durable_files import write_json
+from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.slime_backend import harbor_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.facts import SlimeFacts
@@ -40,7 +41,7 @@ from reef.train.slime_backend.harbor_rollouts import (
     read_delayed_rows,
     write_delayed_rows,
 )
-from reef.train.slime_backend.objectives import SlimeObjective, register_objective, resolve_objective
+from reef.train.slime_backend.objectives import SlimeObjective, check_objective, resolve_objective
 from reef.train.slime_backend.signals import TrainingSignal
 from reef.train.slime_backend.task_advantages import ADVANTAGE_RULE_KEY, DELAYED_ADVANTAGE_KEY, TASK_ADVANTAGES_PATH
 from reef.train.task_rollouts import HarborSettings
@@ -183,7 +184,7 @@ def test_a_task_job_that_carries_samples_passes_with_options_that_work() -> None
     check_delayed_task_job(Args(), CarryingObjective())
     check_delayed_task_job(Args(use_tis=False), RuleObjective())
     # Slime's own objective reads none of these options.
-    check_delayed_task_job(SimpleNamespace(), resolve_objective("slime_dataset"))
+    check_delayed_task_job(SimpleNamespace(), resolve_objective("slime_dataset", NO_RECIPE_OBJECTIVES))
 
 
 @pytest.mark.unit
@@ -322,14 +323,17 @@ class RuleOfAnotherType(RuleBreaker):
         (RuleOfAnotherType, "must be a GroupAdvantageRule or None"),
     ],
 )
-def test_an_objective_whose_task_job_members_break_the_rules_is_not_registered(
+def test_an_objective_whose_task_job_members_break_the_rules_is_refused(
     objective_class: type[RuleBreaker], message: str
 ) -> None:
+    reference = f"{__name__}:{objective_class.__name__}"
     with pytest.raises(ValueError, match=message):
-        register_objective(objective_class.name, objective_class())
-    # A job that names the objective by its reference meets the same refusal.
+        check_objective(objective_class())
+    # A job that names the objective by its reference, or by the name that a recipe declares, meets the same refusal.
     with pytest.raises(ValueError, match=message):
-        resolve_objective(f"{__name__}:{objective_class.__name__}")
+        resolve_objective(reference, NO_RECIPE_OBJECTIVES)
+    with pytest.raises(ValueError, match=message):
+        resolve_objective(objective_class.name, RecipeObjectives({objective_class.name: reference}))
 
 
 def slime_rollout(

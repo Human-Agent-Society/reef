@@ -1,66 +1,58 @@
 Run the services in separate processes
 ======================================
 
-``reef serve`` runs all seven services together by default. Split them to scale workers or keep inference up during control restarts.
+``reef serve`` runs all seven services in one process. Split them to scale workers or keep inference up while control
+restarts. `Services <../reference/services.rst>`__ gives each service's work, routes and replicas.
 
 .. figure:: ../assets/services-light.svg
    :alt: The seven services exchange work through the shared store. Control queues work and the inference owner starts engines.
 
+Before you start
+----------------
+
+Every host needs the same Reef version, configuration and ``REEF_TOKEN``, and shared `stores <storage.rst>`__.
+
 Start the services
 ------------------
-
-Run one process per service with the same Reef version, configuration and ``REEF_TOKEN``.
-Give each process on a host a distinct port.
 
 .. code:: bash
 
    reef serve -c deploy.yaml --service inference --reef.port 8902
 
-- Share the `stores <storage.rst>`__ and artifact repository. Training needs checkpoint write access.
-- Give each process its own ``storage.artifact-work-dir`` and ``storage.artifact-cache-dir``.
-- Start external engines and backends separately. Put training credentials, dependencies and harness ``evolution.state_dir`` on the training host.
+Run one process per service, each on its own port and with its own ``storage.artifact-work-dir`` and
+``storage.artifact-cache-dir``. Start external engines and backends yourself. The training host needs write access to
+checkpoints, the training credentials and dependencies, and the harness ``evolution.state_dir``.
+To check it, ``curl -f`` each process's ``/healthz``.
 
-Send each request to its service
---------------------------------
+Route the requests
+------------------
 
-.. list-table::
-   :header-rows: 1
+Send each request to the service that lists its route (`Services <../reference/services.rst#the-services>`__). Only
+inference answers model requests:
 
-   * - Service
-     - Routes
-   * - ``inference``
-     - Model requests, evaluation inference and scenario ``inference/status``.
-   * - ``data``
-     - Namespace data routes, artifact files and scenario jobs. Control also accepts scenario reads.
-   * - ``harness``
-     - ``/reef/harness`` and its ``artifacts``, ``import`` and ``adapters`` routes.
-   * - ``control``
-     - Other routes, including scenario writes and harness step pages.
-   * - ``samples``, ``training``, ``evaluation``
-     - ``/healthz`` only.
+- Set ``harness.inference-url`` to an inference address that harness clients reach.
+- For a composite recipe, set ``reef.served-url`` to an inference address that the other services reach.
 
-Point harness clients at ``harness``. Set ``harness.inference_url`` to the inference address they can reach.
-After 30 seconds without control, a data write returns ``synced: false`` and a harness import returns 503.
-Both stay queued. Resending identical files waits for the original import.
+``reef-client harness connect`` also lists and creates scenarios, so point it at control. Other harness clients can
+call the harness service. Keep engine addresses private. After 30 seconds without control, a data write returns
+``synced: false`` and a harness import returns 503; both stay queued, and sending the same files again waits for the
+first import.
 
-Inference
----------
+Restart a service
+-----------------
 
-On takeover, local engines restart and may interrupt requests. Remote routes survive if the new owner confirms them.
-Poll `startup status <../reference/http-api-inference.rst#startup-status>`__ before sending traffic.
-Keep engine addresses private. Restart inference after resetting coordination storage.
+- **Control:** inference and queued work continue; new work and data sync wait. A standby takes over. Send control
+  traffic to the instance that answers ``/healthz``. To upgrade, start the new standby before you stop the active one.
+- **Inference:** when another replica takes over the engines, it starts them again, local and remote, and requests in
+  flight end. Poll `startup status <../reference/http-api-inference.rst#get-reef-scenarios-scenario-inference-status>`__ before you send traffic.
+  Restart inference after a reset of the coordination store.
+- **Training:** jobs wait and consume no samples. Tinker and Spindle imports return 503 after 60 seconds.
+- **Evaluation:** with ``evaluation.on-stop: finish``, set ``evaluation.finish-timeout-s`` below the supervisor's kill
+  deadline. A forced kill uses up an attempt, and the retry waits for the lease to expire.
 
-Training and evaluation
------------------------
+To check a restart, read ``GET /reef/status`` on control.
 
-While training is down, jobs wait without consuming samples. Tinker and Spindle imports time out after 60 seconds (503).
-For graceful evaluation shutdown, set ``evaluation.finish-timeout-s`` below the supervisor's kill deadline when ``evaluation.on-stop`` is ``finish``.
-A forced kill consumes an attempt and delays retry until lease expiry.
+Related
+-------
 
-Control restarts
-----------------
-
-Inference and queued work continue during a control outage. New work and data synchronization need active control.
-
-Route traffic to the instance that answers ``/healthz``. A standby takes over within 10 seconds of normal shutdown,
-or after the 30-second lease expires on a crash. For upgrades, start the standby before stopping active control.
+`Storage <storage.rst>`__ and `Operate a deployment <operate.rst>`__.

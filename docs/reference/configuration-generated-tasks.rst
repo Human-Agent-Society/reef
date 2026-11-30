@@ -4,14 +4,14 @@ Generated tasks
 Use ``reef.recipe.generated_tasks:GeneratedTaskRecipe`` to generate Harbor tasks and train on their rollouts.
 Start from the `SPADE deployment <../../recipes/beta/spade/examples/tinker/serve.yaml>`__.
 
-Set training and evaluation splits in ``pipeline.record2sample.config``. Set ``rounds: 0`` to train on previously generated tasks.
+Set training and evaluation splits in ``recipe.samples``. Set ``rounds: 0`` to train on previously generated tasks.
 A positive ``pool-capacity`` reuses generated training tasks across jobs. Imported tasks train once.
 For review thresholds and other stage options, see the `settings reference <configuration-settings.rst#recipe>`__.
 
 Designer replies
 ----------------
 
-With ``designer-delay`` d above 0, the first task job of round g + d also trains generation g's Designer replies with the generator's advantages.
+With ``recipe.samples.designer-delay`` d above 0, the first task job of round g + d also trains generation g's Designer replies with the generator's advantages.
 A round that published no train task passes them to the next round that did.
 A reply trains at most once, from the exact sample that its served call kept; SPADE's ``train_designer`` asks for it.
 A carrying job that fails or is cancelled does not train them again.

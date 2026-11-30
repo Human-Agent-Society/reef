@@ -12,7 +12,7 @@ from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.samples import open_sample_store
 from tests.support.samples_service import make_samples
 from tests.support.task_service_stubs import task_for
-from tests.support.threshold_processor import ThresholdJobData, ThresholdSamples, threshold_pipeline
+from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples, threshold_pipeline
 from tests.support.trajectories import policy_trajectory
 
 from reef.artifact import Artifact
@@ -564,7 +564,7 @@ def train_record(record_id: str, parameters: dict, sample_id: str) -> TrainingRe
         "parameters": parameters,
         "samples": [sample_id],
     }
-    return TrainingRequest.from_dict(payload, request_id=record_id)
+    return TrainingRequest.from_json(payload, request_id=record_id)
 
 
 @pytest.mark.unit

@@ -15,6 +15,7 @@ import pytest
 import yaml
 from tests.support.chat_templates import CharTemplate
 from tests.support.job_data import job_data_ref
+from tests.support.objectives import TINKER_OBJECTIVES
 from tests.support.serving import wait_for_serving
 
 from recipes.tttd.tinker import TttdTinkerLoss
@@ -39,6 +40,7 @@ from reef.train.component import ScenarioRoot, SnapshotStart, TrainingArtifactLa
 from reef.train.jobs import JobLoopState
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE, RESULT_FILE
+from reef.train.objectives import RecipeObjectives
 from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerClient
 from reef.train.tinker_backend.component import TinkerJobParameters, TinkerTrainingComponent
@@ -46,7 +48,7 @@ from reef.train.tinker_backend.config import TinkerSettings
 from reef.train.tinker_backend.launch import TinkerDeployment, component_factory
 from reef.train.tinker_backend.loss_families import resolve_loss_family
 from reef.train.tinker_backend.losses import ImportanceSamplingLoss, TokenRow
-from reef.train.tinker_backend.objectives import TinkerObjective, register_objective, unregister_objective
+from reef.train.tinker_backend.objectives import TinkerObjective
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.schedule import StepScheduling
 from reef.train.tinker_backend.signals import TrainingSignal
@@ -136,24 +138,64 @@ class TttdLossObjective(SampleObjective):
         self.loss_family = "tttd"
 
 
+class SkippingObjective(SampleObjective):
+    """The sample objective that skips every job's data."""
+
+    name = "tinker-test-skipping-objective"
+
+    def __init__(self):
+        super().__init__()
+        self.action = "skip"
+
+
+class SaoLossObjective(SampleObjective):
+    """The sample objective on a loss family that Tinker does not have."""
+
+    name = "tinker-test-sao-objective"
+
+    def __init__(self):
+        super().__init__()
+        self.loss_family = "sao"
+
+
+class GroupedEpochsObjective(SampleObjective):
+    """The sample objective that keeps comparison sets together and trains more than one epoch."""
+
+    name = "tinker-test-grouped-epochs-objective"
+    supports_multiple_epochs = True
+    rollout_unit = "comparison_set"
+
+
+#: The test objectives and the cookbook's Tinker objectives and loss families, as one recipe declaration.
+OBJECTIVES = RecipeObjectives(
+    {
+        **TINKER_OBJECTIVES.objectives,
+        **{
+            objective.name: f"{__name__}:{objective.__name__}"
+            for objective in (
+                SampleObjective,
+                TttdLossObjective,
+                SkippingObjective,
+                SaoLossObjective,
+                GroupedEpochsObjective,
+            )
+        },
+    },
+    TINKER_OBJECTIVES.loss_families,
+)
+
 WARMUP = LearningRateSchedule("warmup", 1e-4, warmup_steps=4)
 POLICY = LearningRateSchedule("policy", 1e-5, warmup_steps=2)
 
 
 @pytest.fixture
 def objective():
-    value = SampleObjective()
-    register_objective(value.name, value)
-    yield value
-    unregister_objective(value.name)
+    return SampleObjective()
 
 
 @pytest.fixture
 def second_objective():
-    value = TttdLossObjective()
-    register_objective(value.name, value)
-    yield value
-    unregister_objective(value.name)
+    return TttdLossObjective()
 
 
 @pytest.fixture
@@ -168,7 +210,7 @@ def config(tmp_path):
 
 @pytest.fixture
 def component(config, client):
-    value = TinkerTrainingComponent(MODEL, config, client)
+    value = TinkerTrainingComponent(MODEL, config, client, objectives=OBJECTIVES)
     value.start_jobs()
     value.start_jobs()
     yield value
@@ -377,7 +419,7 @@ def test_a_job_with_parameters_tinker_does_not_take_is_refused_and_records_nothi
 
 
 def test_a_restarted_component_resumes_a_job_after_its_last_checkpoint(config, client, objective):
-    component = TinkerTrainingComponent(MODEL, config, client)
+    component = TinkerTrainingComponent(MODEL, config, client, objectives=OBJECTIVES)
     component.start_jobs()
     job_id = submit(component, batch(3), objective.name, save_interval=1)
     first = wait(component, job_id).checkpoints[0]
@@ -389,7 +431,7 @@ def test_a_restarted_component_resumes_a_job_after_its_last_checkpoint(config, c
     (directory / CHECKPOINTS_FILE).write_text(json.dumps({"checkpoints": saved["checkpoints"][:1]}))
     trained = len(client.calls)
 
-    restarted = TinkerTrainingComponent(MODEL, config, client)
+    restarted = TinkerTrainingComponent(MODEL, config, client, objectives=OBJECTIVES)
     restarted.start_jobs()
     try:
         status = wait(restarted, job_id)
@@ -406,7 +448,9 @@ def test_a_restarted_component_resumes_a_job_after_its_last_checkpoint(config, c
 
 def test_a_component_refuses_checkpoints_that_another_tinker_service_holds(config, client, tmp_path):
     UNTRAINED.write(tmp_path / "hosted")
-    spindle = TinkerTrainingComponent(MODEL, replace(config, base_url="https://spindle.example"), client)
+    spindle = TinkerTrainingComponent(
+        MODEL, replace(config, base_url="https://spindle.example"), client, objectives=OBJECTIVES
+    )
     with pytest.raises(ValueError, match="held by hosted Tinker, not by the configured service https://spindle"):
         spindle.start_at(tmp_path / "hosted")
     with pytest.raises(ValueError, match="held by hosted Tinker, not by the configured service https://spindle"):
@@ -415,7 +459,7 @@ def test_a_component_refuses_checkpoints_that_another_tinker_service_holds(confi
     assert spindle.start_at(Path(spindle.base_start)) == FRESH
     hosted_root = tmp_path / "hosted-root"
     hosted_root.mkdir()
-    TinkerTrainingComponent(MODEL, config, client).facts.default_start().write(hosted_root)
+    TinkerTrainingComponent(MODEL, config, client, objectives=OBJECTIVES).facts.default_start().write(hosted_root)
     with pytest.raises(ValueError, match=r"service: None, not 'https://spindle\.example'"):
         spindle.import_start(hosted_root)
     spindle.close()
@@ -431,7 +475,7 @@ def test_a_component_refuses_checkpoints_that_another_tinker_service_holds(confi
 def test_the_default_start_is_a_base_root_that_the_facts_write_without_the_service(
     config, client, objective, tmp_path
 ):
-    component = TinkerTrainingComponent(MODEL, config, client)
+    component = TinkerTrainingComponent(MODEL, config, client, objectives=OBJECTIVES)
     assert not (component.state_dir / "base").exists()
     default = component.facts.default_start()
     inputs = {"model": MODEL, "lora_rank": "32"}
@@ -483,7 +527,7 @@ def test_a_component_without_a_seed_pins_one_untrained_adapter_for_its_jobs_from
     one saved adapter, as they did when the root held its manifest."""
     unseeded = replace(config, seed=None)
     control_client = RemoteClient()
-    control = TinkerTrainingComponent(MODEL, unseeded, control_client)
+    control = TinkerTrainingComponent(MODEL, unseeded, control_client, objectives=OBJECTIVES)
     start = control.base_start
     data = batch()
     parameters = {"objective": objective.name, "learning_rate_schedule": None}
@@ -494,7 +538,7 @@ def test_a_component_without_a_seed_pins_one_untrained_adapter_for_its_jobs_from
     control.close()
 
     client = RemoteClient()
-    component = TinkerTrainingComponent(MODEL, unseeded, client)
+    component = TinkerTrainingComponent(MODEL, unseeded, client, objectives=OBJECTIVES)
     component.start_jobs()
     try:
         assert client.initializations == 0
@@ -508,7 +552,7 @@ def test_a_component_without_a_seed_pins_one_untrained_adapter_for_its_jobs_from
         component.close()
     # Another process that shares state_dir restores the same adapter and saves none.
     other_client = RemoteClient()
-    other = TinkerTrainingComponent(MODEL, unseeded, other_client)
+    other = TinkerTrainingComponent(MODEL, unseeded, other_client, objectives=OBJECTIVES)
     other.start_jobs()
     try:
         assert train(other, batch(3, "third"), objective.name).state == "finished"
@@ -588,7 +632,7 @@ def test_a_base_root_of_the_model_rank_and_service_is_admitted_and_samples_the_b
 def test_exclusive_state_dir_and_model_validation(component, config, inference, tmp_path):
     assert inference.served_weight_kind == "model_adapter", "a Tinker sampler serves a LoRA adapter"
     # Another process may use the state directory, as control does, but only one runs its jobs.
-    other_process = TinkerTrainingComponent(MODEL, config, RemoteClient())
+    other_process = TinkerTrainingComponent(MODEL, config, RemoteClient(), objectives=OBJECTIVES)
     with pytest.raises(ValueError, match="already owned"):
         other_process.start_jobs()
     other_process.close()
@@ -606,13 +650,10 @@ def test_exclusive_state_dir_and_model_validation(component, config, inference, 
         component.import_start(tmp_path / "other")
 
 
-def test_skip_and_unsupported_loss_do_not_mutate_remote(component, client, objective):
-    objective.action = "skip"
-    skipped = train(component, batch(), objective.name)
+def test_skip_and_unsupported_loss_do_not_mutate_remote(component, client):
+    skipped = train(component, batch(), SkippingObjective.name)
     assert skipped.state == "finished" and skipped.checkpoints == ()
-    objective.action = "train"
-    objective.loss_family = "sao"
-    refused = train(component, batch(2), objective.name)
+    refused = train(component, batch(2), SaoLossObjective.name)
     assert refused.state == "failed" and "unsupported Tinker loss" in refused.error
     assert not client.calls
 
@@ -632,11 +673,11 @@ def test_a_method_whose_loss_has_no_kl_penalty_is_refused_before_training(
     assert client.calls == []
     # TTTD's loss trains the configured KL penalty.
     assert train(component, batch(), second_objective.name, kl_coef=0.1).state == "finished"
-    assert client.calls[-1][2] is resolve_loss_family("tttd")
+    assert client.calls[-1][2] is resolve_loss_family("tttd", OBJECTIVES)
 
 
 def test_a_schedule_counts_optimizer_steps_across_jobs_and_restarts(config, client, objective):
-    component = TinkerTrainingComponent(MODEL, config, client)
+    component = TinkerTrainingComponent(MODEL, config, client, objectives=OBJECTIVES)
     component.start_jobs()
     first = train(component, batch(3), objective.name, schedule=WARMUP).checkpoints[-1]
     assert client.learning_rates[-1] == pytest.approx((0.0, 2.5e-5, 5e-5))
@@ -646,7 +687,7 @@ def test_a_schedule_counts_optimizer_steps_across_jobs_and_restarts(config, clie
     component.close()
 
     # A restart continues from the last checkpoint: the warmup continues instead of starting over.
-    restarted = TinkerTrainingComponent(MODEL, config, client)
+    restarted = TinkerTrainingComponent(MODEL, config, client, objectives=OBJECTIVES)
     restarted.start_jobs()
     try:
         continued = train(restarted, batch(3, "b1"), objective.name, start=first.path, schedule=WARMUP)
@@ -699,12 +740,13 @@ def test_a_saved_tinker_state_names_its_objective(objective):
 # -- Preparation and losses
 
 
-def test_schedule_keeps_comparison_sets_and_handles_epochs(objective):
-    objective.supports_multiple_epochs = True
-    objective.rollout_unit = "comparison_set"
+def test_schedule_keeps_comparison_sets_and_handles_epochs():
+    objective = GroupedEpochsObjective()
     scheduling = StepScheduling(epochs=2, remainder="partial")
     data = JobData("schedule", tuple(item("v", group) for group in ("a", "a", "b", "c")))
-    step = prepare_tinker_job(data, objective.name, {}, scheduling, batch_size=2, kl_coef=0.0, score_centering=None)
+    step = prepare_tinker_job(
+        data, objective.name, {}, scheduling, batch_size=2, kl_coef=0.0, score_centering=None, objectives=OBJECTIVES
+    )
     assert [len(rows) for rows in step.steps] == [3, 1, 3, 1]
     assert step.metrics["optimizer_steps"] == 4
     assert step.next_algorithm_state == {"steps": 1}
@@ -714,7 +756,14 @@ def test_a_packed_tinker_step_trains_batch_size_packs(objective):
     # Each sample has 4 tokens, so packs of 8 tokens hold two samples, and one step trains one pack.
     scheduling = StepScheduling(packing_length=8)
     step = prepare_tinker_job(
-        batch(3), objective.name, {}, scheduling, batch_size=1, kl_coef=0.0, score_centering=None
+        batch(3),
+        objective.name,
+        {},
+        scheduling,
+        batch_size=1,
+        kl_coef=0.0,
+        score_centering=None,
+        objectives=OBJECTIVES,
     )
     assert [len(rows) for rows in step.steps] == [2, 1]
 
@@ -753,6 +802,7 @@ def test_step_size_respects_error_remainder(objective):
             batch_size=2,
             kl_coef=0.0,
             score_centering=None,
+            objectives=OBJECTIVES,
         )
 
 
@@ -767,8 +817,8 @@ def test_loss_alignment_mask_and_ttdd_centered_kl():
     inputs = TttdTinkerLoss().inputs(rows, [[-0.5, -0.8], [-0.7]], kl_coef=0.1)
     assert inputs[0]["advantages"] == pytest.approx([0, 1.99, 2.0])
     assert inputs[1]["advantages"] == pytest.approx([-0.99])
-    assert resolve_loss_family("tttd").needs_base_logprobs
-    assert isinstance(resolve_loss_family("tttd"), TttdTinkerLoss)
+    assert resolve_loss_family("tttd", OBJECTIVES).needs_base_logprobs
+    assert isinstance(resolve_loss_family("tttd", OBJECTIVES), TttdTinkerLoss)
 
 
 @pytest.mark.parametrize(
@@ -881,7 +931,7 @@ def test_deployment_preserves_remote_model_and_discovers_without_sdk(tmp_path, m
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert not local_model_required(config)
     assert config["reef"]["model_path"] == MODEL
-    assert [service["name"] for service in config["services"]] == ["reef"]
+    assert [service["name"] for service in config["processes"]] == ["reef"]
     assert not TinkerDeployment.requires_local_model
     result = subprocess.run(
         [
@@ -954,7 +1004,7 @@ def test_bad_runtime_configuration_fails_without_api_key(tmp_path, options):
         component_factory.parse_config({"state_dir": str(tmp_path), **options}, {})
 
 
-# -- Through the dispatcher and the HTTP service
+# -- Through the dispatcher and the Reef server
 
 
 def test_tinker_serves_its_snapshots_with_the_training_options_as_cli_text_gives_them():
@@ -979,7 +1029,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
     from dataclasses import dataclass
 
     from tests.support.runtime_stubs import job_sized_stages
-    from tests.support.threshold_processor import ThresholdJobData, ThresholdSamples
+    from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
     from reef.artifact import InMemoryRepositoryBackend
     from reef.control.dispatcher import Dispatcher
@@ -1002,7 +1052,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
     settings = TinkerSettings(state_dir=str(tmp_path / "runtime"))
 
     def build(client):
-        component = TinkerTrainingComponent(MODEL, settings, client)
+        component = TinkerTrainingComponent(MODEL, settings, client, objectives=OBJECTIVES)
         component.start_jobs()
         inference = TinkerInferenceRuntime(client, base_model=MODEL)
         dispatcher = Dispatcher(
@@ -1117,7 +1167,7 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
     remote = RemoteClient()
     # A job and a batch size of the whole grid train it as one optimizer step.
     component = TinkerTrainingComponent(
-        MODEL, TinkerSettings(state_dir=str(tmp_path / "runtime"), batch_size=4), remote
+        MODEL, TinkerSettings(state_dir=str(tmp_path / "runtime"), batch_size=4), remote, objectives=OBJECTIVES
     )
     component.start_jobs()
     inference = TinkerInferenceRuntime(remote, base_model=MODEL)
@@ -1174,7 +1224,9 @@ def sft_item(name: str) -> TrajectorySample:
 
 def test_sft_trains_tinker_cross_entropy_on_the_target_tokens_without_rollout_log_probs():
     data = JobData("sft", (sft_item("a"), sft_item("b")))
-    step = prepare_tinker_job(data, "sft", {}, StepScheduling(), batch_size=2, kl_coef=0.0, score_centering=None)
+    step = prepare_tinker_job(
+        data, "sft", {}, StepScheduling(), batch_size=2, kl_coef=0.0, score_centering=None, objectives=OBJECTIVES
+    )
 
     loss = resolve_loss_family("sft")
     (rows,) = step.steps
@@ -1193,6 +1245,7 @@ def test_sft_trains_tinker_cross_entropy_on_the_target_tokens_without_rollout_lo
             batch_size=2,
             kl_coef=0.1,
             score_centering=None,
+            objectives=OBJECTIVES,
         )
 
 

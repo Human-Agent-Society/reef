@@ -107,19 +107,26 @@ class EvolutionSettings(Settings):
             "evaluation do not count. 0 sets no limit."
         ),
     )
-    executor: str = config_option("local", help="Where tasks run: local, sandbox, e2b or modal.")
+    executor: str = config_option(
+        "local",
+        help=(
+            "Where tasks run: local, sandbox, e2b, modal, or the package.module:ClassName of another cloud sandbox "
+            "provider (a RemoteExecutor subclass)."
+        ),
+    )
     sandbox: Mapping[str, Any] | None = config_option(
         None,
         help=(
             "The sandbox settings of the run executor: egress_hosts, limits and env_from for sandbox; the"
-            " e2b or modal options, forward_ports and env_from for a cloud sandbox."
+            " provider's options, forward_ports and env_from for a cloud sandbox."
         ),
     )
     agent: Mapping[str, Any] | None = config_option(
         None,
         help=(
-            "The coding agent a method runs: adapter, binary, sandbox and timeout_s. Unset runs no "
-            "agent, and startup refuses a method that needs one."
+            "The coding agent a method runs: adapter, binary, sandbox and timeout_s. sandbox is bwrap or "
+            "seatbelt (the host's local sandbox), none, e2b, modal or a package.module:ClassName as for executor. "
+            "Unset runs no agent, and startup refuses a method that needs one."
         ),
     )
 

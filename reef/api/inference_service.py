@@ -77,22 +77,26 @@ from reef.api.streaming import (
 from reef.api.web import service_application
 from reef.api.wire import HeaderError, RequestHeaders, parse_request_headers, with_request_tags
 from reef.core.errors import INFERENCE_ABORT_ERROR, ReefError, UpstreamStatusError, inference_aborted
+from reef.core.messages import MessageError
 from reef.core.records_types import RECORD_TRAINING_HEADER, ROLLOUT_HEADER, AgentRecord, RequestType
 from reef.core.served_models import ACTIVE, CACHE_SECONDS, ServedArtifact
 from reef.core.training_capture import DISTRIBUTION_KEYS
 from reef.core.values import JsonValue
+from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.interfaces import (
     EngineClients,
     EngineReplicas,
     EngineState,
+    FixedEngineClients,
     InferenceArtifact,
     InferenceHandler,
+    InferenceRuntime,
     RuntimeLoadMismatchError,
     StartupSteps,
 )
 from reef.inference.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 from reef.inference.startup import STARTUP_FAILED_PREFIX, reported_steps
-from reef.storage.coordination.served_models import ServedModels
+from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, ServedModels, is_recovery
 from reef.storage.scenario.store import ScenarioStorage
 
 logger = logging.getLogger(__name__)
@@ -491,15 +495,19 @@ class InferenceReplica:
         except (SQLAlchemyError, ReefError, OSError) as exc:
             logger.warning("Could not read inference startup status for %s: %s", scenario, type(exc).__name__)
             raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
-        if item is None or not item.payload:
+        if item is None:
             raise web.HTTPNotFound(text=f"scenario {scenario!r} has no inference startup request")
-        artifact_id = item.payload.get("artifact_id")
-        if not isinstance(artifact_id, str) or not artifact_id:
-            raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.")
-        aliases = item.payload.get("aliases", [])
-        beside = item.payload.get("beside", {})
-        if model not in (ACTIVE, artifact_id) and (not isinstance(aliases, list) or model not in aliases):
-            if not isinstance(beside, dict) or model not in beside:
+        try:
+            request = SERVE_KIND_CONTRACT.payload_of(item).request
+            reports = SERVE_KIND_CONTRACT.progress_of(item)
+        except MessageError as exc:
+            logger.warning("The serving request %s of %s is not valid: %s", item.id, scenario, exc)
+            raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
+        if request is None:
+            raise web.HTTPNotFound(text=f"scenario {scenario!r} has no inference startup request")
+        artifact_id = request.artifact_id
+        if model not in (ACTIVE, artifact_id) and model not in request.aliases:
+            if model not in request.beside:
                 raise web.HTTPNotFound(text=f"scenario {scenario!r} serves no model {model!r}")
             artifact_id = model
         try:
@@ -512,7 +520,7 @@ class InferenceReplica:
             state = "ready"
         elif item.state == "failed":
             state = "failed"
-        elif item.state == "queued" and item.started_at is None and not item.metadata.get("recovery"):
+        elif item.state == "queued" and item.started_at is None and not is_recovery(item):
             state = "pending"
         else:
             state = "starting"
@@ -520,7 +528,7 @@ class InferenceReplica:
             self.engine_state(scenario, model) if state == "ready" else (None, None, None, None)
         )
         if state in ("pending", "starting"):
-            steps = reported_steps(item.progress, artifact_id, item.created_at, None)
+            steps = reported_steps(reports, artifact_id, item.created_at, None)
         return {
             "artifact_id": artifact_id,
             "state": state,
@@ -1046,6 +1054,33 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
     )
 
 
+def deployment_replica(
+    served_models: ServedModels,
+    storage: ScenarioStorage,
+    runtime: InferenceRuntime | None,
+    *,
+    upstream_api_key: str | None,
+    inference_timeout_s: float,
+    for_codex: bool,
+    inference_handler: InferenceHandler | None = None,
+) -> InferenceReplica:
+    """The replica that answers a deployment's model routes. The inference service and the one-process app both
+    build it here, so the routes behave the same in both layouts.
+
+    The replica waits ``runtime.inference_timeout_s`` for an engine, or ``inference_timeout_s``
+    (``inference.timeout_s``) without a runtime. It reaches each row's engine through ``runtime``, and an engine at
+    another URL through a proxy that sends ``upstream_api_key`` (``inference.upstream_api_key``).
+    ``inference_handler``, when given, answers every request instead.
+    """
+    timeout_seconds = inference_timeout_s if runtime is None else runtime.inference_timeout_s
+    engines: EngineClients = (
+        DeploymentEngineClients(runtime, provider_key=upstream_api_key or None, timeout_seconds=timeout_seconds)
+        if inference_handler is None
+        else FixedEngineClients(inference_handler)
+    )
+    return InferenceReplica(ServedModelsCache(served_models), storage, engines, timeout_seconds, for_codex)
+
+
 def build_inference_app(
     served_models: ServedModels,
     storage: ScenarioStorage,
@@ -1085,5 +1120,6 @@ __all__ = [
     "TrafficWeights",
     "add_inference_routes",
     "build_inference_app",
+    "deployment_replica",
     "provider_response",
 ]

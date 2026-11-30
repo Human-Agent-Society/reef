@@ -1,45 +1,44 @@
 Evolve your harness
 ===================
 
-Improve an agent's rules, skills, commands and tools while keeping model weights
-fixed. Reef evaluates proposed changes and synchronizes active trees to clients.
-You need a tool-capable model endpoint, not local training GPUs.
+Use harness evolution to improve an agent's rules, skills, commands and tools while the weights stay fixed.
+Each step, a method edits the tree of the training start (the head). Reef evaluates the new tree on tasks, keeps it
+when it passes the publication policy, and installs the active tree on connected clients.
 
-Quickstart
-----------
+.. figure:: ../assets/harness-architecture-light.svg
+   :alt: Agent sessions supply traces; Reef edits and evaluates trees; clients sync active trees.
 
-Follow the `pi tutorial <../getting-started/harness-tutorial.rst>`__ for installation,
-endpoint setup and feedback. To run its automated example from a checkout:
+Before you start
+----------------
+
+You need a Reef checkout and a model endpoint with tool-call support; no GPU. First runs: the
+`harness tutorial <../getting-started/harness-tutorial.rst>`__.
+
+Run the automated example
+-------------------------
+
+Set the endpoint and model in ``tutorials/evolve-your-harness/configs/serve.yaml``, then:
 
 .. code:: bash
 
    export REEF_UPSTREAM_API_KEY=sk-...
    cd tutorials/evolve-your-harness && ./run.sh
 
-Set the endpoint, model and token in ``configs/serve.yaml`` first.
-The example grades three exact-answer tasks. Each reply starts an evolution
-step; ties and unchanged candidates keep the current tree.
+The example grades replies to three exact-answer tasks, and each report starts a step.
+To check it, read ``GET /reef/harness/artifacts``; a tied or unchanged tree keeps the current one.
 
-How it works
-------------
+Learn from live sessions
+------------------------
 
-.. figure:: ../assets/harness-architecture-light.svg
-   :alt: Agent sessions supply traces; Reef edits and evaluates trees; clients sync active trees.
+A step starts after each scored report (``recipe.jobs.job-samples`` defaults to 1). For unscored
+traffic, set ``pipeline.record2sample.module: reef.samples.traces:InferenceSamples``. For explicit instructions, send a
+`manual training request <../reference/http-api-training.rst#post-reef-train>`__.
+To check it, ``GET /reef/harness/artifacts`` lists a new step after a report.
 
-Reef joins recorded model calls to scored reports. The method edits its training
-start, called the head. Invalid or unchanged trees skip evaluation.
-Publication selects candidates; activation decides when they serve.
-Clients install the active tree before a session and upload changed files afterward.
+Learn from uploaded tasks
+-------------------------
 
-Automatic steps need ``pipeline.sample2job.config.job_samples`` scored reports
-(default 1). For unscored traffic, use ``reef.samples.traces:InferenceSamples``
-as ``pipeline.record2sample.module``. For explicit instructions, use
-`manual training <../reference/http-api-training.rst#manual-training>`__.
-
-Offline: learn from uploaded tasks
-----------------------------------
-
-Use this configuration to train and evaluate on Harbor tasks:
+To train and evaluate on Harbor task directories:
 
 .. code:: yaml
 
@@ -50,76 +49,48 @@ Use this configuration to train and evaluate on Harbor tasks:
            imported_tasks: true
            scorer: reef.evaluation.harness:VerifierRewardScorer
            policy: compare
+     jobs: {buffer-size: 4}
    pipeline:
      sample2job:
        module: reef.train.sample2job.traces:TrainTaskJobData
-       config: {buffer_size: 4}
 
-`Upload task directories <../reference/http-api-data-upload.rst#create-task-items>`__
-with scenario and ``train`` or ``eval`` assignments. Upload evaluation tasks first;
-the first train task can start a run. Each train task runs once, in upload order.
+`Upload the task directories <../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__ with the scenario and a
+``train`` or ``eval`` assignment, evaluation tasks first: the first train task can start a step. Reef runs each train
+task once, in upload order. Task directories need Docker, ``evolution.executor: local``, and an adapter that installs
+with npm, uv or git. Containers reach Reef at ``evolution.evaluation.agent_host`` (default ``host.docker.internal``;
+on Linux, map it to the host gateway). To check it, a step page shows the request, patch, metrics and result.
 
-Task directories require Docker, the ``local`` executor and an adapter installed
-through npm, uv or git. Use glibc images and ``collect_failures: false``.
-Set ``evolution.evaluation.agent_host`` so containers reach Reef; Linux needs
-host-gateway configuration for the default ``host.docker.internal``.
+Choose when a new tree publishes
+--------------------------------
 
-Evaluation: the publication policy
-----------------------------------
-
-Set ``recipe.config.evolution.evaluation.policy``:
-
-.. list-table::
-   :header-rows: 1
-
-   * - Policy
-     - Publish when
-   * - ``compare``
-     - The candidate beats the current tree by more than ``min_margin``. Ties keep the current tree.
-   * - ``floor``
-     - Every task has a completed run, and every completed run reaches ``floor_score``.
-   * - ``none``
-     - The candidate is valid. No evaluation tasks or scorer are needed.
-
-``compare`` defaults to pairwise ``wins``; ``mean`` compares mean scores.
-Completed runs without answers score 0. Infrastructure failures are unscored:
-``wins`` drops the pair; ``mean`` excludes the failed run.
-
-See `harness configuration <../reference/configuration-harness.rst>`__ for task
-sources and executors. The default ``local`` executor provides no isolation.
+``recipe.config.evolution.evaluation.policy`` decides: ``compare`` (default) publishes a tree that beats the current
+one by more than ``min_margin``; ``floor`` and ``none`` are in the
+`settings <../reference/configuration-settings.rst#harness-evolution>`__. A completed run without an answer scores 0;
+a run that fails for an infrastructure reason is left out. The default ``local`` executor gives no isolation (see
+`harness configuration <../reference/configuration-harness.rst>`__). To check a policy, read a step page's metrics.
 
 Use a published tree
 --------------------
 
-Connect the agent configured by ``evolution.adapter``:
-
 .. code:: bash
 
    reef-client harness connect --reef http://127.0.0.1:8901
-   reef-client harness status
 
-``connect`` asks for a scenario and token when needed. It installs the active
-tree and wraps the agent command. Supported agents are Claude Code, pi,
-OpenCode and Codex.
-
-Use ``reef-client harness sync`` to merge changes or ``disconnect`` to remove
-the installation. ``sync --discard`` drops local edits. See the tutorial for
-`conflicts <../getting-started/harness-tutorial.rst#when-you-and-reef-change-the-same-file>`__.
+This connects the agent that ``evolution.adapter`` names: Claude Code, pi, OpenCode or Codex. ``connect`` asks for
+the scenario and token when needed, installs the active tree and runs the agent's command through Reef. ``sync`` merges
+your changes, ``sync --discard`` drops them, and ``disconnect`` removes the install.
+To check it, run ``reef-client harness status``.
 
 Activate an inactive artifact
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+-----------------------------
 
-Tree code runs with your privileges. Set ``activation.module: never`` to review
-new artifacts before `activating them <operate.rst#set-what-a-scenario-serves>`__.
-Inactive artifacts can still become training starts.
+Tree code runs with your privileges. To review new artifacts first, set ``activation.module: never`` and
+`activate the ones you accept <operate.rst#set-what-a-scenario-serves>`__; an inactive artifact can still be the next
+training start. ``evolution.state_dir`` keeps runs and client traces unpruned: protect it.
+To check it, a new artifact shows ``active: false`` in ``GET /reef/scenarios/{scenario}/artifacts``.
 
-Read ``GET /reef/harness/artifacts`` for patches, scores and
-`step pages <../reference/http-api-harness.rst#version-page>`__.
-``evolution.state_dir`` retains runs and client traffic without pruning; protect it.
+Related
+-------
 
-Choose or write a method
-------------------------
-
-`Choose a recipe <recipes.rst>`__ compares methods. For extensions, read
-`Write a harness method <../developer-guide/write-a-harness-method.rst>`__ or
-`Harness adapters <../developer-guide/harness-adapters.rst>`__.
+`Recipe catalog <recipes.rst>`__, `Write a harness method <../developer-guide/write-a-harness-method.rst>`__,
+`Harness adapters <../developer-guide/harness-adapters.rst>`__, `Harness API <../reference/http-api-harness.rst>`__.

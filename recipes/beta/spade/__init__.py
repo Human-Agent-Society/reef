@@ -8,9 +8,10 @@ based regret as the Designer's signal.
 - ``generation``: the experience section (results sorted by regret into the frontier, the mastered and the
   out of reach), the Designer's score of a task (``designer_score``) and the advantages of a generation's replies
   (``centered_advantages``), a generation's records and its report document.
-- ``generator``: ``SpadeTaskGenerator``, the Designer's generations through the generator service.
-- ``slime``: ``SpadeObjective``, the objective ``spade`` of Slime task jobs: SPADE's z-score of the plays, and the
-  Designer's delayed replies in the job's first optimizer step.
+- ``generator``: ``SpadeTaskGenerator``, the Designer's generations through the generator.
+- ``slime``: ``SpadeObjective``, the Slime objective of SPADE's task jobs, which a deployment names by its reference
+  ``recipes.beta.spade.slime:SpadeObjective``: SPADE's z-score of the plays, and the Designer's delayed replies in the
+  job's first optimizer step.
 """
 
 from recipes.beta.spade.generation import (
@@ -27,9 +28,6 @@ from recipes.beta.spade.generation import (
     plateau_reward,
 )
 from recipes.beta.spade.generator import SpadeTaskGenerator
-from reef.train.slime_backend.objectives import register_objective
-
-register_objective("spade", "recipes.beta.spade.slime:SpadeObjective")
 
 __all__ = [
     "GenerationRecord",

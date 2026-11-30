@@ -32,7 +32,7 @@ def test_a_job_gets_the_parameters_of_its_samples_kind() -> None:
 
 def training_request(**parameters: object) -> TrainingRequest:
     payload = {"text": "train", "session": "s", "artifact_id": "r", "parameters": parameters}
-    return TrainingRequest.from_dict(payload, request_id="train-1")
+    return TrainingRequest.from_json(payload, request_id="train-1")
 
 
 def test_a_requests_parameters_merge_into_the_parameters_of_its_kind() -> None:

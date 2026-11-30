@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Literal, Self, get_args
 
 from reef.core.errors import ReefError
-from reef.core.evaluation import EvaluationCallSummary
+from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTotals
 from reef.core.job_data import JobData, TaskFiles
 from reef.core.plugins import Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType, stored_record_artifact_id
@@ -185,6 +185,35 @@ def check_record_origin(value: object) -> dict[str, Any]:
 def record_source(metadata: Mapping[str, Any]) -> str:
     """The source of the record item with ``metadata`` (``RECORD_SOURCES``): ``inference`` when its origin has none."""
     return metadata["origin"].get("source", "inference")
+
+
+#: The totals of the kept calls of one evaluation rollout, by the attempt and the ``Caller`` that made them. An
+#: attempt and caller without a call is no key.
+RolloutCallTotals = dict[tuple[int, Caller], EvaluationCallTotals]
+
+
+def sum_evaluation_calls(metadata: Iterable[Mapping[str, Any]]) -> dict[tuple[str, str, int, int], RolloutCallTotals]:
+    """Add up the evaluation calls among the items with ``metadata``: the ``RolloutCallTotals`` of each rollout
+    ``(origin scenario, evaluation_id, task_index, repeat)`` that one of them belongs to. An item that is no
+    evaluation call adds nothing. Each item counts once, so a caller gives each item once."""
+    summed: dict[tuple[str, str, int, int], RolloutCallTotals] = {}
+    for value in metadata:
+        if value["kind"] != "record" or record_source(value) != "evaluation":
+            continue
+        origin = value["origin"]
+        call = origin["evaluation"]
+        rollout = summed.setdefault(
+            (origin["scenario"], call["evaluation_id"], call["task_index"], call["repeat"]), {}
+        )
+        key = (call["attempt"], call.get("caller", "agent"))
+        found = rollout.get(key)
+        rollout[key] = EvaluationCallTotals(
+            (0 if found is None else found.count) + 1,
+            (0 if found is None else found.failed) + (call["status"] != 200),
+            (0 if found is None else found.prompt_tokens) + (call.get("prompt_tokens") or 0),
+            (0 if found is None else found.completion_tokens) + (call.get("completion_tokens") or 0),
+        )
+    return summed
 
 
 def record_link_scope(metadata: Mapping[str, Any]) -> str:
@@ -665,6 +694,16 @@ class DataStore(Plugin, JobDataReader, ABC):
     * ``record_loss(owner, scenario)`` returns the ``RecordLoss`` of the record items of ``owner`` that
       ``scenario`` made.
     * ``task_path(item)`` returns a local directory with the files of a task item.
+    * ``rollout_call_totals(owner, scenario, evaluation_id, rollouts)`` returns the ``RolloutCallTotals`` of each
+      rollout ``(task_index, repeat)`` of ``rollouts``, or of every rollout of the evaluation when ``rollouts`` is
+      None, whose calls ``owner`` keeps (``sum_evaluation_calls`` of the evaluation calls that ``scenario`` made). A
+      rollout without a kept call is no key. It returns None while the store does not know the totals of every
+      call yet; the caller then adds up the calls. A store may keep totals that the writes update, so that the
+      read does not grow with the calls.
+    * ``write_rollout_call_totals(owner, scenario, evaluation_id, rollout, totals)`` makes ``totals`` the kept totals
+      of one rollout, for a store that keeps them: a reader that added up the rollout's calls repairs the totals
+      of calls that a writer without totals kept, such as an older Reef. It does nothing while
+      ``rollout_call_totals`` gives None, or in a store that adds up its calls at each read.
     * ``record_links(owner, item_ids)`` maps each ID of ``item_ids`` that names a stored record item of ``owner``
       with a message list to its ``RecordLink``. The store links such an item into a trajectory when it creates
       it, by the rule of ``reef.core.trajectory_index`` among the earlier record items of the same link scope
@@ -755,6 +794,16 @@ class DataStore(Plugin, JobDataReader, ABC):
 
     @abstractmethod
     def record_loss(self, owner: str, scenario: str) -> RecordLoss: ...
+
+    @abstractmethod
+    def rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollouts: Sequence[tuple[int, int]] | None
+    ) -> dict[tuple[int, int], RolloutCallTotals] | None: ...
+
+    @abstractmethod
+    def write_rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollout: tuple[int, int], totals: RolloutCallTotals
+    ) -> None: ...
 
     @abstractmethod
     def read(self, owner: str, item_id: str) -> StoredItem | None: ...
@@ -1726,6 +1775,24 @@ class MemoryDataStore(DataStore):
     def record_loss(self, owner: str, scenario: str) -> RecordLoss:
         check_owner(owner)
         return self.losses.get((owner, scenario), RecordLoss())
+
+    def rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollouts: Sequence[tuple[int, int]] | None
+    ) -> dict[tuple[int, int], RolloutCallTotals] | None:
+        check_owner(owner)
+        wanted = None if rollouts is None else set(rollouts)
+        summed = sum_evaluation_calls(item.metadata for item in self.items.get(owner, {}).values())
+        return {
+            (task_index, repeat): totals
+            for (origin, evaluation, task_index, repeat), totals in summed.items()
+            if (origin, evaluation) == (scenario, evaluation_id) and (wanted is None or (task_index, repeat) in wanted)
+        }
+
+    def write_rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollout: tuple[int, int], totals: RolloutCallTotals
+    ) -> None:
+        # The store adds up its calls at each read, so it keeps no totals to repair.
+        check_owner(owner)
 
     def task_path(self, item: StoredItem) -> Path:
         if item.kind != "task":

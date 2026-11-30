@@ -1,205 +1,380 @@
 HTTP API: data items
 ====================
 
-Read, update and download items under ``/reef/namespaces/{owner}/data``.
-Send these routes to the data service; control does not serve them in a split
-deployment. See `uploads and transfers <http-api-data-upload.rst>`__ for creation.
+A data item is a trajectory, a task, a record or an artifact that one owner keeps under
+``/reef/namespaces/{owner}``. Its metadata says how scenarios of the owner use it; a scenario's owner is its name
+unless ``POST /reef/scenarios`` sets ``owner``. `Data uploads <http-api-data-upload.rst>`__ creates items; this page
+reads, changes, groups and removes them. A write that can change what a scenario uses returns ``synced``: whether
+control synced the scenarios within 30 seconds.
 
-Items have content and JSON metadata. Create another item to replace content,
-or use the dedicated `task-file replacement
-<http-api-data-upload.rst#replace-a-task-s-files>`__ route. Metadata can contain
-custom keys; Reef reads these:
+Reef reads these metadata keys; other keys are the caller's:
 
-- ``kind``: ``trajectory``, ``task``, ``record`` or ``artifact``.
-- ``owner``: namespace owner, shared by assigned scenarios.
-- ``scenarios``: scenario→``train``/``eval``. Trajectories use train; artifacts use neither.
-- ``origin``: originating scenario/artifact.
-- ``benchmarks``/``trajectory_sets``: named memberships.
+.. container:: config
 
-``kind``, ``owner``, ``origin`` and ``evaluation_id`` cannot change.
-A scenario's owner defaults to its name. Held sets can assign items without
-changing metadata; see `sets and collections <http-api-data-sets.rst>`__.
+   ``kind``, ``owner`` : string
+       ``trajectory``, ``task``, ``record`` or ``artifact``, and the owner. Neither can change.
 
-Assignments must match recipe capabilities. Reassignment preserves training counts;
-archiving removes assignments, not items. Responses include ``synced`` after waiting
-up to 30 seconds for control; false means synchronization remains pending.
-Unknown items return 404; deployments without a data store return 503.
+   ``scenarios`` : object
+       Scenario name to ``train`` or ``eval``. Trajectories and records train; artifacts use neither. An assignment
+       must fit the scenario's recipe.
 
-Record items
-------------
+   ``origin`` : object
+       ``{scenario, artifact_id}`` of the scenario that made a record or artifact item. It cannot change, and its
+       scenario stays in ``scenarios``.
 
-Inference calls and reports are record items; training requests are not.
-For a scenario's own record:
+   ``benchmarks``, ``trajectory_sets`` : list
+       Distinct names of the sets of a task or a trajectory. A scenario's training trajectories are in
+       ``samples:<scenario>``.
 
-- ID: ``<scenario>/<agent_record_id>``.
-- Content: ``{agent_record_id, request_type, payload, created_at, references, artifact_id}``.
-- Metadata: ``{kind: record, scenarios: {<scenario>: train}, origin: {scenario, artifact_id}}``.
-  The artifact ID can be null.
+   ``evaluation_id`` : string
+       The evaluation of an evaluation call. It cannot change.
 
-Share records by adding scenarios of the same owner. References become
-``<origin scenario>/<record ID>``; assign reports with their inferences.
-Receiving recipes determine eligibility. The origin assignment cannot be removed.
-Removing other assignments stops new reads, but loaded data can still train.
+Items
+-----
 
-To upload record items, use ``POST .../data`` with
-``{"items": [{"id": "...", "content": {...}, "metadata": {...}}]}``.
-The content fields above are required, ``request_type`` must be ``inference``
-or ``report``, and the ID must match the origin and record ID. Invalid items
-return 400. See `Artifact items`_ for the request format.
+``GET /reef/namespaces/{owner}/data``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Evaluation records and verifier trajectories never train and reject scenario
-assignments. Query ``kind=record&group_key=evaluation_id&group_value=<id>``,
-or use `evaluation call routes <http-api-evaluation-calls.rst>`__.
+Lists the owner's items in sequence order.
 
-Artifact items
---------------
+**Served by:** `data <services.rst#data>`__
 
-Artifact items reference files without moving them. Their content is:
+**Request:** query parameters:
 
-.. list-table::
-   :header-rows: 1
+.. container:: config
 
-   * - Field
-     - Value
-   * - ``source_uri``
-     - Importable file directory, or null. Git LFS provides no URI.
-   * - ``kind``
-     - Artifact kind, such as ``model`` or ``model_adapter``, or null.
-   * - ``component``
-     - Originating scenario component, or null for uploaded items.
+   ``kind``, ``scenario`` : string
+       Items of this kind; items that this scenario uses, directly or through a held set.
 
-Scenario-created items use ``<scenario>/<artifact_id>`` and
-``origin: {scenario, artifact_id}``. Uploaded items omit ``origin``.
+   ``benchmark``, ``trajectory_set``, ``id_prefix`` : string
+       Members of a set, or IDs with a prefix.
 
-Register external files with ``POST /reef/namespaces/{owner}/data``:
+   ``group_key``, ``group_value`` : string
+       Items whose metadata value under ``group_key`` (1 to 64 letters, digits or ``_``) is the string
+       ``group_value``; without ``group_value``, those without a string value.
+
+   ``after``, ``before`` : integer
+       Items after a sequence, oldest first (default ``after=0``), or before one, newest first.
+
+   ``limit`` : integer : 1000
+       1 to 1000.
+
+   ``content`` : 0 or 1 : 0
+       1 adds each item's content.
+
+**Response:** 200 with ``{owner, items, next}``. Each item is ``{id, sequence, digest, metadata}``. ``next`` is the
+cursor for ``after`` or ``before``, null when the page is not full.
+
+**Errors:**
+
+- 400: ``group_value`` without ``group_key``.
+
+**Example:**
+
+.. code:: bash
+
+   curl -sS "http://127.0.0.1:8900/reef/namespaces/my-agent/data?kind=task&limit=2" \
+     -H "Authorization: Bearer $REEF_TOKEN"
 
 .. code:: json
 
-   {"items": [{"id": "checkpoint-1",
-               "content": {"source_uri": "s3://bucket/checkpoint/", "kind": "model", "component": null},
-               "metadata": {"kind": "artifact"}}]}
+   {"owner": "my-agent",
+    "items": [{"id": "sum-391", "sequence": 1, "digest": "9c1f...",
+               "metadata": {"kind": "task", "owner": "my-agent", "scenarios": {"my-agent": "train"}}}],
+    "next": null}
 
-Use no ``origin``. This route accepts 1–1000 record or artifact items and returns
-``{owner, items, synced}`` with status 201, without content. Trajectories and tasks
-use their `upload routes <http-api-data-upload.rst>`__.
+``GET /reef/namespaces/{owner}/data/{item_id}``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Import an item into a scenario of the same owner with
-``POST /reef/scenarios/{scenario}/artifacts`` and ``{"item": "<id>"}``.
-A missing ``source_uri`` returns 400. The imported artifact keeps its identity;
-reimporting returns it without reading files again. An uploaded item's first
-use sets immutable ``metadata.artifact_id``.
-A new scenario can also `start from an item
-<http-api-scenarios.rst#create-a-scenario>`__.
+Reads one item. ``item_id`` can hold ``/``; an ID that ends in ``/archive`` or is ``imports/<x>``, ``exports/<x>``,
+``groups/<x>`` or ``sets/<x>`` reaches another route.
 
-Read, query, update and delete items
-------------------------------------
+**Served by:** `data <services.rst#data>`__
 
-**List:** ``GET /reef/namespaces/{owner}/data`` returns ``{owner, items, next}``.
-Each item has ``id``, ``sequence``, ``digest`` and ``metadata``.
+**Request:** no body.
 
-.. list-table::
-   :header-rows: 1
+**Response:** 200 with ``{owner, id, sequence, digest, metadata, content}``; ``content`` is null for a task.
 
-   * - Query
-     - Behavior
-   * - ``kind``, ``scenario``
-     - Filter by kind or scenario use.
-   * - ``benchmark``, ``trajectory_set``, ``id_prefix``
-     - Filter by set membership or ID prefix.
-   * - ``group_key``, ``group_value``
-     - Match a string metadata value. Omitted value matches missing/nonstring values. Value without key returns 400.
-   * - ``after``
-     - Forward from this sequence, exclusive; default 0.
-   * - ``before``
-     - Backward from this sequence, exclusive, newest first.
-   * - ``limit``
-     - 1–1000, default 1000.
-   * - ``content``
-     - 1 includes content; default 0 omits it. Trajectory pages can be large.
+``POST /reef/namespaces/{owner}/data/metadata``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Continue with ``next`` as ``after`` or ``before`` until it is null.
-A full final page can require one more request, returning an empty page.
+Changes the metadata of items with a JSON merge patch (RFC 7386), all or none.
 
-**Groups:** ``GET .../data/groups/{key}?kind=&scenario=&before=&limit=`` returns
-``{owner, groups, next}``. ``kind`` is required; keys use 1–64 letters/digits/underscores.
-Rows contain value, item count, first/last sequence and first-item metadata.
-Missing/nonstring values group under null. Groups sort newest first; ``scenario``
-restricts membership and counts. Read members through ``group_key``/``group_value``.
+**Served by:** `data <services.rst#data>`__
 
-**Sets:** ``GET .../data/sets/{kind}`` lists nonempty ``benchmark`` or
-``trajectory_set`` sets as ``{owner, sets, next}``. It uses the same pagination,
-counts and metadata as groups; read members through the corresponding item filter.
+**Request:** JSON body ``{"ids": [...], "patch": {...}}`` with 1 to 1000 IDs. null removes a key:
+``{"scenarios": {"my-agent": null}}`` removes an assignment, ``{"scenarios": {"my-agent": "eval"}}`` moves a task to
+evaluation.
 
-**Read:** ``GET .../data/{id}`` returns ``{owner, id, sequence, digest, metadata, content}``.
-Task content is null.
+**Response:** 200 with ``{owner, items, synced}``, without content.
 
-**Patch:** ``POST .../data/metadata`` takes ``{ids: [...], patch: {...}}``
-for 1–1000 items. It applies a JSON merge patch (RFC 7386) atomically.
-Null removes a key; for example, ``{"scenarios": {"my-agent": null}}`` removes
-an assignment. ``{"scenarios": {"my-agent": "eval"}}`` moves tasks to evaluation.
-Assignments undergo creation checks; immutable-field changes return 400.
-The response is ``{owner, items, synced}``, without content.
+**Errors:**
 
-**Delete:** ``DELETE .../data/{id}`` returns ``{owner, id, deleted: true, synced}``.
-The item leaves new data and record reads. Previously loaded training data can
-remain in memory. Deleting a scenario-created artifact item returns 400 while
-the scenario exists. Items remain `restorable for 30 days <#restore-deleted-items>`__.
+- 400: a change of ``kind``, ``owner``, ``origin``, ``evaluation_id`` or a set ``artifact_id``, removal of the
+  origin scenario, or an assignment that the recipe refuses.
+- 404: an unknown ID.
 
-**Scenario tasks:** ``GET /reef/scenarios/{scenario}/tasks`` returns
-``{scenario, tasks: [{name, split, benchmark, files_digest, trained}]}`` in use order.
-``benchmark`` names the held benchmark, or null for a direct assignment.
-Multiple uses produce multiple rows. ``trained`` becomes true after any
-scenario trainer commits a task job using it.
+``DELETE /reef/namespaces/{owner}/data/{item_id}``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-IDs can contain ``/``, but GET reserves IDs ending in ``/archive`` and IDs
-matching ``imports/<x>`` or ``exports/<x>`` for one-segment ``<x>``.
+Deletes an item: it leaves queries, sets and scenarios, and stays restorable for 30 days.
 
-Restore deleted items
----------------------
+**Served by:** `data <services.rst#data>`__
 
-Deleted items leave active queries, sets and scenarios. Their IDs can be reused.
-They remain recoverable for 30 days:
+**Request:** no body.
 
-.. list-table::
-   :header-rows: 1
+**Response:** 200 with ``{owner, id, deleted: true, synced}``.
 
-   * - Route
-     - Result
-   * - ``GET /reef/namespaces/{owner}/deleted-items?kind=&before=&limit=``
-     - ``{owner, items, next}``, newest sequence first. Each item adds epoch-second ``deleted_at`` and ``purge_at``; content is omitted.
-   * - ``POST /reef/namespaces/{owner}/deleted-items/restore``
-     - Body ``{"ids": [...]}``, 1–1000 IDs. Restores all or none; returns ``{owner, items, synced}`` without content.
-   * - ``DELETE /reef/namespaces/{owner}/deleted-items/{id}``
-     - Permanently purges the item; returns ``{owner, id, purged: true}``.
+**Errors:**
 
-Listing uses the item-list pagination limits. Restore preserves sequence,
-metadata, content and set membership, and validates assignments again.
-Missing deleted items return 404; an active item reusing the ID causes 409.
-Archiving a scenario also removes its deleted-item assignments.
+- 400: an artifact item whose origin scenario exists.
 
-Forward pagination does not revisit restored sequences already passed.
+``GET /reef/namespaces/{owner}/data/{item_id}/archive``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Download an item
-----------------
+Downloads an item: a task as ``<name>.tar.gz`` holding the ``<name>`` directory, another item as ``<name>.json`` of
+its content. ``<name>`` is the ID's last segment.
 
-``GET /reef/namespaces/{owner}/data/{id}/archive`` downloads:
+**Served by:** `data <services.rst#data>`__
 
-- Tasks: ``<name>.tar.gz`` (``application/gzip``), containing the ``<name>`` directory.
-- Other items: ``<name>.json`` (``application/json``), containing their content.
+**Request:** query ``signed=1`` returns a signed URL in place of the file, for ``expires_in`` seconds (1 to 86400,
+default 3600).
 
-``name`` is the ID's last segment. Use `Signed download URLs`_ to grant temporary
-access without sending the service token.
+**Response:** 200 with the file, or ``{url, expires_at}``. A ``GET`` of ``url`` without ``Authorization`` opens the
+download until ``expires_at`` (Unix seconds). The signature covers the path, the ``path`` and ``component`` queries
+and the expiry. Without service tokens, the URL has no signature.
 
-Signed download URLs
---------------------
+**Errors:**
 
-Add ``?signed=1`` to the archive route or
-``GET /reef/scenarios/{scenario}/artifacts/{artifact_id}/files``.
-The response is ``{url, expires_at}``: a same-service path/query and its
-expiry in Unix seconds. ``expires_in`` accepts 1–86400 seconds, default 3600;
-other values return 400.
+- 401: a signed URL that expired, changed, or whose token was removed.
 
-Send the returned URL with GET and no Authorization header.
-The signature permits only that download, including its ``path`` and
-``component`` queries. Changed paths/queries, expiry or revoking the signing
-token return 401. A deployment without tokens returns an unsigned URL.
+``GET /reef/namespaces/{owner}/data/groups/{key}``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Groups items of one kind by their string value of the metadata key ``key``, newest group first.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** query ``kind`` (required), ``scenario`` (count only its items), ``before`` and ``limit``.
+
+**Response:** 200 with ``{owner, groups, next}``. A group is ``{value, item_count, first_sequence, last_sequence,
+metadata}``, with the first item's metadata; ``value`` is null for items without a string value. Read a group with
+``group_key`` and ``group_value``.
+
+``GET /reef/namespaces/{owner}/data/sets/{kind}``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Lists the nonempty sets of a kind, ``benchmark`` or ``trajectory_set``, as groups.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** query ``scenario``, ``before`` and ``limit``.
+
+**Response:** 200 with ``{owner, sets, next}``. A set is ``{name, item_count, first_sequence, last_sequence,
+metadata}``.
+
+``GET /reef/scenarios/{scenario}/tasks``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Lists the task items that a scenario uses, in use order; generated tasks are not in it.
+
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+**Request:** no body.
+
+**Response:** 200 with ``{scenario, tasks}``. A row is ``{name, split, benchmark, files_digest, trained}``.
+``benchmark`` is the held benchmark, or null for a direct assignment; a task used twice has two rows. ``trained`` is
+true once a trainer committed a job of the task.
+
+Deleted items
+-------------
+
+``GET /reef/namespaces/{owner}/deleted-items``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Lists deleted items, newest first.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** query ``kind``, ``before`` and ``limit``.
+
+**Response:** 200 with ``{owner, items, next}``; each item adds ``deleted_at`` and ``purge_at`` (Unix seconds),
+without content.
+
+``POST /reef/namespaces/{owner}/deleted-items/restore``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Restores deleted items, all or none, with their sequence, metadata, content and sets. Reef checks the assignments
+again.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** JSON body ``{"ids": [...]}`` with 1 to 1000 IDs.
+
+**Response:** 200 with ``{owner, items, synced}``.
+
+**Errors:**
+
+- 404: an ID with no deleted item.
+- 409: an active item has the ID.
+
+``DELETE /reef/namespaces/{owner}/deleted-items/{item_id}``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Removes a deleted item for good.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** no body.
+
+**Response:** 200 with ``{owner, id, purged: true}``; 404 when there is no such deleted item.
+
+Collections
+-----------
+
+A collection names benchmarks and other collections of one owner, for an assignment or an
+`evaluation <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__.
+
+``GET /reef/namespaces/{owner}/collections``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Lists the collections by name.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** query ``counts=true`` adds ``benchmark_count`` and ``task_count`` of distinct benchmarks and tasks,
+nested collections included.
+
+**Response:** 200 with ``{owner, collections}``.
+
+``PUT /reef/namespaces/{owner}/collections/{name}``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Creates or replaces a collection.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** JSON body ``{benchmarks, collections, average}``. Both lists default to empty; ``collections`` names
+other collections of the owner. ``average`` is ``task`` (default: average all rollouts) or ``benchmark`` (average the
+benchmark means).
+
+**Response:** 200 with ``{owner, name, benchmarks, collections, average}``.
+
+**Errors:**
+
+- 400: ``name`` in the body, an unknown collection, or a cycle.
+
+``GET /reef/namespaces/{owner}/collections/{name}``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Reads a collection.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** no body.
+
+**Response:** 200 with the collection, ``task_count`` (a shared task counts once) and ``benchmark_task_counts``:
+``{benchmark, task_count}`` per benchmark.
+
+``DELETE /reef/namespaces/{owner}/collections/{name}``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Deletes a collection; its tasks stay.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** no body.
+
+**Response:** 200 with ``{owner, name, deleted: true}``.
+
+**Errors:**
+
+- 400: another collection names it.
+
+``POST /reef/namespaces/{owner}/collections/{name}/scenarios``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Makes a scenario hold each benchmark that the collection has now; later additions are not held.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** JSON body ``{scenario, split}``; ``split`` is ``train`` or ``eval``.
+
+**Response:** 200 with ``{owner, name, scenario, split, holds, task_count, synced}``.
+
+**Errors:**
+
+- 400: an invalid split or scenario, or a collection without benchmarks.
+
+Sets that a scenario holds
+--------------------------
+
+A scenario that holds a benchmark or a trajectory set uses its items without a change to their metadata, and
+membership follows the items. An item that is held and assigned directly counts once; a task in both splits is in
+both. Holds of a scenario of another owner, or that the recipe cannot train on, return 400.
+
+``GET /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Lists the held benchmarks.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** no body.
+
+**Response:** 200 with ``{owner, scenario, kind, holds}``; a hold is ``{name, split, item_count}``.
+
+``PUT /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Holds a benchmark in one split; a ``train`` hold needs a recipe that trains on imported tasks.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** JSON body ``{"split": "train"}`` or ``{"split": "eval"}``.
+
+**Response:** 200 with ``{owner, scenario, kind, name, split, item_count, synced}``.
+
+``DELETE /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Ends a benchmark's hold in one split.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** query ``split`` (required).
+
+**Response:** 200 with the hold's fields, ``released`` (false without a hold) in place of ``item_count``.
+
+``GET /reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Lists the held trajectory sets, as for benchmarks.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** no body.
+
+**Response:** 200 with ``{owner, scenario, kind, holds}``.
+
+``PUT /reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets/{name}``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Holds a trajectory set for training; it needs a recipe that trains on uploaded trajectories.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** JSON body ``{}``.
+
+**Response:** as for a benchmark.
+
+``DELETE /reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets/{name}``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Ends a trajectory set's hold.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** no body; ``split`` absent or ``train``.
+
+**Response:** as for a benchmark.

@@ -38,7 +38,7 @@ SCENARIO_HEADER = "x-reef-scenario"
 ROLLOUT_HEADER = "x-reef-rollout"
 #: ``1`` or ``true`` asks the inference service to keep the call's exact sample (``response.training``,
 #: ``reef.core.training_capture``) in its record, so that a recipe can train the call as sampled; ``0``, ``false``
-#: or no header keeps none. The service parses it (``reef.api.wire``), and a Designer client sends it.
+#: or no header keeps none. The inference service parses it (``reef.api.wire``), and a Designer client sends it.
 RECORD_TRAINING_HEADER = "x-reef-record-training"
 
 

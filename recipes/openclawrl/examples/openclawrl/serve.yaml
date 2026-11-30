@@ -1,6 +1,6 @@
 # OpenClaw-RL on reef — next-state binary reward, changes model weights.
 # OpenClawRL Compose owns PRM and user-simulation services independently.
-# Reef trains with Slime in its HTTP service on a local Ray runtime.
+# Reef trains with Slime in the Reef server on a local Ray runtime.
 # The whole method is the cookbook `openclawrl` recipe: its judging stage
 # correlates sessions from the harness's conversation-unique
 # x-reef-tag-session value, with trace matching as a fallback, and judges next
@@ -59,31 +59,34 @@ inference:
       max_new_tokens: 8192
 recipe:
   implementation: recipes.openclawrl.recipe:OpenClawRLRecipe
-pipeline:
   # The judging stage: sessions correlated, and each turn judged by the PRM.
-  record2sample:
-    config:
-      # The recipe consumes this external service; Reef does not launch or schedule it.
-      prm_url: http://127.0.0.1:23001
-      prm_tokenizer_path: /root/models/Qwen3-4B-Thinking-2507
-      # Thinking-model PRM under judge load: single votes need minutes. Upstream
-      # never times judge calls out (httpx timeout=None); 3600s is effectively
-      # that while still freeing a truly wedged socket. 300s was punishing long
-      # turns: votes timed out -> 0.0 -> no verdict, so degenerate long replies
-      # escaped the -1 upstream would deliver. (The directive teacher no longer
-      # calls this server at all — candidates go to the train actor's Megatron
-      # teacher pass, which computes exact log-probs on the trainer's own
-      # tempered scale.)
-      prm_timeout_s: 3600
-      prm_max_hint_candidates: 3
-  sample2job:
-    config:
-      # The fewest samples of one job: one optimizer step of Slime's global batch.
-      job_samples: ${training.config.global_batch_size}
-      # The judged population, one JSON line per job (upstream's
-      # OPENCLAW_PRM_RECORD_FILE). A job's reward mean cannot distinguish
-      # "the judges disagree" from "the judges never ran".
-      prm_record_file: /var/lib/reef/prm-records.jsonl
+  samples:
+    # The recipe consumes this external service; Reef does not launch or schedule it.
+    prm-url: http://127.0.0.1:23001
+    prm-tokenizer-path: /root/models/Qwen3-4B-Thinking-2507
+    # Thinking-model PRM under judge load: single votes need minutes. Upstream
+    # never times judge calls out (httpx timeout=None); 3600s is effectively
+    # that while still freeing a truly wedged socket. 300s was punishing long
+    # turns: votes timed out -> 0.0 -> no verdict, so degenerate long replies
+    # escaped the -1 upstream would deliver. (The directive teacher no longer
+    # calls this server at all — candidates go to the train actor's Megatron
+    # teacher pass, which computes exact log-probs on the trainer's own
+    # tempered scale.)
+    prm-timeout-s: 3600
+    prm-max-hint-candidates: 3
+  jobs:
+    # The fewest samples of one job: one optimizer step of Slime's global batch.
+    job-samples: ${training.config.global_batch_size}
+    # The judged population, one JSON line per job (upstream's
+    # OPENCLAW_PRM_RECORD_FILE). A job's reward mean cannot distinguish
+    # "the judges disagree" from "the judges never ran".
+    prm-record-file: /var/lib/reef/prm-records.jsonl
+  objective:
+    w-rl: "1.0"
+    w-opd: "1.0"
+    adv-diff-clip: "1.0"
+    hint-selection: "sequence_optimal"
+    subset-mode: "student"
 training:
   backend: slime
   ready-timeout: 900
@@ -143,17 +146,11 @@ training:
     weight-decay: "0.1"
     adam-beta1: "0.9"
     adam-beta2: "0.98"
-    loss-type: "custom_loss"
     eps-clip: "0.2"
     eps-clip-high: "0.28"
     entropy-coef: "0.0"
     n-samples-per-prompt: "1"
     num-steps-per-rollout: "1"
-    openclawrl-w-rl: "1.0"
-    openclawrl-w-opd: "1.0"
-    openclawrl-adv-diff-clip: "1.0"
-    openclawrl-hint-selection: "sequence_optimal"
-    openclawrl-subset-mode: "student"
     rollout-temperature: "0.6"
     padded-vocab-size: "151936"
     position-embedding-type: "rope"

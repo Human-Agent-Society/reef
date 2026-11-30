@@ -28,6 +28,7 @@ from reef.control.workers.scenario_deletes import DELETES_QUEUE, request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core import ScenarioNotFoundError
 from reef.core.errors import ScenarioDeletedError
+from reef.core.reports import ReportBase, ScoredRolloutReport
 from reef.recipe import Recipe
 from reef.samples.service import SAMPLES_QUEUE
 from reef.storage.coordination.work_queue import NewWork
@@ -101,9 +102,38 @@ def test_scenario_contract_returns_processor_and_request_types(tmp_path) -> None
     contract = dispatcher.scenario_contract("math")
     assert contract["scenario"] == "math"
     assert "recipe" not in contract
-    assert contract["processor"] == "NoJobData"
+    assert contract["sample2job"] == "NoJobData"
     assert contract["required_request_types"] == ["inference", "report"]
     assert contract["parameters_schema"] == {}, "a recipe without a training component declares no schema"
+    assert contract["report_schema"] is None, "a recipe without a report type takes any report body"
+
+
+def test_scenario_contract_route_serves_the_report_types_schema(tmp_path) -> None:
+    class Scored(Recipe):
+        @property
+        def report_type(self) -> type[ReportBase]:
+            return ScoredRolloutReport
+
+    dispatcher = Dispatcher(
+        Scored(),
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        scenario_storage=SQLiteScenarioStorage(None),
+        coordination=memory_coordination(),
+    )
+    dispatcher.get_or_create_scenario("math")
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            response = await client.get("/reef/scenarios/math/contract")
+            assert response.status == 200
+            contract = await response.json()
+            assert contract["report_schema"] == ScoredRolloutReport.json_schema()
+            assert contract["processor"] == contract["sample2job"]
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
 
 
 def test_scenario_contract_serves_the_training_components_schema_by_sample_kind(tmp_path) -> None:

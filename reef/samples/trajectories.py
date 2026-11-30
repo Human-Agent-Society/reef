@@ -57,7 +57,7 @@ class TrajectorySettings(PluginSettings):
     """The config of ``TrajectorySamples``: when a trajectory ends.
 
     Values: ``trajectory_idle_seconds`` is a positive number. The constructor refuses other values.
-    Purpose: ``TrajectorySamples.from_config`` parses it from ``pipeline.record2sample.config``.
+    Purpose: ``TrajectorySamples.from_config`` parses it from ``recipe.samples``.
     """
 
     trajectory_idle_seconds: float = config_option(

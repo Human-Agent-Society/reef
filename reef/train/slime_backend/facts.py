@@ -23,6 +23,8 @@ from reef.core.training_capture import sampling_distribution
 from reef.core.weight_layout import ArtifactFormat
 from reef.storage.data.job_data import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
+from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
+from reef.train.slime_backend.checkpoints import PUBLISHED_START, published_start
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.parameters import SlimeJobParameters, slime_parameters_schema
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
@@ -247,6 +249,9 @@ class SlimeFacts(TrainingBackendFacts):
     ``rollout`` holds the rollout options that bound a task job's delayed samples (``delayed_sample_limit``). It takes
     no part in the equality of two values: Slime derives some of those options, so the training service compares the
     limits themselves when it checks the recipe's task jobs (``SlimeTrainingComponent.check_task_jobs``).
+    ``objectives`` are the recipe's Slime objectives, through which ``delayed_sample_limit`` resolves a job's
+    objective (``resolve_objective``); they take no part in the equality either, since they are no fact of the
+    options.
 
     Purpose: ``SlimeComponentFactory.facts`` makes one from the deployment's options (``from_arguments``);
     ``SlimeJobs`` makes one from its parsed arguments (``from_parsed``) and answers from it.
@@ -257,6 +262,7 @@ class SlimeFacts(TrainingBackendFacts):
     lora_alpha: int | None = None
     lora_target_modules: tuple[str, ...] | None = None
     rollout: SlimeRolloutOptions = field(default_factory=SlimeRolloutOptions, compare=False)
+    objectives: RecipeObjectives = field(default=NO_RECIPE_OBJECTIVES, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.hf_checkpoint, str) or not self.hf_checkpoint:
@@ -277,8 +283,9 @@ class SlimeFacts(TrainingBackendFacts):
             raise ValueError("SlimeFacts.lora_target_modules must be a tuple of non-empty strings or None")
 
     @classmethod
-    def from_arguments(cls, arguments: Sequence[str]) -> Self:
-        """The facts of the Slime argument list ``arguments``, read as written, without Slime's parser.
+    def from_arguments(cls, arguments: Sequence[str], *, objectives: RecipeObjectives = NO_RECIPE_OBJECTIVES) -> Self:
+        """The facts of the Slime argument list ``arguments``, read as written, without Slime's parser, for a recipe
+        whose Slime objectives are ``objectives``.
 
         Each option is read by its full name (``option_values``). ``ValueError``: ``--hf-checkpoint`` is absent, a
         LoRA option is no value of ``SlimeFacts``, a rollout option is no number of its kind or is outside the domain
@@ -299,18 +306,21 @@ class SlimeFacts(TrainingBackendFacts):
         if rank > 0 and alpha is None:
             alpha = rank
         rollout = SlimeRolloutOptions.from_arguments(arguments)
-        return cls(checkpoint[0], rank, alpha, None if targets is None else tuple(targets), rollout)
+        return cls(checkpoint[0], rank, alpha, None if targets is None else tuple(targets), rollout, objectives)
 
     @classmethod
-    def from_parsed(cls, args: SlimeArguments, *, lora: bool) -> Self:
-        """The facts of Slime's parsed arguments ``args``; ``lora`` is whether the actor trains a LoRA adapter.
+    def from_parsed(
+        cls, args: SlimeArguments, *, lora: bool, objectives: RecipeObjectives = NO_RECIPE_OBJECTIVES
+    ) -> Self:
+        """The facts of Slime's parsed arguments ``args``, for a recipe whose Slime objectives are ``objectives``;
+        ``lora`` is whether the actor trains a LoRA adapter.
 
         ``ValueError``: a LoRA value is no value of ``SlimeFacts``, or a rollout option is outside the domain of its
         ``SlimeRolloutOptions`` field (``SlimeRolloutOptions.from_parsed``).
         """
         rollout = SlimeRolloutOptions.from_parsed(args)
         if not lora:
-            return cls(args.hf_checkpoint, rollout=rollout)
+            return cls(args.hf_checkpoint, rollout=rollout, objectives=objectives)
         targets = args.megatron_lora_target_modules
         return cls(
             args.hf_checkpoint,
@@ -318,6 +328,7 @@ class SlimeFacts(TrainingBackendFacts):
             args.megatron_lora_alpha,
             None if targets is None else tuple(targets),
             rollout,
+            objectives,
         )
 
     @property
@@ -363,15 +374,15 @@ class SlimeFacts(TrainingBackendFacts):
     def delayed_sample_limit(self, parameters: Mapping[str, Any]) -> DelayedSampleLimit | None:
         """The limit of the rollout options (``SlimeRolloutOptions.delayed_sample_limit``) for a task job whose
         objective carries samples; None for a job of another objective."""
-        objective = resolve_objective(SlimeJobParameters.from_parameters(parameters).objective)
+        objective = resolve_objective(SlimeJobParameters.from_parameters(parameters).objective, self.objectives)
         if not objective.carries_samples:
             return None
         return self.rollout.delayed_sample_limit()
 
     @property
     def start_files(self) -> tuple[str, ...]:
-        """No file: a root is checked by its source, and a published snapshot is refused unread."""
-        return ()
+        """The published snapshot's ``PUBLISHED_START`` alone: a root is checked by its source."""
+        return (PUBLISHED_START,)
 
     def check_root_start(self, root: ScenarioRoot) -> None:
         configured = dict(self.default_start_inputs)
@@ -387,10 +398,11 @@ class SlimeFacts(TrainingBackendFacts):
             )
 
     def check_import_start(self, artifact_dir: Path) -> None:
-        raise ValueError(
-            "Slime continues training from its own latest checkpoint; it cannot load a published snapshot "
-            "into its workers"
-        )
+        """Raise ``ValueError`` unless ``artifact_dir`` notes the start that it came from (``published_start``).
+
+        The workers train from that start's Megatron checkpoint, not from the snapshot's weights.
+        """
+        published_start(artifact_dir)
 
 
 __all__ = [

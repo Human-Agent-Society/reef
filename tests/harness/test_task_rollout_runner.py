@@ -52,7 +52,7 @@ MODAL_CONFIG = {
 
 
 class StandInReef:
-    """A Reef service that answers inference with a receipt and keeps every report it gets.
+    """A Reef server that answers inference with a receipt and keeps every report it gets.
 
     Chat Completions replies ``reply``; Responses replies it one ``output_text`` part per character, after a
     reasoning item.

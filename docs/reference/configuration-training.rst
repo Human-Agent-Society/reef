@@ -20,7 +20,7 @@ Train without an inference engine
 ---------------------------------
 
 Set ``inference.backend: none`` for supervised fine-tuning on uploaded trajectories or imported records.
-Use the `trajectory upload <http-api-data-upload.rst#create-trajectory-items>`__ or import records with ``POST /reef/records``.
+Use the `trajectory upload <http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__ or import records with ``POST /reef/records``.
 The trainer uses the GPUs named by ``training.options.actor-*``. Inference routes return 404.
 
 Use ``inference.model-path`` for the starting weights. Omit inference engine settings, teacher, generator and composite recipes.

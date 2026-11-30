@@ -1,7 +1,7 @@
 """The task generator contract of the generated-task recipe: the generator, its state, its validation results, and task results.
 
 A deployment selects one :class:`TaskGenerator` in its
-``pipeline.record2sample.config.generator`` setting. The recipe asks the
+``recipe.samples.generator`` setting. The recipe asks the
 generator for tasks with a ``TaskGenerationRequest``
 (:mod:`reef.samples.generator.inputs`), validates each one, runs the
 valid ones, and sends the results back to the generator. A generator keeps
@@ -208,7 +208,7 @@ class GeneratorState(ABC):
 class TaskGenerator(Plugin, ABC):
     """Makes tasks for one scenario, and adapts to how the agent did on them.
 
-    A deployment names the class in ``pipeline.record2sample.config.generator``. Reef calls
+    A deployment names the class in ``recipe.samples.generator``. Reef calls
     :meth:`from_config` once for each scenario. A generator gets what it needs
     from its config and from these calls only; it does not read the recipe's
     settings. It keeps its durable state in the ``GeneratorState`` that

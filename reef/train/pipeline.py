@@ -115,7 +115,7 @@ class PipelineSettings:
         Sample2Job.referenced_class(self.sample2job)
         if {"max_staleness", "max-staleness"} & set(self.record2sample.config):
             raise PluginConfigError(
-                "pipeline.record2sample.config.max_staleness was removed: the samples service asks the "
+                "recipe.samples.max_staleness was removed: the samples service asks the "
                 "record-to-sample stage which samples are stale. Remove the key from the deployment file, or from a "
                 "scenario's record2sample_config with POST /reef/scenarios/{scenario}/update. On-policy stages train "
                 "only data of the served artifact; an SAO stage takes its lag bound as max_artifact_lag."
