@@ -34,8 +34,9 @@ class SAORecipe(WeightTrainingRecipe):
     ``SAOJobData``. Each rollout sample is its own
     DP unit.
 
-    Objective settings such as the clipping bounds, actor/critic cadence, and GAE
-    parameters belong to the training backend. For Slime they are configured by
+    The SAO objective's options are the ``--sao-*`` flags of Slime; a deployment
+    sets them in ``recipe.objective``. Slime's own settings, such as the
+    clipping bounds, the actor/critic cadence and the GAE parameters, stay in
     ``training.options``.
     """
 
@@ -46,9 +47,7 @@ class SAORecipe(WeightTrainingRecipe):
         ),
     }
     refused_sections: ClassVar[Mapping[str, str]] = {
-        "optimization": (
-            "SAO objective options are backend-owned; configure the Slime implementation with training.options"
-        )
+        "optimization": "set the SAO objective's options in recipe.objective"
     }
 
     @property

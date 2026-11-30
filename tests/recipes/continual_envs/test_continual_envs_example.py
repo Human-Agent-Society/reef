@@ -32,7 +32,7 @@ def test_the_example_waits_for_whole_windows_of_traffic_and_builds_its_generator
     resolved, _ = resolve_deployment_config(yaml.safe_load(EXAMPLE.read_text()), None, EXAMPLE)
     stage = service_config_from_mapping(resolved).pipeline_settings["record2sample"]["config"]
     settings = GeneratedTaskSettings.parse(
-        {**stage, "generator_url": "http://127.0.0.1:8910"}, plugin_class=GeneratedTaskSamples
+        {**stage, "generator-url": "http://127.0.0.1:8910"}, plugin_class=GeneratedTaskSamples
     )
     assert settings.source_records_per_round == settings.min_source_records_per_round == 64
     assert settings.source_tag == "source=traffic" and settings.pool_capacity > 0

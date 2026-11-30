@@ -184,8 +184,8 @@ TTTD_TASK=circle_packing_26 ./run.sh
 and sizes the memory limits for it — the packing tasks need a longer context
 (`32768`) on the same GPUs, so they get a smaller per-GPU token budget.
 
-The step grid has one source: `groups_per_step` and `rollouts_per_group` under
-`pipeline.record2sample.config` in `serve.yaml`. `harness/harbor_agent.py`
+The step grid has one source: `groups-per-step` and `rollouts-per-group` under
+`recipe.samples` in `serve.yaml`. `harness/harbor_agent.py`
 reads them as `GROUPS_PER_STEP` and `ROLLOUTS_PER_GROUP`, so the harness sends
 exactly the coordinates that Reef waits for. Slime's `--global-batch-size` in
 `serve.yaml` must equal their product. A one-step plumbing smoke sets the grid
@@ -206,7 +206,7 @@ no GPU, Ray, or model download on this machine, the paper's LoRA, Adam, KL and
 sampling settings, and the reduced 2 x 2 grid for one step. Point the harness at
 it with `TTTD_STACK=serve-tinker.yaml`, export `TINKER_API_KEY` and
 `TTTD_STATE_DIR`, start `python -m reef serve -c serve-tinker.yaml` and run
-`run.py` as `run.sh` does. Raise `rollouts_per_group` before reading anything
+`run.py` as `run.sh` does. Raise `rollouts-per-group` before reading anything
 into the update. Tinker's `batch-size` is the rollouts in one optimizer step.
 It must not exceed the grid's rollouts; equal to the grid, it trains one step
 per grid.

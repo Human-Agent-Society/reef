@@ -7,7 +7,7 @@ as TTT-Discover steps — comparison sets of scored rollouts from one shared
 starting point — so the recipe reuses the ``tttd`` training objective (grouped
 adaptive-entropic leave-one-out advantages) and the ``tttd`` Slime loss
 family rather than duplicating either. The recipe's only method setting is the
-group barrier, ``group_size`` in ``pipeline.record2sample.config``.
+group barrier, ``group_size`` in ``recipe.samples``.
 
 Deployment reference: ``recipes.beta.coral.recipe:CoralRecipe``. Run from
 the repository checkout, which also holds the ``recipes.tttd`` objective and

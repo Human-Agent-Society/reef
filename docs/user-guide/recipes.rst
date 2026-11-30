@@ -89,7 +89,7 @@ A deployment selects its recipe in the ``recipe`` section (`settings <../referen
   ``recipe.config.evolution.method``. Reefine has its own implementation, ``recipes.beta.reefine:ReefineRecipe``.
 - **Task generator** (AutoEnvScaling, continual environments, SPADE):
   ``recipe.implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe``, with the generator in
-  ``pipeline.record2sample.config.generator``.
+  ``recipe.samples.generator``.
 
 ``reef.recipe.sft:SFTRecipe`` ships in the wheel. The others are in ``recipes/`` of a checkout.
 To write your own, see `Write a recipe <../developer-guide/write-a-recipe.rst>`__.

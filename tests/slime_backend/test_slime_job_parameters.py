@@ -127,6 +127,7 @@ def test_the_backend_reads_the_startup_loss_family_from_the_recipes_parameters(p
         "train_timeout_s": None,
         "model_path": "m",
         "training_backend_options": {},
+        "objective_options": {},
         "teacher_model_path": None,
         "teacher_timeout": None,
     }

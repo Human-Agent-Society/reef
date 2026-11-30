@@ -45,16 +45,24 @@ inference:
       max_new_tokens: 2048
 recipe:
   implementation: recipes.sdft.recipe:SDFTRecipe
-# The sdft recipe's stages. Each config is the stage's own, keyed as the stage reads it.
-pipeline:
   # The teacher's window. The stage is on-policy: a sample of an artifact that no longer serves does not train.
-  record2sample:
-    config:
-      max_teacher_tokens: 8192         # the trainer's seq-length; a longer teacher sequence does not train
-  sample2job:
-    config:
-      # The fewest samples of one job: one optimizer step of Slime's global batch.
-      job_samples: ${training.config.global_batch_size}
+  samples:
+    max-teacher-tokens: 8192         # the trainer's seq-length; a longer teacher sequence does not train
+  jobs:
+    # The fewest samples of one job: one optimizer step of Slime's global batch.
+    job-samples: ${training.config.global_batch_size}
+  # The sdft loss family: the backend's distillation loss over the self-teacher's whole distributions.
+  objective:
+    teacher: "self"
+    divergence: "forward"
+    importance-sampling-cap: "2.0"
+    skip-response-tokens: "3"
+    # The teacher is a frozen copy of the stage's initial weights. A teacher
+    # that follows the policy (the reference's ref_model_mixup_alpha, 0.02 in
+    # these runs) drifts with it: in both runs that used it Tool Use collapsed
+    # after step 170 (66% to 23% by step 252) while the loss stayed small and
+    # the responses grew longer.
+    teacher-update-rate: "0"
 training:
   backend: slime
   ready-timeout: 900
@@ -120,21 +128,8 @@ training:
     lr-decay-iters: "${SDFT_LR_DECAY_ITERS}"
     weight-decay: "0.0"
     clip-grad: "1.0"
-    # The sdft loss family: the backend's distillation loss over the
-    # self-teacher's whole distributions; Slime's own advantage and
-    # old-log-prob pass stays off.
-    loss-type: "custom_loss"
+    # Slime's own advantage and old-log-prob pass stays off for the sdft loss.
     disable-compute-advantages-and-returns: true
-    sdft-teacher: "self"
-    sdft-divergence: "forward"
-    sdft-importance-sampling-cap: "2.0"
-    sdft-skip-response-tokens: "3"
-    # The teacher is a frozen copy of the stage's initial weights. A teacher
-    # that follows the policy (the reference's ref_model_mixup_alpha, 0.02 in
-    # these runs) drifts with it: in both runs that used it Tool Use collapsed
-    # after step 170 (66% to 23% by step 252) while the loss stayed small and
-    # the responses grew longer.
-    sdft-teacher-update-rate: "0"
     n-samples-per-prompt: "1"
     rollout-temperature: "1.0"
 storage:

@@ -269,7 +269,7 @@ def test_the_default_recipe_sends_the_configured_job_parameters_with_every_job()
 
 @pytest.mark.unit
 def test_a_weight_recipe_without_job_samples_fails_its_build() -> None:
-    with pytest.raises(PluginConfigError, match=r"set pipeline\.sample2job\.config\.job_samples"):
+    with pytest.raises(PluginConfigError, match=r"set recipe\.jobs\.job-samples"):
         recipe_trainer(StagedRecipe(), live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
 
 

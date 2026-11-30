@@ -35,7 +35,7 @@ Adapt the configuration
 `Choose a recipe <recipes.rst>`__ and start from its configuration; keep its GPU layout, loss flags and batch sizes.
 
 - Set ``inference.model-path`` and persistent checkpoint paths.
-- Set ``pipeline.sample2job.config.job_samples``, the stored samples per job.
+- Set ``recipe.jobs.job-samples``, the stored samples per job.
 - Use one chat template for training and serving: a sample that does not render does not train.
 - Set the `checkpoint cadence <operate.rst#set-the-checkpoint-cadence>`__.
 

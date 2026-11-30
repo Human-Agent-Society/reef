@@ -50,10 +50,13 @@ class TrainingDeployment(ABC):
     ``requires_local_model`` is whether the host needs the model on disk when
     no local engine serves it. A hosted integration sets False, and deployment
     resolution then keeps the model identifier as written.
+    ``takes_objective_options`` is whether the integration takes the options of the recipe's objective
+    (``recipe.objective``); ``reef serve`` refuses them for one that does not.
     """
 
     requires_local_model: bool = True
     supports_teacher_engine: bool = False
+    takes_objective_options: bool = False
     default_serving: DefaultServing = "engines"
 
     def __init_subclass__(cls, **kwargs: Any) -> None:

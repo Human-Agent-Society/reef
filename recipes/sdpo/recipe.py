@@ -28,15 +28,15 @@ class SDPORecipe(WeightTrainingRecipe):
     its coordinates, and the grid trains as one optimizer step once complete.
 
     The recipe binds the objective, the step schedule, and the report
-    contract. Its stages are ``SDPOSamples`` and ``SDPOJobData``; the
-    deployment's ``pipeline`` section gives their config: the grid and the
-    teacher's windows in ``record2sample``, and the choice of demonstration and
-    feedback in ``sample2job``. The training component renders the student and
-    the teacher sequences with the model's chat template.
+    contract. Its stages are ``SDPOSamples`` and ``SDPOJobData``. A deployment
+    sets the grid and the teacher's windows in ``recipe.samples``, and the
+    choice of demonstration and feedback in ``recipe.jobs``. The training
+    component renders the student and the teacher sequences with the model's
+    chat template.
 
-    Objective settings such as the divergence, the top-K and the teacher's
-    update rate belong to the training backend; for Slime they are
-    ``--sdpo-*`` flags in ``training.options``.
+    The objective's options, such as the divergence, the top-K and the
+    teacher's update rate, are the ``--sdpo-*`` flags of Slime; a deployment
+    sets them in ``recipe.objective``.
     """
 
     name: str = "sdpo"
@@ -46,9 +46,7 @@ class SDPORecipe(WeightTrainingRecipe):
         ),
     }
     refused_sections: ClassVar[Mapping[str, str]] = {
-        "optimization": (
-            "SDPO objective options are backend-owned; configure the Slime implementation with training.options"
-        )
+        "optimization": "set the SDPO objective's options in recipe.objective"
     }
 
     @property

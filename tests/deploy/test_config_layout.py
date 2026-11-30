@@ -233,6 +233,47 @@ def test_recipe_config_refuses_a_stage_setting(tmp_path):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
+def test_the_recipe_section_holds_the_settings_of_the_recipe_s_stages_and_objective(tmp_path):
+    raw = {
+        "inference": {"model-path": "/models/demo"},
+        "recipe": {
+            "implementation": "recipes.sao.recipe:SAORecipe",
+            "samples": {"max-artifact-lag": 2},
+            "jobs": {"job-samples": 4},
+            "objective": {"lambda-alpha": 0.5},
+        },
+        "pipeline": {"record2sample": {"module": "recipes.sao.stages:SAOSamples"}},
+        "training": {"options": {"global-batch-size": 4}},
+    }
+    config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+    settings = service_config_from_mapping(config)
+    assert settings.pipeline_settings == {
+        "record2sample": {"module": "recipes.sao.stages:SAOSamples", "config": {"max-artifact-lag": 2}},
+        "sample2job": {"config": {"job-samples": 4}},
+    }
+    assert settings.objective_options == {"lambda-alpha": 0.5}
+
+    overrides = {"recipe.jobs.job-samples": "8", "recipe.objective.lambda-alpha": "0.25"}
+    config, _ = orchestrator.resolve_deployment_config(raw, overrides, tmp_path / "config.yaml")
+    settings = service_config_from_mapping(config)
+    assert settings.pipeline_settings["sample2job"] == {"config": {"job-samples": 8}}
+    assert settings.objective_options == {"lambda-alpha": 0.25}
+
+    raw["pipeline"] = {"sample2job": {"config": {"job-samples": 2}}}
+    with pytest.raises(DeployConfigError, match=r"recipe\.jobs and pipeline\.sample2job\.config both set"):
+        orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+
+
+def test_a_backend_without_objective_options_refuses_them(tmp_path):
+    raw = {
+        "inference": {"model-path": "Qwen/Qwen3-8B"},
+        "recipe": {"implementation": "recipes.minimal.recipe:MinimalRecipe", "objective": {"label-smoothing": 0.1}},
+        "training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "tinker")}},
+    }
+    with pytest.raises(DeployConfigError, match=r"tinker takes no recipe\.objective options"):
+        orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+
+
 def test_automatic_stack_rejects_unused_training_options(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump({"training": {"options": {"lr": 1e-6}}}))

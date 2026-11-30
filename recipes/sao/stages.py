@@ -21,7 +21,7 @@ class SAOSettings(SampleAssemblySettings):
 
     Values: ``max_artifact_lag`` is a non-negative int (not a bool); the other keys are as in
     ``SampleAssemblySettings``. The constructor refuses other values.
-    Purpose: ``SAOSamples.from_config`` parses it from ``pipeline.record2sample.config``.
+    Purpose: ``SAOSamples.from_config`` parses it from ``recipe.samples``.
     """
 
     max_artifact_lag: int = config_option(

@@ -50,7 +50,7 @@ The [settings reference](../../docs/reference/configuration-settings.rst#harness
 - `evolution.models.reflection`: the reflection model. Without it, the served model reflects.
 - `evolution.evaluation`: the validation `tasks`, a `scorer`, `policy: compare` and `statistic: mean`
   (the default statistic is `wins`).
-- `pipeline.sample2job.config.job_samples`: equal to `minibatch_size`, so that a job reads one minibatch.
+- `recipe.jobs.job-samples`: equal to `minibatch_size`, so that a job reads one minibatch.
 
 ## Results
 

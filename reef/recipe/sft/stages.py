@@ -32,7 +32,7 @@ class SFTSettings(PluginSettings):
 
     Values: ``target`` is one of ``SFT_TARGETS``; ``max_tokens`` is a non-negative int, 0 for no limit. The
     constructor refuses other values.
-    Purpose: ``SFTSamples.from_config`` parses it from ``pipeline.record2sample.config``.
+    Purpose: ``SFTSamples.from_config`` parses it from ``recipe.samples``.
     """
 
     target: str = config_option(

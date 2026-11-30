@@ -14,7 +14,7 @@ Task generator
 - **Hook:** ``TaskGenerator``: ``from_config``, ``generate``, ``validate`` and the optional ``record_results``.
 - **Called by:** the `samples service <../reference/services.rst#samples>`__. In each round it calls ``generate``,
   then ``validate`` for each task; after the first rollout of every train task of a generation, ``record_results``.
-- **Selected by:** ``pipeline.record2sample.config.generator``.
+- **Selected by:** ``recipe.samples.generator``.
   `Generated tasks <../reference/configuration-generated-tasks.rst>`__ covers the rounds and their pace.
 - **Contract:** `generator.py <../../reef/recipe/generated_tasks/generator.py>`__: ``TaskGenerator``, ``GeneratorState`` and the result types.
 

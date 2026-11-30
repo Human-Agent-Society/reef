@@ -2,7 +2,7 @@
 
 The deployment configures the two stages in its ``pipeline`` section, and
 names the generator (:class:`reef.recipe.generated_tasks.TaskGenerator`) in
-``pipeline.record2sample.config.generator``. The recipe does not depend on the
+``recipe.samples.generator``. The recipe does not depend on the
 generator's method:
 
 - ``generator``: the contract of the task generator: ``TaskGenerator``, its

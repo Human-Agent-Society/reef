@@ -392,7 +392,7 @@ class GeneratedTaskSettings(PluginSettings):
       value that is not None needs ``pool_capacity`` above 0.
 
     None stands for a key that the config leaves out. The constructor refuses other values.
-    Purpose: ``GeneratedTaskSamples.from_config`` parses it from ``pipeline.record2sample.config``, and
+    Purpose: ``GeneratedTaskSamples.from_config`` parses it from ``recipe.samples``, and
     ``GeneratedTaskSamples`` takes its ``TaskTraining`` from it (``task_training``).
     """
 
@@ -504,7 +504,7 @@ class GeneratedTaskSettings(PluginSettings):
         if self.rounds > 0 and not self.description.strip():
             raise ValueError("rounds need a description (what the tasks are about)")
         if self.generator is not None:
-            TaskGenerator.reference(self.generator, setting="pipeline.record2sample.config.generator")
+            TaskGenerator.reference(self.generator, setting="recipe.samples.generator")
         if self.pool_capacity < 0:
             raise ValueError("pool_capacity must be non-negative")
         if self.pool_capacity > 0:
@@ -920,7 +920,7 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         self.rounds = settings.rounds
         if self.rounds > 0:
             if task_generator is None:
-                raise ValueError("rounds need a task generator: set pipeline.record2sample.config.generator")
+                raise ValueError("rounds need a task generator: set recipe.samples.generator")
             if generator_client is None:
                 generator_url = settings.generator_url
                 if not generator_url or "${" in generator_url:
@@ -1000,11 +1000,11 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         settings = GeneratedTaskSettings.parse(config, plugin_class=cls)
         task_generator = None
         if settings.generator is not None:
-            generator = TaskGenerator.reference(settings.generator, setting="pipeline.record2sample.config.generator")
+            generator = TaskGenerator.reference(settings.generator, setting="recipe.samples.generator")
             generator_class = TaskGenerator.referenced_class(generator)
             if context.task_storage is None:
                 raise PluginConfigError(
-                    "pipeline.record2sample.config.generator needs the task storage of a scenario session: "
+                    "recipe.samples.generator needs the task storage of a scenario session: "
                     "the generator keeps its state in the task store"
                 )
             task_generator = generator_class.from_config(

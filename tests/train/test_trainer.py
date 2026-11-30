@@ -538,7 +538,7 @@ def test_the_stage_config_sets_the_trainer_job_samples() -> None:
 
 @pytest.mark.unit
 def test_a_training_trainer_without_job_samples_is_refused() -> None:
-    with pytest.raises(PluginConfigError, match=r"set pipeline\.sample2job\.config\.job_samples"):
+    with pytest.raises(PluginConfigError, match=r"set recipe\.jobs\.job-samples"):
         Trainer.build(
             "math",
             memory_records("math"),
