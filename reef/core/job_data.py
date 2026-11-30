@@ -245,8 +245,17 @@ class JobData:
                         "files": None if sample.files is None else dataclasses.asdict(sample.files),
                     }
                 )
-        request = None if self.request is None else {"id": self.request.id, **self.request.to_json()}
-        return {"data_id": self.data_id, "samples": samples, "request": request}
+        return {"data_id": self.data_id, "samples": samples, "request": self.request_to_dict()}
+
+    def request_to_dict(self) -> dict[str, Any] | None:
+        """The training request as JSON values, as ``to_dict`` holds it under ``request``; None without a request.
+
+        A caller that names the data without its samples, such as the identity of a training job
+        (``reef.train.jobs.JobLoop.job_id``), reads the request with it and holds no sample.
+        """
+        if self.request is None:
+            return None
+        return {"id": self.request.id, **self.request.to_json()}
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> JobData:
