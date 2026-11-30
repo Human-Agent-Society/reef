@@ -14,7 +14,6 @@ from typing import Any
 from reef.core.job_data import TrajectorySample
 from reef.core.trajectories import source_record_id, trajectory_reward
 from reef.train.slime_backend.algorithm import PolicyGradientWeight, SlimeAlgorithm, TrainResult
-from reef.train.slime_backend.loss_families import register_loss_family
 from reef.train.slime_backend.objectives import SlimeObjective
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data, validate_policy_columns
 from reef.train.slime_backend.schedule import next_steps
@@ -171,7 +170,6 @@ def build_sao_rollout_data(
     return data
 
 
-@register_loss_family
 class SaoAlgorithm(SlimeAlgorithm):
     loss_family = "sao"
     loss_type = "policy_loss"

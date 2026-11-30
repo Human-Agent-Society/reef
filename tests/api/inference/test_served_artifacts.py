@@ -30,6 +30,7 @@ from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ReefError
 from reef.core.served_models import ScheduledStop, ServedArtifact
 from reef.inference.interfaces import FixedEngineClients
+from reef.storage.coordination.served_models import WITHDRAWAL
 from reef.storage.sql.coordination import memory_coordination
 from reef.storage.sql.sqlite import SQLiteScenarioStorage
 from reef.train.trainer import Trainer
@@ -280,7 +281,7 @@ def test_an_empty_mapping_makes_the_scenario_serve_nothing_until_a_mapping_names
             assert beside.status == 404
             # Training still commits, and its activation starts no route.
             train(value, 3)
-            assert value.publisher.desired("math") == {}
+            assert value.publisher.desired("math") == WITHDRAWAL
 
             assert value.set_served("math", {old_id: 100}) == {"served": {old_id: 100}}
             wait_for_serving(value)
@@ -309,7 +310,7 @@ def test_a_scenario_that_serves_nothing_serves_nothing_after_a_restart(tmp_path)
         coordination=memory_coordination(),
     )
     assert not restarted.get_or_create_scenario("math").serves
-    assert restarted.publisher.desired("math") == {}
+    assert restarted.publisher.desired("math") == WITHDRAWAL
     assert restarted.scenario_settings("math")["served"] == {"weights": {}}
     restarted.close()
 
@@ -334,7 +335,7 @@ def test_a_scenario_created_with_serves_false_serves_nothing_until_an_update_nam
             assert (await client.post("/v1/chat/completions", json=CHAT, headers=headers)).status == 404
             # A second create changes nothing.
             assert (await client.post("/reef/scenarios", json={"name": "math", "serves": True})).status == 200
-            assert value.publisher.desired("math") == {}
+            assert value.publisher.desired("math") == WITHDRAWAL
 
             served = await client.post("/reef/scenarios/math/update", json={"served": {start: 100}})
             assert (served.status, await served.json()) == (200, {"scenario": "math", "served": {start: 100}})
@@ -474,7 +475,7 @@ def test_a_runtime_with_two_checkpoint_slots_serves_two_artifacts_and_refuses_a_
             before = state()
             refused = await update({new_id: 50, old_id: 30, root_id: 20})
             assert refused.status == 400 and "cannot serve the 3 artifacts" in await refused.text()
-            assert state() == before and not scenario.serves and value.publisher.desired("math") == {}
+            assert state() == before and not scenario.serves and value.publisher.desired("math") == WITHDRAWAL
             assert await served() == {"weights": {}}
             restored = await update({new_id: 100, old_id: 0})
             assert (restored.status, await served()) == (200, {"weights": {new_id: 100, old_id: 0}})

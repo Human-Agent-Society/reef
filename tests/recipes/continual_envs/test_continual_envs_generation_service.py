@@ -69,6 +69,8 @@ class FakePlatform:
             )
         if path.startswith("tasks/") and path.endswith("/archive"):
             name = path.split("/")[1]
+            if getattr(self, "direct", False):  # the archive itself, as the Platform sends it now
+                return web.Response(body=task_archive(name), content_type="application/gzip")
             raise web.HTTPFound(str(request.url.with_path(f"/downloads/{name}").with_query({})))
         if path == "runs/run-1/cancel":
             return web.json_response(RUN | {"state": "cancelled"})
@@ -167,6 +169,13 @@ def test_a_task_downloads_from_its_signed_address_without_the_token(tmp_path: Pa
     assert path == tmp_path / "fail-000000000001__a" and (path / "instruction.md").read_text() == "Solve it.\n"
     with pytest.raises(GenerationServiceError, match="the download of the task missing answered 403"):
         served(FakePlatform(), lambda service: service.download_task("missing", tmp_path))
+
+
+def test_a_task_downloads_from_the_platform_itself(tmp_path: Path) -> None:
+    platform = FakePlatform()
+    platform.direct = True
+    path = served(platform, lambda service: service.download_task("fail-000000000001__a", tmp_path))
+    assert (path / "instruction.md").read_text() == "Solve it.\n"
 
 
 def test_an_archive_with_another_directory_is_refused(tmp_path: Path, monkeypatch) -> None:

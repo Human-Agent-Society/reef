@@ -23,8 +23,8 @@ from reef.recipe.generated_tasks.generator import (
     RejectedTask,
     RolledOutTask,
 )
-from reef.recipe.generated_tasks.processor import GenerationJob
 from reef.recipe.generated_tasks.results import TaskRolloutResult
+from reef.recipe.generated_tasks.stages import GenerationJob
 from reef.samples.context import PipelineContext
 from reef.samples.generator import GeneratorError, TaskNameConflictError
 from reef.samples.generator.inputs import TaskGenerationRequest
@@ -36,7 +36,7 @@ REQUEST = TaskGenerationRequest((), DESCRIPTION)
 def spade(tmp_path: Path, service: StandInGenerator | None = None, **fields: Any) -> SpadeTaskGenerator:
     return SpadeTaskGenerator(
         scenario="spade",
-        service=service if service is not None else StandInGenerator(tmp_path / "tasks"),
+        generator_client=service if service is not None else StandInGenerator(tmp_path / "tasks"),
         state=generator_state(tmp_path / "state", "spade"),
         **{
             "count": 3,
@@ -56,7 +56,7 @@ def run_tasks(generator: SpadeTaskGenerator, *, plain: float = 0.25) -> tuple[Ge
         if not validation.is_valid:
             results.append(RejectedTask(task, "; ".join(validation.errors)))
             continue
-        asyncio.run(generator.service.write_task(task))
+        asyncio.run(generator.generator_client.write_task(task))
         results.append(RolledOutTask(task, (plain, plain)))
     return tuple(results)
 
@@ -225,7 +225,7 @@ def test_a_service_that_goes_away_ends_the_generation_with_what_ran(tmp_path: Pa
 
 
 class FailingRollouts(StandInGenerator):
-    """A generator service that writes tasks but cannot run their rollouts."""
+    """A generator that writes tasks but cannot run their rollouts."""
 
     async def run_rollouts(self, task_path, **arguments):
         raise GeneratorError("the rollout job failed")
@@ -294,7 +294,7 @@ def test_a_round_of_the_generated_task_recipe_runs_spade_end_to_end(tmp_path: Pa
         context,
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
-        generator_service=service,
+        generator_client=service,
     )
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     saved_tasks = generation.task_store.tasks(split="train")
@@ -347,7 +347,7 @@ def test_a_task_that_could_not_run_gets_no_designer_reward(tmp_path: Path) -> No
 
 
 class FailingSecondReport(StandInGenerator):
-    """A generator service whose second Designer report fails once."""
+    """A generator whose second Designer report fails once."""
 
     def __init__(self, root: Path) -> None:
         super().__init__(root)

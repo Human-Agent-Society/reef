@@ -1,9 +1,9 @@
-"""A POSIX service lease: retire the process group if its Ray owner disappears.
+"""A POSIX process lease: retire the process group if its Ray owner disappears.
 
 The guard is the session leader. Its command shares that process group, so
 ordinary shutdown and forced cleanup reach both. The lease descriptor is never
-inherited by the service. This is not a general daemon/cgroup supervisor:
-services must not detach themselves into another session.
+inherited by the process. This is not a general daemon/cgroup supervisor:
+processes must not detach themselves into another session.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ def main() -> None:
         pass
     # This process was explicitly spawned as its own session leader.
     if os.getpgrp() != os.getpid():
-        raise RuntimeError("service lease guard must own its process group")
+        raise RuntimeError("process lease guard must own its process group")
     os.killpg(os.getpid(), signal.SIGTERM)
     deadline = time.monotonic() + 1
     try:

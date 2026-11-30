@@ -35,14 +35,13 @@ recipe:
       evaluation:
         # No runs: every step whose tree passes validation publishes.
         policy: none
+  jobs:
+    # One step reads eight model calls. Most of them are calls in the middle of a run, which cost nothing.
+    job-samples: 8
 
 pipeline:
   record2sample:
     module: reef.samples.traces:InferenceSamples
-  sample2job:
-    config:
-      # One step reads eight model calls. Most of them are calls in the middle of a run, which cost nothing.
-      job_samples: 8
 
 inference:
   upstream-url: http://127.0.0.1:8000

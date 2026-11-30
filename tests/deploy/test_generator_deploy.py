@@ -1,4 +1,4 @@
-"""``reef serve`` starts the generator from the ``generator`` section, before the HTTP service, under its own executor role."""
+"""``reef serve`` starts the generator from the ``generator`` section, before the Reef server, under its own executor role."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ import yaml
 
 from reef.deploy import generator_process as generator_main
 from reef.deploy.config_utils import DeployConfigError
-from reef.deploy.execution import service_executor_selection, validate_services
-from reef.deploy.generator import GeneratorSettings, attach_generator_service, generator_service
+from reef.deploy.execution import process_executor_selection, validate_processes
+from reef.deploy.generator import GeneratorSettings, attach_generator_process, generator_process_definition
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.service_config import service_config_from_mapping
 from reef.execution.executor.config import ExecutorSettings, role_executor_settings, select_executor
@@ -24,7 +24,7 @@ def config(**generator: object) -> dict[str, object]:
     return {
         "reef": {"host": "0.0.0.0", "port": 8900, "tokens": ["t"]},
         "generator": {"tasks-root": "/tmp/tasks", **generator},
-        "services": [
+        "processes": [
             {
                 "name": "reef",
                 "command": ["python", "-m", "reef.deploy.service_process"],
@@ -34,10 +34,10 @@ def config(**generator: object) -> dict[str, object]:
     }
 
 
-def test_the_generator_is_started_before_the_http_service_which_depends_on_it() -> None:
+def test_the_generator_is_started_before_the_reef_server_which_depends_on_it() -> None:
     stack = config(port=8911, **{"ready-timeout": 90})
-    attach_generator_service(stack)
-    generator, http = stack["services"]
+    attach_generator_process(stack)
+    generator, http = stack["processes"]
     assert generator == {
         "name": "generator",
         "role": "generator",
@@ -48,67 +48,67 @@ def test_the_generator_is_started_before_the_http_service_which_depends_on_it() 
     }
     assert generator["ready"][0] == sys.executable and generator["ready"][-1] == "http://127.0.0.1:8911/healthz"
     assert http["name"] == "reef" and http["depends_on"] == ["generator"]
-    assert validate_services(stack, "stack.yaml")[0]["name"] == "generator"
+    assert validate_processes(stack, "stack.yaml")[0]["name"] == "generator"
 
 
 def test_a_deployment_without_the_section_is_unchanged_and_a_bad_section_is_a_config_error() -> None:
     stack = config()
     del stack["generator"]
-    attach_generator_service(stack)
-    assert [service["name"] for service in stack["services"]] == ["reef"]
-    assert generator_service(stack) is None
+    attach_generator_process(stack)
+    assert [service["name"] for service in stack["processes"]] == ["reef"]
+    assert generator_process_definition(stack) is None
     with pytest.raises(DeployConfigError, match="generator: unknown config fields: bogus"):
-        attach_generator_service(config(bogus=1))
+        attach_generator_process(config(bogus=1))
     headless = config()
-    headless["services"] = []
-    with pytest.raises(DeployConfigError, match="needs the Reef HTTP service"):
-        attach_generator_service(headless)
+    headless["processes"] = []
+    with pytest.raises(DeployConfigError, match="needs the Reef server"):
+        attach_generator_process(headless)
 
 
 def test_the_generator_runs_under_reefs_interpreter_and_probes_its_bind_host(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("REEF_PYTHON", raising=False)
     stack = config(host="10.0.0.5")
-    attach_generator_service(stack)
-    generator = stack["services"][0]
+    attach_generator_process(stack)
+    generator = stack["processes"][0]
     assert generator["command"][0] == sys.executable and generator["ready"][-1] == "http://10.0.0.5:8910/healthz"
     monkeypatch.setenv("REEF_PYTHON", "/opt/serve/bin/python")
     assert (
-        generator_service(config())["command"][0] == "/opt/serve/bin/python"
-    ), "the same interpreter as the service process"
+        generator_process_definition(config())["command"][0] == "/opt/serve/bin/python"
+    ), "the same interpreter as the Reef server"
     with pytest.raises(DeployConfigError, match="unknown config fields: python"):
-        attach_generator_service(config(python="/opt/py312/bin/python"))
+        attach_generator_process(config(python="/opt/py312/bin/python"))
 
 
 def test_the_generator_role_selects_its_own_executor() -> None:
     stack = config()
-    attach_generator_service(stack)
-    generator = stack["services"][0]
-    assert service_executor_selection(stack, generator).settings.backend == "uni"
+    attach_generator_process(stack)
+    generator = stack["processes"][0]
+    assert process_executor_selection(stack, generator).settings.backend == "uni"
     stack["execution"] = {"generator": "ray"}
-    assert service_executor_selection(stack, generator).settings.backend == "ray"
-    assert service_executor_selection(stack, stack["services"][1]).settings.backend == "uni", "reef keeps its role"
+    assert process_executor_selection(stack, generator).settings.backend == "ray"
+    assert process_executor_selection(stack, stack["processes"][1]).settings.backend == "uni", "reef keeps its role"
     assert role_executor_settings(stack, "generator").backend == "ray"
     with pytest.raises(ValueError, match=r"execution\.generator\.workers must be 1"):
         select_executor(ExecutorSettings(backend="auto", workers=2), role="generator")
     with pytest.raises(DeployConfigError, match="role must be services or generator"):
-        validate_services({**stack, "services": [{**generator, "role": "training"}]}, "stack.yaml")
+        validate_processes({**stack, "processes": [{**generator, "role": "training"}]}, "stack.yaml")
 
 
-def test_a_versioned_deployment_with_a_generator_section_assembles_the_service(tmp_path: Path) -> None:
+def test_a_versioned_deployment_with_a_generator_section_assembles_the_generator(tmp_path: Path) -> None:
     deployment = {
         "reef": {"host": "127.0.0.1", "port": 8900},
         "inference": {"upstream-url": "http://localhost:8000", "upstream-model": "m"},
         "generator": {"tasks-root": str(tmp_path / "tasks"), "port": 8912},
     }
     resolved, _ = resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")
-    assert [service["name"] for service in resolved["services"]] == ["generator", "reef"]
-    assert resolved["services"][1]["depends_on"] == ["generator"]
+    assert [service["name"] for service in resolved["processes"]] == ["generator", "reef"]
+    assert resolved["processes"][1]["depends_on"] == ["generator"]
     settings = service_config_from_mapping(resolved)
     assert settings.generator_settings == {"tasks-root": str(tmp_path / "tasks"), "port": 8912}
     assert settings.upstream_model == "m"
 
 
-def test_the_service_carries_the_designer_model_when_the_section_names_one_not_otherwise(tmp_path: Path) -> None:
+def test_the_generator_carries_the_designer_model_when_the_section_names_one_not_otherwise(tmp_path: Path) -> None:
     deployment = {
         "reef": {"host": "127.0.0.1", "port": 8900},
         "inference": {"upstream-url": "http://localhost:8000", "upstream-model": "m"},
@@ -116,14 +116,14 @@ def test_the_service_carries_the_designer_model_when_the_section_names_one_not_o
     }
     resolved, _ = resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")
     settings = service_config_from_mapping(resolved)
-    built = generator_main.generator_service(
+    built = generator_main.generator_server(
         settings, GeneratorSettings.from_config(settings.generator_settings, setting="generator")
     )
     assert built.designer_model == "openai/gpt-5" and built.default_model == "m"
     del deployment["generator"]["designer-model"]
     resolved, _ = resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")
     settings = service_config_from_mapping(resolved)
-    built = generator_main.generator_service(
+    built = generator_main.generator_server(
         settings, GeneratorSettings.from_config(settings.generator_settings, setting="generator")
     )
     assert built.designer_model is None and built.default_model == "m"
@@ -137,12 +137,12 @@ def test_the_spade_example_selects_the_generated_task_recipe_and_the_spade_gener
     monkeypatch.setenv("REEF_SPADE_STATE_DIR", str(tmp_path))
     example = Path(__file__).parents[2] / "recipes/beta/spade/examples/tinker/serve.yaml"
     resolved, _ = resolve_deployment_config(yaml.safe_load(example.read_text()), None, example)
-    assert [service["name"] for service in resolved["services"]] == ["generator", "reef"]
+    assert [service["name"] for service in resolved["processes"]] == ["generator", "reef"]
     settings = service_config_from_mapping(resolved)
     assert settings.recipe == "reef.recipe.generated_tasks:GeneratedTaskRecipe"
     pipeline = settings.pipeline_settings
     assert pipeline is not None
-    assert pipeline["sample2job"]["config"]["buffer_size"] == 2
+    assert pipeline["sample2job"]["config"]["buffer-size"] == 2
     # Tinker rolls each task job out itself, with the recipe's rollout job parameter.
     assert settings.recipe_settings["job_parameters"]["rollout"]["rollouts_per_task"] == 4
     assert pipeline["record2sample"]["config"]["rounds"] == 20
@@ -170,7 +170,7 @@ def test_the_designer_asks_in_the_api_the_section_names_or_the_upstreams(
     }
     resolved, _ = resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")
     settings = service_config_from_mapping(resolved)
-    built = generator_main.generator_service(
+    built = generator_main.generator_server(
         settings, GeneratorSettings.from_config(settings.generator_settings, setting="generator")
     )
     assert built.designer.api == designer_api
@@ -193,7 +193,7 @@ def test_the_generator_environment_reaches_the_checks_the_rollouts_and_the_readi
     }
     resolved, _ = resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")
     settings = service_config_from_mapping(resolved)
-    built = generator_main.generator_service(
+    built = generator_main.generator_server(
         settings, GeneratorSettings.from_config(settings.generator_settings, setting="generator")
     )
     assert isinstance(built.checks, HarborChecks) and isinstance(built.rollouts, ReefGeneratorRollouts)
@@ -203,4 +203,4 @@ def test_the_generator_environment_reaches_the_checks_the_rollouts_and_the_readi
 
 def test_an_unknown_generator_environment_is_a_config_error() -> None:
     with pytest.raises(DeployConfigError, match=r"generator\.environment must be docker or e2b"):
-        attach_generator_service(config(environment="singularity"))
+        attach_generator_process(config(environment="singularity"))

@@ -23,7 +23,7 @@ from reef.recipe.generated_tasks.generator import (
     TaskGenerator,
     TaskValidationResult,
 )
-from reef.recipe.generated_tasks.processor import GeneratedTaskSamples, GeneratedTaskSettings
+from reef.recipe.generated_tasks.stages import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.context import PipelineContext
 from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.scenario.commits import CommitRecord
@@ -201,7 +201,7 @@ def rounds(
         {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, **config}
     )
     generation = GeneratedTaskSamples(
-        context, sample_settings, task_generator=task_generator, generator_service=service, worker=worker
+        context, sample_settings, task_generator=task_generator, generator_client=service, worker=worker
     )
     built = CommittingPipeline(
         context,

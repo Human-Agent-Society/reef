@@ -2,19 +2,19 @@
 """Rebuild the README architecture diagrams: python3 docs/assets/render_architecture.py
 
 Writes architecture-light.svg and architecture-dark.svg. Each file is
-self-contained: IBM Plex Sans and IBM Plex Mono are embedded, box highlights
-are CSS animations, and the moving dots are SMIL, so the drawing animates inside
-an <img> tag on GitHub and stays a readable static diagram wherever animation
-is off. The fonts are fetched from Google Fonts once and cached under
-~/.cache/reef-fonts (override with --font-cache).
+self-contained: the fonts are embedded, box highlights are CSS animations, and
+the moving dots are SMIL, so the drawing animates inside an <img> tag on GitHub
+and stays a readable static diagram wherever animation is off.
+
+Every diagram of docs/assets uses the fonts of the docs site: DM Sans for text,
+and DM Mono only for code, such as a route or a path. The font files are in
+docs/assets/fonts, with their licenses (SIL Open Font License 1.1).
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
-import re
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -40,11 +40,14 @@ THEMES = {
     },
 }
 
-FONTS = [("IBM Plex Sans", 500), ("IBM Plex Sans", 600), ("IBM Plex Mono", 400)]
-FONTS_CSS = (
-    "https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@500;600&family=IBM+Plex+Mono:wght@400&display=swap"
-)
-USER_AGENT = "Mozilla/5.0 (Macintosh) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+# The faces that each diagram embeds: (family, weight range, file in docs/assets/fonts). They are the latin subsets
+# of the files that the docs site loads (@fontsource-variable/dm-sans and @fontsource/dm-mono, docs/site/package.json).
+FONTS = [
+    ("DM Sans", "100 1000", "DMSans-Variable-latin.woff2"),
+    ("DM Mono", "400", "DMMono-Regular-latin.woff2"),
+]
+SANS = "'DM Sans', ui-sans-serif, system-ui, sans-serif"
+MONO_FAMILY = "'DM Mono', ui-monospace, monospace"
 
 # The two rows of the diagram: what serves a request, and what learns from it.
 # Each box is a title and two lines of description.
@@ -78,34 +81,17 @@ ROW2 = [(40, 253), (329, 253), (618, 253), (907, 253)]
 STRIP_Y = 500
 
 
-def font_files(cache: Path) -> list[tuple[str, int, bytes]]:
-    """Latin woff2 for each face, downloaded once through the Google Fonts CSS API."""
-    cache.mkdir(parents=True, exist_ok=True)
-    out = []
-    css = None
-    for family, weight in FONTS:
-        target = cache / f"{family.replace(' ', '')}-{weight}.woff2"
-        if not target.exists():
-            if css is None:
-                req = urllib.request.Request(FONTS_CSS, headers={"User-Agent": USER_AGENT})
-                css = urllib.request.urlopen(req, timeout=30).read().decode()
-            block = next(
-                b
-                for b in re.findall(r"@font-face\s*{(.*?)}", css, re.S)
-                if f"'{family}'" in b and f"font-weight: {weight}" in b and "U+0000-00FF" in b
-            )
-            url = re.search(r"url\((https://[^)]+)\)", block).group(1)
-            target.write_bytes(urllib.request.urlopen(url, timeout=30).read())
-        out.append((family, weight, target.read_bytes()))
-    return out
+def font_files() -> list[tuple[str, str, bytes]]:
+    """The family, the weight range and the woff2 bytes of each face of FONTS."""
+    return [(family, weight, (ROOT / "fonts" / name).read_bytes()) for family, weight, name in FONTS]
 
 
 def text(x, y, s, size, weight=500, fill="", anchor="start", cls="", mono=False, extra=""):
-    fam = "IBM Plex Mono" if mono else "IBM Plex Sans"
+    fam = MONO_FAMILY if mono else SANS
     c = f' class="{cls}"' if cls else ""
     f = f' fill="{fill}"' if fill else ""
     return (
-        f'<text{c} x="{x}" y="{y}" font-family="\'{fam}\', ui-sans-serif, sans-serif" '
+        f'<text{c} x="{x}" y="{y}" font-family="{fam}" '
         f'font-size="{size}" font-weight="{weight}"{f} text-anchor="{anchor}"{extra}>{s}</text>'
     )
 
@@ -115,7 +101,7 @@ def cap(x, y, s, fill, size=CAPS):
 
 
 def label(x, y, s, fill, anchor="middle", size=LABEL):
-    return text(x, y, s, size, 400, fill, anchor, mono=True)
+    return text(x, y, s, size, 500, fill, anchor)
 
 
 def arrow(x, y, direction, color, size=7):
@@ -292,9 +278,8 @@ def render(theme: str, fonts) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--font-cache", type=Path, default=Path.home() / ".cache" / "reef-fonts")
-    args = parser.parse_args()
-    fonts = font_files(args.font_cache)
+    parser.parse_args()
+    fonts = font_files()
     for theme in THEMES:
         target = ROOT / f"architecture-{theme}.svg"
         target.write_text(render(theme, fonts))

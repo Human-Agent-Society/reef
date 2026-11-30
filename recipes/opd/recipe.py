@@ -2,12 +2,13 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
-from recipes.opd.processor import OPDSamples
+from recipes.opd.stages import OPDSamples
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.reports import ReportBase, TeacherContextReport
 from reef.recipe.base import WeightTrainingRecipe
+from reef.train.objectives import RecipeObjectives
 from reef.train.pipeline import PipelineSpec
 from reef.train.sample2job import DistillJobData
 
@@ -28,6 +29,11 @@ class OPDRecipe(WeightTrainingRecipe):
     """
 
     name: str = "opd"
+    objectives: ClassVar[Mapping[str, RecipeObjectives]] = {
+        "slime": RecipeObjectives(
+            {"opd": "recipes.opd.slime:OpdObjective"}, {"opd": "recipes.opd.slime:OpdAlgorithm"}
+        ),
+    }
 
     @property
     def report_type(self) -> type[ReportBase]:

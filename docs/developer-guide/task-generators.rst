@@ -1,42 +1,34 @@
-Samples service: task generators
-================================
+Write a task generator
+======================
 
-Implement ``TaskGenerator`` with ``GeneratedTaskRecipe`` to create Harbor tasks.
-Select it through ``pipeline.record2sample.config.generator``.
-See `Spade <../../recipes/beta/spade>`__ for an implementation and
-`Generated tasks <../reference/configuration-generated-tasks.rst>`__ for configuration.
+A task generator makes Harbor tasks for one scenario and adapts to how the agent did on earlier ones.
+The generated-task recipe (``reef.recipe.generated_tasks:GeneratedTaskRecipe``) validates the tasks, publishes the valid ones
+to the train or eval split, trains on the train tasks, and returns the results. `SPADE <../../recipes/beta/spade/README.md>`__ is an example.
 
-The contract
-------------
+What you implement
+------------------
 
-Import ``TaskGenerator`` from ``reef.recipe.generated_tasks``:
+Task generator
+~~~~~~~~~~~~~~
 
-- ``from_config(config, *, scenario, environ, state)`` constructs a scenario's generator.
-- ``async generate(request)`` returns a tuple of ``HarborTask`` values, possibly empty.
-  Preserve ``source_agent_record_ids``; ``request.generation`` identifies the call.
-- ``async validate(task)`` returns ``TaskValidationResult``.
-  Empty ``errors`` means valid. Return task defects there; raise when validation cannot run.
-- Optional ``async record_results(results, *, generation)`` receives candidate-order results.
-  Make repeated delivery idempotent, including after restart.
+- **Hook:** ``TaskGenerator``: ``from_config``, ``generate``, ``validate`` and the optional ``record_results``.
+- **Called by:** the `samples service <../reference/services.rst#samples>`__. In each round it calls ``generate``,
+  then ``validate`` for each task; after the first rollout of every train task of a generation, ``record_results``.
+- **Selected by:** ``recipe.samples.generator``.
+  `Generated tasks <../reference/configuration-generated-tasks.rst>`__ covers the rounds and their pace.
+- **Contract:** `generator.py <../../reef/recipe/generated_tasks/generator.py>`__: ``TaskGenerator``, ``GeneratorState`` and the result types.
 
-Tasks are values; validate private copies.
-Generators require scenario task storage and cannot publish directly.
-Reef publishes valid unique tasks, then training runs them with the job's starting weights.
+Rules
+-----
 
-Results and recovery
---------------------
+- Keep every durable value in the ``GeneratorState`` that ``from_config`` gets. It survives a restart on another host.
+- ``validate`` returns task defects as errors, and raises only when the checks cannot run. A raise stops the round.
+- The recipe publishes; a generator cannot.
+- ``record_results`` can get one generation twice. The second call changes nothing.
+- Never use a ``HeldOutTask`` (an eval task) as feedback.
+- Train tasks roll out on the job's start weights.
 
-Results are ``RejectedTask``, ``HeldOutTask``, ``RolledOutTask`` or ``FailedTask``.
-Never use held-out tasks as training or generation feedback.
-Rollout results contain verifier rewards; missing rewards count as zero.
-Pool reuse does not repeat generator feedback.
+Test it
+-------
 
-Generation and validation retries reuse saved candidates within configured limits.
-Exhausted rounds leave source sessions available.
-Published train/eval splits remain fixed; cross-split tasks are rejected.
-Restart replays undelivered results. Failed delivery does not block generation.
-
-Use ``GeneratorState.read/write/remove`` for documents and ``save_files/files``
-for durable file copies. Writes survive restart on another host.
-Do not change returned file copies. Archival retires state.
-See `generator types <../../reef/recipe/generated_tasks/generator.py>`__ for complete signatures and result fields.
+Call the methods with ``asyncio.run`` and a fake ``GeneratorState``, as `SPADE's tests <../../tests/recipes/spade>`__ do.

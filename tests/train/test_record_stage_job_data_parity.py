@@ -24,7 +24,7 @@ import pytest
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent, job_sized_stages
 from tests.support.samples_service import make_samples
-from tests.support.threshold_processor import ThresholdJobData, ThresholdSamples
+from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trajectories import policy_trajectory
 
 from recipes.beta.coral.recipe import CoralRecipe
@@ -36,7 +36,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.config import config_option
 from reef.core.plugins import NoSettings, PluginSettings
 from reef.core.reports import ReportBase, TeacherContextReport
-from reef.core.training_request import normalize_training_request_payload
+from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import SupportsReceipt
 from reef.samples import (
     GroupDecision,
@@ -213,7 +213,7 @@ class StreamRun:
                         "artifact_id": "artifact-1",
                         "samples": list(step.sample_ids),
                     }
-                    self.training_requests.file(step.request_id, normalize_training_request_payload(payload))
+                    self.training_requests.file(TrainingRequest.from_json(payload, request_id=step.request_id))
                 elif step == CYCLE:
                     self.drain(trainer)
                 elif step == RELOAD:

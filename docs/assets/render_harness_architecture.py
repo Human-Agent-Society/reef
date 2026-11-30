@@ -4,8 +4,7 @@
 Writes harness-architecture-light.svg and harness-architecture-dark.svg: what
 runs on a person's machine, what runs in Reef, and the routes between them, with
 the two ways a step gets its traces: online from sessions, offline from tasks.
-The drawing is static. It embeds IBM Plex Sans and IBM Plex Mono from the
-font cache of render_architecture.py.
+The drawing is static. It embeds the fonts of render_architecture.py.
 """
 
 from __future__ import annotations
@@ -63,18 +62,20 @@ MODES_TOP = 1136
 MODE_W = (X[4] + COL_W - X[0] - GAP) // 2
 
 TITLE, BODY, MONO = 18, 14, 13
+# A short label on an edge, in the text font.
+LABEL_SIZE = 13
 
 # The boxes: (column, row, width, kind, step number or None, title, line or "").
 # A line that starts with a backquote is code, in the mono face.
 BOXES = [
     (0, "A1", COL_W, "machine", None, "Agent command", "runs reef-client"),
-    (2, "A1", COL_W, "machine", None, "Plugin install", "the head, as the agent's plugin"),
+    (2, "A1", COL_W, "machine", None, "Plugin install", "the head as the agent's plugin"),
     (3, "A1", COL_W, "machine", None, "Your own config", "Reef never reads it"),
     (0, "A2", WIDE, "machine", None, "reef-client", "`connect · run · sync"),
     (2, "A2", WIDE, "machine", 1, "Your agent", "`claude · pi · opencode · codex"),
     (4, "A2", COL_W, "store", None, "Model provider", "OpenAI or Anthropic API"),
     (0, "B1", COL_W, "reef", None, "Client install", "the head as a plugin"),
-    (1, "B1", COL_W, "reef", None, "Client sync", "merges onto the active selection"),
+    (1, "B1", COL_W, "reef", None, "Client sync", "merges onto the active tree"),
     (2, "B1", COL_W, "reef", 3, "Feedback", "a score per session"),
     (3, "B1", COL_W, "reef", 2, "Model proxy", "forwards and records"),
     (0, "B2", WIDE, "store", None, "Snapshots", "every tree, in Git; the newest is the head"),
@@ -200,7 +201,7 @@ def render(theme: str, fonts) -> str:
     o.append(zone(p, X[4] - 14, MACHINE_TOP, W - 40, MACHINE_BOTTOM, "store", p["tint"], dashed=True))
     o.append(cap(X[4], MACHINE_TOP + 24, "outside", p["store"]))
     o.append(zone(p, 40, REEF_TOP, W - 40, REEF_BOTTOM, "reef", p["tint"]))
-    o.append(cap(56, REEF_TOP + 24, "reef service", p["reef"]))
+    o.append(cap(56, REEF_TOP + 24, "reef server", p["reef"]))
     o.append(zone(p, 48, BAND_TOP, W - 48, BAND_BOTTOM, "reef", p["band"]))
     o.append(cap(72, B3 + 44, "one training step", p["reef"]))
 
@@ -255,7 +256,7 @@ def render(theme: str, fonts) -> str:
     # evaluation, the policy and the activation rule.
     route_y = B2 + BOX_H + 32
     o.append(path(p, [(X[1] + 150, B2 + BOX_H), (X[1] + 150, route_y), (X[3] + 40, route_y), (X[3] + 40, B3)]))
-    o.append(write(X[1] + 164, route_y - 8, "the head", MONO, p["muted"], mono=True))
+    o.append(write(X[1] + 164, route_y - 8, "the head", LABEL_SIZE, p["muted"]))
     traces_x = X[3] + 170
     o.append(path(p, [(traces_x, B2 + BOX_H), (traces_x, B3)]))
     o.append(badge(p, traces_x + 26, route_y - 2, 4, "reef"))
@@ -263,19 +264,19 @@ def render(theme: str, fonts) -> str:
     # Offline: the tasks run as runs, and the train tasks' runs are the workspace's traces.
     tasks_x, runs_x = X[4] + 190, X[4] + 60
     o.append(path(p, [(tasks_x, B2 + BOX_H), (tasks_x, B4)]))
-    o.append(write(tasks_x - 8, B4 - 22, "tasks", MONO, p["muted"], anchor="end", mono=True))
+    o.append(write(tasks_x - 8, B4 - 22, "tasks", LABEL_SIZE, p["muted"], anchor="end"))
     o.append(path(p, [(runs_x, B4), (runs_x, B3 + BOX_H)]))
     o.append(write(runs_x - 12, B4 - 22, "offline: train-task runs", BODY, p["ink"], anchor="end"))
     o.extend(path(p, [(X[k], B3 + BOX_H // 2), (X[k - 1] + COL_W, B3 + BOX_H // 2)]) for k in (3, 2))
     check_x, evaluation_x, elbow_y = X[1] + 110, X[2] + 60, B4 - 28
     o.append(path(p, [(check_x, B3 + BOX_H), (check_x, elbow_y), (evaluation_x, elbow_y), (evaluation_x, B4)]))
-    o.append(write(check_x + 12, elbow_y - 7, "the candidate", MONO, p["muted"], mono=True))
+    o.append(write(check_x + 12, elbow_y - 7, "the candidate", LABEL_SIZE, p["muted"]))
     o.append(path(p, [(X[3] + COL_W, B4 + 30), (X[4], B4 + 30)]))
     o.append(path(p, [(X[4], B4 + 46), (X[3] + COL_W, B4 + 46)], p["muted"]))
     o.extend(path(p, [(X[k], B4 + BOX_H // 2), (X[k - 1] + COL_W, B4 + BOX_H // 2)]) for k in (2, 1))
     commit_x = X[0] + COL_W - 16
     o.append(path(p, [(commit_x, B4), (commit_x, B2 + BOX_H)], p["reef"], width=1.8))
-    o.append(write(commit_x - 10, elbow_y - 7, "published", MONO, p["reef"], anchor="end", mono=True))
+    o.append(write(commit_x - 10, elbow_y - 7, "published", LABEL_SIZE, p["reef"], anchor="end"))
 
     # The two ways a step gets its traces.
     o.append(cap(56, MODES_TOP - 18, "two ways to evolve", p["muted"]))
@@ -296,9 +297,8 @@ def render(theme: str, fonts) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--font-cache", type=Path, default=Path.home() / ".cache" / "reef-fonts")
-    args = parser.parse_args()
-    fonts = font_files(args.font_cache)
+    parser.parse_args()
+    fonts = font_files()
     for theme in THEMES:
         target = ROOT / f"harness-architecture-{theme}.svg"
         target.write_text(render(theme, fonts))

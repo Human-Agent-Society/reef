@@ -32,9 +32,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
+from harbor.environments.docker.docker import DockerEnvironment
+
 from reef.core.job_data import TrajectorySample
 from reef.execution.sandbox.task_environment import task_images_from_environ
 from reef.harness.harbor.rollouts import TaskLab, TaskRollout, TaskRolloutRunner
+from reef.observability.wandb import release_console_writes
 from reef.storage.durable_files import read_json
 from reef.train.slime_backend.dataset import DATASET_FILE, save_root
 from reef.train.slime_backend.engine_chat import EngineChat
@@ -53,6 +56,8 @@ logger = logging.getLogger(__name__)
 
 #: The result of each rollout of a task job, one JSON object per line, in the job's directory.
 TASK_ROLLOUTS_FILE = "task-rollouts.jsonl"
+#: How often a rollout that waits for a lock of another loop looks again.
+LOCK_POLL_SECONDS = 0.2
 #: The Slime generate function of a task job's prompts.
 GENERATE_FUNCTION_PATH = "reef.train.slime_backend.harbor_rollouts.generate_task_rollout"
 #: The only rollout function that runs a prompt's generate function with these failure and abort rules.
@@ -381,6 +386,48 @@ def task_job_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutRes
     return {"rollout_rewards": rewards, "rollout_samples": samples, "removed_rollouts": len(results) - samples}
 
 
+class LoopFreeLock:
+    """A lock that a coroutine on any event loop can take: one holder at a time, across the session's threads.
+
+    Values: ``lock`` is the ``threading.Lock`` that it holds. Purpose: a waiter polls it without blocking its loop's
+    thread, so a cancel of the waiting rollout ends the wait at once.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+    async def __aenter__(self) -> None:
+        while not self.lock.acquire(blocking=False):
+            await asyncio.sleep(LOCK_POLL_SECONDS)
+
+    async def __aexit__(self, *_: object) -> None:
+        self.lock.release()
+
+
+class LoopFreeLocks(dict[str, LoopFreeLock]):
+    """Harbor's image build locks, one ``LoopFreeLock`` for each image, whatever lock Harbor offers.
+
+    Harbor's ``DockerEnvironment`` keeps one ``asyncio.Lock`` for each image name in the whole process
+    (``_image_build_locks``), so that one build of an image runs at a time. An ``asyncio.Lock`` binds itself to the first
+    loop that waits on it, and a session runs each rollout on a loop of its own (``on_own_loop``): a second rollout of a
+    task whose image builds, on another loop, raised "is bound to a different event loop" and gave no sample.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.guard = threading.Lock()
+
+    def setdefault(self, key: str, default: object = None) -> LoopFreeLock:
+        with self.guard:
+            return super().setdefault(key, LoopFreeLock())
+
+
+def use_loop_free_build_locks() -> None:
+    """Give Harbor's Docker environments ``LoopFreeLocks`` for their image builds, once in the process."""
+    if not isinstance(DockerEnvironment._image_build_locks, LoopFreeLocks):
+        DockerEnvironment._image_build_locks = LoopFreeLocks()
+
+
 class HarborRolloutSession:
     """The Harbor rollouts of one driver of one task job, in Slime's rollout manager.
 
@@ -397,6 +444,8 @@ class HarborRolloutSession:
         self, source: TaskJobSource, *, chat: RolloutChat, model: str, top_k: int, lab: TaskLab | None = None
     ) -> None:
         settings = source.harbor
+        use_loop_free_build_locks()  # each rollout runs on a loop of its own
+        release_console_writes()  # and logs from a thread of its own
         self.source = source
         self.top_k = top_k
         self.assembly = rollout_assembly(settings)

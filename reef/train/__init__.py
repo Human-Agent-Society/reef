@@ -11,7 +11,8 @@ The GPU stack is reached by full path so importing ``reef.train`` itself stays l
 Each training component owns, in its own package, its job parameters, its
 objectives and loss families, what an objective computes (``TrainingSignal``)
 and how the component cuts the data into optimizer steps (``schedule``). The
-Slime and Tinker packages share none of these.
+Slime and Tinker packages share none of these; they share only the form of a
+recipe's declaration of them (``reef.train.objectives.RecipeObjectives``).
 A harness step runs the recipe's candidate evaluation (``reef.evaluation``)
 inside its job, between prepare and settle.
 

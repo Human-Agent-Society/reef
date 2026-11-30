@@ -12,10 +12,10 @@ Keys accept hyphens or underscores unless stated otherwise.
 - ``object``: nested keys or backend options.
 - ``plugin``: a built-in name, ``package.module:ClassName``, or an object with ``module`` and ``config``.
 
-Service
--------
+Server
+------
 
-HTTP services, authentication and scenario limits.
+The Reef server: its address, authentication and scenario limits.
 
 .. container:: config
 
@@ -32,10 +32,10 @@ HTTP services, authentication and scenario limits.
        Serve without bearer tokens on an address that other machines can reach. When false, startup refuses a reef.host that is not loopback unless a token is set.
 
    ``reef.served-url`` : string : unset
-       URL at which a composite recipe's own evaluation calls reach this service (default: the bind address, loopback for a wildcard). Set it when the tasks run on another host; other recipes ignore it.
+       URL at which a composite recipe's own evaluation calls reach the model routes (default: the bind address, loopback for a wildcard). Set it to the inference service's address in a split deployment, or when the tasks run on another host; other recipes ignore it.
 
    ``reef.console-origins`` : list : []
-       Exact HTTP(S) origins of the browser consoles that may call the service, as a JSON/YAML list, with no path or wildcard. Empty allows no console.
+       Exact HTTP(S) origins of the browser consoles that may call the Reef server, as a JSON/YAML list, with no path or wildcard. Empty allows no console.
 
    ``reef.routing-manifest`` : string : unset
        Path of the manifest that routes requests among external targets, for a record-only recipe. Unset turns routing off; reef.routing-deployment holds the router's settings.
@@ -59,13 +59,13 @@ HTTP services, authentication and scenario limits.
        Semantic Router settings as a JSON/YAML object; reef serve owns the router unless the lifecycle is external.
 
    ``reef.token`` : string : unset
-       One accepted bearer token. The service also accepts each token of reef.tokens.
+       One accepted bearer token. The Reef server also accepts each token of reef.tokens.
 
    ``reef.run-dir`` : string : .reef/run
-       Service log directory.
+       Log directory of the processes that reef serve starts.
 
    ``reef.ready-timeout`` : integer : 30
-       Readiness deadline of the HTTP service in seconds; with Slime or Reef's serving engines it is at least training.ready-timeout. When set, it is also the deadline of a standalone local engine.
+       Readiness deadline of the Reef server in seconds; with Slime or Reef's serving engines it is at least training.ready-timeout. When set, it is also the deadline of a standalone local engine.
 
    ``harness.inference-url`` : string : unset
        URL at which clients reach the inference service: a client's harness layer sends its model calls there (default: the address the client gave). Set it when the inference service has its own address.
@@ -335,7 +335,7 @@ Training backend and teacher engine.
        Startup deadline in seconds of the inference component and the teacher engine; a positive integer. With Slime or serving engines, reef.ready-timeout is at least this value.
 
    ``training.options`` : object : {}
-       Options owned by the selected training backend. For Slime, they are its native flags without the leading dashes.
+       Options owned by the selected training backend. For Slime, they are its native flags without the leading dashes; a relative path in a path flag, such as save or save-hf, resolves against the working directory of the Reef process.
 
    ``training.timeout-s`` : number : unset
        Seconds that one call to Slime's training workers or to the Tinker service may take; a positive number. Unset: 14400 with Slime; Tinker waits as long as its SDK does.
@@ -446,11 +446,14 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.implementation`` : string : recipe
        Recipe of the deployment: recipe (records only), a package.module:ClassName, or the name of a YAML preset under REEF_RECIPE_CONFIG_DIR.
 
+   ``recipe.objective`` : object : {}
+       Options of the recipe's objective, by name. On Slime, each option is the flag <loss family>-<name> of the objective's loss family, and Reef also sets loss-type to the family's. Other backends take no objective options.
+
    ``activation`` : object : unset
        Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated or a package.module:ClassName) and config (review_kinds for always, min_mean_score for evaluated). Omitted is always.
 
    ``pipeline`` : object : unset
-       Pipeline stages as a JSON/YAML object: record2sample and sample2job, each with config and an optional module, a package.module:ClassName. Without module, the stage is the recipe's own class.
+       Pipeline stages as a JSON/YAML object: record2sample and sample2job, each with an optional module, a package.module:ClassName. Without module, the stage is the recipe's own class. A file sets each stage's config in recipe.samples and recipe.jobs.
 
 **recipe.config.** Every recipe has ``training-mode``.
 
@@ -582,7 +585,7 @@ Recipe selection, artifact activation and pipeline stages.
        What the tasks are about; every generation request carries it. Required when rounds is above 0.
 
    ``pipeline.record2sample.config.generator-url`` : string : empty
-       The generator service, ${endpoints.generator}. Required when rounds is above 0.
+       The URL of the generator process, ${endpoints.generator}. Required when rounds is above 0.
 
    ``pipeline.record2sample.config.eval-fraction`` : number : 0
        The fraction of new source groups that go to the eval split, from 0 to 1.
@@ -660,13 +663,13 @@ The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvoluti
        The most runs a method's services.evaluate starts in one job; reused runs and the job's own evaluation do not count. 0 sets no limit.
 
    ``recipe.config.evolution.executor`` : string : local
-       Where tasks run: local, sandbox, e2b or modal.
+       Where tasks run: local, sandbox, e2b, modal, or the package.module:ClassName of another cloud sandbox provider (a RemoteExecutor subclass).
 
    ``recipe.config.evolution.sandbox`` : object : unset
-       The sandbox settings of the run executor: egress_hosts, limits and env_from for sandbox; the e2b or modal options, forward_ports and env_from for a cloud sandbox.
+       The sandbox settings of the run executor: egress_hosts, limits and env_from for sandbox; the provider's options, forward_ports and env_from for a cloud sandbox.
 
    ``recipe.config.evolution.agent`` : object : unset
-       The coding agent a method runs: adapter, binary, sandbox and timeout_s. Unset runs no agent, and startup refuses a method that needs one.
+       The coding agent a method runs: adapter, binary, sandbox and timeout_s. sandbox is bwrap or seatbelt (the host's local sandbox), none, e2b, modal or a package.module:ClassName as for executor. Unset runs no agent, and startup refuses a method that needs one.
 
 **recipe.config.evolution.evaluation.**
 
@@ -773,12 +776,12 @@ Evaluation service and Harbor task imports.
 Generator
 ---------
 
-Service that writes, checks and runs Harbor tasks.
+The generator process, which writes, checks and runs Harbor tasks.
 
 .. container:: config
 
    ``generator`` : object : unset
-       The generator service, as a JSON/YAML object. With this section, reef serve starts the generator before the HTTP service.
+       The generator, as a JSON/YAML object. With this section, reef serve starts the generator before the Reef server.
 
 **generator.**
 
@@ -812,7 +815,7 @@ Service that writes, checks and runs Harbor tasks.
        Rollouts in flight across all rollout requests.
 
    ``generator.designer-url`` : string : unset
-       A Reef service the designer calls go to instead of this deployment's.
+       A Reef server the designer calls go to instead of this deployment's.
 
    ``generator.designer-token`` : string : unset
        The token for designer-url.
@@ -837,9 +840,10 @@ Executors
 
 ``execution.<role>`` selects a worker executor:
 
+- ``services``: the Reef server and the other processes that ``reef serve`` starts, except the generator.
 - ``training``: Slime training workers.
 - ``rollout``: serving engines.
-- ``generator``: generator service.
+- ``generator``: the generator process.
 - ``evolution``: harness evaluation workers.
 
 Select a backend name, ``package.module:ClassName``, a profile under ``executors``, or an object with the keys below. Profiles accept the same keys.
@@ -849,7 +853,7 @@ Select a backend name, ``package.module:ClassName``, a profile under ``executors
 .. container:: config
 
    ``execution.<role>.backend`` : string : auto
-       Built-in executor (auto, uni, mp or ray) or package.module:ClassName. With Slime, execution.training accepts only auto or ray.
+       Built-in executor (auto, uni, mp or ray) or package.module:ClassName. With Slime, execution.training refuses uni and mp.
 
    ``execution.<role>.options`` : object : {}
        Backend-owned executor options.

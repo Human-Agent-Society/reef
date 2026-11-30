@@ -1,42 +1,96 @@
-Choose a recipe for agent learning
-==================================
+Recipes
+=======
 
-Choose a method for your feedback, then follow its example. Weight methods need
-`GPUs <evolve-your-model.rst>`__ or a supported `Tinker objective <tinker.rst>`__.
-Harness methods need a model endpoint.
+A recipe is a training method. One deployment runs one recipe, and all its scenarios use it.
 
 .. list-table::
    :header-rows: 1
 
-   * - Goal or feedback
-     - Method
-   * - Optimize one problem without a known answer
-     - `TTT-Discover <recipes/tttd.rst>`__ trains weights; `Guidance-TTT <recipes/guidance-ttt.rst>`__ trains a guide for a fixed executor.
-   * - Train from scored tasks
-     - `SAO <recipes/sao.rst>`__ uses one rollout; `SDPO <recipes/sdpo.rst>`__ uses correct attempts within a group.
-   * - Learn from demonstrations or a teacher
-     - `SFT <recipes/sft.rst>`__ fits target tokens; `SDFT <recipes/sdft.rst>`__ uses demonstrations; `OPD <recipes/opd.rst>`__ uses teacher scores.
-   * - Learn from later conversation turns
-     - `OpenClaw-RL <recipes/openclawrl.rst>`__ trains weights.
-   * - Improve harness files on fixed tasks
-     - `GEPA <recipes/gepa.rst>`__ revises files; `Meta-Harness <../../recipes/meta_harness/README.md>`__ revises complete trees.
-   * - Improve a harness from usage
-     - `ACE <../../recipes/ace/README.md>`__ maintains a playbook; `ReasoningBank <../../recipes/reasoning_bank/README.md>`__ maintains memory skills.
+   * - Recipe
+     - Trains
+     - Feedback
+     - Backend
+   * - `SFT <recipes/sft.rst>`__
+     - Weights
+     - Demonstrations, responses or conversations
+     - Slime, Tinker
+   * - `SAO <../../recipes/sao/README.md>`__
+     - Weights
+     - One scored rollout per prompt
+     - Slime
+   * - `SDFT <../../recipes/sdft/README.md>`__
+     - Weights
+     - Demonstrations
+     - Slime
+   * - `SDPO <../../recipes/sdpo/README.md>`__
+     - Weights
+     - Several scored attempts per question
+     - Slime
+   * - `OPD <../../recipes/opd/README.md>`__
+     - Weights
+     - Prompts, and a frozen teacher model
+     - Slime
+   * - `TTT-Discover <../../recipes/tttd/README.md>`__
+     - Weights (LoRA); in the Guidance-TTT example, a guide model with a frozen executor
+     - Groups of scored attempts at one hard problem
+     - Slime, Tinker
+   * - `OpenClaw-RL <../../recipes/openclawrl/README.md>`__
+     - Weights
+     - Conversations, judged by the next user turn
+     - Slime
+   * - `GEPA <../../recipes/gepa/README.md>`__
+     - Harness text: rules, skills and agent commands
+     - Fixed tasks with a scorer
+     - Model endpoint
+   * - `Meta-Harness <../../recipes/meta_harness/README.md>`__
+     - Whole harness tree
+     - Fixed tasks with a scorer
+     - Model endpoint or coding agent
+   * - `ACE <../../recipes/ace/README.md>`__
+     - A playbook in the harness rules
+     - Usage traces
+     - Model endpoint
+   * - `ReasoningBank <../../recipes/reasoning_bank/README.md>`__
+     - Memory items, served as harness skills
+     - Agent runs, scored or judged by a model
+     - Model endpoint
+   * - `minimal <../../recipes/minimal/README.md>`__
+     - Weights; the template for a new recipe
+     - Reported agent runs
+     - Slime, Tinker
+   * - `CORAL TTT <../../recipes/beta/coral/README.md>`__ (beta)
+     - Weights (LoRA)
+     - Groups of graded attempts of CORAL agents
+     - Slime
+   * - `Reefine <../../recipes/beta/reefine/README.md>`__ (beta)
+     - Harness tree
+     - Requests in plain language, failing traces
+     - Model endpoint, pi
+   * - `AutoEnvScaling <../../recipes/beta/autoenvscaling/README.md>`__ (beta)
+     - Weights, on tasks built from recorded coding-agent sessions
+     - Verifier scores of the tasks
+     - Slime, Tinker
+   * - `Continual environments <../../recipes/beta/continual_envs/README.md>`__ (beta)
+     - Weights, on tasks built from failed sessions of live traffic
+     - Verifier scores of the tasks
+     - Slime, Tinker
+   * - `SPADE <../../recipes/beta/spade/README.md>`__ (beta)
+     - Weights, on tasks that the same policy writes
+     - Verifier scores of the tasks
+     - Slime, Tinker
 
-Set ``recipe.implementation`` in your deployment. All scenarios use that recipe;
-do not share artifact repositories between recipes. Most methods need a checkout.
-Built-in SFT also ships in the wheel. See `recipe configuration
-<../reference/configuration-recipe.rst>`__ or `write a recipe
-<../developer-guide/write-a-recipe.rst>`__.
+Choose by what you train and the feedback you have. Weights need `Slime with GPUs <evolve-your-model.rst>`__ or
+`Tinker <tinker.rst>`__. A harness needs only a model endpoint. Beta recipes have no complete learning results yet.
 
-Beta recipes
-------------
+A deployment selects its recipe in the ``recipe`` section (`settings <../reference/configuration-settings.rst>`__):
 
-Beta methods lack complete, reproducible learning results:
-`CORAL TTT <../../recipes/beta/coral/README.md>`__,
-`SPADE <../../recipes/beta/spade/README.md>`__,
-`AutoEnvScaling <../../recipes/beta/autoenvscaling/README.md>`__,
-`continual environments <../../recipes/beta/continual_envs/README.md>`__ and
-`Reefine <../../recipes/beta/reefine/README.md>`__.
-Their READMEs contain setup, results and limits. Integration tests do not establish
-learning quality.
+- **Weight recipe**: ``recipe.implementation``, such as ``recipes.sao.recipe:SAORecipe``.
+- **Harness method**: ``recipe.implementation: reef.recipe.harness:HarnessEvolutionRecipe``, with the method in
+  ``recipe.config.evolution.method``. Reefine has its own implementation, ``recipes.beta.reefine:ReefineRecipe``.
+- **Task generator** (AutoEnvScaling, continual environments, SPADE):
+  ``recipe.implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe``, with the generator in
+  ``recipe.samples.generator``.
+
+``reef.recipe.sft:SFTRecipe`` ships in the wheel. The others are in ``recipes/`` of a checkout.
+To write your own, see `Write a recipe <../developer-guide/write-a-recipe.rst>`__.
+Do not share an artifact repository between recipes.

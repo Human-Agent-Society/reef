@@ -11,6 +11,7 @@ import bisect
 from collections.abc import Mapping
 from typing import Any
 
+from reef.train.objectives import RecipeObjectives
 from reef.train.slime_backend.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.schedule import MaterializedSchedule, StepScheduling, schedule_job_data
@@ -26,17 +27,18 @@ def prepare_slime_job(
     scheduling: StepScheduling,
     *,
     step_size: int,
+    objectives: RecipeObjectives,
     sampler_topk: bool = False,
 ) -> PreparedJob:
     """Resolve the job's training objective and produce its complete Slime training payload.
 
     ``objective_reference`` is the job's ``objective`` parameter. ``scheduling`` is the job's step schedule, which
     ``SlimeJobParameters`` already checked against the objective. ``step_size`` is Slime's
-    ``--global-batch-size``, the rollouts in one optimizer step.
-    ``sampler_topk`` adds each row's recorded sampler top-K, which score
+    ``--global-batch-size``, the rollouts in one optimizer step. The objective and its loss family resolve through
+    ``objectives``, the recipe's declaration, first. ``sampler_topk`` adds each row's recorded sampler top-K, which score
     centering reads.
     """
-    objective = resolve_objective(objective_reference)
+    objective = resolve_objective(objective_reference, objectives)
     signal = objective.prepare(data, algorithm_state)
     if signal.action == "skip":
         return PreparedJob(
@@ -45,7 +47,14 @@ def prepare_slime_job(
             metrics=signal.metrics,
         )
     schedule = schedule_job_data(data, objective.rollout_unit, scheduling, step_size=step_size)
-    payload = build_slime_payload(data, objective.loss_family, signal.advantages, schedule, sampler_topk=sampler_topk)
+    payload = build_slime_payload(
+        data,
+        objective.loss_family,
+        signal.advantages,
+        schedule,
+        objectives=objectives,
+        sampler_topk=sampler_topk,
+    )
     metrics = dict(signal.metrics)
     if schedule.epochs > 1:
         metrics.setdefault("epochs", schedule.epochs)
@@ -68,6 +77,7 @@ def build_slime_payload(
     advantages: tuple[float, ...] | None,
     schedule: MaterializedSchedule,
     *,
+    objectives: RecipeObjectives,
     sampler_topk: bool = False,
 ) -> dict[str, Any]:
     """Slime's wire rows of ``data`` in the order ``schedule`` trains them, with its step layout.
@@ -75,12 +85,13 @@ def build_slime_payload(
     Rollout ids group the rows one optimizer step must keep together; the
     schedule may repeat rows (epochs), reorder rollouts (shuffle), and fixes
     the step layout (``external_step_sizes``). ``advantages`` has one value
-    per trajectory, or is ``None``; raise ``ValueError`` for another length.
+    per trajectory, or is ``None``; raise ``ValueError`` for another length. ``loss_family`` resolves through
+    ``objectives`` first.
     Every list-valued field except ``external_step_sizes`` holds one entry per
     wire row, and the rows carry the schedule's rollout ids in emission order.
     """
     samples = trajectories(data)
-    shape_row = resolve_loss_family(loss_family).shape_sample_row
+    shape_row = resolve_loss_family(loss_family, objectives).shape_sample_row
     if advantages is not None and len(advantages) != len(samples):
         raise ValueError(f"advantages length {len(advantages)} does not match sample count {len(samples)}")
     payload: dict[str, Any] = {

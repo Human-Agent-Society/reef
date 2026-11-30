@@ -2,16 +2,16 @@
 
 The deployment configures the two stages in its ``pipeline`` section, and
 names the generator (:class:`reef.recipe.generated_tasks.TaskGenerator`) in
-``pipeline.record2sample.config.generator``. The recipe does not depend on the
+``recipe.samples.generator``. The recipe does not depend on the
 generator's method:
 
 - ``generator``: the contract of the task generator: ``TaskGenerator``, its
   durable state ``GeneratorState``,
   ``TaskValidationResult`` and ``GeneratedTaskResult``, one of
   ``RejectedTask``, ``HeldOutTask``, ``RolledOutTask`` and ``FailedTask``. The request,
-  ``TaskGenerationRequest``, is the generator service's
+  ``TaskGenerationRequest``, is the generator's
   (``reef.samples.generator.inputs``).
-- ``processor``: the two stages. ``GeneratedTaskSamples`` holds the source
+- ``stages``: the two stages. ``GeneratedTaskSamples`` holds the source
   sessions, starts each task-generation round when it is due, and hands the saved train tasks
   to the sample store; and
   ``GeneratedTaskJobData`` makes task jobs of the generated tasks, which the
@@ -29,7 +29,7 @@ generator's method:
 - ``recipe``: the report contract. The deployment names the objective in the
   recipe's ``job_parameters``, as a dotted reference to a method that it provides.
 
-The generator service (``reef.samples.generator``) writes and checks the tasks; the training component
+The generator (``reef.samples.generator``) writes and checks the tasks; the training component
 runs their training rollouts.
 """
 
@@ -43,13 +43,13 @@ from reef.recipe.generated_tasks.generator import (
     TaskGenerator,
     TaskValidationResult,
 )
-from reef.recipe.generated_tasks.processor import (
+from reef.recipe.generated_tasks.recipe import GeneratedTaskRecipe
+from reef.recipe.generated_tasks.stages import (
     GeneratedTaskJobData,
     GeneratedTaskSamples,
     GeneratedTaskSettings,
     StoredGeneratorState,
 )
-from reef.recipe.generated_tasks.recipe import GeneratedTaskRecipe
 
 __all__ = [
     "FailedTask",

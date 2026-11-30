@@ -1,15 +1,23 @@
 Quickstart: serve inference and report feedback
 ===============================================
 
-Record a model response and grade it with a hosted model and a local Reef service.
-Install Reef with the `laptop instructions <installation.rst#laptop-no-gpu>`__ and set your provider API key.
+You will
+--------
 
-Run the loop
-------------
+Put a local Reef server in front of a hosted model, send one request and grade the answer.
+At the end, Reef holds the exchange and your report on it.
+
+Before you start
+----------------
+
+Reef `installed on a laptop <installation.rst#install-reef-on-a-laptop>`__, and an OpenAI-compatible API key.
+
+Steps
+-----
 
 .. container:: steps
 
-   #. **Start Reef.** In the first terminal, run:
+   #. **Start Reef** in a first terminal:
 
       .. code:: bash
 
@@ -17,7 +25,7 @@ Run the loop
          export REEF_UPSTREAM_API_KEY=sk-...
          reef serve --inference.upstream-url https://api.openai.com --inference.upstream-model gpt-4o
 
-   #. **Create a scenario** to hold this workload's records. In a second terminal, run:
+   #. **Create a scenario**, which holds one workload's records, in a second terminal:
 
       .. code:: bash
 
@@ -27,10 +35,9 @@ Run the loop
            -d '{"name":"hello-reef"}'
          curl -fsS "$REEF/reef/scenarios/hello-reef/inference/status" -H "$AUTH"
 
-      Repeat the status request until ``state`` is ``ready``. If it is ``failed``, read ``error``.
+      Repeat the status request until ``state`` is ``ready``. If it is ``failed``, ``error`` says why.
 
-   #. **Send a request and grade the answer.** Run this Python example in the Reef environment.
-      The receipt identifies the exchange you are grading.
+   #. **Send a request and grade the answer** with Python in the Reef environment:
 
       .. code:: python
 
@@ -46,11 +53,17 @@ Run the loop
          report = client.report("hello-reef", {"score": score}, references=[receipt])
          print(report["agent_record_id"])
 
-The printed ID identifies the feedback report. The default recipe stores both records without training.
-For raw HTTP requests, see `Inference and feedback <../reference/http-api-inference.rst>`__.
+      The receipt is the ID of the recorded exchange; the report names it in ``references``.
+      The script prints the report's ID.
 
-Choose your next step
----------------------
+What you built
+--------------
 
-- `Update a coding agent's rules <harness-tutorial.rst>`__.
-- `Train model weights <../user-guide/evolve-your-model.rst>`__.
+A scenario with one exchange and one report that grades it. The default recipe only stores records, so nothing trains.
+For the raw HTTP calls, see `Inference and feedback <../reference/http-api-inference.rst>`__.
+
+Next
+----
+
+`Update a coding agent's rules <harness-tutorial.rst>`__, `train model weights <../user-guide/evolve-your-model.rst>`__,
+or read `how the loop works <../concepts/core-loop.rst>`__.

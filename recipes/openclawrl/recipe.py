@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
-from recipes.openclawrl.processor import OpenClawRLJobData, OpenClawRLSamples
+from recipes.openclawrl.stages import OpenClawRLJobData, OpenClawRLSamples
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.recipe.base import WeightTrainingRecipe
+from reef.train.objectives import RecipeObjectives
 from reef.train.pipeline import PipelineSpec
 
 
@@ -35,6 +36,12 @@ class OpenClawRLRecipe(WeightTrainingRecipe):
     """
 
     name: str = "openclawrl"
+    objectives: ClassVar[Mapping[str, RecipeObjectives]] = {
+        "slime": RecipeObjectives(
+            {"openclawrl": "recipes.openclawrl.slime:OpenClawRLObjective"},
+            {"openclawrl": "recipes.openclawrl.slime:OpenclawrlAlgorithm"},
+        ),
+    }
 
     @classmethod
     def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:

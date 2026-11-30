@@ -2,7 +2,7 @@ Development
 ===========
 
 Set up a checkout and check your change before review. Use the
-`codebase map <codebase-structure.rst>`__ to find the owning package.
+`codebase map <https://github.com/Human-Agent-Society/reef/blob/main/reef/README.md>`__ to find the owning package.
 
 Setup
 -----
@@ -61,8 +61,8 @@ Integration checks
 Hosted-provider tests under `tests/smoke/
 <https://github.com/Human-Agent-Society/reef/tree/main/tests/smoke>`__
 list their opt-in variables and credential requirements.
-For real inference engines, follow `Integration qualification
-<../developer-guide/serving-runtimes.rst#integration-qualification>`__.
+For real inference engines, follow `Test a serving runtime
+<../developer-guide/serving-runtimes.rst#test-it>`__.
 These checks require their own environments; the CPU suite does not validate
 real engine behavior.
 

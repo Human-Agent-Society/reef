@@ -1,37 +1,44 @@
-Loss families
-=============
+Write a loss family
+===================
 
-A loss family supplies model-dependent computation for each optimizer step.
-Slime uses ``SlimeAlgorithm``; Tinker uses ``TinkerLoss`` without worker hooks.
-See `objectives <recipe-training-service.rst#the-objective>`__ for job preparation.
+A loss family computes the loss of each optimizer step on one training backend.
+A `training objective <write-a-recipe.rst#part-3-the-objective>`__ prepares the job's data and names the family in ``loss_family``.
 
-Family to Slime flags
----------------------
+What you implement
+------------------
 
-The family and ``training.options.loss-type`` must agree:
+Slime family
+~~~~~~~~~~~~
 
-- ``sft``: ``sft_loss``.
-- ``slime`` and ``sao``: ``policy_loss``.
-- ``importance_sampling``, ``tttd``, ``openclawrl``, ``sdft``, ``sdpo`` and ``opd``: ``custom_loss``.
+- **Hook:** a ``SlimeAlgorithm`` subclass, and its worker hooks, registered with ``@worker_hook(channel)`` in
+  ``objective.py``.
+- **Called by:** the `training service <../reference/services.rst#training>`__: the training component runs the
+  checks and the batch build, and the Megatron workers run the worker hooks.
+- **Selected by:** the objective's ``loss_family``: a name in the recipe's ``objectives``
+  (`Training objective <write-a-recipe.rst#part-3-the-objective>`__), a built-in name
+  (``sft``, ``importance_sampling``, ``slime``), or a ``package.module:ClassName`` reference.
+- **Contract:** `algorithm.py <../../reef/train/slime_backend/algorithm.py>`__.
+  A distillation family, such as SDFT, SDPO or OPD, subclasses ``DistillAlgorithm`` in
+  `distill/algorithm.py <../../reef/train/slime_backend/distill/algorithm.py>`__.
 
-Mismatches fail startup. Only ``slime`` accepts ``use-rollout-logprobs``.
-Importance sampling requires recorded ``rollout_log_probs``;
-other rendered traffic normally uses actor-computed old-policy probabilities.
+Tinker family
+~~~~~~~~~~~~~
 
-The spec
---------
+- **Hook:** a ``TinkerLoss`` subclass with ``loss_fn`` and ``inputs``.
+- **Called by:** the training service, for each optimizer step of a Tinker job.
+- **Selected by:** the objective's ``loss_family``, as on Slime. The built-in names are ``importance_sampling`` and ``sft``.
+- **Contract:** `losses.py <../../reef/train/tinker_backend/losses.py>`__.
 
-Keep declarations in ``recipes/<name>/slime/__init__.py`` without GPU imports.
-Put worker hooks in ``objective.py``; torch imports are allowed there.
-Import public backend interfaces, not ``reef_adapters``.
+A minimal example
+-----------------
+
+``recipes/<name>/slime/__init__.py``:
 
 .. code:: python
 
    from reef.train.slime_backend.algorithm import SlimeAlgorithm
-   from reef.train.slime_backend.loss_families import register_loss_family
 
 
-   @register_loss_family
    class MyAlgorithm(SlimeAlgorithm):
        loss_family = "my"
        loss_type = "custom_loss"
@@ -42,61 +49,36 @@ Import public backend interfaces, not ``reef_adapters``.
            if args.kl_coef <= 0:
                raise RuntimeError(f"{source} requires --kl-coef > 0")
 
-``custom_loss`` replaces the loss. For only the policy-gradient primitive,
-use ``policy_loss`` with ``uses_pg_loss_primitive=True``.
-Class registration sends import references to workers; instance registration is process-local.
+``recipes/<name>/slime/objective.py``:
 
-Worker hooks and data
----------------------
+.. code:: python
 
-Register declared channels with ``@worker_hook(channel)`` in ``objective.py``.
-Missing hooks stop the worker without falling back.
-A custom loss receives ``args, batch, logits, sum_of_sample_mean``;
-a custom policy-gradient primitive receives ``args, ppo_kl, log_probs, advantages``.
+   from reef.train.slime_backend.algorithm import worker_hook
 
-Extra wire columns need ``rollout_data_keys`` and optional tensor dtypes.
-Declare response-aligned tensors for context parallelism and ``external_batch_keys``
-for microbatches. See `SlimeAlgorithm <../../reef/train/slime_backend/algorithm.py>`__
-for hook signatures, wire fields and actor/critic orchestration.
 
-Jobs can switch actor families, but startup flags remain fixed.
-New family flags, critic changes, a second distillation family or conflicting dtypes are rejected.
+   @worker_hook("custom_loss_function_path")
+   def my_loss(args, batch, logits, sum_of_sample_mean): ...
 
-Distillation
-------------
+Rules
+-----
 
-Extend ``DistillAlgorithm`` and forward loss/pre-train hooks to
-``reef.train.slime_backend.distill.objective``.
-Rows add teacher prompt tokens followed by student response tokens, and sample weight.
+- Keep ``slime/__init__.py`` free of torch imports; put torch code in ``objective.py``. Import public backend modules, not ``reef_adapters``.
+- Declare the class by its reference, and give it a constructor without arguments: a worker imports it.
+- Reef sets ``training.options.loss-type`` to the family's ``loss_type``:
+  ``sft_loss`` for ``sft``; ``policy_loss`` for ``slime`` and ``sao``; ``custom_loss`` for ``importance_sampling``,
+  ``tttd``, ``openclawrl``, ``sdft``, ``sdpo`` and ``opd``. A ``loss-type`` that a deployment sets must agree,
+  or the training service does not start.
+- Name the family's own flags ``--<loss_family>-<name>``, and parse them in ``parse_specific_options``.
+  A deployment sets them as ``recipe.objective.<name>``
+  (`Recipe configuration <../reference/configuration-recipe.rst>`__).
+- Only ``slime`` accepts ``--use-rollout-logprobs``.
+- Jobs can switch families. Reef refuses a second distillation family in one run,
+  and a family that gives a data column of another family another dtype.
+- A family supports `score centering <../../reef/train/slime_backend/score_centering/__init__.py>`__
+  only when it declares ``policy_gradient_weight``.
 
-Teachers can follow student weights, retain a copy, load a checkpoint or use
-a compatible frozen engine. Teacher scoring precedes training; failure rejects the batch.
-Engine teachers support sampled reverse KL and teacher-selected top-K KL/JSD
-at temperature 1. Full-vocabulary or student-selected top-K requires checkpoint teachers.
-See the `distillation contract <../../reef/train/slime_backend/distill/algorithm.py>`__
-and `OPD teacher setup <../user-guide/recipes/opd.rst#teacher-engine>`__.
+Test it
+-------
 
-Score centering
----------------
-
-Centering is optional and corrects sampler/trainer probability mismatch.
-Enable ``training.options.score-centering`` and set ``score-centering-top-k``.
-Native ``slime`` task jobs use ``use-score-centering`` instead.
-
-Declare ``policy_gradient_weight(args)`` for losses of the form
-``-A_t * sg[f(p_t / q_t)] * log p_t``. Here ``p`` and ``q`` are trainer and sampler probabilities;
-``A`` is advantage and ``sg`` stops gradients:
-
-- ``none``: ``f(r)=1``.
-- ``truncated``: ``f(r)=min(r, upper)``.
-- ``masked``: ``f(r)=r`` strictly inside ``(lower, upper)``, otherwise zero.
-
-Returning ``None`` refuses centering. Samples need sampler ``topk_indices``
-and ``topk_log_probs`` under ``extra.reef.training`` at every trained position.
-Teacher probabilities cannot substitute for sampler probabilities.
-Traffic records lack these tensors. Invalid rows fail validation.
-
-Slime requires context parallel size 1 and compatible policy-loss options.
-Distillation requires sampled reverse KL, positive teacher top-K, renormalization
-and token-level weights. See the `centering implementation
-<../../reef/train/slime_backend/score_centering>`__ for supported combinations and metrics.
+`test_slime_algorithm_contract.py <../../tests/slime_backend/test_slime_algorithm_contract.py>`__ checks the naming rules of
+every family. Test the loss on small tensors, then run one job on the GPU stack.

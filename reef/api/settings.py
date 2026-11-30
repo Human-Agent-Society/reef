@@ -1,4 +1,4 @@
-"""The typed settings of the HTTP process of a service, and the public settings that derive from them.
+"""The typed settings of a Reef server, the process that runs the services, and the settings that derive from them.
 
 ``ServiceSettings`` holds the HTTP, storage and shared runtime settings that app assembly reads.
 ``service_config_arguments`` derives the public settings of the ``reef`` section from its fields, and
@@ -35,7 +35,7 @@ from reef.train.manager import TrainingManager
 
 @dataclass(frozen=True)
 class ServiceSettings:
-    """The HTTP service's settings, translated from a deployment config.
+    """The Reef server's settings, translated from a deployment config.
 
     Recipe-specific config fields (batch sizes, group counts)
     are not fields here: they stay in ``recipe_settings`` — the raw ``reef``
@@ -74,9 +74,9 @@ class ServiceSettings:
         None,
         public_path=("reef", "served_url"),
         help=(
-            "URL at which a composite recipe's own evaluation calls reach this service (default: the "
-            "bind address, loopback for a wildcard). Set it when the tasks run on another host; other"
-            " recipes ignore it."
+            "URL at which a composite recipe's own evaluation calls reach the model routes (default: the "
+            "bind address, loopback for a wildcard). Set it to the inference service's address in a split "
+            "deployment, or when the tasks run on another host; other recipes ignore it."
         ),
     )
     harness_inference_url: str | None = config_option(
@@ -92,7 +92,7 @@ class ServiceSettings:
         (),
         public_path=("reef", "console_origins"),
         help=(
-            "Exact HTTP(S) origins of the browser consoles that may call the service, as a JSON/YAML "
+            "Exact HTTP(S) origins of the browser consoles that may call the Reef server, as a JSON/YAML "
             "list, with no path or wildcard. Empty allows no console."
         ),
     )
@@ -237,14 +237,26 @@ class ServiceSettings:
         metadata=config_metadata(
             (
                 "Options owned by the selected training backend. For Slime, they are its native flags"
-                " without the leading dashes."
+                " without the leading dashes; a relative path in a path flag, such as save or save-hf, resolves"
+                " against the working directory of the Reef process."
             ),
             public_path=("training", "options"),
         ),
     )
+    objective_options: Mapping[str, Any] = field(
+        default_factory=dict,
+        metadata=config_metadata(
+            (
+                "Options of the recipe's objective, by name. On Slime, each option is the flag "
+                "<loss family>-<name> of the objective's loss family, and Reef also sets loss-type to the "
+                "family's. Other backends take no objective options."
+            ),
+            public_path=("recipe", "objective"),
+        ),
+    )
     #: The OpenAI-compatible provider no-update recipes proxy to (no ``/v1``
     #: suffix), its credential, and the model name to request from it. The
-    #: only place the upstream is named: the HTTP service forwards to it, and
+    #: only place the upstream is named: the Reef server forwards to it, and
     #: the training side derives the model binding it hands to methods and
     #: evaluation rollouts from it. ``upstream_model`` is a provider model
     #: name, unlike ``model_path``, which is local weights for training.
@@ -643,19 +655,19 @@ class ServiceSettings:
         metadata=config_metadata(
             (
                 "Pipeline stages as a JSON/YAML object: record2sample and sample2job, each with "
-                "config and an optional module, a package.module:ClassName. Without module, the stage"
-                " is the recipe's own class."
+                "an optional module, a package.module:ClassName. Without module, the stage is the recipe's"
+                " own class. A file sets each stage's config in recipe.samples and recipe.jobs."
             ),
             path=("pipeline",),
         ),
     )
-    #: The generator service ``reef serve`` starts beside the HTTP service; ``reef.deploy.generator`` parses it.
+    #: The generator ``reef serve`` starts beside the Reef server; ``reef.deploy.generator`` parses it.
     generator_settings: Mapping[str, Any] | None = field(
         default=None,
         metadata=config_metadata(
             (
-                "The generator service, as a JSON/YAML object. With this section, reef serve starts the "
-                "generator before the HTTP service."
+                "The generator, as a JSON/YAML object. With this section, reef serve starts the "
+                "generator before the Reef server."
             ),
             path=("generator",),
         ),
@@ -805,14 +817,14 @@ class ServiceSettings:
         )
 
 
-#: ``reef.*`` keys the service consumes under a different field name. The
-#: service's vocabulary is ``ServiceSettings``' fields plus these, so the
+#: ``reef.*`` keys the Reef server consumes under a different field name. The
+#: server's vocabulary is ``ServiceSettings``' fields plus these, so the
 #: recipe-owned remainder of the section never includes them.
 SERVICE_CONFIG_ALIASES: Mapping[str, str] = {"token": "tokens"}
 
 
 def service_owned_keys() -> frozenset[str]:
-    """Every ``reef.*`` key the service layer consumes."""
+    """Every ``reef.*`` key the Reef server consumes."""
     non_reef_fields = {
         "activation_settings",
         "generator_settings",
@@ -849,7 +861,7 @@ def service_config_arguments() -> tuple[ConfigArgument, ...]:
             "str",
             True,
             None,
-            "One accepted bearer token. The service also accepts each token of reef.tokens.",
+            "One accepted bearer token. The Reef server also accepts each token of reef.tokens.",
             public_path=("reef", "token"),
         ),
     )

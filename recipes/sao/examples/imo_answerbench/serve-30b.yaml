@@ -8,7 +8,7 @@
 # stream.py, which keeps that many rollouts in flight. The paper's 128 per
 # step is out of reach on this budget; 8 is what fits the generation budget.
 # Checkpoints and artifacts go to SAO_CKPT_DIR. The training node writes the
-# checkpoints and the Reef service reads them, so both must see that directory.
+# checkpoints and the Reef server reads them, so both must see that directory.
 #
 # Started by run.sh with SAO_SERVE_YAML=serve-30b.yaml SAO_DRIVER=stream.py.
 
@@ -39,14 +39,14 @@ inference:
   model-path: ~/models/Qwen3-30B-A3B-Thinking-2507
 recipe:
   implementation: recipes.sao.recipe:SAORecipe
-pipeline:
-  record2sample:
-    config:
-      max_artifact_lag: 18
-  sample2job:
-    config:
-      # The fewest samples of one job: one optimizer step of Slime's global batch.
-      job_samples: ${training.config.global_batch_size}
+  samples:
+    max-artifact-lag: 18
+  jobs:
+    # The fewest samples of one job: one optimizer step of Slime's global batch.
+    job-samples: ${training.config.global_batch_size}
+  objective:
+    length-adaptive-lambda: true
+    lambda-alpha: "1.5"
 training:
   backend: slime
   ready-timeout: 1800
@@ -96,7 +96,11 @@ training:
     # Samples above ~35k tokens need the actor optimizer off the GPU (the
     # August paper-scale configuration). The offloaded optimizer cannot be
     # checkpointed before its first step, and SAO's critic-only warmup saves
-    # the actor at step 0, so optimizer state is not saved.
+    # the actor at step 0, so optimizer state is not saved. The cost: each
+    # job's new driver rebuilds the fp32 master weights of the actor and the
+    # critic from the saved bf16 weights and starts Adam again. One 1e-6 step
+    # does not change a bf16 weight larger than about 5e-4, so while each job
+    # is one step, those actor weights do not move.
     optimizer: "adam"
     optimizer-cpu-offload: true
     optimizer-offload-fraction: "1.0"
@@ -105,15 +109,12 @@ training:
     reef-checkpoint-min-free-space-fraction: "0.03"
     lr: "1e-6"
     lr-decay-style: "constant"
-    loss-type: "policy_loss"
     use-critic: true
     eps-clip: "0.3"
     eps-clip-high: "5.0"
     critic-steps-per-actor: "2"
     critic-lr: "5e-6"
     num-critic-only-steps: "10"
-    sao-length-adaptive-lambda: true
-    sao-lambda-alpha: "1.5"
     gamma: "1.0"
     lambd: "1.0"
     entropy-coef: "0.0"

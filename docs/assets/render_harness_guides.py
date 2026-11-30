@@ -23,7 +23,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from render_architecture import cap, font_files
-from render_harness_architecture import BODY, BOX_H, MONO, THEMES, card, pair, path, write, zone
+from render_harness_architecture import BODY, BOX_H, LABEL_SIZE, MONO, THEMES, card, pair, path, write, zone
 
 ROOT = Path(__file__).resolve().parent
 
@@ -113,9 +113,9 @@ def method_step(theme: str, fonts) -> str:
         f'stroke-linejoin="round" stroke-linecap="round"/>'
     )
     o.append(path(p, [(left + STEP_COL, middle_y[0]), (middle, middle_y[0])]))
-    o.append(write(left + STEP_COL + 14, middle_y[0] - 8, "reads", MONO, p["muted"], mono=True))
+    o.append(write(left + STEP_COL + 14, middle_y[0] - 8, "reads", LABEL_SIZE, p["muted"]))
     o.append(path(p, [(middle + STEP_COL, middle_y[0]), (right, middle_y[0])]))
-    o.append(write(middle + STEP_COL + 14, middle_y[0] - 8, "writes", MONO, p["muted"], mono=True))
+    o.append(write(middle + STEP_COL + 14, middle_y[0] - 8, "writes", LABEL_SIZE, p["muted"]))
     o.extend(path(p, [(bus_out, middle_y[0]), (bus_out, y), (right, y)]) for y in middle_y[1:])
     service_x = middle + 120
     o.append(pair(p, service_x, STEP_ROWS[0] + 8 + BOX_H, STEP_ROWS[-1] + 8))
@@ -129,7 +129,7 @@ def method_step(theme: str, fonts) -> str:
     o.append(card(p, middle, band_row, STEP_COL, "reef", "Evaluation", "`compare · floor · none", number=7))
     o.append(card(p, left, band_row, STEP_COL, "reef", "Activation rule", "serve or hold", number=8))
     o.append(path(p, [(right + STEP_COL // 2, zone_bottom), (right + STEP_COL // 2, band_row)]))
-    o.append(write(right + STEP_COL // 2 + 12, zone_bottom + 26, "the candidate", MONO, p["muted"], mono=True))
+    o.append(write(right + STEP_COL // 2 + 12, zone_bottom + 26, "the candidate", LABEL_SIZE, p["muted"]))
     o.append(path(p, [(right, band_row + BOX_H // 2), (middle + STEP_COL, band_row + BOX_H // 2)]))
     o.append(path(p, [(middle, band_row + BOX_H // 2), (left + STEP_COL, band_row + BOX_H // 2)]))
     o.append(
@@ -186,7 +186,7 @@ def adapter_modes(theme: str, fonts) -> str:
         )
     )
     o.append(path(p, [(tree_x + TREE_W, 104 + BOX_H // 2), (adapter_x, 104 + BOX_H // 2)]))
-    o.append(write(tree_x + TREE_W + 14, 104 + BOX_H // 2 - 8, "render", MONO, p["muted"], mono=True))
+    o.append(write(tree_x + TREE_W + 14, 104 + BOX_H // 2 - 8, "render", LABEL_SIZE, p["muted"]))
 
     modes = [
         (
@@ -349,9 +349,8 @@ FIGURES = {
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--font-cache", type=Path, default=Path.home() / ".cache" / "reef-fonts")
-    args = parser.parse_args()
-    fonts = font_files(args.font_cache)
+    parser.parse_args()
+    fonts = font_files()
     for name, figure in FIGURES.items():
         for theme in THEMES:
             target = ROOT / f"{name}-{theme}.svg"

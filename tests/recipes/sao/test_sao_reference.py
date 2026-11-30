@@ -16,7 +16,11 @@ from types import SimpleNamespace
 import pytest
 from tests.support.reference_algorithms import sao
 
+from recipes.sao.recipe import SAORecipe
 from reef.train.slime_backend.loss_families import resolve_loss_family
+
+#: The objectives and loss families that the SAO recipe provides on Slime.
+SAO = SAORecipe.objectives["slime"]
 
 
 def _sao_backend_args(**overrides):
@@ -40,7 +44,7 @@ def _sao_backend_args(**overrides):
 
 @pytest.mark.unit
 def test_sao_backend_contract_accepts_the_exact_objective() -> None:
-    resolve_loss_family("sao").validate_backend_args(_sao_backend_args())
+    resolve_loss_family("sao", SAO).validate_backend_args(_sao_backend_args())
 
 
 @pytest.mark.unit
@@ -59,12 +63,12 @@ def test_sao_backend_contract_accepts_the_exact_objective() -> None:
 )
 def test_sao_backend_contract_rejects_objective_drift(args, message) -> None:
     with pytest.raises(RuntimeError, match=message):
-        resolve_loss_family("sao").validate_backend_args(args)
+        resolve_loss_family("sao", SAO).validate_backend_args(args)
 
 
 @pytest.mark.unit
 def test_sao_backend_contract_ignores_adaptive_alpha_when_disabled() -> None:
-    resolve_loss_family("sao").validate_backend_args(
+    resolve_loss_family("sao", SAO).validate_backend_args(
         _sao_backend_args(sao_length_adaptive_lambda=False, sao_lambda_alpha=0.0)
     )
 
@@ -76,17 +80,17 @@ def test_sao_backend_contract_rejects_the_eps_clip_high_fallback() -> None:
     # eps_clip_high_explicit and the SAO contract refuses to run on it.
     args = _sao_backend_args(eps_clip_high_explicit=False)
     with pytest.raises(RuntimeError, match=r"explicit --eps-clip-high.*0\.3/5\.0.*0\.8/3\.0"):
-        resolve_loss_family("sao").validate_backend_args(args)
+        resolve_loss_family("sao", SAO).validate_backend_args(args)
 
 
 @pytest.mark.unit
 def test_sao_backend_contract_accepts_an_explicitly_recorded_eps_clip_high() -> None:
-    resolve_loss_family("sao").validate_backend_args(_sao_backend_args(eps_clip_high_explicit=True))
+    resolve_loss_family("sao", SAO).validate_backend_args(_sao_backend_args(eps_clip_high_explicit=True))
 
 
 @pytest.mark.unit
 def test_critic_role_args_disable_the_adaptive_lambda_and_pin_critic_lambda() -> None:
-    sao = resolve_loss_family("sao")
+    sao = resolve_loss_family("sao", SAO)
 
     critic_args = _sao_backend_args(lambd=0.95)
     sao.configure_critic_args(critic_args)
@@ -99,7 +103,7 @@ def test_critic_role_args_disable_the_adaptive_lambda_and_pin_critic_lambda() ->
 def test_dense_attention_freeze_is_explicit_and_critic_only() -> None:
     import copy
 
-    sao = resolve_loss_family("sao")
+    sao = resolve_loss_family("sao", SAO)
     actor = _sao_backend_args(num_experts=0, freeze_params_name_list=None, only_train_params_name_list=None)
     options, remaining = sao.parse_specific_options(["--sao-freeze-critic-attention"])
     assert remaining == []
@@ -115,7 +119,7 @@ def test_dense_attention_freeze_is_explicit_and_critic_only() -> None:
 
 @pytest.mark.unit
 def test_critic_role_args_are_a_no_op_without_the_sao_projection() -> None:
-    sao = resolve_loss_family("sao")
+    sao = resolve_loss_family("sao", SAO)
 
     non_sao = SimpleNamespace(lambd=0.95)
     sao.configure_critic_args(non_sao)

@@ -394,6 +394,14 @@ class WorkQueue(ABC):
         does not exist; a final item does not change."""
 
     @abstractmethod
+    def cancel_items(self, queue: str, item_ids: Sequence[str], error: str) -> int:
+        """Cancel each item of ``item_ids`` in ``queue`` as ``cancel`` does, and return the number of items that
+        changed. The changes get their numbers in the order of ``item_ids``. An ID that names no item, a final item
+        and a repeated ID change nothing. The call is not atomic: an error can leave some of the items cancelled, and
+        a second call cancels the rest. A producer with many items calls it in place of one ``cancel`` for each
+        item, which takes one transaction for each item."""
+
+    @abstractmethod
     def retry(self, queue: str, item_id: str, *, now: float | None = None) -> WorkItem | None:
         """Make a final item ``queued`` again, for the producer that added it, so that a worker takes it once more.
 

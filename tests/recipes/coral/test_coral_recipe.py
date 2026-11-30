@@ -1,6 +1,6 @@
 """CoralRecipe: deployment wiring for the CORAL example.
 
-Requires the reef checkout (recipe base + cookbook registrations); skipped
+Requires the reef checkout (recipe base + the tttd objective classes); skipped
 otherwise.
 """
 
@@ -14,10 +14,14 @@ import yaml
 reef_recipe = pytest.importorskip("reef.recipe.base", reason="requires a reef checkout")
 
 from reef.core.plugins import PluginConfigError
+from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import load_recipe
 from reef.samples.context import PipelineContext
-from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend import loss_families as slime_loss_families
+from reef.train.slime_backend import objectives as slime_objectives
+from reef.train.tinker_backend import loss_families as tinker_loss_families
+from reef.train.tinker_backend import objectives as tinker_objectives
 
 
 def _recipe_cls():
@@ -36,22 +40,33 @@ def coral_recipe(config):
 def test_the_recipe_binds_processor_and_grouped_machinery():
     recipe_cls = _recipe_cls()
     stages = recipe_cls.pipeline_spec()
-    from recipes.beta.coral.processor import CoralJobData, CoralSamples
+    from recipes.beta.coral.stages import CoralJobData, CoralSamples
 
     assert (stages.record2sample, stages.sample2job) == (CoralSamples, CoralJobData)
     assert recipe_cls.default_parameters()["trajectory"] == {"objective": "tttd"}
 
 
-def test_importing_the_recipe_registers_the_reused_objective():
-    _recipe_cls()
-    assert resolve_objective("tttd").loss_family == "tttd"
+def test_the_recipe_declares_the_reused_tttd_objective_and_family_on_both_backends():
+    from recipes.tttd.recipe import TTTDRecipe
+    from recipes.tttd.slime import TttdAlgorithm, TttdObjective
+    from recipes.tttd.tinker import TttdTinkerLoss, TttdTinkerObjective
+
+    objectives = _recipe_cls().objectives
+    # CORAL names TTTD's classes, as TTTD's own recipe does.
+    assert objectives == TTTDRecipe.objectives
+    slime, tinker = objectives["slime"], objectives["tinker"]
+    assert isinstance(slime_objectives.resolve_objective("tttd", slime), TttdObjective)
+    assert isinstance(slime_loss_families.resolve_loss_family("tttd", slime), TttdAlgorithm)
+    assert isinstance(tinker_objectives.resolve_objective("tttd", tinker), TttdTinkerObjective)
+    assert isinstance(tinker_loss_families.resolve_loss_family("tttd", tinker), TttdTinkerLoss)
 
 
 def test_example_pipeline_section_builds_the_coral_stages():
-    from recipes.beta.coral.processor import CoralGrouping, CoralJobData, CoralSamples
+    from recipes.beta.coral.stages import CoralGrouping, CoralJobData, CoralSamples
 
     deployment = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
-    pipeline = coral_recipe({"pipeline": deployment["pipeline"]}).stages().build(PipelineContext("coral-demo"))
+    stages = stage_config_in_pipeline(deployment)["pipeline"]
+    pipeline = coral_recipe({"pipeline": stages}).stages().build(PipelineContext("coral-demo"))
 
     assert isinstance(pipeline.record2sample, CoralSamples)
     assert isinstance(pipeline.record2sample.grouping, CoralGrouping)

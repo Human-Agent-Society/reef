@@ -1,13 +1,11 @@
-"""Slime's loss families: their registration, and their resolution in the service, the driver and the workers.
+"""Slime's loss families: their resolution in the service, the driver and the workers.
 
-A loss family is a :class:`~reef.train.slime_backend.algorithm.SlimeAlgorithm`. A family registers with
-:func:`register_loss_family`: the decorator of its class, in the module that defines it. A method package defines
-its family beside its objective, so the import of the objective's module registers the family too; the package's
-public half registers only the objective, by reference (``reef.train.slime_backend.objectives``). The built-in
-families are known by reference from the start. A family is also named as a dotted ``"package.module:SPEC"``
-reference wherever a loss family is named, where ``SPEC`` is a family class with a zero-argument constructor.
+A loss family is a :class:`~reef.train.slime_backend.algorithm.SlimeAlgorithm`. An objective names its family in
+``loss_family``: a name that the recipe provides (``WeightTrainingRecipe.objectives``), a built-in name
+(``BUILTIN_LOSS_FAMILIES``), or a ``package.module:SPEC`` reference, where ``SPEC`` is a family class with a
+zero-argument constructor.
 
-A worker process starts without the driver's registrations. The driver therefore stamps the family's reference on
+A worker process starts without the recipe's declaration. The driver therefore stamps the family's reference on
 ``args.loss_family_ref`` (:func:`loss_family_reference`), and the worker imports it
 (:func:`resolve_args_loss_family`). This module never imports a method package by itself, and it imports no torch,
 Ray or Slime.
@@ -15,12 +13,15 @@ Ray or Slime.
 
 from __future__ import annotations
 
+import functools
 import importlib
 from argparse import Namespace
-from typing import overload
+from collections.abc import Mapping
+from types import MappingProxyType
 
 from reef.core.errors import InternalError
 from reef.core.plugins import PluginConfigError, import_plugin_class
+from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives, resolution_choices
 from reef.train.slime_backend.algorithm import WORKER_HOOKS, SlimeAlgorithm
 
 
@@ -28,99 +29,35 @@ class UnknownLossFamilyError(InternalError, RuntimeError):
     """Raised when the driver is asked to boot an unsupported loss family."""
 
 
-#: The loss families that this process imported, by name. ``register_loss_family`` and ``resolve_loss_family``
-#: fill it.
-LOSS_FAMILIES: dict[str, SlimeAlgorithm] = {}
-#: Where a process imports a family from: ``{name: "package.module:SPEC"}``. It holds the built-in families from
-#: the start, so that only the driver and the workers import their modules, and every family that registered as a
-#: class or resolved from a reference. The driver sends a family's reference to the workers.
-LOSS_FAMILY_REFERENCES: dict[str, str] = {
-    "sft": "reef.train.slime_backend.sft:SftAlgorithm",
-    "importance_sampling": "reef.train.slime_backend.importance_sampling:ImportanceSamplingAlgorithm",
-    "slime": "reef.train.slime_backend.native:SlimeNativeAlgorithm",
-}
+#: The built-in families by name, as the references that the driver and the workers import.
+BUILTIN_LOSS_FAMILIES: Mapping[str, str] = MappingProxyType(
+    {
+        "sft": "reef.train.slime_backend.sft:SftAlgorithm",
+        "importance_sampling": "reef.train.slime_backend.importance_sampling:ImportanceSamplingAlgorithm",
+        "slime": "reef.train.slime_backend.native:SlimeNativeAlgorithm",
+    }
+)
 
 
-@overload
-def register_loss_family(family: type[SlimeAlgorithm]) -> type[SlimeAlgorithm]: ...
+def loss_family_reference(loss_family: str, recipe: RecipeObjectives = NO_RECIPE_OBJECTIVES) -> str | None:
+    """The ``package.module:SPEC`` reference that ``loss_family`` names, for a recipe that provides ``recipe``.
 
-
-@overload
-def register_loss_family(family: SlimeAlgorithm) -> SlimeAlgorithm: ...
-
-
-def register_loss_family(family: SlimeAlgorithm | type[SlimeAlgorithm]) -> SlimeAlgorithm | type[SlimeAlgorithm]:
-    """Register a family under its ``loss_family`` name: decorate its zero-argument class, or pass an instance.
-
-    A class at module level also registers its reference, which a worker process imports. An instance is known in
-    this process only. Registering the same instance twice changes nothing. ``TypeError``: the value is no
-    ``SlimeAlgorithm``. ``ValueError``: the family declares no name, or its name holds another family.
+    The order is fixed: a name of ``recipe.loss_families``, then a built-in name, then ``loss_family`` itself when
+    it is a reference. None for another name.
     """
-    if isinstance(family, type):
-        if not issubclass(family, SlimeAlgorithm):
-            raise TypeError(f"a loss family registers a SlimeAlgorithm, got {family.__name__}")
-        spec = family()
-        # Only a class at module level can be imported by its reference.
-        reference = None if "<locals>" in family.__qualname__ else f"{family.__module__}:{family.__qualname__}"
-    elif isinstance(family, SlimeAlgorithm):
-        spec = family
-        reference = None
-    else:
-        raise TypeError(f"a loss family registers a SlimeAlgorithm, got {type(family).__name__}")
-    name = spec.loss_family
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError("a loss family must declare a non-empty loss_family")
-    if LOSS_FAMILIES.get(name) is spec:
-        return family
-    if name in LOSS_FAMILIES or LOSS_FAMILY_REFERENCES.get(name, reference) != reference:
-        raise ValueError(
-            f"loss family {name!r} is already registered; registered families: {', '.join(loss_family_names())}"
-        )
-    LOSS_FAMILIES[name] = spec
-    if reference is not None:
-        LOSS_FAMILY_REFERENCES[name] = reference
-    return family
+    reference = recipe.loss_families.get(loss_family) or BUILTIN_LOSS_FAMILIES.get(loss_family)
+    if reference is None and ":" in loss_family:
+        return loss_family
+    return reference
 
 
-def unregister_loss_family(loss_family: str) -> None:
-    """Remove a loss family and its reference, for extension teardown. ``KeyError``: no family has the name."""
-    spec = LOSS_FAMILIES.pop(loss_family, None)
-    reference = LOSS_FAMILY_REFERENCES.pop(loss_family, None)
-    if spec is None and reference is None:
-        registered = ", ".join(loss_family_names()) or "none"
-        raise KeyError(f"loss family {loss_family!r} is not registered; registered families: {registered}")
+@functools.cache
+def family_of_reference(reference: str) -> SlimeAlgorithm:
+    """The family of the class ``reference``, built once in each process without arguments.
 
-
-def loss_family_names() -> tuple[str, ...]:
-    """The names that ``resolve_loss_family`` resolves in this process, sorted."""
-    return tuple(sorted({*LOSS_FAMILIES, *LOSS_FAMILY_REFERENCES}))
-
-
-def loss_family_reference(loss_family: str) -> str | None:
-    """The ``package.module:SPEC`` reference that another process imports the family from, or None without one."""
-    return LOSS_FAMILY_REFERENCES.get(loss_family)
-
-
-def resolve_loss_family(loss_family: str) -> SlimeAlgorithm:
-    """The family of a registered name or of a dotted ``"package.module:SPEC"`` reference.
-
-    A reference is imported at its first resolution (``reef.core.plugins.import_plugin_class``), and its family
-    registers under its ``loss_family`` name with that reference. ``UnknownLossFamilyError``: the name is unknown,
-    the reference is malformed or does not import, it names no concrete ``SlimeAlgorithm`` class, or its family
-    name holds another family.
+    ``UnknownLossFamilyError``: the reference is malformed or does not import, it names no concrete
+    ``SlimeAlgorithm`` class, or the family declares no name.
     """
-    spec = LOSS_FAMILIES.get(loss_family)
-    if spec is not None:
-        return spec
-    reference = LOSS_FAMILY_REFERENCES.get(loss_family)
-    if reference is None:
-        if ":" not in loss_family:
-            raise UnknownLossFamilyError(
-                f"unsupported Slime loss family: {loss_family!r}; available families: "
-                f"{', '.join(loss_family_names())}. A family registers with register_loss_family() in the module "
-                f"that its objective names, or is named as a dotted 'package.module:SPEC' reference."
-            )
-        reference = loss_family
     try:
         family_class = import_plugin_class(
             reference,
@@ -129,30 +66,41 @@ def resolve_loss_family(loss_family: str) -> SlimeAlgorithm:
         )
     except PluginConfigError as exc:
         raise UnknownLossFamilyError(str(exc)) from exc
-    candidate = family_class()
-    # The import of a decorated class already registered its instance. Use that one.
-    registered = LOSS_FAMILIES.get(candidate.loss_family)
-    if type(registered) is family_class:
-        candidate = registered
-    name = candidate.loss_family
-    if LOSS_FAMILIES.get(name) is not candidate:
-        if name in LOSS_FAMILIES or LOSS_FAMILY_REFERENCES.get(name, reference) != reference:
-            raise UnknownLossFamilyError(
-                f"dotted loss family {reference!r} names family {name!r}, which is already registered to a "
-                f"different spec; pick a family name not among: {', '.join(loss_family_names())}"
-            )
-        LOSS_FAMILIES[name] = candidate
-    LOSS_FAMILY_REFERENCES.setdefault(name, reference)
-    return candidate
+    spec = family_class()
+    if not isinstance(spec.loss_family, str) or not spec.loss_family.strip():
+        raise UnknownLossFamilyError(f"loss family {reference!r} must declare a non-empty loss_family")
+    return spec
+
+
+def resolve_loss_family(loss_family: str, recipe: RecipeObjectives = NO_RECIPE_OBJECTIVES) -> SlimeAlgorithm:
+    """The family that ``loss_family`` names, for a recipe that provides ``recipe``, in the order of
+    ``loss_family_reference``.
+
+    ``UnknownLossFamilyError``: the name is unknown, the reference does not resolve (``family_of_reference``), or a
+    named family's class declares another name.
+    """
+    reference = loss_family_reference(loss_family, recipe)
+    if reference is None:
+        raise UnknownLossFamilyError(
+            f"unsupported Slime loss family {loss_family!r}: "
+            f"{resolution_choices(recipe.loss_families, BUILTIN_LOSS_FAMILIES)}; "
+            "or name a 'package.module:SPEC' class"
+        )
+    spec = family_of_reference(reference)
+    if reference != loss_family and spec.loss_family != loss_family:
+        raise UnknownLossFamilyError(
+            f"loss family {loss_family!r} is the class {reference!r}, whose loss_family is {spec.loss_family!r}"
+        )
+    return spec
 
 
 def resolve_args_loss_family(args: Namespace) -> SlimeAlgorithm:
     """Resolve the loss family a worker's ``args`` names.
 
     The driver stamps the canonical ``loss_family``, and the family's
-    reference on ``loss_family_ref`` when it has one: the driver's
-    registrations do not travel with the Namespace, so a fresh worker process
-    has to import the module itself. The reference wins when present.
+    reference on ``loss_family_ref`` when it has one: the recipe's
+    declaration does not travel with the Namespace, so a fresh worker process
+    imports the family by its reference. The reference wins when present.
     """
     return resolve_loss_family(getattr(args, "loss_family_ref", None) or args.loss_family)
 
