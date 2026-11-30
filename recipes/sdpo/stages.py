@@ -48,6 +48,60 @@ def sibling_request(context: ReportContext) -> tuple[list[Any], list[Any] | None
     return call.messages, call.tools
 
 
+@dataclass(frozen=True)
+class SDPORollout:
+    """One rollout of a sampling step, as a sample's ``extra.reef.sdpo`` holds it.
+
+    Values: ``step``, ``group`` and ``rollout`` are non-negative ints, the coordinates of the rollout's report
+    (``SDPOReport``). ``artifact_id`` is the ID of the artifact that answered, or None when the record names none.
+    ``messages`` is the rollout's request, normalized for a chat template: a non-empty list whose last message is
+    the user's question. ``tools`` is the request's tools, or None. ``response`` is the text of the student's reply.
+    ``feedback`` is the report's ``teacher_context``, empty for none. The constructor refuses other values.
+    Purpose: ``SDPOSamples.make_sample`` writes it into a sample (``as_json``). ``SDPOJobData`` reads it
+    (``of_sample``) to order the rollouts of a step and to compose the request of each teacher.
+    """
+
+    step: int
+    group: int
+    rollout: int
+    artifact_id: str | None
+    messages: list[dict[str, Any]]
+    tools: list[dict[str, Any]] | None
+    response: str
+    feedback: str
+
+    def __post_init__(self) -> None:
+        for coordinate in (self.step, self.group, self.rollout):
+            if isinstance(coordinate, bool) or not isinstance(coordinate, int) or coordinate < 0:
+                raise ValueError("SDPO step, group and rollout must be non-negative ints")
+        if self.artifact_id is not None and not isinstance(self.artifact_id, str):
+            raise ValueError("SDPO artifact_id must be a string or None")
+        if not isinstance(self.messages, list) or not self.messages or self.messages[-1].get("role") != "user":
+            raise ValueError("SDPO's reprompt template needs a request that ends with the user's question")
+        if self.tools is not None and not isinstance(self.tools, list):
+            raise ValueError("SDPO tools must be a list or None")
+        if not isinstance(self.response, str) or not isinstance(self.feedback, str):
+            raise ValueError("SDPO response and feedback must be strings")
+
+    def as_json(self) -> dict[str, Any]:
+        """The JSON object of the rollout, as ``extra.reef.sdpo``: one key for each field."""
+        return {
+            "step": self.step,
+            "group": self.group,
+            "rollout": self.rollout,
+            "artifact_id": self.artifact_id,
+            "messages": self.messages,
+            "tools": self.tools,
+            "response": self.response,
+            "feedback": self.feedback,
+        }
+
+    @classmethod
+    def of_sample(cls, sample: TrajectorySample) -> Self:
+        """The rollout that ``SDPOSamples`` wrote into ``sample``."""
+        return cls(**sample.metadata["sdpo"])
+
+
 class SDPOGrouping(ReportGrouping):
     """One sampling step is one group, and its (group, rollout) coordinates are the slots.
 
@@ -121,10 +175,16 @@ class SDPOSettings(SampleAssemblySettings):
 
 
 class SDPOSamples(ReportSamples):
-    """One rollout as one sample, with its grid coordinates, request, and response for the teacher prompt.
+    """SDPO's record-to-sample stage: one rollout is one sample, and one sampling step is one group.
 
-    One sampling step is one group (``SDPOGrouping``); a terminal report owns its source. The stage owns the grid and
-    the teacher's windows (config: ``SDPOSettings``); ``SDPOJobData`` writes them into each sample's teacher request.
+    Values: the fields of ``ReportSamples``, with an ``SDPOGrouping`` as the grouping. ``groups_per_step``,
+    ``rollouts_per_group``, ``max_teacher_prompt_tokens`` and ``max_teacher_tokens`` are the values of its config
+    (``SDPOSettings``).
+    Purpose: ``SDPORecipe.pipeline_spec`` names it. ``make_sample`` returns the student's call with the report's
+    score, and the rollout in its metadata (``SDPORollout``). It raises ``ValueError`` for a report that is no
+    ``SDPOReport``, for coordinates outside the grid, for a report without a finite score, and for a request that
+    does not end with the user's question. A report that ends owns its inference records. ``SDPOJobData`` reads
+    the grid and the teacher's windows from this stage.
     """
 
     def __init__(self, context: PipelineContext, settings: SDPOSettings) -> None:
@@ -156,22 +216,17 @@ class SDPOSamples(ReportSamples):
         # The score picks the demonstrating rollouts; the teacher's distribution is the target.
         sample = student_sample(self.assembly, context, context.require_score())
         call = student_call(sample)
-        messages, tools = call.messages, call.tools
-        if not messages or messages[-1].get("role") != "user":
-            raise ValueError("SDPO's reprompt template needs a request that ends with the user's question")
-        artifact_id = context.ends[0].artifact_id
-        return sample.with_metadata(
-            sdpo={
-                "step": parsed.step,
-                "group": parsed.group,
-                "rollout": parsed.rollout,
-                "artifact_id": artifact_id,
-                "messages": messages,
-                "tools": tools,
-                "response": call.reply,
-                "feedback": parsed.teacher_context,
-            }
+        rollout = SDPORollout(
+            step=parsed.step,
+            group=parsed.group,
+            rollout=parsed.rollout,
+            artifact_id=context.ends[0].artifact_id,
+            messages=call.messages,
+            tools=call.tools,
+            response=call.reply,
+            feedback=parsed.teacher_context,
         )
+        return sample.with_metadata(sdpo=rollout.as_json())
 
 
 @dataclass(frozen=True)
@@ -197,21 +252,23 @@ class SDPODemonstrationSettings(Sample2JobSettings):
 
 
 class SDPOJobData(Sample2Job):
-    """One complete sampling step, one job's data; the teacher's context comes from the step's other rollouts.
+    """SDPO's sample-to-job stage: one complete sampling step is one job's data.
 
-    A report names its rollout's coordinates in the step's grid
-    (``groups_per_step`` questions by ``rollouts_per_group`` attempts), and
-    the coordinates are its retry slot in ``SDPOGrouping``: the first report at one wins. A step
-    trains only complete, sampled from one policy artifact, with one request
-    per question; anything else is discarded whole and listed in
-    ``status()``. A rollout whose teacher reads no privileged information
-    (no successful sibling, no feedback) keeps the plain request and a sample
-    weight of 0, so an all-unsuccessful step still takes its optimizer step,
-    as the reference does. The teacher's windows come from ``SDPOSamples``; the
-    training component renders each teacher sequence, and one over
-    ``max_teacher_tokens`` does not train. ``max_job_samples`` is the
-    grid, so the trainer refuses a larger ``job_samples``, and one job's data
-    is exactly one grid. Set ``job_samples`` to the grid.
+    Values: the fields of ``Sample2Job``. ``max_job_samples`` is the grid of the ``SDPOSamples`` stage,
+    ``groups_per_step * rollouts_per_group``. ``max_teacher_prompt_tokens`` and ``max_teacher_tokens`` are the
+    teacher's windows of that stage. The other fields are the values of its config (``SDPODemonstrationSettings``).
+    Purpose: ``SDPORecipe.pipeline_spec`` names it. ``make_job_data`` reads the rollout of each sample
+    (``SDPORollout``) and returns the samples in (group, rollout) order. It gives each sample the request of its
+    teacher (``TeacherRequest``) and the training field ``distill_sample_weight``. The request is the rollout's
+    question with the response of the first successful sibling of its group and, when the config says so, the
+    rollout's feedback. A rollout whose teacher reads neither keeps the plain request and the weight 0, so a step
+    with no successful rollout still takes its optimizer step, as the reference does. The training component
+    renders each teacher sequence, and one over ``max_teacher_tokens`` does not train.
+
+    ``SDPOGrouping`` makes a step ready only when it is complete, sampled from one policy artifact, with one
+    request for each question. It discards any other step whole and lists it in ``status()``. The first report at
+    a coordinate keeps it. Set ``job_samples`` to the grid: the trainer refuses a larger value, so one job's data
+    is exactly one grid.
     """
 
     def __init__(
@@ -248,34 +305,37 @@ class SDPOJobData(Sample2Job):
             )
         return cls(context, settings, record2sample)
 
-    def demonstration(self, sample: TrajectorySample, samples: Sequence[TrajectorySample]) -> str | None:
-        """The response of the first successful sibling in rollout order, or None when the question has none."""
-        group = sample.metadata["sdpo"]["group"]
-        for candidate in samples:
-            if candidate.metadata["sdpo"]["group"] != group:
+    def demonstration(
+        self, rollout: SDPORollout, sample: TrajectorySample, entries: Sequence[tuple[SDPORollout, TrajectorySample]]
+    ) -> str | None:
+        """The response of the first successful sibling of ``rollout`` in ``entries``, or None when the question
+        has none. ``entries`` holds each rollout of one sampling step with its sample, in rollout order, and
+        ``sample`` is the sample of ``rollout``."""
+        for sibling, candidate in entries:
+            if sibling.group != rollout.group:
                 continue
             if trajectory_reward(candidate) < self.success_reward_threshold:
                 continue
             if candidate is sample and not self.allow_own_success_as_demonstration:
                 continue
-            response = candidate.metadata["sdpo"]["response"]
+            response = sibling.response
             return THINKING_BLOCK.sub("", response) if self.remove_thinking_from_demonstration else response
         return None
 
     def make_job_data(self, items: tuple[Sample, ...], data_id: str) -> JobData:
         job_data = JobData(data_id, items)
-        samples = sorted(
-            trajectories(job_data), key=lambda s: (s.metadata["sdpo"]["group"], s.metadata["sdpo"]["rollout"])
+        entries = sorted(
+            ((SDPORollout.of_sample(sample), sample) for sample in trajectories(job_data)),
+            key=lambda entry: (entry[0].group, entry[0].rollout),
         )
         result: list[TrajectorySample] = []
         solutions_used = feedback_used = 0
-        for sample in samples:
-            data = sample.metadata["sdpo"]
-            solution = self.demonstration(sample, samples)
-            feedback = data["feedback"] if self.include_environment_feedback and data["feedback"] else None
+        for rollout, sample in entries:
+            solution = self.demonstration(rollout, sample, entries)
+            feedback = rollout.feedback if self.include_environment_feedback and rollout.feedback else None
             if solution is not None and self.environment_feedback_only_without_solution:
                 feedback = None
-            messages = data["messages"]
+            messages = rollout.messages
             active = solution is not None or feedback is not None
             if active:
                 prompt = REPROMPT_TEMPLATE.format(
@@ -286,7 +346,7 @@ class SDPOJobData(Sample2Job):
                     feedback=FEEDBACK_TEMPLATE.format(feedback_raw=feedback) if feedback is not None else "",
                 )
                 messages = [*messages[:-1], {"role": "user", "content": prompt}]
-            teacher = TeacherRequest(messages, data["tools"], self.max_teacher_prompt_tokens, self.max_teacher_tokens)
+            teacher = TeacherRequest(messages, rollout.tools, self.max_teacher_prompt_tokens, self.max_teacher_tokens)
             result.append(
                 sample.with_metadata(teacher=teacher.as_json()).with_training(distill_sample_weight=float(active))
             )
@@ -294,11 +354,11 @@ class SDPOJobData(Sample2Job):
             feedback_used += feedback is not None
         self.experiment_logger.log(
             {
-                "step": samples[0].metadata["sdpo"]["step"],
-                "samples": len(samples),
-                "solution_fraction": solutions_used / len(samples),
-                "feedback_fraction": feedback_used / len(samples),
-                "reprompt_fraction": sum(s.training["distill_sample_weight"] for s in result) / len(samples),
+                "step": entries[0][0].step,
+                "samples": len(entries),
+                "solution_fraction": solutions_used / len(entries),
+                "feedback_fraction": feedback_used / len(entries),
+                "reprompt_fraction": sum(s.training["distill_sample_weight"] for s in result) / len(entries),
             },
             namespace="sdpo",
         )
@@ -312,6 +372,7 @@ __all__ = [
     "SDPODemonstrationSettings",
     "SDPOGrouping",
     "SDPOJobData",
+    "SDPORollout",
     "SDPOSamples",
     "SDPOSettings",
 ]

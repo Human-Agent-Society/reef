@@ -19,7 +19,7 @@ from tests.support.runtime_stubs import STUB_ROOT
 
 from recipes.sdpo import SDPOJobData, SDPORecipe, SDPOReport, SDPOSamples
 from recipes.sdpo.slime import SdpoAlgorithm, SdpoSettings
-from recipes.sdpo.stages import SDPODemonstrationSettings, SDPOSettings
+from recipes.sdpo.stages import SDPODemonstrationSettings, SDPORollout, SDPOSettings
 from reef.api.training import training_recipe_config
 from reef.core import AgentRecord, RequestType
 from reef.core.chat_rendering import rendered_job_data
@@ -167,6 +167,35 @@ def test_a_rollout_reads_its_own_success_only_when_allowed() -> None:
     batch = target.build_job_data(2)
     assert [s.training["distill_sample_weight"] for s in batch.samples] == [1.0, 1.0]
     assert "Answer from s0g0r0" in teacher_prompt(0, batch)
+
+
+@pytest.mark.unit
+def test_each_sample_holds_its_rollout_as_the_job_stage_reads_it() -> None:
+    target = processor()
+    push(target, 1, score=0.0, feedback="The unit is wrong.")
+    push(target, 0, score=1.0)
+    batch = target.build_job_data(2)
+    rollouts = [SDPORollout.of_sample(sample) for sample in batch.samples]
+    # The job stage orders the samples by their coordinates, whatever the order of the reports.
+    assert [(rollout.step, rollout.group, rollout.rollout) for rollout in rollouts] == [(0, 0, 0), (0, 0, 1)]
+    assert rollouts[1].artifact_id == "slime-v3"
+    assert rollouts[1].messages[-1] == QUESTION[-1]
+    assert rollouts[1].response == reply_text("s0g0r1")
+    assert rollouts[1].feedback == "The unit is wrong."
+    # The stored object has one key for each field, so a stored sample reads back to the same rollout.
+    assert [rollout.as_json() for rollout in rollouts] == [sample.metadata["sdpo"] for sample in batch.samples]
+
+
+@pytest.mark.unit
+def test_a_request_that_does_not_end_with_the_user_s_question_is_refused() -> None:
+    call = {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    request = [
+        *QUESTION,
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c1", "content": "100 C"},
+    ]
+    with pytest.raises(ValueError, match="ends with the user's question"):
+        push(processor(), 0, question=request)
 
 
 @pytest.mark.unit
