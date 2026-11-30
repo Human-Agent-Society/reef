@@ -8,9 +8,11 @@ streamed responses retain the provider's format.
 from __future__ import annotations
 
 import email.utils
+import gzip
 import json
 import math
 import time
+import zlib
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -322,7 +324,7 @@ class HttpInferenceHandler(InferenceHandler):
         if response.status >= 400:
             retry_after = response.headers.get("Retry-After")
             try:
-                body = (await response.read()).decode(errors="replace")
+                body = error_text(await response.read(), response.headers.get("Content-Encoding"))
             finally:
                 await close()
             raise self._status_error(response.status, body, retry_after)
@@ -334,6 +336,23 @@ class HttpInferenceHandler(InferenceHandler):
             chunks=response.content.iter_any(),
             close=close,
         )
+
+
+def error_text(body: bytes, content_encoding: str | None) -> str:
+    """The text of a provider's error body that a session read without decompressing it (``post_stream``).
+
+    A ``gzip`` or ``deflate`` body is decompressed first, so the provider's message reaches the caller: a client maps
+    a known message, such as a context that is too long, to its own error. Another encoding, and a body that does not
+    decompress, stay as they are. Undecodable bytes are replaced."""
+    encoding = (content_encoding or "").strip().lower()
+    try:
+        if encoding == "gzip":
+            body = gzip.decompress(body)
+        elif encoding == "deflate":
+            body = zlib.decompress(body)
+    except (OSError, EOFError, zlib.error):
+        pass
+    return body.decode(errors="replace")
 
 
 # -- Proxy runtime ------------------------------------------------------------
