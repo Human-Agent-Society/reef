@@ -26,6 +26,7 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.core.job_data import JobData, JobOutcome
+from reef.storage.data.job_data import job_data_key
 from reef.storage.data.store import DataStore, MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.train.component import JobStatus, SavedCheckpoint, TrainingComponent, TrainingJob, job_id_for
@@ -198,19 +199,23 @@ class JobLoop:
 
     def job_id(self, state: JobLoopState, start: str, data: JobData, parameters: Mapping[str, Any]) -> str:
         """The ID of the job that ``state``'s trainer submits next: a hash of the scenario, the job's ordinal
-        (``state.finished_jobs``), the component, the start, the data's rows and request, and the parameters.
+        (``state.finished_jobs``), the component, the start, the key of the data's rows, its request, and the
+        parameters.
 
         Two jobs of one trainer never share an ID, even with the same data from the same start: their ordinals
         differ, or they run at the same time for two requests. A resubmission after the service restarts names the
         same job, so the component does not run it twice.
+
+        ``job_data_key`` stands for the rows: it is their content hash, so data with equal rows keeps one ID. It
+        reads one row at a time, and the rows themselves never enter the hashed string. A request can name tens of
+        thousands of trajectories, whose content is gigabytes, and this runs in the control process.
         """
-        encoded = data.to_dict()
-        # The data's number is process-local, so the rows name the data.
+        # The data's number is process-local, so the key of its rows names the data.
         identity = {
             "scenario": self.scenario,
             "job": state.finished_jobs,
-            "samples": encoded["samples"],
-            "request": encoded["request"],
+            "samples": job_data_key(data),
+            "request": data.request_to_dict(),
         }
         return job_id_for(self.component.name, start, identity, parameters)
 
