@@ -1176,23 +1176,30 @@ def test_an_agent_that_reads_its_task_from_stdin_has_the_task_in_tokens_of_its_o
 
 
 @pytest.mark.parametrize(
-    ("adapter", "ripgrep", "message"),
+    ("adapter", "install", "message"),
     [
-        ("opencode", "1.18 0", "install 'ripgrep' '1.18 0' must match"),
-        ("hermes", "1.18.0", "install 'ripgrep' is only for the npm kind"),
+        ("opencode", {"packages": ["@vscode/ripgrep"]}, "'packages' must be a list of npm packages as name@version"),
+        ("opencode", {"packages": "tool@1"}, "'packages' must be a list of npm packages as name@version"),
+        ("opencode", {"commands": {"rg": "/usr/bin/rg"}}, "'commands' must map command names to relative paths"),
+        ("opencode", {"commands": {"rg": "lib/../../rg"}}, "'commands' must map command names to relative paths"),
+        ("opencode", {"commands": {"r g": "lib/rg"}}, "'commands' must map command names to relative paths"),
+        ("hermes", {"packages": ["tool@1"]}, "'packages' and 'commands' are only for the npm kind"),
     ],
 )
-def test_an_npm_install_alone_names_a_ripgrep_version(tmp_path, adapter: str, ripgrep: str, message: str) -> None:
+def test_an_npm_install_alone_adds_packages_and_commands(tmp_path, adapter: str, install, message: str) -> None:
     data = descriptor_data(adapter)
-    data["install"] = {**data["install"], "ripgrep": ripgrep}
+    data["install"] = {**data["install"], **install}
     with pytest.raises(DescriptorError, match=message):
         load_descriptor(write_descriptor(tmp_path, data))
 
 
-def test_opencode_alone_of_the_bundled_adapters_bundles_ripgrep() -> None:
+def test_opencodes_install_adds_rg_from_the_static_build_of_the_containers_cpu() -> None:
     # Its skill, glob and grep tools run rg and download it when the PATH has none. claude and codex ship their own.
-    bundled = {name: install.ripgrep for name in BUILTIN_ADAPTERS if (install := get_adapter(name).install)}
-    assert {name: version for name, version in bundled.items() if version} == {"opencode": "1.18.0"}
+    install = get_adapter("opencode").install
+    assert install is not None and install.packages == ("@vscode/ripgrep@1.18.0",)
+    assert install.commands == {
+        "rg": "lib/node_modules/@vscode/ripgrep/node_modules/@vscode/ripgrep-linux-{cpu}/bin/rg"
+    }
 
 
 def test_opencode_alone_of_the_bundled_adapters_reads_its_task_from_stdin() -> None:

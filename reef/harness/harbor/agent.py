@@ -145,9 +145,9 @@ class AdapterAgent(BaseInstalledAgent):
     before the tree, so the tree's file wins on one path. ``bridge_port`` is the loopback port of
     the rollout's capture proxy on this host when the container cannot reach
     it: the agent then bridges the container's ``127.0.0.1:<bridge_port>`` to
-    it while the command runs (:meth:`bridged`). ``ripgrep`` is the version
-    of the ripgrep build that an npm agent's bundle holds as ``rg``, or empty
-    for none (``agent_bundle``).
+    it while the command runs (:meth:`bridged`). ``packages`` and
+    ``commands`` are the npm install's more packages and commands, which an
+    npm agent's bundle holds (``agent_bundle``).
     Purpose: :func:`run_harbor_task` names this class in the agent spec of a
     Harbor trial; Harbor builds it with these keyword arguments.
     """
@@ -176,7 +176,8 @@ class AdapterAgent(BaseInstalledAgent):
         task_skills: str | None = None,
         bridge_port: int | None = None,
         task_on_stdin: bool = False,
-        ripgrep: str = "",
+        packages: Sequence[str] = (),
+        commands: Mapping[str, str] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(logs_dir, version=version, **kwargs)
@@ -194,7 +195,8 @@ class AdapterAgent(BaseInstalledAgent):
         self.binary = binary
         self.argv = tuple(argv)
         self.task_on_stdin = task_on_stdin
-        self.ripgrep = ripgrep
+        self.packages = tuple(packages)
+        self.commands = dict(commands or {})
         self.env = dict(env)
         self.writable_paths = tuple(writable_paths)
         self.sessions = sessions
@@ -259,7 +261,14 @@ class AdapterAgent(BaseInstalledAgent):
                 f"tar -xzf {CONTAINER_NODE_ARCHIVE} -C {CONTAINER_NODE} --strip-components=1"
             )
         bundle = await asyncio.to_thread(
-            agent_bundle, self.package, str(self._version), cpu, libc, agent_cache_directory(), self.ripgrep
+            agent_bundle,
+            self.package,
+            str(self._version),
+            cpu,
+            libc,
+            agent_cache_directory(),
+            self.packages,
+            self.commands,
         )
         await environment.upload_file(bundle, CONTAINER_AGENT_ARCHIVE)
         # Root unpacks under a directory that every user reads; the agent user may have a small home or none.
@@ -623,7 +632,8 @@ def adapter_agent_kwargs(
         "timeout_s": timeout,
         "task_skills": descriptor.task_skills_path,
         "task_on_stdin": descriptor.task_on_stdin,
-        "ripgrep": install.ripgrep,
+        "packages": list(install.packages),
+        "commands": dict(install.commands),
     }
 
 

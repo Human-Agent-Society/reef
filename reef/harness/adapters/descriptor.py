@@ -256,6 +256,11 @@ INSTALL_KINDS = ("npm", "git", "uv")
 _INSTALL_PACKAGE_PATTERN = re.compile(r"^[@A-Za-z0-9._/-]+$")
 _INSTALL_VERSION_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 _INSTALL_REPOSITORY_PATTERN = re.compile(r"^https://[A-Za-z0-9._/-]+$")
+#: One more npm package of an npm install, as ``name@version``.
+_INSTALL_PACKAGE_SPEC_PATTERN = re.compile(r"^@?[A-Za-z0-9._/-]+@[A-Za-z0-9._-]+$")
+#: An npm install's command name, and the path of its file under the npm prefix once ``{cpu}`` is filled in.
+_INSTALL_COMMAND_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
+_INSTALL_COMMAND_PATH_PATTERN = re.compile(r"^[@A-Za-z0-9._-]+(?:/[@A-Za-z0-9._-]+)*$")
 
 
 @dataclass(frozen=True)
@@ -267,10 +272,13 @@ class InstallSpec:
     pinned ``version`` (what ``--version`` must report), and where the
     installed binary lands relative to the install prefix (``binary_path``).
     The ``git`` kind adds the ``repository`` to clone and the ``ref`` to
-    check out. ``ripgrep``, only for the ``npm`` kind, is a version of
-    Microsoft's npm package of static ripgrep builds (``@vscode/ripgrep``) or
-    empty: the agent's npm bundle for a task container then holds that ``rg``
-    on the agent's PATH (``reef.harness.harbor.agent_bundle``).
+    check out. The ``npm`` kind can add ``packages``, more npm packages as
+    ``name@version`` that the agent's npm bundle for a task container holds,
+    such as a tool that the agent runs. ``commands`` maps a command name to
+    a file under the bundle's npm prefix, where ``{cpu}`` is the container's
+    CPU as npm names it: the bundle links the command into its ``bin``, which
+    comes first on the agent's PATH (``reef.harness.harbor.agent_bundle``).
+    A package with ``bin`` entries of its own needs no ``commands``.
     """
 
     kind: str
@@ -279,7 +287,8 @@ class InstallSpec:
     binary_path: str
     repository: str = ""
     ref: str = ""
-    ripgrep: str = ""
+    packages: tuple[str, ...] = ()
+    commands: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -707,11 +716,25 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         ref = require_str(raw, "ref", f"{where} install")
         if not _INSTALL_VERSION_PATTERN.fullmatch(ref):
             raise DescriptorError(f"{where} install 'ref' {ref!r} must match {_INSTALL_VERSION_PATTERN.pattern}")
-    ripgrep = str(raw.get("ripgrep", ""))
-    if ripgrep and kind != "npm":
-        raise DescriptorError(f"{where} install 'ripgrep' is only for the npm kind")
-    if ripgrep and not _INSTALL_VERSION_PATTERN.fullmatch(ripgrep):
-        raise DescriptorError(f"{where} install 'ripgrep' {ripgrep!r} must match {_INSTALL_VERSION_PATTERN.pattern}")
+    packages = raw.get("packages", [])
+    commands = raw.get("commands", {})
+    if (packages or commands) and kind != "npm":
+        raise DescriptorError(f"{where} install 'packages' and 'commands' are only for the npm kind")
+    if not isinstance(packages, list) or not all(
+        isinstance(spec, str) and _INSTALL_PACKAGE_SPEC_PATTERN.fullmatch(spec) for spec in packages
+    ):
+        raise DescriptorError(f"{where} install 'packages' must be a list of npm packages as name@version")
+    if not isinstance(commands, Mapping) or not all(
+        isinstance(name, str)
+        and isinstance(path, str)
+        and _INSTALL_COMMAND_PATTERN.fullmatch(name)
+        and _INSTALL_COMMAND_PATH_PATTERN.fullmatch(path.replace("{cpu}", "x64"))
+        and ".." not in path.split("/")
+        for name, path in commands.items()
+    ):
+        raise DescriptorError(
+            f"{where} install 'commands' must map command names to relative paths under the npm prefix"
+        )
     return InstallSpec(
         kind=kind,
         package=package,
@@ -719,7 +742,8 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         binary_path=require_str(raw, "binary_path", f"{where} install"),
         repository=repository,
         ref=ref,
-        ripgrep=ripgrep,
+        packages=tuple(packages),
+        commands=dict(commands),
     )
 
 

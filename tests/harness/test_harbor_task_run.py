@@ -302,13 +302,13 @@ def test_the_hermes_adapter_installs_its_pinned_checkout_editable_and_runs_its_b
 
 
 @pytest.fixture
-def agent_bundles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
-    """The agent bundles that an agent asked for, as ``(package, version, cpu, libc)``, or with the ripgrep version
-    last when it asked for one. Each one is a stand-in archive, not an npm install."""
-    asked: list[tuple[str, ...]] = []
+def agent_bundles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[object, ...]]:
+    """The agent bundles that an agent asked for, as ``(package, version, cpu, libc)``, with its more packages and
+    commands last when it asked for any. Each one is a stand-in archive, not an npm install."""
+    asked: list[tuple[object, ...]] = []
 
-    def bundle(package: str, version: str, cpu: str, libc: str, cache: Path, ripgrep: str = "") -> Path:
-        asked.append((package, version, cpu, libc, *([ripgrep] if ripgrep else [])))
+    def bundle(package, version, cpu, libc, cache, packages=(), commands=None) -> Path:
+        asked.append((package, version, cpu, libc, *([tuple(packages), commands] if packages or commands else [])))
         (tmp_path / f"agent-{cpu}-{libc}.tar.gz").write_text(f"the {cpu} {libc} bundle")
         return tmp_path / f"agent-{cpu}-{libc}.tar.gz"
 
@@ -317,7 +317,7 @@ def agent_bundles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple
 
 
 def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_and_the_image_node_on_musl(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_bundles: list[tuple[str, ...]]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_bundles: list[tuple[object, ...]]
 ) -> None:
     pi = get_adapter("pi")
     builds: list[str] = []
@@ -368,8 +368,8 @@ def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_a
     assert "reef-node.tar.gz -C" not in install and "npm rebuild --global --prefix=/opt/reef/npm" in install
 
 
-def test_opencodes_bundle_holds_ripgrep_and_pis_does_not(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_bundles: list[tuple[str, ...]]
+def test_opencodes_bundle_adds_its_packages_and_commands_and_pis_adds_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_bundles: list[tuple[object, ...]]
 ) -> None:
     monkeypatch.setattr("reef.harness.harbor.agent.node_archive", lambda name, cache: tmp_path / "node.tar.gz")
     (tmp_path / "node.tar.gz").write_text("node")
@@ -379,7 +379,7 @@ def test_opencodes_bundle_holds_ripgrep_and_pis_does_not(
         asyncio.run(agent.install(RecordingEnvironment()))
     opencode, pi = get_adapter("opencode").install, get_adapter("pi").install
     assert agent_bundles == [
-        (opencode.package, opencode.version, "x64", "glibc", "1.18.0"),
+        (opencode.package, opencode.version, "x64", "glibc", opencode.packages, opencode.commands),
         (pi.package, pi.version, "x64", "glibc"),
     ]
 
@@ -397,6 +397,10 @@ def test_an_agent_bundle_is_one_npm_install_on_the_host_for_the_containers_platf
         prefix = Path(next(argument for argument in command if argument.startswith("--prefix=")).split("=", 1)[1])
         (prefix / "bin").mkdir(parents=True)
         (prefix / "bin" / "agent").write_text("#!/bin/sh\n")
+        if "@acme/tool@2.0.0" in command:
+            cpu = next(argument for argument in command if argument.startswith("--cpu=")).split("=", 1)[1]
+            (prefix / "lib/node_modules/@acme/tool" / cpu).mkdir(parents=True)
+            (prefix / "lib/node_modules/@acme/tool" / cpu / "tool").write_text("tool")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr("reef.harness.harbor.agent_bundle.host_node", lambda cache: node)
@@ -429,15 +433,20 @@ def test_an_agent_bundle_is_one_npm_install_on_the_host_for_the_containers_platf
         "scope-agent@1.2.3-linux-x64-glibc.tar.gz",
     ]
 
-    # With ripgrep, the same install adds the static build of the CPU, and bin/rg, first on the agent's PATH, links
-    # to it: a task container with no network still has rg.
-    with_ripgrep = agent_bundle("@scope/agent", "1.2.3", "arm64", "musl", tmp_path / "cache", "1.18.0")
-    assert with_ripgrep.name == "scope-agent@1.2.3-rg1.18.0-linux-arm64-musl.tar.gz" and len(runs) == 4
-    assert runs[-1][-2:] == ["@scope/agent@1.2.3", "@vscode/ripgrep@1.18.0"]
-    with tarfile.open(with_ripgrep, "r:gz") as tar:
-        link = tar.getmember("npm/bin/rg")
-    build = "lib/node_modules/@vscode/ripgrep/node_modules/@vscode/ripgrep-linux-arm64/bin/rg"
-    assert link.issym() and link.linkname == f"../{build}"
+    # More packages join the same npm install, and bin links each more command to its file for the CPU: the
+    # command is first on the agent's PATH. They make another archive of the same agent.
+    commands = {"tool": "lib/node_modules/@acme/tool/{cpu}/tool"}
+    with_tool = agent_bundle(
+        "@scope/agent", "1.2.3", "arm64", "musl", tmp_path / "cache", ["@acme/tool@2.0.0"], commands
+    )
+    assert with_tool.name.startswith("scope-agent@1.2.3-") and with_tool.name.endswith("-linux-arm64-musl.tar.gz")
+    assert with_tool != bundle and len(runs) == 4 and runs[-1][-2:] == ["@scope/agent@1.2.3", "@acme/tool@2.0.0"]
+    with tarfile.open(with_tool, "r:gz") as tar:
+        link = tar.getmember("npm/bin/tool")
+    assert link.issym() and link.linkname == "../lib/node_modules/@acme/tool/arm64/tool"
+    # A command whose file npm did not install is no bundle.
+    with pytest.raises(AgentBundleError, match="npm installed no lib/missing for the command 'gone'"):
+        agent_bundle("@scope/agent", "1.2.3", "x64", "musl", tmp_path / "cache", (), {"gone": "lib/missing"})
 
 
 def test_the_host_node_is_the_build_of_the_hosts_system_unpacked_once(
