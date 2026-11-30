@@ -5,6 +5,6 @@ and Slime backend, and trains only on the student's recorded samples.
 """
 
 from recipes.opd.recipe import OPDRecipe
-from recipes.opd.stages import OPDSamples, OPDSettings
+from recipes.opd.stages import OPDSamples
 
-__all__ = ["OPDRecipe", "OPDSamples", "OPDSettings"]
+__all__ = ["OPDRecipe", "OPDSamples"]
