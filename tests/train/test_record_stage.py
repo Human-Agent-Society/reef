@@ -983,6 +983,44 @@ def test_a_batching_stage_writes_a_requests_job_data_in_batches_and_holds_one(
 
 
 @pytest.mark.unit
+def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A job that waits for the check of its component releases its data, and the worker polls every two seconds.
+    So the pipeline keeps what it wrote and reads no sample content again while the request names the same ones."""
+    context = PipelineContext("s", training_mode="manual")
+    processor = TrainingPipeline(context, sample2job=BatchedUploadJobData(context, None, None))
+    names = [f"upload-{index}" for index in range(3)]
+    upload(processor.store.store, *names)
+    processor.queue_requests([training_request(*names)])
+    first = processor.build_job_data(None)
+    written = processor.pending_directory
+
+    read, reads = SampleStore.read, []
+
+    def counted_read(store: SampleStore, sample_ids: Any) -> Any:
+        reads.append(len(sample_ids))
+        return read(store, sample_ids)
+
+    monkeypatch.setattr(SampleStore, "read", counted_read)
+    processor.release_job_data(first.data_id)
+    again = processor.build_job_data(None)
+
+    assert reads == [], "the poll reads no sample content again"
+    assert processor.pending_directory == written, "it submits the job with the directory that it wrote"
+    assert (again.data_id, again.written_samples) == (first.data_id, first.written_samples)
+    assert processor.reserved_sample_ids == tuple(names), "its commit consumes the same samples"
+
+    # A sample that changed gives another directory, so the job trains what the request names now.
+    processor.release_job_data(again.data_id)
+    store = processor.store.store
+    store.data.update(store.owner, [names[0]], {"group_id": "g1"})
+    processor.build_job_data(None)
+    assert reads, "a changed sample is read again"
+    assert processor.pending_directory != written, "and its rows give another directory"
+
+
+@pytest.mark.unit
 def test_the_data_of_a_failed_request_holds_no_sample_and_reads_none(monkeypatch: pytest.MonkeyPatch) -> None:
     context = PipelineContext("s", training_mode="manual")
     processor = TrainingPipeline(context, sample2job=UploadJobData(context, None, None))

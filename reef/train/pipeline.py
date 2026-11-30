@@ -74,6 +74,28 @@ from reef.train.types import JobData, Sample, TrajectorySample
 #: session can be megabytes, so a batch of ``MAX_QUERY_LIMIT`` of them is gigabytes.
 REQUEST_BATCH_SAMPLES = 128
 
+
+@dataclass(frozen=True)
+class WrittenRequestJobData:
+    """The job data directory that the pipeline last wrote for a training request.
+
+    Values: ``request_id`` is that request. ``identity`` is ``SampleStore.identity_digest`` of the samples that it
+    names, as they were when the directory was written. ``directory`` is the reference of the directory.
+    ``reserved_sample_ids`` are the samples that its commit consumes, in job order, and ``samples`` describes its
+    rows.
+
+    Purpose: ``TrainingPipeline.write_request_job_data`` makes it and reads it. A later call for the same request
+    whose samples give the same ``identity`` returns these values again, and reads no sample content. It holds no
+    sample, so it does not reserve the job's data and the scenario's other operations run.
+    """
+
+    request_id: str
+    identity: str
+    directory: JobDataRef
+    reserved_sample_ids: tuple[str, ...]
+    samples: WrittenSamples
+
+
 #: The keys of the deployment's ``pipeline`` section, one for each stage.
 PIPELINE_STAGES = ("record2sample", "sample2job")
 
@@ -264,6 +286,9 @@ class TrainingPipeline:
         #: The job data directory that ``write_request_job_data`` wrote for ``pending``, or None when the pending
         #: data holds its samples. The job loop submits the job with it and writes no directory again.
         self.pending_directory: JobDataRef | None = None
+        #: What ``write_request_job_data`` last wrote, so that a poll of a job that waits for its check reads no
+        #: sample again; None before it wrote any, and after the request it names was consumed or discarded.
+        self.written_request: WrittenRequestJobData | None = None
         self.data_number = 0
         #: The scenario's samples as this trainer reads them; in memory for a trainer without a scenario session.
         self.store = memory_samples(context.scenario).for_trainer("") if context.samples is None else context.samples
@@ -404,6 +429,9 @@ class TrainingPipeline:
         self.takes_request.pop(request_id, None)
         self.failed_requests.pop(request_id, None)
         self.consumed_requests.add(request_id)
+        if self.written_request is not None and self.written_request.request_id == request_id:
+            # The request trains no more job, so what was written for it is of no use.
+            self.written_request = None
 
     # ------------------------------------------------------------- records
 
@@ -858,11 +886,23 @@ class TrainingPipeline:
         call holds one batch, and its memory does not grow with the number of samples that the request names. Only
         a stage that ``builds_job_data_in_batches`` takes this path, because it reads each sample on its own.
 
+        The call keeps what it wrote (``written_request``) and writes the directory again only when the request
+        names other samples, or one of them changed. A job that waits for the check of its training component
+        releases its data, and the worker polls every two seconds, so the pipeline would otherwise read every
+        named sample again every two seconds, which is gigabytes for a request of many trajectories.
+
         It raises what ``request_entries`` raises, and names the samples of the batch that failed. The checks of
         one kind and of ``max_job_samples`` count every sample read so far, as they count every sample of the job.
         The store writes no directory when a batch raises.
         """
         data_id = f"{self.scenario}:request:{request.id}"
+        # The digest reads no content, so an unchanged request costs one query for each batch and no sample.
+        identity = self.store.identity_digest(request.samples)
+        written = self.written_request
+        if written is not None and written.request_id == request.id and written.identity == identity:
+            self.reserved_sample_ids = written.reserved_sample_ids
+            self.pending_directory = written.directory
+            return JobData(data_id, (), request=request, written_samples=written.samples)
         reserved: list[str] = []
         kinds: set[SampleKind] = set()
 
@@ -879,8 +919,11 @@ class TrainingPipeline:
         directory = self.store.data.write_job_directory_rows(data_id, rows())
         self.reserved_sample_ids = tuple(reserved)
         self.pending_directory = directory
-        written = WrittenSamples(directory.kind, directory.sample_count)
-        return JobData(data_id, (), request=request, written_samples=written)
+        samples = WrittenSamples(directory.kind, directory.sample_count)
+        self.written_request = WrittenRequestJobData(
+            request.id, identity, directory, self.reserved_sample_ids, samples
+        )
+        return JobData(data_id, (), request=request, written_samples=samples)
 
     def acknowledge(self, data_id: str) -> frozenset[str]:
         """The commit that submits the job data's job consumed it: return the consumed IDs, ``sample:<id>`` for each
