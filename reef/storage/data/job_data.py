@@ -34,12 +34,12 @@ import os
 import shutil
 import tempfile
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from reef.core.job_data import JobData, TaskFiles, TaskSample
+from reef.core.job_data import JobData, Sample, TaskFiles, TaskSample, sample_to_dict
 
 #: The format of the directories that ``write_job_data`` writes.
 JOB_DATA_FORMAT = 2
@@ -52,24 +52,26 @@ JobDataKind = Literal["trajectory", "task"]
 
 def job_data_kind(data: JobData) -> JobDataKind | None:
     """The kind of the samples of ``data``, or None for data without samples; ``ValueError`` for mixed kinds."""
-    kinds = {"task" if isinstance(sample, TaskSample) else "trajectory" for sample in data.samples}
-    if len(kinds) > 1:
-        raise ValueError(f"job data {data.data_id!r} holds both trajectories and tasks")
-    if not kinds:
-        return None
-    return "task" if "task" in kinds else "trajectory"
+    return data.sample_kind
+
+
+def sample_line(sample: Sample) -> dict[str, Any]:
+    """The line of ``samples.jsonl`` for ``sample``. A task's line names its directory in the task file store in
+    place of its local path. ``ValueError`` for a task whose directory the store does not keep."""
+    entry = sample_to_dict(sample)
+    if isinstance(sample, TaskSample):
+        if sample.files is None:
+            raise ValueError(f"the task file store does not keep the task directory {sample.task_path}")
+        entry = {key: value for key, value in entry.items() if key != "task_path"}
+        entry["files"] = {**entry["files"], "name": sample.task_path.name}
+    return entry
 
 
 def sample_lines(data: JobData) -> Iterator[dict[str, Any]]:
-    """The lines of ``samples.jsonl`` for ``data``, in job order. A task's line names its directory in the task file
-    store in place of its local path. ``ValueError`` for a task whose directory the store does not keep."""
-    for entry, sample in zip(data.to_dict()["samples"], data.samples, strict=True):
-        if isinstance(sample, TaskSample):
-            if sample.files is None:
-                raise ValueError(f"the task file store does not keep the task directory {sample.task_path}")
-            entry = {key: value for key, value in entry.items() if key != "task_path"}
-            entry["files"] = {**entry["files"], "name": sample.task_path.name}
-        yield entry
+    """The lines of ``samples.jsonl`` for ``data``, in job order (``sample_line``). It holds one line at a time: a
+    request can name tens of thousands of trajectories, whose content is gigabytes."""
+    for sample in data.samples:
+        yield sample_line(sample)
 
 
 def job_data_key(data: JobData) -> str:
@@ -77,36 +79,86 @@ def job_data_key(data: JobData) -> str:
     their data IDs and requests. A task's digest stands for its files, so the key reads no task file."""
     digest = hashlib.sha256()
     for entry in sample_lines(data):
-        digest.update(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode())
+        digest.update(key_encoding(entry))
     return digest.hexdigest()
 
 
-def write_job_data(data: JobData, directory: Path) -> None:
-    """Write ``data`` as a job data directory at ``directory``, which must not exist.
+def key_encoding(entry: Mapping[str, Any]) -> bytes:
+    """The bytes of the line ``entry`` that a job data key adds to its digest. One definition keeps the key of a
+    directory that ``write_job_data_rows`` writes equal to the ``job_data_key`` of the same samples."""
+    return json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()
+
+
+@dataclass(frozen=True)
+class WrittenJobData:
+    """What one written job data directory holds.
+
+    Values: ``key`` is its ``job_data_key``, 64 hexadecimal characters. ``sample_count`` is its number of samples,
+    a non-negative int. ``kind`` is the kind of those samples, or None when it has none.
+
+    Purpose: ``write_job_data_rows`` returns it, and ``DataStore.write_job_directory`` reads it to make the
+    ``JobDataRef`` of the directory.
+    """
+
+    key: str
+    sample_count: int
+    kind: JobDataKind | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.key, str) or len(self.key) != 64:
+            raise ValueError("WrittenJobData.key must be a SHA-256 digest of 64 characters")
+        if isinstance(self.sample_count, bool) or not isinstance(self.sample_count, int) or self.sample_count < 0:
+            raise ValueError("WrittenJobData.sample_count must be a non-negative int")
+        if self.kind is not None and self.kind not in get_args(JobDataKind):
+            raise ValueError("WrittenJobData.kind must be trajectory, task or None")
+
+
+def write_job_data_rows(rows: Iterable[Sample], directory: Path) -> WrittenJobData:
+    """Write ``rows``, in job order, as a job data directory at ``directory``, which must not exist.
+
+    The function holds one row at a time, so its memory does not grow with the number of rows. It reads ``rows``
+    once, and writes the lines and the key of the directory in that one pass. A caller that selects a job's samples
+    in batches gives an iterator of them and holds one batch (``reef.train.pipeline``).
 
     The function writes a sibling temporary directory and renames it, so a reader never sees part of a directory.
-    ``ValueError`` for data with both kinds of samples, or with a task whose directory the task file store does not
-    keep.
+    ``ValueError`` for rows of both kinds of samples, or for a task whose directory the task file store does not
+    keep. The directory is not written when a row raises.
     """
-    kind = job_data_kind(data)
     directory.parent.mkdir(parents=True, exist_ok=True)
     staged = Path(tempfile.mkdtemp(prefix=f".{directory.name}.", dir=directory.parent))
     try:
+        digest = hashlib.sha256()
+        sample_count = 0
+        kind: JobDataKind | None = None
         # One line at a time: the lines of a job of many trajectories are gigabytes.
         with (staged / SAMPLES_FILE).open("w", encoding="utf-8") as lines:
-            for entry in sample_lines(data):
+            for sample in rows:
+                row_kind: JobDataKind = "task" if isinstance(sample, TaskSample) else "trajectory"
+                if kind is not None and row_kind != kind:
+                    raise ValueError(f"job data at {directory} holds both trajectories and tasks")
+                kind = row_kind
+                entry = sample_line(sample)
+                digest.update(key_encoding(entry))
                 lines.write(json.dumps(entry, allow_nan=False, separators=(",", ":")) + "\n")
+                sample_count += 1
+        written = WrittenJobData(digest.hexdigest(), sample_count, kind)
         header = {
             "format": JOB_DATA_FORMAT,
-            "key": job_data_key(data),
-            "sample_count": len(data.samples),
-            "kind": kind,
+            "key": written.key,
+            "sample_count": written.sample_count,
+            "kind": written.kind,
         }
         (staged / JOB_FILE).write_text(json.dumps(header), encoding="utf-8")
         os.replace(staged, directory)
+        return written
     except BaseException:
         shutil.rmtree(staged, ignore_errors=True)
         raise
+
+
+def write_job_data(data: JobData, directory: Path) -> WrittenJobData:
+    """Write ``data`` as a job data directory at ``directory``, which must not exist (``write_job_data_rows``)."""
+    return write_job_data_rows(data.samples, directory)
 
 
 def job_header(directory: Path) -> Mapping[str, Any]:
@@ -283,9 +335,13 @@ __all__ = [
     "JobDataReader",
     "JobDataRef",
     "LocalJobData",
+    "WrittenJobData",
     "job_data_key",
     "job_data_kind",
     "job_task_files",
+    "key_encoding",
     "read_job_data",
+    "sample_line",
     "write_job_data",
+    "write_job_data_rows",
 ]

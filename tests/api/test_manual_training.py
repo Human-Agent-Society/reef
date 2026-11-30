@@ -1547,16 +1547,21 @@ def test_every_mode_keeps_the_samples_beyond_the_next_job_for_later_jobs(caplog,
             # The client chooses the oldest sample for each request.
             processor.queue_requests([request("do-it", sample_ids_of(processor, "inf-0"))])
         reserved = processor.build_job_data(1)
+        # A stage that builds job data in batches writes the rows and keeps none, so read what the job trains.
+        directory = processor.pending_directory
+        rows = reserved.samples if directory is None else directory.read().samples
         fail(20)
         fail(21)
         # The handed-out job data keeps the oldest sample; the other samples wait for later jobs.
-        assert [source_record_id(sample) for sample in reserved.samples] == ["inf-0"]
+        assert [source_record_id(sample) for sample in rows] == ["inf-0"]
         request_ids = {"do-it"} if mode == "manual" else set()
         assert processor.acknowledge(reserved.data_id) == frozenset({"sample:s.rep-0:0", *request_ids})
         if mode == "manual":
             processor.queue_requests([request("again", sample_ids_of(processor, "inf-1"))])
         following = processor.build_job_data(1)
-        assert [source_record_id(sample) for sample in following.samples] == ["inf-1"]
+        next_directory = processor.pending_directory
+        next_rows = following.samples if next_directory is None else next_directory.read().samples
+        assert [source_record_id(sample) for sample in next_rows] == ["inf-1"]
         assert len(processor.held) == (0 if mode == "manual" else 21)
 
 

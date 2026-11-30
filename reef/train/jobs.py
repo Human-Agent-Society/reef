@@ -26,7 +26,7 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.core.job_data import JobData, JobOutcome
-from reef.storage.data.job_data import job_data_key
+from reef.storage.data.job_data import JobDataRef, job_data_key
 from reef.storage.data.store import DataStore, MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.train.component import JobStatus, SavedCheckpoint, TrainingComponent, TrainingJob, job_id_for
@@ -197,7 +197,14 @@ class JobLoop:
         self.data_store = MemoryDataStore(LocalTaskFileStore()) if data_store is None else data_store
         self.waiting_job: TrainingJob | None = None
 
-    def job_id(self, state: JobLoopState, start: str, data: JobData, parameters: Mapping[str, Any]) -> str:
+    def job_id(
+        self,
+        state: JobLoopState,
+        start: str,
+        data: JobData,
+        parameters: Mapping[str, Any],
+        directory: JobDataRef | None = None,
+    ) -> str:
         """The ID of the job that ``state``'s trainer submits next: a hash of the scenario, the job's ordinal
         (``state.finished_jobs``), the component, the start, the key of the data's rows, its request, and the
         parameters.
@@ -209,12 +216,15 @@ class JobLoop:
         ``job_data_key`` stands for the rows: it is their content hash, so data with equal rows keeps one ID. It
         reads one row at a time, and the rows themselves never enter the hashed string. A request can name tens of
         thousands of trajectories, whose content is gigabytes, and this runs in the control process.
+
+        ``directory`` is the job data directory that the pipeline wrote for ``data``, for data that names written
+        samples and holds none. Its key is the key of those rows, so the ID means the same.
         """
         # The data's number is process-local, so the key of its rows names the data.
         identity = {
             "scenario": self.scenario,
             "job": state.finished_jobs,
-            "samples": job_data_key(data),
+            "samples": job_data_key(data) if directory is None else directory.key,
             "request": data.request_to_dict(),
         }
         return job_id_for(self.component.name, start, identity, parameters)
@@ -236,6 +246,7 @@ class JobLoop:
         start: str | None = None,
         train_from: str | None = None,
         train_from_artifact_id: str | None = None,
+        directory: JobDataRef | None = None,
     ) -> JobCommit:
         """Submit the job that trains ``data`` with ``parameters``; the result records the running job.
 
@@ -243,7 +254,8 @@ class JobLoop:
         of it as ``start``. Any other job gives neither, and continues ``state.start``. The job runs under
         ``job_id``. ``parameters``
         is the mapping that the pipeline's sample-to-job stage gives for
-        ``data``, which encodes as JSON. The loop writes ``data`` as the job's data directory first. The directory
+        ``data``, which encodes as JSON. The loop writes ``data`` as the job's data directory first, or takes
+        ``directory``, the one that the pipeline wrote in batches for data that holds no sample. The directory
         holds no request: the job keeps only its ID (``TrainingJob.request_id``). ``train_from_artifact_id`` is the
         artifact of the training start, for the job listing of a job that continues it, or None. Raise ``ValueError``
         when ``accepts_job`` is false, and when the component refuses the job. Raise ``JobCheckPendingError`` while
@@ -256,14 +268,14 @@ class JobLoop:
             raise ValueError("the trainer runs one such job at a time")
         backend = self.component.name
         start = state.start if start is None else start
-        job_id = self.job_id(state, start, data, parameters)
+        job_id = self.job_id(state, start, data, parameters, directory)
         job = self.waiting_job
         if job is None or job.job_id != job_id:
             job = TrainingJob(
                 job_id,
                 backend,
                 start,
-                self.data_store.write_job_directory(data),
+                self.data_store.write_job_directory(data) if directory is None else directory,
                 parameters,
                 scenario=self.scenario,
                 request_id=None if data.request is None else data.request.id,

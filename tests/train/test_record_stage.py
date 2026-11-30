@@ -20,7 +20,7 @@ from tests.train.test_record_stage_job_data_parity import counting_jobs, inferen
 
 from reef.artifact import SnapshotRef
 from reef.core import AgentRecord, RequestType
-from reef.core.job_data import JobOutcome
+from reef.core.job_data import JobOutcome, WrittenSamples
 from reef.core.tasks import write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.samples import (
@@ -40,11 +40,12 @@ from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.samples.traces import TraceSamples
 from reef.storage.coordination.work_queue import WorkLeaseLostError
+from reef.storage.data.job_data import job_data_key
 from reef.storage.data.store import MAX_QUERY_LIMIT, NewItem
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
 from reef.train import PipelineContext, Trainer
-from reef.train.pipeline import TrainingPipeline
+from reef.train.pipeline import REQUEST_BATCH_SAMPLES, TrainingPipeline
 from reef.train.sample2job import Sample2Job, Sample2JobSettings
 from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
 
@@ -922,17 +923,63 @@ def test_a_request_reads_its_samples_in_batches_and_a_poll_does_not_read_them_ag
 
     monkeypatch.setattr(SampleStore, "read", counted_read)
     request = training_request(*names)
+    whole, rest = divmod(len(names), REQUEST_BATCH_SAMPLES)
+    batches = [REQUEST_BATCH_SAMPLES] * whole + ([rest] if rest else [])
     processor.check_request(request)
-    assert reads == [MAX_QUERY_LIMIT, 1]
+    assert reads == batches
     processor.queue_requests([request])
     assert processor.holds_job_data(None) and processor.holds_job_data(None)
-    assert reads == [MAX_QUERY_LIMIT, 1] * 2, "the pipeline decides once whether it takes a queued request"
-    assert held == [MAX_QUERY_LIMIT, 1] * 2, "a check holds the content of one batch of samples at a time"
+    assert reads == batches * 2, "the pipeline decides once whether it takes a queued request"
+    assert held == batches * 2, "a check holds the content of one batch of samples at a time"
     # A sample that left the scenario does not stop the pipeline from taking the request.
     gone = replace(training_request("gone", names[0]), id="with-gone")
     processor.consume_request(request.id)
     processor.queue_requests([gone])
     assert processor.holds_job_data(None)
+
+
+class BatchedUploadJobData(UploadJobData):
+    """A stage that reads each sample on its own, as the distillation and generated-task stages do."""
+
+    builds_job_data_in_batches = True
+
+
+@pytest.mark.unit
+def test_a_batching_stage_writes_a_requests_job_data_in_batches_and_holds_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Control builds a request's job data, and a request can name gigabytes of trajectories. So a stage that
+    reads each sample on its own writes the rows in batches, and the pipeline holds one batch, not the request."""
+    context = PipelineContext("s", training_mode="manual")
+    processor = TrainingPipeline(context, sample2job=BatchedUploadJobData(context, None, None))
+    names = [f"upload-{index}" for index in range(MAX_QUERY_LIMIT + 1)]
+    upload(processor.store.store, *names)
+    read, held = SampleStore.read, []
+
+    def counted_read(store: SampleStore, sample_ids: Any) -> Any:
+        held.append(len(sample_ids))
+        return read(store, sample_ids)
+
+    monkeypatch.setattr(SampleStore, "read", counted_read)
+    processor.queue_requests([training_request(*names)])
+    data = processor.build_job_data(None)
+
+    # The check of the queued request reads its batches first, then the build reads the samples again.
+    assert max(held) <= REQUEST_BATCH_SAMPLES, "every read holds one small batch of samples at a time"
+    assert sum(held) == 2 * len(names), "the check of the request reads the samples, and the build reads them again"
+    assert data.samples == (), "the rows are written, so the data holds none of them"
+    assert data.written_samples == WrittenSamples("trajectory", len(names))
+    assert (data.sample_count, data.sample_kind) == (len(names), "trajectory")
+    # The job's parameters come from the kind of the written samples, which the data no longer holds.
+    assert processor.sample2job.job_parameters(data) == {"rollout": {}}
+
+    directory = processor.pending_directory
+    assert directory is not None and (directory.sample_count, directory.kind) == (len(names), "trajectory")
+    rows = directory.read().samples
+    assert [row.trajectory for row in rows] == [TRAJECTORY.trajectory] * len(names)
+    # The batches give the key that the same rows give in one piece, so two jobs of equal rows still share one
+    # directory and one job ID.
+    assert directory.key == job_data_key(JobData(data.data_id, rows))
 
 
 @pytest.mark.unit

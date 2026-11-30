@@ -26,5 +26,8 @@ class DistillJobData(Sample2Job):
         settings = Sample2JobSettings.parse(config, plugin_class=cls)
         return cls(context, settings.buffer_size, settings.job_samples)
 
+    # The data of a job is its samples in order, so the data of a job is the data of its batches.
+    builds_job_data_in_batches = True
+
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
         return JobData(data_id, samples)

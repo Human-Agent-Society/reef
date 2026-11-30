@@ -348,6 +348,11 @@ class TrainerSamples:
     def read(self, sample_ids: Sequence[str]) -> tuple[StoredSample, ...]:
         return self.store.read(sample_ids)
 
+    @property
+    def data(self) -> DataStore:
+        """The deployment's data store, which keeps the job data directory of each training job."""
+        return self.store.data
+
     def imported_tasks(self, split: SplitName | None = None) -> tuple[StoredSample, ...]:
         return self.store.imported_tasks(split)
 

@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Self
 
 from reef.core.config import config_option
-from reef.core.job_data import JobData, Sample, SampleKind, TaskSample
+from reef.core.job_data import JobData, Sample
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError, PluginSettings
 from reef.core.records_types import RequestType
 from reef.core.values import deep_merge
@@ -107,6 +107,14 @@ class Sample2Job(ABC, Plugin):
     #: Whether the recipe trains the scenario's imported ``train`` tasks, as it trains uploaded trajectories. Admission refuses an import to the ``train`` split
     #: (``POST /reef/namespaces/{owner}/data/tasks``, ``task-import``) when no trainer of the scenario trains them.
     accepts_imported_tasks: bool = False
+    #: Whether ``make_job_data`` reads each sample on its own, so that the data of one job is the data of its
+    #: batches, in order: ``make_job_data(first + second).samples`` equals
+    #: ``make_job_data(first).samples + make_job_data(second).samples`` for every split of the samples.
+    #: A stage that compares, groups, sorts or counts the samples of a job leaves this False, and the pipeline then
+    #: gives it every sample of the job at once, as before.
+    #: With True, the pipeline builds a request's job data in batches and holds one batch, so its memory does not
+    #: grow with the number of samples that the request names (``TrainingPipeline.build_job_data``).
+    builds_job_data_in_batches: bool = False
 
     def __init__(
         self,
@@ -195,14 +203,9 @@ class Sample2Job(ABC, Plugin):
         kind that the recipe gives no parameters when no request gives any. Data with no sample has no
         parameters: a harness step trains such data, and a harness step takes none.
         """
-        kinds: set[SampleKind] = {
-            "task" if isinstance(sample, TaskSample) else "trajectory" for sample in data.samples
-        }
-        if len(kinds) > 1:
-            raise ValueError(f"job data {data.data_id!r} holds both trajectories and tasks")
-        if not kinds:
+        kind = data.sample_kind
+        if kind is None:
             return {}
-        (kind,) = kinds
         defaults = self.context.job_parameters.get(kind)
         overrides = {} if data.request is None else data.request.parameters
         if defaults is None and not overrides:
