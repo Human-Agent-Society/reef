@@ -1153,6 +1153,21 @@ class EnvironmentCallingLab(ModelCallingLab):
         return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
 
+class PayloadReads:
+    """The ``payload`` flag of each ``items`` read of ``queue`` since the wrap, in ``flags``. Each rollout's payload
+    repeats the evaluation's harness, so a read of all the rollouts with payloads grows with the harness size."""
+
+    def __init__(self, queue: Any) -> None:
+        self.flags: list[bool] = []
+        read = queue.items
+
+        def items(*args: Any, payload: bool = True, **kwargs: Any) -> Any:
+            self.flags.append(payload)
+            return read(*args, payload=payload, **kwargs)
+
+        queue.items = items
+
+
 @pytest.mark.integration
 def test_with_prepared_templates_required_a_failed_template_runs_no_trial_and_a_retry_builds_it_first(
     tmp_path: Path,
@@ -1204,8 +1219,11 @@ def test_with_prepared_templates_required_a_failed_template_runs_no_trial_and_a_
             assert [task for task, _ in lab.trials] == ["sort", "sort"]
             assert all(environment["kwargs"]["builds_templates"] is False for _, environment in lab.trials)
 
-            # A retry builds the template of "add" again; its rollouts wait until that build ends.
+            # A retry builds the template of "add" again; its rollouts wait until that build ends. The retry reads
+            # no payload of all the rollouts or templates.
+            reads = PayloadReads(queue)
             assert (await client.post(f"{route}/retry", headers=AUTH)).status == 202
+            assert reads.flags and not any(reads.flags)
             assert queue.read(EVALUATIONS_QUEUE, add_template.id).state == "queued"
             add_rollouts = [view for view in await rollouts(client, route) if view["task"] == "add"]
             assert [view["state"] for view in add_rollouts] == ["waiting", "waiting"]
@@ -2182,8 +2200,11 @@ def test_a_retry_runs_the_failed_rollouts_and_a_resume_runs_the_cancelled_and_un
             assert len(queue.items(EVALUATIONS_QUEUE, scenario="s")) == 2
             assert (await client.post(f"{route}/retry", headers=AUTH)).status == 409, "no rollout failed"
 
-            # A resume runs the cancelled rollout again and starts the two others, one at a time.
+            # A resume runs the cancelled rollout again and starts the two others, one at a time. It reads no
+            # payload of all the rollouts.
+            reads = PayloadReads(queue)
             assert (await (await client.post(f"{route}/resume", headers=AUTH)).json())["state"] == "running"
+            assert reads.flags and not any(reads.flags)
             for value in (0.0, 1.0, 0.0):
                 item = await taken()
                 assert sum(not other.final for other in queue.items(EVALUATIONS_QUEUE, scenario="s")) == 1

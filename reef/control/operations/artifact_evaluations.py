@@ -1112,8 +1112,8 @@ class EvaluationResults:
                     for stored in evaluations.newest(limit=MAX_STOPPED_EVALUATIONS):
                         if (
                             stored.state in ("queued", "running")
-                            and not self.rollouts(stored.evaluation_id, scenario)
-                            and not self.templates(stored.evaluation_id, scenario)
+                            and not self.rollouts(stored.evaluation_id, scenario, payload=False)
+                            and not self.templates(stored.evaluation_id, scenario, payload=False)
                         ):
                             evaluations.fail(stored.evaluation_id, error=STOPPED_ERROR, finished_at=time.time())
             except Exception:
@@ -1398,9 +1398,13 @@ class ArtifactEvaluations:
                 limit = cast(int | None, changes["max_concurrent_rollouts"])
                 request = replace(request, max_concurrent_rollouts=limit)
             total = len(request.task_names) * request.rollouts_per_task
-            items = self.results.rollouts(evaluation_id, scenario)
+            # Each rollout's payload repeats the harness: the reads of all the items leave the payloads out, as
+            # ``cancel`` and ``settle`` do. Only a rollout that runs again gives its payload, read by its ID.
+            items = self.results.rollouts(evaluation_id, scenario, payload=False)
             # An evaluation on e2b can end before it added a rollout: its template items are then all it has.
-            templates = self.results.templates(evaluation_id, scenario) if request.environment == "e2b" else {}
+            templates = (
+                self.results.templates(evaluation_id, scenario, payload=False) if request.environment == "e2b" else {}
+            )
             ended = stored.state in ("finished", "failed")
             evaluations = current.store.evaluations
             start_store = evaluations if isinstance(evaluations, KeyedEvaluationStore) else None
@@ -1470,6 +1474,23 @@ class ArtifactEvaluations:
                         return stored
                 if not again:
                     raise EvaluationStateConflictError(f"evaluation {evaluation_id!r} has no failed rollout")
+            # Before any change, read by ID the payloads that the run needs: the first rollout's, for the rollouts'
+            # settings, and one rollout's of each task whose template item the queue no longer holds.
+            first_again = self.queue.read(EVALUATIONS_QUEUE, again[0].id) if again else None
+            if again and first_again is None:
+                raise EvaluationStateConflictError(f"evaluation {evaluation_id!r}: Reef no longer keeps its rollouts")
+            requires_templates = first_again is not None and rollout_of(first_again).requires_prepared_templates
+            template_sources: dict[int, WorkItem] = {}
+            for item in again if requires_templates else []:
+                index = item_position(item.id)[1]
+                if index in templates or index in template_sources:
+                    continue
+                source = self.queue.read(EVALUATIONS_QUEUE, item.id)
+                if source is None:
+                    raise EvaluationStateConflictError(
+                        f"evaluation {evaluation_id!r}: Reef no longer keeps its rollouts"
+                    )
+                template_sources[index] = source
             if request.max_concurrent_rollouts != stored.request.max_concurrent_rollouts:
                 # The settles that follow read the new limit from the store.
                 stored = current.store.evaluations.limit_rollouts(evaluation_id, request.max_concurrent_rollouts)
@@ -1489,14 +1510,14 @@ class ArtifactEvaluations:
             # Each template item of these tasks that did not finish goes to the queue again, or back to it when the
             # queue no longer holds it, and the task's rollouts wait until it is final (``settle``).
             unprepared: set[int] = set()
-            if again and rollout_of(again[0]).requires_prepared_templates:
+            if requires_templates:
                 for item in again:
                     index = item_position(item.id)[1]
                     template = templates.get(index)
                     if index in unprepared or (template is not None and template.state == "finished"):
                         continue
                     if template is None:
-                        self.queue.append(template_work(rollout_of(item)))
+                        self.queue.append(template_work(rollout_of(template_sources[index])))
                     else:
                         self.queue.retry(EVALUATIONS_QUEUE, template.id)
                     unprepared.add(index)
