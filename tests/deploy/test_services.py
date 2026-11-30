@@ -6,6 +6,7 @@ import asyncio
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -17,6 +18,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent
 from tests.support.harness_jobs import evolution_config, runtime
 from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.polling import became_true
 from tests.support.runtime_stubs import (
     VERSION_FILE,
     StubFacts,
@@ -37,6 +39,7 @@ from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.artifact.files import DirectoryFiles
 from reef.artifact.sources import ArtifactSources, DirectorySource
 from reef.control.dispatcher import Dispatcher
+from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.data_service import DataJob, DataWorker
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.scenario_files import artifact_directory
@@ -747,10 +750,9 @@ def test_control_and_data_load_a_scenario_without_activating_its_engine(tmp_path
     assert component.inference.activated == []
 
 
-@pytest.mark.unit
-def test_the_data_service_reads_the_artifact_that_control_commits_after_the_data_service_loaded(
-    tmp_path: Path,
-) -> None:
+def _control_and_data(tmp_path: Path) -> tuple[Dispatcher, Dispatcher]:
+    """The control dispatcher and the data dispatcher of one deployment: they share its artifact repository, its
+    scenario storage and its coordination store."""
     component = ImportingComponent(tmp_path / "checkpoints")
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
 
@@ -764,27 +766,110 @@ def test_the_data_service_reads_the_artifact_that_control_commits_after_the_data
             components=components,
         )
 
+    return dispatcher(frozenset({"control"})), dispatcher(frozenset({"data"}))
+
+
+def _import_weights(control: Dispatcher, tmp_path: Path) -> str:
+    """Control's commit of an imported weights artifact to scenario ``math``; the artifact ID."""
     weights = tmp_path / "weights"
     weights.mkdir()
     (weights / "config.json").write_text("{}")
     (weights / "model.safetensors").write_bytes(b"w9")
     directory = tmp_path / "store"
     directory.mkdir()
-    control = dispatcher(frozenset({"control"}))
-    data = dispatcher(frozenset({"data"}))
+    imported = control.import_artifact(
+        "math",
+        DirectorySource(weights, source_version="", link=False),
+        None,
+        source={"uri": weights.as_uri(), "version": ""},
+        directory=directory,
+    )
+    return imported.artifact_id
+
+
+@pytest.mark.unit
+def test_the_data_service_reads_the_artifact_that_control_commits_after_the_data_service_loaded(
+    tmp_path: Path,
+) -> None:
+    control, data = _control_and_data(tmp_path)
     try:
         control.get_or_create_scenario("math")
         before = {row["artifact_id"] for row in _listed(data)}
-        imported = control.import_artifact(
-            "math",
-            DirectorySource(weights, source_version="", link=False),
-            None,
-            source={"uri": weights.as_uri(), "version": ""},
-            directory=directory,
-        )
-        assert imported.artifact_id not in before
-        assert imported.artifact_id in {row["artifact_id"] for row in _listed(data)}
-        assert artifact_directory(data, "math", imported.artifact_id, None).is_dir()
+        artifact_id = _import_weights(control, tmp_path)
+        assert artifact_id not in before
+        assert artifact_id in {row["artifact_id"] for row in _listed(data)}
+        assert artifact_directory(data, "math", artifact_id, None).is_dir()
+    finally:
+        data.close()
+        control.close()
+
+
+@pytest.mark.unit
+def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_evaluation_reads_do_not_wait(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A read that needs the newest commit waits for one load of the new instance; a read that does not wait, such
+    as an evaluation read, gets the loaded instance under the scenario's lock while the load runs."""
+    control, data = _control_and_data(tmp_path)
+    try:
+        control.get_or_create_scenario("math")
+        _listed(data)
+        with data.locked_scenario("math") as loaded:
+            behind = loaded
+        artifact_id = _import_weights(control, tmp_path)
+        factory = data.registry._scenario_factory
+        load_or_create = factory.load_or_create
+        loads: list[str] = []
+        started, release = threading.Event(), threading.Event()
+
+        def held_load(scenario: str, start=None):
+            loads.append(scenario)
+            started.set()
+            assert release.wait(20)
+            return load_or_create(scenario, start)
+
+        monkeypatch.setattr(factory, "load_or_create", held_load)
+        with ThreadPoolExecutor(2) as pool:
+            reads = [pool.submit(data.list_artifacts, "math") for _ in range(2)]
+            assert started.wait(20)
+            assert ArtifactEvaluations(data).summaries_json("math") == []
+            with data.locked_scenario("math", wait_for_newest_commit=False) as current:
+                assert current is behind
+            assert not any(read.done() for read in reads)
+            release.set()
+            for read in reads:
+                assert artifact_id in {row["artifact_id"] for row in read.result(timeout=20)}
+        assert loads == ["math"]
+        with data.locked_scenario("math", wait_for_newest_commit=False) as current:
+            assert current is not behind
+        assert became_true(lambda: behind._closed)
+    finally:
+        data.close()
+        control.close()
+
+
+@pytest.mark.unit
+def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next_read_loads_again(
+    tmp_path: Path, monkeypatch
+) -> None:
+    control, data = _control_and_data(tmp_path)
+    try:
+        control.get_or_create_scenario("math")
+        _listed(data)
+        artifact_id = _import_weights(control, tmp_path)
+        factory = data.registry._scenario_factory
+        load_or_create = factory.load_or_create
+        failures = [OSError("the repository is not reachable")]
+
+        def failing_load(scenario: str, start=None):
+            if failures:
+                raise failures.pop()
+            return load_or_create(scenario, start)
+
+        monkeypatch.setattr(factory, "load_or_create", failing_load)
+        with pytest.raises(OSError, match="not reachable"):
+            data.list_artifacts("math")
+        assert artifact_id in {row["artifact_id"] for row in data.list_artifacts("math")}
     finally:
         data.close()
         control.close()
