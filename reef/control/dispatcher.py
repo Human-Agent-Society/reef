@@ -21,7 +21,7 @@ from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.committer import ComponentArtifact
 from reef.control.scenario.factory import ItemStart
 from reef.control.scenario.live_objects import LiveObjects, RecipeChecks, check_recipe_objects, close_runtimes
-from reef.control.scenario.registry import InstanceState, ScenarioLifecycle, ScenarioRegistry
+from reef.control.scenario.registry import CommitFollower, InstanceState, ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.status import TrainingStatus
 from reef.control.training_errors import TrainingErrors
@@ -289,6 +289,8 @@ class Dispatcher(
             served_models=coordination.served_models,
             training_requests=TrainingRequestQueue(self.queue),
         )
+        #: The loads of newer scenario instances, in a process that does not run control (``locked_scenario``).
+        self.commit_follower = CommitFollower(self.registry)
         self.errors = TrainingErrors()
         self.background_threads = BackgroundThreads()
         # With a training manager, a trainer in ``auto`` mode starts no job by Reef's own rule.
@@ -532,21 +534,13 @@ class Dispatcher(
                 instance.name,
             )
 
-    def follow_commits(self, current: Scenario) -> Scenario:
-        """``current`` as the commit history holds it: ``current`` itself, or a new instance of the scenario when a
-        control process committed past the commit number that ``current`` loaded.
-
-        A process that runs no control, such as the harness service, calls it before it reads what a scenario
-        serves; control's own instance is never behind its history.
-        """
-        history = current.store.history()
-        if not history or history[-1].commit_number <= current.commit_number:
-            return current
-        return self.registry.reload(current.name)
-
     def at_newest_commit(self, current: Scenario) -> Scenario:
-        """``current``, or its new instance in a process where another process runs control (``follow_commits``)."""
-        return current if self.services.runs_control else self.follow_commits(current)
+        """``current`` in a process that runs control. In any other process, the loaded instance of its scenario at
+        its newest commit (``locked_scenario``), which can be a new instance. Call it without the scenario's lock."""
+        if self.services.runs_control:
+            return current
+        with self.locked_scenario(current.name) as newest:
+            return newest
 
     def scenario_reloaded(self, instance: Scenario) -> None:
         """A failure rebuilt ``instance``: ask the samples service again for the records after its progress. Its
@@ -621,8 +615,8 @@ class Dispatcher(
 
     def list_artifacts(self, scenario: str) -> tuple[dict[str, Any], ...]:
         """Each component's artifacts of ``scenario``, newest first, with each component's active one marked."""
-        with self.registry.lock_for(scenario):
-            return self.at_newest_commit(self.registry.require(scenario)).artifacts()
+        with self.locked_scenario(scenario) as current:
+            return current.artifacts()
 
     def read_records(
         self, scenario: str, *, after_sequence: int = 0, limit: int = 50, request_type: RequestType | None = None
@@ -1120,17 +1114,36 @@ class Dispatcher(
             return () if samples is None else samples.listing(after_sequence=after_sequence, limit=limit)
 
     @contextmanager
-    def locked_scenario(self, scenario: str) -> Iterator[Scenario]:
-        """The loaded scenario ``scenario`` at its newest commit, loaded again when it was unloaded, held under its lock.
+    def locked_scenario(self, scenario: str, *, wait_for_newest_commit: bool = True) -> Iterator[Scenario]:
+        """The loaded scenario ``scenario``, loaded again when it was unloaded, held under its lock.
 
-        Raise ``ScenarioNotFoundError`` when the scenario does not exist. The caller must not keep the scenario, or its
-        storage session, after the block: an unload closes the session.
+        A process that runs control holds the newest commit. In any other process, control's commits make the
+        loaded instance fall behind, and the ``CommitFollower`` loads a new one on its own thread. With
+        ``wait_for_newest_commit``, the block waits for that load without the lock and gets the new instance. Without
+        it, the block gets the loaded instance at once: a read that no commit changes, such as an evaluation read,
+        does not wait for a load.
+
+        Raise ``ScenarioNotFoundError`` when the scenario does not exist, and the load's error when the load that the
+        block waits for fails. The caller must not keep the scenario, or its storage session, after the block: an
+        unload or a newer instance closes the session.
         """
-        with self.registry.lock_for(scenario):
+
+        def _loaded() -> Scenario:
             current = self.get_or_create_scenario(scenario, allow_implicit_creation=False)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            yield self.at_newest_commit(current)
+            return current
+
+        with self.registry.lock_for(scenario):
+            current = _loaded()
+            load = None if self.services.runs_control else self.commit_follower.newer(current)
+            if load is None or not wait_for_newest_commit:
+                yield current
+                return
+        # Wait without the lock, so that the reads that do not wait go on meanwhile.
+        load.result()
+        with self.registry.lock_for(scenario):
+            yield _loaded()
 
     def set_evaluation_and_activation(
         self, scenario: str, *, artifact_evaluation: Mapping[str, object] | None, activation: object
@@ -1421,6 +1434,7 @@ class Dispatcher(
         if self.local_workers.closed.is_set():
             return
         local_workers = self.local_workers.begin_close()
+        self.commit_follower.close()
         if self.background_threads.preload_thread is not None:
             self.background_threads.preload_thread.join()
         if self.background_threads.idle_unload_thread is not None:

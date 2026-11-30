@@ -2217,7 +2217,7 @@ class ArtifactEvaluations:
 
     def get(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None:
         """The evaluation ``evaluation_id`` of ``scenario``, or None."""
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.dispatcher.locked_scenario(scenario, wait_for_newest_commit=False) as current:
             return current.store.evaluations.read(evaluation_id)
 
     def status_json(
@@ -2240,7 +2240,7 @@ class ArtifactEvaluations:
         ]
         stored_progress: dict[str, dict[str, JsonValue] | None] = {}
         if unread:
-            with self.dispatcher.locked_scenario(scenario) as current:
+            with self.dispatcher.locked_scenario(scenario, wait_for_newest_commit=False) as current:
                 store = current.store.evaluations
                 stored_progress = store.ended_progress(unread)
         for stored in evaluations:
@@ -2273,7 +2273,7 @@ class ArtifactEvaluations:
         ``ended_progress`` keeps its progress, for at most ``ENDED_PROGRESS_ENTRIES`` evaluations in the order of
         their last use. So a list reads and parses the request and the result of an ended evaluation once.
         """
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.dispatcher.locked_scenario(scenario, wait_for_newest_commit=False) as current:
             store = current.store.evaluations
             ends = store.newest_ends(limit=limit)
             with self.ended_summaries_lock:
@@ -2305,12 +2305,12 @@ class ArtifactEvaluations:
 
     def newest(self, scenario: str, *, limit: int = 50) -> tuple[StoredEvaluation, ...]:
         """At most ``limit`` evaluations of ``scenario``, newest first."""
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.dispatcher.locked_scenario(scenario, wait_for_newest_commit=False) as current:
             return current.store.evaluations.newest(limit=limit)
 
     def newest_for_list(self, scenario: str, *, limit: int = 50) -> tuple[StoredEvaluation, ...]:
         """At most ``limit`` evaluations of ``scenario`` for an HTTP list, newest first."""
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.dispatcher.locked_scenario(scenario, wait_for_newest_commit=False) as current:
             return current.store.evaluations.newest_for_list(limit=limit)
 
 
