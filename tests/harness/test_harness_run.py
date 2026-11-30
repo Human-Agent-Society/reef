@@ -615,6 +615,27 @@ def test_deepseek_reader_reads_nested_sessions_and_tolerates_one_torn_tail(tmp_p
     assert reader_for("deepseek-session-jsonl").format == "deepseek-session-jsonl"
 
 
+def test_deepseek_reads_the_highest_log_generation_per_session(tmp_path: Path) -> None:
+    first = tmp_path / "slug" / "session-01"
+    second = tmp_path / "slug" / "session-02"
+    for file, reply in (
+        (first / "session.v10.jsonl", "current"),
+        (first / "session.v3.jsonl", "old"),
+        (first / "session.jsonl", "original"),
+        (first / "session.v011.jsonl", "noncanonical"),
+        (first / "session.v9007199254740992.jsonl", "outside dsh's version range"),
+        (first / "session.migration.tmp.jsonl", "uncommitted"),
+        (second / "session.jsonl", "other session"),
+    ):
+        message = {"role": "assistant", "content": [{"type": "text", "text": reply}]}
+        write_jsonl(file, [{"type": "assistant/message", "data": {"message": message}}])
+
+    reader = DeepseekSessionReader()
+    expected = ["current", "other session"]
+    assert [event["message"]["content"][0]["text"] for event in reader(tmp_path)] == expected
+    assert [document["steps"][0]["message"] for document in reader.to_atif(tmp_path)] == expected
+
+
 def test_deepseek_reader_lifts_each_events_data_so_the_final_assistant_text_is_found(tmp_path: Path) -> None:
     """dsh wraps every event in {type, seq, time, data}; the scorers read a message at the top, as pi writes it."""
     log = tmp_path / "slug" / "session-01" / "session.jsonl"
