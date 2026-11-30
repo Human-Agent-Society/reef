@@ -49,8 +49,8 @@ from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.dind_compose import DinDComposeOps
 
 from reef.core.errors import InternalError
-from reef.execution.sandbox.agentenv.build import BUILD_OUTPUT_TAIL_CHARS, TRANSIENT_STATUSES, AgentEnvTemplates
-from reef.execution.sandbox.process import SandboxCapacityError
+from reef.execution.sandbox.agentenv.build import BUILD_OUTPUT_TAIL_CHARS, AgentEnvTemplates
+from reef.execution.sandbox.process import SandboxCapacityError, SandboxRequestError
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +86,7 @@ class ImageNotFoundError(ComposeStartError):
 
 
 class TransientStartError(ComposeStartError, SandboxCapacityError):
-    """``aenv compose up`` received a status of ``TRANSIENT_STATUSES`` from the AgentENV API: it has no capacity now."""
+    """AgentENV explicitly declined the Compose start for lack of capacity or due to a rate limit."""
 
 
 def compose_mode(environ: Mapping[str, str]) -> str:
@@ -288,8 +288,8 @@ class ComposeSandbox:
     async def start(self, templates: AgentEnvTemplates) -> str:
         """Start the sandbox on ``templates``' deployment and return its ID, when every service runs. Raise
         ``ImageNotFoundError`` when the deployment has no image under a name of its own repository,
-        ``TransientStartError`` for a temporary API failure (``TRANSIENT_STATUSES``), and ``ComposeStartError`` for
-        any other failure. ``aenv`` deletes the sandbox of a start that fails."""
+        ``SandboxRequestError`` for HTTP 400, ``TransientStartError`` for an explicit capacity refusal,
+        and ``ComposeStartError`` for other failures. ``aenv`` deletes the sandbox of a start that fails."""
         code, output, errors = await run_aenv(
             self.arguments(),
             templates,
@@ -304,7 +304,10 @@ class ComposeSandbox:
         error = ("\n" + errors).rpartition("\nError: ")[2]
         if error.startswith("HTTP ") and IMAGE_NOT_FOUND_TEXT in error:
             raise ImageNotFoundError(message)
-        if any(error.startswith(f"HTTP {status}:") for status in TRANSIENT_STATUSES):
+        if error.startswith("HTTP 400:"):
+            raise SandboxRequestError(message)
+        # The CLI retains the gateway's message and drops its structured error code.
+        if error.startswith("HTTP 429:") or error.strip() == "HTTP 503: no nodes available":
             raise TransientStartError(message)
         raise ComposeStartError(message)
 

@@ -818,6 +818,67 @@ def test_rollouts_on_their_own_loops_share_harbors_image_build_lock(monkeypatch)
     assert errors == [] and most == 1
 
 
+def log_on_own_loops(threads: int, rollouts: int, calls: int) -> tuple[list[object], list[tuple[int, int, int]]]:
+    """Rollouts on loops of their own, ``rollouts`` one after another on each of ``threads`` threads, as
+    ``on_own_loop`` runs them. Each model call queues a success callback on litellm's process worker, as litellm does
+    after each completion. Returns the errors that the loops report and the callbacks that ran."""
+    from litellm.litellm_core_utils import logging_worker
+
+    errors: list[object] = []
+    ran: list[tuple[int, int, int]] = []
+    guard = threading.Lock()
+
+    async def success_callback(call: tuple[int, int, int]) -> None:
+        await asyncio.sleep(0)
+        with guard:
+            ran.append(call)
+
+    async def rollout(thread: int, index: int) -> None:
+        asyncio.get_running_loop().set_exception_handler(
+            lambda _, context: errors.append(context.get("exception") or context["message"])
+        )
+        for call in range(calls):
+            logging_worker.GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
+                success_callback((thread, index, call))
+            )
+            await asyncio.sleep(0.001)
+
+    def run(thread: int) -> None:
+        for index in range(rollouts):
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(rollout(thread, index))
+            finally:
+                # As ``on_own_loop`` does: the tasks that the rollout leaves end with its loop.
+                left = asyncio.all_tasks(loop)
+                for leftover in left:
+                    leftover.cancel()
+                loop.run_until_complete(asyncio.gather(*left, return_exceptions=True))
+                loop.close()
+
+    workers = [threading.Thread(target=run, args=(thread,)) for thread in range(threads)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    return errors, ran
+
+
+def test_rollouts_on_their_own_loops_share_litellms_logging_worker(monkeypatch) -> None:
+    from litellm.litellm_core_utils import logging_worker
+
+    # litellm's one worker of the process moves its queue to the loop of each caller: concurrent loops took it from
+    # each other and logged "is bound to a different event loop", "cannot reuse already awaited coroutine" and "Task
+    # was destroyed but it is pending!". With a worker for each thread, each callback runs once and no loop errs.
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", logging_worker.GLOBAL_LOGGING_WORKER)
+    harbor_rollouts.use_thread_logging_workers()
+    harbor_rollouts.use_thread_logging_workers()
+    assert isinstance(logging_worker.GLOBAL_LOGGING_WORKER, harbor_rollouts.ThreadLoggingWorker)
+    errors, ran = log_on_own_loops(threads=8, rollouts=10, calls=3)
+    assert errors == []
+    assert sorted(ran) == [(thread, index, call) for thread in range(8) for index in range(10) for call in range(3)]
+
+
 def test_a_session_gives_stdout_its_own_write_back_from_wandbs_capture(monkeypatch) -> None:
     import io
     import sys
