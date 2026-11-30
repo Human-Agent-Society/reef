@@ -1137,6 +1137,10 @@ class EvaluationResults:
         return stored
 
 
+class _RetrySelectionConflictError(EvaluationStateConflictError, ValueError):
+    """The queued attempts do not match the retry selection. The retry has made no changes."""
+
+
 class ArtifactEvaluations:
     """Accepts, queues and reads the artifact evaluations of a service's scenarios.
 
@@ -1321,7 +1325,8 @@ class ArtifactEvaluations:
         ``expected_attempts`` optionally maps rollout IDs to their attempt counts when the caller selected them.
         Only those failed attempts run again. Replays leave queued, running, waiting, and later attempts unchanged.
         Each ID must belong to this evaluation. Each count must be a non-negative int and cannot exceed its stored count.
-        The mapping must not be empty. These checks precede every change.
+        The mapping must not be empty. These checks precede every change. Callers can catch a selection mismatch
+        as ``EvaluationStateConflictError`` or ``ValueError``.
 
         ``EvaluationStateConflictError`` for an unbounded retry with no failed rollout. ``run_again`` gives the rest.
         """
@@ -1463,7 +1468,7 @@ class ArtifactEvaluations:
                         or (by_id[key].attempt_count == count and rollout_ended(by_id[key]) and key not in failed_ids)
                         for key, count in expected_attempts.items()
                     ):
-                        raise ValueError("the expected attempts must belong to failed rollouts of this evaluation")
+                        raise _RetrySelectionConflictError("the expected attempts must belong to failed rollouts of this evaluation")
                     again = [item for item in again if expected_attempts.get(item.id) == item.attempt_count]
                     if not again:
                         self.results.settle_changed(scenario, evaluation_id)
