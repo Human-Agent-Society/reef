@@ -50,18 +50,21 @@ def root_owned(member: tarfile.TarInfo) -> tarfile.TarInfo:
     return member
 
 
-def agent_bundle(package: str, version: str, cpu: str, libc: ContainerLibc, cache: Path) -> Path:
+def agent_bundle(package: str, version: str, cpu: str, libc: ContainerLibc, cache: Path, ripgrep: str = "") -> Path:
     """The ``.tar.gz`` archive in ``cache`` of the npm package ``package`` at ``version``, installed for Linux on
-    ``cpu`` (``x64`` or ``arm64``) with ``libc``; built on the first call for these four values.
+    ``cpu`` (``x64`` or ``arm64``) with ``libc``; built on the first call for these five values.
 
     The archive holds the npm global prefix as ``BUNDLE_PREFIX``: the package with its dependencies for that
-    platform, and its commands under ``bin``. No install script ran. ``AgentBundleError`` when npm fails or runs past
+    platform, and its commands under ``bin``. No install script ran. When ``ripgrep`` names a version, the prefix
+    also holds Microsoft's ripgrep build of that version for ``cpu``, and ``bin/rg`` links to it. The build is
+    static: it runs with either ``libc``. ``AgentBundleError`` when npm fails or runs past
     ``INSTALL_TIMEOUT_SECONDS``; no archive is kept then. For ``glibc``, npm also fails when a package needs a Node
     that the pinned release does not satisfy: the host and a glibc container run that release. ``NodeRuntimeError``
     when the host has no Node build.
     """
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", package).strip("-")
-    archive = cache / f"{name}@{version}-linux-{cpu}-{libc}.tar.gz"
+    with_ripgrep = f"-rg{ripgrep}" if ripgrep else ""
+    archive = cache / f"{name}@{version}{with_ripgrep}-linux-{cpu}-{libc}.tar.gz"
     with build_lock:
         if archive.is_file():
             return archive
@@ -87,6 +90,8 @@ def agent_bundle(package: str, version: str, cpu: str, libc: ContainerLibc, cach
                 "--no-fund",
                 f"--cache={cache / 'npm-cache'}",
                 f"{package}@{version}",
+                # Its optional dependency for the container's platform holds the binary.
+                *([f"@vscode/ripgrep@{ripgrep}"] if ripgrep else []),
             ]
             try:
                 subprocess.run(command, check=True, capture_output=True, text=True, timeout=INSTALL_TIMEOUT_SECONDS)
@@ -98,6 +103,10 @@ def agent_bundle(package: str, version: str, cpu: str, libc: ContainerLibc, cach
                 raise AgentBundleError(
                     f"npm did not install {package}@{version} in {INSTALL_TIMEOUT_SECONDS:.0f} s"
                 ) from exc
+            if ripgrep:
+                # The package has no command of its own: link its binary as npm links a package's commands.
+                build = f"lib/node_modules/@vscode/ripgrep/node_modules/@vscode/ripgrep-linux-{cpu}/bin/rg"
+                (prefix / "bin" / "rg").symlink_to(f"../{build}")
             packed = Path(work) / "bundle.tar.gz"
             with tarfile.open(packed, "w:gz", compresslevel=3) as tar:
                 tar.add(prefix, arcname=BUNDLE_PREFIX, filter=root_owned)

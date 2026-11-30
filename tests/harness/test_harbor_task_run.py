@@ -50,13 +50,6 @@ from reef.harness.harbor.node_runtime import (
     node_build_name,
     node_cpu,
 )
-from reef.harness.harbor.ripgrep_runtime import (
-    RIPGREP_BUILDS,
-    RipgrepBuild,
-    RipgrepRuntimeError,
-    ripgrep_archive,
-    ripgrep_build,
-)
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.harbor.uv_runtime import UV_BUILDS, UV_VERSION, UvBuild, UvRuntimeError, uv_archive, uv_build_name
 from reef.harness.runs.model_binding import ModelBinding
@@ -309,13 +302,13 @@ def test_the_hermes_adapter_installs_its_pinned_checkout_editable_and_runs_its_b
 
 
 @pytest.fixture
-def agent_bundles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str, str]]:
-    """The agent bundles that an agent asked for, as ``(package, version, cpu, libc)``. Each one is a stand-in
-    archive, not an npm install."""
-    asked: list[tuple[str, str, str, str]] = []
+def agent_bundles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+    """The agent bundles that an agent asked for, as ``(package, version, cpu, libc)``, or with the ripgrep version
+    last when it asked for one. Each one is a stand-in archive, not an npm install."""
+    asked: list[tuple[str, ...]] = []
 
-    def bundle(package: str, version: str, cpu: str, libc: str, cache: Path) -> Path:
-        asked.append((package, version, cpu, libc))
+    def bundle(package: str, version: str, cpu: str, libc: str, cache: Path, ripgrep: str = "") -> Path:
+        asked.append((package, version, cpu, libc, *([ripgrep] if ripgrep else [])))
         (tmp_path / f"agent-{cpu}-{libc}.tar.gz").write_text(f"the {cpu} {libc} bundle")
         return tmp_path / f"agent-{cpu}-{libc}.tar.gz"
 
@@ -324,7 +317,7 @@ def agent_bundles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple
 
 
 def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_and_the_image_node_on_musl(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_bundles: list[tuple[str, str, str, str]]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_bundles: list[tuple[str, ...]]
 ) -> None:
     pi = get_adapter("pi")
     builds: list[str] = []
@@ -375,6 +368,22 @@ def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_a
     assert "reef-node.tar.gz -C" not in install and "npm rebuild --global --prefix=/opt/reef/npm" in install
 
 
+def test_opencodes_bundle_holds_ripgrep_and_pis_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_bundles: list[tuple[str, ...]]
+) -> None:
+    monkeypatch.setattr("reef.harness.harbor.agent.node_archive", lambda name, cache: tmp_path / "node.tar.gz")
+    (tmp_path / "node.tar.gz").write_text("node")
+    for name in ("opencode", "pi"):
+        adapter = get_adapter(name)
+        agent = AdapterAgent(tmp_path / name, **adapter_agent_kwargs(adapter, adapter.install, tmp_path / "f", 60.0))
+        asyncio.run(agent.install(RecordingEnvironment()))
+    opencode, pi = get_adapter("opencode").install, get_adapter("pi").install
+    assert agent_bundles == [
+        (opencode.package, opencode.version, "x64", "glibc", "1.18.0"),
+        (pi.package, pi.version, "x64", "glibc"),
+    ]
+
+
 def test_an_agent_bundle_is_one_npm_install_on_the_host_for_the_containers_platform(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -419,6 +428,16 @@ def test_an_agent_bundle_is_one_npm_install_on_the_host_for_the_containers_platf
         "scope-agent@1.2.3-linux-arm64-musl.tar.gz",
         "scope-agent@1.2.3-linux-x64-glibc.tar.gz",
     ]
+
+    # With ripgrep, the same install adds the static build of the CPU, and bin/rg, first on the agent's PATH, links
+    # to it: a task container with no network still has rg.
+    with_ripgrep = agent_bundle("@scope/agent", "1.2.3", "arm64", "musl", tmp_path / "cache", "1.18.0")
+    assert with_ripgrep.name == "scope-agent@1.2.3-rg1.18.0-linux-arm64-musl.tar.gz" and len(runs) == 4
+    assert runs[-1][-2:] == ["@scope/agent@1.2.3", "@vscode/ripgrep@1.18.0"]
+    with tarfile.open(with_ripgrep, "r:gz") as tar:
+        link = tar.getmember("npm/bin/rg")
+    build = "lib/node_modules/@vscode/ripgrep/node_modules/@vscode/ripgrep-linux-arm64/bin/rg"
+    assert link.issym() and link.linkname == f"../{build}"
 
 
 def test_the_host_node_is_the_build_of_the_hosts_system_unpacked_once(
@@ -514,81 +533,6 @@ def test_a_node_archive_is_the_checked_download_as_gzip_and_is_downloaded_once(
     monkeypatch.setitem(NODE_BUILDS, "arm64", NodeBuild((tmp_path / "missing.tar.xz").as_uri(), build.sha256))
     with pytest.raises(NodeRuntimeError, match="cannot download"):
         node_archive("arm64", tmp_path / "cache")
-
-
-def test_opencode_gets_reefs_ripgrep_next_to_its_commands_and_pi_does_not(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_bundles: list[tuple[str, str, str, str]]
-) -> None:
-    monkeypatch.setattr("reef.harness.harbor.agent.node_archive", lambda name, cache: tmp_path / "node.tar.gz")
-    (tmp_path / "node.tar.gz").write_text("node")
-    downloads: list[str] = []
-
-    def archive(build: RipgrepBuild, cache: Path) -> Path:
-        downloads.append(build.target)
-        (tmp_path / "rg.tar.gz").write_text(f"the {build.target} ripgrep build")
-        return tmp_path / "rg.tar.gz"
-
-    monkeypatch.setattr("reef.harness.harbor.agent.ripgrep_archive", archive)
-
-    def installed(adapter: str, environment: RecordingEnvironment) -> str:
-        descriptor = get_adapter(adapter)
-        logs = tmp_path / f"{adapter}-{len(downloads)}-{environment.musl}"
-        agent = AdapterAgent(logs, **adapter_agent_kwargs(descriptor, descriptor.install, tmp_path / "files", 60.0))
-        asyncio.run(agent.install(environment))
-        (install,) = (command for command in environment.commands if "npm rebuild" in command)
-        return install
-
-    # A task container may have no network, and opencode's skill, glob and grep tools fail when they cannot
-    # download rg: the container unpacks Reef's rg into the bin directory that comes first on the agent's PATH.
-    glibc = RecordingEnvironment()
-    install = installed("opencode", glibc)
-    assert downloads == ["x86_64-unknown-linux-musl"]
-    assert glibc.uploads["/tmp/reef-ripgrep.tar.gz"] == "the x86_64-unknown-linux-musl ripgrep build"
-    unpack = "tar -xzf /tmp/reef-ripgrep.tar.gz -C /opt/reef/npm/bin --strip-components=1 "
-    assert f"{unpack}ripgrep-15.1.0-x86_64-unknown-linux-musl/rg && /opt/reef/npm/bin/rg --version && " in install
-    assert install.index("tar -xzf /tmp/reef-agent.tar.gz") < install.index(unpack) < install.index(NPM_AGENT_PATH)
-    assert install.endswith("rm -f /tmp/reef-node.tar.gz /tmp/reef-agent.tar.gz /tmp/reef-ripgrep.tar.gz")
-
-    # The x64 build is static and runs on musl. ripgrep publishes no arm64 build for musl: such an image gets none.
-    musl = RecordingEnvironment(musl=True)
-    assert "reef-ripgrep.tar.gz -C" in installed("opencode", musl) and len(downloads) == 2
-    arm_musl = RecordingEnvironment(musl=True, platform="aarch64\n")
-    assert "reef-ripgrep" not in installed("opencode", arm_musl).split("rm -f")[0] and len(downloads) == 2
-    arm = RecordingEnvironment(platform="aarch64\nglibc 2.39\n")
-    assert (
-        "aarch64-unknown-linux-gnu/rg" in installed("opencode", arm) and downloads[-1] == "aarch64-unknown-linux-gnu"
-    )
-
-    # An agent that does not ask for ripgrep gets none.
-    pi = RecordingEnvironment()
-    assert "reef-ripgrep.tar.gz -C" not in installed("pi", pi) and "/tmp/reef-ripgrep.tar.gz" not in pi.uploads
-
-
-def test_a_ripgrep_archive_is_the_checked_download_of_the_pinned_build_and_is_downloaded_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    assert ripgrep_build("x64", "musl") == ripgrep_build("x64", "glibc") == RIPGREP_BUILDS["x64"]
-    assert ripgrep_build("arm64", "glibc") == RIPGREP_BUILDS["arm64"]
-    assert ripgrep_build("arm64", "musl") is None and ripgrep_build("riscv64", "glibc") is None
-
-    published = tmp_path / "ripgrep.tar.gz"
-    published.write_bytes(b"the published archive")
-    build = RipgrepBuild("x86_64-unknown-linux-musl", hashlib.sha256(published.read_bytes()).hexdigest(), musl=True)
-    monkeypatch.setattr(RipgrepBuild, "url", property(lambda self: published.as_uri()))
-    archive = ripgrep_archive(build, tmp_path / "cache")
-    assert archive.read_bytes() == b"the published archive" and archive.name == f"{build.directory}.tar.gz"
-    published.unlink()
-    assert ripgrep_archive(build, tmp_path / "cache") == archive
-
-    # A download with another checksum is refused, and the cache keeps nothing of it.
-    published.write_bytes(b"another archive")
-    other = RipgrepBuild("aarch64-unknown-linux-gnu", build.sha256, musl=False)
-    with pytest.raises(RipgrepRuntimeError, match="does not have the SHA-256"):
-        ripgrep_archive(other, tmp_path / "cache")
-    assert [path.name for path in (tmp_path / "cache").iterdir()] == [archive.name]
-    published.unlink()
-    with pytest.raises(RipgrepRuntimeError, match="cannot download"):
-        ripgrep_archive(other, tmp_path / "cache")
 
 
 def test_a_uv_archive_is_the_checked_download_of_the_pinned_version_and_is_downloaded_once(

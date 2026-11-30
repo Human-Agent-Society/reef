@@ -267,10 +267,10 @@ class InstallSpec:
     pinned ``version`` (what ``--version`` must report), and where the
     installed binary lands relative to the install prefix (``binary_path``).
     The ``git`` kind adds the ``repository`` to clone and the ``ref`` to
-    check out. ``ripgrep``, only for the ``npm`` kind, is whether the agent
-    runs ``rg`` and downloads it when the PATH has none: Reef then puts its
-    own pinned ``rg`` on the agent's PATH in a task container, which can have
-    no network (``reef.harness.harbor.ripgrep_runtime``).
+    check out. ``ripgrep``, only for the ``npm`` kind, is a version of
+    Microsoft's npm package of static ripgrep builds (``@vscode/ripgrep``) or
+    empty: the agent's npm bundle for a task container then holds that ``rg``
+    on the agent's PATH (``reef.harness.harbor.agent_bundle``).
     """
 
     kind: str
@@ -279,11 +279,7 @@ class InstallSpec:
     binary_path: str
     repository: str = ""
     ref: str = ""
-    ripgrep: bool = False
-
-    def __post_init__(self) -> None:
-        if self.ripgrep and self.kind != "npm":
-            raise ValueError(f"only an npm install can ask for ripgrep, not a {self.kind} install")
+    ripgrep: str = ""
 
 
 @dataclass(frozen=True)
@@ -711,11 +707,11 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         ref = require_str(raw, "ref", f"{where} install")
         if not _INSTALL_VERSION_PATTERN.fullmatch(ref):
             raise DescriptorError(f"{where} install 'ref' {ref!r} must match {_INSTALL_VERSION_PATTERN.pattern}")
-    ripgrep = raw.get("ripgrep", False)
-    if not isinstance(ripgrep, bool):
-        raise DescriptorError(f"{where} install 'ripgrep' must be a boolean")
+    ripgrep = str(raw.get("ripgrep", ""))
     if ripgrep and kind != "npm":
         raise DescriptorError(f"{where} install 'ripgrep' is only for the npm kind")
+    if ripgrep and not _INSTALL_VERSION_PATTERN.fullmatch(ripgrep):
+        raise DescriptorError(f"{where} install 'ripgrep' {ripgrep!r} must match {_INSTALL_VERSION_PATTERN.pattern}")
     return InstallSpec(
         kind=kind,
         package=package,
