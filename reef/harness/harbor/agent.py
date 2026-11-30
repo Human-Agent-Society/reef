@@ -56,6 +56,7 @@ from reef.harness.harbor.node_runtime import (
     node_cache_directory,
     node_cpu,
 )
+from reef.harness.harbor.ripgrep_runtime import ripgrep_archive, ripgrep_build, ripgrep_cache_directory
 from reef.harness.harbor.rollouts import COMMAND_FILE, ReefEvalLab, TaskLab, TaskRolloutError
 from reef.harness.harbor.uv_runtime import uv_archive, uv_build_name, uv_cache_directory
 from reef.harness.runs.model_binding import ModelBinding
@@ -92,6 +93,7 @@ MUSL_CHECK = "{ ldd --version 2>&1 || true; } | grep -qi musl || [ -f /etc/alpin
 CONTAINER_NODE = f"{CONTAINER_NPM_ROOT}/node"
 CONTAINER_NODE_ARCHIVE = "/tmp/reef-node.tar.gz"
 CONTAINER_AGENT_ARCHIVE = "/tmp/reef-agent.tar.gz"
+CONTAINER_RIPGREP_ARCHIVE = "/tmp/reef-ripgrep.tar.gz"
 #: The shell command that succeeds when the container's ``python3`` can run the bridge's relay and its client.
 RELAY_PYTHON_CHECK = "python3 -c 'import sys; sys.exit(sys.version_info < (3, 7))'"
 #: The shell command that drops ``SSL_CERT_DIR`` when it names no directory. uv trusts no certificate then, and it
@@ -174,6 +176,7 @@ class AdapterAgent(BaseInstalledAgent):
         task_skills: str | None = None,
         bridge_port: int | None = None,
         task_on_stdin: bool = False,
+        ripgrep: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(logs_dir, version=version, **kwargs)
@@ -191,6 +194,7 @@ class AdapterAgent(BaseInstalledAgent):
         self.binary = binary
         self.argv = tuple(argv)
         self.task_on_stdin = task_on_stdin
+        self.ripgrep = ripgrep
         self.env = dict(env)
         self.writable_paths = tuple(writable_paths)
         self.sessions = sessions
@@ -233,7 +237,8 @@ class AdapterAgent(BaseInstalledAgent):
         container reaches no package registry: a task can break its network. The container unpacks the bundle and
         runs the package's install scripts offline with ``npm rebuild``. A glibc image also gets the Node that Reef
         uploads. The Node builds for musl need libraries that a bare musl image lacks, so a musl image uses the Node
-        of its packages.
+        of its packages. An agent that asks for ripgrep gets ``rg`` next to its commands, when ripgrep publishes a
+        build for the container's platform; without one, the agent finds ``rg`` as it would without Reef.
         """
         root = shlex.quote(CONTAINER_NPM_ROOT)
         if (await environment.exec(command=MUSL_CHECK)).return_code == 0:
@@ -258,14 +263,24 @@ class AdapterAgent(BaseInstalledAgent):
             agent_bundle, self.package, str(self._version), cpu, libc, agent_cache_directory()
         )
         await environment.upload_file(bundle, CONTAINER_AGENT_ARCHIVE)
+        ripgrep = ripgrep_build(cpu, libc) if self.ripgrep else None
+        if ripgrep is None:
+            unpack_ripgrep = ""
+        else:
+            archive = await asyncio.to_thread(ripgrep_archive, ripgrep, ripgrep_cache_directory())
+            await environment.upload_file(archive, CONTAINER_RIPGREP_ARCHIVE)
+            unpack_ripgrep = (
+                f"tar -xzf {CONTAINER_RIPGREP_ARCHIVE} -C {CONTAINER_NPM_PREFIX}/bin --strip-components=1 "
+                f"{ripgrep.directory}/rg && {CONTAINER_NPM_PREFIX}/bin/rg --version && "
+            )
         # Root unpacks under a directory that every user reads; the agent user may have a small home or none.
         await self.exec_as_root(
             environment,
             command=(
                 f"set -euo pipefail; {unpack_node} && tar -xzf {CONTAINER_AGENT_ARCHIVE} -C {root} && "
-                f"{NPM_AGENT_PATH} && node --version && "
+                f"{unpack_ripgrep}{NPM_AGENT_PATH} && node --version && "
                 f"npm rebuild --global --prefix={CONTAINER_NPM_PREFIX} --no-audit --no-fund && "
-                f"rm -f {CONTAINER_NODE_ARCHIVE} {CONTAINER_AGENT_ARCHIVE}"
+                f"rm -f {CONTAINER_NODE_ARCHIVE} {CONTAINER_AGENT_ARCHIVE} {CONTAINER_RIPGREP_ARCHIVE}"
             ),
         )
         await self.exec_as_agent(
@@ -619,6 +634,7 @@ def adapter_agent_kwargs(
         "timeout_s": timeout,
         "task_skills": descriptor.task_skills_path,
         "task_on_stdin": descriptor.task_on_stdin,
+        "ripgrep": install.ripgrep,
     }
 
 

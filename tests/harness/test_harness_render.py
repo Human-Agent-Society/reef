@@ -1175,6 +1175,27 @@ def test_an_agent_that_reads_its_task_from_stdin_has_the_task_in_tokens_of_its_o
         load_descriptor(write_descriptor(tmp_path, data))
 
 
+@pytest.mark.parametrize(
+    ("adapter", "ripgrep", "message"),
+    [
+        ("opencode", "yes", "install 'ripgrep' must be a boolean"),
+        ("hermes", True, "install 'ripgrep' is only for the npm kind"),
+    ],
+)
+def test_an_install_asks_for_ripgrep_with_a_boolean_and_only_for_npm(tmp_path, adapter, ripgrep, message) -> None:
+    data = descriptor_data(adapter)
+    data["install"] = {**data["install"], "ripgrep": ripgrep}
+    with pytest.raises(DescriptorError, match=message):
+        load_descriptor(write_descriptor(tmp_path, data))
+
+
+def test_opencode_alone_of_the_bundled_adapters_asks_for_ripgrep() -> None:
+    # Its skill, glob and grep tools run rg and download it when the PATH has none. claude and codex ship their own.
+    assert [name for name in BUILTIN_ADAPTERS if (install := get_adapter(name).install) and install.ripgrep] == [
+        "opencode"
+    ]
+
+
 def test_opencode_alone_of_the_bundled_adapters_reads_its_task_from_stdin() -> None:
     assert [name for name in BUILTIN_ADAPTERS if get_adapter(name).task_on_stdin] == ["opencode"]
 
