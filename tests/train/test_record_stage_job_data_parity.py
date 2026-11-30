@@ -179,6 +179,12 @@ class StreamRun:
             if result is None:
                 return
             batch = trainer.pending_job_data
+            # A stage that builds job data in batches writes the rows and keeps none, so read them back from the
+            # directory: the goldens describe the rows that the job trains, however the pipeline built them.
+            directory = trainer.pending_job_directory
+            batch_samples = () if batch is None else batch.samples
+            if batch is not None and directory is not None:
+                batch_samples = directory.read().samples
             prepared = trainer.prepare_commit(result)
             trainer.settle_commit(prepared)
             self.consumed |= prepared.consumed_ids
@@ -189,7 +195,7 @@ class StreamRun:
                 {
                     "data_id": batch.data_id,
                     "request": None if batch.request is None else batch.request.id,
-                    "items": [describe_item(item) for item in batch.samples],
+                    "items": [describe_item(item) for item in batch_samples],
                     "consumed": sorted(prepared.consumed_ids),
                 }
             )

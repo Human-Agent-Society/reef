@@ -1288,5 +1288,8 @@ class GeneratedTaskJobData(Sample2Job):
         buffer_size = max(DEFAULT_BUFFER_SIZE, job_samples) if buffer_size is None else buffer_size
         super().__init__(context, buffer_size, job_samples)
 
+    # The data of a job is its samples in order, so the data of a job is the data of its batches.
+    builds_job_data_in_batches = True
+
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
         return JobData(data_id, samples)

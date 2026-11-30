@@ -378,6 +378,11 @@ Each of these parts has a default, and most recipes keep it.
    * - The data of a job
      - A job needs more than its samples as they come, such as the demonstration of a group (SDPO)
      - A ``Sample2Job`` subclass with ``make_job_data(samples, data_id) -> JobData``, in ``pipeline_spec()``
+   * - The data of a job, in batches
+     - ``make_job_data`` reads each sample on its own, and a training request can name more samples than fit in
+       memory. The pipeline then writes the job's rows batch by batch and holds one batch. A stage that compares,
+       groups, sorts or counts the samples of a job keeps the default and gets every sample at once.
+     - ``builds_job_data_in_batches = True`` on the stage
    * - Groups of reports
      - Reports train together, such as the rollouts of one prompt (TTTD)
      - A ``ReportGrouping`` with ``placement`` and ``decide`` (`reports.py <../../reef/samples/reports.py>`__)

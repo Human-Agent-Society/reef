@@ -30,6 +30,7 @@ from reef.observability.operations import OperationMetrics
 from reef.samples.context import PipelineContext
 from reef.samples.service import ProducedSamples, Selection
 from reef.samples.staleness import ServedArtifacts
+from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import used_record, used_records
@@ -437,6 +438,15 @@ class Trainer:
         with self._lock:
             return None if self.pending_commit is None else self.pending_commit.data
 
+    @property
+    def pending_job_directory(self) -> JobDataRef | None:
+        """The job data directory that the pipeline wrote for the reserved data, or None when that data holds its
+        own samples. The job loop submits the job with it and writes no directory again."""
+        data = self.pending_job_data
+        if data is None or data.written_samples is None:
+            return None
+        return self._pipeline.pending_directory
+
     def job_data_ready(self) -> bool:
         """Whether reserved or buildable job data is waiting; a pending job commit holds no job data."""
         with self._lock:
@@ -718,6 +728,7 @@ class Trainer:
                             start=start,
                             train_from=None if start is None or data.request is None else data.request.train_from,
                             train_from_artifact_id=train_from_artifact_id,
+                            directory=self.pending_job_directory,
                         )
                         .result
                     )
