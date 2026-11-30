@@ -495,6 +495,7 @@ def test_a_cold_start_that_fails_after_its_sandbox_exists_deletes_it_and_starts_
 ) -> None:
     e2b = pytest.importorskip("e2b")
     from reef.execution.sandbox.agentenv import images as agentenv_images
+    from reef.execution.sandbox.e2b import trial as reef_trial
 
     image = prepared_image(template_id=None, start="/usr/local/bin/serve", ready="test -f /ready")
     environment = prepared_environment(tmp_path, [image])
@@ -504,7 +505,10 @@ def test_a_cold_start_that_fails_after_its_sandbox_exists_deletes_it_and_starts_
     timeouts = {"start-time-limit": ([120, 70, 20], 50.0), "ready-limit": ([600, 350, 100], 250.0)}
     if failure in timeouts:
         guest.ready_seconds = timeouts[failure][1]
-        monkeypatch.setattr(agentenv_images, "time", SimpleNamespace(monotonic=lambda: guest.clock))
+        # One clock for the trial's create deadline and the image's readiness, whatever the host's uptime.
+        clock = SimpleNamespace(monotonic=lambda: guest.clock)
+        monkeypatch.setattr(reef_trial, "time", clock)
+        monkeypatch.setattr(agentenv_images, "time", clock)
         environment.started_at = guest.clock
         if failure == "ready-limit":
             environment.task_env_config.build_timeout_sec = 3600
