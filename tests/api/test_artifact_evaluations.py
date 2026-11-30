@@ -1656,6 +1656,14 @@ def test_a_retry_after_a_task_replace_uses_the_configured_task_version(tmp_path:
             assert item.attempt_count == 2 and first.is_dir()
             assert (second == first) is pin_task_files
             assert (second_digest == first_digest) is pin_task_files
+            detail = await client.get(f"{route}?task_digests=true", headers=AUTH)
+            assert detail.status == 200
+            saved = (await detail.json())["request"]
+            if pin_task_files:
+                assert saved["task_digests"] == [first_digest]
+            else:
+                assert "task_digests" not in saved
+            assert (await client.get(f"{route}?task_digests=1", headers=AUTH)).status == 400
 
             new = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
             assert new.status == 202, await new.text()
@@ -1722,6 +1730,11 @@ def test_a_deferred_evaluation_task_uses_the_files_from_its_keyed_start(tmp_path
                 assert dispatcher.data_store.purge("s", "sort")
                 first_template = await take(TASK_TEMPLATE_KIND, "add")
                 queue.finish(EVALUATIONS_QUEUE, first_template.id, "w", {})
+            versions = await client.get(f"{route}/{evaluation['evaluation_id']}?task_digests=true", headers=AUTH)
+            assert versions.status == 200
+            saved = (await versions.json())["request"]
+            assert saved["task_names"] == ["add", "sort"]
+            assert saved["task_digests"] == [dispatcher.data_store.read("s", "add").digest, original.digest]
             first = await take(EVALUATION_ROLLOUT_KIND, "add")
             queue.finish(EVALUATIONS_QUEUE, first.id, "w", {"score": 1.0})
 

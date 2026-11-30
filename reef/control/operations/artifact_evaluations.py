@@ -2222,7 +2222,12 @@ class ArtifactEvaluations:
             return current.store.evaluations.read(evaluation_id)
 
     def status_json(
-        self, scenario: str, evaluations: Sequence[StoredEvaluation], *, score_levels: bool = False
+        self,
+        scenario: str,
+        evaluations: Sequence[StoredEvaluation],
+        *,
+        score_levels: bool = False,
+        include_task_digests: bool = False,
     ) -> list[dict[str, object]]:
         """Each of ``evaluations`` as the status routes answer it: ``StoredEvaluation.to_json`` and its
         ``progress`` (``evaluation_progress``), null when the queue holds none of its rollouts. It reads the rollouts
@@ -2262,7 +2267,7 @@ class ArtifactEvaluations:
                     {key: value for key, value in benchmark.items() if key != "score_levels"}
                     for benchmark in benchmarks
                 ]
-            views.append({**stored.to_json(), "progress": progress})
+            views.append({**stored.to_json(include_task_digests=include_task_digests), "progress": progress})
         return views
 
     def summaries_json(self, scenario: str, *, limit: int = 50) -> list[dict[str, object]]:

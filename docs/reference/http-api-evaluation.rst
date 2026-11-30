@@ -118,6 +118,9 @@ Reads one evaluation.
 **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 **Request:** query ``score_levels=true`` adds score counts.
+Query ``task_digests=true`` includes the accepted file digests when the evaluation pinned its tasks.
+Each ``request.task_digests`` entry corresponds to the same position in ``request.task_names``.
+An evaluation without file pins omits the field.
 
 **Response:** 200:
 

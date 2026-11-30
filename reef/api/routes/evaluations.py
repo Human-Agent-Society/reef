@@ -20,6 +20,15 @@ def caller_query(request: web.Request) -> Caller:
     return cast(Caller, caller)
 
 
+def query_flag(request: web.Request, name: str, *, default: bool = False) -> bool:
+    value = request.query.get(name)
+    if value is None:
+        return default
+    if value not in ("true", "false"):
+        raise ValueError(f"{name} is true or false")
+    return value == "true"
+
+
 def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEvaluations) -> None:
     """The reads of stored evaluations and their rollouts."""
 
@@ -29,20 +38,19 @@ def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEval
         stored = await asyncio.to_thread(evaluations.get, scenario, evaluation_id)
         if stored is None:
             raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
-        score_levels = request.query.get("score_levels", "false")
-        if score_levels not in ("true", "false"):
-            raise ValueError("score_levels is true or false")
         [view] = await asyncio.to_thread(
-            evaluations.status_json, scenario, [stored], score_levels=score_levels == "true"
+            evaluations.status_json,
+            scenario,
+            [stored],
+            score_levels=query_flag(request, "score_levels"),
+            include_task_digests=query_flag(request, "task_digests"),
         )
         return web.json_response(view, headers={"Cache-Control": "no-store"})
 
     async def rollouts(request: web.Request) -> web.Response:
         scenario, evaluation_id = request.match_info["scenario"], request.match_info["evaluation_id"]
         # ``calls=false`` leaves out the call totals: such a read reads the queue only. A ValueError answers HTTP 400.
-        calls = request.query.get("calls", "true")
-        if calls not in ("true", "false"):
-            raise ValueError("calls is true or false")
+        calls = query_flag(request, "calls", default=True)
         if "limit" in request.query:
             offset = int(request.query.get("offset", "0"))
             limit = int(request.query["limit"])
@@ -58,13 +66,13 @@ def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEval
                 evaluation_id,
                 offset=offset,
                 limit=limit,
-                calls=calls == "true",
+                calls=calls,
                 state=state,
                 benchmark=request.query.get("benchmark"),
                 lowest_first=sort == "score",
             )
         else:
-            views = await asyncio.to_thread(evaluations.rollouts_json, scenario, evaluation_id, calls=calls == "true")
+            views = await asyncio.to_thread(evaluations.rollouts_json, scenario, evaluation_id, calls=calls)
             page = None if views is None else {"rollouts": views}
         if page is None:
             raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")

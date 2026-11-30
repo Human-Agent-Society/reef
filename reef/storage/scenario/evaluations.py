@@ -134,7 +134,7 @@ class StoredEvaluation:
             return self.result.mean_score
         return self.request.collection.mean_score(self.result.scores)
 
-    def to_json(self) -> dict[str, object]:
+    def to_json(self, *, include_task_digests: bool = False) -> dict[str, object]:
         """The evaluation as an evaluation route answers it: the request, the state, and the result or error.
 
         ``mean_score`` and ``benchmark_scores`` follow the request's collection (``EvaluationCollection``). Without
@@ -144,7 +144,7 @@ class StoredEvaluation:
         return {
             "evaluation_id": self.evaluation_id,
             "state": self.state,
-            "request": self.request.to_json(include_task_digests=False),
+            "request": self.request.to_json(include_task_digests=include_task_digests),
             "created_at": self.created_at,
             "finished_at": self.finished_at,
             "policy_evaluation": None if self.result is None else self.result.to_json(),
