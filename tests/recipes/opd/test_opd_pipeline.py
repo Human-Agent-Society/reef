@@ -5,13 +5,14 @@ from types import SimpleNamespace
 import pytest
 from tests.support.chat_templates import CharTemplate
 
-from recipes.opd import OPDRecipe, OPDSamples, OPDSettings
+from recipes.opd import OPDRecipe, OPDSamples
 from recipes.opd.slime import OpdObjective, OpdSettings
 from reef.core import AgentRecord, RequestType
 from reef.core.chat_rendering import TeacherRequest, rendered_job_data
 from reef.core.reports import TeacherContextReport
 from reef.recipe.loading import build_recipe
 from reef.samples.context import PipelineContext
+from reef.samples.distill import DistillSamplesSettings
 from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import DistillJobData
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
@@ -32,7 +33,7 @@ def opd_pipeline(max_teacher_tokens: int = 0) -> TrainingPipeline:
     context = PipelineContext("math", TeacherContextReport)
     return TrainingPipeline(
         context,
-        record2sample=OPDSamples(context, OPDSettings(max_teacher_tokens=max_teacher_tokens)),
+        record2sample=OPDSamples(context, DistillSamplesSettings(max_teacher_tokens=max_teacher_tokens)),
         sample2job=DistillJobData(context, 1, None),
     )
 
