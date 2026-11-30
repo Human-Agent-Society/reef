@@ -64,9 +64,13 @@ Rules
 
 - Keep ``slime/__init__.py`` free of torch imports; put torch code in ``objective.py``. Import public backend modules, not ``reef_adapters``.
 - Declare the class by its reference, and give it a constructor without arguments: a worker imports it.
-- The family and ``training.options.loss-type`` must agree, or the training service does not start:
+- Reef sets ``training.options.loss-type`` to the family's ``loss_type``:
   ``sft_loss`` for ``sft``; ``policy_loss`` for ``slime`` and ``sao``; ``custom_loss`` for ``importance_sampling``,
-  ``tttd``, ``openclawrl``, ``sdft``, ``sdpo`` and ``opd``.
+  ``tttd``, ``openclawrl``, ``sdft``, ``sdpo`` and ``opd``. A ``loss-type`` that a deployment sets must agree,
+  or the training service does not start.
+- Name the family's own flags ``--<loss_family>-<name>``, and parse them in ``parse_specific_options``.
+  A deployment sets them as ``recipe.objective.<name>``
+  (`Recipe configuration <../reference/configuration-recipe.rst>`__).
 - Only ``slime`` accepts ``--use-rollout-logprobs``.
 - Jobs can switch families. Reef refuses a second distillation family in one run,
   and a family that gives a data column of another family another dtype.

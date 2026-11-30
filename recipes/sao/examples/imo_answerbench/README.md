@@ -180,8 +180,9 @@ same Ray cluster. No manual wiring is needed. Serving records no tokens or
 log-probabilities: the training component renders each rollout with the
 model's chat template, and the actor computes the old-policy log-probabilities
 that SAO needs with the weights of the job's start.
-`training.options` still holds the model and algorithm settings. CLI overrides
-use the same paths, for example `--training.options.lr 0.000002`.
+`training.options` holds the model and Slime settings, and `recipe.objective` the
+SAO options. CLI overrides use the same paths, for example
+`--training.options.lr 0.000002`.
 
 Reef starts and stops the shared Ray runtime automatically; no `ray start`
 or fixed Ray port is needed. `run.sh` defaults the local cluster's GPU pool to

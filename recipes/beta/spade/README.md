@@ -63,7 +63,7 @@ Designer may read, then `validate`.
 
 ## Configuration
 
-The generator's keys, in `pipeline.record2sample.config.generator.config`:
+The generator's keys, in `recipe.samples.generator.config`:
 
 - `generator_url` (required): the generator, `${endpoints.generator}`.
 - `count` (8): the Designer's proposals in each generation.
@@ -75,8 +75,8 @@ The generator's keys, in `pipeline.record2sample.config.generator.config`:
 - `designer_report` (true): report each proposal's regret against the Designer's call.
 - `served_model` (the deployment's): the model that the Designer and the hint plays ask for.
 
-The deployment also sets the rounds (`rounds`, `jobs_per_round`, `description`), the split (`eval_fraction`,
-`split_seed`; keep both fixed for the life of a scenario), the `generator` section (`generator.designer-url` and
+The deployment also sets the rounds (`rounds`, `jobs-per-round`, `description`), the split (`eval-fraction`,
+`split-seed`; keep both fixed for the life of a scenario), the `generator` section (`generator.designer-url` and
 `generator.designer-model` send the Designer to another model), and the rollouts in
 `recipe.config.job_parameters.rollout`. See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst)
 and the [settings reference](../../../docs/reference/configuration-settings.rst#recipe).

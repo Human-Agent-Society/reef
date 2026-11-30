@@ -41,7 +41,7 @@ class TraceJobData(DistillJobData):
 
     Values: as ``DistillJobData``, except that ``job_samples`` defaults to 1,
     so each trace starts a step unless the deployment sets
-    ``pipeline.sample2job.config.job_samples``.
+    ``recipe.jobs.job_samples``.
     In ``manual`` a queued request takes the samples that it names,
     possibly none, so the method reads the request beside them.
 

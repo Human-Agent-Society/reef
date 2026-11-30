@@ -51,6 +51,7 @@ from reef.deploy.deployment_config import (
     reject_null_settings,
     selected_weight_training,
     translate_layout,
+    translate_override_key,
     translate_references,
 )
 from reef.deploy.diagnostics import startup_report
@@ -427,6 +428,7 @@ def resolve_deployment_config(
     """Resolve a public layout and its selected schemas without starting processes or downloading models."""
     resolved_config_path = Path(source).resolve()
     config = translate_layout(config)
+    overrides = {translate_override_key(key): value for key, value in (overrides or {}).items()}
     selected, source_root = _component_selection(config, overrides or {}, resolved_config_path)
     if source_root is not None:
         log_status(f"recipe package resolves from {source_root}")

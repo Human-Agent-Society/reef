@@ -136,7 +136,7 @@ Changes one or more settings.
        the next requests, engine fields to running engines, within seconds.
 
    ``record2sample_config`` : object
-       ``{<component>: {...}}`` over ``pipeline.record2sample.config``. It replaces the stored mapping; ``{}``
+       ``{<component>: {...}}`` over ``recipe.samples``. It replaces the stored mapping; ``{}``
        restores the deployment's. The stages reload and replay the records after the committed progress.
 
    ``served`` : object

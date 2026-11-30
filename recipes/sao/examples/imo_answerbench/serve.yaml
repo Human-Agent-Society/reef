@@ -3,7 +3,7 @@
 # SAO (Single-Rollout Asynchronous Optimization, arXiv:2607.07508) samples one
 # rollout per prompt with no comparison group, and trains on the global batch
 # size of them per optimizer step (the paper: 128). This smoke config sets
-# global_batch_size 1 and job_samples to match, so Reef submits a training job
+# global_batch_size 1 and job-samples to match, so Reef submits a training job
 # as soon as one rollout is scored. That is a different estimator from the
 # paper's, and it is only here so the loop is visible end to end on two GPUs. The value model
 # computes advantages in-backend via skip-observation GAE, so reef ships no
@@ -37,14 +37,14 @@ inference:
   model-path: ~/models/Qwen2.5-1.5B-Instruct
 recipe:
   implementation: recipes.sao.recipe:SAORecipe
-pipeline:
-  record2sample:
-    config:
-      max_artifact_lag: 18
-  sample2job:
-    config:
-      # The fewest samples of one job: one optimizer step of Slime's global batch.
-      job_samples: ${training.config.global_batch_size}
+  samples:
+    max-artifact-lag: 18
+  jobs:
+    # The fewest samples of one job: one optimizer step of Slime's global batch.
+    job-samples: ${training.config.global_batch_size}
+  objective:
+    length-adaptive-lambda: true
+    lambda-alpha: "1.5"
 training:
   backend: slime
   ready-timeout: 900
@@ -97,15 +97,12 @@ training:
     optimizer: "adam"
     lr: "1e-6"
     lr-decay-style: "constant"
-    loss-type: "policy_loss"
     use-critic: true
     eps-clip: "0.3"
     eps-clip-high: "5.0"
     critic-steps-per-actor: "2"
     critic-lr: "5e-6"
     num-critic-only-steps: "10"
-    sao-length-adaptive-lambda: true
-    sao-lambda-alpha: "1.5"
     gamma: "1.0"
     lambd: "1.0"
     entropy-coef: "0.0"

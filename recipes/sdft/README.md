@@ -44,14 +44,14 @@ every ten steps. `SDFT_STEPS=2 ./run.sh --stream smoke` checks the stack.
 
 ## Configuration
 
-- `pipeline.sample2job.config.job-samples`: the samples of one job. Set it to Slime's `global-batch-size`.
+- `recipe.jobs.job-samples`: the samples of one job. Set it to Slime's `global-batch-size`.
   Sample again after the new artifact serves: an older response does not train.
-- `pipeline.record2sample.config.max-teacher-tokens`: set it to the trainer's `seq-length`.
-- `pipeline.record2sample.config.context-template`: the demonstration block of the teacher prompt
+- `recipe.samples.max-teacher-tokens`: set it to the trainer's `seq-length`.
+- `recipe.samples.context-template`: the demonstration block of the teacher prompt
   ([`SDFTSettings`](stages.py)).
-- `training.options`: `loss-type: custom_loss` and the `--sdft-*` flags of the
-  [distillation base](../../reef/train/slime_backend/distill/algorithm.py). The example sets
-  `sdft-teacher-update-rate: 0`, a frozen teacher; its runs with a moving teacher collapsed.
+- `recipe.objective`: the options of the
+  [distillation base](../../reef/train/slime_backend/distill/algorithm.py), each the Slime flag `sdft-<name>`. The
+  example sets `teacher-update-rate: 0`, a frozen teacher; its runs with a moving teacher collapsed.
   The recipe refuses an `optimization` section.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the keys of `DistillSamples`

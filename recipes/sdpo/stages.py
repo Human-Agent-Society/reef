@@ -100,7 +100,7 @@ class SDPOSettings(SampleAssemblySettings):
     Values: ``groups_per_step`` is a positive int; ``rollouts_per_group`` is an int of at least two;
     ``0 < max_teacher_prompt_tokens <= max_teacher_tokens``; the other keys are as in ``SampleAssemblySettings``.
     The constructor refuses other values.
-    Purpose: ``SDPOSamples.from_config`` parses it from ``pipeline.record2sample.config``.
+    Purpose: ``SDPOSamples.from_config`` parses it from ``recipe.samples``.
     """
 
     groups_per_step: int = config_option(32, help="The questions in one sampling grid.")

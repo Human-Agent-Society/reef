@@ -4,7 +4,7 @@
 :class:`~reef.samples.JudgedSamples` that runs :class:`OpenClawRLJudging`
 on a PRM worker. ``observe`` correlates main turns into sessions and hands each
 completed turn over for judgment; ``judge`` is upstream's combine dispatch. The
-deployment configures it in ``pipeline.record2sample.config``
+deployment configures it in ``recipe.samples``
 (:class:`OpenClawRLJudgingSettings`).
 
 No proxy and no judgment on the wire: the method derives every verdict

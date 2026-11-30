@@ -45,13 +45,14 @@ makes one job and one snapshot. The first ten steps train only the critic. The s
 
 ## Configuration
 
-- `pipeline.sample2job.config.job-samples`: the rollouts of one job. Set it to Slime's `global-batch-size`
+- `recipe.jobs.job-samples`: the rollouts of one job. Set it to Slime's `global-batch-size`
   (the paper uses 128, the smoke example 1).
-- `pipeline.record2sample.config.max-artifact-lag`: how many artifacts a rollout may lag behind the served one and
+- `recipe.samples.max-artifact-lag`: how many artifacts a rollout may lag behind the served one and
   still train ([`SAOSettings`](stages.py); 0 by default, 18 in the example).
+- `recipe.objective`: the options of [`slime/__init__.py`](slime/__init__.py), such as `length-adaptive-lambda` and
+  `lambda-alpha`, each the Slime flag `sao-<name>`.
 - `training.options`: the objective's Slime flags: `use-critic`, `eps-clip` and `eps-clip-high` (the DIS mask),
-  `critic-lr`, `critic-steps-per-actor`, `num-critic-only-steps`, and the `--sao-*` flags of
-  [`slime/__init__.py`](slime/__init__.py). The recipe refuses an `optimization` section.
+  `critic-lr`, `critic-steps-per-actor` and `num-critic-only-steps`. The recipe refuses an `optimization` section.
 - `training.options` model flags, such as `padded-vocab-size` and `add-qkv-bias`: match them to the model family.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys.

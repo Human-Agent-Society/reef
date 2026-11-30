@@ -203,7 +203,7 @@ class Trainer:
         if trains and stage.job_samples is None:
             pipeline.close()
             raise PluginConfigError(
-                f"{type(stage).__name__} has no job_samples: set pipeline.sample2job.config.job_samples, "
+                f"{type(stage).__name__} has no job_samples: set recipe.jobs.job-samples, "
                 "the fewest samples one training job trains"
             )
         try:

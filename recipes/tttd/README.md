@@ -49,9 +49,9 @@ executor writes the programs.
 
 ## Configuration
 
-- `pipeline.record2sample.config.groups-per-step` and `rollouts-per-group`: the grid (8 by 64 by default,
+- `recipe.samples.groups-per-step` and `rollouts-per-group`: the grid (8 by 64 by default,
   [`TTTDSettings`](stages.py)). A report must announce the same grid.
-- `pipeline.sample2job.config.job-samples`: set it to groups times rollouts. On Slime, set `global-batch-size` to
+- `recipe.jobs.job-samples`: set it to groups times rollouts. On Slime, set `global-batch-size` to
   the same product; on Tinker, `batch-size` must not exceed it.
 - `training.options`: the LoRA flags (`megatron-lora-rank`, `megatron-lora-alpha`) and `kl-coef` on Slime.
 

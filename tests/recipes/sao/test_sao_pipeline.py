@@ -42,6 +42,7 @@ from reef.core.plugins import PluginConfigError
 from reef.core.reports import ReportValidationError
 from reef.core.trajectories import source_record_id, trajectory_reward
 from reef.deploy.config_utils import interpolate_config_values
+from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
@@ -155,12 +156,12 @@ def test_sao_recipe_reads_reef_side_config() -> None:
 @pytest.mark.parametrize("example", ["imo_answerbench/serve.yaml", "ceobench/serve.yaml"])
 def test_example_pipeline_section_builds_the_sao_stages(example: str) -> None:
     deployment = yaml.safe_load((EXAMPLES / example).read_text(encoding="utf-8"))
-    pipeline_section = interpolate_config_values(deployment, deployment["pipeline"])
+    pipeline_section = interpolate_config_values(deployment, stage_config_in_pipeline(deployment)["pipeline"])
     recipe = load_recipe(SAORecipe, {"pipeline": pipeline_section}, {})
-    # One job is one optimizer step: job_samples names Slime's global batch size.
+    # One job is one optimizer step: job-samples names Slime's global batch size.
     global_batch_size = deployment["training"]["config"]["global_batch_size"]
     assert deployment["training"]["options"]["global-batch-size"] == "${training.config.global_batch_size}"
-    assert deployment["pipeline"]["sample2job"]["config"]["job_samples"] == "${training.config.global_batch_size}"
+    assert deployment["recipe"]["jobs"]["job-samples"] == "${training.config.global_batch_size}"
 
     pipeline = recipe.stages().build(PipelineContext("math"))
     assert pipeline.sample2job.job_samples == global_batch_size
@@ -201,7 +202,7 @@ def test_sao_recipe_refuses_a_bad_stage_config_when_the_pipeline_builds(
 def test_sao_recipe_rejects_backend_objective_config() -> None:
     from reef.recipe.errors import RecipeConfigError
 
-    with pytest.raises(RecipeConfigError, match=r"training\.options"):
+    with pytest.raises(RecipeConfigError, match=r"recipe\.objective"):
         load_recipe(SAORecipe, {"optimization": {"eps_low": 0.8}}, {})
 
 

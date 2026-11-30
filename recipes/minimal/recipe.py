@@ -31,7 +31,7 @@ class RunReport(ReportBase):
 
 @dataclass(frozen=True)
 class PassedRunsSettings(PluginSettings):
-    """The config of ``PassedRuns``, under ``pipeline.record2sample.config``: the lowest score that trains."""
+    """The config of ``PassedRuns``, under ``recipe.samples``: the lowest score that trains."""
 
     min_score: float = config_option(1.0, help="The lowest report score whose run trains; a lower one trains nothing.")
 

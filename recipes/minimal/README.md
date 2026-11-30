@@ -22,8 +22,7 @@ To train on target responses that you write, use [SFT](../../docs/user-guide/rec
 - A Reef checkout with the Tinker extra: `uv pip install -e '.[tinker]' -e ./third_party/reef-client`.
 - A Tinker account with access to `Qwen/Qwen3-8B`, and its key in `TINKER_API_KEY`.
 
-The recipe also trains on Slime. On Slime, set `training.options.loss-type: sft_loss`
-(see [Train model weights](../../docs/user-guide/evolve-your-model.rst)).
+The recipe also trains on Slime (see [Train model weights](../../docs/user-guide/evolve-your-model.rst)).
 
 ## Run the example
 
@@ -42,8 +41,8 @@ After four runs with a score of 1, Reef trains one job. `GET /reef/scenarios/{sc
 
 ## Configuration
 
-- `pipeline.record2sample.config.min-score`: the lowest score of a run that trains (1.0).
-- `pipeline.sample2job.config.job-samples`: the runs of one job (4 in the example).
+- `recipe.samples.min-score`: the lowest score of a run that trains (1.0).
+- `recipe.jobs.job-samples`: the runs of one job (4 in the example).
 - `training.options`: the Tinker options, such as `batch-size` and `learning-rate`
   (see [Train with Tinker](../../docs/user-guide/tinker.rst)).
 

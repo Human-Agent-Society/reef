@@ -13,7 +13,7 @@ class OPDSamples(DistillSamples):
     """OPD's record-to-sample stage: one report, one sample, whose own sequence the teacher scores.
 
     Values: the fields of ``DistillSamples``. Its config is ``DistillSamplesSettings``, under
-    ``pipeline.record2sample.config``.
+    ``recipe.samples``.
     Purpose: ``OPDRecipe.pipeline_spec`` names it. ``make_sample`` returns the student's call as an ATIF trajectory
     with the score 0 and a teacher request that names no messages (``TeacherRequest``). The training component
     then renders the student's sequence with the model's chat template and gives the teacher that same sequence.

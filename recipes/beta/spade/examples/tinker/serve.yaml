@@ -52,28 +52,24 @@ recipe:
               extra_body:
                 chat_template_kwargs:
                   enable_thinking: false
-# The config of the generated-task recipe's two stages. Each config is the stage's own, keyed as the stage reads it.
-pipeline:
   # The rounds: one generation of tasks each, run through the generator. The next round is due after
-  # jobs_per_round jobs trained.
-  record2sample:
-    config:
-      jobs_per_round: 2
-      generator_url: ${endpoints.generator}
-      rounds: 20
-      description: shell tasks with hidden state under /var and /etc
-      # The task generator: SPADE's Designer, count tasks for each round, a hint arm for each task with a hint.
-      generator:
-        module: recipes.beta.spade:SpadeTaskGenerator
-        config:
-          generator_url: ${endpoints.generator}
-          count: 8
-          hint_plays: 2
-          skills: [inspection, repair]
-  # One task job holds up to buffer_size saved tasks; Tinker rolls them out and trains on their task groups.
-  sample2job:
-    config:
-      buffer_size: 2
+  # jobs-per-round jobs trained.
+  samples:
+    jobs-per-round: 2
+    generator-url: ${endpoints.generator}
+    rounds: 20
+    description: shell tasks with hidden state under /var and /etc
+    # The task generator: SPADE's Designer, count tasks for each round, a hint arm for each task with a hint.
+    generator:
+      module: recipes.beta.spade:SpadeTaskGenerator
+      config:
+        generator_url: ${endpoints.generator}
+        count: 8
+        hint_plays: 2
+        skills: [inspection, repair]
+  # One task job holds up to buffer-size saved tasks; Tinker rolls them out and trains on their task groups.
+  jobs:
+    buffer-size: 2
 training:
   backend: tinker
   ready-timeout: 1800

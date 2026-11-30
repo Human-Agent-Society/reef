@@ -85,12 +85,12 @@ their slots to Claude Code's variants, 6 to 20 minutes each.
 **Train from saved tasks.** Run the generations with no trainer, as
 [`test_autoenvscaling_generator.py`](../../../tests/recipes/autoenvscaling/test_autoenvscaling_generator.py) does:
 `GeneratedTaskSamples.run(GenerationJob(...))` for each generation, on the scenario's storage, with the generator
-service of a deployment that trains nothing. Then start the example with `--pipeline.record2sample.config.rounds <n>`;
+service of a deployment that trains nothing. Then start the example with `--recipe.samples.rounds <n>`;
 it trains the saved tasks and generates no more.
 
 ## Configuration
 
-The generator's keys, in `pipeline.record2sample.config.generator.config`; a mode `off` may be a bare YAML `off`:
+The generator's keys, in `recipe.samples.generator.config`; a mode `off` may be a bare YAML `off`:
 
 - `generator_url` (required): `${endpoints.generator}`.
 - `sources_path`, or `seed_tasks_path` (needs `adaptive`): the sessions or the seeds. Keep the seeds fixed for a scenario;
@@ -114,14 +114,14 @@ The generator's keys, in `pipeline.record2sample.config.generator.config`; a mod
   solver's rollouts in `validate`.
 - `adaptive` (false), `variant_share` (0.5): vary tasks outside the band, in at most this share of the slots.
 
-In `pipeline.record2sample.config`:
+In `recipe.samples`:
 
-- Leave `source_records_per_round` at 0.
-- Raise `generation_deadline_seconds` (1800) to cover the Designer and the calibration; the examples set 21600.
-  With the calibration on, raise `validation_concurrency` and `generator.concurrency` together.
-- AutoEnvScaling's training pool: `pool_capacity: 32`, `review_interval: 16`, `review_window: 4`,
-  `review_min_reward_std: 0.1`, and `review_band_low` and `review_band_high` equal to the generator's band.
-- Keep `eval_fraction` and `split_seed` fixed for the life of a scenario.
+- Leave `source-records-per-round` at 0.
+- Raise `generation-deadline-seconds` (1800) to cover the Designer and the calibration; the examples set 21600.
+  With the calibration on, raise `validation-concurrency` and `generator.concurrency` together.
+- AutoEnvScaling's training pool: `pool-capacity: 32`, `review-interval: 16`, `review-window: 4`,
+  `review-min-reward-std: 0.1`, and `review-band-low` and `review-band-high` equal to the generator's band.
+- Keep `eval-fraction` and `split-seed` fixed for the life of a scenario.
 
 The examples' YAML explains their agent settings. With compaction on, set `model_info.max_input_tokens` well under the
 context window. See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst) and the

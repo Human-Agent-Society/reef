@@ -31,7 +31,7 @@ class DistillSamplesSettings(SampleAssemblySettings):
 
     Values: ``max_teacher_tokens`` is a non-negative int, 0 for no limit; the other keys are as in
     ``SampleAssemblySettings``. The constructor refuses other values.
-    Purpose: ``DistillSamples.from_config`` parses it from ``pipeline.record2sample.config``.
+    Purpose: ``DistillSamples.from_config`` parses it from ``recipe.samples``.
     """
 
     max_teacher_tokens: int = config_option(

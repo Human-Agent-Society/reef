@@ -1,15 +1,54 @@
 Recipe configuration
 ====================
 
-Put recipe fields under ``recipe.config``. Unknown fields fail validation.
+The ``recipe`` section selects the recipe with ``implementation`` (see below) and holds every setting of the recipe.
+Unknown fields fail validation.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Key
+     - What it holds
+     - Where the recipe declares the keys
+   * - ``config``
+     - The recipe's fields, such as ``training-mode``.
+     - The recipe class's ``config_field`` fields.
+   * - ``samples``
+     - The settings of the recipe's sample stage, such as ``min-score`` of the minimal recipe.
+     - The stage's settings class (``Record2Sample.from_config``).
+   * - ``jobs``
+     - The settings of the job-data stage. ``job-samples`` is the job size.
+     - The ``Sample2Job`` class's settings.
+   * - ``objective``
+     - The options of the recipe's objective. Slime only.
+     - The loss family's options.
+
+.. code:: yaml
+
+   recipe:
+     implementation: recipes.sdft.recipe:SDFTRecipe
+     samples:
+       max-teacher-tokens: 8192
+     jobs:
+       job-samples: 4
+     objective:
+       divergence: forward
+
+On Slime, each ``objective`` option ``name`` is the flag ``--<loss family>-<name>`` of the objective's
+`loss family <../developer-guide/loss-families.rst>`__, here ``--sdft-divergence``.
+Reef also sets ``training.options.loss-type`` to the loss family's. Set a flag in one section only: a flag in both
+fails the deployment. The Tinker and Spindle backends take no ``objective`` options.
+
+A command line override uses the same names, such as ``--recipe.jobs.job-samples 8``.
+
 Choose a ``recipe.implementation``:
 
 - ``recipe`` (default) records requests and reports without training.
 - A class such as ``my_pkg.method:MyRecipe`` loads from an installed package or a parent of the config directory. Existing ``PYTHONPATH`` entries take priority.
 - A bare name loads a preset from ``$REEF_RECIPE_CONFIG_DIR/<name>.yaml``. Presets contain literal deployment YAML. They can select the default recipe or a class that does not train weights.
 
-Only dotted classes accept top-level ``pipeline`` and ``activation`` sections.
-The Reef server validates these sections and ``recipe.config.training-mode`` at startup. ``--print-config`` skips this validation.
+Only dotted classes accept ``samples``, ``jobs`` and the top-level ``pipeline`` and ``activation`` sections.
+The Reef server validates these settings and ``recipe.config.training-mode`` at startup. ``--print-config`` skips this validation.
 For backend job parameters see `Job parameters <../developer-guide/write-a-recipe.rst#part-3-the-objective>`__.
 
 Composite recipes
@@ -42,8 +81,9 @@ For ``always``, use ``review_kinds`` to require manual activation for selected h
 The ``pipeline`` section
 ------------------------
 
-Omit ``pipeline`` to use the recipe's stages. To override one, set ``pipeline.record2sample`` or ``pipeline.sample2job``.
-Each accepts ``config`` and an optional ``module`` naming the stage's class.
+Omit ``pipeline`` to use the recipe's stages. To replace a stage class, set ``pipeline.record2sample.module`` or
+``pipeline.sample2job.module`` to a ``package.module:ClassName``. The stage's settings stay in ``recipe.samples`` or
+``recipe.jobs``.
 
 See `job size <../developer-guide/write-a-recipe.rst#the-minimal-recipe>`__,
 `staleness <../developer-guide/write-a-recipe.rst#other-parts>`__ and

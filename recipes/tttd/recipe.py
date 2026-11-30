@@ -21,7 +21,7 @@ class TTTDRecipe(WeightTrainingRecipe):
 
     The recipe binds the objective, the step schedule, and the report
     contract. Its stages are ``TTTDSamples`` and ``TTTDJobData``. The
-    deployment writes the step grid in ``pipeline.record2sample.config``;
+    deployment writes the step grid in ``recipe.samples``;
     ``TTTDJobData`` reads it from ``TTTDSamples``.
     """
 
