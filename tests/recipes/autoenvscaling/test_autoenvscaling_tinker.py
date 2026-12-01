@@ -1,4 +1,4 @@
-"""AutoEnvScaling's Tinker objective: mean-centered advantages within each task's rollouts."""
+"""AutoEnvScaling's Tinker algorithm: mean-centered advantages within each task's rollouts."""
 
 from __future__ import annotations
 
@@ -9,10 +9,11 @@ import pytest
 import yaml
 from tests.support.trajectories import policy_trajectory
 
-from recipes.beta.autoenvscaling.tinker import AutoEnvScalingTinkerObjective
+from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm, AutoEnvScalingTinkerObjective
 from reef.core.job_data import JobData
 from reef.core.trajectories import TrajectorySample
 from reef.train.objectives import NO_RECIPE_OBJECTIVES
+from reef.train.tinker_backend.loss_families import BUILTIN_LOSS_FAMILIES, resolve_loss_family
 from reef.train.tinker_backend.objectives import resolve_objective
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "recipes/beta/autoenvscaling/examples"
@@ -28,7 +29,19 @@ def sample(task: str, index: int, reward: float) -> TrajectorySample:
 @pytest.mark.unit
 def test_a_task_job_names_the_objective_by_its_dotted_reference_on_tinker() -> None:
     objective = resolve_objective(OBJECTIVE, NO_RECIPE_OBJECTIVES)
-    assert isinstance(objective, AutoEnvScalingTinkerObjective) and objective.loss_family == "importance_sampling"
+    assert isinstance(objective.algorithm, AutoEnvScalingAlgorithm)
+    assert (objective.name, objective.loss_family) == ("autoenvscaling", "importance_sampling")
+    assert (objective.supports_multiple_epochs, objective.rollout_unit) == (False, "sample")
+    # The job trains Tinker's built-in importance-sampling loss, as before the algorithm class.
+    assert resolve_loss_family(objective.loss_family) is BUILTIN_LOSS_FAMILIES["importance_sampling"]
+
+
+@pytest.mark.unit
+def test_the_reference_of_older_deployment_files_and_stored_jobs_names_the_algorithm() -> None:
+    # Deployment files and stored jobs hold the reference with the class's older name.
+    assert AutoEnvScalingTinkerObjective is AutoEnvScalingAlgorithm
+    renamed = resolve_objective("recipes.beta.autoenvscaling.tinker:AutoEnvScalingAlgorithm", NO_RECIPE_OBJECTIVES)
+    assert type(renamed.algorithm) is type(resolve_objective(OBJECTIVE, NO_RECIPE_OBJECTIVES).algorithm)
 
 
 @pytest.mark.unit
@@ -63,4 +76,4 @@ def test_a_job_whose_groups_are_all_constant_is_skipped_and_keeps_the_step_count
 @pytest.mark.parametrize("example", ["recorded_sessions/serve-tinker.yaml", "tmax_seeds/serve-tinker.yaml"])
 def test_the_tinker_examples_name_this_objective(example: str) -> None:
     reference = yaml.safe_load((EXAMPLES / example).read_text())["recipe"]["config"]["job_parameters"]["objective"]
-    assert isinstance(resolve_objective(reference, NO_RECIPE_OBJECTIVES), AutoEnvScalingTinkerObjective)
+    assert isinstance(resolve_objective(reference, NO_RECIPE_OBJECTIVES).algorithm, AutoEnvScalingAlgorithm)
