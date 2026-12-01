@@ -13,7 +13,7 @@
 # (POST /reef/report), name the stage of reported runs:
 #
 #   pipeline:
-#     record2sample:
+#     samples:
 #       module: reef.samples.traces:TraceSamples
 #
 # Each trace is then a scored run, and its score decides the outcome instead of the judge.

@@ -1,4 +1,4 @@
-"""The default record-to-sample stage (RFC #1054): each trajectory becomes one ATIF trajectory sample."""
+"""The default samples class (RFC #1054): each trajectory becomes one ATIF trajectory sample."""
 
 from __future__ import annotations
 

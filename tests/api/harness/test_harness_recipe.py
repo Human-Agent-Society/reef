@@ -222,7 +222,7 @@ def test_the_sections_parse_into_their_settings_over_the_defaults() -> None:
 INVALID_SETTINGS = {
     "unknown-field": ({"adaptor": "pi"}, "unknown config fields: adaptor"),
     "no-method": ({"method": None}, r"evolution\.method must name the Method"),
-    # The sample-to-job stage's job_samples sets the size of a step; the evolution section has no batch_size.
+    # The jobs class's job_samples sets the size of a step; the evolution section has no batch_size.
     "batch-size": ({"batch_size": 2}, "evolution: unknown config fields: batch_size"),
     "run-budget": ({"max_runs_per_step": -1}, r"evolution\.max_runs_per_step must be at least 0"),
     "state-dir": ({"state_dir": " "}, r"evolution\.state_dir must be a non-empty path"),

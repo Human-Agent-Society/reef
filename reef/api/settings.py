@@ -649,14 +649,14 @@ class ServiceSettings:
             path=("activation",),
         ),
     )
-    #: The stage classes that replace a weight-training recipe's own: ``record2sample`` and ``sample2job``.
+    #: The classes that replace a weight-training recipe's own samples class and jobs class: ``samples`` and ``jobs``.
     pipeline_settings: Mapping[str, Any] | None = field(
         default=None,
         metadata=config_metadata(
             (
-                "Pipeline stages as a JSON/YAML object: record2sample and sample2job, each with "
-                "an optional module, a package.module:ClassName. Without module, the stage is the recipe's"
-                " own class. A file sets each stage's config in recipe.samples and recipe.jobs."
+                "The recipe's samples class and jobs class as a JSON/YAML object: samples and jobs (older keys "
+                "record2sample and sample2job), each with an optional module, a package.module:ClassName. Without "
+                "module, the class is the recipe's own. A file sets their config in recipe.samples and recipe.jobs."
             ),
             path=("pipeline",),
         ),

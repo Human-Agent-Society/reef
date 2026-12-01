@@ -447,7 +447,7 @@ Other sources of runs
 
 Every harness recipe can also take its runs from these two sources.
 
-**Unscored traffic.** Set ``pipeline.record2sample.module: reef.samples.traces:InferenceSamples``: each model call
+**Unscored traffic.** Set ``pipeline.samples.module: reef.samples.traces:InferenceSamples``: each model call
 becomes one trace without a score. To give explicit instructions, send a
 `manual training request <../reference/http-api-training.rst#post-reef-train>`__.
 

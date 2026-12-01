@@ -99,7 +99,7 @@ def build_slime_payload(
         "rollout_ids": list(schedule.rollout_ids),
         "loss": loss_family,
         # Each wire row's producing artifact, in the schedule's row order: a schedule may repeat (epochs) and
-        # reorder (shuffle) rows. It is training metadata, not a check; the record-to-sample stage dropped stale
+        # reorder (shuffle) rows. It is training metadata, not a check; the samples class dropped stale
         # samples before the data formed.
         "producing_artifact_ids": [samples[row].artifact_id for row in schedule.row_indices],
     }

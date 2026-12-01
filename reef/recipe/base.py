@@ -145,7 +145,7 @@ class Recipe:
             raise RecipeConfigError(str(exc)) from exc
 
     def with_record2sample_config(self, config: Mapping[str, Any]) -> Self:
-        """This recipe with each key of ``config`` in place of that key of its record-to-sample stage's config
+        """This recipe with each key of ``config`` in place of that key of its samples class's config
         (``PipelineSettings.with_record2sample_config``). An empty ``config`` returns this recipe."""
         if not config:
             return self
@@ -326,7 +326,7 @@ class WeightTrainingRecipe(Recipe):
     def parameters_by_kind(self) -> Mapping[SampleKind, Mapping[str, Any]]:
         """This recipe's ``configured_parameters``.
 
-        The pipeline's sample-to-job stage gives a job the parameters of its samples' kind, with its request's
+        The pipeline's jobs class gives a job the parameters of its samples' kind, with its request's
         parameters merged in (``Jobs.job_parameters``). The component's own defaults fill the rest, such as its
         learning rate. The result must be the same at every call: it is part of each job's identity.
         """

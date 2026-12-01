@@ -59,7 +59,7 @@ class WeightRecipe(Recipe):
 
 
 class ServedRecipeSamples(NoSamples):
-    """A record-to-sample stage that only the recipe of one test names, so the test can tell whose stages a trainer
+    """A samples class that only the recipe of one test names, so the test can tell whose stages a trainer
     runs."""
 
 

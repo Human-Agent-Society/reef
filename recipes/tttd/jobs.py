@@ -30,7 +30,7 @@ from reef.train.types import JobData, Sample, trajectories
 
 
 class TTTDJobData(Jobs):
-    """TTT-Discover's job-data stage: the samples of one complete step become the data of one job.
+    """TTT-Discover's jobs class: the samples of one complete step become the data of one job.
 
     Values: the fields of ``Jobs``; ``settings`` is a ``JobsSettings`` (``buffer_size`` and
     ``job_samples``). ``groups_per_step`` and ``rollouts_per_group`` are the grid of the scenario's

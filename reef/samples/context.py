@@ -42,7 +42,7 @@ class PipelineContext:
     #: Opens the generated task stores of the scenario. ``None`` if the trainer has no scenario session.
     task_storage: TaskStorage | None = None
     #: The training samples of the scenario as this trainer reads them, such as its uploads, its imported tasks and
-    #: the samples that its record-to-sample stage makes. ``None`` if the trainer has no scenario session: the pipeline then
+    #: the samples that its samples class makes. ``None`` if the trainer has no scenario session: the pipeline then
     #: keeps its samples in memory.
     samples: TrainerSamples | None = None
     #: The parameters of each training job, by the kind of the job's samples (``trajectory`` or ``task``), each a

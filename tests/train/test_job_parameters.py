@@ -1,4 +1,4 @@
-"""A sample-to-job stage gives each job the parameters of its samples' kind, with its request's merged in."""
+"""A jobs class gives each job the parameters of its samples' kind, with its request's merged in."""
 
 from __future__ import annotations
 

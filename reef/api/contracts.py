@@ -130,7 +130,7 @@ SERVICES: tuple[ServiceContract, ...] = (
     ),
     ServiceContract(
         name="samples",
-        summary="Reads new records and turns them into training samples with the recipe's record-to-sample stage.",
+        summary="Reads new records and turns them into training samples with the recipe's samples class.",
         http="None besides ``GET /healthz``.",
         stores=("scenario storage: reads records", "data store: writes samples"),
         recipe="The class that makes the samples (``Recipe.samples``), and the task generator of a generated-task recipe.",

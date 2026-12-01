@@ -6,7 +6,7 @@ user's next message as feedback on the agent's last reply.
 ## What it trains
 
 The served model's weights, while the model serves. The agent uses Reef as its inference endpoint and sends no
-report. The record-to-sample stage rebuilds sessions from the recorded traffic. A judge model (the PRM) scores each
+report. The samples class rebuilds sessions from the recorded traffic. A judge model (the PRM) scores each
 turn by its next state: a follow-up that moves on is acceptance, a complaint is rejection. The judge also writes
 hindsight hints. The `openclawrl` objective combines the rewards with distillation toward the frozen base model
 that reads an accepted hint.

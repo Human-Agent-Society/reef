@@ -808,7 +808,7 @@ def test_the_evaluation_route_names_the_scenario_in_its_path(tmp_path: Path) -> 
 
 
 class _ClosingJobData(ThresholdJobData):
-    """A sample-to-job stage whose close waits for the rollout call in flight, as a worker pool's close waits for its
+    """A jobs class whose close waits for the rollout call in flight, as a worker pool's close waits for its
     batch: the trainer closes its pipeline when the scenario is deleted."""
 
     def __init__(self, context: PipelineContext, closing: threading.Event, rollout_done: threading.Event) -> None:
@@ -1126,7 +1126,7 @@ def test_status_and_contract_speak_of_the_trainer_that_steps(tmp_path: Path) -> 
         }
         contract = dispatcher.scenario_contract("agent")
         assert contract["training_mode"] == "manual"
-        assert contract["sample2job"] == type(harness.pipeline.sample2job).__name__
+        assert contract["jobs"] == type(harness.pipeline.sample2job).__name__
 
 
 @pytest.mark.unit

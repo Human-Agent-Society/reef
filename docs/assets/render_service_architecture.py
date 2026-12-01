@@ -101,7 +101,7 @@ RIGHT = [
         132,
     ),
     ("harness", "harness", "N replicas · no lease", ["routes of harness clients", "control commits each import"], 112),
-    ("samples", "samples", "N workers", ["takes record_selection", "runs record2sample"], 112),
+    ("samples", "samples", "N workers", ["takes record_selection", "runs the samples class"], 112),
     (
         "training",
         "training",

@@ -1,4 +1,4 @@
-"""OpenClaw-RL pipeline (judging in the record-to-sample stage), backend preparation, and recipe."""
+"""OpenClaw-RL pipeline (judging in the samples class), backend preparation, and recipe."""
 
 from __future__ import annotations
 

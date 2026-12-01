@@ -85,9 +85,9 @@ For ``always``, use ``review_kinds`` to require manual activation for selected h
 The ``pipeline`` section
 ------------------------
 
-Omit ``pipeline`` to use the recipe's stages. To replace a stage class, set ``pipeline.record2sample.module`` or
-``pipeline.sample2job.module`` to a ``package.module:ClassName``. The stage's settings stay in ``recipe.samples`` or
-``recipe.jobs``.
+Omit ``pipeline`` to use the recipe's classes. To replace the samples class or the jobs class of the recipe, set
+``pipeline.samples.module`` or ``pipeline.jobs.module`` to a ``package.module:ClassName``. Their settings stay in
+``recipe.samples`` or ``recipe.jobs``. The older keys ``record2sample`` and ``sample2job`` still load.
 
 See `job size <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__,
 `staleness <../developer-guide/write-a-recipe.rst#the-samples-samples-service>`__ and

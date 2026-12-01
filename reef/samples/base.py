@@ -1,4 +1,4 @@
-"""The record-to-sample stage: records in, samples out, for one pipeline.
+"""The samples class: records in, samples out, for one pipeline.
 
 ``Samples`` is the interface. ``NoSamples`` is the default of a pipeline that trains nothing.
 """
@@ -97,7 +97,7 @@ class Samples(ABC, Plugin):
     A stage can also make samples from no record set, such as generated tasks (``made_samples``), and render an
     uploaded trajectory into its training sample (``uploaded_sample``).
 
-    A deployment names a stage class in ``pipeline.record2sample`` and gives its config. The class parses the config
+    A deployment names a stage class in ``pipeline.samples`` and gives its config. The class parses the config
     into its settings dataclass and builds the stage in ``from_config``.
     """
 
@@ -244,7 +244,7 @@ class Samples(ABC, Plugin):
         """The training sample of an uploaded ATIF trajectory; the default is the trajectory as it was uploaded.
 
         The default fits a backend that reads ATIF trajectories as they are. A stage whose backend trains
-        token-level data, and whose sample-to-job stage accepts uploaded trajectories, overrides it to render the
+        token-level data, and whose jobs class accepts uploaded trajectories, overrides it to render the
         trajectory as its backend trains it, such as ``SFTSamples``. The pipeline calls it when it reads the upload,
         and skips a trajectory that it refuses. It must be pure: the same trajectory gives the same sample, and the
         stage's state does not change. A trajectory that cannot become a sample raises ``ValueError`` with the

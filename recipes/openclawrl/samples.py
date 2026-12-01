@@ -141,7 +141,7 @@ class OpenClawRLJudging(RecordJudging):
         # the failure worth catching is "nothing ever bound", and a run in
         # that state never produces the batch that would write a line.
         self.correlation_warnings = CorrelationWarnings()
-        # What the judge actually saw, since the sample-to-job stage last wrote the PRM record file.
+        # What the judge actually saw, since the jobs class last wrote the PRM record file.
         self.judged: collections.Counter[str] = collections.Counter()
 
     def observe(self, item: AgentRecord, now: float, stage: JudgedSamples) -> None:

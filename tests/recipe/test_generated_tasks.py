@@ -940,7 +940,7 @@ def test_the_rollout_settings_of_a_task_job_are_no_sample2job_config() -> None:
 
 
 class ConfiglessSamples(Samples):
-    """A record-to-sample stage that only code builds: it has no ``from_config``."""
+    """A samples class that only code builds: it has no ``from_config``."""
 
     def push(self, record: AgentRecord) -> None:
         return

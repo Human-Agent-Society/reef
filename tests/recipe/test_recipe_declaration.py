@@ -107,7 +107,7 @@ class NewestFirstSettings(JobsSettings):
 
 
 class NewestFirst(Jobs):
-    """A job-data stage with settings and no ``from_config`` of its own."""
+    """A jobs class with settings and no ``from_config`` of its own."""
 
     settings_type = NewestFirstSettings
     settings: NewestFirstSettings

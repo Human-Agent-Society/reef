@@ -165,7 +165,7 @@ class Trainer:
 
         A trainer trains through ``job_loop`` (weight jobs, or harness steps as jobs of the harness training
         component), or without one, when it only consumes records.
-        The trainer's ``job_samples`` is the sample-to-job stage's
+        The trainer's ``job_samples`` is the jobs class's
         ``job_samples``: the stage config's value, or the stage's own default,
         and the stage checks its own size rules. A trainer that trains with no
         ``job_samples`` is a ``PluginConfigError``.

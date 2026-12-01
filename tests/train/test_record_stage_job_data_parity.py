@@ -1,4 +1,4 @@
-"""Batch goldens of the record-to-sample and sample-to-job stages (RFC #765).
+"""Batch goldens of the samples and jobs classes (RFC #765).
 
 Each stream appends records to a record store, makes their samples as the
 samples service does, and drives a ``Trainer`` through reserve, execute,
@@ -8,7 +8,7 @@ the record IDs that the commit consumed and released.
 
 The goldens in ``data/record_stage_job_data_goldens.json`` come from the processor
 engines before grouping, judging, eligibility, and selection moved into the
-record-to-sample stage. A change of the stages must keep them unchanged. Change a golden
+samples class. A change of the stages must keep them unchanged. Change a golden
 only for an intended behavior change, and give the reason in the pull request.
 """
 
@@ -134,7 +134,7 @@ class StreamRun:
 
     ``spec`` names the two stage classes, as a recipe does; ``pipeline`` is
     the deployment's ``pipeline`` section over it. ``job_samples`` is the
-    trainer's samples in one step: the sample-to-job stage's config value,
+    trainer's samples in one step: the jobs class's config value,
     unless ``pipeline`` sets it.
     """
 

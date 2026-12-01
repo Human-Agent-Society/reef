@@ -2,7 +2,7 @@
 
 Everything here is torch/ray free so it runs in the minimal CI gate; the
 shared processor is covered in ``test_distill_stage.py`` and the tensor
-kernels in ``test_distill_parity.py``. The record-to-sample stage renders
+kernels in ``test_distill_parity.py``. The samples class renders
 nothing; ``CharTemplate`` stands in for the training component's chat template
 to check the teacher sequence the component renders from a sample.
 """

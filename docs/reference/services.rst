@@ -24,7 +24,7 @@ This page is generated from ``reef/api/contracts.py`` (``python .github/scripts/
      - `serving`_, `inference-owner`_
      - `serving`_, `inference-owner`_
    * - `samples`_
-     - Reads new records and turns them into training samples with the recipe's record-to-sample stage.
+     - Reads new records and turns them into training samples with the recipe's samples class.
      - `samples`_
      - `samples`_
    * - `training`_
@@ -87,7 +87,7 @@ Starts the engines for the versions that each scenario serves, answers model req
 samples
 ~~~~~~~
 
-Reads new records and turns them into training samples with the recipe's record-to-sample stage.
+Reads new records and turns them into training samples with the recipe's samples class.
 
 - **HTTP:** None besides ``GET /healthz``.
 - **Takes work from:** `samples`_

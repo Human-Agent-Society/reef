@@ -10,7 +10,7 @@ The declaration is shared by every party that touches the wire:
 - Producers build the exact report body with :meth:`Report.to_dict`.
 - The service parses a recipe's declared type before durable storage.
 - Clients read its JSON Schema (:meth:`Report.json_schema`) in ``GET /reef/scenarios/{scenario}/contract``.
-- Record-to-sample stages receive the parsed instance through their report context and
+- Samples classes receive the parsed instance through their report context and
   rehydrate the same type during durable replay.
 
 The report type is a floor, not a ceiling: parsing validates declared fields
@@ -75,7 +75,7 @@ class Report:
     ``str``, ``bool``, ``Mapping[str, str]``, each optionally ``| None``.
     Parsing is pure, cheap, and payload-only; deployment-relative checks (does
     the announced value match this scenario's configuration?) belong to the
-    record-to-sample stage.
+    samples class.
 
     A subclass is a frozen dataclass. A field without a default is required.
     A ``float`` field takes any JSON number, and an ``int`` field takes a

@@ -371,7 +371,7 @@ class ScenarioRegistry:
 
     def set_record2sample_config(self, scenario: str, config: Mapping[str, Mapping[str, Any]]) -> Scenario:
         """Store ``config`` as the ``ScenarioSettings.record2sample_config`` of an existing scenario, and load the
-        scenario again, so that its trainers build their record-to-sample stages with it.
+        scenario again, so that its trainers build their samples classes with it.
 
         The new instance recovers as a restart does: each trainer reads the records after its committed progress
         again. ``config`` replaces the stored mapping as a whole; an empty mapping goes back to the deployment's
@@ -410,7 +410,7 @@ class ScenarioRegistry:
     def replace_refused_record2sample_config(
         self, scenario: str, settings: ScenarioSettings, changed: ScenarioSettings
     ) -> Scenario:
-        """Store ``changed`` in place of ``settings``, whose record-to-sample config the scenario refuses to load
+        """Store ``changed`` in place of ``settings``, whose samples config the scenario refuses to load
         with, and load the scenario with it. Raise ``ValueError``, and store ``settings`` again, when the scenario
         refuses ``changed`` too or when it names a component that has no trainer. The caller holds the scenario's
         lock."""
