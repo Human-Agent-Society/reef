@@ -23,6 +23,7 @@ import time
 import weakref
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -619,6 +620,11 @@ class CandidateArtifacts(ABC):
         """The owner that the record of ``scenario`` stores (``ScenarioSettings.owner``); None when the scenario does
         not exist or its record stores no owner. It never puts the scenario's name in place of a missing owner."""
         return None
+
+    def hold_task(self, task_directory: Path) -> AbstractContextManager[None]:
+        """Keep ``task_directory``, which ``candidate_task_version`` or ``candidate_task_for_digest`` returned, on
+        disk until the block ends (``TaskFileStore.hold``). The default holds nothing."""
+        return nullcontext()
 
     @abstractmethod
     def candidate(

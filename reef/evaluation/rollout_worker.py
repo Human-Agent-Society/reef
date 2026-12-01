@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import logging
 import math
@@ -709,6 +710,17 @@ class CandidateEndpoints(ABC):
             raise ItemFailedError("the task resolver does not support pinned task files")
         return self.task_directory(rollout), None
 
+    @contextmanager
+    def held_task_version(self, rollout: EvaluationRollout) -> Iterator[tuple[Path, str | None]]:
+        """The value of ``task_version``, whose directory stays on disk until the block ends.
+
+        A trial reads its task directory when it starts, and again when its verifier starts, which can be hours
+        later. So the rollout worker holds the directory for the whole trial. The default holds nothing: it is for a
+        resolver whose directories stay. An endpoint whose directories are in a cache that removes them overrides this
+        method, and keeps the directory from removal in the block.
+        """
+        yield self.task_version(rollout)
+
     def task_owner(self, rollout: EvaluationRollout) -> str | None:
         """The owner that the record of ``rollout``'s scenario stores now, whose data holds the task's item; None when
         the record stores none. These endpoints read no scenario record, so the owner is None; endpoints that read
@@ -767,6 +779,20 @@ class LocalCandidateEndpoints(CandidateEndpoints):
 
     def task_owner(self, rollout: EvaluationRollout) -> str | None:
         return self.artifacts.task_owner(rollout.scenario)
+
+    @contextmanager
+    def held_task_version(self, rollout: EvaluationRollout) -> Iterator[tuple[Path, str | None]]:
+        """The value of ``task_version``, which the task file store holds until the block ends
+        (``CandidateArtifacts.hold_task``). A store with no room for the task's files makes the rollout wait: the
+        trials that hold the store's directories free the room when they end."""
+        try:
+            task_directory, task_digest = self.task_version(rollout)
+        except OSError as error:
+            if error.errno not in {errno.ENOSPC, errno.EDQUOT}:
+                raise
+            raise ItemDeferredError(f"waiting for task file space: {error}") from error
+        with self.artifacts.hold_task(task_directory):
+            yield task_directory, task_digest
 
     @contextmanager
     def open(self, rollout: EvaluationRollout, served: ServedArtifact | None) -> Iterator[CandidateEndpoint]:
@@ -1375,7 +1401,8 @@ class EvaluationRolloutWorker(QueueWorker):
 
         A rollout that requires prepared templates runs only when its task's template item finished, and its trial
         builds no template. Else it fails for good with the template item's error, before its candidate is served.
-        On e2b, the trial starts the prepared images of the finished template item (``prepared_task_images``).
+        On e2b, the trial starts the prepared images of the finished template item (``prepared_task_images``). The
+        endpoints hold the task directory from the start of the trial to the end of its verifier (``held_task_version``).
 
         A sandbox capacity refusal raises ``ItemDeferredError``. An invalid sandbox request fails the rollout.
         Both leave the score unset, even if the agent already called the model.
@@ -1397,117 +1424,118 @@ class EvaluationRolloutWorker(QueueWorker):
                 raise ItemFailedError(f"{unprepared}: the queue no longer holds its template item")
             if template.state != "finished":
                 raise ItemFailedError(f"{unprepared}: {template.error or f'its template item is {template.state}'}")
-        task_directory, task_digest = self.endpoints.task_version(rollout)
-        if rollout.task_digest is not None and task_digest != rollout.task_digest:
-            raise ItemFailedError("the task resolver returned different files from the pinned version")
-        prepared_images = prepared_task_images(template, task_digest)
-        if rollout.tree is not None:
-            # A retry runs the same task with the same tree, so a task that asks for what the tree's agent cannot
-            # give fails for good, before its candidate is served.
-            tools = task_agent_tools(get_adapter(rollout.tree.adapter), task_directory)
-            if tools:
-                raise ItemFailedError(
-                    f"task {rollout.task_name!r} needs {', '.join(tools)}, which adapter {rollout.tree.adapter!r} "
-                    "does not give its agent"
-                )
-        served = self.served_candidate(rollout, lease_lost)
-        # A tree in a remote environment reaches the capture proxy through the bridge, on loopback (RFC #986).
-        bridged = rollout.tree is not None and rollout.environment != "docker"
-        calls = RolloutCalls(self.endpoints, rollout, attempt, self.pending_calls)
-        with (
-            tempfile.TemporaryDirectory(prefix="reef-evaluation-") as work,
-            self.endpoints.open(rollout, served) as endpoint,
-        ):
-            runner = TaskRolloutRunner(
-                reef_url=endpoint.url,
-                scenario=rollout.scenario,
-                model=rollout.model.name,
-                model_adapter=rollout.model.adapter,
-                token=endpoint.token,
-                work_dir=Path(work),
-                agent=(
-                    rollout.tree.agent(Path(work), bridge=bridged, task_directory=task_directory)
-                    if rollout.tree is not None
-                    else rollout.agent
-                ),
-                # A tree's agent on Docker runs in the task's container, which reaches the capture proxy at this address.
-                agent_host=None if rollout.tree is None or bridged else self.agent_host,
-                environment=rollout.environment,
-                is_reporting=False,
-                is_unrecorded=True,
-                concurrency=1,
-                lab=self.lab,
-                capture_observer=calls,
-                # ``calls`` keeps each call as it lands, so the runner keeps no call body: an agent's request holds
-                # the whole conversation so far, and a long rollout's bodies reached hundreds of MiB.
-                keeps_turns=False,
-                # Managed trials use the prepared template or its verified image.
-                builds_templates=not rollout.requires_prepared_templates,
-                task_images=TaskImages.of_task(task_directory, prepared_images) if prepared_images else None,
-            )
-            request = RolloutRequest(runner.harness, runner.policy_model, str(task_directory))
-            try:
-                [result] = asyncio.run(
-                    run_while_held(
-                        runner.run_rollouts_async([request], asyncio.Semaphore(1)),
-                        lease_lost,
-                        self.rollouts_cancelled,
+        # The trial reads the task directory again when its verifier starts, so the directory stays until it ends.
+        with self.endpoints.held_task_version(rollout) as (task_directory, task_digest):
+            if rollout.task_digest is not None and task_digest != rollout.task_digest:
+                raise ItemFailedError("the task resolver returned different files from the pinned version")
+            prepared_images = prepared_task_images(template, task_digest)
+            if rollout.tree is not None:
+                # A retry runs the same task with the same tree, so a task that asks for what the tree's agent cannot
+                # give fails for good, before its candidate is served.
+                tools = task_agent_tools(get_adapter(rollout.tree.adapter), task_directory)
+                if tools:
+                    raise ItemFailedError(
+                        f"task {rollout.task_name!r} needs {', '.join(tools)}, which adapter {rollout.tree.adapter!r} "
+                        "does not give its agent"
                     )
+            served = self.served_candidate(rollout, lease_lost)
+            # A tree in a remote environment reaches the capture proxy through the bridge, on loopback (RFC #986).
+            bridged = rollout.tree is not None and rollout.environment != "docker"
+            calls = RolloutCalls(self.endpoints, rollout, attempt, self.pending_calls)
+            with (
+                tempfile.TemporaryDirectory(prefix="reef-evaluation-") as work,
+                self.endpoints.open(rollout, served) as endpoint,
+            ):
+                runner = TaskRolloutRunner(
+                    reef_url=endpoint.url,
+                    scenario=rollout.scenario,
+                    model=rollout.model.name,
+                    model_adapter=rollout.model.adapter,
+                    token=endpoint.token,
+                    work_dir=Path(work),
+                    agent=(
+                        rollout.tree.agent(Path(work), bridge=bridged, task_directory=task_directory)
+                        if rollout.tree is not None
+                        else rollout.agent
+                    ),
+                    # A tree's agent on Docker runs in the task's container, which reaches the capture proxy at this address.
+                    agent_host=None if rollout.tree is None or bridged else self.agent_host,
+                    environment=rollout.environment,
+                    is_reporting=False,
+                    is_unrecorded=True,
+                    concurrency=1,
+                    lab=self.lab,
+                    capture_observer=calls,
+                    # ``calls`` keeps each call as it lands, so the runner keeps no call body: an agent's request holds
+                    # the whole conversation so far, and a long rollout's bodies reached hundreds of MiB.
+                    keeps_turns=False,
+                    # Managed trials use the prepared template or its verified image.
+                    builds_templates=not rollout.requires_prepared_templates,
+                    task_images=TaskImages.of_task(task_directory, prepared_images) if prepared_images else None,
                 )
-            finally:
-                calls.close()
-                self.write_agent_calls(rollout, attempt, calls.submitted)
-            # The trial directory is under ``work``, so read it before the block removes it.
-            trial = trial_directory(result.trial_uri)
-            self.keep_verifier_output(rollout, attempt, trial)
-            # A trial that the sandbox service refused for want of capacity waits in the queue for capacity and runs
-            # again, and the attempt does not count. That holds also after the agent called the model: a separate
-            # verifier that found no sandbox gave no score of the candidate. A sandbox request that the service
-            # refused as invalid fails the same way again, so the rollout fails for good, with the service's reason
-            # and no score.
-            exception_type = trial_exception_type(result.trial_uri)
-            self.observe_trial(
-                rollout,
-                EvaluationTrial(
-                    rollout.scenario,
-                    rollout.evaluation_id,
-                    rollout.task_index,
-                    rollout.task_name,
-                    rollout.repeat,
-                    attempt,
-                    trial,
-                    result.error,
-                    deferred=exception_type in SANDBOX_CAPACITY_ERRORS,
-                ),
-            )
-            if exception_type in SANDBOX_CAPACITY_ERRORS:
-                raise ItemDeferredError(f"waiting for sandbox capacity: {result.error}")
-            if exception_type in SANDBOX_REQUEST_ERRORS:
-                raise ItemFailedError(f"the sandbox service refused the sandbox: {result.error}")
-            last_refusal = calls.last_refusal
-            if last_refusal is None and result.error:
-                # A required tool-less agent step (such as a native sub-agent with ``tools: []``) still fails the
-                # trial with ``result.error``; keep its terminal refusal rather than scoring 0.
-                last_refusal = calls.all_last_refusal
-            if last_refusal is not None:
-                # The agent stopped on a provider refusal, so a score, 0 above all, would judge the provider, and a
-                # new sandbox at once would meet the same refusal.
-                raise ItemFailedError(last_refusal.reason())
-            service_failure = calls.service_failure()
-            if service_failure is not None:
-                # The agent stopped on a failed call or lost much of its time to them, so a score, 0 above all, would
-                # judge the service. Another attempt can find the service well again.
-                raise ReefError(service_failure)
-            if not calls.answered:
-                # A verifier can write a reward with no call, so that reward says nothing of the candidate's model. A
-                # trial whose sandbox did not start makes no call either, so the attempt fails with the reason, and
-                # the rollout is retried as any other failed attempt.
-                raise ReefError(f"the rollout reached no model: {result.error or 'the agent made no model call'}")
-            score = runner.rollout_score(result)
-            if score.is_failed:
-                # The rollout's item finishes with this score, so the item has no error; keep the reason in the result.
-                return score, None, result.error
-            return score, verifier_rewards(result.rewards), None
+                request = RolloutRequest(runner.harness, runner.policy_model, str(task_directory))
+                try:
+                    [result] = asyncio.run(
+                        run_while_held(
+                            runner.run_rollouts_async([request], asyncio.Semaphore(1)),
+                            lease_lost,
+                            self.rollouts_cancelled,
+                        )
+                    )
+                finally:
+                    calls.close()
+                    self.write_agent_calls(rollout, attempt, calls.submitted)
+                # The trial directory is under ``work``, so read it before the block removes it.
+                trial = trial_directory(result.trial_uri)
+                self.keep_verifier_output(rollout, attempt, trial)
+                # A trial that the sandbox service refused for want of capacity waits in the queue for capacity and runs
+                # again, and the attempt does not count. That holds also after the agent called the model: a separate
+                # verifier that found no sandbox gave no score of the candidate. A sandbox request that the service
+                # refused as invalid fails the same way again, so the rollout fails for good, with the service's reason
+                # and no score.
+                exception_type = trial_exception_type(result.trial_uri)
+                self.observe_trial(
+                    rollout,
+                    EvaluationTrial(
+                        rollout.scenario,
+                        rollout.evaluation_id,
+                        rollout.task_index,
+                        rollout.task_name,
+                        rollout.repeat,
+                        attempt,
+                        trial,
+                        result.error,
+                        deferred=exception_type in SANDBOX_CAPACITY_ERRORS,
+                    ),
+                )
+                if exception_type in SANDBOX_CAPACITY_ERRORS:
+                    raise ItemDeferredError(f"waiting for sandbox capacity: {result.error}")
+                if exception_type in SANDBOX_REQUEST_ERRORS:
+                    raise ItemFailedError(f"the sandbox service refused the sandbox: {result.error}")
+                last_refusal = calls.last_refusal
+                if last_refusal is None and result.error:
+                    # A required tool-less agent step (such as a native sub-agent with ``tools: []``) still fails the
+                    # trial with ``result.error``; keep its terminal refusal rather than scoring 0.
+                    last_refusal = calls.all_last_refusal
+                if last_refusal is not None:
+                    # The agent stopped on a provider refusal, so a score, 0 above all, would judge the provider, and a
+                    # new sandbox at once would meet the same refusal.
+                    raise ItemFailedError(last_refusal.reason())
+                service_failure = calls.service_failure()
+                if service_failure is not None:
+                    # The agent stopped on a failed call or lost much of its time to them, so a score, 0 above all, would
+                    # judge the service. Another attempt can find the service well again.
+                    raise ReefError(service_failure)
+                if not calls.answered:
+                    # A verifier can write a reward with no call, so that reward says nothing of the candidate's model. A
+                    # trial whose sandbox did not start makes no call either, so the attempt fails with the reason, and
+                    # the rollout is retried as any other failed attempt.
+                    raise ReefError(f"the rollout reached no model: {result.error or 'the agent made no model call'}")
+                score = runner.rollout_score(result)
+                if score.is_failed:
+                    # The rollout's item finishes with this score, so the item has no error; keep the reason in the result.
+                    return score, None, result.error
+                return score, verifier_rewards(result.rewards), None
 
     def write_agent_calls(self, rollout: EvaluationRollout, attempt: int, count: int) -> None:
         """Write that attempt ``attempt`` of ``rollout`` captured ``count`` agent calls (``AGENT_CALLS_METADATA``),
