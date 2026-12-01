@@ -131,7 +131,7 @@ of the next section. Each process has its own port, ``storage.artifact-work-dir`
 
 The control, samples, training and inference processes also need the recipe's package.
 To check it, ``curl -f`` the ``/healthz`` of each process, and read ``GET /reef/status`` on control.
-`Run the services in separate processes <#split-the-services>`__ has the routes of each service and what a restart does.
+The two parts below say where each request goes, and what a restart of each service does.
 
 Route the requests
 ~~~~~~~~~~~~~~~~~~
@@ -198,7 +198,7 @@ work, such as NFS. Or keep the versions in a Hugging Face repository:
 For another kind of storage, such as an object store, write a plugin: ``storage.artifact-backend``,
 ``storage.segment-backend`` and ``storage.task-file-backend`` each take a ``package.module:ClassName``.
 
-`Choose where a deployment stores its data <#keep-the-state>`__ has the backup and the upgrade steps.
+The parts below cover the data store, the retention of records, the backup and the upgrade.
 
 Isolate the data store
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -329,7 +329,7 @@ The paid test trains one step on synthetic rewards; run it once per new state di
 
 Set ``training.backend: tinker``, a Tinker model, and a persistent ``training.options.state-dir`` for this deployment
 alone (`training settings <../reference/configuration-settings.rst#training>`__). Tinker then serves one training
-scenario; to serve more, `serve on SGLang <#train-with-tinker>`__.
+scenario; to serve more, serve on SGLang (below).
 
 - The Tinker sampler takes text messages on ``/v1/chat/completions`` only. Tools, multimodal content, other routes,
   several outputs and unknown options return 400.

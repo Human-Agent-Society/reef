@@ -287,7 +287,15 @@ Run the script after the client:
 
    python recipes/minimal/examples/versions.py
 
-VERSIONS_RUN_OUTPUT
+.. code:: text
+
+   artifact:4e155d358de64bb1b1724d8eafe91b6e training active
+   artifact:464477f295e240de9ad6b2249826a9d2 creation not active
+   served: {'artifact:464477f295e240de9ad6b2249826a9d2': 100}
+   answered by: artifact:464477f295e240de9ad6b2249826a9d2
+
+The first two lines are the versions: the one that training made, which serves, and the one that the scenario
+started with. The last two lines show the change: the first version serves again, and it answers the next call.
 
 By default every new version serves at once. To hold new versions back, set an activation rule in the deployment file:
 ``never`` waits for you. With ``evaluated``, the evaluation service scores each new version on tasks, and control
@@ -452,9 +460,9 @@ Common tasks
 Next steps
 ----------
 
+- `Write a recipe <../developer-guide/write-a-recipe.rst>`__: define your own method, one class for each service.
+- `Evolve a model <evolve-your-model.rst>`__ and `Evolve a harness <evolve-your-harness.rst>`__: one recipe of each
+  kind, from its ideas to its code.
+- `Connect an agent <connect-an-agent.rst>`__: your own client, or a coding agent.
+- `Run Reef in production <production.rst>`__: your GPUs or Tinker, PostgreSQL, and sandboxes on E2B or Modal.
 - `Choose another recipe <recipes.rst>`__: the methods that ship with Reef, and what each one trains.
-- `Write a recipe <../developer-guide/write-a-recipe.rst>`__: define your own method, service by service.
-- `Run Reef in production <production.rst>`__: your GPUs or Tinker, PostgreSQL, sandboxes on E2B or Modal, and
-  coding agents.
-- `Update a coding agent's rules <evolve-your-harness.rst>`__: the same loop for a harness.
-- `How the loop works <>`__: what Reef guarantees at each step.

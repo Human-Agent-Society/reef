@@ -140,4 +140,4 @@ A harness does not change
 Related
 -------
 
-`The core loop <use-reef.rst>`__, `Troubleshooting <#troubleshoot>`__, `HTTP API <../reference/http-api.rst>`__.
+`Use Reef <use-reef.rst>`__, `Run Reef in production <production.rst>`__, `HTTP API <../reference/http-api.rst>`__.
