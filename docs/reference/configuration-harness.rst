@@ -24,4 +24,4 @@ The separate ``evolution.sandbox`` object configures the run when ``evolution.ex
 
 Use ``env_from`` to pass specific nonempty host variables. On the local sandbox executor, any ``egress_hosts`` entry opens the entire network.
 E2B and Modal allow outbound internet and reject nonempty ``egress_hosts`` or ``limits``.
-See `Sandboxes <../developer-guide/sandboxes.rst>`__ for setup.
+See `Sandboxes <../developer-guide/production-interfaces.rst#sandbox>`__ for setup.

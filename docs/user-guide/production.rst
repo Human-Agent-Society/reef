@@ -31,7 +31,7 @@ Each choice is one section of this page:
    * - `The task sandboxes <#run-tasks-in-sandboxes>`__
      - Docker, E2B or Modal
      - ``environment`` of an evaluation, ``evolution.executor``
-   * - `The agents <#connect-an-agent>`__
+   * - `The agents <connect-an-agent.rst>`__
      - Any OpenAI-compatible client, ``reef-client``, or a coding agent
      - The client's base URL
    * - `Access and monitoring <#secure-and-observe>`__
@@ -83,7 +83,7 @@ Then start one process for each service, with the same file:
    reef serve -c deploy.yaml --service training --reef.port 8904
 
 Check each process with ``curl -f http://<host>:<port>/healthz``. Model calls go to the inference process, and
-scenarios and reports go to control (`Route the requests <split-services.rst#route-the-requests>`__).
+scenarios and reports go to control (`Route the requests <#route-the-requests>`__).
 The sections below give each choice in full.
 
 What we ran: the loop of `Use Reef <use-reef.rst>`__ on one host with two GPUs, SQLite and a local repository.
@@ -131,7 +131,35 @@ of the next section. Each process has its own port, ``storage.artifact-work-dir`
 
 The control, samples, training and inference processes also need the recipe's package.
 To check it, ``curl -f`` the ``/healthz`` of each process, and read ``GET /reef/status`` on control.
-`Run the services in separate processes <split-services.rst>`__ has the routes of each service and what a restart does.
+`Run the services in separate processes <#split-the-services>`__ has the routes of each service and what a restart does.
+
+Route the requests
+~~~~~~~~~~~~~~~~~~
+
+Send each request to the service that lists its route (`Services <../reference/services.rst#the-services>`__). Only
+inference answers model requests:
+
+- Set ``harness.inference-url`` to an inference address that harness clients reach.
+- For a composite recipe, set ``reef.served-url`` to an inference address that the other services reach.
+
+``reef-client harness connect`` also lists and creates scenarios, so point it at control. Other harness clients can
+call the harness service. Keep engine addresses private. After 30 seconds without control, a data write returns
+``synced: false`` and a harness import returns 503; both stay queued, and sending the same files again waits for the
+first import.
+
+Restart a service
+~~~~~~~~~~~~~~~~~
+
+- **Control:** inference and queued work continue; new work and data sync wait. A standby takes over. Send control
+  traffic to the instance that answers ``/healthz``. To upgrade, start the new standby before you stop the active one.
+- **Inference:** when another replica takes over the engines, it starts them again, local and remote, and requests in
+  flight end. Poll `startup status <../reference/http-api-inference.rst#get-reef-scenarios-scenario-inference-status>`__ before you send traffic.
+  Restart inference after a reset of the coordination store.
+- **Training:** jobs wait and consume no samples. Tinker and Spindle imports return 503 after 60 seconds.
+- **Evaluation:** with ``evaluation.on-stop: finish``, set ``evaluation.finish-timeout-s`` below the supervisor's kill
+  deadline. A forced kill uses up an attempt, and the retry waits for the lease to expire.
+
+To check a restart, read ``GET /reef/status`` on control.
 
 Keep the state
 --------------
@@ -170,7 +198,53 @@ work, such as NFS. Or keep the versions in a Hugging Face repository:
 For another kind of storage, such as an object store, write a plugin: ``storage.artifact-backend``,
 ``storage.segment-backend`` and ``storage.task-file-backend`` each take a ``package.module:ClassName``.
 
-`Choose where a deployment stores its data <storage.rst>`__ has the backup and the upgrade steps.
+`Choose where a deployment stores its data <#keep-the-state>`__ has the backup and the upgrade steps.
+
+Isolate the data store
+~~~~~~~~~~~~~~~~~~~~~~
+
+The data store holds the data items (records, trajectories, tasks, artifacts). Deployments with different record
+schemas still share ``reef_data``. To isolate one:
+
+.. code:: yaml
+
+   storage:
+     data-store:
+       module: reef.storage.sql.data:PostgresDataStore
+       config:
+         database_url: ${REEF_DATA_DATABASE_URL}
+         schema: reef_data_acme
+
+Every service must also reach the task files and either the segment files or ``<agent-record-dir>/job-directories``;
+across hosts, use shared-store plugins. Once content is in segments, keep ``storage.segment-backend`` set, or Reef
+cannot read it. To check it, read an uploaded item through a service on another host.
+
+Record retention
+~~~~~~~~~~~~~~~~
+
+``storage.agent-record-retention-max-bytes`` caps record bodies, not disk use: indexes and delayed cleanup take more,
+and SQLite does not shrink its file. Reef skips a pending report whose records were removed and logs a warning; keep
+backups for longer retention. To check it, the ``pipeline`` object of ``/reef/status`` counts evicted records.
+
+Back up a deployment
+~~~~~~~~~~~~~~~~~~~~
+
+With all writers stopped, copy:
+
+- the scenario, data and coordination databases, custom schemas included;
+- the artifact repository with its Git LFS objects, or the plugin's storage;
+- the task files, segment files and job directories;
+- the training checkpoints, the backend ``state-dir`` and the harness ``evolution.state_dir``.
+
+Working copies and caches can be rebuilt. Tinker artifacts also need their remote checkpoints and service.
+
+Upgrade from a Reef that wrote older formats
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Back up first. The data store upgrades in one transaction, and older Reef versions then refuse it. A data store or
+PostgreSQL record schema newer than this version fails without changes. This version reads only ``reef-commit/9`` and
+``reef-scenario/8`` commits and scenario metadata, with no migration: for older formats, use a new deployment directory
+or schema and create the scenarios again. Reef leaves the old data. To check it, read ``/reef/status``.
 
 Train
 -----
@@ -225,10 +299,109 @@ Slime trains one scenario for each deployment, and every weight recipe that ship
        lora-rank: 32
 
 Tinker's sampler serves the model: text chat only, with no tool calls. Tinker trains the ``sft`` algorithm and
-TTT-Discover. `Train with Tinker <tinker.rst>`__ has the limits, and the Spindle deployment.
+TTT-Discover. `Train with Tinker <#train-with-tinker>`__ has the limits, and the Spindle deployment.
 
 **Your own backend.** ``training.backend`` also takes the ``package.module:ClassName`` of a ``TrainingDeployment``
-(`Training backends <../developer-guide/training-backends.rst>`__).
+(`Training backends <../developer-guide/production-interfaces.rst#training-backend>`__).
+
+Train with Tinker
+~~~~~~~~~~~~~~~~~
+
+Tinker trains a LoRA adapter on its own service, so the Reef host needs no GPU. You need a Tinker API key in
+``TINKER_API_KEY`` and the extra ``reef-infra[tinker]``.
+
+**Run the smoke test.**
+
+.. code:: bash
+
+   uv pip install -e '.[tinker]'
+   export TINKER_API_KEY="..."
+   export REEF_TOKEN=reef-local
+   export REEF_TINKER_STATE_DIR="$PWD/work/tinker-smoke"
+   reef serve -c tutorials/tinker/serve.yaml
+   # when /healthz answers, in another terminal with the same environment:
+   python tutorials/tinker/smoke.py
+
+The paid test trains one step on synthetic rewards; run it once per new state directory. It prints
+``Committed one Tinker update`` on success. See the `example <../../tutorials/tinker/README.md>`__.
+
+**Configure a deployment.**
+
+Set ``training.backend: tinker``, a Tinker model, and a persistent ``training.options.state-dir`` for this deployment
+alone (`training settings <../reference/configuration-settings.rst#training>`__). Tinker then serves one training
+scenario; to serve more, `serve on SGLang <#train-with-tinker>`__.
+
+- The Tinker sampler takes text messages on ``/v1/chat/completions`` only. Tools, multimodal content, other routes,
+  several outputs and unknown options return 400.
+- A stream arrives as one SSE reply when the answer is complete.
+- With no token limit, the answer can fill the context window (1024 tokens when the service states none). A prompt that
+  fills the window returns 400 ``context_length_exceeded``.
+- Use one chat template for training and serving: a sample that does not render or fit does not train.
+- Tinker trains ``sft`` and `TTT-Discover <../../recipes/tttd/README.md>`__. SAO, SDFT, SDPO, OPD and OpenClaw-RL need Slime.
+
+To check it, ``GET /reef/scenarios/{scenario}/artifacts`` lists a new artifact after a job.
+
+**Jobs, checkpoints and recovery.**
+
+A new scenario serves the base model. A job restores weights and optimizer state, saves at its end, and saves every
+``recipe.config.job_parameters.save_interval`` optimizer steps when set. The next job, and a restart, continue from
+the last save, served or not (`train-from <operate.rst#train-from-an-artifact>`__ changes this).
+
+An artifact references a remote checkpoint: keep the account, project, service and checkpoints. Reef never deletes
+them and rejects checkpoints of another service. An API call with an unknown result can cost credits or leave a
+checkpoint that no artifact names.
+
+**Serve on SGLang.**
+
+.. code:: yaml
+
+   inference:
+     model-path: Qwen/Qwen3-8B
+     backend: sglang
+     num-gpus: 2
+     max-loaded-adapters: 2
+   training:
+     backend: tinker
+     options:
+       state-dir: /var/lib/reef/tinker
+       lora-rank: 32
+
+Reef converts each checkpoint to a PEFT adapter. Give one adapter slot per scenario, plus one for an update. Match the
+base model, tokenizer and chat template; SGLang must support ``lm_head`` adapters. Spindle checkpoints cannot serve this
+way, and only stub-engine tests cover this setup. To check it, poll ``inference/status`` until ``state`` is ``ready``.
+
+**Serve from a remote GPU host.**
+
+On a GPU host with Reef and SGLang, run ``python -m reef.inference.remote --port 8000`` with
+``REEF_REMOTE_CONTROL_TOKEN`` and ``REEF_REMOTE_INFERENCE_TOKEN`` set to two different values. Set the same variables on the Reef host, and
+``inference.remote.url`` (prefer HTTPS). The control token can start model code and replace weights. One runtime
+controls the component, and stopping it stops the engines. Reef checks the component every 30 seconds and reloads
+adapters after a restart.
+
+**Train all parameters on Spindle.**
+
+Deploy a `Spindle <https://github.com/modal-projects/spindle>`__ full-parameter engine for the exact base revision,
+install ``reef-infra[modal]``, and supply Modal credentials, the Spindle key in ``TINKER_API_KEY`` and an
+``HF_TOKEN`` that reads the base:
+
+.. code:: yaml
+
+   inference:
+     model-path: org/model
+   training:
+     backend: spindle_full
+     options:
+       state-dir: /var/lib/reef/spindle-full
+       base-url: https://<workspace>--spindle-server.modal.run
+       base: hf://org/model@0123456789abcdef0123456789abcdef01234567
+       release-repo: org/model-releases
+       modal-environment: spindle
+       learning-rate: 1.0e-6
+
+Each checkpoint exports weights, tokenizer and templates to a new release commit. Spindle serves it by default, and
+Reef's engines can load it. An import must match the base or hold a full-parameter manifest of the same service; other
+weights return 400. Use one engine and scenario per base. Each job pays for GPU startup and export. The `training settings
+<../reference/configuration-settings.rst#training>`__ describe each key, ``score-centering`` included.
 
 Serve
 -----
@@ -254,7 +427,7 @@ Serve
      - For a recipe that trains no weights: Reef records the calls, or evolves a harness.
    * - Your own runtime
      - ``inference.serving: package.module:Factory``
-     - `Serving runtimes <../developer-guide/serving-runtimes.rst>`__
+     - `Serving runtimes <../developer-guide/production-interfaces.rst#serving-runtime>`__
 
 A new version loads into the running engine. Poll ``GET /reef/scenarios/{scenario}/inference/status`` until
 ``state`` is ``ready`` before you send traffic after a restart.
@@ -302,92 +475,14 @@ its evaluation reaches ``min_mean_score`` (`Evaluation <../reference/http-api-ev
 ``sandbox``, ``e2b`` or ``modal``. E2B and Modal refuse ``egress_hosts`` and ``limits``
 (`Harness settings <../reference/configuration-harness.rst>`__).
 
-For another provider, write a ``RemoteExecutor`` (`Sandboxes <../developer-guide/sandboxes.rst>`__).
+For another provider, write a ``RemoteExecutor`` (`Sandboxes <../developer-guide/production-interfaces.rst#sandbox>`__).
 
 Connect an agent
 ----------------
 
-An agent uses Reef as its model endpoint. There are three ways.
-
-**Any OpenAI-compatible client.** Set the base URL to Reef, and send the scenario in a header. Reef also answers
-``/v1/responses`` and ``/v1/messages``:
-
-.. code:: bash
-
-   curl -sS -i "$REEF_URL/v1/chat/completions" \
-     -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: demo" -H 'Content-Type: application/json' \
-     -d '{"model": "active", "messages": [{"role": "user", "content": "What is 2 + 2?"}]}'
-
-The response header ``x-reef-agent-record-id`` is the receipt, and ``x-reef-artifact-id`` is the version that
-answered. A client that cannot send headers calls ``/reef/scenarios/{scenario}/v1/chat/completions``.
-
-**reef-client.** The Python client sends the headers and returns the receipt. It has no dependency on Reef:
-
-.. code:: python
-
-   import os
-
-   from reef_client import ReefClient
-
-   client = ReefClient(os.environ["REEF_URL"], token=os.environ["REEF_TOKEN"])
-   request = {"model": "active", "messages": [{"role": "user", "content": "What is 2 + 2?"}]}
-   body, receipt = client.inference_with_record("demo", "/v1/chat/completions", request)
-   client.report("demo", {"score": 1.0}, references=[receipt])
-
-**A coding agent.** One command connects Claude Code, Codex, OpenCode or pi to a scenario of a harness recipe.
-It installs the harness that Reef serves, and routes the agent's model calls through Reef:
-
-.. code:: bash
-
-   pip install reef-client
-   reef-client harness connect --reef "$REEF_URL"
-
-``reef-client harness sync`` sends your changes of the harness, and ``disconnect`` removes the install.
-`Update a coding agent's rules <../getting-started/harness-tutorial.rst>`__ is the whole path.
-
-A harness recipe evolves the harness of one agent. ``recipe.config.evolution.adapter`` names the agent:
-
-.. list-table::
-   :header-rows: 1
-
-   * - Adapter
-     - Agent
-     - Model API
-     - ``harness connect``
-   * - ``claude``
-     - Claude Code
-     - Anthropic
-     - Yes
-   * - ``codex``
-     - OpenAI Codex CLI
-     - Responses
-     - Yes
-   * - ``opencode``
-     - OpenCode
-     - OpenAI, Anthropic
-     - Yes
-   * - ``pi`` (default)
-     - pi
-     - OpenAI, Responses, Anthropic
-     - Yes
-   * - ``hermes``
-     - Hermes Agent
-     - OpenAI
-     - No
-   * - ``dsh``
-     - DeepSeek Harness
-     - OpenAI, Anthropic
-     - No
-   * - ``native``
-     - Reef's own agent loop
-     - OpenAI
-     - No
-   * - ``python``
-     - A Python program
-     - OpenAI
-     - No
-
-For another agent, write an adapter (`Harness adapters <../developer-guide/harness-adapters.rst>`__).
+An agent uses Reef as its model endpoint: any OpenAI-compatible client, the Python ``reef-client``, or a coding
+agent such as Claude Code, Codex, OpenCode or pi. `Connect an agent <connect-an-agent.rst>`__ gives each way, the
+adapters, and how to write an adapter.
 
 Secure and observe
 ------------------
@@ -451,11 +546,11 @@ Before you go live
 #. ``reef.tokens`` is set, and a proxy ends TLS.
 #. Each process answers ``/healthz``, and ``GET /reef/status`` shows no ``error``.
 #. A test scenario went through the whole loop: `Use Reef <use-reef.rst>`__, steps 2 to 5.
-#. You stopped the writers and copied the state once (`backup <storage.rst#back-up-a-deployment>`__).
+#. You stopped the writers and copied the state once (`backup <#back-up-a-deployment>`__).
 
 Next steps
 ----------
 
 - `Operate a deployment <operate.rst>`__: choose what serves, train from a version, recover after a restart.
-- `Troubleshooting <troubleshooting.rst>`__: what to read when a step fails.
+- `Troubleshooting <operate.rst#troubleshoot>`__: what to read when a step fails.
 - `Services <../reference/services.rst>`__: each service's routes and work queues.

@@ -12,12 +12,20 @@ decides which one serves, and records which version gave each response.
 Where to go
 -----------
 
-- **Try it:** the `quickstart <quickstart.rst>`__ and the `harness tutorial <harness-tutorial.rst>`__.
-- **Use it:** `Use Reef <../user-guide/use-reef.rst>`__ takes one workload through the whole loop.
-- **Define your own method:** `Write a recipe <../developer-guide/write-a-recipe.rst>`__, or choose one from the
-  `catalog <../user-guide/recipes.rst>`__.
-- **Run it in production:** `Run Reef in production <../user-guide/production.rst>`__, and the other Guides, such as
-  `Operate a deployment <../user-guide/operate.rst>`__.
-- **Understand it:** `the core loop <../concepts/core-loop.rst>`__.
-- **Extend it:** Extend Reef, such as `Write a harness method <../developer-guide/write-a-harness-method.rst>`__.
-- **Look something up:** the `settings <../reference/configuration-settings.rst>`__ and `services <../reference/services.rst>`__.
+Six guides cover Reef from the first call to production:
+
+#. `Use Reef <../user-guide/use-reef.rst>`__: one workload through the whole loop, from a model call to a trained
+   version that serves.
+#. `Write a recipe <../developer-guide/write-a-recipe.rst>`__: define your own training method, one class for each
+   service.
+#. `Evolve a model <../user-guide/evolve-your-model.rst>`__: a weight recipe from its ideas to its code, with SDFT.
+#. `Evolve a harness <../user-guide/evolve-your-harness.rst>`__: a harness recipe from its ideas to its code, with
+   GEPA.
+#. `Connect an agent <../user-guide/connect-an-agent.rst>`__: any OpenAI-compatible client, the Python client, or a
+   coding agent, and the adapters.
+#. `Run Reef in production <../user-guide/production.rst>`__: the processes, the state, the training, the serving
+   and the sandboxes.
+
+To look something up, use the `recipes <../user-guide/recipes.rst>`__, the
+`settings <../reference/configuration-settings.rst>`__, the `services <../reference/services.rst>`__ and the
+`HTTP API <../reference/http-api.rst>`__.

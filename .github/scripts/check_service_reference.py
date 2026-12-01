@@ -118,8 +118,8 @@ def render() -> str:
         "========",
         "",
         "A Reef deployment runs seven services. ``reef serve`` runs all of them in one process, and "
-        "``reef serve --service NAME`` runs one (`Run the services in separate processes "
-        "<../user-guide/split-services.rst>`__). The services never call each other. They share one store, and a "
+        "``reef serve --service NAME`` runs one (`Split the services "
+        "<../user-guide/production.rst#split-the-services>`__). The services never call each other. They share one store, and a "
         "service asks another for work by adding an item to a work queue in that store. The other service runs the "
         "item and stores a result.",
         "",

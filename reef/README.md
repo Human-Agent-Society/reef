@@ -13,7 +13,7 @@ does. Each package's `__init__.py` has more detail.
 A package can import from its own layer and from the layers below it. This rule applies to every import, including
 imports inside functions. [`tests/contributing/test_codebase_structure.py`](../tests/contributing/test_codebase_structure.py)
 checks this page, the diagram and the imports against the code. To see how the services run, see the
-[services diagram](https://reefinfra.ai/docs/user-guide/split-services/).
+[services reference](https://reefinfra.ai/docs/reference/services/).
 
 ## Packages
 

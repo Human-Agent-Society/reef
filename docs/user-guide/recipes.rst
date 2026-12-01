@@ -82,7 +82,7 @@ defines your own.
      - Slime, Tinker
 
 Choose by what you train and the feedback you have. Weights need `Slime with GPUs <evolve-your-model.rst>`__ or
-`Tinker <tinker.rst>`__. A harness needs only a model endpoint. Beta recipes have no complete learning results yet.
+`Tinker <production.rst#train-with-tinker>`__. A harness needs only a model endpoint. Beta recipes have no complete learning results yet.
 
 A deployment selects its recipe in the ``recipe`` section (`settings <../reference/configuration-settings.rst>`__):
 

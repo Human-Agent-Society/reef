@@ -17,7 +17,7 @@ For demonstrations, imported responses or uploaded conversations. To learn on th
 Requirements
 ------------
 
-Slime (`Train model weights <../evolve-your-model.rst>`__) or `Tinker <../tinker.rst>`__, and one chat template, thinking mode included,
+Slime (`Train model weights <../evolve-your-model.rst>`__) or `Tinker <../production.rst#train-with-tinker>`__, and one chat template, thinking mode included,
 for serving and training.
 
 Run the example

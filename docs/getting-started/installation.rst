@@ -50,4 +50,4 @@ To check it, run ``reef-client harness --help``.
 Related
 -------
 
-`Quickstart <quickstart.rst>`__.
+`Quickstart <../user-guide/connect-an-agent.rst>`__.
