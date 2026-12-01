@@ -249,7 +249,7 @@ Run it
 ------
 
 The example runs five steps of SDFT on sums, with ``Answer: <number>`` as the demonstration. It needs two GPUs,
-inside the
+one to serve the model and one to train it, inside the
 `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__, with
 ``Qwen/Qwen2.5-1.5B-Instruct`` in ``~/models/``.
 

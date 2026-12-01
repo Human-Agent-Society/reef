@@ -25,8 +25,9 @@ depends on what Reef improves.
 
 - **The model's weights**, as on this page. You need one of these:
 
-  - Two GPUs, inside the `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__,
-    with ``Qwen/Qwen2.5-1.5B-Instruct`` in ``~/models/``. The steps below use this path.
+  - Two GPUs: one serves the model (inference), and the other trains it. They run inside the
+    `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__, with
+    ``Qwen/Qwen2.5-1.5B-Instruct`` in ``~/models/``. The steps below use this path.
   - A Tinker API key, on a host without GPUs. Step 1 gives the commands that differ.
 
 - **The agent's harness**, such as the rules and the skills of a coding agent. You need only a model endpoint, and
