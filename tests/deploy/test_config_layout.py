@@ -242,13 +242,13 @@ def test_the_recipe_section_holds_the_settings_of_the_recipe_s_stages_and_object
             "jobs": {"job-samples": 4},
             "objective": {"lambda-alpha": 0.5},
         },
-        "pipeline": {"record2sample": {"module": "recipes.sao.stages:SAOSamples"}},
+        "pipeline": {"record2sample": {"module": "recipes.sao.samples:SAOSamples"}},
         "training": {"options": {"global-batch-size": 4}},
     }
     config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
     settings = service_config_from_mapping(config)
     assert settings.pipeline_settings == {
-        "record2sample": {"module": "recipes.sao.stages:SAOSamples", "config": {"max-artifact-lag": 2}},
+        "record2sample": {"module": "recipes.sao.samples:SAOSamples", "config": {"max-artifact-lag": 2}},
         "sample2job": {"config": {"job-samples": 4}},
     }
     assert settings.objective_options == {"lambda-alpha": 0.5}

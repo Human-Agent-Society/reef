@@ -1,11 +1,27 @@
-"""Tensor implementation of the SAO objective (arXiv:2607.07508).
+"""GPU workers: SAO's two hooks, the advantages from the critic's values and the per-token policy loss.
 
-Loaded lazily by the package wrappers in
-``recipes.sao.slime`` so importing the package never
-requires torch. Slime's Megatron workers resolve the hook functions by path
-(``--custom-advantage-function-path`` / ``--custom-pg-loss-function-path``),
-which keeps the vendored tree free of SAO-specific branches. CPU parity tests
-compare these tensor transcriptions against an independent pure-Python oracle
+Each Megatron worker imports this module when it starts (``SaoAlgorithm.worker_module``). A worker holds the
+actor or the critic. ``SaoAlgorithm.train`` calls the critic's workers first, then the actor's.
+
+- ``sao_advantages`` runs on the workers of both models, once before a model trains a rollout. It reads the
+  critic's value at each response token and the reward of each sample, and gives each action token an advantage
+  and a return (skip-observation GAE). The critic's update moves its values toward the returns, with Slime's
+  value loss. The actor's update puts the advantages into the policy loss.
+- ``sao_loss`` runs on the actor's workers, for each micro-batch of each optimizer step. It is the per-token
+  term of Slime's policy loss: the log-probability of the token, times its advantage, times the importance
+  ratio when the ratio is inside the trust region, and zero outside it. The ratio compares the trained weights
+  with the weights before the rollout's first optimizer step, not with the weights that sampled the rollout:
+  a report holds no log-probabilities.
+
+The response span of a sample holds two kinds of tokens. An action token is a token that the model generated
+(action mask 1). An observation token is a token between two replies that the environment gave, such as a tool
+result (action mask 0). Only action tokens get an advantage and train.
+
+The two models call ``sao_advantages`` with their own arguments. The critic's lambda is ``--sao-critic-lambda``
+(1 by default: Monte-Carlo returns). The actor's lambda is ``--lambd``, or the length-adaptive lambda
+(``SaoAlgorithm.configure_critic_args``).
+
+CPU parity tests compare these functions with an independent pure-Python oracle
 (``tests/support/reference_algorithms/sao.py``).
 """
 
@@ -29,10 +45,10 @@ def compute_sao_loss(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """SAO policy loss (arXiv:2607.07508, Eqs. 1-3).
 
-    ``ppo_kl = logπrollout − logπθ`` (the caller passes rollout log-probs as the
-    old policy), so ``ratio = exp(−ppo_kl) = exp(logπθ − logπrollout)`` is the DIS
-    ratio ``r_t`` of Eq. 2. The double-sided calibration ``f(r_t; ε_l, ε_h)``
-    (Eq. 3) keeps the ratio strictly inside ``(1 − ε_l, 1 + ε_h)`` and hard-masks
+    ``ppo_kl = logπold − logπθ`` at each token, where ``πold`` is the policy before the rollout's first optimizer
+    step: the actor computes ``logπold`` in a forward pass before it trains. So
+    ``ratio = exp(−ppo_kl) = exp(logπθ − logπold)`` is the DIS ratio ``r_t`` of Eq. 2. The double-sided
+    calibration ``f(r_t; ε_l, ε_h)`` (Eq. 3) keeps the ratio strictly inside ``(1 − ε_l, 1 + ε_h)`` and hard-masks
     everything else to zero — a token outside the trust region contributes no
     policy gradient. ``f`` is applied under stop-gradient, so the surrogate
     ``−sg(f(r_t))·Â_t·logπθ`` yields the exact SAO gradient
@@ -44,9 +60,17 @@ def compute_sao_loss(
     independent pure-Python parity oracle. Returns ``(pg_losses, clipfrac)``,
     where ``clipfrac`` is the per-token masked indicator.
     """
+    # 1. The importance ratio r_t of each token: its probability under the trained weights over its probability
+    #    under the old policy.
     ratio = (-ppo_kl).exp()
+
+    # 2. The trust region: a token whose ratio is strictly inside (1 − eps_clip, 1 + eps_clip_high) keeps its
+    #    ratio as its weight. A token outside gets the weight 0. The weight carries no gradient.
     keep = (ratio > 1.0 - eps_clip) & (ratio < 1.0 + eps_clip_high)
     calibration = torch.where(keep, ratio, torch.zeros_like(ratio)).detach()
+
+    # 3. The loss of each token: −weight · advantage · log-probability. Its gradient moves the policy toward
+    #    the tokens with a positive advantage.
     pg_losses = -calibration * advantages * log_probs
     clipfrac = (~keep).float()
     return pg_losses, clipfrac
@@ -59,11 +83,12 @@ def sao_loss(
     log_probs: torch.Tensor,
     advantages: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Adapt :func:`compute_sao_loss` to Slime's generic pg-loss hook.
+    """Each optimizer step of the actor: the per-token term of Slime's policy loss (``compute_sao_loss``).
 
-    Slime's ``policy_loss_function`` calls ``--custom-pg-loss-function-path``
-    with ``(args, ppo_kl, log_probs, advantages)``; the clip bounds ride on
-    ``args`` exactly as they do for the built-in objectives.
+    Slime's ``policy_loss_function`` calls the hook with the tokens of one micro-batch: ``ppo_kl``, the
+    log-probabilities under the trained weights, and the advantages that ``sao_advantages`` made. The bounds of
+    the trust region are Slime's ``--eps-clip`` and ``--eps-clip-high``. Slime reduces the first result to the
+    policy loss of the micro-batch, and reports the second as ``pg_clipfrac``.
     """
     return compute_sao_loss(ppo_kl, log_probs, advantages, args.eps_clip, args.eps_clip_high)
 
@@ -77,7 +102,7 @@ def get_skip_observation_advantages_and_returns(
     gamma: float,
     lambd: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Skip-observation token-level GAE for SAO (arXiv:2607.07508, Eqs. 4-5).
+    """Skip-observation token-level GAE for SAO (arXiv:2607.07508, Eqs. 4-5), for one sample.
 
     ``action_mask[t] == 1`` marks a model-generated (action) token; ``0`` marks
     an environment/observation token. The TD recurrence runs over action tokens
@@ -95,6 +120,8 @@ def get_skip_observation_advantages_and_returns(
     """
     from megatron.core import mpu
 
+    # 1. With context parallelism a rank holds a slice of the response: gather the values and the action mask
+    #    of the whole response.
     cp_size = mpu.get_context_parallel_world_size()
     if cp_size > 1:
         from slime.backends.megatron_utils.cp_utils import all_gather_with_cp
@@ -107,13 +134,17 @@ def get_skip_observation_advantages_and_returns(
         full_values = values
         full_action_mask = action_mask
 
-    # The scalar reward is a terminal reward on the last action token of the
-    # whole response; build per-token rewards on the gathered sequence.
+    # 2. The reward of the rollout is a terminal reward: it goes to the last action token of the whole
+    #    response, and every other token has the reward 0.
     full_rewards = torch.zeros_like(full_values)
     action_positions = torch.nonzero(full_action_mask, as_tuple=False)
     if action_positions.numel() > 0:
         full_rewards[int(action_positions[-1].item())] = float(reward)
 
+    # 3. GAE from the last token to the first, over the action tokens only. The TD residual of an action token
+    #    is reward + gamma · (value of the next action token) − value, and the advantage is the residual plus
+    #    gamma · lambda · (advantage of the next action token). An observation token is skipped: it gets no
+    #    advantage, and the next action token after it stays the "next" one.
     advantages = torch.zeros_like(full_values)
     returns = torch.zeros_like(full_values)
     last_gae = 0.0
@@ -126,29 +157,31 @@ def get_skip_observation_advantages_and_returns(
         delta = full_rewards[t] + gamma * next_value - full_values[t]
         last_gae = delta + gamma * lambd * last_gae
         advantages[t] = last_gae
+        # The return of an action token, which is the critic's target: its advantage plus its value.
         returns[t] = last_gae + full_values[t]
         next_value = full_values[t]
 
+    # 4. With context parallelism, each rank keeps its own slice of the results.
     if cp_size > 1:
         from slime.backends.megatron_utils.cp_utils import slice_log_prob_with_cp
 
         advantages = slice_log_prob_with_cp(advantages, total_len, response_len)
         returns = slice_log_prob_with_cp(returns, total_len, response_len)
 
+    # The advantages carry no gradient into the policy loss.
     return advantages.detach(), returns
 
 
 @worker_hook("custom_advantage_function_path")
 def sao_advantages(args: Namespace, rollout_data: dict[str, Any]) -> None:
-    """Populate SAO advantages/returns via Slime's custom-advantage hook.
+    """Before a model trains a rollout: the advantage and the return of each response token, from the critic's values.
 
-    Single-Rollout Asynchronous Optimization (arXiv:2607.07508):
-    skip-observation GAE over action tokens with the critic's values. The
-    scalar rollout reward lands on the last action token; observation tokens
-    are excluded from the recurrence so the value model never has to predict
-    an environment state it did not generate. Sets
-    ``rollout_data["advantages"]`` and ``rollout_data["returns"]`` in place,
-    as ``--custom-advantage-function-path`` requires.
+    Slime calls the hook through ``--custom-advantage-function-path``, on the critic's workers and on the
+    actor's workers. ``rollout_data`` holds the samples of the rollout with ``values``, the critic's value at
+    each response token: the critic's own forward pass gives them on its workers, and the actor's workers get
+    them from the critic's last update (``SaoAlgorithm.train``). The hook sets ``rollout_data["advantages"]`` and
+    ``rollout_data["returns"]`` in place: one tensor for each sample, by skip-observation GAE
+    (``get_skip_observation_advantages_and_returns``). ``ValueError``: the data holds no values.
     """
     values = rollout_data.get("values")
     if values is None:
@@ -165,6 +198,7 @@ def sao_advantages(args: Namespace, rollout_data: dict[str, Any]) -> None:
     advantages: list[torch.Tensor] = []
     returns: list[torch.Tensor] = []
     for i in range(len(values)):
+        # 1. The GAE lambda of the sample. The critic's arguments always give a fixed lambda.
         if use_length_adaptive:
             # Length-adaptive lambda (Section 4): longer responses use a
             # lambda closer to 1 (less bias). Keyed on response_lengths[i],
@@ -176,6 +210,9 @@ def sao_advantages(args: Namespace, rollout_data: dict[str, Any]) -> None:
             sample_lambda = min(max(sample_lambda, 0.0), 1.0)
         else:
             sample_lambda = args.lambd
+
+        # 2. The advantages and the returns of the sample's action tokens, from the critic's values and the
+        #    sample's reward.
         adv_i, ret_i = get_skip_observation_advantages_and_returns(
             total_lengths[i],
             response_lengths[i],

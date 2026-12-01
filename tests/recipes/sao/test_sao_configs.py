@@ -656,7 +656,7 @@ def test_critic_steps_per_actor_defaults_to_the_paper_k() -> None:
 
     assert args.critic_steps_per_actor is None
     bound = resolve_loss_family("sao", SLIME_OBJECTIVES).bind(critic_steps_per_actor=args.critic_steps_per_actor)
-    assert bound._schedule.critic_steps_per_actor == 2
+    assert bound.schedule.critic_steps_per_actor == 2
 
 
 if __name__ == "__main__":

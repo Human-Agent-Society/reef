@@ -59,8 +59,8 @@ def test_sao_takes_its_lag_bound_in_its_own_settings() -> None:
             recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT
         ).pipeline.record2sample
 
-    assert stage({}).max_artifact_lag == 0
-    assert stage({"max_artifact_lag": 18}).max_artifact_lag == 18
+    assert stage({}).settings.max_artifact_lag == 0
+    assert stage({"max_artifact_lag": 18}).settings.max_artifact_lag == 18
     with pytest.raises(PluginConfigError, match="max_artifact_lag must be a non-negative int"):
         stage({"max_artifact_lag": -1})
 

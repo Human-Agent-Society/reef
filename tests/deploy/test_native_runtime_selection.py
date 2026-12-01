@@ -79,7 +79,7 @@ def test_slime_without_serving_builds_the_component_and_a_null_runtime(created):
         )
         # The recipe declares sao by name; each job's driver, a new process, gets its reference.
         assert (settings.loss_family, settings.recipe) == (
-            "recipes.sao.slime:SaoAlgorithm",
+            "recipes.sao.slime.algorithm:SaoAlgorithm",
             "recipes.sao.recipe:SAORecipe",
         )
         assert (settings.ray_address, settings.namespace) == ("ray://head:10001", "training-cluster")

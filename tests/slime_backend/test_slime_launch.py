@@ -164,7 +164,7 @@ def test_the_factory_builds_only_the_training_component(tmp_path, created_compon
     (settings,) = created_components["settings"]
     # The recipe declares sao by name; the drivers get its reference and the recipe's declaration.
     assert (settings.loss_family, settings.ray_address, settings.train_timeout_s) == (
-        "recipes.sao.slime:SaoAlgorithm",
+        "recipes.sao.slime.algorithm:SaoAlgorithm",
         "ray://head:10001",
         600,
     )

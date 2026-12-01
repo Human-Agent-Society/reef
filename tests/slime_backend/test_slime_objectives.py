@@ -9,7 +9,7 @@ import pytest
 from tests.support.objectives import SLIME_OBJECTIVES
 from tests.support.trajectories import policy_trajectory
 
-from recipes.sao.slime import SaoObjective
+from recipes.sao.slime.algorithm import SaoAlgorithm
 from recipes.tttd.advantages import adaptive_entropic_advantages
 from recipes.tttd.recipe import TTTDRecipe
 from recipes.tttd.slime.algorithm import TttdAlgorithm
@@ -132,7 +132,7 @@ def test_a_recipe_provides_its_loss_family_with_its_objective():
 def test_a_job_checks_its_schedule_against_its_objective():
     # An objective only says what its loss tolerates: SAO's clipped ratio
     # accepts a second pass, TTTD's unclipped importance sampling does not.
-    assert SaoObjective.supports_multiple_epochs is True
+    assert SaoAlgorithm.supports_multiple_epochs is True
     assert TttdAlgorithm.supports_multiple_epochs is False
     resolve_objective("sao", SLIME_OBJECTIVES).validate_scheduling(StepScheduling(epochs=2))
     with pytest.raises(ValueError, match="'tttd' does not support 2 epochs per job"):
@@ -142,7 +142,7 @@ def test_a_job_checks_its_schedule_against_its_objective():
 
 def test_objectives_keep_each_sample_its_own_rollout_by_default():
     assert SlimeObjective.rollout_unit == "sample"
-    assert SaoObjective.rollout_unit == TttdAlgorithm.rollout_unit == "sample"
+    assert SaoAlgorithm.rollout_unit == TttdAlgorithm.rollout_unit == "sample"
 
 
 def test_a_skipped_job_keeps_the_proposed_state_without_resolving_a_loss():

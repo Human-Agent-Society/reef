@@ -14,7 +14,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from tests.support.objectives import SLIME_OBJECTIVES
 
-from recipes.sao.slime import CRITIC_ATTENTION_PARAM_PATTERN, SaoSchedule
+from recipes.sao.slime.algorithm import CRITIC_ATTENTION_PARAM_PATTERN, SaoSchedule
 from recipes.tttd.recipe import TTTDRecipe
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.slime_backend.algorithm import WORKER_HOOKS, SlimeAlgorithm

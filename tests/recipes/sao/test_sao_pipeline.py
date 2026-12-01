@@ -31,7 +31,8 @@ from tests.support.stored_checkpoints import store_checkpoints
 from tests.support.trajectories import policy_trajectory
 
 from recipes.sao import SAORecipe
-from recipes.sao.stages import SAOJobData, SAOSamples, SAOSettings
+from recipes.sao.jobs import SAOJobData
+from recipes.sao.samples import SAOSamples
 from reef.artifact import CachedRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.artifact.artifact import SnapshotRef
 from reef.control.dispatcher import Dispatcher
@@ -67,7 +68,7 @@ EXAMPLES = Path(__file__).resolve().parents[3] / "recipes" / "sao" / "examples"
 def sao_processor(context: PipelineContext, job_samples: int | None = None) -> TrainingPipeline:
     return TrainingPipeline(
         context,
-        record2sample=SAOSamples(context, SAOSettings()),
+        record2sample=SAOSamples.from_config({}, context=context, environ={}),
         sample2job=SAOJobData(context, None, job_samples),
     )
 

@@ -27,8 +27,8 @@ def _sao_backend_args(**overrides):
     values = {
         "loss_type": "policy_loss",
         "use_rollout_logprobs": False,
-        "custom_advantage_function_path": "recipes.sao.slime.objective.sao_advantages",
-        "custom_pg_loss_function_path": "recipes.sao.slime.objective.sao_loss",
+        "custom_advantage_function_path": "recipes.sao.slime.worker.sao_advantages",
+        "custom_pg_loss_function_path": "recipes.sao.slime.worker.sao_loss",
         "use_critic": True,
         "eps_clip": 0.3,
         "eps_clip_high": 5.0,

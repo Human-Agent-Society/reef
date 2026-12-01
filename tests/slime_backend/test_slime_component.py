@@ -1799,8 +1799,8 @@ def sao_backend_args(**overrides) -> SimpleNamespace:
     values = {
         "loss_type": "policy_loss",
         "use_rollout_logprobs": False,
-        "custom_advantage_function_path": "recipes.sao.slime.objective.sao_advantages",
-        "custom_pg_loss_function_path": "recipes.sao.slime.objective.sao_loss",
+        "custom_advantage_function_path": "recipes.sao.slime.worker.sao_advantages",
+        "custom_pg_loss_function_path": "recipes.sao.slime.worker.sao_loss",
         "use_critic": True,
         "eps_clip": 0.3,
         "eps_clip_high": 5.0,
@@ -1837,7 +1837,7 @@ def test_sao_options_are_stripped_from_slimes_arguments_and_projected_onto_args(
     # The --sao-* family is owned by the sao plugin: the component strips the
     # flags before Slime's parser sees them and projects the values back onto
     # args so the Megatron-side advantage function can observe them.
-    from recipes.sao.slime import SaoSettings
+    from recipes.sao.slime.algorithm import SaoSettings
 
     spec = resolve_loss_family("sao", OBJECTIVES)
     settings_value, remaining = spec.parse_specific_options(

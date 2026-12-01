@@ -2,7 +2,7 @@
 
 The reference (torch/numpy free) is the source of truth for SAO numerics and is
 exercised by ``test_sao_reference.py``. The tensor code in
-``recipes/sao/slime/objective.py`` is a tensor
+``recipes/sao/slime/worker.py`` is a tensor
 transcription of it, reached by Slime through its generic custom-function
 hooks. These tests run both on the same inputs and assert equality, so a
 divergence between the transcription and the spec fails loudly.
@@ -58,7 +58,7 @@ from argparse import Namespace
 from tests.support.reference_algorithms import sao
 
 from recipes.sao.recipe import SAORecipe
-from recipes.sao.slime.objective import compute_sao_loss, get_skip_observation_advantages_and_returns, sao_advantages
+from recipes.sao.slime.worker import compute_sao_loss, get_skip_observation_advantages_and_returns, sao_advantages
 from reef.train.slime_backend.loss_families import resolve_loss_family
 
 #: The objectives and loss families that the SAO recipe provides on Slime.
