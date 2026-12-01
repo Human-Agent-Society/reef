@@ -13,7 +13,7 @@ from reef.core.job_data import JobData, Sample, SampleKind
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.reports import ReportBase
 from reef.recipe import WeightTrainingRecipe, load_recipe
-from reef.samples import NoSamples, ReportContext, ReportSamples, SkippedReport
+from reef.samples import NoSamples, Record2Sample, ReportContext, ReportSamples, SkippedReport
 from reef.testing import OfflinePipeline
 from reef.train.objectives import RecipeObjectives, declared_algorithms, declared_objectives
 from reef.train.pipeline import PipelineSpec
@@ -226,6 +226,32 @@ def test_a_stage_refuses_a_setting_that_its_settings_type_does_not_have() -> Non
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("base", "old_reference", "new_reference"),
+    [
+        (Record2Sample, "reef.recipe.sft.stages:SFTSamples", "reef.recipe.sft.samples:SFTSamples"),
+        (Sample2Job, "reef.recipe.sft.stages:SFTJobData", "reef.recipe.sft.jobs:SFTJobData"),
+        (Sample2Job, "reef.recipe.dataset.stages:DatasetJobData", "reef.recipe.dataset.jobs:DatasetJobData"),
+        (
+            Record2Sample,
+            "reef.recipe.generated_tasks.stages:GeneratedTaskSamples",
+            "reef.recipe.generated_tasks.samples:GeneratedTaskSamples",
+        ),
+        (
+            Sample2Job,
+            "reef.recipe.generated_tasks.stages:GeneratedTaskJobData",
+            "reef.recipe.generated_tasks.jobs:GeneratedTaskJobData",
+        ),
+    ],
+)
+def test_a_deployment_file_can_name_a_built_in_stage_by_its_old_path(
+    base: type[Record2Sample] | type[Sample2Job], old_reference: str, new_reference: str
+) -> None:
+    old_class = base.resolve_class(old_reference, setting="pipeline")
+    assert old_class is base.resolve_class(new_reference, setting="pipeline")
+    assert f"{old_class.__module__}:{old_class.__name__}" == new_reference
+
+
 def test_a_recipe_without_declarations_makes_no_sample_and_names_no_algorithm() -> None:
     assert WeightTrainingRecipe.pipeline_spec() == PipelineSpec(record2sample=NoSamples, sample2job=NoJobData)
     assert WeightTrainingRecipe.default_parameters() == {}
