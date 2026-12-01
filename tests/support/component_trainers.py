@@ -286,7 +286,7 @@ def harness_recipe(
     ``harness.txt`` = ``harness seed``, or from no file when ``seeded`` is False."""
     return TextHarnessRecipe(
         evolution=EvolutionSettings(),
-        evaluation=EvaluationSettings(policy="none"),
+        evaluation_settings=EvaluationSettings(policy="none"),
         pipeline_stages=stages,
         start=seeded_start(HARNESS) if seeded else DefaultStart(),
         training_mode=training_mode,

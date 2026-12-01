@@ -425,7 +425,7 @@ def committed_archive(service: RunService, tasks: Sequence[str], served: Harness
         service.history(),
         tasks,
         texts_of(served, get_adapter("pi").layout, COMPONENTS),
-        repeats=service.recipe.evaluation.repeats,
+        repeats=service.recipe.evaluation_settings.repeats,
         rng_seed=seed,
     )
 

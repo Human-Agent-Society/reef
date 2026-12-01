@@ -27,7 +27,14 @@ from reef.evaluation.harness.evaluator import (
     HarnessTaskEvaluator,
 )
 from reef.evaluation.harness.history import CandidateRecord, DecisionRecord, History, RunRecord
-from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy, NoEvaluationPolicy, TaskScorePolicy
+from reef.evaluation.harness.policy import (
+    POLICY_CLASSES,
+    ComparePolicy,
+    FloorPolicy,
+    NoEvaluationPolicy,
+    PublicationPolicy,
+    TaskScorePolicy,
+)
 from reef.evaluation.harness.runner import EvaluationWorkerPool, TaskEvaluationWorker, evaluation_selection
 from reef.evaluation.harness.scoring import (
     FailureObservation,
@@ -41,6 +48,7 @@ from reef.evaluation.harness.tasks import EvaluationTasks, JobTasks, TaskCollect
 
 __all__ = [
     "EVALUATION_SIDES",
+    "POLICY_CLASSES",
     "CandidateRecord",
     "ComparePolicy",
     "DecisionRecord",
@@ -56,6 +64,7 @@ __all__ = [
     "History",
     "JobTasks",
     "NoEvaluationPolicy",
+    "PublicationPolicy",
     "RunRecord",
     "ScoredRun",
     "TaskCollector",

@@ -84,7 +84,7 @@ class ReefineRecipe(HarnessEvolutionRecipe):
     training_mode: str = config_field("manual")
 
     def __post_init__(self) -> None:
-        evolution, evaluation = self.evolution, self.evaluation
+        evolution, evaluation = self.evolution, self.evaluation_settings
         try:
             descriptor = get_adapter(evolution.adapter)
         except DescriptorError as exc:
@@ -94,7 +94,7 @@ class ReefineRecipe(HarnessEvolutionRecipe):
             # that form, scored by its verifier.
             tasks = tuple(HEALTH_TASK_DIRECTORY if task.startswith("[health]") else task for task in evaluation.tasks)
             if tasks != evaluation.tasks:
-                object.__setattr__(self, "evaluation", replace(evaluation, tasks=tasks))
+                object.__setattr__(self, "evaluation_settings", replace(evaluation, tasks=tasks))
         # The agent answers requests on pi alone; on another adapter the served model does, so no agent is
         # built, jailed or warned about. On pi it runs unless the section is null, on the harness's own binary.
         agent = evolution.agent if evolution.adapter == EXTENSION_ADAPTER else None

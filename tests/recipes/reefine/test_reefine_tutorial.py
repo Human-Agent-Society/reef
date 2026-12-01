@@ -113,7 +113,7 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     component = configured_component(built, live)
     assert isinstance(component.method, ReefineMethod) and component.agent is None
     assert built.training_mode == "manual"
-    assert (built.evaluation.policy, built.evaluation.floor_score) == ("floor", 1.0)
+    assert (built.evaluation_settings.policy, built.evaluation_settings.floor_score) == ("floor", 1.0)
     assert isinstance(component.scorer, AnswerScorer)
     assert harness_models(built, live).served().model == "provider/model-a"
     # No seed in the deployment: the first tree is the recipe's own, the starter skill.

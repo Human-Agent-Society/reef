@@ -185,7 +185,7 @@ def test_the_example_deploys_the_method_without_runs_and_a_bad_setting_is_refuse
     recipe = load_recipe(HarnessEvolutionRecipe, config, {})
     component = configured_component(recipe)
     assert isinstance(component.method, ReasoningBank) and component.method.settings.max_items == 50
-    assert (recipe.evaluation.policy, component.scorer) == ("none", None)
+    assert (recipe.evaluation_settings.policy, component.scorer) == ("none", None)
     assert recipe.pipeline_stages is not None and recipe.pipeline_stages.record2sample.plugin_class is InferenceSamples
     with pytest.raises(PluginConfigError, match="max_items_per_trace must be at least 1"):
         ReasoningBank.from_config({"max_items_per_trace": 0})

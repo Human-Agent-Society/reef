@@ -47,7 +47,7 @@ def test_dotted_recipe_defaults_and_config_are_independent() -> None:
     rule = built.activation_rule()
     assert isinstance(rule, AlwaysActivate) and rule.review_kinds == {"extension"}
     # The floor: the candidate alone must pass every evaluation task; the current snapshot is not run.
-    assert (built.evaluation.policy, built.evaluation.floor_score) == ("floor", 1.0)
+    assert (built.evaluation_settings.policy, built.evaluation_settings.floor_score) == ("floor", 1.0)
     assert isinstance(component.scorer, AnswerScorer)
     # Without evolution.seed the first tree is the packaged one: the starter skill.
     assert built.seed == HarnessTree.read(SEED_DIRECTORY)
@@ -78,7 +78,9 @@ def test_evolution_overrides_and_training_fields_remain_available(tmp_path: Path
     assert built.training_mode == "manual" and built.stages().sample2job.config == {"batch_size": 3}
     assert built.seed == HarnessTree({"rules.md": "Answer in one line.\n"})
     assert isinstance(built.activation_rule(), NeverActivate)
-    assert built.evaluation.policy == "compare" and isinstance(configured_component(built).scorer, AnswerScorer)
+    assert built.evaluation_settings.policy == "compare" and isinstance(
+        configured_component(built).scorer, AnswerScorer
+    )
 
 
 @pytest.mark.parametrize(
@@ -112,14 +114,14 @@ def test_on_terminus_the_health_task_runs_as_the_shipped_task_directory(tmp_path
     section = {"adapter": "terminus", "evaluation": {"tasks": [HEALTH, "/tasks/own-task"]}}
     built = load_recipe(ReefineRecipe, {"evolution": section}, {})
     assert isinstance(built, ReefineRecipe)
-    assert built.evaluation.tasks == (HEALTH_TASK_DIRECTORY, "/tasks/own-task")
+    assert built.evaluation_settings.tasks == (HEALTH_TASK_DIRECTORY, "/tasks/own-task")
     health = Path(HEALTH_TASK_DIRECTORY)
     for name in ("instruction.md", "task.toml", "tests/test.sh", "environment/Dockerfile"):
         assert (health / name).is_file(), name
     assert "reef-ok" in (health / "tests/test.sh").read_text()
     # A prompt adapter keeps the prompt.
     pi = load_recipe(ReefineRecipe, {"evolution": {**section, "adapter": "pi", "agent": None}}, {})
-    assert isinstance(pi, ReefineRecipe) and pi.evaluation.tasks[0] == HEALTH
+    assert isinstance(pi, ReefineRecipe) and pi.evaluation_settings.tasks[0] == HEALTH
 
     def ran(rewards: dict[str, float], error: str = "") -> TaskResult:
         row = trial_record(HEALTH_TASK_DIRECTORY, rewards, tmp_path, error)

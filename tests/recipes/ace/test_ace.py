@@ -111,7 +111,7 @@ def test_two_steps_grow_the_playbook_that_pi_serves_with_no_run(tmp_path: Path) 
     )
     recipe = HarnessEvolutionRecipe(
         evolution=EvolutionSettings(state_dir=str(tmp_path / "harness")),
-        evaluation=EvaluationSettings(policy="none"),
+        evaluation_settings=EvaluationSettings(policy="none"),
         seed=PI_SEED,
         models={"ace": chat},
     )
@@ -243,5 +243,5 @@ def test_the_example_serves_ace_on_pi_with_no_evaluation(monkeypatch: pytest.Mon
     component = configured_component(recipe)
     assert isinstance(component.method, ACE)
     assert component.method.settings == ACESettings(max_bullets=100, prune_margin=2)
-    assert (recipe.evolution.adapter, recipe.evaluation.policy, component.scorer) == ("pi", "none", None)
+    assert (recipe.evolution.adapter, recipe.evaluation_settings.policy, component.scorer) == ("pi", "none", None)
     assert set(recipe.seed.files) == {"rules.md"}

@@ -164,7 +164,7 @@ def _trained_composite(tmp_path: Path, *, config_first: bool = False) -> tuple[C
     report. ``config_first`` lists the config component first."""
     harness = HarnessEvolutionRecipe(
         evolution=EvolutionSettings(),
-        evaluation=EvaluationSettings(policy="none"),
+        evaluation_settings=EvaluationSettings(policy="none"),
         seed=HarnessTree({"rules.md": "seed"}),
         pipeline_stages=job_sized_stages(PipelineSpec(ThresholdSamples, ThresholdJobData)),
     )
@@ -271,7 +271,9 @@ def test_composite_recipe_rejects_incoherent_components(tmp_path: Path) -> None:
     with pytest.raises(RecipeConfigError, match="reserves"):
         CompositeRecipe(components={"step": _TreeRecipe(), "config": _ConfigRecipe()})
     # A process has one harness training component, so the mapping holds at most one harness recipe.
-    harness = HarnessEvolutionRecipe(evolution=EvolutionSettings(), evaluation=EvaluationSettings(policy="none"))
+    harness = HarnessEvolutionRecipe(
+        evolution=EvolutionSettings(), evaluation_settings=EvaluationSettings(policy="none")
+    )
     with pytest.raises(RecipeConfigError, match=r"\['first', 'second'\] each evolve a harness"):
         CompositeRecipe(components={"first": harness, "second": harness})
     two_trees = CompositeRecipe(components={"a": _TreeRecipe(), "b": _TreeRecipe()})
@@ -308,7 +310,7 @@ def test_each_component_of_an_item_root_is_checked_by_its_own_backend(tmp_path: 
         components={
             "weights": SAORecipe(),
             "harness": HarnessEvolutionRecipe(
-                evolution=EvolutionSettings(), evaluation=EvaluationSettings(policy="none")
+                evolution=EvolutionSettings(), evaluation_settings=EvaluationSettings(policy="none")
             ),
         }
     )

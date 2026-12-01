@@ -171,7 +171,7 @@ def run_reef(tmp_path: Path, iterations: int) -> tuple[Archive, dict[int, dict[s
     def committed_archive(state: dict[str, Any], text: str) -> Archive:
         archive = HarnessState.from_json(state).method_files.get(ARCHIVE_FILE)
         return archive_for_job(
-            archive, backend.history, validation, {"rules.md": text}, repeats=recipe.evaluation.repeats
+            archive, backend.history, validation, {"rules.md": text}, repeats=recipe.evaluation_settings.repeats
         )
 
     state = dict(HarnessState().to_json())

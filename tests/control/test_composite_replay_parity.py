@@ -422,7 +422,7 @@ def tttd_report(record_id: str, reference: str, rollout: int, score: float) -> A
 def tttd_failed_step(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
     harness = _TTTDHarnessRecipe(
         evolution=EvolutionSettings(),
-        evaluation=EvaluationSettings(policy="none"),
+        evaluation_settings=EvaluationSettings(policy="none"),
         pipeline_stages=tttd_stages(),
         start=seeded_start(HARNESS),
     )

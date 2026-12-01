@@ -280,7 +280,7 @@ def test_the_serve_file_boots_the_recipe_through_the_loader(tmp_path, monkeypatc
     tasks = built.configured_tasks()
     assert len(tasks) == 3
     assert all(any(task.startswith(prefix) for prefix in evolution.ANSWERS) for task in tasks)
-    assert (built.training_mode, built.evaluation.policy) == ("auto", "compare")
+    assert (built.training_mode, built.evaluation_settings.policy) == ("auto", "compare")
     component = harness_component(live)
     assert type(component.method).__name__ == "RulesMethod" and type(component.scorer).__name__ == "AnswerScorer"
     # The seed is the starter rules and carries no provider; the binding comes from the runtime.
