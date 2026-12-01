@@ -168,7 +168,9 @@ job to the batch of one optimizer step, so each job is one step
 - ``name`` is the value of each job's ``objective`` parameter, and the prefix of the algorithm's Slime flags.
 - The class writes no ``prepare_job``. The default trains every job without advantages: the signal of a sample is
   its teacher's distribution, which the GPU workers compute.
-- ``settings_type`` holds the options of the loss, with SDFT's defaults:
+- ``worker_module`` names the module that each GPU worker imports for the loss.
+- ``settings_type`` holds the options of the loss, with SDFT's defaults. A deployment sets them under
+  ``recipe.algorithm``, with a hyphen for each underscore:
 
 .. code:: python
 
@@ -178,10 +180,6 @@ job to the batch of one optimizer step, so each job is one step
    teacher_update_rate: float = 0.01
    importance_sampling_cap: float = 2.0
    skip_response_tokens: int = 0
-
-A deployment sets them under ``recipe.algorithm``, with a hyphen for each underscore.
-
-- ``worker_module`` names the module that each GPU worker imports for the loss.
 
 The base class ``DistillAlgorithm`` holds what SDFT shares with the other distillation recipes: it parses the
 options, and shapes each sample into the row that the workers get, with the teacher sequence beside the student's.

@@ -405,8 +405,8 @@ both base classes.
 ``divergence`` of the algorithm ``sdft`` is the flag ``--sdft-divergence``. The backend itself is the deployment's
 choice, ``training.backend`` (`Run Reef in production <../user-guide/production.rst#train>`__).
 
-**Without it.** A recipe that names no ``algorithm`` gives a job no algorithm, and the training service refuses
-the job unless a training request names one.
+**Without it.** A recipe that names no ``algorithm`` gives a job no algorithm. A job then trains only when the
+deployment's ``recipe.config.job-parameters`` or a training request names one in the parameter ``objective``.
 
 6. Name the classes in the recipe class
 ---------------------------------------
@@ -439,8 +439,9 @@ its ``name`` and the four attributes (`recipes/minimal/recipe.py <../../recipes/
 
 **Reef finds it** by the reference that a deployment file gives: ``recipe.implementation`` is
 ``<package>.<module>:<Class>``. No other registration exists. ``reef serve`` imports the package from the directory
-of the deployment file or a parent directory, or as an installed package. Reef refuses a class whose attribute
-names a class of the wrong kind when Python defines the recipe class, so a wrong declaration fails at import.
+of the deployment file or a parent directory, or as an installed package. Reef loads the four classes when
+``reef serve`` starts: a class that does not import, or an ``algorithm`` that is no algorithm class, stops the
+deployment at startup with a message that names it.
 
 Each section of the deployment file configures the class of the attribute with the same name:
 

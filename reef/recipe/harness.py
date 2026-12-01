@@ -24,11 +24,10 @@ The first three have these defaults. A deployment may also use the base class an
     evolution:
       adapter: pi
       seed: seed/
-      method: recipes.gepa:GEPA
-      models: {reflection: {url: ..., model: ..., api_key_env: OPENAI_API_KEY}}
+      method: methods.add_tool:AddTool
       evaluation:
         tasks: [...]
-        scorer: harness.aime:AIMEAnswerScorer
+        scorer: methods.scoring:ExactAnswer
         policy: compare
 """
 
