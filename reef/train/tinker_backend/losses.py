@@ -2,7 +2,7 @@
 
 Tinker computes the loss on its side: ``forward_backward`` takes the name of a
 Tinker built-in loss function and, per sample, the ``loss_fn_inputs`` that
-function reads. A :class:`TinkerLoss` therefore names the built-in ``loss_fn``
+function reads. A :class:`TinkerAlgorithm` therefore names the built-in ``loss_fn``
 it trains with and shapes those inputs from Reef's captured rows. The
 built-in families here are ``importance_sampling`` and ``sft`` (Tinker's
 ``cross_entropy``); a method may select another built-in and shape its inputs
@@ -22,11 +22,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 
-from reef.core.job_data import JobData, TrajectorySample, trajectories
-from reef.train.objectives import BackendAlgorithm
+from reef.core.job_data import TrajectorySample
+from reef.train.objectives import Algorithm
 from reef.train.tinker_backend.config import ScoreCentering
-from reef.train.tinker_backend.schedule import RolloutUnit, StepScheduling, next_steps
-from reef.train.tinker_backend.signals import TrainingSignal
+from reef.train.tinker_backend.schedule import RolloutUnit, StepScheduling
 from reef.train.types.rows import policy_row_violation
 
 #: The sampler log probability of an untrained position's head; its probability is zero in float32.
@@ -39,12 +38,12 @@ class TokenRow:
 
     ``tokens`` is the prompt and the response, ``mask`` has one 0/1 entry per
     response token, and ``logprobs`` one rollout log probability per response
-    token, or is empty: for a loss that reads none (``TinkerLoss.uses_rollout_log_probs``), and for a
+    token, or is empty: for a loss that reads none (``TinkerAlgorithm.uses_rollout_log_probs``), and for a
     rendered trajectory, whose log probabilities the client computes with the weights of the job's start before
     it trains the row (``TinkerSDKClient.train``).
     ``advantage`` is finite; a loss without advantages ignores it.
     ``topk_indices`` and ``topk_log_probs`` are both empty, for a loss that
-    reads no sampler head (``TinkerLoss.sampler_topk`` 0), or hold one row per
+    reads no sampler head (``TinkerAlgorithm.sampler_topk`` 0), or hold one row per
     response token: the sampler's most likely token IDs and their log
     probabilities, rows of equal length at each token (empty at an untrained one).
     """
@@ -116,7 +115,7 @@ class MatrixInput:
     """A two-dimensional ``loss_fn_inputs`` value, which the SDK client sends as a ``[len(rows), width]`` tensor.
 
     Values: ``rows`` is non-empty, of one width of at least 1, with ints for ``dtype`` ``int64`` and finite
-    numbers for ``float32``. Purpose: a ``TinkerLoss`` returns it among its inputs; ``TinkerSDKClient.train``
+    numbers for ``float32``. Purpose: a ``TinkerAlgorithm`` returns it among its inputs; ``TinkerSDKClient.train``
     converts it.
     """
 
@@ -132,7 +131,7 @@ class MatrixInput:
             raise ValueError("a float32 Tinker matrix input holds finite numbers")
 
 
-class TinkerLoss(BackendAlgorithm, ABC):
+class TinkerAlgorithm(Algorithm, ABC):
     """One algorithm on Tinker: what each job trains, a built-in ``loss_fn``, and the inputs it reads.
 
     Once for each job, ``prepare_job`` gets the job's complete data and returns what the job trains; the default
@@ -159,17 +158,6 @@ class TinkerLoss(BackendAlgorithm, ABC):
     uses_advantages = True
     supports_multiple_epochs: bool = False
     rollout_unit: RolloutUnit = "sample"
-
-    def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
-        """What one job trains, from the job's complete data and the algorithm's state after the jobs before.
-
-        The result says whether the job trains, gives each sample's advantage when the loss reads one, and
-        proposes the next state; the component commits the state with the job's last checkpoint. The method
-        mutates neither argument. Default: every job trains, without advantages, and the state counts the jobs
-        (``steps``).
-        """
-        steps = next_steps(state)
-        return TrainingSignal("train", {"steps": steps}, {"steps": steps, "samples": len(trajectories(data))})
 
     def validate_scheduling(self, scheduling: StepScheduling) -> None:
         """Raise ``ValueError`` for a job schedule whose passes this algorithm's loss cannot train correctly.
@@ -207,7 +195,11 @@ class TinkerLoss(BackendAlgorithm, ABC):
         """
 
 
-class ImportanceSamplingLoss(TinkerLoss):
+#: The older name of ``TinkerAlgorithm``, for a recipe that still imports it.
+TinkerLoss = TinkerAlgorithm
+
+
+class ImportanceSamplingLoss(TinkerAlgorithm):
     """The trajectory advantage on every response token the loss mask selects."""
 
     name = "importance_sampling"
@@ -222,7 +214,7 @@ class ImportanceSamplingLoss(TinkerLoss):
         return [row.inputs([row.advantage * mask for mask in row.mask]) for row in rows]
 
 
-class ScoreCenteredLoss(TinkerLoss):
+class ScoreCenteredLoss(TinkerAlgorithm):
     """``importance_sampling``'s advantages on Spindle's ``cispo`` loss with score centering (arXiv:2609.20807).
 
     ``cispo`` weights each sampled token's score by ``clamp(p / q, weight_low, weight_high)`` instead of the full
@@ -287,7 +279,7 @@ class ScoreCenteredLoss(TinkerLoss):
         return result
 
 
-class CrossEntropyLoss(TinkerLoss):
+class CrossEntropyLoss(TinkerAlgorithm):
     """Supervised fine-tuning: Tinker's ``cross_entropy`` on every response token the loss mask selects."""
 
     name = "sft"
@@ -314,7 +306,7 @@ class CrossEntropyLoss(TinkerLoss):
         ]
 
 
-class TinkerCustomLoss(TinkerLoss):
+class TinkerCustomLoss(TinkerAlgorithm):
     """A loss family computed on the Reef host through ``forward_backward_custom``.
 
     Tinker runs the forward pass and hands back each sample's token log

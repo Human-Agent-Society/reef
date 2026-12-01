@@ -17,6 +17,7 @@ from typing import Any, ClassVar
 
 from reef.core.job_data import SampleKind
 from reef.core.reports import TeacherContextReport
+from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.sft.jobs import SFTJobData
 from reef.recipe.sft.samples import SFTSamples
@@ -72,6 +73,8 @@ class SFTRecipe(WeightTrainingRecipe):
     jobs = SFTJobData
     # training: the built-in sft algorithm. Every job trains, with cross-entropy on each turn that trains.
     algorithm = "sft"
+    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    evaluation = AlwaysActivate
 
     @classmethod
     def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:

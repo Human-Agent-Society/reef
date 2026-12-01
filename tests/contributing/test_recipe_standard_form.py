@@ -60,10 +60,8 @@ def test_the_repository_has_the_recipes_that_the_test_checks() -> None:
 @pytest.mark.parametrize("recipe", RECIPES, ids=reference)
 def test_a_recipe_class_names_one_class_for_each_service(recipe: type[Recipe]) -> None:
     declared = vars(recipe)
-    services = ["report", "samples", "jobs", "algorithm"]
-    if issubclass(recipe, HarnessEvolutionRecipe):
-        services.append("evaluation")
-    elif not issubclass(recipe, WeightTrainingRecipe):
+    services = ["report", "samples", "jobs", "algorithm", "evaluation"]
+    if not issubclass(recipe, (HarnessEvolutionRecipe, WeightTrainingRecipe)):
         pytest.fail(f"{reference(recipe)} is neither a weight recipe nor a harness recipe")
     missing = [name for name in services if name not in declared]
     assert (

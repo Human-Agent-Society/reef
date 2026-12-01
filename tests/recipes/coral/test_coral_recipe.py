@@ -50,7 +50,7 @@ def test_the_recipe_binds_processor_and_grouped_machinery():
 def test_the_recipe_declares_the_reused_tttd_algorithm_on_both_backends():
     from recipes.tttd.recipe import TTTDRecipe
     from recipes.tttd.slime.algorithm import TttdAlgorithm
-    from recipes.tttd.tinker import TttdTinkerLoss
+    from recipes.tttd.tinker import TttdTinkerAlgorithm
 
     objectives = _recipe_cls().objectives
     # CORAL names TTTD's classes, as TTTD's own recipe does.
@@ -58,8 +58,8 @@ def test_the_recipe_declares_the_reused_tttd_algorithm_on_both_backends():
     slime, tinker = objectives["slime"], objectives["tinker"]
     assert isinstance(slime_objectives.resolve_objective("tttd", slime).algorithm, TttdAlgorithm)
     assert isinstance(slime_loss_families.resolve_loss_family("tttd", slime), TttdAlgorithm)
-    assert isinstance(tinker_objectives.resolve_objective("tttd", tinker).algorithm, TttdTinkerLoss)
-    assert isinstance(tinker_loss_families.resolve_loss_family("tttd", tinker), TttdTinkerLoss)
+    assert isinstance(tinker_objectives.resolve_objective("tttd", tinker).algorithm, TttdTinkerAlgorithm)
+    assert isinstance(tinker_loss_families.resolve_loss_family("tttd", tinker), TttdTinkerAlgorithm)
 
 
 def test_example_pipeline_section_builds_the_coral_stages():

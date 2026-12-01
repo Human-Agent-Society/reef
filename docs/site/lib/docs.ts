@@ -537,7 +537,7 @@ const docDescriptions: Partial<Record<string, string>> = {
   "user-guide/use-reef":
     "One workload through the whole loop: call, report, train, serve.",
   "developer-guide/write-a-recipe":
-    "Define a training method: one class for each service.",
+    "Define a training method as five classes, each with a base class.",
   "user-guide/recipes":
     "Choose a recipe for your workload, feedback and compute budget.",
   "user-guide/evolve-your-harness":

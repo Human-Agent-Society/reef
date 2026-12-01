@@ -1,4 +1,4 @@
-"""A weight recipe declares one class for each service: ``report``, ``samples``, ``jobs``, ``algorithm``."""
+"""A weight recipe declares five classes: ``report``, ``samples``, ``jobs``, ``algorithm`` and ``evaluation``."""
 
 from __future__ import annotations
 
@@ -8,12 +8,16 @@ from typing import Any
 
 import pytest
 
+from reef.core.activation import ActivationRule, MadeArtifact
 from reef.core.config import config_option
+from reef.core.evaluation import PolicyEvaluation
 from reef.core.job_data import JobData, Sample, SampleKind
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.reports import ReportBase
+from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
 from reef.recipe import WeightTrainingRecipe, load_recipe
 from reef.recipe.config import stage_config_in_pipeline
+from reef.recipe.errors import RecipeConfigError
 from reef.samples import (
     GroupDecision,
     NoSamples,
@@ -33,7 +37,7 @@ from reef.train.slime_backend.algorithm import SlimeAlgorithm
 from reef.train.slime_backend.objectives import SlimeObjective
 from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.slime_backend.signals import TrainingSignal as SlimeSignal
-from reef.train.tinker_backend.losses import TinkerLoss
+from reef.train.tinker_backend.losses import TinkerAlgorithm
 from reef.train.tinker_backend.objectives import TinkerObjective
 from reef.train.tinker_backend.signals import TrainingSignal as TinkerSignal
 
@@ -134,7 +138,7 @@ class MySlimeObjective(SlimeObjective):
         return SlimeSignal("train", {})
 
 
-class MyTinkerLoss(TinkerLoss):
+class MyTinkerAlgorithm(TinkerAlgorithm):
     name = "mine"
 
     def inputs(self, rows: Any, advantages: Any, base_logprobs: Any) -> Any:
@@ -149,6 +153,18 @@ class MyTinkerObjective(TinkerObjective):
         return TinkerSignal("train", {})
 
 
+class PassingVersions(ActivationRule):
+    """Serve a new version only after an evaluation of it, when the mean score is at least a half."""
+
+    def activates(self, made: MadeArtifact) -> bool:
+        # Asked when training makes the version: do not serve it yet.
+        return False
+
+    def activates_evaluated(self, artifact_id: str, evaluation: PolicyEvaluation) -> bool:
+        # Asked when the evaluation service scored the version on the scenario's tasks.
+        return evaluation.mean_score is not None and evaluation.mean_score >= 0.5
+
+
 @dataclass(frozen=True, kw_only=True)
 class DeclaredRecipe(WeightTrainingRecipe):
     """A recipe in the standard form: one class for each service."""
@@ -157,7 +173,8 @@ class DeclaredRecipe(WeightTrainingRecipe):
     report = ScoredReport
     samples = KeptRuns
     jobs = NewestFirst
-    algorithm = (MyAlgorithm, MyTinkerLoss)
+    algorithm = (MyAlgorithm, MyTinkerAlgorithm)
+    evaluation = PassingVersions
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -174,7 +191,7 @@ class OlderRecipe(WeightTrainingRecipe):
 
     name: str = "older"
     objective = (MySlimeObjective, MyTinkerObjective)
-    algorithm = (MyAlgorithm, MyTinkerLoss)
+    algorithm = (MyAlgorithm, MyTinkerAlgorithm)
 
 
 def module_reference(declared: type) -> str:
@@ -192,8 +209,35 @@ def test_the_declared_classes_are_what_each_service_reads() -> None:
     assert DeclaredRecipe.default_parameters() == {"trajectory": {"objective": "mine"}, "task": {"objective": "mine"}}
     assert DeclaredRecipe.objectives == {
         "slime": RecipeObjectives({"mine": module_reference(MyAlgorithm)}, {"mine": module_reference(MyAlgorithm)}),
-        "tinker": RecipeObjectives({"mine": module_reference(MyTinkerLoss)}, {"mine": module_reference(MyTinkerLoss)}),
+        "tinker": RecipeObjectives(
+            {"mine": module_reference(MyTinkerAlgorithm)}, {"mine": module_reference(MyTinkerAlgorithm)}
+        ),
     }
+
+
+@pytest.mark.unit
+def test_the_evaluation_class_decides_whether_a_new_version_serves() -> None:
+    settings = {"pipeline": {"sample2job": {"config": {"job-samples": 2}}}}
+    # Without an activation section, the recipe's class is the rule.
+    rule = load_recipe(DeclaredRecipe, settings, {}).activation_rule()
+    assert isinstance(rule, PassingVersions) and not rule.activates(MadeArtifact("weights"))
+    # The deployment's activation section names another rule in its place.
+    never = load_recipe(DeclaredRecipe, {**settings, "activation": {"module": "never"}}, {})
+    assert isinstance(never.activation_rule(), NeverActivate)
+    # A recipe that names no class serves every version at once.
+    assert OlderRecipe.evaluation is AlwaysActivate
+    assert isinstance(load_recipe(OlderRecipe, settings, {}).activation_rule(), AlwaysActivate)
+
+    with pytest.raises(TypeError, match=r"Broken\.evaluation is an ActivationRule class"):
+        type("Broken", (WeightTrainingRecipe,), {"evaluation": "always"})
+
+    @dataclass(frozen=True, kw_only=True)
+    class ThresholdRecipe(DeclaredRecipe):
+        evaluation = EvaluatedActivation
+
+    # A rule with settings takes them from the activation section, so the recipe class cannot name it alone.
+    with pytest.raises(RecipeConfigError, match=r"ThresholdRecipe\.evaluation names EvaluatedActivation"):
+        load_recipe(ThresholdRecipe, settings, {})
 
 
 @pytest.mark.unit
@@ -234,7 +278,7 @@ def test_a_recipe_in_the_older_form_keeps_its_objective_classes() -> None:
             {"mine": module_reference(MySlimeObjective)}, {"mine": module_reference(MyAlgorithm)}
         ),
         "tinker": RecipeObjectives(
-            {"mine": module_reference(MyTinkerObjective)}, {"mine": module_reference(MyTinkerLoss)}
+            {"mine": module_reference(MyTinkerObjective)}, {"mine": module_reference(MyTinkerAlgorithm)}
         ),
     }
     # The objective class prepares the job, not the algorithm's prepare_job.
@@ -376,7 +420,7 @@ def test_a_hook_that_a_recipe_still_overrides_wins() -> None:
         (MyAlgorithm, None, "a name or objective classes"),
         ((MySlimeObjective, MySlimeObjective), None, "two for slime"),
         (MySlimeObjective, "sft", "trains the algorithm 'mine'"),
-        (MySlimeObjective, MyTinkerLoss, "no algorithm of the recipe's objective on tinker"),
+        (MySlimeObjective, MyTinkerAlgorithm, "no algorithm of the recipe's objective on tinker"),
         (MySlimeObjective, MySlimeObjective, "a name or algorithm classes"),
     ],
 )

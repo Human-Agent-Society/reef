@@ -1,6 +1,6 @@
 """Tinker's loss families: their resolution by name or by reference.
 
-A loss family is a :class:`~reef.train.tinker_backend.losses.TinkerLoss` with a ``loss_family`` name. An objective
+A loss family is a :class:`~reef.train.tinker_backend.losses.TinkerAlgorithm` with a ``loss_family`` name. An objective
 names its family in ``loss_family``: a name that the recipe provides (``WeightTrainingRecipe.objectives``), a
 built-in name (``importance_sampling`` and ``sft``), or a ``package.module:Loss`` reference. This module imports no
 Tinker SDK.
@@ -14,24 +14,24 @@ from types import MappingProxyType
 
 from reef.core.plugins import import_plugin_class
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives, resolution_choices
-from reef.train.tinker_backend.losses import CrossEntropyLoss, ImportanceSamplingLoss, TinkerLoss
+from reef.train.tinker_backend.losses import CrossEntropyLoss, ImportanceSamplingLoss, TinkerAlgorithm
 
 #: Tinker's built-in loss families by name.
-BUILTIN_LOSS_FAMILIES: Mapping[str, TinkerLoss] = MappingProxyType(
+BUILTIN_LOSS_FAMILIES: Mapping[str, TinkerAlgorithm] = MappingProxyType(
     {loss.loss_family: loss for loss in (ImportanceSamplingLoss(), CrossEntropyLoss())}
 )
 
 
 @functools.cache
-def loss_of_reference(reference: str) -> TinkerLoss:
+def loss_of_reference(reference: str) -> TinkerAlgorithm:
     """The family of the ``package.module:Loss`` class ``reference``, built once in each process without arguments.
 
     ``PluginConfigError``, a ``ValueError``: the reference is malformed, its module does not import, or it names no
-    concrete ``TinkerLoss`` class. ``ValueError``: the family declares no name.
+    concrete ``TinkerAlgorithm`` class. ``ValueError``: the family declares no name.
     """
     loss = import_plugin_class(
         reference,
-        TinkerLoss,  # type: ignore[type-abstract]  # the base is a value; the result is concrete
+        TinkerAlgorithm,  # type: ignore[type-abstract]  # the base is a value; the result is concrete
         setting="Tinker loss family",
     )()
     if not isinstance(loss.loss_family, str) or not loss.loss_family.strip():
@@ -39,7 +39,7 @@ def loss_of_reference(reference: str) -> TinkerLoss:
     return loss
 
 
-def resolve_loss_family(loss_family: str, recipe: RecipeObjectives = NO_RECIPE_OBJECTIVES) -> TinkerLoss:
+def resolve_loss_family(loss_family: str, recipe: RecipeObjectives = NO_RECIPE_OBJECTIVES) -> TinkerAlgorithm:
     """The family that ``loss_family`` names, for a recipe that provides ``recipe``.
 
     The order is fixed: a name of ``recipe.loss_families``, then a built-in name (``BUILTIN_LOSS_FAMILIES``), then a

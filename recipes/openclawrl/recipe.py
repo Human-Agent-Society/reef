@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from recipes.openclawrl.jobs import OpenClawRLJobData
 from recipes.openclawrl.samples import OpenClawRLSamples
 from recipes.openclawrl.slime.algorithm import OpenclawrlAlgorithm
+from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
 
 
@@ -58,3 +59,5 @@ class OpenClawRLRecipe(WeightTrainingRecipe):
     # worker module holds the frozen teacher's passes over the hint candidates before each step, and the loss of
     # the step: the reward term plus the distillation term toward the teacher.
     algorithm = OpenclawrlAlgorithm
+    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    evaluation = AlwaysActivate

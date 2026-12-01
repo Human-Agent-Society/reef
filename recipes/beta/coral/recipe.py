@@ -26,7 +26,8 @@ from dataclasses import dataclass
 from recipes.beta.coral.jobs import CoralJobData
 from recipes.beta.coral.samples import CoralSamples
 from recipes.tttd.slime.algorithm import TttdAlgorithm
-from recipes.tttd.tinker import TttdTinkerLoss
+from recipes.tttd.tinker import TttdTinkerAlgorithm
+from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
 
 
@@ -54,4 +55,6 @@ class CoralRecipe(WeightTrainingRecipe):
     # training: TTT-Discover's classes, one for each backend. Once for each job, prepare_job computes the
     # adaptive-entropic advantage of each attempt from its sibling group. At each optimizer step, the loss is
     # TTT-Discover's importance-sampling loss with the KL penalty to the frozen base model.
-    algorithm = (TttdAlgorithm, TttdTinkerLoss)
+    algorithm = (TttdAlgorithm, TttdTinkerAlgorithm)
+    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    evaluation = AlwaysActivate

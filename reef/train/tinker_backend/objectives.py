@@ -3,7 +3,7 @@
 A job's ``objective`` names the algorithm that trains the job: a name that the
 recipe provides (``WeightTrainingRecipe.objectives``), the built-in name
 ``sft``, or a ``package.module:Name`` reference (``resolve_objective``). The
-class that a name resolves to is a ``TinkerLoss``, which prepares each job
+class that a name resolves to is a ``TinkerAlgorithm``, which prepares each job
 itself (``prepare_job``), or, in the older form, a ``TinkerObjective`` that
 prepares each job and names its loss family. This module imports no Tinker SDK.
 """
@@ -18,7 +18,7 @@ from typing import Any, ClassVar
 from reef.core.job_data import JobData, trajectories
 from reef.core.plugins import import_plugin_class
 from reef.train.objectives import BackendObjective, RecipeObjectives, resolution_choices
-from reef.train.tinker_backend.losses import TinkerLoss
+from reef.train.tinker_backend.losses import TinkerAlgorithm
 from reef.train.tinker_backend.schedule import RolloutUnit, StepScheduling, next_steps
 from reef.train.tinker_backend.signals import TrainingSignal
 
@@ -62,7 +62,7 @@ class TinkerObjective(BackendObjective, ABC):
 
 
 class AlgorithmObjective(TinkerObjective):
-    """The objective of a job whose ``objective`` names a ``TinkerLoss``: the algorithm's own values.
+    """The objective of a job whose ``objective`` names a ``TinkerAlgorithm``: the algorithm's own values.
 
     Values: ``algorithm`` is the algorithm. ``name`` is its ``objective_name()``; ``loss_family``,
     ``supports_multiple_epochs`` and ``rollout_unit`` are the algorithm's.
@@ -70,7 +70,7 @@ class AlgorithmObjective(TinkerObjective):
     ``prepare`` is the algorithm's ``prepare_job``, and ``validate_scheduling`` is the algorithm's.
     """
 
-    def __init__(self, algorithm: TinkerLoss) -> None:
+    def __init__(self, algorithm: TinkerAlgorithm) -> None:
         self.algorithm = algorithm
         self.name = algorithm.objective_name()
         self.loss_family = algorithm.loss_family
@@ -107,10 +107,10 @@ def resolve_objective(objective: str, recipe: RecipeObjectives) -> TinkerObjecti
 
     The order is fixed: a name of ``recipe.objectives``, then a built-in name (``BUILTIN_OBJECTIVES``), then a
     ``package.module:Name`` class reference. A class is imported (``reef.core.plugins.import_plugin_class``) and
-    built without arguments. A ``TinkerLoss`` class gives its ``AlgorithmObjective``; a ``TinkerObjective``
+    built without arguments. A ``TinkerAlgorithm`` class gives its ``AlgorithmObjective``; a ``TinkerObjective``
     class gives its instance. ``ValueError``: the name is unknown, or the class breaks the objective contract
     (``check_objective``); ``PluginConfigError``, a ``ValueError``: a reference is malformed, its module does not
-    import, or it names no concrete ``TinkerLoss`` or ``TinkerObjective`` class.
+    import, or it names no concrete ``TinkerAlgorithm`` or ``TinkerObjective`` class.
     """
     reference = recipe.objectives.get(objective)
     if reference is None:
@@ -126,16 +126,16 @@ def resolve_objective(objective: str, recipe: RecipeObjectives) -> TinkerObjecti
         reference = objective
     declared = import_plugin_class(
         reference,
-        (TinkerLoss, TinkerObjective),  # type: ignore[type-abstract]  # the bases are values; the result is concrete
+        (TinkerAlgorithm, TinkerObjective),  # type: ignore[type-abstract]  # the bases are values; the result is concrete
         setting="Tinker objective",
     )
     resolved: TinkerObjective
-    if issubclass(declared, TinkerLoss):
+    if issubclass(declared, TinkerAlgorithm):
         resolved = AlgorithmObjective(declared())
     elif issubclass(declared, TinkerObjective):
         resolved = declared()
     else:
-        raise TypeError(f"{reference!r} is no TinkerLoss or TinkerObjective class")
+        raise TypeError(f"{reference!r} is no TinkerAlgorithm or TinkerObjective class")
     return check_objective(resolved, None if reference == objective else objective)
 
 

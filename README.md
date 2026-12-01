@@ -239,8 +239,8 @@ API instead of GPUs.
 A harness recipe keeps the agent's harness as a tree of text files. At each step, the recipe's method edits a copy
 of that tree from the step's runs, the evaluation runs the real agent on tasks with the candidate, and a candidate
 that wins publishes as a version that any client can pull.
-[Evolve a harness](docs/user-guide/evolve-your-harness.rst) goes through one recipe, GEPA, from
-its ideas to its code. Its example evolves the system prompt of a pi agent on AIME problems. It needs the pi
+[Evolve a harness](docs/user-guide/evolve-your-harness.rst) goes through the five classes of
+one recipe, GEPA. Its example evolves the system prompt of a pi agent on AIME problems. It needs the pi
 harness and an OpenAI API key:
 
 ```bash
@@ -306,9 +306,9 @@ limitations.
 Six guides cover Reef from the first call to production:
 
 1. [Use Reef](docs/user-guide/use-reef.rst): one workload through the whole loop, from a model call to a trained version that serves.
-2. [Write a recipe](docs/developer-guide/write-a-recipe.rst): define your own training method, one class for each service, and test it without a GPU.
-3. [Evolve a model](docs/user-guide/evolve-your-model.rst): a weight recipe from its ideas to its code, with SDFT.
-4. [Evolve a harness](docs/user-guide/evolve-your-harness.rst): a harness recipe from its ideas to its code, with GEPA.
+2. [Write a recipe](docs/developer-guide/write-a-recipe.rst): define your own training method as five classes, each with a base class that says what to implement.
+3. [Evolve a model](docs/user-guide/evolve-your-model.rst): the five classes of a weight recipe, with SDFT.
+4. [Evolve a harness](docs/user-guide/evolve-your-harness.rst): the five classes of a harness recipe, with GEPA.
 5. [Connect an agent](docs/user-guide/connect-an-agent.rst): any OpenAI-compatible client, the Python client, or a coding agent such as Claude Code, Codex, OpenCode or pi.
 6. [Run Reef in production](docs/user-guide/production.rst): PostgreSQL, your GPUs or Tinker, sandboxes on E2B or Modal, and the interfaces that you can replace.
 

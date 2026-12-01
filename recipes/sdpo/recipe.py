@@ -25,6 +25,7 @@ from recipes.sdpo.jobs import SDPOJobData
 from recipes.sdpo.report import SDPOReport
 from recipes.sdpo.samples import SDPOSamples
 from recipes.sdpo.slime.algorithm import SdpoAlgorithm
+from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
 
 
@@ -61,3 +62,5 @@ class SDPORecipe(WeightTrainingRecipe):
     # weight to the GPU workers. Its worker module holds the self-teacher's pass before the step, and the loss
     # of the step: a Jensen-Shannon divergence on the student's top-K ids.
     algorithm = SdpoAlgorithm
+    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    evaluation = AlwaysActivate

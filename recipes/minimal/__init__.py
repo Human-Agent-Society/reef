@@ -1,7 +1,8 @@
 """The minimal weight recipe: the smallest recipe that writes each part of a recipe once.
 
-``recipe`` holds ``MinimalRecipe`` and its parts: the report type ``RunReport``, the record-to-sample stage
-``PassedRuns``, and the built-in ``sft`` objective, so the recipe declares no ``objectives``.
+``recipe`` holds ``MinimalRecipe``, which names the five classes of a recipe. The recipe writes two of them: the
+report type ``RunReport`` and the samples class ``PassedRuns``. Reef has the other three: the jobs class
+``DistillJobData``, the algorithm ``sft`` and the evaluation ``AlwaysActivate``.
 """
 
 from recipes.minimal.recipe import MinimalRecipe
