@@ -17,12 +17,13 @@ method registers its own there.
 from __future__ import annotations
 
 import math
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from reef.core.job_data import TrajectorySample
+from reef.train.objectives import BackendAlgorithm
 from reef.train.tinker_backend.config import ScoreCentering
 from reef.train.types.rows import policy_row_violation
 
@@ -129,7 +130,7 @@ class MatrixInput:
             raise ValueError("a float32 Tinker matrix input holds finite numbers")
 
 
-class TinkerLoss(ABC):
+class TinkerLoss(BackendAlgorithm):
     """One loss family on Tinker: a built-in ``loss_fn`` and the inputs it reads.
 
     ``base_logprobs`` holds one frozen-base log probability per response token
@@ -141,6 +142,7 @@ class TinkerLoss(ABC):
     or is empty for a loss that is no family.
     """
 
+    backend: ClassVar[str] = "tinker"
     loss_family = ""
     loss_fn = "importance_sampling"
     needs_base_logprobs = False

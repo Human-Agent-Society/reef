@@ -16,7 +16,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 from reef.core.config import config_option
 from reef.core.job_data import JobData, Sample
@@ -115,6 +115,8 @@ class Sample2Job(ABC, Plugin):
     #: With True, the pipeline builds a request's job data in batches and holds one batch, so its memory does not
     #: grow with the number of samples that the request names (``TrainingPipeline.build_job_data``).
     builds_job_data_in_batches: bool = False
+    #: The settings dataclass of the stage's config (``recipe.jobs`` of a deployment file).
+    settings_type: ClassVar[type[Sample2JobSettings]] = Sample2JobSettings
 
     def __init__(
         self,
@@ -129,6 +131,8 @@ class Sample2Job(ABC, Plugin):
         require_optional_positive(max_job_samples, "max_job_samples")
         self.context = context
         self.scenario = context.scenario
+        #: The stage's config, parsed by ``settings_type``; ``from_config`` sets it.
+        self.settings: Sample2JobSettings = Sample2JobSettings()
         stage = type(self).__name__
         #: The fewest samples one job trains; None when the stage sets no job size (a trainer that trains nothing).
         self.job_samples = job_samples
@@ -168,8 +172,15 @@ class Sample2Job(ABC, Plugin):
         need is a setting of the record-to-sample stage: read it from
         ``record2sample``. A stage that needs a specific ``Record2Sample`` class
         checks it with ``isinstance`` and raises ``PluginConfigError`` otherwise.
+
+        The default parses ``config`` with ``settings_type`` and builds the stage with the job size of those
+        settings; the stage reads the parsed value as ``self.settings``. A stage whose constructor takes other
+        arguments overrides it.
         """
-        raise PluginConfigError(f"{cls.__name__} cannot be built from a deployment file: it has no from_config")
+        settings = cls.settings_type.parse(config, plugin_class=cls)
+        stage = cls(context, settings.buffer_size, settings.job_samples)
+        stage.settings = settings
+        return stage
 
     @property
     def experiment_logger(self) -> ExperimentLogger:

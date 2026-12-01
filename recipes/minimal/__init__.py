@@ -4,6 +4,8 @@
 ``PassedRuns``, and the built-in ``sft`` objective, so the recipe declares no ``objectives``.
 """
 
-from recipes.minimal.recipe import MinimalRecipe, PassedRuns, RunReport
+from recipes.minimal.recipe import MinimalRecipe
+from recipes.minimal.report import RunReport
+from recipes.minimal.samples import PassedRuns
 
 __all__ = ["MinimalRecipe", "PassedRuns", "RunReport"]

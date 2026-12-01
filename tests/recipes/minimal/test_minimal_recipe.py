@@ -114,7 +114,7 @@ def test_the_example_loads_the_recipe_s_stages_and_the_sft_objective(environment
     assert isinstance(pipeline.recipe, MinimalRecipe)
     assert pipeline.recipe.report_type is RunReport
     assert isinstance(pipeline.pipeline.record2sample, PassedRuns)
-    assert pipeline.pipeline.record2sample.min_score == 1.0
+    assert pipeline.pipeline.record2sample.settings.min_score == 1.0
     assert isinstance(pipeline.pipeline.sample2job, DistillJobData)
     assert pipeline.pipeline.sample2job.job_samples == 4
 

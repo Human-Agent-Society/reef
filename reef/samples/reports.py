@@ -18,10 +18,10 @@ import time
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 from reef.core.job_data import Sample, TaskSample, TrajectorySample
-from reef.core.plugins import NoSettings
+from reef.core.plugins import NoSettings, PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import ReportBase, ReportValidationError, validate_report_payload
 from reef.core.trajectories import make_trajectory
@@ -256,8 +256,12 @@ class ReportSamples(Record2Sample):
     * ``exclusive_sources``: a report that ends owns its referenced inference records outright. Use it when each
       report has its own inferences, as one scored rollout or one distillation sample does.
 
-    It takes no config.
+    ``settings_type`` is the settings dataclass that the stage's config parses into; the default takes no config.
+    A subclass with settings names its dataclass there and reads the parsed value as ``self.settings``.
     """
+
+    #: The settings dataclass of the stage's config (``recipe.samples`` of a deployment file).
+    settings_type: ClassVar[type[PluginSettings]] = NoSettings
 
     def __init__(
         self,
@@ -267,6 +271,8 @@ class ReportSamples(Record2Sample):
         exclusive_sources: bool = False,
     ) -> None:
         super().__init__()
+        #: The stage's config, parsed by ``settings_type``; ``from_config`` sets it.
+        self.settings: PluginSettings = NoSettings()
         self.scenario = context.scenario
         self.report_type = context.report_type
         self.admitted_report_type = context.admitted_report_type
@@ -286,9 +292,15 @@ class ReportSamples(Record2Sample):
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
-        """Every valid report trains by itself. A subclass with a grouping or settings overrides it."""
-        NoSettings.parse(config, plugin_class=cls)
-        return cls(context)
+        """The stage of one scenario, with ``config`` parsed by ``settings_type`` as its ``settings``.
+
+        Every valid report trains by itself. A subclass with a grouping, or with a constructor of its own,
+        overrides it.
+        """
+        settings = cls.settings_type.parse(config, plugin_class=cls)
+        stage = cls(context)
+        stage.settings = settings
+        return stage
 
     def make_sample(self, context: ReportContext) -> Sample | SkippedReport:
         """Assemble valid feedback into data; raise on a broken training contract.

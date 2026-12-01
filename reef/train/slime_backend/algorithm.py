@@ -77,15 +77,16 @@ CLI flags are ``--<pkg>-*``.
 from __future__ import annotations
 
 import math
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from numbers import Real
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from reef.core.job_data import TrajectorySample
 from reef.core.trajectories import source_record_id, trajectory_reward
+from reef.train.objectives import BackendAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
 
 #: ``none`` is ``f(r) = 1``; ``truncated`` is ``min(r, upper)``; ``masked`` is
@@ -164,7 +165,7 @@ def worker_hook(arg_name: str) -> Callable[[Callable], Callable]:
     return decorator
 
 
-class SlimeAlgorithm(ABC):
+class SlimeAlgorithm(BackendAlgorithm):
     """Base class for Slime training algorithms.
 
     Required (subclass must set):
@@ -186,6 +187,7 @@ class SlimeAlgorithm(ABC):
     """
 
     # --- required class attributes (set in subclass) ---
+    backend: ClassVar[str] = "slime"
     loss_family: str
     loss_type: str
 
