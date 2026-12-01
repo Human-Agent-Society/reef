@@ -8,9 +8,9 @@ the data of a job, and how a job trains. Reef runs the loop, and calls each clas
 .. figure:: ../assets/recipe-by-service-light.svg
    :alt: The four classes that a recipe names, at their steps of the loop. Inference stores the call: nothing to write. Control checks each report with the class report. The samples service calls make_sample of the class samples. Control calls make_job_data of the class jobs. The training service calls prepare_job of the class algorithm, and then its loss. Control commits a version, and inference serves it: nothing to write.
 
-This page writes one complete recipe, the minimal recipe, class by class. You will:
+This page writes one complete recipe, the recipe with the name ``minimal``, class by class. You will:
 
-#. copy the minimal recipe and run its test;
+#. copy the ``minimal`` recipe and run its test;
 #. write the report type (control);
 #. write the samples class (samples);
 #. choose the jobs class (control);
@@ -32,7 +32,7 @@ The whole recipe
 ----------------
 
 A recipe class has four attributes. Each one names a class, and the comment above it says which service calls
-that class. This is the minimal recipe (`recipes/minimal/recipe.py <../../recipes/minimal/recipe.py>`__):
+that class. This is the ``minimal`` recipe (`recipes/minimal/recipe.py <../../recipes/minimal/recipe.py>`__):
 
 .. code:: python
 
@@ -216,7 +216,7 @@ report and the calls that it references are stored.
   ``AgentRecord``: ``payload["messages"]`` is the request, and ``payload["response"]`` the model's answer.
 - ``ends``: the last call of each run. The request of a last call holds the whole run.
 
-**The file** (`recipes/minimal/samples.py <../../recipes/minimal/samples.py>`__). The minimal recipe skips the runs
+**The file** (`recipes/minimal/samples.py <../../recipes/minimal/samples.py>`__). The ``minimal`` recipe skips the runs
 below a score, and keeps the default sample for the others:
 
 .. code:: python
@@ -261,7 +261,7 @@ itself for one trajectory sample of each report.
 4. The jobs (control)
 ---------------------
 
-**You write** nothing in the minimal recipe: it names the built-in ``DistillJobData``. A recipe whose job is more
+**You write** nothing in the ``minimal`` recipe: it names the built-in ``DistillJobData``. A recipe whose job is more
 than its samples in order writes a subclass of ``Sample2Job``, in ``jobs.py``.
 
 **Reef calls it** in the control service. When ``job-samples`` samples wait, control calls
@@ -320,7 +320,7 @@ that one job takes. A weight recipe has no default job size: the deployment sets
 5. The algorithm (training)
 ---------------------------
 
-**You write** nothing in the minimal recipe: it names the built-in algorithm ``sft`` by its name. A method with
+**You write** nothing in the ``minimal`` recipe: it names the built-in algorithm ``sft`` by its name. A method with
 its own loss writes one algorithm class for each training backend that it supports.
 
 **Reef calls it** in the training service, for each job:
@@ -469,7 +469,7 @@ Each section of the deployment file configures the class of the attribute with t
 
 ``reef.testing.OfflinePipeline`` runs the recipe's classes in memory, with no server, model or GPU.
 ``from_deployment`` loads a deployment file as ``reef serve`` does. Each call of the test is the work of one
-service. The minimal recipe's test
+service. The test of the ``minimal`` recipe
 (`test_minimal_recipe.py <../../tests/recipes/minimal/test_minimal_recipe.py>`__):
 
 .. code:: python

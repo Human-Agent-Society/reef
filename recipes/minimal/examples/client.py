@@ -36,9 +36,11 @@ def new_version_serves() -> bool:
     return any(commit["operation"] == "training" and commit["activated"] for commit in commits)
 
 
-# The minimal recipe trains the runs that score 1: send runs until four have passed.
+# The whole loop. The recipe trains only the runs that score 1, and one job trains four runs
+# (recipe.jobs.job-samples of the deployment file). So the client sends runs until four have scored 1.
+RUNS_OF_A_JOB = 4
 passed, left = 0, 0
-while passed < 4:
+while passed < RUNS_OF_A_JOB:
     answer, receipt = ask(f"What is {left} + 2?")
     score = float(str(left + 2) in answer)
     report(receipt, score)

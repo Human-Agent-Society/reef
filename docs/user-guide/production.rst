@@ -51,8 +51,8 @@ a change of backend later does not move the data.
 From one host to production
 ---------------------------
 
-Start from the deployment file that runs on one host, such as
-`the minimal recipe's <../../recipes/minimal/examples/slime/serve.yaml>`__ from `Use Reef <use-reef.rst>`__.
+Start from the deployment file that runs on one host, such as the one of the ``minimal`` recipe
+(`serve.yaml <../../recipes/minimal/examples/slime/serve.yaml>`__) from `Use Reef <use-reef.rst>`__.
 The ``recipe``, ``inference`` and ``training`` sections stay as they are. Three things change:
 
 .. code:: yaml

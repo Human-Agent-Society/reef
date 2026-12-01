@@ -14,7 +14,7 @@ Unknown fields fail validation.
      - The recipe's fields, such as ``training-mode``.
      - The recipe class's ``config_field`` fields.
    * - ``samples``
-     - The settings of the recipe's class ``samples``, such as ``min-score`` of the minimal recipe.
+     - The settings of the recipe's class ``samples``, such as ``min-score`` of the ``minimal`` recipe.
      - The class's ``settings_type``.
    * - ``jobs``
      - The settings of the recipe's class ``jobs``. ``job-samples`` is the job size.

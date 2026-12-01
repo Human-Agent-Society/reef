@@ -11,8 +11,8 @@ This page takes one workload through the whole loop. You will:
 
 #. start Reef with a recipe;
 #. call the model through Reef;
-#. report on each call;
-#. watch Reef train and serve a new version;
+#. report on the call;
+#. run the whole loop, and watch Reef train and serve a new version;
 #. read the versions and choose which one serves;
 #. change the settings;
 #. use the loop for your own workload: your agent, your model, your recipe.
@@ -20,14 +20,19 @@ This page takes one workload through the whole loop. You will:
 Before you start
 ----------------
 
-You need a `Reef checkout <../getting-started/installation.rst>`__ and one of these:
+You need a `Reef checkout <../getting-started/installation.rst>`__. Reef itself needs no GPU: what else you need
+depends on what Reef improves.
 
-- **Two GPUs**, inside the `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__,
-  with ``Qwen/Qwen2.5-1.5B-Instruct`` in ``~/models/``. The steps below use this path.
-- **A Tinker API key**, on a host without GPUs. Step 1 gives the commands that differ.
+- **The model's weights**, as on this page. You need one of these:
 
-With neither, the `quickstart <../getting-started/quickstart.rst>`__ records calls and reports with a hosted model.
-It trains nothing.
+  - Two GPUs, inside the `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__,
+    with ``Qwen/Qwen2.5-1.5B-Instruct`` in ``~/models/``. The steps below use this path.
+  - A Tinker API key, on a host without GPUs. Step 1 gives the commands that differ.
+
+- **The agent's harness**, such as the rules and the skills of a coding agent. You need only a model endpoint, and
+  no GPU. The loop is the same; `Update a coding agent's rules <../getting-started/harness-tutorial.rst>`__ runs it.
+- **Nothing yet.** The `quickstart <../getting-started/quickstart.rst>`__ records calls and reports with a hosted
+  model, and trains nothing.
 
 The whole loop in two files
 ---------------------------
@@ -63,8 +68,9 @@ The steps below go through both files.
 1. Start Reef with a recipe
 ---------------------------
 
-A recipe is a training method. The steps use the `minimal recipe <../../recipes/minimal/README.md>`__:
-it fine-tunes the model on the runs that pass your own check.
+A recipe is a training method. The steps use the recipe with the name ``minimal``
+(`recipes/minimal <../../recipes/minimal/README.md>`__): it fine-tunes the model on the runs that pass your own
+check.
 
 .. code:: bash
 
@@ -106,12 +112,7 @@ Every later step is the same:
 2. Call the model through Reef
 ------------------------------
 
-Steps 2 to 4 are one file, the client. Start it in the second terminal, and read on while it runs:
-
-.. code:: bash
-
-   export REEF_TOKEN=reef-local
-   python recipes/minimal/examples/client.py
+Steps 2 and 3 show the two calls that a client makes. Step 4 runs them in one script.
 
 The client first makes a **scenario**: one workload, with its own records, samples and versions. Then it waits
 until the scenario's model is ready:
@@ -142,43 +143,44 @@ A model call is an OpenAI chat completion, sent to Reef:
 
 Any OpenAI-compatible client works the same way: see `Connect an agent <production.rst#connect-an-agent>`__.
 
-3. Report on each call
-----------------------
+3. Report on the call
+---------------------
 
-A **report** tells Reef how a run went. It names the run by the receipt of its last call:
-
-.. code:: python
-
-   def report(receipt: str, score: float) -> None:
-       """Report on the run that ends with the call ``receipt``: the score of your own check."""
-       client.report(SCENARIO, {"score": score}, references=[receipt])
-
-The client checks each answer itself, and sends runs until four have passed:
+A **report** tells Reef how a run went. It is one call, with the receipt and your feedback:
 
 .. code:: python
 
+   client.report(SCENARIO, {"score": score}, references=[receipt])
+
+- ``references`` names the run by the receipt of its last model call. For a run of several calls, reference only
+  the last one: Reef finds the earlier calls from it.
+- ``score`` is your own judgment of the run, as a number. Here it is 1 for a correct answer and 0 for a wrong one.
+- The recipe decides what a report holds. The ``minimal`` recipe requires a ``score``. Another recipe takes a
+  demonstration, or the reward of a task, and Reef itself requires no score. Each
+  `recipe's page <recipes.rst>`__ gives its report.
+- Reef refuses a report that the recipe does not take. With the ``minimal`` recipe, a report without a score gets
+  400 and the message ``score is required``.
+
+4. Run the whole loop
+---------------------
+
+One call and one report do not train yet. In this deployment a job trains four runs
+(``recipe.jobs.job-samples``), and the ``minimal`` recipe trains only the runs that score 1.
+So the example's client asks a sum, checks the answer itself, reports the score, and goes on until four runs have
+scored 1 (`client.py <../../recipes/minimal/examples/client.py>`__):
+
+.. code:: python
+
+   RUNS_OF_A_JOB = 4
    passed, left = 0, 0
-   while passed < 4:
+   while passed < RUNS_OF_A_JOB:
        answer, receipt = ask(f"What is {left} + 2?")
        score = float(str(left + 2) in answer)
        report(receipt, score)
        print(f"{left} + 2 -> {answer!r}: score {score}")
        passed, left = passed + int(score), left + 1
 
-- The recipe decides what a report holds. The minimal recipe takes a ``score``; another recipe takes a
-  demonstration, or the reward of a task. Each `recipe's page <recipes.rst>`__ gives its report.
-- Reef refuses a report that the recipe does not take. A report without a score gets 400 and the message
-  ``score is required``.
-- For a run of several calls, reference only its last call. Reef finds the earlier calls from it.
-
-4. Watch Reef train and serve a new version
--------------------------------------------
-
-After the fourth run that passed, Reef has enough samples for a job. Steps 4 to 9 of the figure at the top happen
-now: control makes the job, training trains it, control commits the new version and activates it, and inference
-serves it. Step 7 does not run here: the example keeps the default activation rule, which serves every new version
-at once.
-The client waits for the result:
+Then it waits until training made a version and the scenario serves it:
 
 .. code:: python
 
@@ -186,6 +188,18 @@ The client waits for the result:
        """Whether training made a version, and the scenario serves it."""
        commits = client.get(f"/reef/scenarios/{SCENARIO}/commits")["commits"]
        return any(commit["operation"] == "training" and commit["activated"] for commit in commits)
+
+Run the client in the second terminal:
+
+.. code:: bash
+
+   export REEF_TOKEN=reef-local
+   python recipes/minimal/examples/client.py
+
+After the fourth run that scored 1, Reef has enough samples for a job. Steps 4 to 9 of the figure at the top happen
+now: control makes the job, training trains it, control commits the new version and activates it, and inference
+serves it. Step 7 does not run here: the example keeps the default activation rule, which serves every new version
+at once.
 
 The client prints each run, and then one line when the new version serves:
 
@@ -343,7 +357,7 @@ drafts an answer and then checks it
    # One report for the whole run: reference its last call only.
    client.report(SCENARIO, {"score": score}, references=[receipt])
 
-Run it against a new deployment, in place of the client of step 2:
+Run it against a new deployment, in place of the client of step 4:
 
 .. code:: bash
 
@@ -410,7 +424,7 @@ A recipe decides what your agent reports. Change three things together:
      - Recipe
      - The report of one run
    * - A check that passes or fails a run
-     - minimal
+     - ``minimal``
      - ``{"score": 1.0}``
    * - A reward for each run
      - `SAO <../../recipes/sao/README.md>`__
