@@ -47,6 +47,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -370,6 +371,15 @@ class TaskFileStore(Plugin, ABC):
         must not change it. Raises ``TaskStoreError`` if the store does not
         hold the digest.
         """
+
+    def hold(self, path: Path) -> AbstractContextManager[None]:
+        """Keep ``path``, a directory that ``path`` returned, on disk until the block ends.
+
+        A reader that uses a directory for long, such as an evaluation trial, holds it. The default holds nothing:
+        it is for a store whose directories stay. A store that removes the directories of its local cache overrides
+        this method, and removes no held directory.
+        """
+        return nullcontext()
 
     @abstractmethod
     def contains(self, partition: str, digest: str, name: str) -> bool:

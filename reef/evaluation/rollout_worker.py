@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import logging
 import math
@@ -778,6 +779,20 @@ class LocalCandidateEndpoints(CandidateEndpoints):
 
     def task_owner(self, rollout: EvaluationRollout) -> str | None:
         return self.artifacts.task_owner(rollout.scenario)
+
+    @contextmanager
+    def held_task_version(self, rollout: EvaluationRollout) -> Iterator[tuple[Path, str | None]]:
+        """The value of ``task_version``, which the task file store holds until the block ends
+        (``CandidateArtifacts.hold_task``). A store with no room for the task's files makes the rollout wait: the
+        trials that hold the store's directories free the room when they end."""
+        try:
+            task_directory, task_digest = self.task_version(rollout)
+        except OSError as error:
+            if error.errno not in {errno.ENOSPC, errno.EDQUOT}:
+                raise
+            raise ItemDeferredError(f"waiting for task file space: {error}") from error
+        with self.artifacts.hold_task(task_directory):
+            yield task_directory, task_digest
 
     @contextmanager
     def open(self, rollout: EvaluationRollout, served: ServedArtifact | None) -> Iterator[CandidateEndpoint]:
