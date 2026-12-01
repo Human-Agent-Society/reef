@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Rebuild the figures of the core guides: python3 docs/assets/render_recipe_guides.py
+"""Rebuild the figures of the core guides and of the recipe examples: python3 docs/assets/render_recipe_guides.py
 
 Writes, each in a light and a dark file:
 
 - reef-loop-*.svg: one model call and its report through the services, for "Use Reef";
-- recipe-by-service-*.svg: what a recipe defines at each of those steps, and the default, for "Write a recipe";
+- recipe-by-service-*.svg: the four classes that a recipe names at those steps, for "Write a recipe";
+- example-sdft-*.svg, example-gepa-*.svg, example-reasoning-bank-*.svg: a method's ideas at those steps, for the
+  three recipe examples;
 - production-choices-*.svg: where each part of a deployment can run, for "Run Reef in production";
 - production-interfaces-*.svg: the plug points of a deployment, each with its setting and its base class, for
   "Production interfaces".
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from dataclasses import dataclass
 from pathlib import Path
 
 from render_architecture import arrow, cap, font_files
@@ -23,8 +26,7 @@ from render_service_architecture import THEMES, write
 
 ROOT = Path(__file__).resolve().parent
 
-# The two loop figures: a column for the agent and for each service, and time goes down.
-LOOP_WIDTH = 800
+# The loop figures: a column for the agent and for each service, and time goes down.
 LANES = [
     ("store", "Your agent"),
     ("inference", "inference"),
@@ -35,7 +37,10 @@ LANES = [
 LANE_LEFT, LANE_PITCH, CARD_WIDTH, CARD_HEIGHT = 20, 152, 140, 74
 LANES_TOP, FIRST_ROW, ROW_PITCH = 92, 136, 88
 LOOP_ROWS = 7
-LOOP_HEIGHT = FIRST_ROW + LOOP_ROWS * ROW_PITCH + 2
+# A harness recipe names one more class, the evaluation policy, so its figures have one more column. Six columns
+# of this pitch are 916 px wide.
+HARNESS_LANES = [*LANES, ("evaluation", "evaluation")]
+HARNESS_LANE_PITCH, HARNESS_CARD_WIDTH = 146, 134
 
 # A card: (lane, row, step number or None, title, lines). A line that starts with a backquote is code.
 LOOP_CARDS = [
@@ -78,6 +83,89 @@ SDFT_CARDS = [
 # The arrows between the cards, as (from card index, to card index).
 LOOP_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 2)]
 
+# GEPA's ideas at the steps of the loop: the cards of "Example: GEPA". One iteration runs in two jobs.
+GEPA_CARDS = [
+    (0, 0, None, "Runs a task", ["with the", "served tree"]),
+    (0, 1, None, "Reports the run", ["with its score"]),
+    (0, 7, None, "Pulls the tree", ["then steps 1 to 4:", "the next minibatch"]),
+    (1, 0, 1, "Stores the call", ["nothing to write"]),
+    (2, 1, 2, "A scored run", ["the default", "report type"]),
+    (3, 2, 3, "One trace", ["`TraceSamples", "the run, its score"]),
+    (2, 3, 4, "One minibatch", ["`jobs.py", "is one job"]),
+    (4, 4, 5, "Reflects, accepts", ["`GEPA.run", "on the minibatch"]),
+    (5, 5, 6, "Validation pass", ["`evaluation.py", "keeps by mean"]),
+    (2, 6, 7, "Commits the tree", ["when it is kept"]),
+    (4, 8, 8, "Archive update", ["`archive_for_job", "the Pareto fronts"]),
+]
+GEPA_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 2), (2, 10)]
+# The two jobs of one iteration, as (first lane, last lane, first row, last row, lines).
+GEPA_BANDS = [(4, 5, 4, 5, ("job N",)), (4, 5, 8, 8, ("job N+1", "starts with the", "update of job N"))]
+
+# ReasoningBank's ideas at the steps of the loop: the cards of "Example: ReasoningBank". No client reports.
+REASONING_BANK_CARDS = [
+    (0, 0, None, "Runs a task", ["calls the model", "through Reef"]),
+    (0, 7, None, "Pulls the tree", ["opens the skills", "that fit its task"]),
+    (1, 0, 1, "Stores each call", ["nothing to write"]),
+    (3, 1, 2, "A finished run", ["`samples.py", "is one sample"]),
+    (2, 2, 3, "One run, one job", ["the default", "job data"]),
+    (4, 3, 4, "Labels, extracts", ["`algorithm.py", "judge, extractor"]),
+    (4, 4, 5, "Writes the skills", ["`memory.py", "one for each item"]),
+    (5, 5, 6, "Keeps the tree", ["the default policy,", "no task runs"]),
+    (2, 6, 7, "Commits the tree", ["nothing to write"]),
+]
+REASONING_BANK_ARROWS = [(0, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 1)]
+
+
+@dataclass(frozen=True)
+class LoopLayout:
+    """The columns, the rows and the arrows of one loop figure.
+
+    Values: ``lanes`` are the columns from left to right, each as (palette key, name). ``arrows`` are the arrows
+    between the cards, each as (from card index, to card index). ``rows`` > 0 is the count of card rows.
+    ``lane_pitch`` > ``card_width`` > 0 are in px. ``bands`` are the groups of cells that the figure tints, each as
+    (first lane, last lane, first row, last row, lines): ``lines`` name the group, in the first row of its last
+    lane, which holds no card.
+    Purpose: ``loop_figure`` draws a figure by it. ``LOOP_LAYOUT`` is the layout of a weight recipe.
+    """
+
+    lanes: tuple[tuple[str, str], ...]
+    arrows: tuple[tuple[int, int], ...]
+    rows: int = LOOP_ROWS
+    lane_pitch: int = LANE_PITCH
+    card_width: int = CARD_WIDTH
+    bands: tuple[tuple[int, int, int, int, tuple[str, ...]], ...] = ()
+
+    @property
+    def width(self) -> int:
+        return 2 * LANE_LEFT + len(self.lanes) * self.lane_pitch
+
+    @property
+    def height(self) -> int:
+        return FIRST_ROW + self.rows * ROW_PITCH + 2
+
+    def card_box(self, lane: int, row: int) -> tuple[float, float]:
+        """The top left corner of the card at ``row`` of ``lane``."""
+        x = LANE_LEFT + lane * self.lane_pitch + (self.lane_pitch - self.card_width) / 2
+        return x, FIRST_ROW + row * ROW_PITCH
+
+
+LOOP_LAYOUT = LoopLayout(tuple(LANES), tuple(LOOP_ARROWS))
+GEPA_LAYOUT = LoopLayout(
+    tuple(HARNESS_LANES),
+    tuple(GEPA_ARROWS),
+    rows=9,
+    lane_pitch=HARNESS_LANE_PITCH,
+    card_width=HARNESS_CARD_WIDTH,
+    bands=tuple(GEPA_BANDS),
+)
+REASONING_BANK_LAYOUT = LoopLayout(
+    tuple(HARNESS_LANES),
+    tuple(REASONING_BANK_ARROWS),
+    rows=8,
+    lane_pitch=HARNESS_LANE_PITCH,
+    card_width=HARNESS_CARD_WIDTH,
+)
+
 
 def opening(
     palette: dict[str, str], fonts, width: int, height: int, label: str, title: str, subtitle: str
@@ -97,46 +185,57 @@ def opening(
     ]
 
 
-def card_box(lane: int, row: int) -> tuple[float, float]:
-    """The top left corner of the card at ``row`` of ``lane``."""
-    x = LANE_LEFT + lane * LANE_PITCH + (LANE_PITCH - CARD_WIDTH) / 2
-    return x, FIRST_ROW + row * ROW_PITCH
-
-
-def loop_figure(theme: str, fonts, cards, label: str, title: str, subtitle: str) -> str:
+def loop_figure(
+    theme: str, fonts, cards, label: str, title: str, subtitle: str, layout: LoopLayout = LOOP_LAYOUT
+) -> str:
     """The steps of one model call and its report, each as a card in the column of the service that does it."""
     palette = THEMES[theme]
-    out = opening(palette, fonts, LOOP_WIDTH, LOOP_HEIGHT, label, title, subtitle)
-    for index, (kind, name) in enumerate(LANES):
-        x = LANE_LEFT + index * LANE_PITCH + 3
+    lanes, lane_pitch, card_width, card_box = layout.lanes, layout.lane_pitch, layout.card_width, layout.card_box
+    out = opening(palette, fonts, layout.width, layout.height, label, title, subtitle)
+    for index, (kind, name) in enumerate(lanes):
+        x = LANE_LEFT + index * lane_pitch + 3
         dash = ' stroke-dasharray="6 4"' if kind == "store" else ""
         out.append(
-            f'<rect x="{x}" y="{LANES_TOP}" width="{LANE_PITCH - 6}" height="{LOOP_HEIGHT - LANES_TOP - 8}" rx="10" '
+            f'<rect x="{x}" y="{LANES_TOP}" width="{lane_pitch - 6}" height="{layout.height - LANES_TOP - 8}" rx="10" '
             f'fill="{palette["tint"]}" fill-opacity="0.55" stroke="{palette[kind]}" stroke-opacity="0.35" '
             f'stroke-width="1"{dash}/>'
         )
         color = palette["ink"] if kind == "store" else palette[kind]
-        out.append(write(x + (LANE_PITCH - 6) / 2, LANES_TOP + 26, name, 16, color, 600, anchor="middle"))
+        out.append(write(x + (lane_pitch - 6) / 2, LANES_TOP + 26, name, 16, color, 600, anchor="middle"))
+
+    # A band tints the cells of one group, in the color of its first lane. Its lines are above the arrow that
+    # crosses the cell.
+    for first_lane, last_lane, first_row, last_row, lines in layout.bands:
+        band_left, band_top = card_box(first_lane, first_row)
+        band_right, band_bottom = card_box(last_lane, last_row)
+        color = palette[lanes[first_lane][0]]
+        out.append(
+            f'<rect x="{band_left - 3}" y="{band_top - 6}" width="{band_right + card_width - band_left + 6}" '
+            f'height="{band_bottom + CARD_HEIGHT - band_top + 12}" rx="10" fill="{color}" fill-opacity="0.13"/>'
+        )
+        for index, line in enumerate(lines):
+            ink = color if index == 0 else palette["ink"]
+            out.append(write(band_right + 14, band_top + 22 + 17 * index, line, 13, ink, 600 if index == 0 else 400))
 
     # The arrows go under the cards. An arrow in one row is straight; another leaves its card on the side that
     # faces the next column, and enters the next card from above.
-    for source, target in LOOP_ARROWS:
+    for source, target in layout.arrows:
         source_lane, source_row = cards[source][0], cards[source][1]
         target_lane, target_row = cards[target][0], cards[target][1]
         source_x, source_y = card_box(source_lane, source_row)
         target_x, target_y = card_box(target_lane, target_row)
         right = target_lane > source_lane
         middle_y = source_y + CARD_HEIGHT / 2
-        start_x = source_x + CARD_WIDTH if right else source_x
+        start_x = source_x + card_width if right else source_x
         if source_row == target_row:
-            end_x = target_x if right else target_x + CARD_WIDTH
+            end_x = target_x if right else target_x + card_width
             points, head = f"M{start_x} {middle_y} L{end_x} {middle_y}", (
                 end_x,
                 middle_y,
                 "right" if right else "left",
             )
         else:
-            end_x = target_x + CARD_WIDTH / 2
+            end_x = target_x + card_width / 2
             points = f"M{start_x} {middle_y} L{end_x} {middle_y} L{end_x} {target_y}"
             head = (end_x, target_y, "down")
         out.append(
@@ -145,11 +244,11 @@ def loop_figure(theme: str, fonts, cards, label: str, title: str, subtitle: str)
         out.append(arrow(head[0], head[1], head[2], palette["line"]))
 
     for lane, row, number, name, lines in cards:
-        kind = LANES[lane][0]
+        kind = lanes[lane][0]
         x, y = card_box(lane, row)
         dash = ' stroke-dasharray="6 4"' if kind == "store" else ""
         out.append(
-            f'<rect x="{x}" y="{y}" width="{CARD_WIDTH}" height="{CARD_HEIGHT}" rx="8" fill="{palette["card"]}" '
+            f'<rect x="{x}" y="{y}" width="{card_width}" height="{CARD_HEIGHT}" rx="8" fill="{palette["card"]}" '
             f'stroke="{palette[kind]}" stroke-width="1.5"{dash}/>'
         )
         if number is not None:
@@ -218,6 +317,42 @@ def example_sdft(theme: str, fonts) -> str:
         "Control commits a version, and inference serves it: nothing to write.",
         "SDFT on Reef",
         "The method's three ideas are at the steps 2, 3 and 5. Reef does the other steps.",
+    )
+
+
+def example_gepa(theme: str, fonts) -> str:
+    return loop_figure(
+        theme,
+        fonts,
+        GEPA_CARDS,
+        "The ideas of GEPA at the steps of the loop, from top to bottom. The agent runs a task with the served "
+        "tree, and inference stores the call. The agent reports the run with its score. Control: the report is the "
+        "default report type, a scored run. Samples: TraceSamples makes one trace of the run and its score. "
+        "Control: jobs.py makes one job of one minibatch. Training, in job N: GEPA.run reflects on the minibatch "
+        "and accepts a child that beats its parent on the minibatch. Evaluation, in the same job N: evaluation.py "
+        "runs the validation pass and keeps the child by the mean score. Control commits the tree when it is "
+        "kept. The agent pulls the tree, and the steps 1 to 4 make the next minibatch. Training, in job N+1: "
+        "archive_for_job updates the archive and its Pareto fronts with the validation scores of job N.",
+        "GEPA on Reef",
+        "One GEPA iteration runs in two jobs: the steps 5 and 6 in job N, and step 8 as job N+1 starts.",
+        GEPA_LAYOUT,
+    )
+
+
+def example_reasoning_bank(theme: str, fonts) -> str:
+    return loop_figure(
+        theme,
+        fonts,
+        REASONING_BANK_CARDS,
+        "The ideas of ReasoningBank at the steps of the loop, from top to bottom. The agent runs a task and calls "
+        "the model through Reef. Inference stores each call. Samples: samples.py makes one sample of the call that "
+        "ends a run: a finished run is one sample, and no client reports. Control: one run is one job, the default job data. Training: algorithm.py "
+        "labels the run with the judge and extracts memory items with the extractor, and memory.py writes one "
+        "skill for each item. Evaluation: the default policy keeps the tree, and no task runs. Control commits "
+        "the tree. The agent pulls the tree, and opens the skills that fit its task.",
+        "ReasoningBank on Reef",
+        "No client reports, and no step retrieves: the agent opens the skills that fit its task.",
+        REASONING_BANK_LAYOUT,
     )
 
 
@@ -530,6 +665,8 @@ FIGURES = {
     "reef-loop": reef_loop,
     "recipe-by-service": recipe_by_service,
     "example-sdft": example_sdft,
+    "example-gepa": example_gepa,
+    "example-reasoning-bank": example_reasoning_bank,
     "production-choices": production_choices,
     "production-interfaces": production_interfaces,
 }

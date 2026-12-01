@@ -138,8 +138,8 @@ class GEPA(Method):
         tasks, head = workspace.tasks(), workspace.tree()
         path = workspace.state / ARCHIVE_FILE
 
-        # Step 1, the archive update of the LAST iteration. The evaluation of the job that proposed the pending
-        # candidate was its validation pass: its scores join the archive, and with them the Pareto fronts.
+        # Step 1, the archive update of the iteration before this one. The evaluation of the job that proposed the
+        # pending candidate was its validation pass: its scores join the archive, and with them the Pareto fronts.
         archive = archive_for_job(
             path.read_text(encoding="utf-8") if path.is_file() else None,
             workspace.history(),

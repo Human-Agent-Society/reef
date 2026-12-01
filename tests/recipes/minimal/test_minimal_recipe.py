@@ -1,7 +1,7 @@
 """The minimal recipe: its example deployments load as ``reef serve`` loads them, and the runs that pass become a job.
 
-The tests need no GPU and no Tinker account. They also keep the code blocks of the two guides that show the recipe,
-"Use Reef" and "Write a recipe", identical to the files.
+The tests need no GPU and no Tinker account. They also keep the code blocks of the guides identical to the files:
+"Use Reef" and "Write a recipe", which show the minimal recipe, and the three recipe examples.
 """
 
 from __future__ import annotations
@@ -28,6 +28,17 @@ CLIENT = EXAMPLES / "client.py"
 GUIDES = (
     REPO_ROOT / "docs" / "user-guide" / "use-reef.rst",
     REPO_ROOT / "docs" / "developer-guide" / "write-a-recipe.rst",
+    REPO_ROOT / "docs" / "developer-guide" / "example-sdft.rst",
+    REPO_ROOT / "docs" / "developer-guide" / "example-gepa.rst",
+    REPO_ROOT / "docs" / "developer-guide" / "example-reasoning-bank.rst",
+)
+# The deployment files whose lines the YAML blocks of the guides show.
+DEPLOYMENT_FILES = (
+    EXAMPLE,
+    SLIME_EXAMPLE,
+    REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "serve.yaml",
+    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "gepa.yaml",
+    REPO_ROOT / "recipes" / "reasoning_bank" / "examples" / "serve.yaml",
 )
 ENVIRONMENT = {"REEF_TOKEN": "test-token", "TINKER_API_KEY": "test-key", "REEF_MINIMAL_STATE_DIR": "/tmp/reef-minimal"}
 
@@ -40,15 +51,15 @@ def environment(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.unit
 def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
-    """A Python block is a run of lines of a module, and a YAML block a run of lines of an example of the recipe."""
+    """A Python block is a run of lines of a module, and a YAML block a run of lines of a deployment file."""
     modules = [
         path
-        for directory in ("recipes", "tests/recipes", "tests/recipe", "reef/samples", "reef/train", "reef/evaluation")
+        for directory in ("recipes", "tests/recipes", "tests/recipe", "reef")
         for path in (REPO_ROOT / directory).rglob("*.py")
     ]
     sources = {
         "python": [stripped_lines(path.read_text(encoding="utf-8")) for path in modules],
-        "yaml": [stripped_lines(path.read_text(encoding="utf-8")) for path in (EXAMPLE, SLIME_EXAMPLE)],
+        "yaml": [stripped_lines(path.read_text(encoding="utf-8")) for path in DEPLOYMENT_FILES],
     }
     for guide in GUIDES:
         text = guide.read_text(encoding="utf-8")

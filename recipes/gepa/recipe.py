@@ -55,9 +55,10 @@ class GEPARecipe(HarnessEvolutionRecipe):
     # control: one job is one minibatch. MinibatchJobData starts a job when minibatch_size runs wait, and the job
     # holds exactly those runs.
     jobs = MinibatchJobData
-    # training: GEPA.run makes the job's tree. It first folds the last job's validation into the archive (the
-    # Pareto fronts). Then it samples a parent from the fronts, reflects on the minibatch to rewrite one component
-    # of the parent, and accepts the child only when it scores strictly higher than the parent on the minibatch.
+    # training: GEPA.run makes the job's tree. It first folds the validation of the job before into the archive
+    # (the Pareto fronts). Then it samples a parent from the fronts, reflects on the minibatch to rewrite one
+    # component of the parent, and accepts the child only when it scores strictly higher than the parent on the
+    # minibatch.
     algorithm = GEPA
     # evaluation: GEPA's validation pass, in the same job after GEPA.run. ValidationMeanPolicy scores the child on
     # every evaluation task and keeps it when its mean score is above the served tree's.
