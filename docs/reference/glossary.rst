@@ -6,7 +6,7 @@ A recipe uses feedback from a scenario to update model weights or a harness.
 Algorithm
 ---------
 
-The class of a recipe that the training service runs. It says what each job trains, and computes the loss of each optimizer step. A job names it in its ``objective`` parameter. See `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
+The class of a recipe that the training service runs. It says what each job trains, and computes the loss of each optimizer step. A job names it in its ``objective`` parameter. Some messages of the training backends still call it a loss family. See `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
 
 Artifact
 --------
