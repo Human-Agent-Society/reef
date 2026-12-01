@@ -14,7 +14,8 @@ This page takes one workload through the whole loop. You will:
 #. report on each call;
 #. watch Reef train and serve a new version;
 #. read the versions and choose which one serves;
-#. change the settings.
+#. change the settings;
+#. use the loop for your own workload: your agent, your model, your recipe.
 
 Before you start
 ----------------
@@ -283,6 +284,162 @@ Check a file before you start it. The command prints each setting with its sourc
 
 `Recipe configuration <../reference/configuration-recipe.rst>`__ gives the keys of the ``recipe`` section, and the
 `settings reference <../reference/configuration-settings.rst>`__ gives every key.
+
+7. Use it for your own workload
+-------------------------------
+
+The steps above ran the example's client. Three changes make the loop yours: your agent, your model, and the
+recipe that fits your feedback.
+
+Connect your agent
+~~~~~~~~~~~~~~~~~~
+
+Your agent does two things: it sends each model call through Reef, and it sends one report for each run.
+
+**The model calls.** Any OpenAI-compatible client works. Point it at Reef:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Setting of the client
+     - Value
+   * - Base URL
+     - ``http://<host of Reef>:8900/v1``
+   * - API key
+     - The Reef token. Reef reads it from ``Authorization: Bearer <token>``.
+   * - Extra header ``x-reef-scenario``
+     - The name of the scenario
+   * - ``model`` of each request
+     - ``active``: the version that the scenario serves now
+
+Each response has the header ``x-reef-agent-record-id``: the receipt of the call.
+A client that cannot send a header calls ``/reef/scenarios/<scenario>/v1/chat/completions``.
+
+**The report.** A run of several calls gets one report, with the receipt of its last call. Reef finds the earlier
+calls of the run from the last one: the request of the last call holds the conversation of the run. This agent
+drafts an answer and then checks it
+(`recipes/minimal/examples/agent.py <../../recipes/minimal/examples/agent.py>`__):
+
+.. code:: python
+
+   def run(question: str) -> tuple[str, str]:
+       """One run of the agent: two model calls. Return the final answer and the receipt of the last call."""
+       messages = [{"role": "user", "content": question}]
+       draft, _ = call(messages)
+       # The second call continues the conversation of the first.
+       messages += [
+           {"role": "assistant", "content": draft},
+           {"role": "user", "content": "Check your work. Reply with the final number alone."},
+       ]
+       return call(messages)
+
+.. code:: python
+
+   answer, receipt = run(f"What is {left} + 2?")
+   score = float(str(left + 2) in answer)
+   # One report for the whole run: reference its last call only.
+   client.report(SCENARIO, {"score": score}, references=[receipt])
+
+Run it against a new deployment, in place of the client of step 2:
+
+.. code:: bash
+
+   export REEF_TOKEN=reef-local
+   python recipes/minimal/examples/agent.py
+
+AGENT_RUN_OUTPUT
+
+Both replies of each run train: the sample of a run holds every reply of the served model in it.
+For Claude Code, Codex, OpenCode or pi, see `Connect an agent <production.rst#connect-an-agent>`__.
+
+Use your own model
+~~~~~~~~~~~~~~~~~~
+
+These lines of the deployment file name the model. Change them together:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Backend
+     - Line
+     - What to set
+   * - Slime
+     - ``inference.model-path``
+     - The directory of a Hugging Face model on this host
+   * - Slime
+     - ``training.options``: the block below the comment ``architecture flags``
+     - The flags of the model's architecture, and ``padded-vocab-size``. Reef reads the layer sizes from the
+       model's config.
+   * - Slime
+     - ``inference.num-gpus``, and ``actor-num-gpus-per-node`` and ``num-gpus-per-node`` of ``training.options``
+     - The GPUs that serve, the GPUs that train, and their sum
+   * - Tinker
+     - ``inference.model-path``
+     - The name of a model that Tinker offers, such as ``Qwen/Qwen3-8B``
+
+The example files of the other recipes have these lines for larger models: ``Qwen3-4B`` in
+`OpenClaw-RL's <../../recipes/openclawrl/examples/openclawrl/serve.yaml>`__, and ``Qwen3-30B`` in
+`SAO's <../../recipes/sao/examples/imo_answerbench/serve-30b.yaml>`__. Check your file with ``--print-config``
+before you start it.
+
+Use another recipe
+~~~~~~~~~~~~~~~~~~
+
+A recipe decides what your agent reports. Change three things together:
+
+#. ``recipe.implementation``: the recipe's class.
+#. The recipe's own sections of the deployment file: ``recipe.samples``, ``recipe.jobs`` and
+   ``recipe.algorithm``. Copy them from the recipe's example file.
+#. The report that your agent sends.
+
+.. list-table::
+   :header-rows: 1
+
+   * - You have
+     - Recipe
+     - The report of one run
+   * - A check that passes or fails a run
+     - minimal
+     - ``{"score": 1.0}``
+   * - A reward for each run
+     - `SAO <../../recipes/sao/README.md>`__
+     - ``{"score": 0.7}``
+   * - A demonstration of a good answer
+     - `SDFT <../../recipes/sdft/README.md>`__
+     - ``{"metadata": {"teacher_context": "<the demonstration>"}}``
+
+`Recipes <recipes.rst>`__ lists every recipe with the feedback that it needs.
+
+Common tasks
+~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+
+   * - Task
+     - How
+   * - See why nothing trains
+     - ``GET /reef/status``: the scenario's ``pipeline`` gives the samples that wait (``ready_samples``) and the
+       size of a job (``job_samples``). A report that the recipe skipped made no sample.
+   * - Change the size of a job
+     - ``recipe.jobs.job-samples``. On Slime, set it to the batch of one optimizer step, ``global_batch_size``,
+       as the example file does.
+   * - Train only when you ask
+     - ``recipe.config.training-mode: manual``, then
+       `POST /reef/train <../reference/http-api-training.rst#post-reef-train>`__.
+   * - Hold each new version back until you choose it
+     - The activation rule ``never``, then `set what the scenario serves <operate.rst#set-what-a-scenario-serves>`__.
+   * - Serve a new version only when it passes an evaluation
+     - The activation rule ``evaluated`` (`activation rule <operate.rst#activation-rule>`__).
+   * - Go back to an earlier version
+     - `Set what the scenario serves <operate.rst#set-what-a-scenario-serves>`__ to its artifact ID, as in step 5.
+   * - Run a second workload
+     - Make a second scenario: ``POST /reef/scenarios``. Slime trains one scenario for each deployment, so a
+       second workload on Slime is a second deployment.
+   * - Keep the records in PostgreSQL
+     - `Storage <storage.rst>`__.
+   * - Run the services on several hosts
+     - `Split the services <split-services.rst>`__.
 
 Next steps
 ----------
