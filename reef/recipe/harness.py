@@ -47,7 +47,7 @@ from reef.core.config import Settings
 from reef.core.errors import ConfigError
 from reef.core.model_metadata import ModelMetadata
 from reef.core.plugins import PluginConfigError, PluginReference
-from reef.core.reports import ScoredRolloutReport
+from reef.core.reports import ReportBase, ScoredRolloutReport
 from reef.core.values import deep_merge
 from reef.evaluation.activation import AlwaysActivate
 from reef.evaluation.harness import EvaluationSettings, PublicationPolicy
@@ -61,11 +61,13 @@ from reef.harness.tree import HarnessTree, validate_tree
 from reef.recipe.base import Recipe
 from reef.recipe.config_fields import ConfigReader, reader_field, section_field
 from reef.recipe.errors import RecipeConfigError
+from reef.samples.base import Record2Sample
 from reef.samples.traces import TraceSamples
 from reef.train.harness_backend.contract import Method
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessSettings, configured_tasks
 from reef.train.objectives import class_reference
 from reef.train.pipeline import PipelineSettings
+from reef.train.sample2job.base import Sample2Job
 from reef.train.sample2job.traces import TraceJobData, TrainTaskJobData
 
 
@@ -217,11 +219,11 @@ class HarnessEvolutionRecipe(Recipe):
     config_sections: ClassVar[tuple[str, ...]] = ("evolution",)
 
     # control: a report holds the run's score, and names the run by its references.
-    report = ScoredRolloutReport
+    report: ClassVar[type[ReportBase] | None] = ScoredRolloutReport
     # samples: one reported run becomes one trace sample.
-    samples = TraceSamples
+    samples: ClassVar[type[Record2Sample]] = TraceSamples
     # control: the data of one job is the runs of one step of the method.
-    jobs = TraceJobData
+    jobs: ClassVar[type[Sample2Job]] = TraceJobData
 
     algorithm: ClassVar[type[Method] | None] = None
     """Training: the ``Method`` whose ``run`` makes the tree of each step. None leaves the method to the
