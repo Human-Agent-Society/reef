@@ -645,8 +645,9 @@ def test_objective_resolution_imports_the_worker_module_that_the_family_names(mo
         sys.modules.pop(module_name, None)
     assert args.custom_loss_function_path == f"{module_name}.toy_objective_loss"
 
-    # A family that names no module keeps the convention; SDFT names its module.
-    assert resolve_loss_family("sdpo", SLIME_OBJECTIVES).worker_module_path() == "recipes.sdpo.slime.objective"
+    # A family that names no module keeps the convention; SDFT and SDPO name their modules.
+    assert ToyAlgorithm.worker_module_path() == f"{__name__}.objective"
+    assert resolve_loss_family("sdpo", SLIME_OBJECTIVES).worker_module_path() == "recipes.sdpo.slime.worker"
     assert resolve_loss_family("sdft", SLIME_OBJECTIVES).worker_module_path() == "recipes.sdft.slime.worker"
 
 

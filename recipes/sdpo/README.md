@@ -51,9 +51,11 @@ the test split every five steps. `SDPO_STEPS=2 ./run.sh` checks the stack.
 - `recipe.jobs.job-samples`: set it, and Slime's `global-batch-size`, to groups times rollouts.
   Sample the next grid after the new artifact serves.
 - `recipe.jobs.success-reward-threshold`: the score of a correct attempt (0.5 by default). `recipe.jobs` also
-  chooses the demonstration and the environment feedback ([`SDPODemonstrationSettings`](stages.py)).
+  chooses the demonstration and the environment feedback ([`SDPODemonstrationSettings`](jobs.py)).
 - `recipe.objective`: the options of the
   [distillation base](../../reef/train/slime_backend/distill/algorithm.py), each the Slime flag `sdpo-<name>`.
+  SDPO's method is `teacher: self` with `top-k-source: student` and `top-k-distribution: tail`. With another
+  value of these, or a `top-k` of 0, the workers run the general hooks of the distillation base.
 - `training.options`: `attention-dropout: 0` and `hidden-dropout: 0`. The recipe refuses an `optimization` section.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys.
@@ -65,15 +67,18 @@ The [settings reference](../../docs/reference/configuration-settings.rst) descri
 
 ## Files
 
+Each file holds the part of the method that one service runs:
+
 ```text
 sdpo/
-  __init__.py            exports the recipe, its report and its stages; registers the sdpo objective
-  recipe.py              SDPORecipe: the report contract SDPOReport, the sdpo objective, the stages
-  report.py              SDPOReport: TeacherContextReport with the attempt's step, group and rollout
-  stages.py              SDPOSamples (the grid) and SDPOJobData (one grid, one job; the teacher's demonstration)
+  __init__.py            exports the recipe, its report and its stages
+  recipe.py              SDPORecipe: the class of each step
+  report.py              control: SDPOReport, TeacherContextReport with the attempt's step, group and rollout
+  samples.py             samples service: one step's reports wait for the complete grid; each attempt is one sample
+  jobs.py                control: one grid, one job; a correct sibling's response goes into the teacher's request
   slime/
-    __init__.py          the Slime loss family: SDPO's defaults on the distillation base
-    objective.py         the worker hooks: the distillation loss and the teacher pass
+    algorithm.py         training service: SDPO's settings; a sample's row holds its teacher sequence and weight
+    worker.py            GPU workers: the self-teacher's pass before each step, and the loss of each step
   examples/
     sciknoweval/         the Chemistry split of SciKnowEval on Qwen3-8B
 ```
