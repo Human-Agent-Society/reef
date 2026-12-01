@@ -22,25 +22,17 @@ from reef.core.evaluation import (
 )
 from reef.core.job_data import JobData, Sample, SampleKind
 from reef.core.plugins import PluginConfigError, PluginSettings
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
 from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
 from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
-from reef.samples import (
-    GroupDecision,
-    NoSamples,
-    Record2Sample,
-    ReportContext,
-    ReportGrouping,
-    ReportSamples,
-    SkippedReport,
-)
+from reef.samples import GroupDecision, NoSamples, ReportContext, ReportGrouping, ReportSamples, Samples, SkippedReport
 from reef.samples.context import PipelineContext
 from reef.testing import OfflinePipeline
 from reef.train.objectives import RecipeObjectives, declared_algorithms, declared_objectives
 from reef.train.pipeline import PipelineSpec
-from reef.train.sample2job import DistillJobData, NoJobData, Sample2Job, Sample2JobSettings
+from reef.train.sample2job import DistillJobData, Jobs, JobsSettings, NoJobData
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
 from reef.train.slime_backend.objectives import SlimeObjective
@@ -52,7 +44,7 @@ from reef.train.tinker_backend.signals import TrainingSignal as TinkerSignal
 
 
 @dataclass(frozen=True)
-class ScoredReport(ReportBase):
+class ScoredReport(Report):
     """A report with a required score."""
 
     score: float
@@ -108,13 +100,13 @@ class GroupedRuns(ReportSamples):
 
 
 @dataclass(frozen=True)
-class NewestFirstSettings(Sample2JobSettings):
+class NewestFirstSettings(JobsSettings):
     """The settings of ``NewestFirst``: whether the newest sample comes first."""
 
     reverse: bool = config_option(True, help="Put the newest sample first.")
 
 
-class NewestFirst(Sample2Job):
+class NewestFirst(Jobs):
     """A job-data stage with settings and no ``from_config`` of its own."""
 
     settings_type = NewestFirstSettings
@@ -372,23 +364,23 @@ def test_a_stage_refuses_a_setting_that_its_settings_type_does_not_have() -> Non
 @pytest.mark.parametrize(
     ("base", "old_reference", "new_reference"),
     [
-        (Record2Sample, "reef.recipe.sft.stages:SFTSamples", "reef.recipe.sft.samples:SFTSamples"),
-        (Sample2Job, "reef.recipe.sft.stages:SFTJobData", "reef.recipe.sft.jobs:SFTJobData"),
-        (Sample2Job, "reef.recipe.dataset.stages:DatasetJobData", "reef.recipe.dataset.jobs:DatasetJobData"),
+        (Samples, "reef.recipe.sft.stages:SFTSamples", "reef.recipe.sft.samples:SFTSamples"),
+        (Jobs, "reef.recipe.sft.stages:SFTJobData", "reef.recipe.sft.jobs:SFTJobData"),
+        (Jobs, "reef.recipe.dataset.stages:DatasetJobData", "reef.recipe.dataset.jobs:DatasetJobData"),
         (
-            Record2Sample,
+            Samples,
             "reef.recipe.generated_tasks.stages:GeneratedTaskSamples",
             "reef.recipe.generated_tasks.samples:GeneratedTaskSamples",
         ),
         (
-            Sample2Job,
+            Jobs,
             "reef.recipe.generated_tasks.stages:GeneratedTaskJobData",
             "reef.recipe.generated_tasks.jobs:GeneratedTaskJobData",
         ),
     ],
 )
 def test_a_deployment_file_can_name_a_built_in_stage_by_its_old_path(
-    base: type[Record2Sample] | type[Sample2Job], old_reference: str, new_reference: str
+    base: type[Samples] | type[Jobs], old_reference: str, new_reference: str
 ) -> None:
     old_class = base.resolve_class(old_reference, setting="pipeline")
     assert old_class is base.resolve_class(new_reference, setting="pipeline")

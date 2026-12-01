@@ -1,4 +1,4 @@
-"""Control: the data of one SAO job, the scored rollouts that wait, as they come.
+"""Samples, the data of one SAO job: the scored rollouts that wait, as they come.
 
 Control calls ``make_job_data`` with the samples of the next job: in the training mode ``auto`` when
 ``job_samples`` samples wait, and for the samples that a training request names. SAO has no comparison group and
@@ -13,13 +13,13 @@ smoke setting.
 from __future__ import annotations
 
 from reef.core.job_data import JobData, Sample
-from reef.train.sample2job import Sample2Job
+from reef.train.sample2job import Jobs
 
 
-class SAOJobData(Sample2Job):
+class SAOJobData(Jobs):
     """SAO's job stage: the data of a job is its samples, in store order.
 
-    Values: the fields of ``Sample2Job``; ``settings`` is a ``Sample2JobSettings`` (``job_samples`` and
+    Values: the fields of ``Jobs``; ``settings`` is a ``JobsSettings`` (``job_samples`` and
     ``buffer_size``, which a deployment sets under ``recipe.jobs``).
     Purpose: ``SAORecipe.jobs`` names it. The training service renders each sample and checks the rendered
     tokens; this stage reads no sample.

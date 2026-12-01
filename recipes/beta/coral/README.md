@@ -74,7 +74,7 @@ coral/
   __init__.py            exports the adapter and CoralRecipe
   recipe.py              CoralRecipe: the class of each step; the algorithm is TTT-Discover's
   samples.py             samples service: CoralSamples and CoralGrouping, sibling groups of one parent commit
-  jobs.py                control: CoralJobData, complete sibling groups as one job
+  jobs.py                samples, the data of a job: CoralJobData, complete sibling groups as one job
   middleware.py          ReefGatewayMiddleware: Reef scenario and tag headers on CORAL's gateway calls, and receipts
   gateway_launcher.py    puts the middleware inside CORAL's gateway
   journal.py             CallJournal: the append-only journal of the gateway's calls

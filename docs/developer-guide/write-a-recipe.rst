@@ -17,7 +17,7 @@ has a base class, and the base class says what you implement:
      - You implement
    * - ``report``
      - What does a report hold?
-     - ``ReportBase``
+     - ``Report``
      - The fields of the dataclass
    * - ``samples``
      - What does a report become for the training?
@@ -108,7 +108,7 @@ a client sends with each report.
    * - Part
      - Definition
    * - Base class
-     - ``ReportBase`` (`base.py <../../reef/core/reports/base.py>`__)
+     - ``Report`` (`base.py <../../reef/core/reports/base.py>`__)
    * - Reef calls it
      - In the control service, for each ``POST /reef/report``, before it stores the report
    * - You implement
@@ -128,7 +128,7 @@ a client sends with each report.
 .. code:: python
 
    @dataclass(frozen=True)
-   class RunReport(ReportBase):
+   class RunReport(Report):
        """The report of one agent run.
 
        Values: ``score`` is the report's top-level ``score``, a finite number that the client's check gave the run.
@@ -139,8 +139,9 @@ a client sends with each report.
 
 A report that does not parse gets 400, and the message names the field: ``score is required``.
 
-**Classes that Reef has.** ``ScoredRolloutReport`` holds a required score, as ``RunReport`` does. A recipe that
-names no ``report`` accepts every report.
+**Classes that Reef has.** ``ScoredRolloutReport`` holds a required score, as ``RunReport`` does. For a recipe
+that names no ``report``, control checks only what it checks for every report: a score is a finite number, and the
+references name stored calls.
 
 2. The samples (samples service)
 --------------------------------
@@ -191,7 +192,8 @@ trajectory, in which each reply of the model is a step that trains.
 deployment sets it as ``recipe.samples.min-score``.
 
 **Classes that Reef has.** ``ReportSamples`` itself makes one trajectory sample of each report. A recipe that names
-no ``samples`` makes no sample, so it trains nothing.
+no ``samples`` makes no sample of a report. The base class of every samples class is ``Samples``; a class that
+makes samples without reports subclasses it (`Less common parts <#less-common-parts-of-a-recipe>`__).
 
 The data of a job
 ~~~~~~~~~~~~~~~~~
@@ -215,9 +217,10 @@ minibatch (`jobs.py <../../recipes/gepa/jobs.py>`__).
    * - Part
      - Definition
    * - Base class
-     - ``Sample2Job`` (`base.py <../../reef/train/sample2job/base.py>`__)
+     - ``Jobs`` (`base.py <../../reef/train/sample2job/base.py>`__)
    * - Reef calls it
-     - In the control service, when ``job-samples`` samples wait
+     - In the control service, when ``job-samples`` samples wait, and for the samples that a training request
+       names
    * - You implement
      - ``make_job_data(samples, data_id)``
    * - Input
@@ -572,7 +575,7 @@ kept. The training service runs both in one job: first the method, then the eval
      - Base class
      - The class that the base recipe names
    * - ``report``
-     - ``ReportBase``
+     - ``Report``
      - ``ScoredRolloutReport``: a report holds a score
    * - ``samples``
      - ``ReportSamples``

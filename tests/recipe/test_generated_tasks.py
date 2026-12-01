@@ -53,7 +53,7 @@ from reef.recipe.generated_tasks.results import TaskRolloutResult, delivered_gen
 from reef.recipe.generated_tasks.samples import GeneratedTaskSamples, StoredGeneratorState
 from reef.recipe.generated_tasks.training import train_task_names
 from reef.recipe.loading import load_recipe
-from reef.samples import NoSamples, Record2Sample, RecordSet, SampleResult
+from reef.samples import NoSamples, RecordSet, SampleResult, Samples
 from reef.samples.context import PipelineContext
 from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.data.tasks import TaskStorage
@@ -900,7 +900,7 @@ def test_a_generator_without_the_task_storage_of_a_scenario_session_is_refused()
 @pytest.mark.parametrize(
     ("pipeline", "message"),
     [
-        ({"record2sample": {"module": "reef.recipe.generated_tasks:GeneratedTaskJobData"}}, "inherits Record2Sample"),
+        ({"record2sample": {"module": "reef.recipe.generated_tasks:GeneratedTaskJobData"}}, "inherits Samples"),
         ({"record2samples": {"module": "reef.recipe.generated_tasks:GeneratedTaskSamples"}}, "unknown key"),
     ],
 )
@@ -939,7 +939,7 @@ def test_the_rollout_settings_of_a_task_job_are_no_sample2job_config() -> None:
         recipe.stages().build(PipelineContext("one"))
 
 
-class ConfiglessSamples(Record2Sample):
+class ConfiglessSamples(Samples):
     """A record-to-sample stage that only code builds: it has no ``from_config``."""
 
     def push(self, record: AgentRecord) -> None:

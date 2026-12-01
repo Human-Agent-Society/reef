@@ -26,14 +26,14 @@ from reef.samples import NoSamples
 from reef.storage.data.item_kinds import task_partition
 from reef.train import JobData
 from reef.train.pipeline import PipelineSettings
-from reef.train.sample2job import Sample2Job
+from reef.train.sample2job import Jobs
 
 TOKEN = "task-upload-test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 GZIP = {**AUTH, "Content-Type": "application/gzip"}
 
 
-class TaskReadingJobData(Sample2Job):
+class TaskReadingJobData(Jobs):
     accepts_imported_tasks = True
 
     @classmethod
@@ -48,7 +48,7 @@ class RecordOnlyJobData(TaskReadingJobData):
     accepts_imported_tasks = False
 
 
-def task_recipe(sample2job: type[Sample2Job] = TaskReadingJobData) -> Recipe:
+def task_recipe(sample2job: type[Jobs] = TaskReadingJobData) -> Recipe:
     """A recipe that trains nothing, whose sample-to-job stage is ``sample2job``."""
     return Recipe(
         pipeline_stages=PipelineSettings(

@@ -41,7 +41,7 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, RECORDS_COMPONENT, SnapshotComponents, snapshot_components
 from reef.core.errors import ReefError, ScenarioDeletedError
 from reef.core.plugins import PluginConfigError
-from reef.core.reports import ReportBase, shared_report_type
+from reef.core.reports import Report, shared_report_type
 from reef.core.snapshot import SELECTION_VIEW_PREFIX, ItemIdentity, RootSource
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import CommitExperimentObserver, ExperimentReportQueue, training_starts
@@ -270,8 +270,8 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
     elif isinstance(recipe, WeightTrainingRecipe):
         if type(recipe).pipeline_spec().sample2job is NoJobData:
             raise TypeError(
-                f"{type(recipe).__name__} declares no sample2job: return a PipelineSpec with a Sample2Job subclass "
-                "from pipeline_spec()"
+                f"{type(recipe).__name__} names the jobs class NoJobData, which makes no job: name a Jobs subclass "
+                "in the attribute jobs, or remove the attribute to keep the default"
             )
         if live.training_component is None:
             raise RecipeConfigError(f"{type(recipe).__name__} requires a training component")
@@ -289,7 +289,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
     )
 
 
-def scenario_report_type(recipe: Recipe) -> type[ReportBase] | None:
+def scenario_report_type(recipe: Recipe) -> type[Report] | None:
     """The report contract that the ingress of a scenario of ``recipe`` checks; ``None`` keeps ingress open.
 
     It is the contract of the report types that the deployment's recipes declare

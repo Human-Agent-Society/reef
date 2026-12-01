@@ -1,4 +1,4 @@
-"""Control: the data of one SDPO job, one complete sampling step with the request that each teacher reads.
+"""Samples, the data of one SDPO job: one complete sampling step with the request that each teacher reads.
 
 Control calls ``SDPOJobData.make_job_data`` with the samples of one step, which the samples service made
 (``samples.py``). This is where SDPO's demonstration comes from. The attempts at one question are siblings, and
@@ -24,9 +24,9 @@ from reef.core.chat_rendering import TeacherRequest
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectories import trajectory_reward
-from reef.samples import Record2Sample
+from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import Sample2Job, Sample2JobSettings
+from reef.train.sample2job import Jobs, JobsSettings
 from reef.train.types import JobData, Sample, TrajectorySample, trajectories
 
 #: The reference's reprompt strings (``sdpo.yaml`` at the pin), used verbatim. The teacher's final user message is
@@ -38,10 +38,10 @@ THINKING_BLOCK = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
 
 
 @dataclass(frozen=True)
-class SDPODemonstrationSettings(Sample2JobSettings):
+class SDPODemonstrationSettings(JobsSettings):
     """The settings of ``SDPOJobData``, which a deployment sets under ``recipe.jobs``.
 
-    Values: the keys of ``Sample2JobSettings``; ``success_reward_threshold`` is a finite number; the other four
+    Values: the keys of ``JobsSettings``; ``success_reward_threshold`` is a finite number; the other four
     keys are bools. The constructor refuses other values.
     Purpose: ``SDPOJobData`` parses its config with it and reads it as ``self.settings``: which sibling is the
     demonstration, and whether the teacher reads the environment's feedback.
@@ -65,10 +65,10 @@ class SDPODemonstrationSettings(Sample2JobSettings):
             raise ValueError("success_reward_threshold must be finite")
 
 
-class SDPOJobData(Sample2Job):
+class SDPOJobData(Jobs):
     """SDPO's job stage: one complete sampling step is one job's data, and each sample gets its teacher's request.
 
-    Values: the fields of ``Sample2Job``; ``settings`` is an ``SDPODemonstrationSettings``; ``samples_settings``
+    Values: the fields of ``Jobs``; ``settings`` is an ``SDPODemonstrationSettings``; ``samples_settings``
     is the ``SDPOSettings`` of the scenario's ``SDPOSamples``, for the grid and the teacher's two limits.
     ``max_job_samples`` is the grid, ``groups_per_step`` times ``rollouts_per_group``: the trainer refuses a
     larger ``job_samples``, so one job's data is exactly one grid. Set ``job_samples`` to the grid.
@@ -98,7 +98,7 @@ class SDPOJobData(Sample2Job):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = cls.settings_type.parse(config, plugin_class=cls)

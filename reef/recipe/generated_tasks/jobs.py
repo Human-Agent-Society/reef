@@ -1,4 +1,4 @@
-"""Control: the data of one task job, the generated tasks of the next job as they come.
+"""Samples, the data of one task job: the generated tasks of the next job as they come.
 
 Control calls ``GeneratedTaskJobData.make_job_data`` with the task samples of the next job, and submits the data
 to the training service. The training service rolls the tasks out on its own sampler and trains on their rollouts.
@@ -11,15 +11,15 @@ from typing import Any, Self
 
 from reef.core.plugins import PluginConfigError
 from reef.recipe.generated_tasks.samples import GeneratedTaskSamples
-from reef.samples import Record2Sample
+from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import Sample2Job
+from reef.train.sample2job import Jobs
 from reef.train.types import JobData, Sample
 
 DEFAULT_BUFFER_SIZE = 4
 
 
-class GeneratedTaskJobData(Sample2Job):
+class GeneratedTaskJobData(Jobs):
     """The tasks of the next job as one task job's data: the ``TaskSample`` values themselves.
 
     The generated tasks train like any other sample. A job takes at least ``job_samples``
@@ -42,7 +42,7 @@ class GeneratedTaskJobData(Sample2Job):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = cls.settings_type.parse(config, plugin_class=cls)

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from reef.core.job_data import JobData, Sample
-from reef.train.sample2job.base import Sample2Job
+from reef.train.sample2job.base import Jobs
 
 
-class DistillJobData(Sample2Job):
+class DistillJobData(Jobs):
     """Put the samples into one job's data as they come, in store order."""
 
     # The data of a job is its samples in order, so the data of a job is the data of its batches.

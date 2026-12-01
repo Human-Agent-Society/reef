@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from reef.core.job_data import TrajectorySample
 from reef.core.records_types import AgentRecord
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, SupportsReceipt
-from reef.samples.base import Record2Sample, SampleResult
+from reef.samples.base import SampleResult, Samples
 from reef.samples.sets import RecordSet
 
 
@@ -76,7 +76,7 @@ class JudgedSet(RecordSet):
         return (self.record,)
 
 
-class JudgedSamples(Record2Sample, ABC):
+class JudgedSamples(Samples, ABC):
     """Judge records on a background worker, and make one sample of each judged record (``make_sample``).
 
     Every record is in exactly one state: tracked, in flight, formed into a

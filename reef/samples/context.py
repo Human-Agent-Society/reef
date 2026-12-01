@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.samples import TrainerSamples
@@ -31,14 +31,14 @@ class PipelineContext:
     """
 
     scenario: str
-    report_type: type[ReportBase] | None = None
+    report_type: type[Report] | None = None
     #: The scenario's experiment logger. A stage logs finite numeric metrics under its method's namespace
     #: (``ExperimentLogger.log``); the logger does nothing when tracking is off.
     experiment_logger: ExperimentLogger = field(default_factory=NullExperimentLogger)
     training_mode: str = "auto"
     #: The contract the scenario's ingress admits, when it is wider than ``report_type``: a report it
     #: accepts and ``report_type`` refuses is another component's, and this pipeline releases it.
-    admitted_report_type: type[ReportBase] | None = None
+    admitted_report_type: type[Report] | None = None
     #: Opens the generated task stores of the scenario. ``None`` if the trainer has no scenario session.
     task_storage: TaskStorage | None = None
     #: The training samples of the scenario as this trainer reads them, such as its uploads, its imported tasks and
@@ -47,7 +47,7 @@ class PipelineContext:
     samples: TrainerSamples | None = None
     #: The parameters of each training job, by the kind of the job's samples (``trajectory`` or ``task``), each a
     #: mapping that encodes as JSON, which Reef does not read; the recipe gives them. Empty for a trainer without a job
-    #: loop. ``Sample2Job.job_parameters`` reads them.
+    #: loop. ``Jobs.job_parameters`` reads them.
     job_parameters: Mapping[SampleKind, Mapping[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:

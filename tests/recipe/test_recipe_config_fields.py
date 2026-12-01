@@ -286,7 +286,7 @@ def test_default_build_requires_a_sample2job_stage() -> None:
         def default_parameters(cls):
             return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}
 
-    with pytest.raises(TypeError, match=r"declares no sample2job.*pipeline_spec\(\)$"):
+    with pytest.raises(TypeError, match=r"names the jobs class NoJobData.*keep the default$"):
         recipe_trainer(NoSample2JobRecipe(), live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
 
 

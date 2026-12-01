@@ -70,7 +70,7 @@ openclawrl/
   sessions.py            how a session is recognized from the records
   turns.py               what the judging of one turn gets and answers
   prm.py                 one call of the PRM judge
-  jobs.py                control: OpenClawRLJobData (the judged turns of a job, and the PRM record file)
+  jobs.py                samples, the data of a job: OpenClawRLJobData (the judged turns of a job, and the PRM record file)
   slime/
     algorithm.py         training service: the openclawrl algorithm and its --openclawrl-* flags
     worker.py            GPU workers: the four hooks, and the loss as steps

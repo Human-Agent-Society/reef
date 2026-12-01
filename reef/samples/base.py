@@ -1,6 +1,6 @@
 """The record-to-sample stage: records in, samples out, for one pipeline.
 
-``Record2Sample`` is the interface. ``NoSamples`` is the default of a pipeline that trains nothing.
+``Samples`` is the interface. ``NoSamples`` is the default of a pipeline that trains nothing.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ class SampleResult:
 
     Values: a ``READY`` result holds one or more samples. A ``SKIPPED`` result holds no sample. The constructor
     checks both.
-    Purpose: ``Record2Sample.make_samples`` returns it, and ``Record2Sample.settle`` reads it.
+    Purpose: ``Samples.make_samples`` returns it, and ``Samples.settle`` reads it.
     """
 
     status: SampleStatus
@@ -56,7 +56,7 @@ class SampleResult:
         return cls(SampleStatus.SKIPPED)
 
 
-class Record2Sample(ABC, Plugin):
+class Samples(ABC, Plugin):
     """Turn records into samples for one pipeline, and decide which samples train together.
 
     The pipeline pushes every record that it reads, in append order (``push``). The stage collects the records that
@@ -285,7 +285,11 @@ class Record2Sample(ABC, Plugin):
         return
 
 
-class NoSamples(Record2Sample):
+#: The older name of ``Samples``.
+Record2Sample = Samples
+
+
+class NoSamples(Samples):
     """Make no sample: the default of a pipeline that trains nothing. No config.
 
     The stage reads each record and keeps nothing. The pipeline then makes no job data, and the records stay stored
@@ -306,7 +310,7 @@ class NoSamples(Record2Sample):
         raise TypeError(f"{type(self).__name__} forms no record set")
 
 
-class InferenceRecordSamples(Record2Sample, ABC):
+class InferenceRecordSamples(Samples, ABC):
     """Form each inference record as one set, in arrival order, and end every other record untouched.
 
     A subclass implements ``make_samples`` for a ``SingleRecordSet`` of one inference record.

@@ -22,11 +22,11 @@ from typing import Any, Self
 
 from reef.core.records_types import AgentRecord
 from reef.core.trajectories import trajectory_reward
-from reef.samples import GroupDecision, Record2Sample, ReportContext, ReportGrouping, ReportSamples
+from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.context import PipelineContext
 from reef.train.pipeline import TrainingPipeline
-from reef.train.sample2job import Sample2Job, Sample2JobSettings
+from reef.train.sample2job import Jobs, JobsSettings
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
 from reef.train.slime_backend.objectives import SlimeObjective
 from reef.train.slime_backend.schedule import next_steps
@@ -97,17 +97,17 @@ class ComparisonSetSamples(ReportSamples):
         return replace(SampleAssembly(self.settings).build(context, context.require_score()), group_id=set_id)
 
 
-class GroupedPolicyJobData(Sample2Job):
+class GroupedPolicyJobData(Jobs):
     @classmethod
     def from_config(
         cls,
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
-        settings = Sample2JobSettings.parse(config, plugin_class=cls)
+        settings = JobsSettings.parse(config, plugin_class=cls)
         return cls(context, settings.buffer_size, settings.job_samples)
 
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:

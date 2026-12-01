@@ -10,11 +10,11 @@ from tests.support.records import inference, report
 from tests.support.samples import made_task
 
 from reef.core import AgentRecord, RequestType
-from reef.core.reports import ReportBase, ReportValidationError
+from reef.core.reports import Report, ReportValidationError
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.context import PipelineContext
 from reef.train.pipeline import TrainingPipeline
-from reef.train.sample2job import Sample2Job
+from reef.train.sample2job import Jobs
 from reef.train.types import JobData, Sample, TrajectorySample
 
 
@@ -41,7 +41,7 @@ def reports(job_data: JobData) -> tuple[str, ...]:
     return tuple(task.metadata["report"] for task in job_data.samples)
 
 
-class SampleJobData(Sample2Job):
+class SampleJobData(Jobs):
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
         return JobData(data_id, samples)
 
@@ -53,7 +53,7 @@ class SamplePipeline(TrainingPipeline):
         self,
         *,
         grouping: ReportGrouping | None = None,
-        report_type: type[ReportBase] | None = None,
+        report_type: type[Report] | None = None,
         tasks: type[NamedReportSamples] = NamedReportSamples,
         batches: type[SampleJobData] = SampleJobData,
     ) -> None:

@@ -127,7 +127,7 @@ def test_readme_names_are_exported() -> None:
     assert reef.RecordStore is not None
     assert reef.Scenario is not None
     assert reef.TrainingPipeline is not None
-    assert reef.Sample2Job is not None
+    assert reef.Jobs is not None
     assert reef.Trainer is not None
     assert reef.Recipe is not None
 
@@ -233,7 +233,7 @@ def test_noop_naming_is_removed_in_favor_of_recipe() -> None:
 def test_pairing_interlock_surface_is_replaced_by_the_engine_spec() -> None:
     """The subclassed processor bases gave way to one pipeline over three recipe stages.
 
-    Recipes write a ``Sample2Job`` for ``TrainingPipeline``; the processor bases
+    Recipes write a ``Jobs`` for ``TrainingPipeline``; the processor bases
     (``DataProcessor``, ``ReportedFeedbackProcessor``, ``ComputedFeedbackProcessor``)
     and the interlock vocabulary (``PairedCandidate``, the
     ``_collect_candidates``/``_terminal_report_ids`` dual bookkeeping) must

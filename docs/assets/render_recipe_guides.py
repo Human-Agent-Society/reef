@@ -67,7 +67,7 @@ RECIPE_CARDS = [
     (0, 1, None, "Reports the run", ["the fields of the", "report type"]),
     (0, 7, None, "Calls again", ["gets the", "new version"]),
     (1, 0, 1, "Stores the call", ["nothing to write"]),
-    (2, 1, 2, "report", ["`ReportBase", "a report's fields"]),
+    (2, 1, 2, "report", ["`Report", "a report's fields"]),
     (3, 2, 3, "samples", ["`make_sample", "a report's sample"]),
     (2, 3, 4, "Makes a job", ["the samples as", "they come"]),
     (4, 4, 5, "algorithm", ["`prepare_job", "and the loss"]),
@@ -321,7 +321,7 @@ def recipe_by_service(theme: str, fonts) -> str:
         fonts,
         RECIPE_CARDS,
         "The four classes that a recipe names, at their steps of the loop, from top to bottom. Inference stores "
-        "the call: nothing to write. Control checks each report with the class report, a ReportBase: what a "
+        "the call: nothing to write. Control checks each report with the class report, a Report: what a "
         "report holds. The samples service calls make_sample of the class samples: the sample of a report. "
         "Control makes a job from the samples that wait, as they come: nothing to write. The training service "
         "calls prepare_job of the class algorithm, and then its loss. Control commits a version: nothing to "

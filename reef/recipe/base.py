@@ -18,14 +18,14 @@ from reef.core.activation import ActivationRule
 from reef.core.evaluation import Evaluation
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError, PluginReference
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 from reef.evaluation.activation import AlwaysActivate, EvaluationActivation, build_activation_rule
 from reef.recipe.config_fields import config_field
 from reef.recipe.errors import RecipeConfigError
-from reef.samples import NoSamples, Record2Sample
+from reef.samples import NoSamples, Samples
 from reef.train.objectives import AlgorithmDeclaration, ObjectiveDeclaration, RecipeObjectives, declared_objectives
 from reef.train.pipeline import PipelineSettings, PipelineSpec
-from reef.train.sample2job import DistillJobData, NoJobData, Sample2Job
+from reef.train.sample2job import DistillJobData, Jobs, NoJobData
 
 
 @dataclass(frozen=True)
@@ -71,15 +71,15 @@ class Recipe:
     gives :meth:`activation_rule`.
     """
 
-    report: ClassVar[type[ReportBase] | None] = None
+    report: ClassVar[type[Report] | None] = None
     """Control: the type of the reports that the recipe accepts, or None to check only the score and the references
     of a report. Control parses each report with it and answers 400 for one that does not parse."""
 
-    samples: ClassVar[type[Record2Sample]] = NoSamples
+    samples: ClassVar[type[Samples]] = NoSamples
     """Samples: the class that makes training samples from the records, normally a ``ReportSamples`` subclass whose
     ``make_sample`` makes the sample of one report. The default makes no sample."""
 
-    jobs: ClassVar[type[Sample2Job]] = NoJobData
+    jobs: ClassVar[type[Jobs]] = NoJobData
     """The second step of the samples: the class that makes the data of one job from the samples that wait. Control
     calls it when enough samples wait. Most recipes keep the default of their base class: ``DistillJobData`` for a
     weight recipe and ``TraceJobData`` for a harness recipe, which hold the samples as they come. A recipe names a
@@ -152,7 +152,7 @@ class Recipe:
         return replace(self, pipeline_stages=Recipe.stages(self).with_record2sample_config(config))
 
     @property
-    def report_type(self) -> type[ReportBase] | None:
+    def report_type(self) -> type[Report] | None:
         """The typed external-report contract this recipe accepts: the recipe's :attr:`report`.
 
         ``None`` keeps ingress open for record-only and computed-feedback recipes. This is a
@@ -225,7 +225,7 @@ class WeightTrainingRecipe(Recipe):
         ),
     )
 
-    jobs: ClassVar[type[Sample2Job]] = DistillJobData
+    jobs: ClassVar[type[Jobs]] = DistillJobData
     """The data of one job: the samples as they come, unless the recipe names another class (``Recipe.jobs``)."""
 
     trains_task_jobs: ClassVar[bool] = False
@@ -327,7 +327,7 @@ class WeightTrainingRecipe(Recipe):
         """This recipe's ``configured_parameters``.
 
         The pipeline's sample-to-job stage gives a job the parameters of its samples' kind, with its request's
-        parameters merged in (``Sample2Job.job_parameters``). The component's own defaults fill the rest, such as its
+        parameters merged in (``Jobs.job_parameters``). The component's own defaults fill the rest, such as its
         learning rate. The result must be the same at every call: it is part of each job's identity.
         """
         return type(self).configured_parameters(self.job_parameters)

@@ -1,4 +1,4 @@
-"""Control: the data of one job in TTT-Discover, one complete step without its constant-reward groups.
+"""Samples, the data of one job in TTT-Discover: one complete step without its constant-reward groups.
 
 When a step is ready (``samples.py``), the trainer of the scenario calls ``make_job_data`` with the samples of
 the step. The job's data is the step's grid, group by group. Each group is one comparison set: the training
@@ -23,16 +23,16 @@ from typing import Any, Self
 from recipes.tttd.samples import TTTDSamples
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectories import trajectory_reward
-from reef.samples import Record2Sample
+from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import Sample2Job
+from reef.train.sample2job import Jobs
 from reef.train.types import JobData, Sample, trajectories
 
 
-class TTTDJobData(Sample2Job):
+class TTTDJobData(Jobs):
     """TTT-Discover's job-data stage: the samples of one complete step become the data of one job.
 
-    Values: the fields of ``Sample2Job``; ``settings`` is a ``Sample2JobSettings`` (``buffer_size`` and
+    Values: the fields of ``Jobs``; ``settings`` is a ``JobsSettings`` (``buffer_size`` and
     ``job_samples``). ``groups_per_step`` and ``rollouts_per_group`` are the grid of the scenario's
     ``TTTDSamples``, and ``max_job_samples`` is their product.
     Purpose: ``TTTDRecipe.jobs`` names it. ``make_job_data`` returns the rollouts of the step's groups that have
@@ -63,7 +63,7 @@ class TTTDJobData(Sample2Job):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = cls.settings_type.parse(config, plugin_class=cls)

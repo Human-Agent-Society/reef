@@ -14,7 +14,7 @@ from typing import Any
 from reef.artifact.components import ScenarioComponents
 from reef.core.components import RECORDS_COMPONENT
 from reef.core.job_data import SampleKind
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 from reef.observability import ExperimentLogger
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskStorage, TaskStore
@@ -46,7 +46,7 @@ class TrainerSpec:
 
     name: str
     stages: PipelineSettings
-    report_type: type[ReportBase] | None = None
+    report_type: type[Report] | None = None
     training_mode: str = "auto"
     job_parameters: Mapping[SampleKind, Mapping[str, Any]] | None = None
     job_component: TrainingComponent | None = None
@@ -70,7 +70,7 @@ class ComponentTrainerSpecs:
     """
 
     specs: Mapping[str, TrainerSpec]
-    report_type: type[ReportBase] | None = None
+    report_type: type[Report] | None = None
 
 
 class ComponentTaskStorage(TaskStorage):

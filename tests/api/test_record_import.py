@@ -32,7 +32,7 @@ from reef.storage.sql.sqlite import SQLiteScenarioStorage
 from reef.train import JobData
 from reef.train.job_queue import TrainingJobWorker
 from reef.train.pipeline import PipelineSpec
-from reef.train.sample2job import Sample2Job, Sample2JobSettings
+from reef.train.sample2job import Jobs, JobsSettings
 
 HEADERS = {"x-reef-scenario": "s", "Authorization": "Bearer import-test-token"}
 
@@ -59,10 +59,10 @@ class FeedbackSamples(ReportSamples):
         return made_task(context.report.agent_record_id, metadata=context.inferences[0].payload)
 
 
-class FeedbackJobData(Sample2Job):
+class FeedbackJobData(Jobs):
     @classmethod
     def from_config(cls, config, *, context, record2sample, environ):
-        settings = Sample2JobSettings.parse(config, plugin_class=cls)
+        settings = JobsSettings.parse(config, plugin_class=cls)
         return cls(context, settings.buffer_size, settings.job_samples)
 
     def make_job_data(self, samples, data_id):

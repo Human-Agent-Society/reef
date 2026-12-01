@@ -23,7 +23,7 @@ from reef.samples import NoSamples
 from reef.train import PipelineContext, Trainer
 from reef.train.objectives import RecipeObjectives
 from reef.train.pipeline import PipelineSpec, TrainingPipeline
-from reef.train.sample2job import Sample2JobSettings
+from reef.train.sample2job import JobsSettings
 from reef.train.slime_backend.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.schedule import StepScheduling
@@ -156,7 +156,7 @@ def test_tttd_pipeline_section_sets_the_grid_once_for_every_stage() -> None:
     assert pipeline.record2sample.settings == TTTDSettings(
         groups_per_step=2, rollouts_per_group=3, accept_multi_turn_policy_samples=True
     )
-    assert pipeline.sample2job.settings == Sample2JobSettings()
+    assert pipeline.sample2job.settings == JobsSettings()
 
 
 @pytest.mark.unit

@@ -27,7 +27,7 @@ from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.scenario.live_objects import LiveObjects
 from reef.recipe import Recipe
 from reef.recipe.base import WeightTrainingRecipe
-from reef.samples import NoSamples, Record2Sample
+from reef.samples import NoSamples, Samples
 from reef.samples.context import PipelineContext
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.task_import import DataScenarioStorage
@@ -36,7 +36,7 @@ from reef.storage.sql.data import SQLiteDataStore
 from reef.storage.sql.sqlite import SQLiteScenarioStorage
 from reef.train import JobData
 from reef.train.pipeline import PipelineSpec
-from reef.train.sample2job import Sample2Job, Sample2JobSettings
+from reef.train.sample2job import Jobs, JobsSettings
 
 TOKEN = "upload-test-token"
 HEADERS = {"x-reef-scenario": "s", "Authorization": f"Bearer {TOKEN}"}
@@ -82,7 +82,7 @@ async def upload_trajectories(
     )
 
 
-class UploadJobData(Sample2Job):
+class UploadJobData(Jobs):
     accepts_trajectories = True
 
     @classmethod
@@ -91,10 +91,10 @@ class UploadJobData(Sample2Job):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
-        settings = Sample2JobSettings.parse(config, plugin_class=cls)
+        settings = JobsSettings.parse(config, plugin_class=cls)
         return cls(context, settings.buffer_size, settings.job_samples)
 
     def make_job_data(self, samples, data_id):
@@ -122,7 +122,7 @@ class UploadRecipe(WeightTrainingRecipe):
     starts from ``start``.
     """
 
-    batch_stage: type[Sample2Job] = UploadJobData
+    batch_stage: type[Jobs] = UploadJobData
     task_stage: type[NoSamples] = NoSamples
     batches: list[RecordedJob] = field(default_factory=list)
     #: The content of a new scenario's root snapshot.

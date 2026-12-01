@@ -23,10 +23,10 @@ from typing import Any, ClassVar, Self
 from reef.core.job_data import Sample, TaskSample, TrajectorySample
 from reef.core.plugins import NoSettings, PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import ReportBase, ReportValidationError, validate_report_payload
+from reef.core.reports import Report, ReportValidationError, validate_report_payload
 from reef.core.trajectories import make_trajectory
 from reef.core.trajectory_index import TrajectoryIndex
-from reef.samples.base import Record2Sample, SampleResult
+from reef.samples.base import SampleResult, Samples
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet, RecordSetUnit
 
@@ -54,7 +54,7 @@ class ReportContext:
     report: AgentRecord
     score: float | None
     inferences: tuple[AgentRecord, ...]
-    parsed_report: ReportBase | None = None
+    parsed_report: Report | None = None
 
     @property
     def references(self) -> tuple[str, ...]:
@@ -87,7 +87,7 @@ def report_score(report: AgentRecord) -> float | None:
     return float(score)
 
 
-def accepted_by(report_type: type[ReportBase], payload: Mapping[str, Any]) -> bool:
+def accepted_by(report_type: type[Report], payload: Mapping[str, Any]) -> bool:
     """Whether ``report_type`` parses ``payload``."""
     try:
         report_type.from_dict(payload)
@@ -238,12 +238,13 @@ class ReportGroup:
 
 @dataclass(frozen=True)
 class SkippedReport:
-    """``make_sample`` returns this for a valid report that cannot train. The stage releases the report."""
+    """``make_sample`` returns this for a valid report that cannot train. The stage releases the report, and logs
+    ``reason`` at the debug level."""
 
     reason: str
 
 
-class ReportSamples(Record2Sample):
+class ReportSamples(Samples):
     """Turn each valid report and the calls of its trajectories into one sample, alone or in groups.
 
     A recipe overrides ``make_sample``; the default makes the trajectory sample. The stage attaches the calls and the
@@ -343,6 +344,12 @@ class ReportSamples(Record2Sample):
         context = report_candidate(record_set).context
         sample = self.make_sample(context)
         if isinstance(sample, SkippedReport):
+            logger.debug(
+                "%s made no sample of the report %s: %s",
+                type(self).__name__,
+                context.report.agent_record_id,
+                sample.reason,
+            )
             return SampleResult.skipped()
         if not isinstance(sample, (TrajectorySample, TaskSample)):
             raise TypeError(f"{type(self).__name__}.make_sample must return a Sample")
@@ -373,7 +380,7 @@ class ReportSamples(Record2Sample):
         if not self.grouping.is_training_report(record):
             self.handle_other_report(record)
             return
-        parsed_report: ReportBase | None = None
+        parsed_report: Report | None = None
         if self.report_type is not None:
             try:
                 parsed_report = self.report_type.from_dict(record.payload)

@@ -1,4 +1,4 @@
-"""Control: the data of one dataset job, which holds no sample.
+"""Samples, the data of one dataset job, which holds no sample.
 
 Control calls ``DatasetJobData.make_job_data`` once for each training request (``POST /reef/train``), and
 ``job_parameters`` for the parameters that it submits with the job. The parameters name the ``dataset``. The
@@ -12,13 +12,13 @@ from typing import Any, Self
 
 from reef.core.plugins import NoSettings
 from reef.core.values import deep_merge
-from reef.samples import Record2Sample
+from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job.base import Sample2Job
+from reef.train.sample2job.base import Jobs
 from reef.train.types import JobData, Sample
 
 
-class DatasetJobData(Sample2Job):
+class DatasetJobData(Jobs):
     """Make the job of a training request: no samples, and the recipe's parameters under the request's.
 
     The request's ``parameters`` name the job's ``dataset``, which the
@@ -37,7 +37,7 @@ class DatasetJobData(Sample2Job):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         NoSettings.parse(config, plugin_class=cls)
