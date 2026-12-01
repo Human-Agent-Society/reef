@@ -230,6 +230,47 @@ def test_the_trial_observer_reads_a_failed_trial_and_its_failure_changes_nothing
     assert (failed in caplog.text) == failing
 
 
+class HeldTaskEndpoints(OpenEndpoints):
+    """``OpenEndpoints`` whose ``held_task_version`` records whether its block is open (``holding``)."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.holding = False
+
+    @contextmanager
+    def held_task_version(self, rollout: EvaluationRollout) -> Iterator[tuple[Path, str | None]]:
+        self.holding = True
+        try:
+            yield self.task_version(rollout)
+        finally:
+            self.holding = False
+
+
+class HoldCheckingLab(NoSandboxLab):
+    """A ``NoSandboxLab`` that records, at the end of each trial, whether ``endpoints`` hold the task directory."""
+
+    def __init__(self, root: Path, endpoints: HeldTaskEndpoints) -> None:
+        super().__init__(root)
+        self.endpoints = endpoints
+        self.held_at_end: list[bool] = []
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        row = await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+        self.held_at_end.append(self.endpoints.holding)
+        return row
+
+
+def test_the_endpoints_hold_the_task_directory_until_the_trial_ends(tmp_path):
+    endpoints = HeldTaskEndpoints(tmp_path / "tasks")
+    lab = HoldCheckingLab(tmp_path / "trials", endpoints)
+    worker = ServedWorker(memory_coordination().work_queue, endpoints, worker_id="w", lab=lab)
+    with pytest.raises(ReefError, match="the rollout reached no model"):
+        worker.score(rollout(), threading.Event(), 1)
+    # The verifier is the last step of a trial, so the hold covers it; the hold ends with the rollout.
+    assert lab.held_at_end == [True]
+    assert not endpoints.holding
+
+
 class SandboxErrorLab(NoSandboxLab):
     """A lab whose trial of a task in ``tasks`` (of every task when it is None) ends as Harbor records an error of the
     class ``exception_type`` that ended the trial, with the error ``error``. A trial of another task ends as
