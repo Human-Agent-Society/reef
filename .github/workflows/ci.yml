@@ -204,6 +204,10 @@ jobs:
       # so their selected recipes can import it outside the source checkout.
       # Dependencies are prepared above; keep the CPU-only stack unchanged.
       - run: uv pip install --system --python python --no-deps --editable .
+      - name: Install the pinned ServeLearnBench bridge dependency
+        run: |
+          uv pip install --system --python python -r recipes/ace/examples/servelearnbench/requirements.txt
+          python -c "import servelearnbench"
       # Exercise the CPU-only Megatron LoRA helpers without making Torch a
       # dependency of the Reef wheel. Production Torch remains owned by the
       # Slime image.
@@ -493,6 +497,10 @@ jobs:
       # contracts skip without the E2B SDK, so it is installed only now, at
       # the bounds of Reef's own e2b extra (pyproject.toml).
       - run: uv pip install --system --python python pytest pytest-xdist==3.8.0 "psutil>=5.9" "harbor[e2b]>=0.25,<0.26" "e2b>=2.56" "connectrpc>=0.11.1,<0.14"
+      - name: Install the pinned ServeLearnBench bridge dependency
+        run: |
+          uv pip install --system --python python -r recipes/ace/examples/servelearnbench/requirements.txt
+          python -c "import servelearnbench"
       # A missing E2B SDK must fail here: pytest would skip the E2B contracts.
       - name: Require the E2B SDK
         run: python -c "import connectrpc.errors, dockerfile_parse, e2b"

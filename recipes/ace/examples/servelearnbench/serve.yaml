@@ -1,0 +1,29 @@
+reef:
+  host: 127.0.0.1
+  port: 8900
+  token: ${REEF_TOKEN}
+  run-dir: ${REEF_WORK}/run
+
+recipe:
+  implementation: reef.recipe.harness:HarnessEvolutionRecipe
+  config:
+    training_mode: manual
+    evolution:
+      adapter: pi
+      method:
+        module: recipes.ace:ACE
+      state_dir: ${REEF_WORK}/harness
+      max_model_calls_per_step: 2
+      evaluation:
+        policy: none
+
+inference:
+  upstream-url: ${REEF_UPSTREAM_URL:?}
+  upstream-api-key: ${REEF_UPSTREAM_API_KEY}
+  upstream-model: ${REEF_MODEL:?}
+
+storage:
+  agent-record-dir: ${REEF_WORK}/records
+  artifact-repository: ${REEF_WORK}/artifacts.git
+  artifact-work-dir: ${REEF_WORK}/artifact-work
+  artifact-cache-dir: ${REEF_WORK}/artifact-cache
