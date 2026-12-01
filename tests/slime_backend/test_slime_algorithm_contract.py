@@ -397,7 +397,7 @@ def test_sao_config_freezes_critic_attention_only_for_moe() -> None:
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ADAPTERS_ROOT = _REPO_ROOT / "reef" / "train" / "slime_backend" / "reef_adapters"
-_BUNDLED_FAMILIES = ("openclawrl", "sao", "sdft", "sdpo", "tttd")
+_BUNDLED_FAMILIES = ("opd", "openclawrl", "sao", "sdft", "sdpo", "tttd")
 #: Deprecated flag spellings allowed alongside the canonical --<pkg>-* form.
 _DEPRECATED_FLAG_PREFIXES = ("--openclaw-topk-",)
 #: @worker_hook channel -> required entry-point name for package <pkg>.
@@ -409,6 +409,7 @@ _OBJECTIVE_ENTRY_NAMES = {
     "reef_actor_pre_train_hook_path": "{pkg}_actor_pre_train",
 }
 _EXPECTED_OBJECTIVE_CHANNELS = {
+    "opd": frozenset({"custom_loss_function_path", "reef_actor_pre_train_hook_path"}),
     "openclawrl": frozenset(
         {
             "custom_advantage_function_path",

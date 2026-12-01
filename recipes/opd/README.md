@@ -57,7 +57,8 @@ The example distils Qwen3-32B into a Qwen3-8B-Base SFT student for 55 updates. I
   default).
 - `recipe.objective`: the options of the
   [distillation base](../../reef/train/slime_backend/distill/algorithm.py), each the Slime flag `opd-<name>`. The
-  defaults are the method's ([`OpdSettings`](slime/__init__.py)); another divergence changes the method.
+  defaults are the method's ([`OpdSettings`](slime/algorithm.py)); another divergence changes the method, and
+  the workers then run the general hooks of the distillation base.
   `advantage-clip: 1.0` bounds the teacher-student log-prob difference in the gradient to `[-1, 1]`; it needs the
   default `top-k-distribution: renormalized`.
 
@@ -71,14 +72,16 @@ other keys.
 
 ## Files
 
+Each file holds the part of the method that one service runs:
+
 ```text
 opd/
-  __init__.py            exports the recipe and its stage; registers the opd objective
-  recipe.py              OPDRecipe: the report contract TeacherContextReport, the opd objective, the stages
-  stages.py              OPDSamples: the student's call, whose rendered sequence the teacher scores
+  __init__.py            exports the recipe and its samples stage
+  recipe.py              OPDRecipe: the class of each step; the report is TeacherContextReport
+  samples.py             samples service: the student's call, whose rendered sequence the teacher scores
   slime/
-    __init__.py          the Slime loss family: OPD's defaults on the distillation base
-    objective.py         the worker hooks: the distillation loss and the teacher pass
+    algorithm.py         training service: OPD's settings; a teacher engine scores the batch here
+    worker.py            GPU workers: the pass of a teacher checkpoint before each step, and the loss of each step
   examples/
     math/                DeepMath prompts and AIME'24 evaluation through a reef_client driver
 ```

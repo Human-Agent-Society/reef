@@ -660,20 +660,30 @@ def distill_loss(
     return loss, metrics
 
 
+def check_teacher_engine_columns(rollout_data: dict[str, Any]) -> None:
+    """Check the batch of a step whose teacher is a teacher engine, which scored it in the training component.
+
+    ``ValueError``: the batch holds no teacher sequences, or a column of the engine
+    (``ENGINE_TEACHER_BATCH_KEYS``) does not hold one entry for each sample.
+    """
+    if not rollout_data.get("teacher_tokens"):
+        raise ValueError("every distill sample must carry teacher_tokens")
+    if any(len(rollout_data.get(key, ())) != len(rollout_data["teacher_tokens"]) for key in ENGINE_TEACHER_BATCH_KEYS):
+        raise ValueError("the teacher engine's columns must be filled by the training component before training")
+
+
 def distill_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
     """``--reef-actor-pre-train-hook-path`` entry point: score every teacher sequence before the step.
 
-    A teacher engine scored the batch in the training component already: the hook only checks its columns.
-    Else the teacher is the one of this worker process (``process_teacher_weights``), and one forward pass on
-    its weights fills the batch's ``distill_teacher_*`` keys (``compute_teacher_rows``).
+    A teacher engine scored the batch in the training component already: the hook only checks its columns
+    (``check_teacher_engine_columns``). Else the teacher is the one of this worker process
+    (``process_teacher_weights``), and one forward pass on its weights fills the batch's ``distill_teacher_*``
+    keys (``compute_teacher_rows``).
     """
     if not rollout_data.get("teacher_tokens"):
         raise ValueError("every distill sample must carry teacher_tokens")
     if actor.args.distill_teacher_url:
-        if any(
-            len(rollout_data.get(key, ())) != len(rollout_data["teacher_tokens"]) for key in ENGINE_TEACHER_BATCH_KEYS
-        ):
-            raise ValueError("the teacher engine's columns must be filled by the training component before training")
+        check_teacher_engine_columns(rollout_data)
         return
     from slime.observability.timer import timer
 
@@ -686,6 +696,7 @@ def distill_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
 
 __all__ = [
     "batch_sample_weights",
+    "check_teacher_engine_columns",
     "chunked_token_divergence",
     "distill_actor_pre_train",
     "distill_loss",
