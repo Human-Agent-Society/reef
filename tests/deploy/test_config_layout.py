@@ -274,6 +274,21 @@ def test_a_backend_without_objective_options_refuses_them(tmp_path):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
+def test_the_settings_that_the_production_guide_shows_are_settings_of_reef():
+    """Each YAML block of "Run Reef in production" holds only sections and keys that the deployment layout takes."""
+    import re
+    from pathlib import Path
+
+    guide = Path(__file__).resolve().parents[2] / "docs" / "user-guide" / "production.rst"
+    blocks = re.findall(r"\.\. code:: yaml\n\n((?:   .*\n|\n)+)", guide.read_text(encoding="utf-8"))
+    assert len(blocks) >= 4
+    for block in blocks:
+        # The layout refuses a section or a key that no setting declares.
+        translate_layout(yaml.safe_load(block))
+    with pytest.raises(DeployConfigError, match=r"unknown config fields: storage\.record-store"):
+        translate_layout({"storage": {"record-store": "postgres"}})
+
+
 def test_automatic_stack_rejects_unused_training_options(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump({"training": {"options": {"lr": 1e-6}}}))

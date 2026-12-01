@@ -77,9 +77,11 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
   {
     title: "Guides",
     files: [
+      "user-guide/use-reef.rst",
       "user-guide/evolve-your-model.rst",
       "user-guide/evolve-your-harness.rst",
       "user-guide/tinker.rst",
+      "user-guide/production.rst",
       "user-guide/operate.rst",
       "user-guide/split-services.rst",
       "user-guide/storage.rst",

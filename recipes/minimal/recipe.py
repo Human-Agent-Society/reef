@@ -17,7 +17,7 @@ from reef.train.pipeline import PipelineSpec
 from reef.train.sample2job import DistillJobData
 
 
-# 1. What a client reports: one run and the score of the client's check.
+# control: what a client reports. Control parses each report with this type, and refuses one that does not parse.
 @dataclass(frozen=True)
 class RunReport(ReportBase):
     """The report of one agent run.
@@ -36,7 +36,7 @@ class PassedRunsSettings(PluginSettings):
     min_score: float = config_option(1.0, help="The lowest report score whose run trains; a lower one trains nothing.")
 
 
-# 2. Which samples a report makes: one trajectory sample of each run that passed.
+# samples: what a report becomes. The samples service calls make_sample once for each report.
 class PassedRuns(ReportSamples):
     """Each run whose score is at least ``min_score`` becomes one trajectory sample: every reply of the served model
     in the run. A run with a lower score trains nothing."""
@@ -55,7 +55,7 @@ class PassedRuns(ReportSamples):
         return super().make_sample(context)
 
 
-# 3. How a job trains: the built-in sft objective, cross-entropy on each reply.
+# The recipe class names what each service uses.
 @dataclass(frozen=True, kw_only=True)
 class MinimalRecipe(WeightTrainingRecipe):
     """Fine-tune the served model on each agent run that passes the client's check.
@@ -70,12 +70,15 @@ class MinimalRecipe(WeightTrainingRecipe):
 
     @property
     def report_type(self) -> type[ReportBase]:
+        # control: the type of each report.
         return RunReport
 
     @classmethod
     def pipeline_spec(cls) -> PipelineSpec:
+        # samples: the class that makes the samples. control: the class that makes each job's data, here the default.
         return PipelineSpec(record2sample=PassedRuns, sample2job=DistillJobData)
 
     @classmethod
     def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
+        # training: the objective of each job, here the built-in sft.
         return {"trajectory": {"objective": "sft"}}

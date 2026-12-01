@@ -1,6 +1,7 @@
-"""The minimal recipe: its example deployment loads as ``reef serve`` loads it, and the runs that pass become a job.
+"""The minimal recipe: its example deployments load as ``reef serve`` loads them, and the runs that pass become a job.
 
-The tests need no GPU and no Tinker account. They also keep the recipe guide's code blocks identical to the files.
+The tests need no GPU and no Tinker account. They also keep the code blocks of the two guides that show the recipe,
+"Use Reef" and "Write a recipe", identical to the files.
 """
 
 from __future__ import annotations
@@ -19,9 +20,14 @@ from reef.testing import OfflinePipeline
 from reef.train.sample2job import DistillJobData
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-RECIPE = REPO_ROOT / "recipes" / "minimal" / "recipe.py"
-EXAMPLE = REPO_ROOT / "recipes" / "minimal" / "examples" / "tinker" / "serve.yaml"
-GUIDE = REPO_ROOT / "docs" / "developer-guide" / "write-a-recipe.rst"
+EXAMPLES = REPO_ROOT / "recipes" / "minimal" / "examples"
+EXAMPLE = EXAMPLES / "tinker" / "serve.yaml"
+SLIME_EXAMPLE = EXAMPLES / "slime" / "serve.yaml"
+CLIENT = EXAMPLES / "client.py"
+GUIDES = (
+    REPO_ROOT / "docs" / "user-guide" / "use-reef.rst",
+    REPO_ROOT / "docs" / "developer-guide" / "write-a-recipe.rst",
+)
 ENVIRONMENT = {"REEF_TOKEN": "test-token", "TINKER_API_KEY": "test-key", "REEF_MINIMAL_STATE_DIR": "/tmp/reef-minimal"}
 
 
@@ -56,23 +62,34 @@ def holds(lines: list[str], excerpt: list[str]) -> bool:
 
 
 @pytest.mark.unit
-def test_the_recipe_guide_shows_the_recipe_and_its_example_as_they_are() -> None:
-    guide = GUIDE.read_text(encoding="utf-8")
-    assert RECIPE.read_text(encoding="utf-8") in code_blocks(guide, "python")
-    assert EXAMPLE.read_text(encoding="utf-8") in code_blocks(guide, "yaml")
+def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
+    """A Python block is a run of lines of a module, and a YAML block a run of lines of an example of the recipe."""
+    modules = [
+        path
+        for directory in ("recipes", "tests/recipes", "tests/recipe", "reef/samples", "reef/train", "reef/evaluation")
+        for path in (REPO_ROOT / directory).rglob("*.py")
+    ]
+    sources = {
+        "python": [stripped_lines(path.read_text(encoding="utf-8")) for path in modules],
+        "yaml": [stripped_lines(path.read_text(encoding="utf-8")) for path in (EXAMPLE, SLIME_EXAMPLE)],
+    }
+    for guide in GUIDES:
+        text = guide.read_text(encoding="utf-8")
+        for language, files in sources.items():
+            blocks = code_blocks(text, language)
+            assert blocks, f"{guide.name} shows no {language} block"
+            for block in blocks:
+                assert any(holds(lines, stripped_lines(block)) for lines in files), f"{guide.name}:\n{block}"
 
 
 @pytest.mark.unit
-def test_each_code_excerpt_of_the_recipe_guide_is_code_of_the_repository() -> None:
-    sources = [
-        stripped_lines(path.read_text(encoding="utf-8"))
-        for path in [*(REPO_ROOT / "recipes").rglob("*.py"), *(REPO_ROOT / "tests" / "recipes").rglob("*.py")]
-    ]
-    for block in code_blocks(GUIDE.read_text(encoding="utf-8"), "python"):
-        # The client example is not a file: its calls are reef_client's, which its own tests cover.
-        if block.startswith("from reef_client import"):
-            continue
-        assert any(holds(lines, stripped_lines(block)) for lines in sources), block
+def test_the_client_calls_only_what_the_pinned_reef_client_has() -> None:
+    """The example's client runs with the reef-client that Reef pins: each method that it calls exists."""
+    from reef_client import ReefClient
+
+    called = set(re.findall(r"\bclient\.(\w+)\(", CLIENT.read_text(encoding="utf-8")))
+    assert called == {"post", "get", "inference_with_record", "report"}
+    assert all(callable(getattr(ReefClient, name)) for name in called)
 
 
 @pytest.mark.unit
@@ -91,8 +108,9 @@ def test_reef_serve_print_config_reads_the_example(monkeypatch, tmp_path, capsys
 
 
 @pytest.mark.unit
-def test_the_example_loads_the_recipe_s_stages_and_the_sft_objective(environment) -> None:
-    pipeline = OfflinePipeline.from_deployment(EXAMPLE)
+@pytest.mark.parametrize("example", [EXAMPLE, SLIME_EXAMPLE], ids=["tinker", "slime"])
+def test_the_example_loads_the_recipe_s_stages_and_the_sft_objective(environment, example) -> None:
+    pipeline = OfflinePipeline.from_deployment(example)
     assert isinstance(pipeline.recipe, MinimalRecipe)
     assert pipeline.recipe.report_type is RunReport
     assert isinstance(pipeline.pipeline.record2sample, PassedRuns)

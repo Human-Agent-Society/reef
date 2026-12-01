@@ -1,7 +1,7 @@
 # Minimal recipe
 
-The smallest recipe that writes each part of a recipe once. Copy it to start a new recipe:
-[Write a recipe](../../docs/developer-guide/write-a-recipe.rst) explains it part by part.
+The smallest complete recipe. Copy it to start a new recipe:
+[Write a recipe](../../docs/developer-guide/write-a-recipe.rst) explains it step by step.
 
 ## What it trains
 
@@ -19,25 +19,32 @@ To train on target responses that you write, use [SFT](../../docs/user-guide/rec
 
 ## Requirements
 
-- A Reef checkout with the Tinker extra: `uv pip install -e '.[tinker]' -e ./third_party/reef-client`.
-- A Tinker account with access to `Qwen/Qwen3-8B`, and its key in `TINKER_API_KEY`.
+One of these, from a Reef checkout:
 
-The recipe also trains on Slime (see [Train model weights](../../docs/user-guide/evolve-your-model.rst)).
+- **Two GPUs**, inside the Reef GPU image (`docker/Dockerfile.reef`), with `Qwen/Qwen2.5-1.5B-Instruct` in
+  `~/models/`.
+- **A Tinker account** with access to `Qwen/Qwen3-8B`, its key in `TINKER_API_KEY`, and the Tinker extra:
+  `uv pip install -e '.[tinker]' -e ./third_party/reef-client`.
 
 ## Run the example
 
-From the checkout:
+Start Reef with one of the two deployment files:
 
 ```bash
-export TINKER_API_KEY=...
 export REEF_TOKEN=reef-local
 export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
-reef serve -c recipes/minimal/examples/tinker/serve.yaml
+reef serve -c recipes/minimal/examples/slime/serve.yaml    # or examples/tinker/serve.yaml
 ```
 
-When `/healthz` answers, create a scenario, send requests and report each run with its score, as in the
-[README example](../../README.md#send-an-inference-request-and-report-feedback), with `MODEL_PATH=Qwen/Qwen3-8B`.
-After four runs with a score of 1, Reef trains one job. `GET /reef/scenarios/{scenario}/commits` lists the new version.
+When `/healthz` answers, run the client in a second terminal:
+
+```bash
+export REEF_TOKEN=reef-local
+python recipes/minimal/examples/client.py
+```
+
+The client sends runs until four have scored 1, and prints `a new version serves` when Reef has trained them.
+[Use Reef](../../docs/user-guide/use-reef.rst) goes through each step.
 
 ## Configuration
 
@@ -57,6 +64,8 @@ minimal/
   __init__.py            exports MinimalRecipe, PassedRuns and RunReport
   recipe.py              the report type RunReport, the stage PassedRuns, and MinimalRecipe with the sft objective
   examples/
+    client.py            calls the model, reports each run, waits for the new version
+    slime/serve.yaml     a deployment on two GPUs
     tinker/serve.yaml    a deployment on Tinker
 ```
 

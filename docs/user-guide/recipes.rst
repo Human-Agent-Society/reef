@@ -2,6 +2,8 @@ Recipes
 =======
 
 A recipe is a training method. One deployment runs one recipe, and all its scenarios use it.
+`Use Reef <use-reef.rst>`__ runs one from start to finish, and `Write a recipe <../developer-guide/write-a-recipe.rst>`__
+defines your own.
 
 .. list-table::
    :header-rows: 1
@@ -92,5 +94,4 @@ A deployment selects its recipe in the ``recipe`` section (`settings <../referen
   ``recipe.samples.generator``.
 
 ``reef.recipe.sft:SFTRecipe`` ships in the wheel. The others are in ``recipes/`` of a checkout.
-To write your own, see `Write a recipe <../developer-guide/write-a-recipe.rst>`__.
 Do not share an artifact repository between recipes.

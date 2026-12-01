@@ -65,5 +65,6 @@ For the raw HTTP calls, see `Inference and feedback <../reference/http-api-infer
 Next
 ----
 
-`Update a coding agent's rules <harness-tutorial.rst>`__, `train model weights <../user-guide/evolve-your-model.rst>`__,
-or read `how the loop works <../concepts/core-loop.rst>`__.
+`Use Reef <../user-guide/use-reef.rst>`__ takes the same calls and reports through training, to a new version of
+the model. Or `update a coding agent's rules <harness-tutorial.rst>`__, or read
+`how the loop works <../concepts/core-loop.rst>`__.
