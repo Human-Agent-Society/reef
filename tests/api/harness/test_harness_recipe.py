@@ -360,17 +360,29 @@ def test_a_recipe_class_names_one_class_for_each_service(tmp_path: Path) -> None
         trainer.close()
 
 
-def test_a_deployment_names_no_other_method_or_policy_than_the_recipe_class(tmp_path: Path) -> None:
+def test_a_deployment_names_no_other_method_than_the_recipe_class(tmp_path: Path) -> None:
     other_method = declared_config(tmp_path)
     other_method["evolution"]["method"] = f"{__name__}:OtherMethod"
     with pytest.raises(RecipeConfigError, match="DeclaredRecipe runs the method IdleMethod"):
         load_recipe(DeclaredRecipe, other_method, {})
-    with pytest.raises(RecipeConfigError, match=r"evolution\.evaluation\.policy must be compare, not floor"):
-        load_recipe(DeclaredRecipe, declared_config(tmp_path, policy="floor"), {})
     # The deployment may name the recipe's own method, for example to give its config.
     same_method = declared_config(tmp_path)
     same_method["evolution"]["method"] = {"module": f"{SUPPORT}:IdleMethod", "config": {}}
     assert isinstance(load_recipe(DeclaredRecipe, same_method, {}), DeclaredRecipe)
+
+
+def test_a_deployment_that_names_another_policy_gets_the_built_in_policy_of_that_name(tmp_path: Path) -> None:
+    built = load_recipe(DeclaredRecipe, declared_config(tmp_path, policy="floor"), {})
+    assert isinstance(built, DeclaredRecipe)
+    assert built.evaluation_settings.policy == "floor" and built.harness_settings().policy is None
+    live = with_harness_components(built, LiveObjects(runtime=runtime()), {}, runs_training=True)
+    trainer = recipe_trainer(
+        built, live, "demo", memory_records("demo"), artifacts=artifacts_for(built), root=seed_root(built)
+    )
+    try:
+        assert type(harness_component(live).build_policy(job_backend(trainer))) is FloorPolicy
+    finally:
+        trainer.close()
 
 
 def test_a_recipe_class_with_a_wrong_declaration_is_refused_when_it_is_defined() -> None:

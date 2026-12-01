@@ -182,9 +182,10 @@ class HarnessEvolutionRecipe(Recipe):
     ``evolution.method`` names the deployment's ``Method``, and
     ``evaluation_settings.scorer`` and ``evaluation_settings.collector`` the scorer and the
     collector. A subclass that names :attr:`algorithm` has that class as its
-    ``evolution.method``, and one that names :attr:`evaluation` has that
-    class's ``policy_name`` as its ``evolution.evaluation.policy``;
-    ``__post_init__`` refuses a deployment that names another. ``seed`` is the first tree of a new scenario. ``models`` and
+    ``evolution.method``, and ``__post_init__`` refuses a deployment that
+    names another method. A subclass that names :attr:`evaluation` has that
+    class's ``policy_name`` as the default of ``evolution.evaluation.policy``;
+    a deployment may name another policy. ``seed`` is the first tree of a new scenario. ``models`` and
     ``model_metadata`` are the parsed ``evolution`` entries.
     ``worker_executor`` places the run workers (``execution.evolution``).
     ``model_name`` is ``model.path``, the served model's name when the
@@ -231,7 +232,8 @@ class HarnessEvolutionRecipe(Recipe):
     """Evaluation: the publication policy that decides whether the tree of a step is kept. ``ComparePolicy``,
     ``FloorPolicy``, ``NoEvaluationPolicy``, or a subclass of one. None leaves the policy to the deployment's
     ``evolution.evaluation.policy``. The class's ``policy_name`` and ``setting_defaults`` are the defaults of
-    the ``evolution.evaluation`` section."""
+    the ``evolution.evaluation`` section. A deployment that sets ``evolution.evaluation.policy`` to another name
+    gets the built-in policy of that name."""
 
     name: str = field(default="harness_evolution", kw_only=True)
 
@@ -256,7 +258,7 @@ class HarnessEvolutionRecipe(Recipe):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        self.check_declared_classes()
+        self.check_method()
         try:
             descriptor = get_adapter(self.evolution.adapter)
         except DescriptorError as exc:
@@ -290,27 +292,28 @@ class HarnessEvolutionRecipe(Recipe):
         # A task manifest is read now, so a deployment with an unreadable one refuses to start.
         self.configured_tasks()
 
-    def check_declared_classes(self) -> None:
-        """Raise ``RecipeConfigError`` when the deployment names another method than :attr:`algorithm`, or another
-        policy than that of :attr:`evaluation`."""
-        algorithm, evaluation = type(self).algorithm, type(self).evaluation
-        if algorithm is not None:
-            try:
-                method_class = Method.referenced_class(
-                    Method.reference(self.evolution.method, setting="evolution.method")
-                )
-            except PluginConfigError as exc:
-                raise RecipeConfigError(str(exc)) from exc
-            if method_class is not algorithm:
-                raise RecipeConfigError(
-                    f"{type(self).__name__} runs the method {algorithm.__name__}: evolution.method names "
-                    f"{method_class.__name__}. Remove its module, or use the recipe of that method"
-                )
-        if evaluation is not None and self.evaluation_settings.policy != evaluation.policy_name:
+    def check_method(self) -> None:
+        """Raise ``RecipeConfigError`` when the deployment names another method than :attr:`algorithm`."""
+        algorithm = type(self).algorithm
+        if algorithm is None:
+            return
+        try:
+            method_class = Method.referenced_class(Method.reference(self.evolution.method, setting="evolution.method"))
+        except PluginConfigError as exc:
+            raise RecipeConfigError(str(exc)) from exc
+        if method_class is not algorithm:
             raise RecipeConfigError(
-                f"{type(self).__name__} keeps a tree by {evaluation.__name__}, a {evaluation.policy_name!r} policy: "
-                f"evolution.evaluation.policy must be {evaluation.policy_name}, not {self.evaluation_settings.policy}"
+                f"{type(self).__name__} runs the method {algorithm.__name__}: evolution.method names "
+                f"{method_class.__name__}. Remove its module, or use the recipe of that method"
             )
+
+    def publication_policy(self) -> type[PublicationPolicy] | None:
+        """The recipe's :attr:`evaluation` class when the deployment keeps its policy, else None: the built-in
+        policy of the name that the deployment sets."""
+        evaluation = type(self).evaluation
+        if evaluation is None or evaluation.policy_name != self.evaluation_settings.policy:
+            return None
+        return evaluation
 
     def runs_offline(self) -> bool:
         """Whether the jobs roll out the imported train tasks (``TrainTaskJobData``)."""
@@ -325,7 +328,7 @@ class HarnessEvolutionRecipe(Recipe):
             seed=self.seed,
             worker_executor=self.worker_executor,
             runs_offline=self.runs_offline(),
-            policy=type(self).evaluation,
+            policy=self.publication_policy(),
         )
 
     def task_directories(self, descriptor: AdapterDescriptor) -> bool:
