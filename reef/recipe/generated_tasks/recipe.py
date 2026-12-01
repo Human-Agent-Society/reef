@@ -19,7 +19,7 @@ from reef.core.reports import ScoredRolloutReport
 from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.generated_tasks.jobs import GeneratedTaskJobData
-from reef.recipe.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings
+from reef.recipe.generated_tasks.samples import GeneratedTaskSamples
 from reef.samples import Samples
 
 
@@ -77,6 +77,6 @@ class GeneratedTaskRecipe(WeightTrainingRecipe):
         if not issubclass(stage_class, GeneratedTaskSamples):
             return False
         try:
-            return GeneratedTaskSettings.parse(stage.config, plugin_class=stage_class).designer_delay > 0
+            return stage_class.settings_type.parse(stage.config, plugin_class=stage_class).designer_delay > 0
         except PluginConfigError:
             return False
