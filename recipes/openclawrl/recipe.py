@@ -52,7 +52,7 @@ class OpenClawRLRecipe(WeightTrainingRecipe):
     # with its next state to the PRM judge, and makes one sample of each judged turn: the turn's call, the
     # judge's score as its reward, and the request with each accepted hint as a teacher candidate.
     samples = OpenClawRLSamples
-    # control: the data of one job. OpenClawRLJobData holds the judged turns as they come, each as its own
+    # samples, the data of one job: OpenClawRLJobData holds the judged turns as they come, each as its own
     # sample, and adds one line for each job to the PRM record file.
     jobs = OpenClawRLJobData
     # training: OpenclawrlAlgorithm trains every job, with the judge's score as the advantage of each sample. Its

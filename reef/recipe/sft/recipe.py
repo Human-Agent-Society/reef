@@ -68,7 +68,7 @@ class SFTRecipe(WeightTrainingRecipe):
     # samples: what a report becomes. SFTSamples.make_sample puts the target response after the recorded request,
     # as the only turn that trains.
     samples = SFTSamples
-    # control: the data of one job. SFTJobData holds the samples as they come, and also takes uploaded
+    # samples, the data of one job: SFTJobData holds the samples as they come, and also takes uploaded
     # trajectories and imported train tasks.
     jobs = SFTJobData
     # training: the built-in sft algorithm. Every job trains, with cross-entropy on each turn that trains.

@@ -1,4 +1,5 @@
-"""A weight recipe declares five classes: ``report``, ``samples``, ``jobs``, ``algorithm`` and ``evaluation``."""
+"""A weight recipe declares four classes: ``report``, ``samples``, ``algorithm`` and ``evaluation``. The data of a
+job, ``jobs``, belongs to the samples and has a default."""
 
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ from reef.core.job_data import JobData, Sample, SampleKind
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.reports import ReportBase
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
-from reef.recipe import WeightTrainingRecipe, load_recipe
+from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
 from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
 from reef.samples import (
@@ -395,7 +396,9 @@ def test_a_deployment_file_can_name_a_built_in_stage_by_its_old_path(
 
 
 def test_a_recipe_without_declarations_makes_no_sample_and_names_no_algorithm() -> None:
-    assert WeightTrainingRecipe.pipeline_spec() == PipelineSpec(record2sample=NoSamples, sample2job=NoJobData)
+    # The data of a job has a default, the samples as they come: a recipe names a jobs class only to arrange them.
+    assert WeightTrainingRecipe.pipeline_spec() == PipelineSpec(record2sample=NoSamples, sample2job=DistillJobData)
+    assert Recipe.pipeline_spec() == PipelineSpec(record2sample=NoSamples, sample2job=NoJobData)
     assert WeightTrainingRecipe.default_parameters() == {}
     assert WeightTrainingRecipe.objectives == {}
 

@@ -48,8 +48,10 @@ def test_the_recipe_class_names_one_class_for_each_service() -> None:
         ReefineRecipe.evaluation,
     )
     assert declared == (ScoredRolloutReport, TraceSamples, TraceJobData, ReefineMethod, FloorPolicy)
-    # Each attribute is written in the class itself, also one that keeps the base class's value.
-    assert {"report", "samples", "jobs", "algorithm", "evaluation"} <= set(vars(ReefineRecipe))
+    # The four classes of a recipe are written in the class itself, also one that keeps the base class's value.
+    # The data of a job is the default of the base class, so the recipe does not name it.
+    assert {"report", "samples", "algorithm", "evaluation"} <= set(vars(ReefineRecipe))
+    assert "jobs" not in vars(ReefineRecipe)
     # The method and the policy come from the attributes; section_defaults holds what no attribute names.
     assert ReefineRecipe.section_defaults["evolution"] == {
         "method": {"module": "recipes.beta.reefine.algorithm:ReefineMethod"},

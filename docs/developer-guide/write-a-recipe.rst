@@ -1,12 +1,12 @@
 Write a recipe
 ==============
 
-A recipe says how Reef learns from an agent's runs. Reef runs the same loop for every recipe, and at five steps
-of the loop it calls a class of the recipe. So a recipe is five classes, one for each of these steps. Each class
+A recipe says how Reef learns from an agent's runs. Reef runs the same loop for every recipe, and at four steps
+of the loop it calls a class of the recipe. So a recipe is four classes, one for each of these steps. Each class
 has a base class, and the base class says what you implement:
 
 .. figure:: ../assets/recipe-by-service-light.svg
-   :alt: The five classes that a recipe names, at their steps of the loop. Inference stores the call: nothing to write. Control checks each report with the class report. The samples service calls make_sample of the class samples. Control calls make_job_data of the class jobs. The training service calls prepare_job of the class algorithm, and then its loss. Control commits a version: nothing to write. The class evaluation decides whether the version serves. Inference serves it: nothing to write.
+   :alt: The four classes that a recipe names, at their steps of the loop. Inference stores the call: nothing to write. Control checks each report with the class report. The samples service calls make_sample of the class samples. Control makes a job from the samples that wait: nothing to write. The training service calls prepare_job of the class algorithm, and then its loss. Control commits a version: nothing to write. Reef calls accepts of the class evaluation, which decides whether the version serves. Inference serves it: nothing to write.
 
 .. list-table::
    :header-rows: 1
@@ -23,10 +23,6 @@ has a base class, and the base class says what you implement:
      - What does a report become for the training?
      - ``ReportSamples``
      - ``make_sample(context)``
-   * - ``jobs``
-     - Which samples train together in one job?
-     - ``Sample2Job``
-     - ``make_job_data(samples, data_id)``
    * - ``algorithm``
      - How does a job train?
      - ``Algorithm``
@@ -36,9 +32,9 @@ has a base class, and the base class says what you implement:
      - ``Evaluation``
      - ``accepts(scores)``
 
-The recipe itself is a subclass of ``WeightTrainingRecipe``, and ``reef.recipe`` exports it with the five base
+The recipe itself is a subclass of ``WeightTrainingRecipe``, and ``reef.recipe`` exports it with the four base
 classes. For each class you either write a subclass of the base class, or name a class that Reef has. This page
-defines the five classes one by one. Each section has the same parts: the definition of the class, the example, and the
+defines the four classes one by one. Each section has the same parts: the definition of the class, the example, and the
 classes that Reef has. The example is the recipe with the name ``minimal``
 (`recipes/minimal/ <../../recipes/minimal/recipe.py>`__): it fine-tunes the model on the agent runs that pass a
 check. The page shows the core code, and each section names the file that holds the complete code.
@@ -47,7 +43,7 @@ check. The page shows the core code, and each section names the file that holds 
 The recipe class
 ----------------
 
-The recipe class names the five classes. This is the whole ``minimal`` recipe
+The recipe class names the four classes. This is the whole ``minimal`` recipe
 (`recipe.py <../../recipes/minimal/recipe.py>`__):
 
 .. code:: python
@@ -58,14 +54,12 @@ The recipe class names the five classes. This is the whole ``minimal`` recipe
    report = RunReport
    # samples: what a report becomes. The samples service calls PassedRuns.make_sample once for each report.
    samples = PassedRuns
-   # control: the data of one job. DistillJobData is the default: a job holds its samples as they come.
-   jobs = DistillJobData
    # training: the built-in sft algorithm. Every job trains, with cross-entropy on each reply of the model.
    algorithm = "sft"
    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
    evaluation = AlwaysActivate
 
-``minimal`` writes two of the five classes itself, ``RunReport`` and ``PassedRuns``. The other three are classes
+``minimal`` writes two of the four classes itself, ``RunReport`` and ``PassedRuns``. The other two are classes
 that Reef has.
 
 The loop calls the classes in this order. The names are short for the real ones:
@@ -84,11 +78,11 @@ The loop calls the classes in this order. The names are short for the real ones:
    store(sample)
 
    # control, when enough samples wait
-   data = recipe.jobs.make_job_data(samples, data_id)      # 3. jobs
+   data = JobData(samples)                                 #    the data of a job: the samples as they come
    submit(data)
 
    # training service, for each job
-   signal = recipe.algorithm.prepare_job(data, state)      # 4. algorithm: train or skip, the advantages
+   signal = recipe.algorithm.prepare_job(data, state)      # 3. algorithm: train or skip, the advantages
    checkpoint = backend.train(data, signal)                #    and the algorithm's loss at each optimizer step
 
    # control, for each checkpoint
@@ -98,13 +92,15 @@ The loop calls the classes in this order. The names are short for the real ones:
    scores = run(tasks, version)                            # the score of each evaluation task with the new version
 
    # control
-   if recipe.evaluation.accepts(scores):                   # 5. evaluation
+   if recipe.evaluation.accepts(scores):                   # 4. evaluation
        serve(version)                                      # inference loads it
 
 1. The report (control)
 -----------------------
 
-The report type says which fields a client sends with each report.
+A report is the client's feedback on model calls. Inference stores each call and returns its receipt, and a
+report names the receipts of the calls that it is about in ``references``. The report type says which other fields
+a client sends with each report.
 
 .. list-table::
    :header-rows: 1
@@ -119,7 +115,7 @@ The report type says which fields a client sends with each report.
      - A frozen dataclass. Each field is one field of the report
    * - Input
      - The body of the report. The field ``score`` is the report's ``score``, and every other field is
-       ``metadata.<field>``
+       ``metadata.<field>``. Reef itself reads ``references``: the receipts of the model calls
    * - Output
      - The parsed report, which the samples class reads as ``context.parsed_report``
    * - Rules
@@ -197,10 +193,21 @@ deployment sets it as ``recipe.samples.min-score``.
 **Classes that Reef has.** ``ReportSamples`` itself makes one trajectory sample of each report. A recipe that names
 no ``samples`` makes no sample, so it trains nothing.
 
-3. The jobs (control)
----------------------
+The data of a job
+~~~~~~~~~~~~~~~~~
 
-The jobs class makes the data of one job from the samples that wait.
+The samples wait until a job starts. A job starts when enough samples wait, and the deployment sets that number,
+``recipe.jobs.job-samples``. By default a job holds its samples as they come, and a recipe writes nothing for this
+step (`distill.py <../../reef/train/sample2job/distill.py>`__):
+
+.. code:: python
+
+   def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
+       return JobData(data_id, samples)
+
+A recipe that arranges the samples of a job names a class in the attribute ``jobs``. For example, TTT-Discover lays
+one step out as groups of rollouts (`jobs.py <../../recipes/tttd/jobs.py>`__), and GEPA makes each job one
+minibatch (`jobs.py <../../recipes/gepa/jobs.py>`__).
 
 .. list-table::
    :header-rows: 1
@@ -221,21 +228,7 @@ The jobs class makes the data of one job from the samples that wait.
      - The result has the ID ``data_id``. The job uses up every sample of ``samples``, also one that the
        result leaves out
 
-**The example.** ``minimal`` names ``DistillJobData``, a class that Reef has. A job holds its samples as they come
-(`distill.py <../../reef/train/sample2job/distill.py>`__):
-
-.. code:: python
-
-   def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
-       return JobData(data_id, samples)
-
-The deployment sets the size of a job, ``recipe.jobs.job-samples``. A weight recipe has no default size.
-
-**Classes that Reef has.** ``DistillJobData``. A recipe that names no ``jobs`` makes no job. For a jobs class of
-your own with a setting, see ``NewestFirst`` in
-`test_recipe_declaration.py <../../tests/recipe/test_recipe_declaration.py>`__.
-
-4. The algorithm (training)
+3. The algorithm (training)
 ---------------------------
 
 The algorithm says how one job trains. It is one class with a name and two parts:
@@ -259,7 +252,7 @@ The algorithm says how one job trains. It is one class with a name and two parts
      - ``name``, ``prepare_job(data, state)`` and the loss. The default ``prepare_job`` trains every job
        without advantages
    * - Input
-     - ``data``: the ``JobData`` that the jobs class made. ``state``: the state that the ``prepare_job`` of the
+     - ``data``: the ``JobData`` of the job, with its samples. ``state``: the state that the ``prepare_job`` of the
        job before returned, empty for the first job
    * - Output
      - A ``TrainingSignal``: the action ``train`` or ``skip``, the next state, metrics, and optionally one
@@ -372,7 +365,7 @@ the loss of a class that Reef has, and writes only ``prepare_job``
 **Classes that Reef has.** ``sft`` on both backends, and ``slime_dataset`` on Slime: Slime's own rollouts and loss
 on a prompt dataset or on tasks. A deployment sets the options of an algorithm under ``recipe.algorithm``.
 
-5. The evaluation (evaluation)
+4. The evaluation (evaluation)
 ------------------------------
 
 The evaluation class decides whether Reef accepts a version that training made. It reads the scores of the version
@@ -493,7 +486,7 @@ A deployment can name another class in place of the recipe's: for a weight recip
 recipe in ``evolution.evaluation.policy``. A class with settings, such as ``EvaluatedActivation``, gets them
 there.
 
-6. Run the recipe
+5. Run the recipe
 -----------------
 
 A deployment file selects the recipe by its class: ``recipe.implementation`` is ``<package>.<module>:<Class>``.
@@ -519,13 +512,13 @@ No other registration exists. The sections beside it set the settings of the cla
    * - ``recipe.samples``
      - The class ``samples``
    * - ``recipe.jobs``
-     - The class ``jobs``
+     - The size of a job, ``job-samples``, and the settings of a ``jobs`` class
    * - ``recipe.algorithm``
      - The class ``algorithm``
    * - ``activation``
      - Another rule in place of the class ``evaluation``, with the settings of that rule
 
-Test the recipe first. The test of ``minimal`` runs the five classes in memory, with no server, no model and no
+Test the recipe first. The test of ``minimal`` runs the recipe's classes in memory, with no server, no model and no
 GPU (`test_minimal_recipe.py <../../tests/recipes/minimal/test_minimal_recipe.py>`__):
 
 .. code:: bash
@@ -547,8 +540,8 @@ To start a recipe of your own, copy ``recipes/minimal/`` to ``recipes/<name>/`` 
 A recipe that evolves a harness
 -------------------------------
 
-A harness recipe has the same five attributes, and it subclasses ``HarnessEvolutionRecipe``. A version is a tree
-of text files, not weights. So one of the five classes has another base class: the algorithm is a ``Method``,
+A harness recipe has the same four classes, and it subclasses ``HarnessEvolutionRecipe``. A version is a tree
+of text files, not weights. So one of the four classes has another base class: the algorithm is a ``Method``,
 which edits the tree. The evaluation is an ``Evaluation``, as for weights: it decides whether the edited tree is
 kept. The training service runs both in one job: first the method, then the evaluation of the method's tree.
 
@@ -570,10 +563,7 @@ kept. The training service runs both in one job: first the method, then the eval
      - ``ScoredRolloutReport``: a report holds a score
    * - ``samples``
      - ``ReportSamples``
-     - ``TraceSamples``: one reported run is one trace
-   * - ``jobs``
-     - ``Sample2Job``
-     - ``TraceJobData``: one trace starts one job
+     - ``TraceSamples``: one reported run is one trace. By default one trace starts one job
    * - ``algorithm``
      - ``Method``
      - None: the recipe names it
@@ -609,7 +599,7 @@ kept. The training service runs both in one job: first the method, then the eval
        tree
 
 **The evaluation of a harness recipe** has the definition of
-`section 5 <#the-evaluation-evaluation>`__. The job scores the sides that the class names on the tasks of
+`section 4 <#the-evaluation-evaluation>`__. The job scores the sides that the class names on the tasks of
 ``evolution.evaluation``, and asks ``accepts`` with those scores. Reef has three classes for a harness recipe:
 ``ComparePolicy``, ``FloorPolicy`` and ``NoEvaluationPolicy``. A subclass of one sets the recipe's defaults of the
 ``evolution.evaluation`` settings in ``setting_defaults``
@@ -658,10 +648,10 @@ A recipe is a package with this layout. Only ``README.md``, ``__init__.py`` and 
    recipes/<name>/
      README.md            what the recipe trains and how to run it (template: recipes/AGENTS.md)
      __init__.py          exports the recipe class
-     recipe.py            the recipe class: the five attributes
+     recipe.py            the recipe class: the four classes
      report.py            control: the report type
      samples.py           samples: the samples class and its settings
-     jobs.py              control: the jobs class and its settings
+     jobs.py              samples: a jobs class, for a recipe that arranges the samples of a job
      slime/algorithm.py   training on Slime: the algorithm class and its settings
      slime/worker.py      training on Slime: the loss on the GPU workers
      tinker.py            training on Tinker: the algorithm class
@@ -678,7 +668,7 @@ add a new deployment file to its list of examples.
 Next steps
 ----------
 
-- Three complete recipes, each with its five classes: `SDFT <../user-guide/evolve-your-model.rst>`__ trains
+- Three complete recipes, each with its four classes: `SDFT <../user-guide/evolve-your-model.rst>`__ trains
   weights, `GEPA <../user-guide/evolve-your-harness.rst>`__ evolves the rules and skills of a harness, and
   `ReasoningBank <../user-guide/evolve-your-harness-memory.rst>`__ builds a memory.
 - `Write an algorithm <write-an-algorithm.rst>`__: every member of the two algorithm base classes.

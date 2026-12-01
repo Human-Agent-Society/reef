@@ -6,17 +6,17 @@ without training on the demonstrations themselves. The model answers a request o
 reads the request with a demonstration added, and the model's own answer is trained toward what it would say with
 the demonstration in view.
 
-This page shows the five classes of the SDFT recipe (`recipes/sdft/ <../../recipes/sdft/recipe.py>`__).
+This page shows the four classes of the SDFT recipe (`recipes/sdft/ <../../recipes/sdft/recipe.py>`__).
 `Write a recipe <../developer-guide/write-a-recipe.rst>`__ defines each class: its base class, what it implements,
 and when Reef calls it.
 
 .. figure:: ../assets/example-sdft-light.svg
    :alt: The ideas of SDFT at the steps of the loop. Inference: the student answers the call without the demonstration. Control: the report holds the demonstration as its teacher_context. Samples: samples.py makes the teacher's request, the student's request with the demonstration block. Control: a job holds the samples as they come. Training: slime/worker.py runs the self-teacher's pass and the KL loss. Control commits a version, and inference serves it.
 
-The five classes of SDFT
+The four classes of SDFT
 ------------------------
 
-SDFT writes two of the five classes itself: the samples class and the algorithm. It takes the other three from
+SDFT writes two of the four classes itself: the samples class and the algorithm. It takes the other two from
 Reef.
 
 .. list-table::
@@ -34,10 +34,6 @@ Reef.
      - ``SDFTSamples``
      - SDFT
      - A report becomes the student's call and the teacher's request: the same request with the demonstration
-   * - ``jobs``
-     - ``DistillJobData``
-     - Reef
-     - A job holds its samples as they come
    * - ``algorithm``
      - ``SdftAlgorithm``
      - SDFT
@@ -58,8 +54,6 @@ The recipe class names them (`recipe.py <../../recipes/sdft/recipe.py>`__):
    # samples: what a report becomes. SDFTSamples.make_sample keeps the student's call as the sample and adds the
    # teacher's request: the student's request with the demonstration block.
    samples = SDFTSamples
-   # control: the data of one job. DistillJobData holds the samples as they come.
-   jobs = DistillJobData
    # training: SdftAlgorithm trains every job. At each optimizer step it sends each sample's teacher sequence to
    # the GPU workers. Its worker module holds the self-teacher's pass before the step and the KL loss of the step.
    algorithm = SdftAlgorithm
@@ -132,16 +126,10 @@ things:
 The training service later renders both requests with the model's chat template. The student's sequence is the
 request and then the reply. The teacher's sequence is the teacher's request and then the same reply tokens.
 
-3. The jobs (control): one batch
---------------------------------
-
-**Class:** ``DistillJobData`` (`distill.py <../../reef/train/sample2job/distill.py>`__), a class that Reef has.
-
-**Implements:** ``make_job_data(samples, data_id)``
-(`definition <../developer-guide/write-a-recipe.rst#the-jobs-control>`__).
-
-A job holds its samples as they come. The deployment sets the size of a job to the batch of one optimizer step,
-so each job is one step (`serve.yaml <../../recipes/sdft/examples/quickstart/serve.yaml>`__):
+**The data of a job.** SDFT keeps the default
+(`definition <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__): a job holds its samples as they come.
+The deployment sets the size of a job to the batch of one optimizer step, so each job is one step
+(`serve.yaml <../../recipes/sdft/examples/quickstart/serve.yaml>`__):
 
 .. code:: yaml
 
@@ -149,7 +137,7 @@ so each job is one step (`serve.yaml <../../recipes/sdft/examples/quickstart/ser
      # A job starts when four reports wait: one optimizer step.
      job-samples: ${training.config.global_batch_size}
 
-4. The algorithm (training): the self-teacher and the KL loss
+3. The algorithm (training): the self-teacher and the KL loss
 -------------------------------------------------------------
 
 **Class:** ``SdftAlgorithm`` (`slime/algorithm.py <../../recipes/sdft/slime/algorithm.py>`__), written by SDFT. Its
@@ -230,7 +218,7 @@ At each optimizer step, the loss is the divergence between the two distributions
 Each numbered step is a function of the distillation library that SDFT shares with the other distillation recipes
 (`reef/train/slime_backend/distill/ <../../reef/train/slime_backend/distill/objective.py>`__).
 
-5. The evaluation (evaluation): every version serves
+4. The evaluation (evaluation): every version serves
 ----------------------------------------------------
 
 **Class:** ``AlwaysActivate`` (`activation.py <../../reef/evaluation/activation.py>`__), a class that Reef has.

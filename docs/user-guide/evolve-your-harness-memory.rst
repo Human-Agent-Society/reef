@@ -6,16 +6,16 @@ runs, without ground truth. After each run, a model judges whether the run succe
 memory items from the run: strategies from a success, and lessons from a failure. On a later task, the agent
 reads the items that fit the task. On Reef, each memory item is one skill of the agent's harness tree.
 
-This page shows the five classes of the ReasoningBank recipe.
+This page shows the four classes of the ReasoningBank recipe.
 `Write a recipe <../developer-guide/write-a-recipe.rst>`__ defines each class.
 
 .. figure:: ../assets/example-reasoning-bank-light.svg
    :alt: The ideas of ReasoningBank at the steps of the loop. The agent runs a task and calls the model through Reef. Inference stores each call. Samples: samples.py makes one sample of a finished run; no client reports. Control: one run is one job, the default job data. Training: algorithm.py labels the run with the judge and extracts memory items with the extractor, and memory.py writes one skill for each item. Evaluation: the default policy keeps the tree, and no task runs. Control commits the tree. The agent pulls the tree, and opens the skills that fit its task.
 
-The five classes of ReasoningBank
+The four classes of ReasoningBank
 ---------------------------------
 
-A recipe is five classes. ReasoningBank writes two of them, and takes the other three from Reef:
+A recipe is four classes. ReasoningBank writes two of them, and takes the other two from Reef:
 
 .. list-table::
    :header-rows: 1
@@ -31,11 +31,7 @@ A recipe is five classes. ReasoningBank writes two of them, and takes the other 
    * - ``samples``
      - ``RunSamples``
      - ReasoningBank
-     - It makes one sample of each finished run.
-   * - ``jobs``
-     - ``TraceJobData``
-     - Reef
-     - It starts one job for each sample, so one run is one job.
+     - It makes one sample of each finished run. Each sample starts one job, so one run is one job.
    * - ``algorithm``
      - ``ReasoningBank``
      - ReasoningBank
@@ -45,7 +41,7 @@ A recipe is five classes. ReasoningBank writes two of them, and takes the other 
      - Reef
      - It keeps every tree that passed validation. No task runs.
 
-The recipe class names the five classes
+The recipe class names the four classes
 (`recipe.py <../../recipes/reasoning_bank/recipe.py>`__). In its comments, a step is one job:
 
 .. code:: python
@@ -56,10 +52,9 @@ The recipe class names the five classes
    report = ScoredRolloutReport
    # samples: what the traffic becomes. RunSamples.make_samples makes one unscored trace sample of each model
    # call that ends a run, and none of a call in the middle of a run. It gives the run no label: see algorithm.
+   # Each sample starts one job, so one finished run makes one step: the paper extracts the memory items when a
+   # task is completed. recipe.jobs.job-samples sets more runs.
    samples = RunSamples
-   # control: the runs of one step. TraceJobData starts a job for each sample, so one finished run makes one
-   # step: the paper extracts the memory items when a task is completed. recipe.jobs.job-samples sets more runs.
-   jobs = TraceJobData
    # training: ReasoningBank.run makes the step's tree. It labels each run a success or a failure (by its score,
    # else by a judge model), extracts memory items from the run, screens them, consolidates the bank, and writes
    # each item of the bank as one skill.
@@ -112,19 +107,12 @@ The class reads the model calls and no report. Its base class is thus ``Inferenc
 one sample: the whole run. Every other call makes no sample. The sample has no score and no label: the algorithm
 labels the run.
 
-3. The jobs (control): one run, one job
----------------------------------------
+**The data of a job.** The paper extracts the memory items when a task is completed. The recipe keeps the default
+of a harness recipe (`definition <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__): a job holds its
+samples as they come, and the default job size is 1. Each finished run thus starts one job. To learn from more
+runs in one job, set ``recipe.jobs.job-samples``.
 
-**Class:** ``TraceJobData`` (`traces.py <../../reef/train/sample2job/traces.py>`__), a class that Reef has.
-
-**Implements:** ``make_job_data(samples, data_id)``
-(`definition <../developer-guide/write-a-recipe.rst#the-jobs-control>`__).
-
-The paper extracts the memory items when a task is completed. ``TraceJobData`` puts the samples into a job as they
-come, and its default job size is 1. Each finished run thus starts one job. To learn from more runs in one job,
-set ``recipe.jobs.job-samples``.
-
-4. The algorithm (training): runs become memory items
+3. The algorithm (training): runs become memory items
 -----------------------------------------------------
 
 **Class:** ``ReasoningBank`` (`algorithm.py <../../recipes/reasoning_bank/algorithm.py>`__), written by
@@ -208,7 +196,7 @@ header with the name and the description, then the title and the content:
    )
    return f"---\n{header}---\n\n# {self.title}\n\n{self.content}\n"
 
-5. The evaluation (training, after the method): every valid tree is kept
+4. The evaluation (training, after the method): every valid tree is kept
 ------------------------------------------------------------------------
 
 **Class:** ``NoEvaluationPolicy`` (`policy.py <../../reef/evaluation/harness/policy.py>`__), a class that Reef
@@ -243,7 +231,7 @@ The example learns from the live sessions of pi clients. It needs:
 - the pi harness on the host of each client.
 
 The deployment file selects the recipe and sets the options of the method
-(`serve.yaml <../../recipes/reasoning_bank/examples/serve.yaml>`__). The recipe class names the five classes, so
+(`serve.yaml <../../recipes/reasoning_bank/examples/serve.yaml>`__). The recipe class names the four classes, so
 the file names none of them:
 
 .. code:: yaml

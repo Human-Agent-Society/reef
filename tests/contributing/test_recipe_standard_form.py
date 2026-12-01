@@ -1,4 +1,4 @@
-"""Every recipe of the repository is in the standard form: its class names one class for each service.
+"""Every recipe of the repository is in the standard form: its class names the four classes of a recipe.
 
 The page "Write a recipe" (``docs/developer-guide/write-a-recipe.rst``) gives the form. A recipe that goes back to an
 overridden hook, a table of references or a file named after an internal concept fails here.
@@ -15,6 +15,8 @@ from reef.core.evaluation import Evaluation
 from reef.recipe.base import Recipe, WeightTrainingRecipe
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.train.objectives import declared_algorithms
+from reef.train.sample2job import DistillJobData
+from reef.train.sample2job.traces import TraceJobData
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RECIPE_MODULES = sorted(
@@ -61,7 +63,7 @@ def test_the_repository_has_the_recipes_that_the_test_checks() -> None:
 @pytest.mark.parametrize("recipe", RECIPES, ids=reference)
 def test_a_recipe_class_names_one_class_for_each_service(recipe: type[Recipe]) -> None:
     declared = vars(recipe)
-    services = ["report", "samples", "jobs", "algorithm", "evaluation"]
+    services = ["report", "samples", "algorithm", "evaluation"]
     if not issubclass(recipe, (HarnessEvolutionRecipe, WeightTrainingRecipe)):
         pytest.fail(f"{reference(recipe)} is neither a weight recipe nor a harness recipe")
     missing = [name for name in services if name not in declared]
@@ -72,6 +74,10 @@ def test_a_recipe_class_names_one_class_for_each_service(recipe: type[Recipe]) -
         reference(recipe), set()
     )
     assert not overridden, f"{reference(recipe)} overrides {', '.join(sorted(overridden))}: name the classes instead"
+    # The data of a job belongs to the samples and has a default: a recipe names a jobs class only when it is
+    # another class than the default of its base class.
+    default_jobs = TraceJobData if issubclass(recipe, HarnessEvolutionRecipe) else DistillJobData
+    assert declared.get("jobs") is not default_jobs, f"{reference(recipe)} names the default jobs class: remove it"
     # One base class for the evaluation of every recipe, weights or harness.
     assert issubclass(recipe.evaluation, Evaluation)
     if issubclass(recipe, WeightTrainingRecipe):

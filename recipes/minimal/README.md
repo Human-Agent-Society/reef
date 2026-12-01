@@ -63,7 +63,7 @@ No measured results. The recipe is an example of the recipe contract.
 ```text
 minimal/
   __init__.py            exports MinimalRecipe, PassedRuns and RunReport
-  recipe.py              MinimalRecipe: the five classes, of which Reef has three (the jobs, sft, the evaluation)
+  recipe.py              MinimalRecipe: the four classes, of which Reef has two (sft and the evaluation)
   report.py              control: RunReport, what a report holds
   samples.py             samples: PassedRuns, what a report becomes
   examples/
