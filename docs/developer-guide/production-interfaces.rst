@@ -151,7 +151,8 @@ contract; the `HTTP API <../reference/http-api.rst>`__ has every route.
      - Model call: the route
      - Yes
      - The body is the request body of the provider's API. ``/v1/responses``, ``/v1/messages`` and
-       ``/v1/messages/count_tokens`` take the Responses and the Anthropic bodies.
+       ``/v1/messages/count_tokens`` take the Responses and the Anthropic bodies, when the model behind Reef
+       answers that route (`Connect an agent <../user-guide/connect-an-agent.rst#the-model-call>`__).
    * - ``Authorization: Bearer <token>``
      - Both calls: request header
      - Yes, when the deployment sets a token
