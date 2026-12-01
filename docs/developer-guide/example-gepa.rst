@@ -76,7 +76,7 @@ Where each idea runs
      - ``GEPA.run``
      - ``recipes/gepa/algorithm.py``
    * - The validation pass
-     - evaluation, job N after ``GEPA.run``
+     - training, job N after ``GEPA.run``
      - ``ValidationMeanPolicy``
      - ``recipes/gepa/evaluation.py``
    * - The archive update with the validation scores

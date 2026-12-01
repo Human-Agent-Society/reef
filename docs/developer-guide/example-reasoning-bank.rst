@@ -60,7 +60,7 @@ Where each idea runs
      - ``MemoryItem.skill``, ``skills_tree``
      - ``recipes/reasoning_bank/memory.py``
    * - Keep every valid tree
-     - evaluation
+     - training, after the method
      - ``NoEvaluationPolicy``
      - ``reef/evaluation/harness/policy.py``
    * - Retrieve the items that fit
@@ -329,6 +329,7 @@ passed validation (`policy.py <../../reef/evaluation/harness/policy.py>`__):
    def decide(self, candidate: UpdateCandidate, evaluation: EvaluationResult) -> SelectionDecision:
        return SelectionDecision(True, "none", "the deployment keeps every valid candidate", evaluation)
 
+The training service calls the policy in the same job, after ``run`` returns.
 No task runs, so the deployment needs no evaluation tasks and no scorer. Control commits the tree as a new
 version. With the default activation rule the version serves, and a connected client installs it at its next
 sync.
