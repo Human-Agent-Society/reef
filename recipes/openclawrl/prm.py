@@ -1,4 +1,4 @@
-"""The OpenClaw-RL PRM client: judges, hindsight hints, directive teacher.
+"""Samples: the OpenClaw-RL PRM client: judges, hindsight hints, directive teacher.
 
 An upstream-verbatim port of the method's scoring stack
 (``openclaw_api_server.py`` / ``openclaw_opd_api_server.py`` at the pinned
@@ -9,7 +9,7 @@ a timeout, and failures degrade instead of blocking — a failed judge call is
 a failed vote feeding the same tie rules, a failed prefill returns ``None``
 and the turn trains RL-only.
 
-:mod:`recipes.openclawrl.judging` owns when these are called; this
+:mod:`recipes.openclawrl.samples` owns when these are called; this
 module owns what one call does.
 """
 

@@ -46,12 +46,11 @@ from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario import Scenario
 from reef.core import AgentRecord, RequestType
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
 from reef.execution.workers import SERVICE_NAMES
 from reef.samples import GroupDecision, JudgedSamples, RecordJudging, ReportContext, ReportGrouping
-from reef.samples.assembly import SampleAssemblySettings
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts, lags_behind
 from reef.train.harness_backend.settings import EvolutionSettings
@@ -141,9 +140,10 @@ class _StepGrouping(ReportGrouping):
 class _StepSamples(ThresholdSamples):
     """``ThresholdSamples`` in ``_StepGrouping``'s groups, with exclusive sources."""
 
-    def __init__(self, context: PipelineContext, settings: SampleAssemblySettings | None = None) -> None:
-        super().__init__(context, settings, grouping=_StepGrouping())
-        self.exclusive_sources = True
+    exclusive_sources = True
+
+    def make_grouping(self) -> _StepGrouping:
+        return _StepGrouping()
 
 
 def step_stages() -> PipelineSettings:
@@ -171,7 +171,7 @@ class _TTTDHarnessRecipe(TextHarnessRecipe):
     """The text harness recipe whose trainer parses each report as a TTTD rollout report."""
 
     @property
-    def report_type(self) -> type[ReportBase]:  # type: ignore[override]
+    def report_type(self) -> type[Report]:  # type: ignore[override]
         return TTTDGroupedRolloutReport
 
 
@@ -422,7 +422,7 @@ def tttd_report(record_id: str, reference: str, rollout: int, score: float) -> A
 def tttd_failed_step(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
     harness = _TTTDHarnessRecipe(
         evolution=EvolutionSettings(),
-        evaluation=EvaluationSettings(policy="none"),
+        evaluation_settings=EvaluationSettings(policy="none"),
         pipeline_stages=tttd_stages(),
         start=seeded_start(HARNESS),
     )

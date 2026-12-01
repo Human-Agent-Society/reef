@@ -1,11 +1,13 @@
 """Slime's training objectives: what a job's ``objective`` parameter names.
 
-A ``SlimeObjective`` owns a method's data preparation and its choice of Slime
-loss family. A job names one by a name that the recipe provides
-(``WeightTrainingRecipe.objectives``), by a built-in name (``sft`` and
-``slime_dataset``), or by a ``package.module:Objective`` reference
-(``resolve_objective``). This module imports no torch, Ray or Slime, so a
-service validates a job without the GPU stack.
+A job's ``objective`` names the algorithm that trains the job: a name that the
+recipe provides (``WeightTrainingRecipe.objectives``), a built-in name (``sft``
+and ``slime_dataset``), or a ``package.module:Name`` reference
+(``resolve_objective``). The class that a name resolves to is a
+``SlimeAlgorithm``, which prepares each job itself (``prepare_job``), or, in
+the older form, a ``SlimeObjective`` that prepares each job and names its loss
+family. This module imports no torch, Ray or Slime, so a service validates a
+job without the GPU stack.
 """
 
 from __future__ import annotations
@@ -13,17 +15,18 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any
+from typing import Any, ClassVar
 
 from reef.core.job_data import JobData, trajectories
 from reef.core.plugins import import_plugin_class
-from reef.train.objectives import RecipeObjectives, resolution_choices
+from reef.train.objectives import BackendObjective, RecipeObjectives, resolution_choices
+from reef.train.slime_backend.algorithm import SlimeAlgorithm
 from reef.train.slime_backend.group_advantages import GroupAdvantageRule
 from reef.train.slime_backend.schedule import RolloutUnit, StepScheduling, next_steps
 from reef.train.slime_backend.signals import TrainingSignal
 
 
-class SlimeObjective(ABC):
+class SlimeObjective(BackendObjective, ABC):
     """A method's data preparation and its Slime loss family.
 
     Values: a subclass declares a non-empty ``name``, the name that a job's
@@ -56,6 +59,7 @@ class SlimeObjective(ABC):
     read ``loss_family``.
     """
 
+    backend: ClassVar[str] = "slime"
     name: str = ""
     loss_family: str = ""
     supports_multiple_epochs: bool = False
@@ -77,6 +81,29 @@ class SlimeObjective(ABC):
     @abstractmethod
     def prepare(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         """Prepare a job's full data without mutating it or committing objective state."""
+
+
+class AlgorithmObjective(SlimeObjective):
+    """The objective of a job whose ``objective`` names a ``SlimeAlgorithm``: the algorithm's own values.
+
+    Values: ``algorithm`` is the algorithm. ``name`` is its ``objective_name()``; ``loss_family``,
+    ``supports_multiple_epochs`` and ``rollout_unit`` are the algorithm's.
+    Purpose: ``resolve_objective`` makes one, so that the component reads an algorithm as it reads an objective.
+    ``prepare`` is the algorithm's ``prepare_job``, and ``validate_scheduling`` is the algorithm's.
+    """
+
+    def __init__(self, algorithm: SlimeAlgorithm) -> None:
+        self.algorithm = algorithm
+        self.name = algorithm.objective_name()
+        self.loss_family = algorithm.loss_family
+        self.supports_multiple_epochs = algorithm.supports_multiple_epochs
+        self.rollout_unit = algorithm.rollout_unit
+
+    def validate_scheduling(self, scheduling: StepScheduling) -> None:
+        self.algorithm.validate_scheduling(scheduling)
+
+    def prepare(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+        return self.algorithm.prepare_job(data, state)
 
 
 #: The ``WeightTrainingRecipe.objectives`` key of a recipe's Slime objectives and loss families.
@@ -115,10 +142,11 @@ def resolve_objective(objective: str, recipe: RecipeObjectives) -> SlimeObjectiv
     """The objective that a job's ``objective`` parameter names, for a recipe that provides ``recipe``.
 
     The order is fixed: a name of ``recipe.objectives``, then a built-in name (``BUILTIN_OBJECTIVES``), then a
-    ``package.module:Objective`` class reference. A class is imported (``reef.core.plugins.import_plugin_class``) and
-    built without arguments. ``ValueError``: the name is unknown, or the class breaks the objective contract
+    ``package.module:Name`` class reference. A class is imported (``reef.core.plugins.import_plugin_class``) and
+    built without arguments. A ``SlimeAlgorithm`` class gives its ``AlgorithmObjective``; a ``SlimeObjective``
+    class gives its instance. ``ValueError``: the name is unknown, or the class breaks the objective contract
     (``check_objective``); ``PluginConfigError``, a ``ValueError``: a reference is malformed, its module does not
-    import, or it names no concrete ``SlimeObjective`` class.
+    import, or it names no concrete ``SlimeAlgorithm`` or ``SlimeObjective`` class.
     """
     reference = recipe.objectives.get(objective)
     if reference is None:
@@ -129,15 +157,22 @@ def resolve_objective(objective: str, recipe: RecipeObjectives) -> SlimeObjectiv
             raise ValueError(
                 f"unknown Slime objective {objective!r}: "
                 f"{resolution_choices(recipe.objectives, BUILTIN_OBJECTIVES)}; "
-                "or name a 'package.module:Objective' class"
+                "or name a 'package.module:Algorithm' class"
             )
         reference = objective
-    objective_class = import_plugin_class(
+    declared = import_plugin_class(
         reference,
-        SlimeObjective,  # type: ignore[type-abstract]  # the base is a value; the result is concrete
+        (SlimeAlgorithm, SlimeObjective),  # type: ignore[type-abstract]  # the bases are values; the result is concrete
         setting="Slime objective",
     )
-    return check_objective(objective_class(), None if reference == objective else objective)
+    resolved: SlimeObjective
+    if issubclass(declared, SlimeAlgorithm):
+        resolved = AlgorithmObjective(declared())
+    elif issubclass(declared, SlimeObjective):
+        resolved = declared()
+    else:
+        raise TypeError(f"{reference!r} is no SlimeAlgorithm or SlimeObjective class")
+    return check_objective(resolved, None if reference == objective else objective)
 
 
 class SftObjective(SlimeObjective):

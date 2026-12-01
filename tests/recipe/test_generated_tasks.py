@@ -50,7 +50,14 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.generated_tasks import GeneratedTaskJobData, GeneratedTaskRecipe
-from reef.recipe.generated_tasks import stages as stages_module
+from reef.recipe.generated_tasks import generation as generation_module
+from reef.recipe.generated_tasks.generation import (
+    DELIVERY_RECEIPT,
+    DeliveryJob,
+    DeliveryOutcome,
+    GenerationJob,
+    GenerationOutcome,
+)
 from reef.recipe.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
@@ -66,19 +73,10 @@ from reef.recipe.generated_tasks.results import (
     designer_replies,
     rollout_results,
 )
-from reef.recipe.generated_tasks.stages import (
-    DELIVERY_RECEIPT,
-    DeliveryJob,
-    DeliveryOutcome,
-    GeneratedTaskSamples,
-    GeneratedTaskSettings,
-    GenerationJob,
-    GenerationOutcome,
-    StoredGeneratorState,
-    train_task_names,
-)
+from reef.recipe.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings, StoredGeneratorState
+from reef.recipe.generated_tasks.training import train_task_names
 from reef.recipe.loading import load_recipe
-from reef.samples import NoSamples, Record2Sample, RecordSet, SampleResult
+from reef.samples import NoSamples, RecordSet, SampleResult, Samples
 from reef.samples.context import PipelineContext
 from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.samples.staleness import ServedArtifacts
@@ -695,6 +693,22 @@ def test_a_round_waits_until_its_least_share_of_sessions_waits(tmp_path: Path) -
     assert source_ids(task_generator.requests[-1]) == ["rec-c", "rep-c", "rec-d", "rep-d"]
 
 
+def test_a_collection_round_starts_without_a_share_of_sessions(tmp_path: Path) -> None:
+    task_generator = ScriptedGenerator()
+    p, _ = rounds(tmp_path, task_generator, min_source_records_per_round=2, collect_interval_seconds=60, **SOURCES)
+    sessions(p, "a")
+    stage = p.record2sample
+    assert isinstance(stage, GeneratedTaskSamples)
+    stage.advance(1000.0)
+    stage.advance(1059.0)
+    # One session waits, fewer than the share: no round starts before the interval.
+    assert task_generator.requests == []
+    stage.advance(1060.0)
+    looked(p)
+    # The collection round takes the session that waits.
+    assert [source_ids(request) for request in task_generator.requests] == [["rec-a", "rep-a"]]
+
+
 def test_a_source_sessions_records_stay_until_the_round_that_uses_it_finishes(tmp_path: Path) -> None:
     worker = DeferredWorker()
     p, _ = rounds(tmp_path, ScriptedGenerator(), worker=worker, **SOURCES)
@@ -805,8 +819,9 @@ def training_live(component: TrainingComponent | None = None) -> LiveObjects:
 def test_the_recipe_binds_the_objective_and_its_stages() -> None:
     assert GeneratedTaskRecipe.pipeline_spec().sample2job is GeneratedTaskJobData
     assert GeneratedTaskRecipe.default_parameters() == {}, "the deployment names the objective"
-    assert GeneratedTaskRecipe.report_type.fget(GeneratedTaskRecipe) is ScoredRolloutReport  # type: ignore[union-attr]
+    assert GeneratedTaskRecipe.report is ScoredRolloutReport
     recipe = training_recipe()
+    assert recipe.report_type is ScoredRolloutReport
     check_recipe_objects(recipe, training_live())
     assert recipe.parameters_by_kind()["task"]["rollout"] == ROLLOUT, "every job is a task job"
     built = recipe.stages().build(PipelineContext("one"))
@@ -974,7 +989,7 @@ def test_a_generator_without_the_task_storage_of_a_scenario_session_is_refused()
 @pytest.mark.parametrize(
     ("pipeline", "message"),
     [
-        ({"record2sample": {"module": "reef.recipe.generated_tasks:GeneratedTaskJobData"}}, "inherits Record2Sample"),
+        ({"record2sample": {"module": "reef.recipe.generated_tasks:GeneratedTaskJobData"}}, "inherits Samples"),
         ({"record2samples": {"module": "reef.recipe.generated_tasks:GeneratedTaskSamples"}}, "unknown key"),
     ],
 )
@@ -1013,7 +1028,7 @@ def test_the_rollout_settings_of_a_task_job_are_no_sample2job_config() -> None:
         recipe.stages().build(PipelineContext("one"))
 
 
-class ConfiglessSamples(Record2Sample):
+class ConfiglessSamples(Samples):
     """A record-to-sample stage that only code builds: it has no ``from_config``."""
 
     def push(self, record: AgentRecord) -> None:
@@ -1664,6 +1679,40 @@ def test_the_pipeline_leaves_out_a_carried_reply_whose_data_is_stale(tmp_path: P
     assert not stage_of(p).goes_stale
 
 
+def test_a_training_request_carries_the_replies_of_its_round_and_leaves_out_the_stale_ones(tmp_path: Path) -> None:
+    p, _ = rounds(
+        tmp_path,
+        DesignerGenerator([designer_tasks(0, 0), designer_tasks(1, 0)], {0: {"designer-0-0": 1.0}}),
+        designer_delay=1,
+        training_mode="manual",
+    )
+    # The replies of a job depend on every task of the job, so the stage builds the data of a request at once.
+    assert not p.sample2job.builds_job_data_in_batches
+
+    def request(task_name: str) -> TrainingRequest:
+        payload = {
+            "text": "train it",
+            "session": "s-1",
+            "artifact_id": "r-1",
+            "samples": [stage_item_id("tasks", f"generated-tasks/{task_name}")],
+        }
+        return TrainingRequest.from_json(payload, request_id=f"train-{task_name}")
+
+    p.push(designer_call("designer-0-0", artifact_id="artifact-0"))
+    looked(p)
+    p.queue_requests([request("harbor-00000-000")])
+    assert train_job(p) == ["harbor-00000-000"]
+    looked(p)
+    p.queue_requests([request("harbor-00001-000")])
+    data = p.build_job_data(BATCH_SIZE, ServedArtifacts(("artifact-0",)))
+    assert p.pending_directory is None and data.request is not None
+    assert carried(data) == [("designer-0-0", 1.0)]
+    p.release_job_data(data.data_id)
+    # A rebuild judges the reply again: one artifact behind is more than max_artifact_lag 0.
+    data = p.build_job_data(BATCH_SIZE, ServedArtifacts(("artifact-0", "artifact-1")))
+    assert data.delayed == () and [sample.metadata["task"]["name"] for sample in data.samples] == ["harbor-00001-000"]
+
+
 class InlineDesignerSamples(GeneratedTaskSamples):
     """The generated-task stage that a scenario of a dispatcher builds from its config, with a scripted Designer and
     an inline round worker: round 0 writes ``harbor-00000-000`` with the reply ``designer-0-0`` (advantage 1.0), and
@@ -1674,7 +1723,7 @@ class InlineDesignerSamples(GeneratedTaskSamples):
         worker = InlineWorker()
         stage = cls(
             context,
-            GeneratedTaskSettings.parse(config, plugin_class=cls),
+            cls.settings_type.parse(config, plugin_class=cls),
             task_generator=DesignerGenerator([designer_tasks(0, 0), designer_tasks(1, 0)], {0: {"designer-0-0": 1.0}}),
             worker=worker,
         )
@@ -1848,7 +1897,7 @@ def test_a_designer_reply_store_that_fails_leaves_the_generation_for_a_later_del
     def unsaved(*args: object) -> None:
         raise OSError("the task store is read-only")
 
-    monkeypatch.setattr(stages_module, "save_designer_replies", unsaved)
+    monkeypatch.setattr(generation_module, "save_designer_replies", unsaved)
     train_job(p)
     looked(p)
     store = stage_of(p).task_store
@@ -1874,7 +1923,7 @@ def test_the_sample_to_job_stage_takes_the_delay_and_refuses_it_without_a_limit(
     context = PipelineContext("tasks")
     stage = GeneratedTaskSamples(context, GeneratedTaskSettings())
     built = GeneratedTaskJobData.from_config({}, context=context, record2sample=stage, environ={})
-    assert built.designer_delay == 0 and built.task_store is None
+    assert built.designer_delay == 0 and built.task_store is None and built.builds_job_data_in_batches
     with pytest.raises(PluginConfigError, match="whose task jobs train delayed samples"):
         GeneratedTaskJobData(context, designer_delay=1)
     with pytest.raises(PluginConfigError, match="task storage and the samples"):

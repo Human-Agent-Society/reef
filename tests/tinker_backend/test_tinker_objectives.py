@@ -8,13 +8,13 @@ from dataclasses import replace
 import pytest
 from tests.support.trajectories import policy_trajectory
 
-from recipes.tttd.objective import adaptive_entropic_advantages
+from recipes.tttd.advantages import adaptive_entropic_advantages
 from recipes.tttd.recipe import TTTDRecipe
-from recipes.tttd.tinker import TttdTinkerLoss, TttdTinkerObjective
+from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.core.plugins import PluginConfigError
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.tinker_backend.loss_families import BUILTIN_LOSS_FAMILIES, resolve_loss_family
-from reef.train.tinker_backend.losses import CrossEntropyLoss, ImportanceSamplingLoss, TinkerLoss
+from reef.train.tinker_backend.losses import CrossEntropyLoss, ImportanceSamplingLoss, TinkerAlgorithm
 from reef.train.tinker_backend.objectives import BUILTIN_OBJECTIVES, SftObjective, TinkerObjective, resolve_objective
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.schedule import StepScheduling
@@ -42,7 +42,7 @@ class TextEpochsObjective(ExampleObjective):
     supports_multiple_epochs = "yes"  # type: ignore[assignment]
 
 
-class ToyLoss(TinkerLoss):
+class ToyLoss(TinkerAlgorithm):
     loss_family = "test-toy-loss"
 
     def inputs(self, rows, base_logprobs, *, kl_coef):
@@ -107,8 +107,8 @@ def test_a_class_reference_resolves_without_a_recipe_declaration():
 @pytest.mark.parametrize(
     ("reference", "message"),
     [
-        ("plain_preparation", "must name a class that inherits TinkerObjective"),
-        ("TrainingSignal", "must name a class that inherits TinkerObjective"),
+        ("plain_preparation", "must name a class that inherits TinkerAlgorithm or TinkerObjective"),
+        ("TrainingSignal", "must name a class that inherits TinkerAlgorithm or TinkerObjective"),
         ("MissingObjective", "cannot import Tinker objective"),
         ("TinkerObjective", "names an abstract class"),
         ("NoFamilyObjective", "non-empty loss_family"),
@@ -123,8 +123,8 @@ def test_a_reference_to_no_valid_objective_is_refused(reference, message):
 @pytest.mark.parametrize(
     ("reference", "message"),
     [
-        ("plain_preparation", "must name a class that inherits TinkerLoss"),
-        ("ExampleObjective", "must name a class that inherits TinkerLoss"),
+        ("plain_preparation", "must name a class that inherits TinkerAlgorithm"),
+        ("ExampleObjective", "must name a class that inherits TinkerAlgorithm"),
         ("MissingLoss", "cannot import Tinker loss family"),
         ("NamelessLoss", "non-empty loss_family"),
     ],
@@ -139,7 +139,7 @@ def test_an_unknown_name_lists_the_names_of_the_recipe_and_the_built_ins():
         ValueError,
         match=(
             r"unknown Tinker objective 'missing': the recipe provides test-example-objective; "
-            r"the built-in ones are sft; or name a 'package\.module:Objective' class"
+            r"the built-in ones are sft; or name a 'package\.module:Algorithm' class"
         ),
     ):
         resolve_objective("missing", EXAMPLE)
@@ -160,8 +160,9 @@ def test_an_unknown_name_lists_the_names_of_the_recipe_and_the_built_ins():
 def test_a_recipe_provides_its_loss_family_with_its_objective():
     recipe = TTTDRecipe.objectives["tinker"]
     objective = resolve_objective("tttd", recipe)
-    assert isinstance(objective, TttdTinkerObjective)
-    assert isinstance(resolve_loss_family(objective.loss_family, recipe), TttdTinkerLoss)
+    # The recipe names its algorithm class, which prepares each job itself.
+    assert isinstance(objective.algorithm, TttdTinkerAlgorithm)
+    assert isinstance(resolve_loss_family(objective.loss_family, recipe), TttdTinkerAlgorithm)
 
 
 def test_a_skipped_job_keeps_the_proposed_state_without_resolving_a_loss():
@@ -210,6 +211,7 @@ def test_group_advantages_are_computed_before_optimizer_partitioning():
 
 
 def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_class():
+    # A recipe names its algorithm classes, so the recipe's import loads their modules. They load no SDK and no torch.
     subprocess.run(
         [
             sys.executable,
@@ -218,15 +220,13 @@ def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_c
                 "import sys\n"
                 "from reef.recipe.registry import recipe_class_for\n"
                 "recipe = recipe_class_for('recipes.tttd.recipe:TTTDRecipe')\n"
-                "assert not {'recipes.tttd.slime', 'recipes.tttd.tinker'} & sys.modules.keys()\n"
                 "from reef.train.tinker_backend.loss_families import resolve_loss_family\n"
                 "from reef.train.tinker_backend.objectives import resolve_objective\n"
                 "from reef.train.tinker_backend.schedule import StepScheduling\n"
                 "declared = recipe.objectives['tinker']\n"
                 "objective = resolve_objective(recipe.default_parameters()['trajectory']['objective'], declared)\n"
                 "objective.validate_scheduling(StepScheduling())\n"
-                "assert type(resolve_loss_family(objective.loss_family, declared)).__name__ == 'TttdTinkerLoss'\n"
-                "assert 'recipes.tttd.slime' not in sys.modules\n"
+                "assert type(resolve_loss_family(objective.loss_family, declared)).__name__ == 'TttdTinkerAlgorithm'\n"
                 "assert not {'torch', 'ray', 'slime', 'tinker'} & sys.modules.keys()\n"
             ),
         ],

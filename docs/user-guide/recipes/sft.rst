@@ -17,7 +17,7 @@ For demonstrations, imported responses or uploaded conversations. To learn on th
 Requirements
 ------------
 
-Slime (`Train model weights <../evolve-your-model.rst>`__) or `Tinker <../tinker.rst>`__, and one chat template, thinking mode included,
+Slime (`Train model weights <../evolve-your-model.rst>`__) or `Tinker <../production.rst#train-with-tinker>`__, and one chat template, thinking mode included,
 for serving and training.
 
 Run the example
@@ -58,7 +58,7 @@ Configuration
 - ``recipe.samples.target``: ``demonstration`` (default) or ``response``. A report references exactly one request.
 - ``recipe.samples.max_tokens``: the longest rendered segment, prompt included, that trains; 0 sets no limit.
 - ``recipe.jobs.job_samples`` (required); ``recipe.config.job_parameters``
-  (`job parameters <../../developer-guide/write-a-recipe.rst#part-3-the-objective>`__).
+  (`job parameters <../../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__).
 - Whole conversations: `upload ATIF trajectories <../../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__.
   Agent turns train unless ``is_copied_context: true``; images are refused. A trajectory with a segment over ``max_tokens``
   does not train, and SFT skips untrainable ones with a warning.

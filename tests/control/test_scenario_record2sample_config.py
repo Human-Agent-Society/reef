@@ -18,7 +18,7 @@ from reef.core import AgentRecord
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.recipe import Recipe
-from reef.samples import Record2Sample, SampleResult
+from reef.samples import SampleResult, Samples
 from reef.samples.context import PipelineContext
 from reef.samples.service import Selection
 from reef.samples.sets import RecordSet
@@ -38,7 +38,7 @@ class StateSettings(PluginSettings):
             raise ValueError("window must be non-negative")
 
 
-class WindowSamples(Record2Sample):
+class WindowSamples(Samples):
     """A stage that keeps its ``window``. It makes no sample."""
 
     def __init__(self, window: int) -> None:

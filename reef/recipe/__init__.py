@@ -25,6 +25,10 @@ weights or the harness*. This package holds everything a method binds to:
   ``reader_field`` for a field that a ``ConfigReader`` reads from the config.
 - ``config`` — recipe-config YAML loading; ``errors`` — the error family.
 
+The package also gives the base class of each class that a weight recipe names, so that one import holds the whole
+contract: ``Report`` (``report``), ``ReportSamples`` (``samples``), ``Jobs`` (``jobs``), ``Algorithm``
+(``algorithm``) and ``Evaluation`` (``evaluation``), with the ``VersionScores`` that an evaluation reads.
+
 The activation rule is part of this contract, not a separate subsystem:
 every ``Recipe`` carries ``activation``, built from the top-level
 ``activation`` section of its config, and the scenario asks it whether an
@@ -52,6 +56,9 @@ consumes recipes. Recipes depend on ``train``, ``harness``, ``artifact`` and
 ``storage`` for the types of their values; none imports this package.
 """
 
+from reef.core.activation import ActivationRule
+from reef.core.evaluation import Evaluation, VersionScores
+from reef.core.reports import Report
 from reef.recipe.base import Recipe, WeightTrainingRecipe
 from reef.recipe.composite import CompositeRecipe
 from reef.recipe.config import load_recipe_config
@@ -59,11 +66,21 @@ from reef.recipe.config_fields import config_field
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe, named_recipe_config
 from reef.recipe.registry import recipe_class_for
+from reef.samples import ReportSamples
+from reef.train.objectives import Algorithm
+from reef.train.sample2job import Jobs
 
 __all__ = [
+    "ActivationRule",
+    "Algorithm",
     "CompositeRecipe",
+    "Evaluation",
+    "Jobs",
     "Recipe",
     "RecipeConfigError",
+    "Report",
+    "ReportSamples",
+    "VersionScores",
     "WeightTrainingRecipe",
     "build_recipe",
     "config_field",

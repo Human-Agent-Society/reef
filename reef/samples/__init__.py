@@ -5,13 +5,13 @@ Reef reuses records in a pipeline of two stages::
     record ─► record2sample ─► sample ─► sample2job ─► job data
 
 This package reads records and makes samples. A sample is a ``Sample``: a ``TrajectorySample`` that trains
-directly, or a ``TaskSample`` that the algorithm rolls out. A recipe's ``Sample2Job`` (``reef.train.sample2job``) shapes
+directly, or a ``TaskSample`` that the algorithm rolls out. A recipe's ``Jobs`` (``reef.train.sample2job``) shapes
 the samples into job data, and ``reef.train.pipeline.TrainingPipeline`` drives both stages.
 
-Entry point: ``Record2Sample`` in ``base.py``.
+Entry point: ``Samples`` in ``base.py``.
 
-* Each training pipeline has one stage: the class the recipe's ``pipeline_spec()`` names, or the one the
-  deployment's ``pipeline.record2sample`` names, built with ``from_config``. The pipeline pushes every record
+* Each training pipeline has one stage: the class that the recipe names in its attribute ``samples``, or the one
+  the deployment's ``pipeline.record2sample`` names, built with ``from_config``. The pipeline pushes every record
   (``push``).
 * The stage collects the records that train together into ``RecordSet`` values and forms each one (``form``). No
   record is in two record sets. ``form`` makes the set's samples (``make_samples``) and holds them in a
@@ -21,7 +21,7 @@ Entry point: ``Record2Sample`` in ``base.py``.
 * Before sample creation, ``form`` rejects any set containing an incomplete inference
   (``reef.core.errors.inference_incomplete``): an engine abort, or a stream whose delivery did not complete. This
   includes report references. Replay applies the same check; stored response data stays unchanged.
-* Every stage decides when its stored samples go stale (``Record2Sample.is_stale``). It is the only place where
+* Every stage decides when its stored samples go stale (``Samples.is_stale``). It is the only place where
   Reef compares the artifact that produced training data with the artifacts that the scenario served. The samples
   service asks it and marks the stale samples in the store; control's automatic jobs leave them out. The default
   is on-policy; a stage whose method accepts a bounded lag, or none, overrides it.
@@ -65,7 +65,7 @@ The modules in this directory depend only on ``reef.core``, ``reef.execution.job
 and ``reef.samples.context``. Thus the trainer can use them without the generator.
 """
 
-from reef.samples.base import InferenceRecordSamples, NoSamples, Record2Sample, SampleResult, SampleStatus
+from reef.samples.base import InferenceRecordSamples, NoSamples, Record2Sample, SampleResult, Samples, SampleStatus
 from reef.samples.judging import JudgedSamples, JudgedSet, RecordJudging
 from reef.samples.reports import (
     GroupDecision,
@@ -96,6 +96,7 @@ __all__ = [
     "ReportSet",
     "SampleResult",
     "SampleStatus",
+    "Samples",
     "SingleRecordSet",
     "SingleSetUnit",
     "SkippedReport",

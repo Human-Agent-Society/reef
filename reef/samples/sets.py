@@ -19,7 +19,7 @@ class RecordSet(ABC):
     Values: ``X`` is a record set if and only if ``records(X)`` is not empty and
     ``refs(r) ⊆ records(X)`` for each record ``r`` in ``records(X)``. ``set_id``
     identifies ``X`` among the sets of its stage. No record is in two
-    record sets of one stage (``Record2Sample.form``).
+    record sets of one stage (``Samples.form``).
 
     Purpose: a record-to-sample stage forms it and makes its samples. Its one result settles all records of the set
     together.
@@ -64,7 +64,7 @@ class RecordSetUnit(ABC):
     the ready units of its stage; a ready unit replaces the one with its ID.
 
     Purpose: the stage makes it ready when the samples of its record sets
-    are ready (``Record2Sample.take_ready_units``). The pipeline stores those
+    are ready (``Samples.take_ready_units``). The pipeline stores those
     samples as one group in one transaction, which consumes ``consumed_ids(U)``,
     the IDs of the records of its record sets. Then the stage ends it (``consume``).
     """

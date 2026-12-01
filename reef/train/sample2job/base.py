@@ -7,7 +7,7 @@ In ``auto``, the next job takes the untrained samples: the first
 touch. When at least ``job_samples`` samples wait, the trainer asks the
 training pipeline (:class:`~reef.train.pipeline.TrainingPipeline`) for the
 next job's data. In ``manual``, a training request names the samples of
-its job. The pipeline gives the job's samples to a recipe's ``Sample2Job``. A
+its job. The pipeline gives the job's samples to a recipe's ``Jobs``. A
 sample is a ``Sample``.
 """
 
@@ -16,15 +16,15 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 from reef.core.config import config_option
-from reef.core.job_data import JobData, Sample, SampleKind, TaskSample
+from reef.core.job_data import JobData, Sample
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError, PluginSettings
 from reef.core.records_types import RequestType
 from reef.core.values import deep_merge
 from reef.observability import ExperimentLogger
-from reef.samples import Record2Sample
+from reef.samples import Samples
 from reef.samples.context import PipelineContext
 
 
@@ -35,14 +35,14 @@ def require_optional_positive(value: object, name: str) -> None:
 
 
 @dataclass(frozen=True)
-class Sample2JobSettings(PluginSettings):
+class JobsSettings(PluginSettings):
     """The config of a sample-to-job stage: the most samples of one automatic job, and the fewest.
 
     Values: ``buffer_size`` and ``job_samples`` are each None or a positive
     int. The constructor refuses other values.
     Purpose: a stage's ``from_config`` parses it from
     ``recipe.jobs`` and gives both fields to
-    ``Sample2Job.__init__``, where None means the default. A stage settings
+    ``Jobs.__init__``, where None means the default. A stage settings
     class that has more keys extends it.
     """
 
@@ -67,7 +67,11 @@ class Sample2JobSettings(PluginSettings):
         require_optional_positive(self.job_samples, "job_samples")
 
 
-class Sample2Job(ABC, Plugin):
+#: The older name of ``JobsSettings``.
+Sample2JobSettings = JobsSettings
+
+
+class Jobs(ABC, Plugin):
     """The sample-to-job stage: the size of each job, and the job's data and parameters from its samples.
 
     Values: ``job_samples`` is None or a positive int: the configured value,
@@ -107,6 +111,17 @@ class Sample2Job(ABC, Plugin):
     #: Whether the recipe trains the scenario's imported ``train`` tasks, as it trains uploaded trajectories. Admission refuses an import to the ``train`` split
     #: (``POST /reef/namespaces/{owner}/data/tasks``, ``task-import``) when no trainer of the scenario trains them.
     accepts_imported_tasks: bool = False
+    #: Whether ``make_job_data`` reads each sample on its own, so that the data of one job is the data of its
+    #: batches, in order: ``make_job_data(first + second).samples`` equals
+    #: ``make_job_data(first).samples + make_job_data(second).samples`` for every split of the samples, and the data
+    #: carries no delayed samples (``JobData.delayed``).
+    #: A stage that compares, groups, sorts or counts the samples of a job, or adds delayed samples to its data,
+    #: leaves this False, and the pipeline then gives it every sample of the job at once, as before.
+    #: With True, the pipeline builds a request's job data in batches and holds one batch, so its memory does not
+    #: grow with the number of samples that the request names (``TrainingPipeline.build_job_data``).
+    builds_job_data_in_batches: bool = False
+    #: The settings dataclass of the stage's config (``recipe.jobs`` of a deployment file).
+    settings_type: ClassVar[type[JobsSettings]] = JobsSettings
 
     def __init__(
         self,
@@ -121,6 +136,8 @@ class Sample2Job(ABC, Plugin):
         require_optional_positive(max_job_samples, "max_job_samples")
         self.context = context
         self.scenario = context.scenario
+        #: The stage's config, parsed by ``settings_type``; ``from_config`` sets it.
+        self.settings: JobsSettings = JobsSettings()
         stage = type(self).__name__
         #: The fewest samples one job trains; None when the stage sets no job size (a trainer that trains nothing).
         self.job_samples = job_samples
@@ -148,7 +165,7 @@ class Sample2Job(ABC, Plugin):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         """Build the stage of one scenario from its config.
@@ -158,10 +175,17 @@ class Sample2Job(ABC, Plugin):
         A setting that the stage reads is a key of ``config``, not a recipe
         field, and the stage reads no deployment file. A value that both stages
         need is a setting of the record-to-sample stage: read it from
-        ``record2sample``. A stage that needs a specific ``Record2Sample`` class
+        ``record2sample``. A stage that needs a specific ``Samples`` class
         checks it with ``isinstance`` and raises ``PluginConfigError`` otherwise.
+
+        The default parses ``config`` with ``settings_type`` and builds the stage with the job size of those
+        settings; the stage reads the parsed value as ``self.settings``. A stage whose constructor takes other
+        arguments overrides it.
         """
-        raise PluginConfigError(f"{cls.__name__} cannot be built from a deployment file: it has no from_config")
+        settings = cls.settings_type.parse(config, plugin_class=cls)
+        stage = cls(context, settings.buffer_size, settings.job_samples)
+        stage.settings = settings
+        return stage
 
     @property
     def experiment_logger(self) -> ExperimentLogger:
@@ -195,14 +219,9 @@ class Sample2Job(ABC, Plugin):
         kind that the recipe gives no parameters when no request gives any. Data with no sample has no
         parameters: a harness step trains such data, and a harness step takes none.
         """
-        kinds: set[SampleKind] = {
-            "task" if isinstance(sample, TaskSample) else "trajectory" for sample in data.samples
-        }
-        if len(kinds) > 1:
-            raise ValueError(f"job data {data.data_id!r} holds both trajectories and tasks")
-        if not kinds:
+        kind = data.sample_kind
+        if kind is None:
             return {}
-        (kind,) = kinds
         defaults = self.context.job_parameters.get(kind)
         overrides = {} if data.request is None else data.request.parameters
         if defaults is None and not overrides:
@@ -222,7 +241,11 @@ class Sample2Job(ABC, Plugin):
         return
 
 
-class NoJobData(Sample2Job):
+#: The older name of ``Jobs``.
+Sample2Job = Jobs
+
+
+class NoJobData(Jobs):
     """Make no job data: the no-update default. A pipeline with it never becomes ready."""
 
     #: A pipeline that trains nothing takes no request.
@@ -234,7 +257,7 @@ class NoJobData(Sample2Job):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         NoSettings.parse(config, plugin_class=cls)

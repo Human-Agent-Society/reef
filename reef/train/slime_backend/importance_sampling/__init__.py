@@ -28,7 +28,7 @@ from reef.train.slime_backend.algorithm import PolicyGradientWeight, SlimeAlgori
 class ImportanceSamplingAlgorithm(SlimeAlgorithm):
     """The ``importance_sampling`` family's spec: a custom loss on Reef's advantages, truncated at ``--tis-clip``."""
 
-    loss_family = "importance_sampling"
+    name = "importance_sampling"
     loss_type = "custom_loss"
     advantages = "required"
     required_objective_hooks = ("custom_loss_function_path",)

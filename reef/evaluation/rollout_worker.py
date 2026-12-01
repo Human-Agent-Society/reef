@@ -132,6 +132,8 @@ ON_STOP_CHOICES = ("requeue", "finish")
 TREE_AGENT_TIMEOUT_S = 24 * 3600.0
 #: The variable of a tree harness's ``env`` that caps the agent's wall-clock time, in seconds.
 AGENT_TIMEOUT_ENV = "REEF_AGENT_TIMEOUT_SECONDS"
+#: The variable of a tree harness's ``env`` that scales the ``[agent].timeout_sec`` of each task's ``task.toml``.
+AGENT_TIMEOUT_MULTIPLIER_ENV = "REEF_AGENT_TIMEOUT_MULTIPLIER"
 #: The directory of a trial's verifier directory where the verifier writes its own model calls and trajectories: the
 #: task's ``/logs/verifier/judge/``, which Harbor downloads with the verifier directory (RFC #1293).
 VERIFIER_JUDGE_DIR = Path("verifier") / "judge"
@@ -189,6 +191,21 @@ def agent_timeout_seconds(env: Mapping[str, str]) -> float | None:
     return seconds
 
 
+def agent_timeout_multiplier(env: Mapping[str, str]) -> float | None:
+    """Return the positive finite factor from ``AGENT_TIMEOUT_MULTIPLIER_ENV`` in ``env``, or None when unset. Raise
+    ``ValueError`` for any other value."""
+    raw = env.get(AGENT_TIMEOUT_MULTIPLIER_ENV)
+    if raw is None:
+        return None
+    try:
+        factor = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{AGENT_TIMEOUT_MULTIPLIER_ENV} must be a positive number, not {raw!r}") from exc
+    if not math.isfinite(factor) or factor <= 0:
+        raise ValueError(f"{AGENT_TIMEOUT_MULTIPLIER_ENV} must be a positive number, not {raw!r}")
+    return factor
+
+
 def task_agent_timeout_seconds(task_directory: Path) -> float | None:
     """Return the positive finite ``[agent].timeout_sec`` parsed by Harbor from ``task_directory/task.toml``, or None
     when the file or timeout is absent."""
@@ -210,7 +227,8 @@ class TreeHarness:
     Values: ``adapter`` is the name of an adapter, ``api`` the API dialect of the model calls, and ``files`` maps
     each path of the tree to its text. ``env`` maps the name of each variable that the agent's commands get to its
     value; its token limits, when it sets them, are positive integers (``token_limits``), and
-    ``REEF_AGENT_TIMEOUT_SECONDS``, when set, is a positive finite number of seconds (``agent_timeout_seconds``).
+    ``REEF_AGENT_TIMEOUT_SECONDS``, when set, is a positive finite number of seconds (``agent_timeout_seconds``), and
+    ``REEF_AGENT_TIMEOUT_MULTIPLIER``, when set, a positive finite factor (``agent_timeout_multiplier``).
     Purpose: control reads it once when it accepts an evaluation, so that each rollout runs the same tree; a worker
     runs it.
     """
@@ -231,6 +249,7 @@ class TreeHarness:
             raise TypeError("env maps non-empty variable names to text")
         token_limits(self.env)
         agent_timeout_seconds(self.env)
+        agent_timeout_multiplier(self.env)
 
     def policy_harness(self) -> PolicyHarness:
         """The harness side of the policy: the adapter, with the tree rendered with no model binding."""
@@ -240,20 +259,27 @@ class TreeHarness:
         self, directory: Path, *, bridge: bool = False, task_directory: Path | None = None
     ) -> Mapping[str, object]:
         """The Harbor agent configuration that runs the tree, with its files under ``directory``. ``bridge``
-        bridges the task container's loopback to the rollout's capture proxy (``tree_agent``). When ``env`` sets
-        ``REEF_AGENT_TIMEOUT_SECONDS``, the cap overrides an unbounded task timeout or caps ``[agent].timeout_sec``
-        in ``task_directory/task.toml``, propagating to Harbor's ``override_timeout_sec``, the command timeout and
-        cloud sandbox lifetime."""
+        bridges the task container's loopback to the rollout's capture proxy (``tree_agent``).
+
+        The agent's time limit starts from ``[agent].timeout_sec`` in ``task_directory/task.toml``. When ``env``
+        sets ``REEF_AGENT_TIMEOUT_MULTIPLIER``, the task's limit is multiplied by it; a task without a limit stays
+        without one. Then, when ``env`` sets ``REEF_AGENT_TIMEOUT_SECONDS``, that cap is the limit of a task without
+        one and caps any other. A limit that either variable sets goes to Harbor's ``override_timeout_sec``, the
+        command timeout and the cloud sandbox lifetime."""
         tree_dir = directory / "tree"
         HarnessTree(self.files).write(tree_dir)
         cap = agent_timeout_seconds(self.env)
-        if cap is None:
-            command_timeout = TREE_AGENT_TIMEOUT_S
-            override_timeout: float | None = None
-        else:
+        multiplier = agent_timeout_multiplier(self.env)
+        override_timeout: float | None = None
+        if cap is not None or multiplier is not None:
             task_timeout = None if task_directory is None else task_agent_timeout_seconds(task_directory)
-            override_timeout = cap if task_timeout is None else min(task_timeout, cap)
-            command_timeout = float(math.ceil(override_timeout))
+            if task_timeout is not None and multiplier is not None:
+                task_timeout *= multiplier
+            if cap is not None:
+                override_timeout = cap if task_timeout is None else min(task_timeout, cap)
+            elif multiplier is not None:
+                override_timeout = task_timeout
+        command_timeout = TREE_AGENT_TIMEOUT_S if override_timeout is None else float(math.ceil(override_timeout))
         config = tree_agent(
             get_adapter(self.adapter),
             api=self.api,

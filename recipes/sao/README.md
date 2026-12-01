@@ -11,9 +11,9 @@ The served model's weights. Each report gives one rollout's receipt and its scor
 {"references": ["<inference receipt>"], "score": 1.0}
 ```
 
-The `sao` objective trains a critic (value model) beside the policy. It calibrates the policy gradient with the DIS
-ratio against the log-probabilities that the serving engine recorded for the rollout. One job holds `job-samples`
-rollouts from as many prompts.
+The `sao` algorithm trains a critic (value model) beside the policy. It calibrates the policy gradient with the DIS
+ratio against the old-policy log-probabilities, which the actor computes with the weights at the start of the job.
+One job holds `job-samples` rollouts from as many prompts.
 
 ## When to use it
 
@@ -48,8 +48,8 @@ makes one job and one snapshot. The first ten steps train only the critic. The s
 - `recipe.jobs.job-samples`: the rollouts of one job. Set it to Slime's `global-batch-size`
   (the paper uses 128, the smoke example 1).
 - `recipe.samples.max-artifact-lag`: how many artifacts a rollout may lag behind the served one and
-  still train ([`SAOSettings`](stages.py); 0 by default, 18 in the example).
-- `recipe.objective`: the options of [`slime/__init__.py`](slime/__init__.py), such as `length-adaptive-lambda` and
+  still train ([`SAOSettings`](samples.py); 0 by default, 18 in the example).
+- `recipe.algorithm`: the options of [`slime/algorithm.py`](slime/algorithm.py), such as `length-adaptive-lambda` and
   `lambda-alpha`, each the Slime flag `sao-<name>`.
 - `training.options`: the objective's Slime flags: `use-critic`, `eps-clip` and `eps-clip-high` (the DIS mask),
   `critic-lr`, `critic-steps-per-actor` and `num-critic-only-steps`. The recipe refuses an `optimization` section.
@@ -69,12 +69,14 @@ The [settings reference](../../docs/reference/configuration-settings.rst) descri
 
 ```text
 sao/
-  __init__.py            exports the recipe and its stages; registers the sao objective
-  recipe.py              SAORecipe: the report contract ScoredRolloutReport, the sao objective, the stages
-  stages.py              SAOSamples (one scored rollout, one sample) and SAOJobData
+  __init__.py            exports the recipe and its stages
+  recipe.py              SAORecipe: the four classes (the report, the samples, the algorithm, the evaluation) and the jobs class
+  samples.py             samples service: SAOSamples (one scored rollout, one sample) and SAOSettings
+  jobs.py                samples, the data of a job: SAOJobData (a job holds the samples as they come)
   slime/
-    __init__.py          the Slime loss family: the DIS ratio, the critic schedule, the --sao-* flags
-    objective.py         the torch objective that Slime's workers load
+    algorithm.py         training service: SaoAlgorithm (the critic beside the actor), SaoSchedule, the --sao-* flags
+    rows.py              training service: the row that a sample becomes
+    worker.py            GPU workers: the advantages from the critic's values, and the policy loss
   examples/
     imo_answerbench/     three IMOAnswerBench problems as Harbor tasks, and the batch-128 comparison
     ceobench/            CEO-Bench through Reef, trained in the rollout

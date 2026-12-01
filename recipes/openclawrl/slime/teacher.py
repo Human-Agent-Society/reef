@@ -1,4 +1,4 @@
-"""OpenClaw-RL's Megatron teacher: exact per-candidate log-probs at S^q.
+"""GPU workers: OpenClaw-RL's Megatron teacher, exact per-candidate log-probs at S^q.
 
 Upstream's topk-select loss REQUIRES a Megatron PRM teacher — its launcher
 forces ``OPENCLAW_COMBINE_OPD_TEACHER_SOURCE=megatron`` with the comment that

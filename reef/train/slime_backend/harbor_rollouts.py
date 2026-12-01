@@ -45,6 +45,8 @@ from pathlib import Path
 from typing import Any, Generic, TypeVar
 
 from harbor.environments.docker.docker import DockerEnvironment
+from litellm.litellm_core_utils import logging_worker
+from litellm.litellm_core_utils.logging_worker import LoggingWorker
 
 from reef.core.job_data import DelayedSample, DelayedSampleLimit, TrajectorySample
 from reef.execution.sandbox.task_environment import task_images_from_environ
@@ -584,6 +586,41 @@ def use_loop_free_build_locks() -> None:
         DockerEnvironment._image_build_locks = LoopFreeLocks()
 
 
+class ThreadLoggingWorker(LoggingWorker):
+    """litellm's logging worker of the process, that queues each callback on a ``LoggingWorker`` of the calling thread.
+
+    Values: ``workers`` maps the ident of each thread that queued a callback to that thread's own ``LoggingWorker``.
+    Purpose: litellm queues the success callback of each model call on ``GLOBAL_LOGGING_WORKER``, one worker for the
+    whole process. Its queue and worker task belong to one event loop, and it moves them to the loop of each new caller.
+    A session runs rollouts on loops of their own threads at the same time (``on_own_loop``), so the loops took the
+    queue from each other: litellm logged "is bound to a different event loop", "cannot reuse already awaited
+    coroutine" and "Task was destroyed but it is pending!", and lost callbacks. A thread runs its loops one after
+    another, and litellm's worker supports that.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.workers: dict[int, LoggingWorker] = {}
+        self.guard = threading.Lock()
+
+    def ensure_initialized_and_enqueue(self, async_coroutine: Coroutine[object, None, None]) -> None:
+        thread = threading.get_ident()
+        with self.guard:
+            if thread not in self.workers:
+                self.workers[thread] = LoggingWorker()  # each LoggingWorker registers a flush at exit
+            worker = self.workers[thread]
+        worker.ensure_initialized_and_enqueue(async_coroutine)
+
+
+def use_thread_logging_workers() -> None:
+    """Give litellm a ``ThreadLoggingWorker`` as its logging worker of the process, once in the process.
+
+    litellm's completion imports ``GLOBAL_LOGGING_WORKER`` from its module at each call, so the replacement takes effect.
+    """
+    if not isinstance(logging_worker.GLOBAL_LOGGING_WORKER, ThreadLoggingWorker):
+        logging_worker.GLOBAL_LOGGING_WORKER = ThreadLoggingWorker()  # type: ignore[misc]  # replaced on purpose
+
+
 class HarborRolloutSession:
     """The Harbor rollouts of one driver of one task job, in Slime's rollout manager.
 
@@ -601,6 +638,7 @@ class HarborRolloutSession:
     ) -> None:
         settings = source.harbor
         use_loop_free_build_locks()  # each rollout runs on a loop of its own
+        use_thread_logging_workers()  # and the loops of the session's threads run at the same time
         release_console_writes()  # and logs from a thread of its own
         self.source = source
         self.top_k = top_k

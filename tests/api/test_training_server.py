@@ -399,9 +399,9 @@ def test_build_dispatcher_hands_the_pipeline_section_to_the_recipe(stub_reposito
 @pytest.mark.parametrize(
     ("recipe", "error", "message"),
     [
-        (OPENCLAWRL_RECIPE, RecipeConfigError, "must name a class that inherits Record2Sample"),
+        (OPENCLAWRL_RECIPE, RecipeConfigError, "must name a class that inherits Samples"),
         # A recipe that trains no weights reads the section too, and refuses the same mistake.
-        ("reef.recipe.base:Recipe", RecipeConfigError, "must name a class that inherits Record2Sample"),
+        ("reef.recipe.base:Recipe", RecipeConfigError, "must name a class that inherits Samples"),
         # A preset sets its pipeline section in its own file.
         ("recipe", ValueError, "pipeline and activation sections in the preset file"),
     ],
@@ -954,7 +954,7 @@ def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, c
     assert args.teacher_model_path == "/models/qwen3-32b"
     assert args.teacher_num_gpus == 2
     flags = native_arguments(config["reef"]["training_backend_options"])
-    objective = config["reef"]["objective_options"]
+    objective = config["reef"]["algorithm_options"]
     assert (objective["teacher"], objective["top-k"]) == ("separate", "1")
     assert "teacher-checkpoint" not in objective
     assert "--rollout-temperature=1.0" in flags

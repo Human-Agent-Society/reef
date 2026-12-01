@@ -15,7 +15,7 @@ from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.coordination import memory_coordination
 from reef.train.jobs import JobLoop
 from reef.train.pipeline import TrainingPipeline
-from reef.train.sample2job import Sample2Job
+from reef.train.sample2job import Jobs
 from reef.train.trainer import Trainer
 from reef.train.training_requests import (
     REQUEST_CANCELLED_ERROR,
@@ -63,7 +63,7 @@ def test_settling_finishes_the_consumed_requests_oldest_first_and_leaves_other_s
 
 
 def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_consumed() -> None:
-    class RequestJobData(Sample2Job):
+    class RequestJobData(Jobs):
         supported_training_modes = frozenset({"manual"})
         reads_requests = True
 

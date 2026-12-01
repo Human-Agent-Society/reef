@@ -13,14 +13,14 @@ The served model's weights, on tasks that the served model writes. Each round of
 is one SPADE generation: the Designer writes `count` tasks through the
 [generator](../../../docs/reference/configuration-generated-tasks.rst), and Harbor's oracle and nop agents
 check each one. The recipe trains the policy on the rollouts of the train tasks, with their verifier rewards, and the
-objective that the deployment names. Then the generator plays each task with its hint and reports each proposal's
+algorithm that the deployment names. Then the generator plays each task with its hint and reports each proposal's
 score against the Designer's call: by default its regret (the hint reward minus the plain reward) clipped to [0, 1],
 and 0 for a refused proposal; [`designer_score`](generation.py) adds the plateau term. The next generation's prompt
 lists the tasks of the last generation by regret: the frontier, the mastered and the out of reach.
 [`generator.py`](generator.py) and [`generation.py`](generation.py) give the details.
 
 With `train_designer` and `designer-delay`, a later task job on Slime also trains the Designer's replies. Their
-advantages are centered per skill ([`centered_advantages`](generation.py)), and the objective is
+advantages are centered per skill ([`centered_advantages`](generation.py)), and the algorithm is
 [`SpadeObjective`](slime/__init__.py).
 
 ## When to use it
@@ -130,7 +130,7 @@ spade/
   generation.py          the experience section of the prompt, the Designer's score and advantages, and the records
                          of one generation
   slime/
-    __init__.py          SpadeObjective: a task job's plays and the Designer replies that it carries, on Slime
+    __init__.py          training service: SpadeObjective, a task job's plays and the Designer replies that it carries
   examples/tinker/
     serve.yaml           a Tinker deployment with the generator and the generated-task recipe
   examples/slime/

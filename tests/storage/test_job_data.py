@@ -161,7 +161,8 @@ def test_a_directory_keeps_the_delayed_samples_of_a_task_job(tmp_path):
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     task = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
     data = JobData("s:data:3", (task,), delayed=(delayed_sample(1.5), delayed_sample(-0.75)))
-    write_job_data(data, tmp_path / "carried")
+    # The key that the directory streams is the key that names it.
+    assert write_job_data(data, tmp_path / "carried").key == job_data_key(data)
     read = read_job_data(tmp_path / "carried", (task.task_path,), "s:data:3")
     assert read == data
     assert [entry.advantage for entry in read.delayed] == [1.5, -0.75]

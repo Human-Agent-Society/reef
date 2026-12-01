@@ -47,12 +47,15 @@ from reef.core.training_request import request_from_parameters
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
 from reef.evaluation.harness import (
+    POLICY_CLASSES,
     ComparePolicy,
+    EvaluationPolicy,
     EvaluationTasks,
     FloorPolicy,
     HarnessTaskEvaluator,
     History,
     NoEvaluationPolicy,
+    PublicationPolicy,
     TaskCollector,
     TaskScorer,
     evaluation_selection,
@@ -287,13 +290,24 @@ class HarnessTrainingComponent(LocalJobComponent):
         self.facts.check_tree(tree)
 
     def build_policy(self, backend: HarnessBackend) -> CandidateEvaluationPlugin:
-        """The selection policy that ``evolution.evaluation.policy`` names, measuring through ``backend``."""
+        """The publication policy of the deployment, measuring through ``backend``: the class that the recipe
+        names (``HarnessSettings.policy``), else the built-in class of ``evolution.evaluation.policy``. A
+        publication policy is built as the built-in policy that it inherits, with the settings of
+        ``evolution.evaluation``. Any other ``Evaluation`` is built without arguments and runs as an
+        ``EvaluationPolicy``."""
         evaluation = self.settings.evaluation
-        if evaluation.policy == "compare":
-            return ComparePolicy(backend, statistic=evaluation.statistic, min_margin=evaluation.min_margin)
-        if evaluation.policy == "floor":
-            return FloorPolicy(backend, floor_score=evaluation.floor_score)
-        return NoEvaluationPolicy()
+        policy_class = self.settings.policy or POLICY_CLASSES[evaluation.policy]
+        if not issubclass(policy_class, PublicationPolicy):
+            return EvaluationPolicy(backend, policy_class())
+        if issubclass(policy_class, ComparePolicy):
+            return policy_class(backend, statistic=evaluation.statistic, min_margin=evaluation.min_margin)
+        if issubclass(policy_class, FloorPolicy):
+            return policy_class(backend, floor_score=evaluation.floor_score)
+        if issubclass(policy_class, NoEvaluationPolicy):
+            return policy_class()
+        raise ConfigError(
+            f"{policy_class.__name__} inherits none of ComparePolicy, FloorPolicy and NoEvaluationPolicy"
+        )
 
     def build_backend(self, scenario: str, component: str) -> HarnessBackend:
         """A new backend of ``component`` in ``scenario``: the binary installed, the history, the evaluator, the

@@ -24,14 +24,14 @@ from reef.recipe.generated_tasks.generator import (
     TaskGenerator,
     TaskValidationResult,
 )
-from reef.recipe.generated_tasks.stages import GeneratedTaskSamples, GeneratedTaskSettings
+from reef.recipe.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.context import PipelineContext
 from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStore
 from reef.train.pipeline import TrainingPipeline
-from reef.train.sample2job import Sample2JobSettings
+from reef.train.sample2job import JobsSettings
 
 DESCRIPTION = "shell tasks with hidden state under /var and /etc"
 #: The delayed samples that a task job of the tests' training component trains: up to 64, sampled as the Designer
@@ -161,22 +161,20 @@ class CommittingPipeline(TrainingPipeline):
         return consumed
 
 
-def stage_settings(config: Mapping[str, object]) -> tuple[GeneratedTaskSettings, Sample2JobSettings]:
+def stage_settings(config: Mapping[str, object]) -> tuple[GeneratedTaskSettings, JobsSettings]:
     """Split one flat config, as a test writes it, into the settings of the two stages."""
     sample_names = {field.name for field in dataclasses.fields(GeneratedTaskSettings)}
-    batch_names = {field.name for field in dataclasses.fields(Sample2JobSettings)}
+    batch_names = {field.name for field in dataclasses.fields(JobsSettings)}
     unknown = sorted(set(config) - sample_names - batch_names)
     if unknown:
         raise ValueError(f"unknown stage settings: {', '.join(unknown)}")
     return (
         GeneratedTaskSettings(**{key: value for key, value in config.items() if key in sample_names}),
-        Sample2JobSettings(**{key: value for key, value in config.items() if key in batch_names}),
+        JobsSettings(**{key: value for key, value in config.items() if key in batch_names}),
     )
 
 
-def job_data_stage(
-    settings: Sample2JobSettings, context: PipelineContext, designer_delay: int = 0
-) -> GeneratedTaskJobData:
+def job_data_stage(settings: JobsSettings, context: PipelineContext, designer_delay: int = 0) -> GeneratedTaskJobData:
     return GeneratedTaskJobData(
         context, buffer_size=settings.buffer_size, job_samples=settings.job_samples, designer_delay=designer_delay
     )
@@ -249,8 +247,10 @@ def submit_job(p: TrainingPipeline) -> list[str]:
     """Take the handed-out task job as the trainer does, commit its submission, and return its task names. The
     submission's commit counts the tasks trained."""
     data = p.build_job_data(job_size(p))
+    # A stage that builds job data in batches writes the rows and keeps none, so read back what the job trains.
+    samples = data.samples if p.pending_directory is None else p.pending_directory.read().samples
     p.acknowledge(data.data_id)
-    return [item.metadata["task"]["name"] for item in data.samples]
+    return [item.metadata["task"]["name"] for item in samples]
 
 
 def train_job(

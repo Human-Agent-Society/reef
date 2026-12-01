@@ -23,13 +23,14 @@ from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.job_data import SAMPLE_KINDS, DelayedSampleLimit, SampleKind
 from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 from reef.core.training_request import TrainingRequest
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
 from reef.samples.context import PipelineContext
 from reef.samples.service import ProducedSamples, Selection
 from reef.samples.staleness import ServedArtifacts
+from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import used_record, used_records
@@ -153,7 +154,7 @@ class Trainer:
         job_loop: JobLoop | None = None,
         root: ScenarioRoot | None = None,
         algorithm_state: Mapping[str, Any] | None = None,
-        report_type: type[ReportBase] | None = None,
+        report_type: type[Report] | None = None,
         experiment_logger: ExperimentLogger | None = None,
         training_mode: str = "auto",
         task_storage: TaskStorage | None = None,
@@ -363,7 +364,7 @@ class Trainer:
         """
         return self._pipeline.accepts_imported_tasks
 
-    def admit_reports_of(self, report_type: type[ReportBase] | None) -> None:
+    def admit_reports_of(self, report_type: type[Report] | None) -> None:
         """Name the contract the scenario's ingress admits, when several trainers share one scenario."""
         with self._lock:
             self._pipeline.admit_reports_of(report_type)
@@ -440,6 +441,15 @@ class Trainer:
     def pending_job_data(self) -> JobData | None:
         with self._lock:
             return None if self.pending_commit is None else self.pending_commit.data
+
+    @property
+    def pending_job_directory(self) -> JobDataRef | None:
+        """The job data directory that the pipeline wrote for the reserved data, or None when that data holds its
+        own samples. The job loop submits the job with it and writes no directory again."""
+        data = self.pending_job_data
+        if data is None or data.written_samples is None:
+            return None
+        return self._pipeline.pending_directory
 
     def job_data_ready(self) -> bool:
         """Whether reserved or buildable job data is waiting; a pending job commit holds no job data."""
@@ -723,6 +733,7 @@ class Trainer:
                             start=start,
                             train_from=None if start is None or data.request is None else data.request.train_from,
                             train_from_artifact_id=train_from_artifact_id,
+                            directory=self.pending_job_directory,
                         )
                         .result
                     )

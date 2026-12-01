@@ -19,6 +19,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from tests.support.distill_cpu import ROWS as _ROWS
+from tests.support.distill_cpu import FakeActor
+from tests.support.distill_cpu import student_and_teacher_rows as _rows
 from tests.support.reference_algorithms import distill
 
 from reef.train.slime_backend.distill import DistillAlgorithmSettings
@@ -40,15 +43,7 @@ from reef.train.slime_backend.distill.teacher import (
 )
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, global_log_sum_exp, native_topk_ids
 
-_ROWS, _VOCAB = 5, 11
 _DIVERGENCES = ("forward", "reverse", "jsd")
-
-
-def _rows(seed: int, vocab: int = _VOCAB, scale: float = 2.0) -> tuple[torch.Tensor, torch.Tensor]:
-    generator = torch.Generator().manual_seed(seed)
-    student = torch.randn(_ROWS, vocab, generator=generator, dtype=torch.float64) * scale
-    teacher = torch.log_softmax(torch.randn(_ROWS, vocab, generator=generator, dtype=torch.float64) * scale, dim=-1)
-    return student, teacher
 
 
 def _reference_gradient(student: torch.Tensor, teacher: torch.Tensor, divergence: str) -> torch.Tensor:
@@ -323,48 +318,6 @@ def test_sharded_divergences_match_the_dense_computation_across_vocab_shards(div
 
 
 # --- the teacher's weights -----------------------------------------------------------
-
-
-class FakeBackuper:
-    def __init__(self, model: dict[str, torch.Tensor]) -> None:
-        self._model = model
-        self._backups: dict[str, dict[str, torch.Tensor]] = {}
-
-    @property
-    def backup_tags(self) -> set[str]:
-        return set(self._backups)
-
-    def backup(self, tag: str) -> None:
-        self._backups[tag] = {name: tensor.detach().clone() for name, tensor in self._model.items()}
-
-    def get(self, tag: str) -> dict[str, torch.Tensor]:
-        return self._backups[tag]
-
-    def restore(self, tag: str) -> None:
-        for name, tensor in self._backups[tag].items():
-            self._model[name].copy_(tensor)
-
-
-class FakeActor:
-    def __init__(self) -> None:
-        self.model = {"w": torch.full((3,), 1.0, dtype=torch.bfloat16), "steps": torch.tensor([0])}
-        self.weights_backuper = FakeBackuper(self.model)
-        self.active = ACTOR_TAG
-        self.loaded: list[tuple[str, str]] = []
-
-    def _switch_model(self, tag: str) -> None:
-        self.weights_backuper.restore(tag)
-        self.active = tag
-
-    def load_other_checkpoint(self, tag: str, path: str) -> None:
-        self.loaded.append((tag, path))
-        self.model["w"].fill_(7.0)
-        self.weights_backuper.backup(tag)
-        self.active = tag
-
-    def train_step(self, delta: float) -> None:
-        self.model["w"].add_(delta)
-        self.model["steps"].add_(1)
 
 
 @pytest.mark.unit

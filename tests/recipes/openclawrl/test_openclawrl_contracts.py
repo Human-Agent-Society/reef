@@ -12,7 +12,7 @@ import pytest
 from tests.support.chat_templates import CharTemplate
 from tests.support.trajectories import policy_trajectory, recorded_trajectory
 
-from recipes.openclawrl.judging import OpenClawRLJudgingSettings
+from recipes.openclawrl.jobs import OpenClawRLJobData, OpenClawRLJobSettings
 from recipes.openclawrl.prm import (
     append_hint_to_messages,
     build_hint_judge_messages,
@@ -20,7 +20,7 @@ from recipes.openclawrl.prm import (
     parse_hint_judgment,
 )
 from recipes.openclawrl.recipe import OpenClawRLRecipe
-from recipes.openclawrl.stages import OpenClawRLJobData, OpenClawRLJobSettings, OpenClawRLSamples
+from recipes.openclawrl.samples import OpenClawRLJudgingSettings, OpenClawRLSamples
 from recipes.openclawrl.turns import TurnJob
 from reef.core.chat_rendering import rendered_job_data
 from reef.core.trajectories import source_record_id
@@ -68,7 +68,7 @@ def topk_objective(monkeypatch):
     loss_module.get_responses = get_responses
     monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.loss", loss_module)
 
-    module_name = "recipes.openclawrl.slime.objective"
+    module_name = "recipes.openclawrl.slime.worker"
     previous = sys.modules.pop(module_name, None)
     try:
         yield importlib.import_module(module_name)
@@ -196,7 +196,7 @@ def test_topk_preserves_external_advantages_through_slime_hook(topk_objective) -
     args = SimpleNamespace(loss_family="openclawrl", loss_family_ref=OPENCLAWRL.loss_families["openclawrl"])
     resolve_objective_paths(args)
 
-    assert args.custom_advantage_function_path.endswith("openclawrl.slime.objective.openclawrl_advantages")
+    assert args.custom_advantage_function_path.endswith("openclawrl.slime.worker.openclawrl_advantages")
     advantages = [object()]
     rollout_data = {"advantages": advantages}
     topk_objective.openclawrl_advantages(args, rollout_data)
@@ -278,7 +278,6 @@ class TestOpenclawrlWireRow:
         assert rows[1][5] == [{"hint": "", "teacher_tokens": [10, 11, 12, 13, 14]}]
 
     def test_a_row_of_another_shape_is_refused(self):
-        from recipes.openclawrl.slime import build_openclawrl_rollout_data
         from reef.train.slime_backend.loss_families import resolve_loss_family
 
         spec = resolve_loss_family("openclawrl", OPENCLAWRL)
@@ -291,10 +290,9 @@ class TestOpenclawrlWireRow:
             "external_step_sizes": [1],
         }
         with pytest.raises(ValueError, match=r"teacher_cands\]"):
-            build_openclawrl_rollout_data(payload, payload["samples"], spec)
+            spec.build_rollout_data(payload, payload["samples"])
 
     def test_the_payload_builder_ships_candidate_sequences(self):
-        from recipes.openclawrl.slime import build_openclawrl_rollout_data
         from reef.train.slime_backend.loss_families import resolve_loss_family
 
         spec = resolve_loss_family("openclawrl", OPENCLAWRL)
@@ -309,7 +307,7 @@ class TestOpenclawrlWireRow:
             }
 
         good = payload([{"hint": "h", "teacher_tokens": [9, 9, 3, 4, 5]}])
-        data = build_openclawrl_rollout_data(good, good["samples"], spec)
+        data = spec.build_rollout_data(good, good["samples"])
         # The wire carries only the sequences; the actor computes the student's top-K and the Megatron teacher
         # pass computes the prm_teacher_*_cand tensors trainer-side.
         assert data["teacher_tokens_cand"] == [[[9, 9, 3, 4, 5]]]
@@ -318,11 +316,11 @@ class TestOpenclawrlWireRow:
 
         empty = payload([])
         with pytest.raises(ValueError, match="no teacher candidate"):
-            build_openclawrl_rollout_data(empty, empty["samples"], spec)
+            spec.build_rollout_data(empty, empty["samples"])
 
         short = payload([{"hint": "h", "teacher_tokens": [3, 4, 5]}])
         with pytest.raises(ValueError, match="longer than its 3-token response"):
-            build_openclawrl_rollout_data(short, short["samples"], spec)
+            spec.build_rollout_data(short, short["samples"])
 
 
 @pytest.mark.parametrize("step_spans", [None, [[0, 2]], [[0, 1], [1, 2]]])

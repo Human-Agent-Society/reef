@@ -55,7 +55,8 @@ Use these training and recipe options:
            concurrency: 8
 
 - Set ``rollout-num-gpus`` for separate GPUs or ``colocate`` to share training GPUs. LoRA actors cannot use rollout engines.
-- Use the ``slime`` loss family for the deployment and objective. It accepts task and dataset jobs.
+- Use the built-in algorithm ``slime_dataset`` for the deployment's jobs. It accepts task and dataset jobs.
+- A task job's algorithm can set ``advantage_rule``, a ``GroupAdvantageRule`` that centers the rewards of each task; ``None``, the default, keeps Slime's own reward step. With a rule, ``carries_samples = True`` also trains the job data's delayed samples (``JobData.delayed``) in the job's first optimizer step, as SPADE's algorithm does (`slime/__init__.py <../../recipes/beta/spade/slime/__init__.py>`__).
 - Each job runs ``ceil(tasks / rollout-batch-size)`` rollout iterations. The last batch repeats tasks to fill it. ``save_interval`` counts iterations.
 - Engines accept system, user and assistant text only. Slime controls temperature, top-p, top-k and maximum response length.
 - If an iteration has no trainable group, the job fails with its first rollout error. Score centering records the top ``score-centering-top-k`` log probabilities per sampled token.

@@ -201,7 +201,7 @@ leave-one-out entropic advantages degenerate with one rewarded and one
 unrewarded rollout, so a step that should mean something needs several per group.
 
 `serve-tinker.yaml` runs the same method with Tinker training and sampling
-the model remotely (see the [Tinker guide](../../../../docs/user-guide/tinker.rst)):
+the model remotely (see the [Tinker guide](../../../../docs/user-guide/production.rst#train-with-tinker)):
 no GPU, Ray, or model download on this machine, the paper's LoRA, Adam, KL and
 sampling settings, and the reduced 2 x 2 grid for one step. Point the harness at
 it with `TTTD_STACK=serve-tinker.yaml`, export `TINKER_API_KEY` and
@@ -271,7 +271,7 @@ adapter revision; the harness never selects one and the
 backend never injects a fallback.
 
 New Slime configs should use the
-`recipes.tttd.slime.objective.*` custom-function paths.
+`recipes.tttd.slime.worker.*` custom-function paths.
 The former `reef_adapters.tttd.*` paths
 were removed; existing deployment configs must migrate to the backend-owned
 module path.

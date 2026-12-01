@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+import tracemalloc
 from functools import partial
 from pathlib import Path
 
@@ -28,7 +30,7 @@ from reef.storage.scenario.record_items import ItemRecordStore
 from reef.train.component import JobStatus, SavedCheckpoint, ScenarioRoot, TrainingComponent, TrainingJob
 from reef.train.jobs import JobLoop, JobLoopState, RunningJob
 from reef.train.pipeline import TrainingPipeline
-from reef.train.sample2job import Sample2Job
+from reef.train.sample2job import Jobs
 from reef.train.trainer import Trainer
 from reef.train.types import JobData
 
@@ -142,6 +144,32 @@ def test_a_ready_batch_is_one_submitted_job_whose_commit_consumes_it(component):
     # The next job of the same trainer is another job, even with the same data from the same start.
     later = loop.submit(JobLoopState("fake:base", finished_jobs=1, last_job=FINISHED), batch(), PARAMETERS)
     assert later.result.training_job_id != job.job_id
+
+
+@pytest.mark.unit
+def test_naming_a_job_hashes_the_key_of_its_rows_and_holds_no_row(component):
+    """A request can name tens of thousands of trajectories, whose content is gigabytes, and the control process
+    names the job. So the identity hashes the rows' key, and no string of the rows is ever built."""
+    loop = loop_with(component)
+    rows = tuple(
+        policy_trajectory(f"s-{index}", tuple(range(4000)), (1,) * 3999, (-0.1,) * 3999, 1.0, artifact_id="v1")
+        for index in range(8)
+    )
+    data = JobData("math:request:r1", rows)
+    row_bytes = max(len(json.dumps(entry, separators=(",", ":"))) for entry in data.to_dict()["samples"])
+
+    tracemalloc.start()
+    try:
+        job_id = loop.job_id(JobLoopState("fake:base"), "fake:base", data, PARAMETERS)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    # A string of all eight rows would take their bytes twice over, as the str and as its UTF-8.
+    assert peak < 3 * row_bytes
+    # The key stands for the rows: equal rows keep one ID, and dropping one gives another.
+    assert loop.job_id(JobLoopState("fake:base"), "fake:base", JobData("other", rows), PARAMETERS) == job_id
+    assert loop.job_id(JobLoopState("fake:base"), "fake:base", JobData("r", rows[:7]), PARAMETERS) != job_id
 
 
 @pytest.mark.unit
@@ -546,7 +574,7 @@ def test_the_pipeline_learns_a_jobs_outcome_exactly_when_the_commit_of_its_end_s
     assert stages[-1].outcomes == ended.outcomes
 
 
-class TrajectoryAndTaskJobData(Sample2Job):
+class TrajectoryAndTaskJobData(Jobs):
     """Takes uploaded trajectories and imported train tasks, as the SFT stage does."""
 
     accepts_trajectories = True

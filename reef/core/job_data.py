@@ -228,7 +228,7 @@ class DelayedSample:
 
     def to_dict(self) -> dict[str, Any]:
         """The value as JSON values, an entry of ``JobData.to_dict``; ``from_dict`` reads it back to an equal value."""
-        return {"trajectory": trajectory_entry(self.trajectory), "advantage": self.advantage}
+        return {"trajectory": sample_to_dict(self.trajectory), "advantage": self.advantage}
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> DelayedSample:
@@ -291,6 +291,57 @@ def check_record_ids(record_ids: tuple[str, ...]) -> None:
 
 
 @dataclass(frozen=True)
+class WrittenSamples:
+    """The samples of one job that its ``JobData`` does not hold, because they are already in its data directory.
+
+    Values: ``kind`` is the one kind of every sample, or None when the job has no sample. ``count`` is their
+    number, a non-negative int, and it is 0 exactly when ``kind`` is None.
+
+    Purpose: the training pipeline sets ``JobData.written_samples`` when it writes a job's samples in batches, so
+    that it holds one batch and not the job (``reef.train.pipeline``). ``Jobs.job_parameters`` reads the kind
+    from it, since it cannot read the samples.
+    """
+
+    kind: SampleKind | None
+    count: int
+
+    def __post_init__(self) -> None:
+        if self.kind is not None and self.kind not in SAMPLE_KINDS:
+            raise ValueError(f"WrittenSamples.kind must be one of {SAMPLE_KINDS} or None")
+        if isinstance(self.count, bool) or not isinstance(self.count, int) or self.count < 0:
+            raise ValueError("WrittenSamples.count must be a non-negative int")
+        if (self.count == 0) != (self.kind is None):
+            raise ValueError("WrittenSamples.count is 0 exactly when its kind is None")
+
+    def to_dict(self) -> dict[str, Any]:
+        """``{kind, count}``: the value as JSON values, which ``JobData.to_dict`` holds under ``written_samples``."""
+        return {"kind": self.kind, "count": self.count}
+
+
+def sample_to_dict(sample: Sample) -> dict[str, Any]:
+    """One sample as the JSON values that ``JobData.to_dict`` holds for it under ``samples``.
+
+    The result holds the sample's own values, and the trajectory of a ``TrajectorySample`` by reference, so it
+    copies no step. A caller that writes one sample at a time reads it with this and holds no other sample
+    (``reef.storage.data.job_data``).
+    """
+    if isinstance(sample, TrajectorySample):
+        return {
+            "kind": "trajectory",
+            "trajectory": dict(sample.trajectory),
+            "group_id": sample.group_id,
+            "source_agent_record_ids": list(sample.source_agent_record_ids),
+        }
+    return {
+        "kind": "task",
+        "task_path": str(sample.task_path),
+        "source_agent_record_ids": list(sample.source_agent_record_ids),
+        "metadata": dict(sample.metadata),
+        "files": None if sample.files is None else dataclasses.asdict(sample.files),
+    }
+
+
+@dataclass(frozen=True)
 class JobData:
     """The data of one training job: an ID, the samples in order, and the training request, if any.
 
@@ -302,13 +353,17 @@ class JobData:
     that runs a request with no held samples. ``request`` is the training request that
     the data carries, or None. ``delayed`` is a tuple of ``DelayedSample`` values
     that train beside the job's task rollouts; it is empty unless ``samples`` is
-    a non-empty tuple of tasks only. The constructor refuses other sample types.
-    Purpose: ``Sample2Job.make_job_data`` makes it, and the training component
+    a non-empty tuple of tasks only, so data that names written samples has none.
+    The constructor refuses other sample types.
+    ``written_samples`` is None for data that holds its samples. Otherwise the samples are in the job's data
+    directory already, ``samples`` is empty, and it describes them (``WrittenSamples``): only the training
+    pipeline writes a job's samples in batches, and only for a stage that builds job data in batches.
+    Purpose: ``Jobs.make_job_data`` makes it, and the training component
     (``TrainingJob.data``) or the harness backend reads it. The consuming
     algorithm decides which sample kinds it supports, and whether it trains
     delayed samples, and refuses the others explicitly.
 
-    One job's data holds samples of one kind: ``Sample2Job.job_parameters`` and the job data directory refuse data
+    One job's data holds samples of one kind: ``Jobs.job_parameters`` and the job data directory refuse data
     with both trajectories and tasks. The component reads the samples from that directory
     (``reef.storage.data.job_data``), so they must hold only JSON values (``to_dict``). The directory keeps
     ``delayed`` in its ``delayed.jsonl`` file.
@@ -318,6 +373,7 @@ class JobData:
     samples: tuple[Sample, ...] = ()
     request: TrainingRequest | None = field(default=None, kw_only=True)
     delayed: tuple[DelayedSample, ...] = field(default=(), kw_only=True)
+    written_samples: WrittenSamples | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.data_id, str) or not self.data_id:
@@ -329,10 +385,32 @@ class JobData:
         for index, sample in enumerate(self.samples):
             if not isinstance(sample, (TrajectorySample, TaskSample)):
                 raise TypeError(f"JobData.samples[{index}] must be a TrajectorySample or TaskSample")
+        if self.written_samples is not None:
+            if not isinstance(self.written_samples, WrittenSamples):
+                raise TypeError("JobData.written_samples must be a WrittenSamples or None")
+            if self.samples:
+                raise ValueError("JobData holds its samples or names the written ones, not both")
         if not isinstance(self.delayed, tuple) or not all(isinstance(item, DelayedSample) for item in self.delayed):
             raise TypeError("JobData.delayed must be a tuple of DelayedSample values")
         if self.delayed and (not self.samples or not all(isinstance(sample, TaskSample) for sample in self.samples)):
             raise ValueError("JobData.delayed rides only with task samples")
+
+    @property
+    def sample_count(self) -> int:
+        """The number of samples of the job, whether the data holds them or names the written ones."""
+        return self.written_samples.count if self.written_samples is not None else len(self.samples)
+
+    @property
+    def sample_kind(self) -> SampleKind | None:
+        """The one kind of the job's samples, or None when it has none; ``ValueError`` for data that holds both."""
+        if self.written_samples is not None:
+            return self.written_samples.kind
+        kinds: set[SampleKind] = {
+            "task" if isinstance(sample, TaskSample) else "trajectory" for sample in self.samples
+        }
+        if len(kinds) > 1:
+            raise ValueError(f"job data {self.data_id!r} holds both trajectories and tasks")
+        return next(iter(kinds), None)
 
     def to_dict(self) -> dict[str, Any]:
         """The value as JSON values; ``from_dict`` reads them back to an equal value.
@@ -342,25 +420,23 @@ class JobData:
         None, lists, and objects with string keys). The result holds the same
         values, so it is JSON exactly when the precondition holds.
         """
-        samples: list[dict[str, Any]] = []
-        for sample in self.samples:
-            if isinstance(sample, TrajectorySample):
-                samples.append(trajectory_entry(sample))
-            else:
-                samples.append(
-                    {
-                        "kind": "task",
-                        "task_path": str(sample.task_path),
-                        "source_agent_record_ids": list(sample.source_agent_record_ids),
-                        "metadata": dict(sample.metadata),
-                        "files": None if sample.files is None else dataclasses.asdict(sample.files),
-                    }
-                )
-        request = None if self.request is None else {"id": self.request.id, **self.request.to_json()}
-        value: dict[str, Any] = {"data_id": self.data_id, "samples": samples, "request": request}
+        samples = [sample_to_dict(sample) for sample in self.samples]
+        value: dict[str, Any] = {"data_id": self.data_id, "samples": samples, "request": self.request_to_dict()}
+        if self.written_samples is not None:
+            value["written_samples"] = self.written_samples.to_dict()
         if self.delayed:
             value["delayed"] = [item.to_dict() for item in self.delayed]
         return value
+
+    def request_to_dict(self) -> dict[str, Any] | None:
+        """The training request as JSON values, as ``to_dict`` holds it under ``request``; None without a request.
+
+        A caller that names the data without its samples, such as the identity of a training job
+        (``reef.train.jobs.JobLoop.job_id``), reads the request with it and holds no sample.
+        """
+        if self.request is None:
+            return None
+        return {"id": self.request.id, **self.request.to_json()}
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> JobData:
@@ -393,23 +469,20 @@ class JobData:
                 else TrainingRequest.from_json(request_value, request_id=request_value["id"])
             )
             delayed = tuple(DelayedSample.from_dict(entry) for entry in value.get("delayed", ()))
-            return cls(value["data_id"], tuple(samples), request=request, delayed=delayed)
+            written = value.get("written_samples")
+            return cls(
+                value["data_id"],
+                tuple(samples),
+                request=request,
+                delayed=delayed,
+                written_samples=None if written is None else WrittenSamples(written["kind"], written["count"]),
+            )
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f"malformed job data: {exc!r}") from exc
 
 
-def trajectory_entry(sample: TrajectorySample) -> dict[str, Any]:
-    """The JSON entry of one trajectory sample in ``JobData.to_dict``, which ``trajectory_of`` reads back."""
-    return {
-        "kind": "trajectory",
-        "trajectory": dict(sample.trajectory),
-        "group_id": sample.group_id,
-        "source_agent_record_ids": list(sample.source_agent_record_ids),
-    }
-
-
 def trajectory_of(entry: Mapping[str, Any]) -> TrajectorySample:
-    """The trajectory sample of an entry that ``trajectory_entry`` wrote."""
+    """The trajectory sample of an entry that ``sample_to_dict`` wrote."""
     return TrajectorySample(entry["trajectory"], entry["group_id"], tuple(entry["source_agent_record_ids"]))
 
 
@@ -455,7 +528,7 @@ class JobOutcome:
     encodes as JSON and that Reef records without reading, such as a task job's ``rollout_rewards``;
     ``error`` is a non-empty string exactly when ``event`` is ``failed``. Purpose: the weight trainer's job
     loop makes it when it commits a job's end and keeps the last one in its state; the samples service gives it to the
-    record-to-sample stage (``Record2Sample.job_ended``).
+    record-to-sample stage (``Samples.job_ended``).
     """
 
     job_id: str

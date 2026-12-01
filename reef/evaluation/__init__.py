@@ -1,5 +1,9 @@
 """Candidate evaluation and the activation rules: contracts, built-ins, and plugin loading.
 
+``Evaluation`` is the base class of a recipe's ``evaluation``: ``accepts(scores)`` decides whether Reef accepts a
+version that training made, from the scores of the version (``VersionScores``). The activation rules and the
+publication policies below are the subclasses that Reef has.
+
 The harness training component builds a publication policy from ``evolution.evaluation``, a
 :class:`CandidateEvaluationPlugin`. :class:`reef.train.Trainer` runs it between
 prepare and settle to decide which candidate tree the search keeps. The activation rule decides whether an
@@ -23,9 +27,11 @@ from reef.core.evaluation import (
     CandidateEvaluationPlugin,
     CandidateEvaluator,
     CandidateSelector,
+    Evaluation,
     EvaluationResult,
     SelectionDecision,
     UpdateCandidate,
+    VersionScores,
 )
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
 
@@ -36,9 +42,11 @@ __all__ = [
     "CandidateEvaluator",
     "CandidateSelector",
     "EvaluatedActivation",
+    "Evaluation",
     "EvaluationResult",
     "MadeArtifact",
     "NeverActivate",
     "SelectionDecision",
     "UpdateCandidate",
+    "VersionScores",
 ]

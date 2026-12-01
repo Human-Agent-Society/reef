@@ -28,7 +28,7 @@ from reef.control.workers.scenario_deletes import DELETES_QUEUE, request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core import ScenarioNotFoundError
 from reef.core.errors import ScenarioDeletedError
-from reef.core.reports import ReportBase, ScoredRolloutReport
+from reef.core.reports import Report, ScoredRolloutReport
 from reef.recipe import Recipe
 from reef.samples.service import SAMPLES_QUEUE
 from reef.storage.coordination.work_queue import NewWork
@@ -111,7 +111,7 @@ def test_scenario_contract_returns_processor_and_request_types(tmp_path) -> None
 def test_scenario_contract_route_serves_the_report_types_schema(tmp_path) -> None:
     class Scored(Recipe):
         @property
-        def report_type(self) -> type[ReportBase]:
+        def report_type(self) -> type[Report]:
             return ScoredRolloutReport
 
     dispatcher = Dispatcher(

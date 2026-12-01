@@ -7,7 +7,7 @@ See the `inference settings <configuration-settings.rst#inference>`__ for defaul
 
 Use ``inference.remote`` to serve from another GPU host. Each component serves one full-weight checkpoint.
 Use ``inference.remote.slot-urls`` for extra slots. Slots do not accept adapters or training rollout engines.
-Follow the `remote GPU setup <../user-guide/tinker.rst>`__.
+Follow the `remote GPU setup <../user-guide/production.rst#train-with-tinker>`__.
 
 Native backend options
 ----------------------

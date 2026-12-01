@@ -31,7 +31,8 @@ from tests.support.stored_checkpoints import store_checkpoints
 from tests.support.trajectories import policy_trajectory
 
 from recipes.sao import SAORecipe
-from recipes.sao.stages import SAOJobData, SAOSamples, SAOSettings
+from recipes.sao.jobs import SAOJobData
+from recipes.sao.samples import SAOSamples
 from reef.artifact import CachedRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.artifact.artifact import SnapshotRef
 from reef.control.dispatcher import Dispatcher
@@ -67,7 +68,7 @@ EXAMPLES = Path(__file__).resolve().parents[3] / "recipes" / "sao" / "examples"
 def sao_processor(context: PipelineContext, job_samples: int | None = None) -> TrainingPipeline:
     return TrainingPipeline(
         context,
-        record2sample=SAOSamples(context, SAOSettings()),
+        record2sample=SAOSamples.from_config({}, context=context, environ={}),
         sample2job=SAOJobData(context, None, job_samples),
     )
 
@@ -202,7 +203,7 @@ def test_sao_recipe_refuses_a_bad_stage_config_when_the_pipeline_builds(
 def test_sao_recipe_rejects_backend_objective_config() -> None:
     from reef.recipe.errors import RecipeConfigError
 
-    with pytest.raises(RecipeConfigError, match=r"recipe\.objective"):
+    with pytest.raises(RecipeConfigError, match=r"recipe\.algorithm"):
         load_recipe(SAORecipe, {"optimization": {"eps_low": 0.8}}, {})
 
 

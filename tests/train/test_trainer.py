@@ -27,7 +27,6 @@ from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, threshold_pipeline
 
 from recipes.sao import SAOJobData, SAOSamples
-from recipes.sao.stages import SAOSettings
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTTDSettings
 from reef.artifact import InMemoryRepositoryBackend, SnapshotRef
 from reef.artifact.components import ComponentSpec, ScenarioComponents
@@ -63,7 +62,9 @@ NUM_GPUS = 0
 def sao_pipeline(context: PipelineContext, *, accept_multi_turn: bool = False) -> TrainingPipeline:
     return TrainingPipeline(
         context,
-        record2sample=SAOSamples(context, SAOSettings(accept_multi_turn_policy_samples=accept_multi_turn)),
+        record2sample=SAOSamples.from_config(
+            {"accept_multi_turn_policy_samples": accept_multi_turn}, context=context, environ={}
+        ),
         sample2job=SAOJobData(context, None, None),
     )
 
@@ -283,7 +284,7 @@ def test_cookbook_processors_wait_for_references_before_rejecting_a_report_of_se
         context = PipelineContext("math")
         processor = TrainingPipeline(
             context,
-            record2sample=SAOSamples(context, SAOSettings()),
+            record2sample=SAOSamples.from_config({}, context=context, environ={}),
             sample2job=SAOJobData(context, None, None),
         )
     processor.push(served_call("i1", 1))

@@ -1,7 +1,7 @@
 Services
 ========
 
-A Reef deployment runs seven services. ``reef serve`` runs all of them in one process, and ``reef serve --service NAME`` runs one (`Run the services in separate processes <../user-guide/split-services.rst>`__). The services never call each other. They share one store, and a service asks another for work by adding an item to a work queue in that store. The other service runs the item and stores a result.
+A Reef deployment runs seven services. ``reef serve`` runs all of them in one process, and ``reef serve --service NAME`` runs one (`Split the services <../user-guide/production.rst#split-the-services>`__). The services never call each other. They share one store, and a service asks another for work by adding an item to a work queue in that store. The other service runs the item and stores a result.
 
 ``reef serve`` also starts processes that are not services: a local inference engine, the processes of a training backend, and the generator of a ``generator`` section. They have no contract here.
 
@@ -62,7 +62,7 @@ Owns the scenarios: it accepts records and reports, runs the trainers that turn 
   - artifact repository: commits and activation
   - coordination store: served models, the control lease and the work queues
 
-- **What a recipe adds:** The report type (``Recipe.report_type``), the sample-to-job stage (``Sample2Job``) and the activation rule that decides whether a new version serves.
+- **What a recipe adds:** The report type (``Recipe.report``) and the class that makes the data of a job (``Recipe.jobs``). The deployment's activation rule decides whether a new version serves.
 - **Control lease:** Needs the control lease. Standbys wait for it; an instance that loses it stops.
 - **Scaling:** One active instance and any number of standbys. A standby takes over within 10 seconds after a normal stop, and after a crash when the 30-second control lease runs out.
 
@@ -97,7 +97,7 @@ Reads new records and turns them into training samples with the recipe's record-
   - scenario storage: reads records
   - data store: writes samples
 
-- **What a recipe adds:** The record-to-sample stage (``Record2Sample``), and the task generator of a generated-task recipe.
+- **What a recipe adds:** The class that makes the samples (``Recipe.samples``), and the task generator of a generated-task recipe.
 - **Control lease:** No control lease.
 - **Scaling:** Any number of replicas. Each trainer of a scenario has one selection at a time.
 
@@ -115,7 +115,7 @@ Runs training jobs and the checks before them on the training backend, and saves
   - task files: the tasks of task jobs
   - artifact repository: reads the start snapshot and writes checkpoint files
 
-- **What a recipe adds:** The job parameters (``WeightTrainingRecipe.default_parameters``) and the objectives and loss families that the recipe provides (``WeightTrainingRecipe.objectives``), or, for harness evolution, the method (``Method``), the task scorer and the task collector.
+- **What a recipe adds:** The algorithm that trains each job (``WeightTrainingRecipe.algorithm``), or, for harness evolution, the method (``HarnessEvolutionRecipe.algorithm``), the publication policy (``HarnessEvolutionRecipe.evaluation``), the task scorer and the task collector.
 - **Control lease:** No control lease.
 - **Scaling:** ``training.max-jobs`` jobs at once for each training component in each process. When a worker stops, the next one continues the job from its checkpoints.
 

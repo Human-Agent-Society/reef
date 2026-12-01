@@ -34,7 +34,7 @@ def test_a_deployment_whose_task_objective_is_spade_starts_on_the_slime_family()
         "train_timeout_s": 600.0,
         "model_path": "/models/m",
         "training_backend_options": {},
-        "objective_options": {},
+        "algorithm_options": {},
         "teacher_model_path": None,
         "teacher_timeout": 60.0,
     }

@@ -34,6 +34,7 @@ from reef.evaluation.artifact_endpoint import CandidateArtifacts
 from reef.evaluation.rollout_worker import (
     AGENT_CALLS_METADATA,
     AGENT_TIMEOUT_ENV,
+    AGENT_TIMEOUT_MULTIPLIER_ENV,
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_CONTRACT,
     EVALUATIONS_QUEUE,
@@ -55,6 +56,7 @@ from reef.evaluation.rollout_worker import (
     TaskTemplateWorker,
     TreeHarness,
     agent_calls_kept,
+    agent_timeout_multiplier,
     agent_timeout_seconds,
     check_finish_timeout,
     evaluation_call,
@@ -2249,6 +2251,59 @@ def test_tree_harness_refuses_invalid_agent_timeout_env(raw: str) -> None:
         agent_timeout_seconds({AGENT_TIMEOUT_ENV: raw})
     with pytest.raises(ValueError, match=AGENT_TIMEOUT_ENV):
         TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_ENV: raw})
+
+
+@pytest.mark.unit
+def test_tree_harness_agent_timeout_multiplier_scales_task_timeout(tmp_path: Path) -> None:
+    """``REEF_AGENT_TIMEOUT_MULTIPLIER`` multiplies the task's ``[agent].timeout_sec`` into ``override_timeout_sec``,
+    the command timeout and a longer E2B sandbox lifetime; it leaves a task without a limit unbounded, and
+    ``REEF_AGENT_TIMEOUT_SECONDS`` caps the scaled limit."""
+    unbounded_task = tmp_path / "unbounded"
+    unbounded_task.mkdir()
+    (unbounded_task / "task.toml").write_text("", encoding="utf-8")
+    task = tmp_path / "task"
+    task.mkdir()
+    (task / "task.toml").write_text("[agent]\ntimeout_sec = 1200\n", encoding="utf-8")
+
+    scaled_tree = TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: "2.5"})
+    scaled = scaled_tree.agent(tmp_path / "scaled", task_directory=task)
+    assert scaled["override_timeout_sec"] == 3000.0
+    assert cast(Mapping[str, object], scaled["kwargs"])["timeout_s"] == 3000.0
+    scaled_lifetime = environment_config("e2b", task, scaled)["kwargs"]["sandbox_timeout_secs"]
+    task_lifetime = environment_config("e2b", task, {})["kwargs"]["sandbox_timeout_secs"]
+    assert isinstance(scaled_lifetime, int) and isinstance(task_lifetime, int)
+    assert scaled_lifetime == task_lifetime + 1800
+
+    unbounded = scaled_tree.agent(tmp_path / "scaled-unbounded", task_directory=unbounded_task)
+    assert "override_timeout_sec" not in unbounded
+    assert cast(Mapping[str, object], unbounded["kwargs"])["timeout_s"] == TREE_AGENT_TIMEOUT_S
+
+    shorter = TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: "0.5"})
+    assert shorter.agent(tmp_path / "shorter", task_directory=task)["override_timeout_sec"] == 600.0
+
+    capped_tree = TreeHarness(
+        "opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: "2.5", AGENT_TIMEOUT_ENV: "2000"}
+    )
+    assert capped_tree.agent(tmp_path / "capped", task_directory=task)["override_timeout_sec"] == 2000.0
+    assert (
+        capped_tree.agent(tmp_path / "capped-unbounded", task_directory=unbounded_task)["override_timeout_sec"]
+        == 2000.0
+    )
+    loose_cap = TreeHarness(
+        "opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: "2.5", AGENT_TIMEOUT_ENV: "7200"}
+    )
+    assert loose_cap.agent(tmp_path / "loose", task_directory=task)["override_timeout_sec"] == 3000.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("raw", ["", " ", "0", "-2", "abc", "nan", "inf"])
+def test_tree_harness_refuses_invalid_agent_timeout_multiplier(raw: str) -> None:
+    """``agent_timeout_multiplier`` and ``TreeHarness`` reject a ``REEF_AGENT_TIMEOUT_MULTIPLIER`` that is not a
+    positive finite number."""
+    with pytest.raises(ValueError, match=AGENT_TIMEOUT_MULTIPLIER_ENV):
+        agent_timeout_multiplier({AGENT_TIMEOUT_MULTIPLIER_ENV: raw})
+    with pytest.raises(ValueError, match=AGENT_TIMEOUT_MULTIPLIER_ENV):
+        TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: raw})
 
 
 class RecordingAgentLab(TaskLab):

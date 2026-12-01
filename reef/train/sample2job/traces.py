@@ -17,15 +17,15 @@ from reef.core import RequestType
 from reef.core.config import config_option
 from reef.core.job_data import JobData, TaskSample
 from reef.core.training_request import request_parameter
-from reef.samples import Record2Sample
+from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job.base import Sample2JobSettings
+from reef.train.sample2job.base import JobsSettings
 from reef.train.sample2job.distill import DistillJobData
 
 
 @dataclass(frozen=True)
-class TraceJobDataSettings(Sample2JobSettings):
-    """The config of a harness stage: ``Sample2JobSettings``, and whether each job names the eval split."""
+class TraceJobDataSettings(JobsSettings):
+    """The config of a harness stage: ``JobsSettings``, and whether each job names the eval split."""
 
     evaluation_split: bool = config_option(
         False,
@@ -74,7 +74,7 @@ class TraceJobData(DistillJobData):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = TraceJobDataSettings.parse(config, plugin_class=cls)

@@ -678,7 +678,10 @@ class SlimeJobRunner(SlimeJobs):
         data = job.read_data()
         objective = resolve_objective(self.job_parameters(job.parameters).objective, self.objectives)
         tasks = tuple(
-            (task_name(item), str(item.task_path.resolve())) for item in data.samples if isinstance(item, TaskSample)
+            # The task's path keeps its links: prepared task images name each task by its os.path.abspath.
+            (task_name(item), os.path.abspath(item.task_path))
+            for item in data.samples
+            if isinstance(item, TaskSample)
         )
         # ``check_job`` refused delayed samples that the objective or the options cannot train.
         delayed = data.delayed if objective.carries_samples else ()

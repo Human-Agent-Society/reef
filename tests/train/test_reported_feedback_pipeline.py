@@ -10,11 +10,11 @@ from tests.support.records import inference, report
 from tests.support.samples import made_task
 
 from reef.core import AgentRecord, RequestType
-from reef.core.reports import ReportBase, ReportValidationError
+from reef.core.reports import Report, ReportValidationError
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.context import PipelineContext
 from reef.train.pipeline import TrainingPipeline
-from reef.train.sample2job import Sample2Job
+from reef.train.sample2job import Jobs
 from reef.train.types import JobData, Sample, TrajectorySample
 
 
@@ -22,8 +22,10 @@ class NamedReportSamples(ReportSamples):
     """Each report becomes a task named after it, in the groups of ``grouping``; a terminal report owns its sources.
     ``fail_assembly`` breaks the training contract."""
 
+    exclusive_sources = True
+
     def __init__(self, context: PipelineContext, grouping: ReportGrouping | None = None) -> None:
-        super().__init__(context, grouping, exclusive_sources=True)
+        super().__init__(context, grouping=grouping)
         self.assembled: list[str] = []
         self.fail_assembly = False
 
@@ -39,7 +41,7 @@ def reports(job_data: JobData) -> tuple[str, ...]:
     return tuple(task.metadata["report"] for task in job_data.samples)
 
 
-class SampleJobData(Sample2Job):
+class SampleJobData(Jobs):
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
         return JobData(data_id, samples)
 
@@ -51,7 +53,7 @@ class SamplePipeline(TrainingPipeline):
         self,
         *,
         grouping: ReportGrouping | None = None,
-        report_type: type[ReportBase] | None = None,
+        report_type: type[Report] | None = None,
         tasks: type[NamedReportSamples] = NamedReportSamples,
         batches: type[SampleJobData] = SampleJobData,
     ) -> None:

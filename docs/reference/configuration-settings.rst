@@ -446,8 +446,8 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.implementation`` : string : recipe
        Recipe of the deployment: recipe (records only), a package.module:ClassName, or the name of a YAML preset under REEF_RECIPE_CONFIG_DIR.
 
-   ``recipe.objective`` : object : {}
-       Options of the recipe's objective, by name. On Slime, each option is the flag <loss family>-<name> of the objective's loss family, and Reef also sets loss-type to the family's. Other backends take no objective options.
+   ``recipe.algorithm`` : object : {}
+       Options of the recipe's algorithm, by name. On Slime, each option is the flag <algorithm>-<name>, and Reef also sets loss-type to the algorithm's. Other backends take no algorithm options. The older key recipe.objective still loads.
 
    ``activation`` : object : unset
        Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated or a package.module:ClassName) and config (review_kinds for always, min_mean_score for evaluated). Omitted is always.
@@ -571,6 +571,9 @@ Recipe selection, artifact activation and pipeline stages.
 
    ``pipeline.record2sample.config.min-source-records-per-round`` : integer : 0
        A round starts only when at least this many source sessions wait; 0 starts it with the sessions that wait, or with none. At most source-records-per-round.
+
+   ``pipeline.record2sample.config.collect-interval-seconds`` : number : 0
+       Above 0, a round also starts this many seconds after the last round ended, with the source sessions that wait, also fewer than min-source-records-per-round or none. So the tasks that the generator made since then train without new source sessions. 0 turns this off.
 
    ``pipeline.record2sample.config.source-tag`` : string : empty
        The name=value tag that marks a source session: each of its model calls carries the header x-reef-tag-<name>: <value>. Required when source-records-per-round is above 0.

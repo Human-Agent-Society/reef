@@ -81,7 +81,7 @@ recipe:
     # OPENCLAW_PRM_RECORD_FILE). A job's reward mean cannot distinguish
     # "the judges disagree" from "the judges never ran".
     prm-record-file: /var/lib/reef/prm-records.jsonl
-  objective:
+  algorithm:
     w-rl: "1.0"
     w-opd: "1.0"
     adv-diff-clip: "1.0"

@@ -16,9 +16,9 @@ A round that published no train task passes them to the next round that did.
 A reply trains at most once, from the exact sample that its served call kept; SPADE's ``train_designer`` asks for it.
 A carrying job that fails or is cancelled does not train them again.
 The last d generations of a run train only when the run continues with more rounds.
-Every service refuses ``designer-delay`` at start unless the training backend and objective train delayed samples.
+Every service refuses ``designer-delay`` at start unless the training backend and algorithm train delayed samples.
 A job drops, with a warning, replies of another sampling distribution, replies over its limit, and replies more than ``max-artifact-lag`` artifacts behind the served one.
-See `Designer replies <../developer-guide/task-generators.rst#designer-replies>`__ for the generator side.
+The generator gives the advantages in ``TaskGenerator.designer_advantages(generation)`` (`generator.py <../../reef/recipe/generated_tasks/generator.py>`__).
 
 Rollout job parameters
 ----------------------
@@ -40,4 +40,4 @@ Docker needs a running daemon. E2B needs ``reef-infra[e2b]`` and ``E2B_API_KEY``
 Modal needs ``reef-infra[modal]``, ``MODAL_TOKEN_ID`` and ``MODAL_TOKEN_SECRET``.
 
 Reef starts the generator before HTTP. Select its executor with ``execution.generator``.
-To implement a generator, see `Task generators <../developer-guide/task-generators.rst>`__.
+To implement a generator, see `Task generators <../developer-guide/write-a-recipe.rst#less-common-parts-of-a-recipe>`__.

@@ -1700,6 +1700,9 @@ class SQLDataStore(DataStore):
     ) -> tuple[ItemUse, ...]:
         check_query(owner, None, scenario, after, limit)
         items, uses = self.items_table, self.uses_table
+        # The join reads each item by ``item_sequence``, the primary key of ``data_item``, as ``filtered`` does.
+        # A join on (``owner``, ``item_id``) made the database read every use of the scenario, of any kind, and
+        # discard the uses of the other kinds after the join.
         statement = (
             select(
                 items,
@@ -1707,9 +1710,13 @@ class SQLDataStore(DataStore):
                 uses.c.split.label("use_split"),
                 uses.c.held_set.label("use_held_set"),
             )
-            .join(uses, (uses.c.owner == items.c.owner) & (uses.c.item_id == items.c.item_id))
+            .select_from(uses.join(items, items.c.sequence == uses.c.item_sequence))
             .where(
-                uses.c.owner == owner, uses.c.scenario == scenario, uses.c.sequence > after, items.c.kind.in_(kinds)
+                items.c.owner == owner,
+                uses.c.owner == owner,
+                uses.c.scenario == scenario,
+                uses.c.sequence > after,
+                items.c.kind.in_(kinds),
             )
             .order_by(uses.c.sequence)
             .limit(limit)

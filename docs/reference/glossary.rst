@@ -3,6 +3,11 @@ Glossary
 
 A recipe uses feedback from a scenario to update model weights or a harness.
 
+Algorithm
+---------
+
+The class of a recipe that the training service runs. It says what each job trains, and computes the loss of each optimizer step. A job names it in its ``objective`` parameter. Some messages of the training backends still call it a loss family. See `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
+
 Artifact
 --------
 
@@ -38,11 +43,6 @@ Job
 ---
 
 One training run with starting weights or harness files, job data and recipe parameters.
-
-Loss family
------------
-
-The implementation that computes a tensor loss from model outputs and the objective's training signal. See `Loss families <../developer-guide/loss-families.rst>`__.
 
 OpenClaw-RL
 -----------
@@ -103,11 +103,6 @@ Snapshot chain
 --------------
 
 The repository history that Reef uses to publish and recover snapshots. Selecting an existing artifact adds no snapshot.
-
-Training objective
-------------------
-
-The part of a recipe that prepares the training signal and selects a loss family.
 
 TTT-Discover
 ------------

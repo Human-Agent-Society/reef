@@ -56,7 +56,7 @@ def step_recipe() -> HarnessEvolutionRecipe:
     that trains weights never is."""
     return HarnessEvolutionRecipe(
         evolution=EvolutionSettings(),
-        evaluation=EvaluationSettings(policy="none"),
+        evaluation_settings=EvaluationSettings(policy="none"),
         pipeline_stages=job_sized_stages(PipelineSpec(ThresholdSamples, ThresholdJobData)),
     )
 

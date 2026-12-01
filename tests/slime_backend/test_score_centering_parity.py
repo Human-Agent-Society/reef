@@ -20,8 +20,8 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from recipes.sao.slime import SaoAlgorithm
-from recipes.sao.slime.objective import compute_sao_loss
+from recipes.sao.slime.algorithm import SaoAlgorithm
+from recipes.sao.slime.worker import compute_sao_loss
 from reef.train.slime_backend.algorithm import PolicyGradientWeight
 from reef.train.slime_backend.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.importance_sampling.objective import truncated_importance_sampling

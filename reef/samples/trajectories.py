@@ -23,7 +23,7 @@ from reef.core.plugins import PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectories import make_trajectory
 from reef.core.trajectory_index import TrajectoryIndex
-from reef.samples.base import Record2Sample, SampleResult
+from reef.samples.base import SampleResult, Samples
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet
 
@@ -70,7 +70,7 @@ class TrajectorySettings(PluginSettings):
             raise ValueError(f"trajectory_idle_seconds must be a positive number, got {idle!r}")
 
 
-class TrajectorySamples(Record2Sample):
+class TrajectorySamples(Samples):
     """Make one sample per trajectory whose last call had no continuing call for ``trajectory_idle_seconds``.
 
     The stage keeps each inference record, with the time of its call, until its release. That time is the record's
