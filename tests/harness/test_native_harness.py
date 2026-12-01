@@ -252,7 +252,7 @@ def native_backend(tmp_path: Path, model, method, score, tasks: tuple[str, ...])
     """A native backend over the launcher, bound to ``model``, whose head is the seed's native files."""
     recipe = HarnessEvolutionRecipe(
         evolution=EvolutionSettings(adapter="native", binary=_launcher(tmp_path), state_dir=str(tmp_path / "harness")),
-        evaluation=EvaluationSettings(tasks=tasks),
+        evaluation_settings=EvaluationSettings(tasks=tasks),
         seed=HarnessTree(NATIVE_SEED_FILES),
     )
     live = with_harness_component(

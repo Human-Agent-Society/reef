@@ -1,4 +1,13 @@
-"""The supervised fine-tuning recipe."""
+"""The SFT recipe: supervised fine-tuning of the served model on target responses.
+
+The recipe class names one class for each step of the loop, by the service that runs it. Read the files in this
+order to follow one report to one job:
+
+1. ``samples.py`` — the report's recorded request and its target response become one sample.
+2. ``jobs.py`` — a job holds its samples as they come, uploaded trajectories and imported train tasks too.
+
+The ``sft`` algorithm is built in: each training backend that supports it has its own.
+"""
 
 from __future__ import annotations
 
@@ -7,10 +16,10 @@ from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from reef.core.job_data import SampleKind
-from reef.core.reports import ReportBase, TeacherContextReport
+from reef.core.reports import TeacherContextReport
 from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.sft.stages import SFTJobData, SFTSamples
-from reef.train.pipeline import PipelineSpec
+from reef.recipe.sft.jobs import SFTJobData
+from reef.recipe.sft.samples import SFTSamples
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -22,7 +31,10 @@ class SFTRecipe(WeightTrainingRecipe):
     an imported dataset example. SDFT uses the same report contract. Thus the
     two methods can train on the same reports.
 
-    The recipe binds the default objective and the report contract. Its stages are ``SFTSamples`` and
+    Values: the fields of ``WeightTrainingRecipe``; ``name`` is ``sft``.
+    Purpose: a deployment selects it as ``reef.recipe.sft:SFTRecipe``.
+
+    The recipe names the report type, the built-in ``sft`` algorithm, and its stages ``SFTSamples`` and
     ``SFTJobData``. ``SFTJobData`` also takes trajectory items (``POST /reef/namespaces/{owner}/data``), which train
     with every agent turn that is not an ``is_copied_context`` step. The training component renders every sample
     with the model's chat template. The ``pipeline`` section of the deployment configures the stages:
@@ -49,17 +61,23 @@ class SFTRecipe(WeightTrainingRecipe):
         "optimization": "SFT has no objective options; configure the optimizer with training.options"
     }
 
-    @property
-    def report_type(self) -> type[ReportBase]:
-        return TeacherContextReport
+    # control: what a report holds. The demonstration is the report's teacher_context; its references name the
+    # one model call whose request trains.
+    report = TeacherContextReport
+    # samples: what a report becomes. SFTSamples.make_sample puts the target response after the recorded request,
+    # as the only turn that trains.
+    samples = SFTSamples
+    # control: the data of one job. SFTJobData holds the samples as they come, and also takes uploaded
+    # trajectories and imported train tasks.
+    jobs = SFTJobData
+    # training: the built-in sft algorithm. Every job trains, with cross-entropy on each turn that trains.
+    algorithm = "sft"
 
     @classmethod
     def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
-        return {"trajectory": {"objective": "sft"}}
-
-    @classmethod
-    def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(record2sample=SFTSamples, sample2job=SFTJobData)
+        # The override stays, because ``algorithm`` names the objective of every sample kind and SFT names it for
+        # trajectory jobs only: a task job takes its objective and its rollouts from its request.
+        return {"trajectory": super().default_parameters()["trajectory"]}
 
     @classmethod
     def configured_parameters(cls, job_parameters: Mapping[str, Any] | None) -> Mapping[SampleKind, Mapping[str, Any]]:

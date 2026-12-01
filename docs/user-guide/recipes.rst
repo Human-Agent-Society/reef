@@ -87,8 +87,9 @@ Choose by what you train and the feedback you have. Weights need `Slime with GPU
 A deployment selects its recipe in the ``recipe`` section (`settings <../reference/configuration-settings.rst>`__):
 
 - **Weight recipe**: ``recipe.implementation``, such as ``recipes.sao.recipe:SAORecipe``.
-- **Harness method**: ``recipe.implementation: reef.recipe.harness:HarnessEvolutionRecipe``, with the method in
-  ``recipe.config.evolution.method``. Reefine has its own implementation, ``recipes.beta.reefine:ReefineRecipe``.
+- **Harness recipe**: ``recipe.implementation``, such as ``recipes.gepa.recipe:GEPARecipe``, with the method's own
+  settings in ``recipe.config.evolution.method.config``. A method without a recipe class runs with
+  ``reef.recipe.harness:HarnessEvolutionRecipe`` and the method in ``recipe.config.evolution.method``.
 - **Task generator** (AutoEnvScaling, continual environments, SPADE):
   ``recipe.implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe``, with the generator in
   ``recipe.samples.generator``.

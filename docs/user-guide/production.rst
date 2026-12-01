@@ -39,12 +39,56 @@ Each choice is one section of this page:
      - ``reef.tokens``, ``observability``
 
 `On AWS and Google Cloud <#on-aws-and-google-cloud>`__ says which cloud service fills each part.
+`Production interfaces <../developer-guide/production-interfaces.rst>`__ gives the contract of each part: what is
+built in, what the tests cover, and the base class of a class of your own.
 
 Before you start
 ----------------
 
 Run the loop once on one host: `Use Reef <use-reef.rst>`__. Choose the state before the first training job:
 a change of backend later does not move the data.
+
+From one host to production
+---------------------------
+
+Start from the deployment file that runs on one host, such as the one of the ``minimal`` recipe
+(`serve.yaml <../../recipes/minimal/examples/slime/serve.yaml>`__) from `Use Reef <use-reef.rst>`__.
+The ``recipe``, ``inference`` and ``training`` sections stay as they are. Three things change:
+
+.. code:: yaml
+
+   reef:
+     # Listen for other hosts. Reef refuses a public address without a token.
+     host: 0.0.0.0
+     tokens:
+       - ${REEF_TOKEN}
+   storage:
+     # The records and the work queues, for every service.
+     record-backend: postgres
+     record-database-url: ${REEF_RECORD_DATABASE_URL}
+     # The versions and the files, on a disk that every host mounts.
+     artifact-repository: /mnt/reef/artifacts.git
+     agent-record-dir: /mnt/reef/agent-record
+   activation:
+     # Hold each new version back until you choose it.
+     module: never
+
+Then start one process for each service, with the same file:
+
+.. code:: bash
+
+   reef serve -c deploy.yaml --service control --reef.port 8900
+   reef serve -c deploy.yaml --service inference --reef.port 8902
+   reef serve -c deploy.yaml --service samples --reef.port 8903
+   reef serve -c deploy.yaml --service training --reef.port 8904
+
+Check each process with ``curl -f http://<host>:<port>/healthz``. Model calls go to the inference process, and
+scenarios and reports go to control (`Route the requests <split-services.rst#route-the-requests>`__).
+The sections below give each choice in full.
+
+What we ran: the loop of `Use Reef <use-reef.rst>`__ on one host with two GPUs, SQLite and a local repository.
+The settings of this section are checked by a test to be settings of Reef; a deployment on several hosts was not run
+for this page.
 
 Split the services
 ------------------
@@ -180,7 +224,7 @@ Slime trains one scenario for each deployment, and every weight recipe that ship
        state-dir: /var/lib/reef/tinker
        lora-rank: 32
 
-Tinker's sampler serves the model: text chat only, with no tool calls. Tinker trains the ``sft`` objective and
+Tinker's sampler serves the model: text chat only, with no tool calls. Tinker trains the ``sft`` algorithm and
 TTT-Discover. `Train with Tinker <tinker.rst>`__ has the limits, and the Spindle deployment.
 
 **Your own backend.** ``training.backend`` also takes the ``package.module:ClassName`` of a ``TrainingDeployment``

@@ -1,4 +1,5 @@
-"""Reefine configuration: its defaults, and the agent that each scenario's backend binds for the method."""
+"""Reefine configuration: the class of each service, its defaults, and the agent that each scenario's backend
+binds for the method."""
 
 from __future__ import annotations
 
@@ -16,7 +17,9 @@ from recipes.beta.reefine.scorer import HEALTH_TASK_DIRECTORY, AnswerScorer
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.config import config_arguments
 from reef.core.plugins import PluginConfigError
+from reef.core.reports import ScoredRolloutReport
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
+from reef.evaluation.harness import ComparePolicy, FloorPolicy
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
@@ -24,6 +27,8 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
+from reef.samples.traces import TraceSamples
+from reef.train.sample2job.traces import TraceJobData
 
 HEALTH = "[health] Run `echo reef-ok` and reply with its output."
 
@@ -33,10 +38,53 @@ def evolution(**section: object) -> dict[str, object]:
     return {"evaluation": {"tasks": [HEALTH]}, **section}
 
 
+def test_the_recipe_class_names_one_class_for_each_service() -> None:
+    """The five declarations, and what the loader makes of them without a key of the deployment."""
+    declared = (
+        ReefineRecipe.report,
+        ReefineRecipe.samples,
+        ReefineRecipe.jobs,
+        ReefineRecipe.algorithm,
+        ReefineRecipe.evaluation,
+    )
+    assert declared == (ScoredRolloutReport, TraceSamples, TraceJobData, ReefineMethod, FloorPolicy)
+    # Each attribute is written in the class itself, also one that keeps the base class's value.
+    assert {"report", "samples", "jobs", "algorithm", "evaluation"} <= set(vars(ReefineRecipe))
+    # The method and the policy come from the attributes; section_defaults holds what no attribute names.
+    assert ReefineRecipe.section_defaults["evolution"] == {
+        "method": {"module": "recipes.beta.reefine.algorithm:ReefineMethod"},
+        "evaluation": {"policy": "floor", "scorer": "recipes.beta.reefine.scorer:AnswerScorer"},
+        "seed": str(SEED_DIRECTORY),
+        "agent": {},
+    }
+    built = load_recipe(ReefineRecipe, {"evolution": evolution(agent=None)}, {})
+    assert isinstance(built, ReefineRecipe) and built.report_type is ScoredRolloutReport
+    stages = built.stages()
+    assert (stages.record2sample.plugin_class, stages.sample2job.plugin_class) == (TraceSamples, TraceJobData)
+    assert isinstance(configured_component(built).method, ReefineMethod)
+    assert built.harness_settings().policy is FloorPolicy
+    # The policy is a default: a deployment that sets compare gets Reef's compare policy, with Reefine's scorer.
+    compared = load_recipe(
+        ReefineRecipe, {"evolution": {"evaluation": {"tasks": [HEALTH], "policy": "compare"}, "agent": None}}, {}
+    )
+    assert isinstance(compared, ReefineRecipe)
+    assert compared.evaluation_settings.policy == ComparePolicy.policy_name
+    assert compared.harness_settings().policy is None
+    assert isinstance(configured_component(compared).scorer, AnswerScorer)
+    # The method is the recipe's own: a deployment gives its config, and names no other method.
+    other = evolution(agent=None, method="tests.support.harness_jobs:IdleMethod")
+    with pytest.raises(RecipeConfigError, match="ReefineRecipe runs the method ReefineMethod"):
+        load_recipe(ReefineRecipe, {"evolution": other}, {})
+    named = evolution(agent=None, method={"module": "recipes.beta.reefine:ReefineMethod"})
+    assert isinstance(load_recipe(ReefineRecipe, {"evolution": named}, {}), ReefineRecipe)
+
+
 def test_dotted_recipe_defaults_and_config_are_independent() -> None:
     config = {"evolution": evolution(agent=None)}
     original = copy.deepcopy(config)
-    built = build_recipe("recipes.beta.reefine:ReefineRecipe", {}, config)
+    built = build_recipe("recipes.beta.reefine.recipe:ReefineRecipe", {}, config)
+    assert recipe_class_for("recipes.beta.reefine.recipe:ReefineRecipe") is ReefineRecipe
+    # The package exports the class too.
     assert recipe_class_for("recipes.beta.reefine:ReefineRecipe") is ReefineRecipe
     assert isinstance(built, ReefineRecipe)
     assert built.name == "reefine" and built.training_mode == "manual"
@@ -47,7 +95,7 @@ def test_dotted_recipe_defaults_and_config_are_independent() -> None:
     rule = built.activation_rule()
     assert isinstance(rule, AlwaysActivate) and rule.review_kinds == {"extension"}
     # The floor: the candidate alone must pass every evaluation task; the current snapshot is not run.
-    assert (built.evaluation.policy, built.evaluation.floor_score) == ("floor", 1.0)
+    assert (built.evaluation_settings.policy, built.evaluation_settings.floor_score) == ("floor", 1.0)
     assert isinstance(component.scorer, AnswerScorer)
     # Without evolution.seed the first tree is the packaged one: the starter skill.
     assert built.seed == HarnessTree.read(SEED_DIRECTORY)
@@ -78,7 +126,9 @@ def test_evolution_overrides_and_training_fields_remain_available(tmp_path: Path
     assert built.training_mode == "manual" and built.stages().sample2job.config == {"batch_size": 3}
     assert built.seed == HarnessTree({"rules.md": "Answer in one line.\n"})
     assert isinstance(built.activation_rule(), NeverActivate)
-    assert built.evaluation.policy == "compare" and isinstance(configured_component(built).scorer, AnswerScorer)
+    assert built.evaluation_settings.policy == "compare" and isinstance(
+        configured_component(built).scorer, AnswerScorer
+    )
 
 
 @pytest.mark.parametrize(
@@ -112,14 +162,14 @@ def test_on_terminus_the_health_task_runs_as_the_shipped_task_directory(tmp_path
     section = {"adapter": "terminus", "evaluation": {"tasks": [HEALTH, "/tasks/own-task"]}}
     built = load_recipe(ReefineRecipe, {"evolution": section}, {})
     assert isinstance(built, ReefineRecipe)
-    assert built.evaluation.tasks == (HEALTH_TASK_DIRECTORY, "/tasks/own-task")
+    assert built.evaluation_settings.tasks == (HEALTH_TASK_DIRECTORY, "/tasks/own-task")
     health = Path(HEALTH_TASK_DIRECTORY)
     for name in ("instruction.md", "task.toml", "tests/test.sh", "environment/Dockerfile"):
         assert (health / name).is_file(), name
     assert "reef-ok" in (health / "tests/test.sh").read_text()
     # A prompt adapter keeps the prompt.
     pi = load_recipe(ReefineRecipe, {"evolution": {**section, "adapter": "pi", "agent": None}}, {})
-    assert isinstance(pi, ReefineRecipe) and pi.evaluation.tasks[0] == HEALTH
+    assert isinstance(pi, ReefineRecipe) and pi.evaluation_settings.tasks[0] == HEALTH
 
     def ran(rewards: dict[str, float], error: str = "") -> TaskResult:
         row = trial_record(HEALTH_TASK_DIRECTORY, rewards, tmp_path, error)
@@ -178,7 +228,10 @@ def test_each_scenarios_backend_binds_the_agent_and_the_method_holds_its_own_con
     built = load_recipe(ReefineRecipe, {"evolution": section}, environ)
     assert isinstance(built, ReefineRecipe)
     # The deployment's method config goes over the recipe's default method.
-    assert built.evolution.method == {"module": "recipes.beta.reefine.method:ReefineMethod", "config": method_config}
+    assert built.evolution.method == {
+        "module": "recipes.beta.reefine.algorithm:ReefineMethod",
+        "config": method_config,
+    }
     # The agent runs on the harness's own binary.
     assert built.evolution.agent == {"binary": str(binary), "timeout_s": 120}
     component = configured_component(built, LiveObjects(runtime=upstream), environ)

@@ -2666,7 +2666,7 @@ async def qualify_lifecycle(run: Run) -> None:
     (successor_tree / "rules.md").write_text("Harness B.\n", encoding="utf-8")
     harness_recipe = HarnessEvolutionRecipe(
         evolution=EvolutionSettings(state_dir=str(harness_phase / "harness"), binary="/bin/false"),
-        evaluation=EvaluationSettings(policy="none"),
+        evaluation_settings=EvaluationSettings(policy="none"),
         seed=HarnessTree({"rules.md": "Harness A.\n"}),
     )
     # The evaluation policy is none, so the harness training component takes no scorer.

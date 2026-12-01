@@ -467,6 +467,7 @@ def test_user_facing_example_deployments_are_discovered() -> None:
         "recipes/sao/examples/imo_answerbench/serve-30b.yaml",
         "recipes/sao/examples/imo_answerbench/serve-30b-multi.yaml",
         "recipes/sao/examples/ceobench/serve.yaml",
+        "recipes/sdft/examples/quickstart/serve.yaml",
         "recipes/sdft/examples/skill_stream/serve.yaml",
         "recipes/sdpo/examples/sciknoweval/serve.yaml",
         "recipes/opd/examples/math/serve.yaml",
@@ -656,7 +657,7 @@ def test_critic_steps_per_actor_defaults_to_the_paper_k() -> None:
 
     assert args.critic_steps_per_actor is None
     bound = resolve_loss_family("sao", SLIME_OBJECTIVES).bind(critic_steps_per_actor=args.critic_steps_per_actor)
-    assert bound._schedule.critic_steps_per_actor == 2
+    assert bound.schedule.critic_steps_per_actor == 2
 
 
 if __name__ == "__main__":

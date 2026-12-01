@@ -6,6 +6,9 @@ Program executors are ``local`` (no isolation), ``sandbox`` (bubblewrap on Linux
 and third-party cloud sandbox providers.
 Harbor runs trials in Docker, E2B or Modal.
 
+See also: `Production interfaces <production-interfaces.rst#sandbox>`__, for the built-in sandboxes and how a
+deployment selects one.
+
 What you implement
 ------------------
 

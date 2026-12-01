@@ -233,55 +233,94 @@ def test_recipe_config_refuses_a_stage_setting(tmp_path):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
-def test_the_recipe_section_holds_the_settings_of_the_recipe_s_stages_and_objective(tmp_path):
+def test_the_recipe_section_holds_the_settings_of_the_recipe_s_stages_and_algorithm(tmp_path):
     raw = {
         "inference": {"model-path": "/models/demo"},
         "recipe": {
             "implementation": "recipes.sao.recipe:SAORecipe",
             "samples": {"max-artifact-lag": 2},
             "jobs": {"job-samples": 4},
-            "objective": {"lambda-alpha": 0.5},
+            "algorithm": {"lambda-alpha": 0.5},
         },
-        "pipeline": {"record2sample": {"module": "recipes.sao.stages:SAOSamples"}},
+        "pipeline": {"record2sample": {"module": "recipes.sao.samples:SAOSamples"}},
         "training": {"options": {"global-batch-size": 4}},
     }
     config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
     settings = service_config_from_mapping(config)
     assert settings.pipeline_settings == {
-        "record2sample": {"module": "recipes.sao.stages:SAOSamples", "config": {"max-artifact-lag": 2}},
+        "record2sample": {"module": "recipes.sao.samples:SAOSamples", "config": {"max-artifact-lag": 2}},
         "sample2job": {"config": {"job-samples": 4}},
     }
-    assert settings.objective_options == {"lambda-alpha": 0.5}
+    assert settings.algorithm_options == {"lambda-alpha": 0.5}
 
-    overrides = {"recipe.jobs.job-samples": "8", "recipe.objective.lambda-alpha": "0.25"}
+    overrides = {"recipe.jobs.job-samples": "8", "recipe.algorithm.lambda-alpha": "0.25"}
     config, _ = orchestrator.resolve_deployment_config(raw, overrides, tmp_path / "config.yaml")
     settings = service_config_from_mapping(config)
     assert settings.pipeline_settings["sample2job"] == {"config": {"job-samples": 8}}
-    assert settings.objective_options == {"lambda-alpha": 0.25}
+    assert settings.algorithm_options == {"lambda-alpha": 0.25}
 
     raw["pipeline"] = {"sample2job": {"config": {"job-samples": 2}}}
     with pytest.raises(DeployConfigError, match=r"recipe\.jobs and pipeline\.sample2job\.config both set"):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
-def test_a_backend_without_objective_options_refuses_them(tmp_path):
+def test_the_older_key_recipe_objective_still_sets_the_algorithm_s_options(tmp_path):
     raw = {
-        "inference": {"model-path": "Qwen/Qwen3-8B"},
-        "recipe": {"implementation": "recipes.minimal.recipe:MinimalRecipe", "objective": {"label-smoothing": 0.1}},
-        "training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "tinker")}},
+        "inference": {"model-path": "/models/demo"},
+        "recipe": {
+            "implementation": "recipes.sao.recipe:SAORecipe",
+            "jobs": {"job-samples": "${recipe.objective.batch}"},
+            "objective": {"lambda-alpha": 0.5, "batch": 4},
+        },
+        "training": {"options": {"global-batch-size": 4}},
     }
-    with pytest.raises(DeployConfigError, match=r"tinker takes no recipe\.objective options"):
+    config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+    settings = service_config_from_mapping(config)
+    assert settings.algorithm_options == {"lambda-alpha": 0.5, "batch": 4}
+    # A reference to the older key resolves too.
+    assert settings.pipeline_settings["sample2job"] == {"config": {"job-samples": "4"}}
+
+    overrides = {"recipe.objective.lambda-alpha": "0.25"}
+    config, _ = orchestrator.resolve_deployment_config(raw, overrides, tmp_path / "config.yaml")
+    assert service_config_from_mapping(config).algorithm_options["lambda-alpha"] == 0.25
+
+    raw["recipe"]["algorithm"] = {"lambda-alpha": 0.1}
+    with pytest.raises(DeployConfigError, match=r"recipe\.algorithm and recipe\.objective both set"):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
-def test_the_settings_that_the_production_guide_shows_are_settings_of_reef():
-    """Each YAML block of "Run Reef in production" holds only sections and keys that the deployment layout takes."""
-    import re
+def test_a_backend_without_algorithm_options_refuses_them(tmp_path):
+    raw = {
+        "inference": {"model-path": "Qwen/Qwen3-8B"},
+        "recipe": {"implementation": "recipes.minimal.recipe:MinimalRecipe", "algorithm": {"label-smoothing": 0.1}},
+        "training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "tinker")}},
+    }
+    with pytest.raises(DeployConfigError, match=r"tinker takes no recipe\.algorithm options"):
+        orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+
+
+@pytest.mark.parametrize(
+    ("guide", "least_blocks"),
+    [("user-guide/production.rst", 4), ("developer-guide/production-interfaces.rst", 9)],
+)
+def test_the_settings_that_the_production_guide_shows_are_settings_of_reef(guide, least_blocks):
+    """Each YAML block of "Run Reef in production" and of "Production interfaces" holds only sections and keys that
+    the deployment layout takes. A block that shows a harness adapter's descriptor is no deployment file."""
     from pathlib import Path
 
-    guide = Path(__file__).resolve().parents[2] / "docs" / "user-guide" / "production.rst"
-    blocks = re.findall(r"\.\. code:: yaml\n\n((?:   .*\n|\n)+)", guide.read_text(encoding="utf-8"))
-    assert len(blocks) >= 4
+    from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
+
+    root = Path(__file__).resolve().parents[2]
+    descriptors = [
+        stripped_lines(path.read_text(encoding="utf-8"))
+        for path in (root / "reef" / "harness" / "adapters").glob("*/adapter.yaml")
+    ]
+    blocks = [
+        block
+        for block in code_blocks((root / "docs" / guide).read_text(encoding="utf-8"), "yaml")
+        if not any(holds(descriptor, stripped_lines(block)) for descriptor in descriptors)
+    ]
+    assert len(blocks) >= least_blocks
     for block in blocks:
         # The layout refuses a section or a key that no setting declares.
         translate_layout(yaml.safe_load(block))

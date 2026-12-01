@@ -29,6 +29,8 @@ from reef.recipe.registry import recipe_class_for
 _MISSING = object()
 #: Appended to unknown-section and unknown-field errors.
 LAYOUT_HINT = "see the configuration layout in docs/reference/configuration.rst"
+#: The older key of ``recipe.algorithm``, the options of the recipe's algorithm. A file with it still loads.
+OLDER_ALGORITHM_KEY = "objective"
 #: Public recipe sections and the resolved paths they move to.
 RECIPE_SECTION_PATHS: Mapping[tuple[str, ...], tuple[str, ...]] = {
     ("recipe", "config"): ("reef", "data"),
@@ -126,6 +128,12 @@ def translate_layout(config: Mapping[str, Any]) -> dict[str, Any]:
         "observability",
         "harness",
     }
+    recipe_section = pending.get("recipe")
+    if isinstance(recipe_section, dict) and OLDER_ALGORITHM_KEY in recipe_section:
+        # ``recipe.objective`` is the older key of the algorithm's options.
+        if "algorithm" in recipe_section:
+            raise DeployConfigError("recipe.algorithm and recipe.objective both set the algorithm's options; keep one")
+        recipe_section["algorithm"] = recipe_section.pop(OLDER_ALGORITHM_KEY)
     # A section name, like a field name, can use a hyphen for an underscore.
     extra = {section.replace("-", "_") for section in pending} - known_sections
     if extra:
@@ -156,7 +164,11 @@ def translate_layout(config: Mapping[str, Any]) -> dict[str, Any]:
 
 def translate_override_key(key: str) -> str:
     """The resolved spelling of the command-line override ``key``: ``recipe.samples.<path>`` and
-    ``recipe.jobs.<path>`` name the config of the recipe's stages, under ``pipeline``; another key is unchanged."""
+    ``recipe.jobs.<path>`` name the config of the recipe's stages, under ``pipeline``, and the older
+    ``recipe.objective.<path>`` is ``recipe.algorithm.<path>``; another key is unchanged."""
+    older_prefix = f"recipe.{OLDER_ALGORITHM_KEY}."
+    if key.startswith(older_prefix):
+        return f"recipe.algorithm.{key.removeprefix(older_prefix)}"
     for name, stage in RECIPE_STAGE_KEYS.items():
         prefix = f"recipe.{name}."
         if key.startswith(prefix):
@@ -230,6 +242,7 @@ def translate_references(config: dict[str, Any], arguments: tuple[ConfigArgument
     }
     paths.update({".".join(public): ".".join(internal) for public, internal in RECIPE_SECTION_PATHS.items()})
     paths.update({f"recipe.{key}": f"pipeline.{stage}.config" for key, stage in RECIPE_STAGE_KEYS.items()})
+    paths[f"recipe.{OLDER_ALGORITHM_KEY}"] = paths["recipe.algorithm"]
 
     def convert(value: Any) -> Any:
         if isinstance(value, str):

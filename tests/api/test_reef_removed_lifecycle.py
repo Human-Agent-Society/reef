@@ -158,8 +158,9 @@ def test_naming_unification_renames_are_complete() -> None:
     from reef.recipe.base import WeightTrainingRecipe
     from reef.train.trainer import Trainer
 
-    # The objective id is no longer called "algorithm".
-    assert not hasattr(WeightTrainingRecipe, "algorithm")
+    # The objective id is no longer called "algorithm": a job names its method as ``objective``. A recipe's
+    # ``algorithm`` is another thing, the class that computes the loss of each step, and a recipe names none by default.
+    assert WeightTrainingRecipe.objective is None and WeightTrainingRecipe.algorithm is None
     assert WeightTrainingRecipe.default_parameters() == {}
     assert not hasattr(Trainer, "algorithm")
     assert not hasattr(Trainer, "objective")

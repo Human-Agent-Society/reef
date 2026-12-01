@@ -50,7 +50,7 @@ executor writes the programs.
 ## Configuration
 
 - `recipe.samples.groups-per-step` and `rollouts-per-group`: the grid (8 by 64 by default,
-  [`TTTDSettings`](stages.py)). A report must announce the same grid.
+  [`TTTDSettings`](samples.py)). A report must announce the same grid.
 - `recipe.jobs.job-samples`: set it to groups times rollouts. On Slime, set `global-batch-size` to
   the same product; on Tinker, `batch-size` must not exceed it.
 - `training.options`: the LoRA flags (`megatron-lora-rank`, `megatron-lora-alpha`) and `kl-coef` on Slime.
@@ -71,17 +71,20 @@ The Tinker backend has no measured results.
 
 ## Files
 
+Each file holds the part of the method that one service runs:
+
 ```text
 tttd/
-  __init__.py            exports the recipe, its report and its stages; registers the Slime and Tinker objectives
-  recipe.py              TTTDRecipe: the report contract, the tttd objective, the stages
-  report.py              TTTDGroupedRolloutReport: one rollout's score and its place in the grid
-  stages.py              TTTDSamples (the grid) and TTTDJobData (one complete grid, one job)
-  objective.py           the grouped adaptive-entropic advantages that both backends train
-  tinker.py              the Tinker objective: importance-sampling loss and the KL to the base model
+  __init__.py            exports the recipe, its report and its stages
+  recipe.py              TTTDRecipe: the class of each step
+  report.py              control: TTTDGroupedRolloutReport, one rollout's score and its place in the grid
+  samples.py             samples service: TTTDSamples, one rollout as one sample; a step waits for its complete grid
+  jobs.py                control: TTTDJobData, one complete grid as one job, without its constant-reward groups
+  advantages.py          training service: the grouped adaptive-entropic advantages that both backends compute
+  tinker.py              training service on Tinker: TttdTinkerLoss, the advantages and the KL to the base model
   slime/
-    __init__.py          the Slime objective and loss family
-    objective.py         the torch loss that Slime's workers load
+    algorithm.py         training service: TttdAlgorithm, the advantages of each job; no torch
+    worker.py            GPU workers: the KL to the base model, and the importance-sampling loss
   examples/
     tttd/                Erdős minimum overlap and circle packing as Harbor tasks, with a PUCT search
     guidance_ttt/        Guidance-TTT on four discovery tasks

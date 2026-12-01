@@ -21,8 +21,10 @@ from reef.core.reports import ReportBase
 from reef.evaluation.activation import build_activation_rule
 from reef.recipe.config_fields import config_field
 from reef.recipe.errors import RecipeConfigError
-from reef.train.objectives import RecipeObjectives
+from reef.samples import NoSamples, Record2Sample
+from reef.train.objectives import AlgorithmDeclaration, ObjectiveDeclaration, RecipeObjectives, declared_objectives
 from reef.train.pipeline import PipelineSettings, PipelineSpec
+from reef.train.sample2job import NoJobData, Sample2Job
 
 
 @dataclass(frozen=True)
@@ -58,11 +60,26 @@ class Recipe:
     a function of the configuration and its arguments, and a recipe builds no
     runtime, training component or store.
 
-    A subclass overrides these hooks: :meth:`pipeline_spec` (its stages), :attr:`report_type`,
-    :meth:`build_components` and :meth:`default_start`. It declares its settings as ``config_field`` fields, and
-    its config sections with the class attributes ``config_sections``, ``refused_sections`` and
-    ``section_defaults``. The deployment's ``activation`` section gives :meth:`activation_rule`.
+    A subclass names one class for each service as a class attribute: :attr:`report` and :attr:`jobs` for
+    control, :attr:`samples` for the samples service, and, in ``WeightTrainingRecipe`` and
+    ``HarnessEvolutionRecipe``, ``algorithm`` for the training service. :attr:`report_type` and
+    :meth:`pipeline_spec` read them. A subclass also overrides :meth:`build_components` and :meth:`default_start`.
+    It declares its settings as ``config_field`` fields, and its config sections with the class attributes
+    ``config_sections``, ``refused_sections`` and ``section_defaults``. The deployment's ``activation`` section
+    gives :meth:`activation_rule`.
     """
+
+    report: ClassVar[type[ReportBase] | None] = None
+    """Control: the type of the reports that the recipe accepts, or None to check only the score and the references
+    of a report. Control parses each report with it and answers 400 for one that does not parse."""
+
+    samples: ClassVar[type[Record2Sample]] = NoSamples
+    """Samples: the class that makes training samples from the records, normally a ``ReportSamples`` subclass whose
+    ``make_sample`` makes the sample of one report. The default makes no sample."""
+
+    jobs: ClassVar[type[Sample2Job]] = NoJobData
+    """Control: the class that makes the data of one job from its samples. ``DistillJobData`` holds the samples as
+    they come. The default makes no job data, and a recipe that trains names a class."""
 
     config_sections: ClassVar[tuple[str, ...]] = ()
     """The keys under ``recipe.config`` that the loader keeps as config sections, at the top of the flat recipe
@@ -102,8 +119,8 @@ class Recipe:
 
     @classmethod
     def pipeline_spec(cls) -> PipelineSpec:
-        """The recipe's default stage classes. The default passes records through and makes no job data."""
-        return PipelineSpec()
+        """The recipe's stage classes: :attr:`samples` and :attr:`jobs`."""
+        return PipelineSpec(record2sample=cls.samples, sample2job=cls.jobs)
 
     def activation_rule(self, reference: PluginReference | None = None) -> ActivationRule:
         """The rule that decides whether an artifact that the recipe's trainers make serves: the one ``reference``
@@ -131,17 +148,15 @@ class Recipe:
 
     @property
     def report_type(self) -> type[ReportBase] | None:
-        """The typed external-report contract this recipe accepts.
+        """The typed external-report contract this recipe accepts: the recipe's :attr:`report`.
 
-        Recipes that consume reports override this property with their
-        concrete :class:`~reef.core.reports.ReportBase` subclass. ``None`` keeps
-        ingress open for record-only and computed-feedback recipes. This is a
+        ``None`` keeps ingress open for record-only and computed-feedback recipes. This is a
         runtime capability, not a dataclass field or recipe configuration.
 
         A ``CompositeRecipe`` declares none of its own: the contract of a deployment is
         ``reef.control.scenario.factory.scenario_report_type``, which reads each component's.
         """
-        return None
+        return type(self).report
 
     def build_components(self, scenario: str) -> ScenarioComponents:
         """The components that every snapshot of the named scenario binds, as the recipe's configuration declares
@@ -209,14 +224,31 @@ class WeightTrainingRecipe(Recipe):
     """Whether every job of the recipe is a task job. The deployment's training component must then take the
     recipe's task parameters (``reef.control.scenario.live_objects.check_recipe_objects``)."""
 
+    algorithm: ClassVar[AlgorithmDeclaration] = None
+    """Training: the algorithm that trains each job. A built-in name such as ``sft``, one algorithm class, or one
+    class for each backend (``SlimeAlgorithm``, ``TinkerLoss``). Once for each job, its ``prepare_job`` decides
+    whether the job trains, and gives the advantages and the algorithm's state; at each optimizer step, the class
+    gives the loss and what the loss needs. None gives a job no default algorithm."""
+
+    objective: ClassVar[ObjectiveDeclaration] = None
+    """The older form of the training declaration: a separate class that prepares each job, beside
+    :attr:`algorithm`. A name, one objective class, or one class for each backend (``SlimeObjective``,
+    ``TinkerObjective``). A recipe in the standard form names only :attr:`algorithm`."""
+
     objectives: ClassVar[Mapping[str, RecipeObjectives]] = {}
-    """The objectives and loss families that the recipe provides, by backend: ``slime`` for the Slime backend, and
-    ``tinker`` for the Tinker and Spindle backends. The service passes the selected backend's value to its training
-    component, which resolves a job's ``objective`` through it before its built-in objectives. A recipe that names
-    only built-in objectives, or ``package.module:Objective`` references, declares none."""
+    """The algorithms that the recipe provides, by backend: ``slime`` for the Slime backend, and ``tinker`` for the
+    Tinker and Spindle backends. The service passes the selected backend's value to its training component, which
+    resolves a job's ``objective`` parameter through it before its built-in names. The class derives it from
+    :attr:`algorithm` (and :attr:`objective`); a class that still writes the table itself keeps its own."""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
+        declared = vars(cls)
+        if "objective" in declared or "algorithm" in declared:
+            # The classes that the recipe names become the references that each backend imports.
+            _, provided_by_backend = declared_objectives(cls.objective, cls.algorithm)
+            if "objectives" not in declared:
+                cls.objectives = provided_by_backend
         if not isinstance(cls.objectives, Mapping) or not all(
             isinstance(backend, str) and isinstance(provided, RecipeObjectives)
             for backend, provided in cls.objectives.items()
@@ -225,13 +257,15 @@ class WeightTrainingRecipe(Recipe):
 
     @classmethod
     def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
-        """The recipe's own parameters of a training job, by the kind of the job's samples; empty by default.
+        """The recipe's own parameters of a training job, by the kind of the job's samples.
 
-        Each value belongs to the training component, and Reef passes it unread. A recipe normally names its method
-        here, as the ``objective`` that it provides (:attr:`objectives`) or a built-in one. A kind can have its own
-        method, and the training component switches the objective from one job to the next.
+        The default names :attr:`algorithm` as the ``objective`` parameter of every kind, and is empty without
+        one. Each value belongs to the
+        training component, and Reef passes it unread. A recipe whose kinds train other methods, or that gives
+        other parameters, overrides it.
         """
-        return {}
+        name, _ = declared_objectives(cls.objective, cls.algorithm)
+        return {} if name is None else {kind: {"objective": name} for kind in SAMPLE_KINDS}
 
     @classmethod
     def configured_parameters(cls, job_parameters: Mapping[str, Any] | None) -> Mapping[SampleKind, Mapping[str, Any]]:

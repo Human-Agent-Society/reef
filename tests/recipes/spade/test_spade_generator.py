@@ -16,6 +16,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import read_harbor_task, write_harbor_task
 from reef.recipe.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
+from reef.recipe.generated_tasks.generation import GenerationJob
 from reef.recipe.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
@@ -24,7 +25,6 @@ from reef.recipe.generated_tasks.generator import (
     RolledOutTask,
 )
 from reef.recipe.generated_tasks.results import TaskRolloutResult
-from reef.recipe.generated_tasks.stages import GenerationJob
 from reef.samples.context import PipelineContext
 from reef.samples.generator import GeneratorError, TaskNameConflictError
 from reef.samples.generator.inputs import TaskGenerationRequest

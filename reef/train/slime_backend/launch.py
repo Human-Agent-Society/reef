@@ -227,7 +227,7 @@ class SlimeDeployment(TrainingDeployment):
     """Train each job with Slime in a driver of its own; the inference section serves its activated checkpoints."""
 
     supports_teacher_engine = True
-    takes_objective_options = True
+    takes_algorithm_options = True
     component_type = "reef.train.slime_backend.launch:component_factory"
 
     def prepare(self, config: dict[str, Any], settings: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
@@ -274,9 +274,9 @@ class SlimeDeployment(TrainingDeployment):
         the factory refuses, so a deployment can be checked without a recipe. The config holds the recipe's Slime
         objectives (``objectives["slime"]``), through which the component resolves each job's objective.
 
-        The Slime options are ``training.options`` and the options of the recipe's objective (``recipe.objective``):
-        each option ``name`` is the flag ``<loss family>-<name>``, and ``loss-type`` is the loss family's unless
-        ``training.options`` sets it. ``DeployConfigError``: objective options without a default objective, or a
+        The Slime options are ``training.options`` and the options of the recipe's algorithm (``recipe.algorithm``):
+        each option ``name`` is the flag ``<algorithm>-<name>``, and ``loss-type`` is the algorithm's unless
+        ``training.options`` sets it. ``DeployConfigError``: algorithm options without a default algorithm, or a
         flag that both sections set.
         """
         recipe = objectives.get(OBJECTIVES_KEY, NO_RECIPE_OBJECTIVES)
@@ -285,15 +285,15 @@ class SlimeDeployment(TrainingDeployment):
         objective = next((name for name in names if name), None)
         loss_family = "" if objective is None else resolve_objective(objective, recipe).loss_family
         options = normalize_native_options(settings["training_backend_options"])
-        objective_options = normalize_native_options(settings["objective_options"])
-        if objective_options and not loss_family:
-            raise DeployConfigError("recipe.objective sets options, but the recipe names no default objective")
+        algorithm_options = normalize_native_options(settings["algorithm_options"])
+        if algorithm_options and not loss_family:
+            raise DeployConfigError("recipe.algorithm sets options, but the recipe names no default algorithm")
         if loss_family:
-            flags = {f"{loss_family}-{name}": value for name, value in objective_options.items()}
+            flags = {f"{loss_family}-{name}": value for name, value in algorithm_options.items()}
             both = sorted(flags.keys() & options.keys())
             if both:
                 raise DeployConfigError(
-                    f"recipe.objective and training.options both set {', '.join(both)}; keep it in recipe.objective"
+                    f"recipe.algorithm and training.options both set {', '.join(both)}; keep it in recipe.algorithm"
                 )
             options = {"loss-type": resolve_loss_family(loss_family, recipe).loss_type, **options, **flags}
         return {

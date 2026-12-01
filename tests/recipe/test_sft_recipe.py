@@ -347,6 +347,7 @@ def test_sft_recipe_resolves_by_dotted_reference_and_builds_its_stages() -> None
     assert SftObjective.rollout_unit == "sample"
     pipeline = recipe.stages().build(PipelineContext("science", TeacherContextReport))
     assert isinstance(pipeline.record2sample, SFTSamples)
+    assert pipeline.record2sample.settings == SFTSettings(target="response", max_tokens=8)
     assert (pipeline.record2sample.target, pipeline.record2sample.max_tokens) == ("response", 8)
     assert isinstance(pipeline.sample2job, DistillJobData)
     assert pipeline.sample2job.buffer_size == 256

@@ -23,7 +23,7 @@ from reef.core.plugins import PluginConfigError
 from reef.recipe.generated_tasks.generator import RolledOutTask
 from reef.recipe.generated_tasks.pool import PoolReview, RetiredTask, pool_reviews, retired_tasks, task_uses
 from reef.recipe.generated_tasks.results import rollout_results
-from reef.recipe.generated_tasks.stages import GeneratedTaskSamples, GeneratedTaskSettings
+from reef.recipe.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.recipe.generated_tasks.training import TaskUse, task_items
 from reef.storage.data.tasks import TaskStore
 from reef.storage.scenario.samples import TrainerSamples, stage_item_id

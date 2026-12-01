@@ -20,10 +20,13 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
-from reef.core.job_data import TrajectorySample
+from reef.core.job_data import JobData, TrajectorySample, trajectories
+from reef.train.objectives import BackendAlgorithm
 from reef.train.tinker_backend.config import ScoreCentering
+from reef.train.tinker_backend.schedule import RolloutUnit, StepScheduling, next_steps
+from reef.train.tinker_backend.signals import TrainingSignal
 from reef.train.types.rows import policy_row_violation
 
 #: The sampler log probability of an untrained position's head; its probability is zero in float32.
@@ -129,8 +132,14 @@ class MatrixInput:
             raise ValueError("a float32 Tinker matrix input holds finite numbers")
 
 
-class TinkerLoss(ABC):
-    """One loss family on Tinker: a built-in ``loss_fn`` and the inputs it reads.
+class TinkerLoss(BackendAlgorithm, ABC):
+    """One algorithm on Tinker: what each job trains, a built-in ``loss_fn``, and the inputs it reads.
+
+    Once for each job, ``prepare_job`` gets the job's complete data and returns what the job trains; the default
+    trains every job. ``name`` is the algorithm's name: the value of a job's ``objective`` that selects it.
+    ``supports_multiple_epochs`` is whether the loss stays valid when a job trains its data more
+    than once, and ``rollout_unit`` is the rows that one optimizer step keeps together: ``"sample"`` or
+    ``"comparison_set"``.
 
     ``base_logprobs`` holds one frozen-base log probability per response token
     of each row when ``needs_base_logprobs`` is set and the KL coefficient is
@@ -141,12 +150,37 @@ class TinkerLoss(ABC):
     or is empty for a loss that is no family.
     """
 
+    backend: ClassVar[str] = "tinker"
     loss_family = ""
     loss_fn = "importance_sampling"
     needs_base_logprobs = False
     #: Whether the inputs read each row's rollout log probabilities and the trajectory advantage.
     uses_rollout_log_probs = True
     uses_advantages = True
+    supports_multiple_epochs: bool = False
+    rollout_unit: RolloutUnit = "sample"
+
+    def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+        """What one job trains, from the job's complete data and the algorithm's state after the jobs before.
+
+        The result says whether the job trains, gives each sample's advantage when the loss reads one, and
+        proposes the next state; the component commits the state with the job's last checkpoint. The method
+        mutates neither argument. Default: every job trains, without advantages, and the state counts the jobs
+        (``steps``).
+        """
+        steps = next_steps(state)
+        return TrainingSignal("train", {"steps": steps}, {"steps": steps, "samples": len(trajectories(data))})
+
+    def validate_scheduling(self, scheduling: StepScheduling) -> None:
+        """Raise ``ValueError`` for a job schedule whose passes this algorithm's loss cannot train correctly.
+
+        The default refuses ``epochs`` above 1 without ``supports_multiple_epochs``.
+        """
+        if scheduling.epochs > 1 and not self.supports_multiple_epochs:
+            raise ValueError(
+                f"objective {self.objective_name()!r} does not support {scheduling.epochs} epochs per job: "
+                "its loss is not clipped for off-policy passes"
+            )
 
     @property
     def loss_fn_config(self) -> Mapping[str, float]:
@@ -176,7 +210,7 @@ class TinkerLoss(ABC):
 class ImportanceSamplingLoss(TinkerLoss):
     """The trajectory advantage on every response token the loss mask selects."""
 
-    loss_family = "importance_sampling"
+    name = "importance_sampling"
 
     def check_kl_coef(self, kl_coef: float) -> None:
         if kl_coef:
@@ -256,10 +290,12 @@ class ScoreCenteredLoss(TinkerLoss):
 class CrossEntropyLoss(TinkerLoss):
     """Supervised fine-tuning: Tinker's ``cross_entropy`` on every response token the loss mask selects."""
 
-    loss_family = "sft"
+    name = "sft"
     loss_fn = "cross_entropy"
     uses_rollout_log_probs = False
     uses_advantages = False
+    # The target is fixed and the loss reads no old-policy log probs. Thus each pass trains the same loss.
+    supports_multiple_epochs = True
 
     def check_kl_coef(self, kl_coef: float) -> None:
         if kl_coef:

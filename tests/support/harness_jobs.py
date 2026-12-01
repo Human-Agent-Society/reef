@@ -151,7 +151,7 @@ def harness_recipe(
         evolution=EvolutionSettings(
             **{"binary": str(make_pi_binary(tmp_path)), "state_dir": str(tmp_path / "harness"), **evolution}
         ),
-        evaluation=EvaluationSettings(tasks=tasks, **dict(evaluation or {})),
+        evaluation_settings=EvaluationSettings(tasks=tasks, **dict(evaluation or {})),
         seed=seed,
         worker_executor=ExecutorSettings() if worker_executor is None else worker_executor,
         models=dict(models or {}),

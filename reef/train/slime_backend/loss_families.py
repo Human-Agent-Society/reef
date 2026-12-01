@@ -108,11 +108,13 @@ def resolve_args_loss_family(args: Namespace) -> SlimeAlgorithm:
 def resolve_objective_paths(args: Namespace) -> None:
     """Resolve custom objective function paths onto ``args`` (worker-side).
 
-    Called during worker init.  Imports the algorithm's ``objective`` module
-    (triggering ``@worker_hook`` decorators) and projects each registered
-    dotted path onto ``args``.  A family without an ``objective`` module is
+    Called during worker init.  Imports the algorithm's worker module
+    (``SlimeAlgorithm.worker_module_path``: the module that the class names in
+    ``worker_module``, else ``objective`` beside the class's module), which
+    triggers its ``@worker_hook`` decorators, and projects each registered
+    dotted path onto ``args``.  A family without a worker module is
     skipped when it declares no hooks.  Import failures raised from
-    inside an objective module propagate so a broken worker dependency cannot
+    inside a worker module propagate so a broken worker dependency cannot
     silently disable the training objective.
     """
     loss_family = getattr(args, "loss_family", None)
@@ -125,7 +127,7 @@ def resolve_objective_paths(args: Namespace) -> None:
     if spec.uses_pg_loss_primitive:
         required_hooks.add("custom_pg_loss_function_path")
 
-    module_path = f"{spec.__class__.__module__}.objective"
+    module_path = spec.worker_module_path()
     try:
         importlib.import_module(module_path)
     except ModuleNotFoundError as error:

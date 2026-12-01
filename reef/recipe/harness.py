@@ -1,4 +1,4 @@
-"""The harness evolution recipe: one recipe for every harness evolution method.
+"""The harness evolution recipe: the base of every harness evolution method's recipe.
 
 ``HarnessEvolutionRecipe`` reads the ``evolution`` config section and holds
 it as configuration (RFC #1390). It builds nothing that runs: the service
@@ -7,19 +7,27 @@ builds the ``HarnessTrainingComponent``
 that component builds the method, the scorer and, per scenario component,
 one ``HarnessBackend`` with the evaluator and the selection policy around
 it. The scenario's trainer submits each job to the component, which runs it
-in the training service. A method is a ``reef.train.harness_backend.Method``
-that the deployment names in ``evolution.method``; a method needs no recipe
-of its own. A recipe subclass is for a method whose deployment has other
-defaults, such as its own seed tree::
+in the training service.
+
+A method's recipe is a subclass that names one class for each service::
+
+    class MyRecipe(HarnessEvolutionRecipe):
+        report = ScoredRolloutReport     # control: what a report holds
+        samples = TraceSamples           # samples: what a reported run becomes
+        jobs = TraceJobData              # control: the runs of one step
+        algorithm = MyMethod             # training: the Method that makes the step's tree
+        evaluation = ComparePolicy       # evaluation: whether the step's tree is kept
+
+The first three have these defaults. A deployment may also use the base class and name the
+``reef.train.harness_backend.Method`` in ``evolution.method``::
 
     evolution:
       adapter: pi
       seed: seed/
-      method: recipes.gepa:GEPA
-      models: {reflection: {url: ..., model: ..., api_key_env: OPENAI_API_KEY}}
+      method: methods.add_tool:AddTool
       evaluation:
         tasks: [...]
-        scorer: harness.aime:AIMEAnswerScorer
+        scorer: methods.scoring:ExactAnswer
         policy: compare
 """
 
@@ -37,10 +45,11 @@ from reef.core.activation import ActivationRule
 from reef.core.config import Settings
 from reef.core.errors import ConfigError
 from reef.core.model_metadata import ModelMetadata
-from reef.core.plugins import PluginReference
-from reef.core.reports import ScoredRolloutReport
+from reef.core.plugins import PluginConfigError, PluginReference
+from reef.core.reports import ReportBase, ScoredRolloutReport
+from reef.core.values import deep_merge
 from reef.evaluation.activation import AlwaysActivate
-from reef.evaluation.harness import EvaluationSettings
+from reef.evaluation.harness import EvaluationSettings, PublicationPolicy
 from reef.execution.executor.config import ExecutorSettings, role_executor_settings
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError
@@ -51,9 +60,13 @@ from reef.harness.tree import HarnessTree, validate_tree
 from reef.recipe.base import Recipe
 from reef.recipe.config_fields import ConfigReader, reader_field, section_field
 from reef.recipe.errors import RecipeConfigError
+from reef.samples.base import Record2Sample
 from reef.samples.traces import TraceSamples
+from reef.train.harness_backend.contract import Method
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessSettings, configured_tasks
-from reef.train.pipeline import PipelineSettings, PipelineSpec
+from reef.train.objectives import class_reference
+from reef.train.pipeline import PipelineSettings
+from reef.train.sample2job.base import Sample2Job
 from reef.train.sample2job.traces import TraceJobData, TrainTaskJobData
 
 
@@ -163,12 +176,17 @@ class ServedModelName(ConfigReader):
 class HarnessEvolutionRecipe(Recipe):
     """The configuration of harness evolution of one adapter's harness tree by one method.
 
-    Values: ``evolution`` and ``evaluation`` are the parsed sections, which the loader reads (``section_field``);
+    Values: ``evolution`` and ``evaluation_settings`` are the parsed sections ``evolution`` and
+    ``evolution.evaluation``, which the loader reads (``section_field``);
     the loader reads the next five fields with their readers (``reader_field``).
-    ``evolution`` and ``evaluation`` hold these settings:
+    The two sections hold these settings:
     ``evolution.method`` names the deployment's ``Method``, and
-    ``evaluation.scorer`` and ``evaluation.collector`` the scorer and the
-    collector. ``seed`` is the first tree of a new scenario. ``models`` and
+    ``evaluation_settings.scorer`` and ``evaluation_settings.collector`` the scorer and the
+    collector. A subclass that names :attr:`algorithm` has that class as its
+    ``evolution.method``, and ``__post_init__`` refuses a deployment that
+    names another method. A subclass that names :attr:`evaluation` has that
+    class's ``policy_name`` as the default of ``evolution.evaluation.policy``;
+    a deployment may name another policy. ``seed`` is the first tree of a new scenario. ``models`` and
     ``model_metadata`` are the parsed ``evolution`` entries.
     ``worker_executor`` places the run workers (``execution.evolution``).
     ``model_name`` is ``model.path``, the served model's name when the
@@ -189,7 +207,7 @@ class HarnessEvolutionRecipe(Recipe):
     evolution: EvolutionSettings = section_field(
         "evolution", required="harness evolution requires an 'evolution' config section"
     )
-    evaluation: EvaluationSettings = section_field(
+    evaluation_settings: EvaluationSettings = section_field(
         "evolution.evaluation", required="harness evolution requires an 'evolution' config section"
     )
     seed: HarnessTree = reader_field(SeedTree(), default_factory=lambda: HarnessTree({}))
@@ -199,10 +217,50 @@ class HarnessEvolutionRecipe(Recipe):
     model_name: str | None = reader_field(ServedModelName(), default=None)
     config_sections: ClassVar[tuple[str, ...]] = ("evolution",)
 
+    # control: a report holds the run's score, and names the run by its references.
+    report: ClassVar[type[ReportBase] | None] = ScoredRolloutReport
+    # samples: one reported run becomes one trace sample.
+    samples: ClassVar[type[Record2Sample]] = TraceSamples
+    # control: the data of one job is the runs of one step of the method.
+    jobs: ClassVar[type[Sample2Job]] = TraceJobData
+
+    algorithm: ClassVar[type[Method] | None] = None
+    """Training: the ``Method`` whose ``run`` makes the tree of each step. None leaves the method to the
+    deployment's ``evolution.method``. The class is the default of ``evolution.method``; a deployment gives the
+    method's own settings in ``evolution.method.config``."""
+
+    evaluation: ClassVar[type[PublicationPolicy] | None] = None
+    """Evaluation, a step of each job in the training service, after the method: the publication policy that
+    decides whether the tree of the step is kept. ``ComparePolicy``,
+    ``FloorPolicy``, ``NoEvaluationPolicy``, or a subclass of one. None leaves the policy to the deployment's
+    ``evolution.evaluation.policy``. The class's ``policy_name`` and ``setting_defaults`` are the defaults of
+    the ``evolution.evaluation`` section. A deployment that sets ``evolution.evaluation.policy`` to another name
+    gets the built-in policy of that name."""
+
     name: str = field(default="harness_evolution", kw_only=True)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        declared = vars(cls)
+        if "algorithm" not in declared and "evaluation" not in declared:
+            return
+        # The classes that the recipe names become defaults of its config sections, under the class's own
+        # ``section_defaults``.
+        evolution: dict[str, Any] = {}
+        algorithm, evaluation = cls.algorithm, cls.evaluation
+        if algorithm is not None:
+            if not (isinstance(algorithm, type) and issubclass(algorithm, Method)):
+                raise TypeError(f"{cls.__name__}.algorithm is a Method class, not {algorithm!r}")
+            evolution["method"] = {"module": class_reference(algorithm)}
+        if evaluation is not None:
+            if not (isinstance(evaluation, type) and issubclass(evaluation, PublicationPolicy)):
+                raise TypeError(f"{cls.__name__}.evaluation is a publication policy class, not {evaluation!r}")
+            evolution["evaluation"] = {**evaluation.setting_defaults, "policy": evaluation.policy_name}
+        cls.section_defaults = deep_merge({"evolution": evolution}, cls.section_defaults)
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        self.check_method()
         try:
             descriptor = get_adapter(self.evolution.adapter)
         except DescriptorError as exc:
@@ -226,15 +284,38 @@ class HarnessEvolutionRecipe(Recipe):
                     "Harbor task directories run in their own containers, which are the runs' boundary: "
                     "set evolution.executor to local"
                 )
-            if offline and self.evaluation.tasks:
+            if offline and self.evaluation_settings.tasks:
                 raise RecipeConfigError(
                     "offline runs play task directories, so the evaluation tasks must be task directories "
                     "too: use evaluation.imported_tasks or evaluation.task_manifest instead of evaluation.tasks"
                 )
-        if self.evaluation.collect_failures and task_directories:
+        if self.evaluation_settings.collect_failures and task_directories:
             raise RecipeConfigError("evaluation.collect_failures adds prompts, and these tasks are task directories")
         # A task manifest is read now, so a deployment with an unreadable one refuses to start.
         self.configured_tasks()
+
+    def check_method(self) -> None:
+        """Raise ``RecipeConfigError`` when the deployment names another method than :attr:`algorithm`."""
+        algorithm = type(self).algorithm
+        if algorithm is None:
+            return
+        try:
+            method_class = Method.referenced_class(Method.reference(self.evolution.method, setting="evolution.method"))
+        except PluginConfigError as exc:
+            raise RecipeConfigError(str(exc)) from exc
+        if method_class is not algorithm:
+            raise RecipeConfigError(
+                f"{type(self).__name__} runs the method {algorithm.__name__}: evolution.method names "
+                f"{method_class.__name__}. Remove its module, or use the recipe of that method"
+            )
+
+    def publication_policy(self) -> type[PublicationPolicy] | None:
+        """The recipe's :attr:`evaluation` class when the deployment keeps its policy, else None: the built-in
+        policy of the name that the deployment sets."""
+        evaluation = type(self).evaluation
+        if evaluation is None or evaluation.policy_name != self.evaluation_settings.policy:
+            return None
+        return evaluation
 
     def runs_offline(self) -> bool:
         """Whether the jobs roll out the imported train tasks (``TrainTaskJobData``)."""
@@ -245,10 +326,11 @@ class HarnessEvolutionRecipe(Recipe):
         tree, the placement of the run workers, and whether the jobs are offline."""
         return HarnessSettings(
             evolution=self.evolution,
-            evaluation=self.evaluation,
+            evaluation=self.evaluation_settings,
             seed=self.seed,
             worker_executor=self.worker_executor,
             runs_offline=self.runs_offline(),
+            policy=self.publication_policy(),
         )
 
     def task_directories(self, descriptor: AdapterDescriptor) -> bool:
@@ -259,24 +341,16 @@ class HarnessEvolutionRecipe(Recipe):
     def configured_tasks(self) -> tuple[str, ...]:
         """The configured evaluation tasks: ``evaluation.tasks``, or the eval tasks the task manifest names."""
         try:
-            return configured_tasks(self.evaluation)
+            return configured_tasks(self.evaluation_settings)
         except ConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
-
-    @property
-    def report_type(self) -> type[ScoredRolloutReport]:
-        return ScoredRolloutReport
-
-    @classmethod
-    def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(record2sample=TraceSamples, sample2job=TraceJobData)
 
     def stages(self) -> PipelineSettings:
         """The pipeline's stages, whose harness stage names the eval split in each job when the jobs evaluate on the
         imported tasks (``evolution.evaluation.imported_tasks``)."""
         stages = super().stages()
         sample2job = stages.sample2job
-        if not self.evaluation.imported_tasks or not issubclass(sample2job.plugin_class, TraceJobData):
+        if not self.evaluation_settings.imported_tasks or not issubclass(sample2job.plugin_class, TraceJobData):
             return stages
         config = {**sample2job.config, "evaluation_split": True}
         return replace(stages, sample2job=replace(sample2job, config=config))

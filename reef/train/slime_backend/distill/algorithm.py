@@ -2,8 +2,9 @@
 
 A recipe's family is a thin subclass of :class:`DistillAlgorithm`: it names
 itself (``loss_family``), carries its defaults in a :class:`DistillAlgorithmSettings`
-subclass, and its ``objective.py`` forwards the worker hooks to
-:mod:`.objective`. Everything else, the wire row, the flags, the validation,
+subclass, and its worker module forwards the worker hooks to
+:mod:`.objective` or writes them with that module's step functions.
+Everything else, the wire row, the flags, the validation,
 lives here, so SDFT, SDPO and OPD differ only in their prefix, their
 defaults and how their stages build the teacher's prompt.
 

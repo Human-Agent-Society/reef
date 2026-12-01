@@ -28,33 +28,14 @@ class ThresholdSamples(ReportSamples):
     """One report becomes one sample, with no score filtering; every report by itself, or in ``grouping``'s groups.
     A sample goes stale when it lags more than ``max_artifact_lag`` artifacts behind the served one."""
 
-    def __init__(
-        self,
-        context: PipelineContext,
-        settings: ThresholdSettings | None = None,
-        *,
-        grouping: ReportGrouping | None = None,
-    ) -> None:
-        settings = ThresholdSettings() if settings is None else settings
-        super().__init__(context, grouping)
-        self.assembly = SampleAssembly(settings)
-        self.max_artifact_lag = settings.max_artifact_lag
-
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        environ: Mapping[str, str],
-    ) -> Self:
-        return cls(context, ThresholdSettings.parse(config, plugin_class=cls))
+    settings_type = ThresholdSettings
+    settings: ThresholdSettings
 
     def is_stale(self, samples: Sequence[Sample], served: ServedArtifacts) -> bool:
-        return lags_behind(samples, served, self.max_artifact_lag)
+        return lags_behind(samples, served, self.settings.max_artifact_lag)
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:
-        return self.assembly.build(context, context.require_score())
+        return SampleAssembly(self.settings).build(context, context.require_score())
 
 
 class ThresholdJobData(Sample2Job):

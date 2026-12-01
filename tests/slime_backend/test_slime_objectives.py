@@ -9,10 +9,10 @@ import pytest
 from tests.support.objectives import SLIME_OBJECTIVES
 from tests.support.trajectories import policy_trajectory
 
-from recipes.sao.slime import SaoObjective
-from recipes.tttd.objective import adaptive_entropic_advantages
+from recipes.sao.slime.algorithm import SaoAlgorithm
+from recipes.tttd.advantages import adaptive_entropic_advantages
 from recipes.tttd.recipe import TTTDRecipe
-from recipes.tttd.slime import TttdObjective
+from recipes.tttd.slime.algorithm import TttdAlgorithm
 from reef.core.plugins import PluginConfigError
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.slime_backend.loss_families import loss_family_reference, resolve_loss_family
@@ -80,8 +80,8 @@ def test_a_class_reference_resolves_without_a_recipe_declaration():
 @pytest.mark.parametrize(
     ("reference", "message"),
     [
-        ("plain_preparation", "must name a class that inherits SlimeObjective"),
-        ("TrainingSignal", "must name a class that inherits SlimeObjective"),
+        ("plain_preparation", "must name a class that inherits SlimeAlgorithm or SlimeObjective"),
+        ("TrainingSignal", "must name a class that inherits SlimeAlgorithm or SlimeObjective"),
         ("MissingObjective", "cannot import Slime objective"),
         ("SlimeObjective", "names an abstract class"),
         ("NoFamilyObjective", "non-empty loss_family"),
@@ -98,7 +98,7 @@ def test_an_unknown_name_lists_the_names_of_the_recipe_and_the_built_ins():
         ValueError,
         match=(
             r"unknown Slime objective 'missing': the recipe provides test-example-objective; "
-            r"the built-in ones are sft, slime_dataset; or name a 'package\.module:Objective' class"
+            r"the built-in ones are sft, slime_dataset; or name a 'package\.module:Algorithm' class"
         ),
     ):
         resolve_objective("missing", EXAMPLE)
@@ -125,24 +125,24 @@ def test_a_recipe_provides_its_loss_family_with_its_objective():
     objective = resolve_objective("tttd", recipe)
     assert resolve_loss_family(objective.loss_family, recipe).loss_family == "tttd"
     # The worker process imports the family by the reference that the driver stamps.
-    assert loss_family_reference("tttd", recipe) == "recipes.tttd.slime:TttdAlgorithm"
+    assert loss_family_reference("tttd", recipe) == "recipes.tttd.slime.algorithm:TttdAlgorithm"
     assert loss_family_reference("tttd") is None
 
 
 def test_a_job_checks_its_schedule_against_its_objective():
     # An objective only says what its loss tolerates: SAO's clipped ratio
     # accepts a second pass, TTTD's unclipped importance sampling does not.
-    assert SaoObjective.supports_multiple_epochs is True
-    assert TttdObjective.supports_multiple_epochs is False
+    assert SaoAlgorithm.supports_multiple_epochs is True
+    assert TttdAlgorithm.supports_multiple_epochs is False
     resolve_objective("sao", SLIME_OBJECTIVES).validate_scheduling(StepScheduling(epochs=2))
     with pytest.raises(ValueError, match="'tttd' does not support 2 epochs per job"):
         resolve_objective("tttd", SLIME_OBJECTIVES).validate_scheduling(StepScheduling(epochs=2))
-    TttdObjective().validate_scheduling(StepScheduling(shuffle=True))
+    TttdAlgorithm().validate_scheduling(StepScheduling(shuffle=True))
 
 
 def test_objectives_keep_each_sample_its_own_rollout_by_default():
     assert SlimeObjective.rollout_unit == "sample"
-    assert SaoObjective.rollout_unit == TttdObjective.rollout_unit == "sample"
+    assert SaoAlgorithm.rollout_unit == TttdAlgorithm.rollout_unit == "sample"
 
 
 def test_a_skipped_job_keeps_the_proposed_state_without_resolving_a_loss():
@@ -188,8 +188,8 @@ def test_group_advantages_are_computed_before_optimizer_partitioning():
 
 
 def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_class():
-    # The process imports the recipe class that the config names, and nothing that registers an objective. CORAL
-    # names TTTD's classes in its declaration, so no module of recipes.tttd loads before the resolution.
+    # The process imports the recipe class that the config names, and nothing that registers an objective. A recipe
+    # names its algorithm classes, so the recipe's import loads their modules. They load no torch, Ray or Slime.
     subprocess.run(
         [
             sys.executable,
@@ -198,10 +198,8 @@ def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_c
                 "import sys\n"
                 "from reef.recipe.registry import recipe_class_for\n"
                 "coral = recipe_class_for('recipes.beta.coral.recipe:CoralRecipe')\n"
-                "assert not {name for name in sys.modules if name.startswith('recipes.tttd')}\n"
                 "recipes = [coral] + [recipe_class_for(f'recipes.{name}.recipe:{cls}') for name, cls in (\n"
                 "    ('tttd', 'TTTDRecipe'), ('sao', 'SAORecipe'), ('openclawrl', 'OpenClawRLRecipe'))]\n"
-                "assert not {'recipes.tttd.slime', 'recipes.tttd.tinker', 'recipes.sao.slime'} & sys.modules.keys()\n"
                 "from reef.train.slime_backend.loss_families import loss_family_reference, resolve_loss_family\n"
                 "from reef.train.slime_backend.objectives import resolve_objective\n"
                 "from reef.train.slime_backend.schedule import StepScheduling\n"

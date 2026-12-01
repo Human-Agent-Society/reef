@@ -316,7 +316,9 @@ class _ImportingHarnessRecipe(TextHarnessRecipe):
 def importing_recipe() -> CompositeRecipe:
     """The two trainer recipe whose harness takes imports; its weights take none."""
     harness = _ImportingHarnessRecipe(
-        evolution=EvolutionSettings(), evaluation=EvaluationSettings(policy="none"), start=seeded_start(HARNESS)
+        evolution=EvolutionSettings(),
+        evaluation_settings=EvaluationSettings(policy="none"),
+        start=seeded_start(HARNESS),
     )
     return two_trainer_recipe(harness=harness)
 

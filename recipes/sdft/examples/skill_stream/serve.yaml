@@ -51,8 +51,8 @@ recipe:
   jobs:
     # The fewest samples of one job: one optimizer step of Slime's global batch.
     job-samples: ${training.config.global_batch_size}
-  # The sdft loss family: the backend's distillation loss over the self-teacher's whole distributions.
-  objective:
+  # The sdft algorithm: the backend's distillation loss over the self-teacher's whole distributions.
+  algorithm:
     teacher: "self"
     divergence: "forward"
     importance-sampling-cap: "2.0"

@@ -939,8 +939,7 @@ def test_deployment_preserves_remote_model_and_discovers_without_sdk(tmp_path, m
             "-c",
             (
                 "import sys; import reef.train.tinker_backend.launch; import recipes.tttd; "
-                "assert 'tinker' not in sys.modules; assert 'torch' not in sys.modules; "
-                "assert 'reef.train.tinker_backend.losses' not in sys.modules"
+                "assert 'tinker' not in sys.modules; assert 'torch' not in sys.modules"
             ),
         ],
         capture_output=True,

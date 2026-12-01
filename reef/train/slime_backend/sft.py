@@ -17,9 +17,11 @@ from reef.train.slime_backend.algorithm import SlimeAlgorithm
 class SftAlgorithm(SlimeAlgorithm):
     """Train each response token that the loss mask selects, with the same weight. Rollout log probs are not necessary."""
 
-    loss_family = "sft"
+    name = "sft"
     loss_type = "sft_loss"
     advantages = "forbidden"
+    # The target is fixed and the loss reads no old-policy log probs. Thus each pass trains the same loss.
+    supports_multiple_epochs = True
     forbidden_advantages_message = (
         "sft ignores advantages: Slime's sft_loss trains each response token with the same weight. "
         "It would silently discard the advantages of the payload. For a reward-weighted objective, "

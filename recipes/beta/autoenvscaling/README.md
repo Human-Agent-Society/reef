@@ -171,7 +171,7 @@ autoenvscaling/
   sources.py               the sources file and the session text
   tmax.py                  converts TMax tasks into seed tasks
   tmax_verifier.sh         a converted TMax task's verifier
-  tinker.py                the Tinker objective
+  tinker.py                the Tinker algorithm of a task job
   examples/
     recorded_sessions/serve-tinker.yaml  pi rebuilds recorded sessions, on Tinker
     tmax_seeds/serve-tinker.yaml         TMax seeds and Claude Code's variants, on Tinker

@@ -10,10 +10,9 @@ Learning methods
 ----------------
 
 - `Recipe <../developer-guide/write-a-recipe.rst>`__ selects the pipeline and components for a scenario.
-- `Record2Sample <../developer-guide/write-a-recipe.rst#samples-the-samples-of-a-report>`__ selects records and makes samples.
-  `Sample2Job <../developer-guide/write-a-recipe.rst#control-the-data-of-a-job>`__ groups samples into a training job.
-- A `training objective <../developer-guide/write-a-recipe.rst#training-the-objective>`__ prepares the training signal.
-  A `loss family <../developer-guide/loss-families.rst>`__ computes the loss.
+- `Record2Sample <../developer-guide/write-a-recipe.rst#the-samples-samples-service>`__ selects records and makes samples.
+  `Sample2Job <../developer-guide/write-a-recipe.rst#the-jobs-control>`__ groups samples into a training job.
+- An `algorithm <../developer-guide/write-an-algorithm.rst>`__ says what each job trains, and computes the loss.
 - A harness `Method <../developer-guide/write-a-harness-method.rst>`__ writes a candidate tree in the job workspace.
 - `ComponentSpec <../developer-guide/components.rst>`__ declares a component in a scenario snapshot.
 

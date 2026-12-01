@@ -17,12 +17,17 @@ decides whether it serves. ``evolution.evaluation.policy`` names one policy:
     whose runs all failed does not pass.
 ``none``
     Run no task; keep every candidate that passed validation.
+
+A recipe names its policy class in ``HarnessEvolutionRecipe.evaluation``: one of the three classes, or a subclass
+that fixes a setting (``setting_defaults``) or decides in its own way (``decide``).
 """
 
 from __future__ import annotations
 
 import math
 from abc import ABC
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any, ClassVar
 
 from reef.core.evaluation import (
@@ -41,7 +46,22 @@ POLICIES = ("compare", "floor", "none")
 STATISTICS = ("wins", "mean")
 
 
-class TaskScorePolicy(CandidateEvaluationPlugin, ABC):
+class PublicationPolicy(CandidateEvaluationPlugin, ABC):
+    """The base of the publication policies of harness evolution: what a recipe's ``evaluation`` names.
+
+    Values: ``policy_name`` is the ``evolution.evaluation.policy`` name of the class, one of ``POLICIES``; a
+    subclass of a built-in policy keeps its name, and the harness training component builds the subclass as it
+    builds that policy. ``setting_defaults`` maps keys of the ``evolution.evaluation`` section to the values that a
+    recipe with this class has unless the deployment sets them: for example ``{"statistic": "mean"}``.
+    Purpose: ``HarnessEvolutionRecipe.evaluation`` names a subclass; the recipe reads the two values, and the
+    harness training component builds the class for each scenario component (``build_policy``).
+    """
+
+    policy_name: ClassVar[str]
+    setting_defaults: ClassVar[Mapping[str, Any]] = MappingProxyType({})
+
+
+class TaskScorePolicy(PublicationPolicy, ABC):
     """A publication policy that decides by the scores of evaluation runs.
 
     Values: ``evaluator`` scores the candidate; ``sides`` are the sides each
@@ -72,6 +92,8 @@ class ComparePolicy(TaskScorePolicy):
     above ``min_margin``; for ``mean``, both sides have a ``mean_score`` and
     the candidate's exceeds the head's by more than ``min_margin``.
     """
+
+    policy_name = "compare"
 
     def __init__(self, evaluator: HarnessCandidateEvaluator, *, statistic: str = "wins", min_margin: float = 0.0):
         if statistic not in STATISTICS:
@@ -126,6 +148,7 @@ class FloorPolicy(TaskScorePolicy):
     not fail, and every such run scores at least ``floor_score``.
     """
 
+    policy_name = "floor"
     sides = ("candidate",)
 
     def __init__(self, evaluator: HarnessCandidateEvaluator, *, floor_score: float = 1.0) -> None:
@@ -159,12 +182,14 @@ class FloorPolicy(TaskScorePolicy):
         )
 
 
-class NoEvaluationPolicy(CandidateEvaluationPlugin):
+class NoEvaluationPolicy(PublicationPolicy):
     """Keep every candidate that passed validation, without running a run.
 
     Purpose: the harness training component builds it for ``policy: none``; its
     evaluation result holds no scores.
     """
+
+    policy_name = "none"
 
     def evaluate(self, candidate: UpdateCandidate) -> EvaluationResult:
         return EvaluationResult(evaluator="none", evaluator_version="1", metrics={"evaluation_sides": []})
@@ -173,11 +198,19 @@ class NoEvaluationPolicy(CandidateEvaluationPlugin):
         return SelectionDecision(True, "none", "the deployment keeps every valid candidate", evaluation)
 
 
+#: The built-in policy class of each ``evolution.evaluation.policy`` name.
+POLICY_CLASSES: Mapping[str, type[PublicationPolicy]] = MappingProxyType(
+    {policy.policy_name: policy for policy in (ComparePolicy, FloorPolicy, NoEvaluationPolicy)}
+)
+
+
 __all__ = [
     "POLICIES",
+    "POLICY_CLASSES",
     "STATISTICS",
     "ComparePolicy",
     "FloorPolicy",
     "NoEvaluationPolicy",
+    "PublicationPolicy",
     "TaskScorePolicy",
 ]

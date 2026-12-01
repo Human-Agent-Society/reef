@@ -40,6 +40,7 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.generated_tasks import GeneratedTaskJobData, GeneratedTaskRecipe
+from reef.recipe.generated_tasks.generation import DeliveryJob, GenerationJob, GenerationOutcome
 from reef.recipe.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
@@ -49,14 +50,8 @@ from reef.recipe.generated_tasks.generator import (
     TaskValidationResult,
 )
 from reef.recipe.generated_tasks.results import TaskRolloutResult, delivered_generations, rollout_results
-from reef.recipe.generated_tasks.stages import (
-    DeliveryJob,
-    GeneratedTaskSamples,
-    GenerationJob,
-    GenerationOutcome,
-    StoredGeneratorState,
-    train_task_names,
-)
+from reef.recipe.generated_tasks.samples import GeneratedTaskSamples, StoredGeneratorState
+from reef.recipe.generated_tasks.training import train_task_names
 from reef.recipe.loading import load_recipe
 from reef.samples import NoSamples, Record2Sample, RecordSet, SampleResult
 from reef.samples.context import PipelineContext
@@ -783,8 +778,9 @@ def training_live(component: TrainingComponent | None = None) -> LiveObjects:
 def test_the_recipe_binds_the_objective_and_its_stages() -> None:
     assert GeneratedTaskRecipe.pipeline_spec().sample2job is GeneratedTaskJobData
     assert GeneratedTaskRecipe.default_parameters() == {}, "the deployment names the objective"
-    assert GeneratedTaskRecipe.report_type.fget(GeneratedTaskRecipe) is ScoredRolloutReport  # type: ignore[union-attr]
+    assert GeneratedTaskRecipe.report is ScoredRolloutReport
     recipe = training_recipe()
+    assert recipe.report_type is ScoredRolloutReport
     check_recipe_objects(recipe, training_live())
     assert recipe.parameters_by_kind()["task"]["rollout"] == ROLLOUT, "every job is a task job"
     built = recipe.stages().build(PipelineContext("one"))

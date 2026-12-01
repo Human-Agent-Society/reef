@@ -59,8 +59,8 @@ def test_sao_takes_its_lag_bound_in_its_own_settings() -> None:
             recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT
         ).pipeline.record2sample
 
-    assert stage({}).max_artifact_lag == 0
-    assert stage({"max_artifact_lag": 18}).max_artifact_lag == 18
+    assert stage({}).settings.max_artifact_lag == 0
+    assert stage({"max_artifact_lag": 18}).settings.max_artifact_lag == 18
     with pytest.raises(PluginConfigError, match="max_artifact_lag must be a non-negative int"):
         stage({"max_artifact_lag": -1})
 
@@ -279,7 +279,7 @@ def test_recipe_factory_keeps_method_configuration_inside_recipe() -> None:
 
     assert isinstance(recipe, TTTDRecipe)
     record2sample = recipe.stages().build(PipelineContext("math")).record2sample
-    assert (record2sample.groups_per_step, record2sample.rollouts_per_group) == (2, 3)
+    assert (record2sample.settings.groups_per_step, record2sample.settings.rollouts_per_group) == (2, 3)
 
 
 def test_recipe_factory_refuses_a_stage_setting_in_the_recipe_config() -> None:

@@ -18,10 +18,10 @@ import time
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 from reef.core.job_data import Sample, TaskSample, TrajectorySample
-from reef.core.plugins import NoSettings
+from reef.core.plugins import NoSettings, PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import ReportBase, ReportValidationError, validate_report_payload
 from reef.core.trajectories import make_trajectory
@@ -252,26 +252,51 @@ class ReportSamples(Record2Sample):
     tracking, and group slots preserve retry behavior. Release keeps every live report and the inference records that
     it references.
 
-    * ``grouping``: which reports train, and how they form groups; ``None`` trains every valid report by itself.
-    * ``exclusive_sources``: a report that ends owns its referenced inference records outright. Use it when each
-      report has its own inferences, as one scored rollout or one distillation sample does.
+    A subclass declares the rest as class attributes and one hook. It needs no constructor and no ``from_config``
+    of its own:
 
-    It takes no config.
+    * ``settings_type``: the settings dataclass that the stage's config parses into; the default takes no config.
+      The stage reads the parsed value as ``self.settings``.
+    * ``exclusive_sources``: whether a report that ends owns its referenced inference records outright. A subclass
+      sets it to True when each report has its own inferences, as one scored rollout or one distillation sample
+      does. The default is False.
+    * ``make_grouping``: which reports train, and how they form groups. The default trains every valid report by
+      itself. A subclass returns its ``ReportGrouping``, which can depend on ``self.settings``.
+
+    Values: ``settings`` is a value of ``settings_type``, and ``grouping`` is the stage's one ``ReportGrouping``.
+    The constructor sets both.
     """
+
+    #: The settings dataclass of the stage's config (``recipe.samples`` of a deployment file).
+    settings_type: ClassVar[type[PluginSettings]] = NoSettings
+    #: Whether a report that ends owns its referenced inference records outright (``end_report``).
+    exclusive_sources: ClassVar[bool] = False
 
     def __init__(
         self,
         context: PipelineContext,
-        grouping: ReportGrouping | None = None,
+        settings: PluginSettings | None = None,
         *,
-        exclusive_sources: bool = False,
+        grouping: ReportGrouping | None = None,
     ) -> None:
+        """The stage of one scenario.
+
+        ``settings`` is the stage's parsed config; None takes the defaults of ``settings_type``. ``grouping``
+        replaces the grouping of ``make_grouping``, for a caller that holds its grouping as an object.
+        ``TypeError``: ``settings`` is not a value of ``settings_type``.
+        """
         super().__init__()
+        settings = self.settings_type() if settings is None else settings
+        if not isinstance(settings, self.settings_type):
+            raise TypeError(
+                f"{type(self).__name__} takes {self.settings_type.__name__} settings, not {type(settings).__name__}"
+            )
+        #: The stage's config, a value of ``settings_type``. ``make_grouping`` reads it, so it is set first.
+        self.settings: PluginSettings = settings
         self.scenario = context.scenario
         self.report_type = context.report_type
         self.admitted_report_type = context.admitted_report_type
-        self.grouping = ReportGrouping() if grouping is None else grouping
-        self.exclusive_sources = exclusive_sources
+        self.grouping = self.make_grouping() if grouping is None else grouping
         #: The inference records, by ID, until their release.
         self.inferences: dict[str, AgentRecord] = {}
         #: The trajectories of the inference records that the stage read.
@@ -286,9 +311,21 @@ class ReportSamples(Record2Sample):
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
-        """Every valid report trains by itself. A subclass with a grouping or settings overrides it."""
-        NoSettings.parse(config, plugin_class=cls)
-        return cls(context)
+        """The stage of one scenario, with ``config`` parsed by ``settings_type`` as its ``settings``.
+
+        A subclass overrides it only when its constructor takes more than the context and the settings, as a
+        stage that holds live objects does.
+        """
+        return cls(context, cls.settings_type.parse(config, plugin_class=cls))
+
+    def make_grouping(self) -> ReportGrouping:
+        """Which reports train, and how they form groups: the stage's grouping.
+
+        The default trains every valid report by itself. A subclass returns its own ``ReportGrouping``. The
+        constructor calls it one time, after it set ``self.settings``, so the hook can read the settings. The
+        fields that a subclass's constructor sets do not exist yet.
+        """
+        return ReportGrouping()
 
     def make_sample(self, context: ReportContext) -> Sample | SkippedReport:
         """Assemble valid feedback into data; raise on a broken training contract.

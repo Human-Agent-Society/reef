@@ -22,8 +22,10 @@ class NamedReportSamples(ReportSamples):
     """Each report becomes a task named after it, in the groups of ``grouping``; a terminal report owns its sources.
     ``fail_assembly`` breaks the training contract."""
 
+    exclusive_sources = True
+
     def __init__(self, context: PipelineContext, grouping: ReportGrouping | None = None) -> None:
-        super().__init__(context, grouping, exclusive_sources=True)
+        super().__init__(context, grouping=grouping)
         self.assembled: list[str] = []
         self.fail_assembly = False
 

@@ -29,7 +29,7 @@ To learn from demonstrations, use [SDFT](../sdft/README.md).
 - One of two teachers:
   - a teacher engine: the `teacher` section starts a frozen SGLang model on its own GPUs. It must use the student's
     tokenizer, and Slime's `rollout-temperature` must be 1;
-  - a teacher checkpoint (`recipe.objective.teacher-checkpoint`) with the student's architecture, parallel layout and token ids.
+  - a teacher checkpoint (`recipe.algorithm.teacher-checkpoint`) with the student's architecture, parallel layout and token ids.
 - Sequences that fit the teacher's context. A scoring failure stops training before the step.
 
 ## Run the example
@@ -49,15 +49,16 @@ The example distils Qwen3-32B into a Qwen3-8B-Base SFT student for 55 updates. I
 
 ## Configuration
 
-- `teacher.model-path` and `teacher.num-gpus`: the teacher engine. Set `recipe.objective.teacher: separate`
-  with it. The engine takes the place of `recipe.objective.teacher-checkpoint`: set only one of the two.
+- `teacher.model-path` and `teacher.num-gpus`: the teacher engine. Set `recipe.algorithm.teacher: separate`
+  with it. The engine takes the place of `recipe.algorithm.teacher-checkpoint`: set only one of the two.
 - `recipe.jobs.job-samples`: set it to Slime's `global-batch-size`. Sample the next batch after the
   new artifact serves.
 - `recipe.samples.max-teacher-tokens`: the longest teacher sequence that trains (0, no limit, by
   default).
-- `recipe.objective`: the options of the
+- `recipe.algorithm`: the options of the
   [distillation base](../../reef/train/slime_backend/distill/algorithm.py), each the Slime flag `opd-<name>`. The
-  defaults are the method's ([`OpdSettings`](slime/__init__.py)); another divergence changes the method.
+  defaults are the method's ([`OpdSettings`](slime/algorithm.py)); another divergence changes the method, and
+  the workers then run the general hooks of the distillation base.
   `advantage-clip: 1.0` bounds the teacher-student log-prob difference in the gradient to `[-1, 1]`; it needs the
   default `top-k-distribution: renormalized`.
 
@@ -71,14 +72,16 @@ other keys.
 
 ## Files
 
+Each file holds the part of the method that one service runs:
+
 ```text
 opd/
-  __init__.py            exports the recipe and its stage; registers the opd objective
-  recipe.py              OPDRecipe: the report contract TeacherContextReport, the opd objective, the stages
-  stages.py              OPDSamples: the student's call, whose rendered sequence the teacher scores
+  __init__.py            exports the recipe and its samples stage
+  recipe.py              OPDRecipe: the class of each step; the report is TeacherContextReport
+  samples.py             samples service: the student's call, whose rendered sequence the teacher scores
   slime/
-    __init__.py          the Slime loss family: OPD's defaults on the distillation base
-    objective.py         the worker hooks: the distillation loss and the teacher pass
+    algorithm.py         training service: OPD's settings; a teacher engine scores the batch here
+    worker.py            GPU workers: the pass of a teacher checkpoint before each step, and the loss of each step
   examples/
     math/                DeepMath prompts and AIME'24 evaluation through a reef_client driver
 ```
