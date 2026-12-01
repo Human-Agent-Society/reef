@@ -50,8 +50,9 @@ every ten steps. `SDFT_STEPS=2 ./run.sh --stream smoke` checks the stack.
 - `recipe.samples.context-template`: the demonstration block of the teacher prompt
   ([`SDFTSettings`](samples.py)).
 - `recipe.algorithm`: the options of the
-  [distillation base](../../reef/train/slime_backend/distill/algorithm.py), each the Slime flag `sdft-<name>`. The
-  example sets `teacher-update-rate: 0`, a frozen teacher; its runs with a moving teacher collapsed.
+  [distillation base](../../reef/train/slime_backend/distill/algorithm.py), each the Slime flag `sdft-<name>`.
+  The self-teacher is a copy of the weights that a job starts with, and `teacher-update-rate` moves it between
+  the steps of one job. The skill stream sets `teacher-update-rate: 0`; its runs with a moving teacher collapsed.
   SDFT's method is `teacher: self` with `top-k: 0`. With `teacher: separate` or a `top-k` above 0, the workers
   run the general hooks of the distillation base.
   The recipe refuses an `optimization` section.
@@ -74,10 +75,10 @@ sdft/
   recipe.py              SDFTRecipe: the class of each step; the report is TeacherContextReport
   samples.py             samples service: the teacher's request is the student's request with the demonstration
   slime/
-    objective.py         training service, once for each job: every job trains
-    algorithm.py         training service: SDFT's settings; a sample's row holds its teacher sequence
+    algorithm.py         training service: every job trains; SDFT's settings; a sample's row holds its teacher sequence
     worker.py            GPU workers: the self-teacher's pass before each step, and the KL loss of each step
   examples/
+    quickstart/          two GPUs: teach an answer format from demonstrations
     skill_stream/        Tool Use, then Science Q&A, against an SFT control
 ```
 

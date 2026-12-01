@@ -1,8 +1,8 @@
 """Common contract for algorithms exposed by the Slime training backend.
 
 Subclass :class:`SlimeAlgorithm`, set the class attributes, implement the
-abstract method, and declare the class in the recipe's
-``WeightTrainingRecipe.objectives`` (``reef.train.slime_backend.loss_families``)::
+abstract method, and name the class in the recipe's
+``WeightTrainingRecipe.algorithm``::
 
     class MyAlgo(SlimeAlgorithm):
         name = "my-algo"
@@ -53,27 +53,24 @@ the module ``objective`` beside its own module.
 ``bind()`` returns a runtime-bound instance (``self`` for stateless algorithms;
 override to carry per-run state such as a teacher client or a train schedule).
 
-Adding a family
----------------
+Adding an algorithm
+-------------------
 
-A family lives in its method package beside its worker hooks:
-
-    my_method/slime/
-      __init__.py     the spec: a SlimeAlgorithm subclass, no torch; when the
-                      family's wire row is not the default five columns, its
-                      row shaper and payload builder live here too
-      objective.py    the @worker_hook hooks, torch (worker side)
-      <concern>.py    further worker-side torch modules, imported only from
-                      objective.py's hooks (e.g. a Megatron teacher)
-
-A family whose files follow the services names its worker module instead, as
-SDFT does:
+An algorithm lives in its method package, in two modules by the process that
+runs each, as SDFT's does:
 
     my_method/slime/
-      objective.py    the SlimeObjective subclass: what one job trains
-      algorithm.py    the spec, no torch, with
-                      ``worker_module = "my_method.slime.worker"``
+      algorithm.py    the SlimeAlgorithm subclass and its settings, no torch,
+                      with ``worker_module = "my_method.slime.worker"``; when
+                      the wire row is not the default five columns, its row
+                      shaper and payload builder live here or in a module
+                      beside it
       worker.py       the @worker_hook hooks, torch (worker side)
+      <concern>.py    further worker-side torch modules, imported only from
+                      worker.py's hooks (e.g. a Megatron teacher)
+
+A class that names no ``worker_module`` has the module ``objective`` beside its
+own module, the older layout.
 
 Register each declared hook with ``@worker_hook`` so the worker resolves and
 validates it at init time::
@@ -81,9 +78,9 @@ validates it at init time::
     @worker_hook("custom_loss_function_path")
     def my_loss(args, batch, logits, sum_of_sample_mean): ...
 
-The recipe names the objective and the family by reference in
-``WeightTrainingRecipe.objectives``, so the package's public half never imports
-the Slime side. The first resolution of the objective imports ``my_method.slime``.
+The recipe names the class in ``WeightTrainingRecipe.algorithm``. The recipe's
+module therefore imports the algorithm's module, which imports no torch, Ray or
+Slime; only the workers import the worker module.
 Naming conventions, enforced by
 ``tests/slime_backend/test_slime_algorithm_contract.py``: the spec class is
 ``<Pkg>Algorithm`` and its driver options ``<Pkg>Settings``, both in the

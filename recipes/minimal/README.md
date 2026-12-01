@@ -8,7 +8,7 @@ The smallest complete recipe. Copy it to start a new recipe:
 The served model's weights, with supervised fine-tuning on the agent runs that pass a check of the client.
 A client reports every run, with the last call of the run and the score of its check.
 Each run that scores at least `min-score` becomes one sample. Each job trains every reply of the served model in its
-runs, with cross-entropy (the built-in `sft` objective).
+runs, with cross-entropy (the built-in `sft` algorithm).
 
 ## When to use it
 
@@ -62,7 +62,9 @@ No measured results. The recipe is an example of the recipe contract.
 ```text
 minimal/
   __init__.py            exports MinimalRecipe, PassedRuns and RunReport
-  recipe.py              the report type RunReport, the stage PassedRuns, and MinimalRecipe with the sft objective
+  recipe.py              MinimalRecipe: one class for each service, and the built-in sft algorithm
+  report.py              control: RunReport, what a report holds
+  samples.py             samples: PassedRuns, what a report becomes
   examples/
     client.py            calls the model, reports each run, waits for the new version
     slime/serve.yaml     a deployment on two GPUs

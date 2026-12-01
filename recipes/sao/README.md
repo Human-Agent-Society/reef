@@ -11,9 +11,9 @@ The served model's weights. Each report gives one rollout's receipt and its scor
 {"references": ["<inference receipt>"], "score": 1.0}
 ```
 
-The `sao` objective trains a critic (value model) beside the policy. It calibrates the policy gradient with the DIS
-ratio against the log-probabilities that the serving engine recorded for the rollout. One job holds `job-samples`
-rollouts from as many prompts.
+The `sao` algorithm trains a critic (value model) beside the policy. It calibrates the policy gradient with the DIS
+ratio against the old-policy log-probabilities, which the actor computes with the weights at the start of the job.
+One job holds `job-samples` rollouts from as many prompts.
 
 ## When to use it
 
