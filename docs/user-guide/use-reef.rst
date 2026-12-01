@@ -115,28 +115,18 @@ Every later step is the same:
 
 Steps 2 and 3 show the two calls that a client makes. Step 4 runs them in one script.
 
-The client first makes a **scenario**: one workload, with its own records, samples and versions. Then it waits
-until the scenario's model is ready:
+A client first makes a **scenario**: one workload, with its own records, samples and versions.
 
 .. code:: python
 
-   SCENARIO = "demo"
-   client = ReefClient("http://127.0.0.1:8900", token=os.environ["REEF_TOKEN"], timeout_s=600)
-
-   # A scenario holds one workload: its records, its samples and its versions.
    client.post("/reef/scenarios", SCENARIO, {"name": SCENARIO})
-   while client.get(f"/reef/scenarios/{SCENARIO}/inference/status")["state"] != "ready":
-       time.sleep(5)
 
 A model call is an OpenAI chat completion, sent to Reef:
 
 .. code:: python
 
-   def ask(question: str) -> tuple[str, str]:
-       """One model call through Reef; return the answer and the call's receipt."""
-       request = {"model": "active", "messages": [{"role": "user", "content": question}], "max_tokens": 64}
-       body, receipt = client.inference_with_record(SCENARIO, "/v1/chat/completions", request)
-       return body["choices"][0]["message"]["content"], receipt
+   request = {"model": "active", "messages": [{"role": "user", "content": question}], "max_tokens": 64}
+   body, receipt = client.inference_with_record(SCENARIO, "/v1/chat/completions", request)
 
 - ``model: active`` asks for the version that the scenario serves now.
 - Reef stores the call as a record. The **receipt** is the record's ID. Reef returns it in the response header
@@ -167,12 +157,47 @@ A **report** tells Reef how a run went. It is one call, with the receipt and you
 
 One call and one report do not train yet. In this deployment a job trains four runs
 (``recipe.jobs.job-samples``), and the ``minimal`` recipe trains only the runs that score 1.
-So the example's client asks a sum, checks the answer itself, reports the score, and goes on until four runs have
-scored 1 (`client.py <../../recipes/minimal/examples/client.py>`__):
+The example's client is the whole loop in one script
+(`client.py <../../recipes/minimal/examples/client.py>`__). It sends runs until four have scored 1, waits for the
+version that Reef trains on them, and calls the model again:
 
 .. code:: python
 
-   RUNS_OF_A_JOB = 4
+   SCENARIO = "demo"
+   RUNS_OF_A_JOB = 4  # recipe.jobs.job-samples of the deployment file
+   client = ReefClient("http://127.0.0.1:8900", token=os.environ["REEF_TOKEN"], timeout_s=600)
+
+
+   def wait_until_the_model_serves() -> None:
+       while client.get(f"/reef/scenarios/{SCENARIO}/inference/status")["state"] != "ready":
+           time.sleep(5)
+
+
+   def ask(question: str) -> tuple[str, str]:
+       """One model call through Reef; return the answer and the call's receipt."""
+       request = {"model": "active", "messages": [{"role": "user", "content": question}], "max_tokens": 64}
+       body, receipt = client.inference_with_record(SCENARIO, "/v1/chat/completions", request)
+       return body["choices"][0]["message"]["content"], receipt
+
+
+   def report(receipt: str, score: float) -> None:
+       """Report on the run that ends with the call ``receipt``: the score of your own check."""
+       client.report(SCENARIO, {"score": score}, references=[receipt])
+
+
+   def trained_version() -> dict | None:
+       """The commit of the version that training made, once the scenario serves it."""
+       commits = client.get(f"/reef/scenarios/{SCENARIO}/commits")["commits"]
+       made = [commit for commit in commits if commit["operation"] == "training" and commit["activated"]]
+       return made[-1] if made else None
+
+
+   # A scenario holds one workload: its records, its samples and its versions.
+   client.post("/reef/scenarios", SCENARIO, {"name": SCENARIO})
+   wait_until_the_model_serves()
+
+   # 1. Call and report. The recipe trains only the runs that score 1, and one job trains four runs.
+   #    So the client sends runs until four have scored 1.
    passed, left = 0, 0
    while passed < RUNS_OF_A_JOB:
        answer, receipt = ask(f"What is {left} + 2?")
@@ -181,39 +206,45 @@ scored 1 (`client.py <../../recipes/minimal/examples/client.py>`__):
        print(f"{left} + 2 -> {answer!r}: score {score}")
        passed, left = passed + int(score), left + 1
 
-Then it waits until training made a version and the scenario serves it:
+   # 2. Reef trains one job on the four runs, commits the new version and serves it.
+   while (commit := trained_version()) is None:
+       time.sleep(10)
+   print(f"a new version serves: commit {commit['commit_number']}, train/loss {commit['metrics'].get('train/loss')}")
 
-.. code:: python
+   # 3. The next call gets the new version.
+   wait_until_the_model_serves()
+   answer, _ = ask("What is 20 + 2?")
+   print(f"20 + 2 -> {answer!r}")
 
-   def new_version_serves() -> bool:
-       """Whether training made a version, and the scenario serves it."""
-       commits = client.get(f"/reef/scenarios/{SCENARIO}/commits")["commits"]
-       return any(commit["operation"] == "training" and commit["activated"] for commit in commits)
-
-Run the client in the second terminal:
+Run it in the second terminal:
 
 .. code:: bash
 
    export REEF_TOKEN=reef-local
    python recipes/minimal/examples/client.py
 
-After the fourth run that scored 1, Reef has enough samples for a job. Steps 4 to 9 of the figure at the top happen
-now: control makes the job, training trains it, control commits the new version and activates it, and inference
-serves it. Step 7 does not run here: the example keeps the default activation rule, which serves every new version
-at once.
-
-The client prints each run, and then one line when the new version serves:
+The client prints each run, then the version that Reef trained, then the answer of that version. On two GPUs with
+this model the run takes about five minutes:
 
 .. code:: text
 
-   0 + 2 -> 'The answer to 0 + 2 is 2.': score 1.0
-   1 + 2 -> 'The answer is 3.': score 1.0
+   0 + 2 -> '0 + 2 is equal to 2.': score 1.0
+   1 + 2 -> '1 + 2 equals 3.': score 1.0
    2 + 2 -> '2 + 2 equals 4.': score 1.0
-   3 + 2 -> '3 + 2 equals 5.': score 1.0
-   a new version serves
+   3 + 2 -> '3 + 2 is 5.': score 1.0
+   a new version serves: commit 2, train/loss 0.13790160417556763
+   20 + 2 -> '20 + 2 is 22.'
 
-On two GPUs with this model, the whole run takes about five minutes. From now on, ``model: active`` gets the new
-version. A job makes two commits: one when control submits it, and one that holds the new version.
+From now on, ``model: active`` gets the new version. A job makes two commits: one when control submits it, and one
+that holds the new version.
+
+Between the fourth run that scored 1 and the line ``a new version serves``, steps 4 to 9 of the figure at the top
+happen: control makes the job, training trains it, control commits the new version and activates it, and inference
+serves it. Step 7 does not run here: the example keeps the default activation rule, which serves every new version
+at once.
+
+The task of this example is small on purpose: it shows the loop, not a gain. One job of four runs does not change
+what the model answers in a way that you can measure. For workloads with measured results, see `Recipes <recipes.rst>`__.
 
 5. Read the versions and choose which one serves
 ------------------------------------------------
