@@ -54,7 +54,7 @@ every ten steps. `SDFT_STEPS=2 ./run.sh --stream smoke` checks the stack.
   The self-teacher is a copy of the weights that a job starts with, and `teacher-update-rate` moves it between
   the steps of one job. The skill stream sets `teacher-update-rate: 0`; its runs with a moving teacher collapsed.
   SDFT's method is `teacher: self` with `top-k: 0`. With `teacher: separate` or a `top-k` above 0, the workers
-  run the general hooks of the distillation base.
+  run the general functions of the distillation base.
   The recipe refuses an `optimization` section.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the keys of `DistillSamples`

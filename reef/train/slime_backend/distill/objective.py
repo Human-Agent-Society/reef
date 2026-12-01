@@ -1,6 +1,8 @@
 """The worker side of a distillation family: the divergences over the vocabulary shards, the loss and the teacher hook.
 
-A recipe's worker module registers its hooks with ``@worker_hook``. A hook
+A recipe's worker module holds the two worker functions of its algorithm: its
+class names them in ``loss`` and ``before_step``, or the module registers them
+with ``@worker_hook``, the older form. A function
 either forwards to :func:`distill_loss` and :func:`distill_actor_pre_train`,
 which cover every setting of a distillation family, or it writes the steps of
 its own method with the step functions that :func:`distill_loss` is made of:

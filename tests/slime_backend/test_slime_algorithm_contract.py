@@ -17,11 +17,12 @@ from tests.support.objectives import SLIME_OBJECTIVES
 from recipes.sao.slime.algorithm import CRITIC_ATTENTION_PARAM_PATTERN, SaoSchedule
 from recipes.tttd.recipe import TTTDRecipe
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
-from reef.train.slime_backend.algorithm import WORKER_HOOKS, SlimeAlgorithm
+from reef.train.slime_backend.algorithm import WORKER_FUNCTION_ARGUMENTS, WORKER_HOOKS, SlimeAlgorithm
 from reef.train.slime_backend.loss_families import (
     BUILTIN_LOSS_FAMILIES,
     UnknownLossFamilyError,
     loss_family_reference,
+    reset_objective_paths,
     resolve_loss_family,
     resolve_objective_paths,
 )
@@ -78,6 +79,35 @@ class PgPrimitiveToyAlgorithm(_TestAlgorithm):
 class UnnamedAlgorithm(_TestAlgorithm):
     def __init__(self):
         super().__init__(loss_family="")
+
+
+class NamedFunctionsToyAlgorithm(_TestAlgorithm):
+    """A family whose class names its worker functions. A test writes the module ``toy_named_functions``."""
+
+    before_step = "toy_named_functions:toy_objective_actor_pre_train"
+    loss = "toy_named_functions:toy_objective_loss"
+
+    def __init__(self):
+        super().__init__(loss_family="toy_objective", loss_type="custom_loss")
+
+
+class BothFormsToyAlgorithm(_TestAlgorithm):
+    """A family that names its loss, and whose worker module registers a loss and a function before the step."""
+
+    worker_module = "toy_both_forms"
+    loss = "toy_both_forms:toy_objective_loss"
+
+    def __init__(self):
+        super().__init__(loss_family="toy_objective", loss_type="custom_loss")
+
+
+class MissingModuleToyAlgorithm(_TestAlgorithm):
+    """A family that names a function of a module that no process can import."""
+
+    loss = "toy_module_that_does_not_exist:toy_objective_loss"
+
+    def __init__(self):
+        super().__init__(loss_family="toy_objective", loss_type="custom_loss")
 
 
 NOT_A_SPEC = object()
@@ -400,7 +430,7 @@ _ADAPTERS_ROOT = _REPO_ROOT / "reef" / "train" / "slime_backend" / "reef_adapter
 _BUNDLED_FAMILIES = ("opd", "openclawrl", "sao", "sdft", "sdpo", "tttd")
 #: Deprecated flag spellings allowed alongside the canonical --<pkg>-* form.
 _DEPRECATED_FLAG_PREFIXES = ("--openclaw-topk-",)
-#: @worker_hook channel -> required entry-point name for package <pkg>.
+#: Argument of a worker function -> required function name for package <pkg>.
 _OBJECTIVE_ENTRY_NAMES = {
     "custom_loss_function_path": "{pkg}_loss",
     "custom_pg_loss_function_path": "{pkg}_loss",
@@ -571,41 +601,177 @@ def test_spec_and_settings_class_names_follow_the_package() -> None:
 @pytest.mark.parametrize("family", _BUNDLED_FAMILIES)
 def test_objective_entry_points_are_named_by_channel(family: str) -> None:
     pkg = _family_package_name(family)
-    objective_path = _family_worker_file(family)
-    if not objective_path.exists():
-        assert not _EXPECTED_OBJECTIVE_CHANNELS[family], family
-        return
-
-    tree = ast.parse(objective_path.read_text(encoding="utf-8"))
-    registered: dict[str, str] = {}
-    for node in tree.body:
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for decorator in node.decorator_list:
-            if not (
-                isinstance(decorator, ast.Call)
-                and isinstance(decorator.func, ast.Name)
-                and decorator.func.id == "worker_hook"
-                and len(decorator.args) == 1
-                and isinstance(decorator.args[0], ast.Constant)
-                and isinstance(decorator.args[0].value, str)
-            ):
-                continue
-            channel = decorator.args[0].value
-            assert channel not in registered, (family, channel)
-            registered[channel] = node.name
-
-    assert registered.keys() == _EXPECTED_OBJECTIVE_CHANNELS[family], family
-
     spec = resolve_loss_family(family, SLIME_OBJECTIVES)
+
+    # The functions that the class names: each one is a function of the module that its reference names. The
+    # test reads the source, as the training service imports no worker module.
+    named: dict[str, str] = {}
+    for attribute, reference in spec.worker_functions().items():
+        module_name, _, function_name = reference.partition(":")
+        module_tree = ast.parse(_module_source_file(module_name).read_text(encoding="utf-8"))
+        defined = {node.name for node in module_tree.body if isinstance(node, ast.FunctionDef)}
+        assert function_name in defined, (family, attribute, reference)
+        named[WORKER_FUNCTION_ARGUMENTS[attribute]] = function_name
+
+    # The older form: the functions that the worker module registers with ``@worker_hook``.
+    registered: dict[str, str] = {}
+    objective_path = _family_worker_file(family)
+    if objective_path.exists():
+        tree = ast.parse(objective_path.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for decorator in node.decorator_list:
+                if not (
+                    isinstance(decorator, ast.Call)
+                    and isinstance(decorator.func, ast.Name)
+                    and decorator.func.id == "worker_hook"
+                    and len(decorator.args) == 1
+                    and isinstance(decorator.args[0], ast.Constant)
+                    and isinstance(decorator.args[0].value, str)
+                ):
+                    continue
+                channel = decorator.args[0].value
+                assert channel not in registered, (family, channel)
+                registered[channel] = node.name
+
+    # A family gives each function in one form.
+    assert not named.keys() & registered.keys(), family
+    functions = {**registered, **named}
+    assert functions.keys() == _EXPECTED_OBJECTIVE_CHANNELS[family], family
+
     assert frozenset(spec.required_objective_hooks) == _EXPECTED_OBJECTIVE_CHANNELS[family], family
     if spec.loss_type == "custom_loss":
-        assert "custom_loss_function_path" in registered, family
+        assert "custom_loss_function_path" in functions, family
     if spec.uses_pg_loss_primitive:
-        assert "custom_pg_loss_function_path" in registered, family
+        assert "custom_pg_loss_function_path" in functions, family
 
-    for channel, fn_name in registered.items():
+    for channel, fn_name in functions.items():
         assert fn_name == _OBJECTIVE_ENTRY_NAMES[channel].format(pkg=pkg), (channel, fn_name)
+
+
+@pytest.fixture
+def write_module(monkeypatch, tmp_path):
+    """Write the source of a module that a worker of the test imports by name. The module leaves the process,
+    and the registry of the older form, when the test ends."""
+    names: list[str] = []
+
+    def write(name: str, source: str) -> None:
+        (tmp_path / f"{name}.py").write_text(source, encoding="utf-8")
+        names.append(name)
+
+    monkeypatch.syspath_prepend(tmp_path)
+    yield write
+    for name in names:
+        sys.modules.pop(name, None)
+        WORKER_HOOKS.pop(name, None)
+
+
+TOY_WORKER_FUNCTIONS = (
+    "def toy_objective_loss(args, batch, logits, sum_of_sample_mean):\n"
+    "    return None\n"
+    "\n"
+    "def toy_objective_actor_pre_train(actor, rollout_data):\n"
+    "    return None\n"
+)
+
+
+@pytest.mark.unit
+def test_a_worker_sets_the_path_of_each_function_that_the_class_names(write_module) -> None:
+    assert NamedFunctionsToyAlgorithm.worker_functions() == {
+        "before_step": "toy_named_functions:toy_objective_actor_pre_train",
+        "loss": "toy_named_functions:toy_objective_loss",
+    }
+    # The module has no decorator and the class names no worker module.
+    write_module("toy_named_functions", TOY_WORKER_FUNCTIONS)
+    args = SimpleNamespace(loss_family="toy_objective", loss_family_ref=f"{__name__}:NamedFunctionsToyAlgorithm")
+
+    resolve_objective_paths(args)
+
+    # Slime loads a function by its dotted path.
+    assert args.custom_loss_function_path == "toy_named_functions.toy_objective_loss"
+    assert args.reef_actor_pre_train_hook_path == "toy_named_functions.toy_objective_actor_pre_train"
+    assert "toy_named_functions" not in WORKER_HOOKS
+
+    # A job of another family clears the paths of the five kinds of worker function.
+    reset_objective_paths(args)
+    assert [vars(args)[argument] for argument in WORKER_FUNCTION_ARGUMENTS.values()] == [None] * 5
+
+
+@pytest.mark.unit
+def test_a_function_that_the_class_names_replaces_a_registered_one(write_module) -> None:
+    write_module(
+        "toy_both_forms",
+        "from reef.train.slime_backend.algorithm import worker_hook\n"
+        "\n"
+        "@worker_hook('custom_loss_function_path')\n"
+        "def registered_loss(args, batch, logits, sum_of_sample_mean):\n"
+        "    return None\n"
+        "\n"
+        "@worker_hook('reef_actor_pre_train_hook_path')\n"
+        "def toy_objective_actor_pre_train(actor, rollout_data):\n"
+        "    return None\n"
+        "\n"
+        "def toy_objective_loss(args, batch, logits, sum_of_sample_mean):\n"
+        "    return None\n",
+    )
+    args = SimpleNamespace(loss_family="toy_objective", loss_family_ref=f"{__name__}:BothFormsToyAlgorithm")
+
+    resolve_objective_paths(args)
+
+    # The class names the loss: its reference wins over the decorator of the same argument.
+    assert WORKER_HOOKS["toy_both_forms"]["custom_loss_function_path"] == "registered_loss"
+    assert args.custom_loss_function_path == "toy_both_forms.toy_objective_loss"
+    # The class names no function before the step: the registered one stays.
+    assert args.reef_actor_pre_train_hook_path == "toy_both_forms.toy_objective_actor_pre_train"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "recipes.toy.slime.worker.toy_loss",
+        "recipes.toy.slime.worker:",
+        ":toy_loss",
+        "recipes.toy.slime.worker:Losses.toy_loss",
+        "recipes/toy/slime/worker.py:toy_loss",
+        len,
+    ],
+)
+def test_a_class_with_a_malformed_function_reference_is_refused_when_it_is_defined(reference: object) -> None:
+    with pytest.raises(TypeError, match=r"Malformed\.before_step must be a 'package\.module:function' reference"):
+
+        class Malformed(_TestAlgorithm):
+            before_step = reference
+
+
+@pytest.mark.unit
+def test_only_a_worker_imports_a_function_that_the_class_names(monkeypatch, write_module) -> None:
+    # The training service resolves the family and reads its references: it imports no module of a function.
+    reference = f"{__name__}:MissingModuleToyAlgorithm"
+    spec = resolve_loss_family(reference)
+    assert spec.worker_functions() == {"loss": "toy_module_that_does_not_exist:toy_objective_loss"}
+
+    # A worker imports each function at its start. The error names the class, the attribute and the reference.
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            r"MissingModuleToyAlgorithm\.loss names 'toy_module_that_does_not_exist:toy_objective_loss', which the "
+            r"worker cannot import: No module named 'toy_module_that_does_not_exist'"
+        ),
+    ):
+        resolve_objective_paths(SimpleNamespace(loss_family="toy_objective", loss_family_ref=reference))
+
+    # The module imports, and holds no function of that name.
+    write_module("toy_named_functions", TOY_WORKER_FUNCTIONS)
+    monkeypatch.setattr(NamedFunctionsToyAlgorithm, "loss", "toy_named_functions:toy_objective_los")
+    with pytest.raises(
+        RuntimeError,
+        match=r"NamedFunctionsToyAlgorithm\.loss names 'toy_named_functions:toy_objective_los', which the worker",
+    ):
+        resolve_objective_paths(
+            SimpleNamespace(loss_family="toy_objective", loss_family_ref=f"{__name__}:NamedFunctionsToyAlgorithm")
+        )
 
 
 @pytest.mark.unit
@@ -624,32 +790,28 @@ def test_objective_resolution_only_ignores_the_missing_objective_module(monkeypa
 
 
 @pytest.mark.unit
-def test_objective_resolution_imports_the_worker_module_that_the_family_names(monkeypatch, tmp_path) -> None:
-    # A family whose hooks are not in ``objective`` beside its class names their module in ``worker_module``.
+def test_objective_resolution_imports_the_worker_module_that_the_family_names(monkeypatch, write_module) -> None:
+    # The older form: a family names no function. Its worker module registers them with ``@worker_hook``, and the
+    # family names that module in ``worker_module`` when it is not ``objective`` beside its class.
     module_name = "named_worker_module_hooks"
-    (tmp_path / f"{module_name}.py").write_text(
+    write_module(
+        module_name,
         "from reef.train.slime_backend.algorithm import worker_hook\n"
         "\n"
         "@worker_hook('custom_loss_function_path')\n"
         "def toy_objective_loss(args, batch, logits, sum_of_sample_mean):\n"
         "    return None\n",
-        encoding="utf-8",
     )
-    monkeypatch.syspath_prepend(tmp_path)
     monkeypatch.setattr(CustomLossToyAlgorithm, "worker_module", module_name)
     assert CustomLossToyAlgorithm.worker_module_path() == module_name
+    assert CustomLossToyAlgorithm.worker_functions() == {}
     args = SimpleNamespace(loss_family="toy_objective", loss_family_ref=f"{__name__}:CustomLossToyAlgorithm")
-    try:
-        resolve_objective_paths(args)
-    finally:
-        WORKER_HOOKS.pop(module_name, None)
-        sys.modules.pop(module_name, None)
+    resolve_objective_paths(args)
     assert args.custom_loss_function_path == f"{module_name}.toy_objective_loss"
 
-    # A family that names no module keeps the convention; SDFT and SDPO name their modules.
+    # A family that names no module keeps the convention; SDPO names its module.
     assert ToyAlgorithm.worker_module_path() == f"{__name__}.objective"
     assert resolve_loss_family("sdpo", SLIME_OBJECTIVES).worker_module_path() == "recipes.sdpo.slime.worker"
-    assert resolve_loss_family("sdft", SLIME_OBJECTIVES).worker_module_path() == "recipes.sdft.slime.worker"
 
 
 @pytest.mark.unit
@@ -663,7 +825,14 @@ def test_objective_resolution_rejects_a_missing_required_objective_module(monkey
     # The family registers when its package imports; only its objective module is missing.
     resolve_loss_family(TTTD_REFERENCE)
     monkeypatch.setattr(importlib, "import_module", missing_objective)
-    with pytest.raises(RuntimeError, match="requires objective hooks"):
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            r"TttdAlgorithm names no worker function in loss, token_advantages, and its worker module "
+            r"recipes\.tttd\.slime\.worker registers none: the loss family 'tttd' needs "
+            r"custom_advantage_function_path, custom_loss_function_path"
+        ),
+    ):
         resolve_objective_paths(SimpleNamespace(loss_family="tttd", loss_family_ref=TTTD_REFERENCE))
 
 

@@ -509,3 +509,13 @@ def test_switching_a_loss_family_replaces_the_previous_familys_hooks() -> None:
     worker_hooks.switch_loss_family(args)
     assert args.custom_loss_function_path == worker_hooks.SCORE_CENTERED_CUSTOM_LOSS_PATH
     assert args.reef_score_centering_base_loss_path == "recipes.tttd.slime.worker.tttd_loss"
+
+    # SDFT's class names its two functions, and no decorator registers them: the switch clears them too.
+    args = family_args("sdft", score_centering=False)
+    worker_hooks.resolve_objective_paths(args)
+    assert args.custom_loss_function_path == "recipes.sdft.slime.worker.sdft_loss"
+    assert args.reef_actor_pre_train_hook_path == "recipes.sdft.slime.worker.sdft_actor_pre_train"
+    args.loss_family, args.loss_family_ref = "sft", None
+    worker_hooks.switch_loss_family(args)
+    assert args.custom_loss_function_path is None
+    assert args.reef_actor_pre_train_hook_path is None
