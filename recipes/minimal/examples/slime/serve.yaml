@@ -27,8 +27,6 @@ training:
     checkpoint_dir: ${REEF_MINIMAL_STATE_DIR}/checkpoints
     global_batch_size: 4
   options:
-    # Each job saves a checkpoint of several GB. Reef keeps the newest ones under this cap.
-    reef-checkpoint-max-storage: 40GB
     megatron-to-hf-mode: bridge
     load: ${training.config.checkpoint_dir}/megatron
     save: ${training.config.checkpoint_dir}/megatron
