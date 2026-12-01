@@ -1,37 +1,30 @@
-"""CORAL attempts -> grouped policy batches (the training-semantics piece).
+"""Samples: what a report becomes in the CORAL recipe, one attempt as one sample, held until its group is complete.
 
-CORAL's attempt tree already has the shape reef's grouped relative-reward
-training wants: every attempt names its ``parent_hash``, so the siblings of
-one parent form one comparison group — attempts that started from the same
-code and diverged. ``CoralSamples`` groups reports by parent commit
-(``CoralGrouping``) and releases a group as one training unit once
-``group_size`` scored siblings accrued.
+The samples service calls ``make_sample`` once for each stored report, with the report and the model calls that
+it references. A report is one finalized CORAL attempt, as ``recipes.beta.coral.reporter`` posts it: the grader's
+``score``, the ordered inference ``references``, and ``metadata.coral`` with ``agent_id``, ``commit_hash`` and
+``parent_hash``. The sample is the attempt's calls as one trajectory, with the score as its reward. An attempt is
+a trajectory of several calls, so the stage makes multi-turn samples by default.
 
-The stages consume exactly the reports that :mod:`recipes.beta.coral.reporter` emits:
-``score``, ordered inference ``references``, and ``metadata.coral`` with
-``agent_id``/``commit_hash``/``parent_hash``. Root attempts (no parent)
-compare against each other under a sentinel group — they all diverged from
-the task seed.
-
-Token/loss-mask/logprob materialization is reef's ``SampleAssembly`` over the
-referenced INFERENCE records; a CORAL attempt is a multi-call trajectory, so
-``CoralSamples`` turns multi-turn assembly on by default.
+An attempt does not train by itself. CORAL's attempt tree already has the shape of a comparison: every attempt
+names its parent commit, so the attempts of one parent started from the same code and diverged. They are
+siblings, and they form one group. Root attempts have no parent. They all diverged from the task seed, so they
+form one group too (``ROOT_GROUP``). ``CoralGrouping`` holds the samples of a group until ``group_size`` siblings
+have a score. It discards a group whose attempts come from more than one artifact.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Hashable, Mapping
-from dataclasses import dataclass, replace
-from typing import Any, Self
+from dataclasses import dataclass
+from typing import Any, ClassVar, Self
 
 from reef.core.config import config_option
-from reef.core.trajectories import trajectory_reward
-from reef.samples import GroupDecision, Record2Sample, ReportContext, ReportGrouping, ReportSamples
+from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import Sample2Job, Sample2JobSettings
-from reef.train.types import JobData, Sample, TrajectorySample, trajectories
+from reef.train.types import TrajectorySample
 
 logger = logging.getLogger(__name__)
 
@@ -68,10 +61,15 @@ def attempt_artifact_ids(context: ReportContext) -> set[str]:
 
 
 class CoralGrouping(ReportGrouping):
-    """The siblings of one parent commit form one group, and each attempt's commit hash is its slot.
+    """When the attempts of a parent train: the siblings of one parent commit are one group, and each attempt's
+    commit hash is its slot.
 
-    A group is ready once ``group_size`` siblings are present. A group whose
-    attempts span artifacts is discarded and listed in ``discarded_groups``.
+    Values: ``group_size`` is the ``group_size`` of ``CoralSettings``. ``mixed_artifact_groups`` maps each
+    discarded group to the artifacts that its attempts came from.
+    Purpose: ``CoralSamples`` makes one for its base class, which calls ``placement`` for each report and
+    ``decide`` with the reports of one group. A group is ready once ``group_size`` siblings are present. A ready
+    group trains as it is, and later siblings of its parent form a new group. A group whose attempts span
+    artifacts is discarded, and ``status`` lists it under ``discarded_groups``.
     """
 
     def __init__(self, group_size: int) -> None:
@@ -82,8 +80,11 @@ class CoralGrouping(ReportGrouping):
         return sibling_group(context)
 
     def decide(self, key: Hashable, members: tuple[ReportContext, ...]) -> GroupDecision:
+        # 1. The barrier: a parent trains only when ``group_size`` of its attempts have a score.
         if len(members) < self.group_size:
             return GroupDecision.INCOMPLETE
+        # 2. The rewards of attempts from different artifacts are not comparable, so a group whose attempts span
+        #    artifacts is discarded.
         versions = {artifact_id for member in members for artifact_id in attempt_artifact_ids(member)}
         if len(versions) <= 1:
             return GroupDecision.READY
@@ -108,11 +109,11 @@ class CoralGrouping(ReportGrouping):
 
 @dataclass(frozen=True)
 class CoralSettings(SampleAssemblySettings):
-    """The config of ``CoralSamples``: the size of a sibling group and the sample assembly.
+    """The settings of ``CoralSamples``, which a deployment sets under ``recipe.samples``: the size of a group.
 
     Values: ``group_size`` is an int of at least two; the other keys are as in ``SampleAssemblySettings``, with
     multi-turn samples on by default. The constructor refuses other values.
-    Purpose: ``CoralSamples.from_config`` parses it from ``recipe.samples``.
+    Purpose: ``CoralSamples`` parses its config with it and reads it as ``self.settings``.
     """
 
     group_size: int = config_option(
@@ -133,15 +134,26 @@ class CoralSettings(SampleAssemblySettings):
 
 
 class CoralSamples(ReportSamples):
-    """One scored attempt as one sample, with its CORAL metadata, sibling group, and release.
+    """CORAL's samples stage: one scored attempt becomes one sample, and a complete sibling group becomes ready
+    as a whole.
 
-    Sibling groups train in the order that they close (``CoralGrouping``); a terminal report owns its sources.
-    CORAL sibling counts are dynamic, so the barrier ``group_size`` is a recipe setting, not a CORAL invariant.
-    Config: ``CoralSettings``.
+    Values: the fields of ``ReportSamples``; ``settings`` is a ``CoralSettings``. The grouping is a
+    ``CoralGrouping`` of its ``group_size``. A report that ends owns its inference records.
+    Purpose: ``CoralRecipe.samples`` names it. ``make_sample`` returns the attempt as a trajectory sample whose
+    metadata ``coral`` holds the report's ``metadata.coral``, the sibling group and the artifact. It raises
+    ``ValueError`` for a report without ``metadata.coral`` and a commit hash, for one without a finite score, and
+    for an attempt whose calls span artifacts. CORAL's sibling counts are dynamic, so the barrier ``group_size``
+    is a setting of the recipe, not an invariant of CORAL.
+
+    The stage has a constructor of its own because its grouping needs the ``group_size`` of the settings.
     """
+
+    settings_type: ClassVar[type[CoralSettings]] = CoralSettings
+    settings: CoralSettings
 
     def __init__(self, context: PipelineContext, settings: CoralSettings) -> None:
         super().__init__(context, CoralGrouping(settings.group_size), exclusive_sources=True)
+        self.settings = settings
         self.assembly = SampleAssembly(settings)
 
     @classmethod
@@ -152,69 +164,22 @@ class CoralSamples(ReportSamples):
         context: PipelineContext,
         environ: Mapping[str, str],
     ) -> Self:
-        return cls(context, CoralSettings.parse(config, plugin_class=cls))
+        return cls(context, cls.settings_type.parse(config, plugin_class=cls))
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:
         coral = coral_metadata(context)
         if coral is None:
             raise ValueError("CoralJobData requires metadata.coral with a commit_hash")
+        # 1. The sample is the attempt: its model calls as one trajectory, with the grader's score as the reward.
         sample = self.assembly.build(context, context.require_score())
+        # 2. One artifact served the attempt: an attempt whose calls span artifacts is refused.
         artifact_ids = attempt_artifact_ids(context)
         if len(artifact_ids) > 1:
             raise ValueError(f"attempt {coral['commit_hash'][:12]} spans artifacts {sorted(artifact_ids)}")
+        # 3. The sample keeps CORAL's coordinates, its sibling group and its artifact.
         return sample.with_metadata(
             coral={**coral, "group": sibling_group(context)[0], "artifact_id": next(iter(artifact_ids), None)}
         )
 
 
-class CoralJobData(Sample2Job):
-    """Complete CORAL sibling groups, one job's data: the siblings of one parent are one relative-reward group.
-
-    ``CoralSamples`` decides when a group is complete (``group_size`` in
-    ``recipe.samples``); a group is fixed when it is first ready, and later siblings form a new
-    group. Job data takes up to ``buffer_size`` samples and the rest of each group that those touch. Config:
-    ``buffer_size`` and ``job_samples``.
-    """
-
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        record2sample: Record2Sample,
-        environ: Mapping[str, str],
-    ) -> Self:
-        settings = Sample2JobSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples)
-
-    def make_job_data(self, items: tuple[Sample, ...], data_id: str) -> JobData:
-        data = JobData(data_id, items)
-        # The pipeline names each stored group (``group_id``); a parent's later siblings form another group.
-        groups: dict[str, list[TrajectorySample]] = {}
-        for sample in trajectories(data):
-            groups.setdefault(coral_group_id(sample), []).append(sample)
-        for parent, group in groups.items():
-            rewards = tuple(trajectory_reward(sample) for sample in group)
-            if all(reward == rewards[0] for reward in rewards[1:]):
-                # Constant-reward group: keep it for a well-defined zero-gradient
-                # step rather than starving the barrier (mirrors TTTD's fallback).
-                logger.info("CORAL group %s has constant reward %s", parent, rewards[0])
-            self.experiment_logger.log(
-                {
-                    "parent": parent,
-                    "siblings": len(group),
-                    "reward_min": min(rewards),
-                    "reward_max": max(rewards),
-                },
-                namespace="coral",
-            )
-        return replace(
-            data,
-            samples=tuple(replace(item, group_id=coral_group_id(item)) for item in trajectories(data)),
-        )
-
-
-def coral_group_id(sample: TrajectorySample) -> str:
-    """The comparison group of ``sample``: the group that the pipeline stored it in, else its parent."""
-    return sample.group_id if sample.group_id is not None else str(sample.metadata["coral"]["group"])
+__all__ = ["ROOT_GROUP", "CoralGrouping", "CoralSamples", "CoralSettings"]

@@ -493,8 +493,8 @@ def test_logged_step_rates_follow_the_recipe_schedule(monkeypatch: pytest.Monkey
 def test_switching_a_loss_family_replaces_the_previous_familys_hooks() -> None:
     args = family_args("tttd", score_centering=False)
     worker_hooks.resolve_objective_paths(args)
-    assert args.custom_loss_function_path == "recipes.tttd.slime.objective.tttd_loss"
-    assert args.custom_advantage_function_path == "recipes.tttd.slime.objective.tttd_advantages"
+    assert args.custom_loss_function_path == "recipes.tttd.slime.worker.tttd_loss"
+    assert args.custom_advantage_function_path == "recipes.tttd.slime.worker.tttd_advantages"
 
     # The suite's sft family registers no hooks: nothing of TTTD's stays behind.
     # A job's switch sends the family's name and reference.
@@ -508,4 +508,4 @@ def test_switching_a_loss_family_replaces_the_previous_familys_hooks() -> None:
     args.score_centering = True
     worker_hooks.switch_loss_family(args)
     assert args.custom_loss_function_path == worker_hooks.SCORE_CENTERED_CUSTOM_LOSS_PATH
-    assert args.reef_score_centering_base_loss_path == "recipes.tttd.slime.objective.tttd_loss"
+    assert args.reef_score_centering_base_loss_path == "recipes.tttd.slime.worker.tttd_loss"

@@ -85,7 +85,7 @@ AN_INSTANCE = ToyAlgorithm()
 
 TOY = f"{__name__}:ToyAlgorithm"
 TTTD = TTTDRecipe.objectives["slime"]
-TTTD_REFERENCE = "recipes.tttd.slime:TttdAlgorithm"
+TTTD_REFERENCE = "recipes.tttd.slime.algorithm:TttdAlgorithm"
 
 
 @pytest.mark.unit
@@ -652,7 +652,7 @@ def test_objective_resolution_imports_the_worker_module_that_the_family_names(mo
 
 @pytest.mark.unit
 def test_objective_resolution_rejects_a_missing_required_objective_module(monkeypatch) -> None:
-    module_path = "recipes.tttd.slime.objective"
+    module_path = "recipes.tttd.slime.worker"
 
     def missing_objective(name: str) -> None:
         assert name == module_path

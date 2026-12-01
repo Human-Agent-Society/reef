@@ -1,7 +1,19 @@
-"""TTT-Discover's grouped adaptive-entropic advantages, which each backend's objective trains.
+"""Training, in the training service: TTT-Discover's advantages, which each backend's algorithm computes for a job.
 
-This module names no training backend: ``recipes.tttd.slime`` and ``recipes.tttd.tinker`` each put its result in
-their own backend's training signal.
+``prepare_job`` of the Slime algorithm (``slime/algorithm.py``) and of the Tinker loss (``tinker.py``) both call
+``comparison_set_advantages`` once for each job, with the job's complete data. This module names no training
+backend and imports no torch.
+
+The advantage of a rollout is relative to the other rollouts of its comparison set, the group that the job-data
+stage made (``jobs.py``):
+
+1. The weight of a rollout with reward ``r`` is ``exp(beta * r)``: a higher reward weighs more, and a larger
+   ``beta`` moves more of the weight to the best rollouts.
+2. ``beta`` is adaptive. Each set gets the ``beta`` at which ``softmax(beta * rewards)`` is at a KL divergence
+   of ``log(2)`` from the uniform distribution. A set whose rewards are all multiplied by one positive number
+   gets the same advantages, up to the precision of the search.
+3. The advantage of a rollout is its weight divided by the mean weight of the other rollouts of the set, minus 1
+   (leave-one-out). A rollout whose weight is the mean weight of the others gets 0.
 """
 
 from __future__ import annotations
@@ -34,6 +46,8 @@ def adaptive_entropic_advantages(rewards: list[float]) -> tuple[tuple[float, ...
     group_size = len(rewards)
     max_reward = max(rewards)
 
+    # 1. Solve beta: the value at which KL(softmax(beta * rewards) || uniform) is log(2). A group of one rollout
+    #    has no relative reward, and its beta is 0.
     beta: float | None
     if group_size < 2:
         beta = 0.0
@@ -53,6 +67,8 @@ def adaptive_entropic_advantages(rewards: list[float]) -> tuple[tuple[float, ...
                 kl += prob * (log_prob + log_group_size)
             return kl
 
+        # Double the upper bound until the KL reaches log(2). When the KL stays below it up to ``beta_max``, as
+        # for a group of equal rewards, beta is the last bound.
         low, high = 0.0, 1.0
         if estimated_kl(high) < delta:
             while high < beta_max and estimated_kl(high) < delta:
@@ -61,6 +77,7 @@ def adaptive_entropic_advantages(rewards: list[float]) -> tuple[tuple[float, ...
         else:
             beta = None
 
+        # Else bisect between 0 and the upper bound.
         if beta is None:
             for _ in range(iterations):
                 midpoint = 0.5 * (low + high)
@@ -72,18 +89,28 @@ def adaptive_entropic_advantages(rewards: list[float]) -> tuple[tuple[float, ...
 
     if beta is None:
         raise RuntimeError("adaptive beta search did not produce a value")
+    # 2. The weight of each rollout, exp(beta * reward). The shift by the largest reward keeps the exponent at or
+    #    below 0.
     exponentials = [math.exp(beta * (r - max_reward)) for r in rewards]
+    # 3. The leave-one-out normalizer of a rollout: the mean weight of the other rollouts of the group.
     if group_size == 1:
         normalizers = exponentials
     else:
         total = sum(exponentials)
         normalizers = [(total - e) / (group_size - 1) for e in exponentials]
+    # 4. The advantage: the weight over the normalizer, minus 1.
     advantages = tuple(e / (n + epsilon) - 1.0 for e, n in zip(exponentials, normalizers, strict=True))
     return advantages, beta
 
 
-def tttd_advantages(data: JobData) -> tuple[tuple[float, ...], dict[str, Any]]:
-    """The adaptive-entropic advantages of each comparison set of ``data``, one per trajectory, and their metrics."""
+def comparison_set_advantages(data: JobData) -> tuple[tuple[float, ...], dict[str, Any]]:
+    """The adaptive-entropic advantages of each comparison set of ``data``, one per trajectory, and their metrics.
+
+    The advantages are in the order of the job's trajectories. The metrics hold them (``advantages``), the beta
+    of each set (``adaptive_betas``), and ``constant_groups_retained``: 1 when every set has one reward, else 0.
+    ``ValueError``: a trajectory has no ``group_id`` or no finite reward, or the trajectories of a set are not
+    contiguous.
+    """
     comparison_sets = trajectory_groups(data)
     advantages: list[float] = []
     betas: list[float] = []
@@ -92,11 +119,14 @@ def tttd_advantages(data: JobData) -> tuple[tuple[float, ...], dict[str, Any]]:
         advantages.extend(group_advantages)
         betas.append(beta)
     normalized = tuple(advantages)
-    # The record-to-sample stage drops constant-reward groups but keeps one when every
-    # group is constant; flag that job's data (its advantages carry no signal).
+    # The job-data stage leaves out constant-reward groups but keeps one when every group is constant; flag
+    # that job's data (its advantages carry no signal).
     constant_groups = all(len({trajectory_reward(sample) for sample in group}) == 1 for group in comparison_sets)
     return normalized, {
         "advantages": normalized,
         "adaptive_betas": tuple(betas),
         "constant_groups_retained": int(constant_groups),
     }
+
+
+__all__ = ["adaptive_entropic_advantages", "comparison_set_advantages"]

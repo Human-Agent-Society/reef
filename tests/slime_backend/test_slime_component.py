@@ -962,14 +962,16 @@ def test_a_job_family_brings_its_loss_type_and_advantage_routing_and_keeps_the_s
     assert (policy.loss_family, policy.loss_type, policy.advantage_estimator) == ("pg", "policy_loss", "grpo")
     assert policy.compute_advantages_and_returns is False
     # TTTD keeps Slime's pre-train advantage pass for its frozen-base KL, and validates the startup --kl-coef.
-    tttd = loss_family_job_args(startup, resolve_loss_family("tttd", OBJECTIVES), "recipes.tttd.slime:TttdAlgorithm")
+    tttd = loss_family_job_args(
+        startup, resolve_loss_family("tttd", OBJECTIVES), "recipes.tttd.slime.algorithm:TttdAlgorithm"
+    )
     assert (tttd.loss_type, tttd.compute_advantages_and_returns) == ("custom_loss", True)
-    assert tttd.loss_family_ref == "recipes.tttd.slime:TttdAlgorithm"
+    assert tttd.loss_family_ref == "recipes.tttd.slime.algorithm:TttdAlgorithm"
     with pytest.raises(RuntimeError, match="positive finite --kl-coef"):
         loss_family_job_args(
             worker_args(tmp_path, kl_coef=0.0),
             resolve_loss_family("tttd", OBJECTIVES),
-            "recipes.tttd.slime:TttdAlgorithm",
+            "recipes.tttd.slime.algorithm:TttdAlgorithm",
         )
     # The startup arguments are the workers' own and stay as they are.
     assert (startup.loss_family, startup.loss_type, startup.advantage_estimator) == ("sft", "sft_loss", "cispo")

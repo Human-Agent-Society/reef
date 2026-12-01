@@ -247,7 +247,7 @@ and reads the job's parameters from the recipe.
 **Protocol.** Subclass ``Sample2Job`` and implement ``make_job_data(samples, data_id)``. Return the job's data with the
 ID ``data_id``. Write your own when a job needs more than its samples as they come: TTT-Discover lays the rollouts of
 a step out as groups, and drops a group without signal
-(`recipes/tttd/stages.py <../../recipes/tttd/stages.py>`__).
+(`recipes/tttd/jobs.py <../../recipes/tttd/jobs.py>`__).
 ``builds_job_data_in_batches = True`` says that the stage reads each sample on its own.
 
 **The parameters.** ``default_parameters()`` gives the parameters of each job by the kind of its samples,

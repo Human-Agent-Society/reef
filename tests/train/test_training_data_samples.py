@@ -210,16 +210,16 @@ def test_groups_preserve_row_and_advantage_order():
     batch = JobData("groups", items)
     assert trajectories(batch) == items
     assert trajectory_groups(batch) == (items[:2], items[2:])
-    from recipes.tttd.objective import adaptive_entropic_advantages
-    from recipes.tttd.slime import TttdObjective
+    from recipes.tttd.advantages import adaptive_entropic_advantages
+    from recipes.tttd.slime.algorithm import TttdAlgorithm
 
-    objective = TttdObjective()
+    algorithm = TttdAlgorithm()
     expected = tuple(
         value
         for group in (items[:2], items[2:])
         for value in adaptive_entropic_advantages([trajectory_reward(item) for item in group])[0]
     )
-    assert objective.prepare(batch, {}).advantages == expected
+    assert algorithm.prepare_job(batch, {}).advantages == expected
 
 
 def test_noncontiguous_groups_fail_before_misaligned_training():

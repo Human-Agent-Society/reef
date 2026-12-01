@@ -271,7 +271,7 @@ adapter revision; the harness never selects one and the
 backend never injects a fallback.
 
 New Slime configs should use the
-`recipes.tttd.slime.objective.*` custom-function paths.
+`recipes.tttd.slime.worker.*` custom-function paths.
 The former `reef_adapters.tttd.*` paths
 were removed; existing deployment configs must migrate to the backend-owned
 module path.

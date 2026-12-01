@@ -11,7 +11,7 @@ The served model's weights; the example trains a rank-32 LoRA of Qwen3-8B on Sli
 score of each attempt: a watcher reports each finalized attempt once, with the inference records of its calls. The
 scored attempts that start from one parent commit form a group. When `group_size` of them have a score, the group
 trains one step with the `tttd` objective and loss family (grouped leave-one-out advantages), and later attempts run
-on the new weights. [`stages.py`](stages.py) and [`recipe.py`](recipe.py) give the grouping and the training.
+on the new weights. [`samples.py`](samples.py) gives the grouping, and [`recipe.py`](recipe.py) names the training.
 
 ## When to use it
 
@@ -53,7 +53,7 @@ runtime. `coral validate task/` checks the task package.
 ## Configuration
 
 - `recipe.samples.group-size`: the scored attempts of one parent that make a group; 4 by default,
-  2 in the example ([`CoralSettings`](stages.py)).
+  2 in the example ([`CoralSettings`](samples.py)).
 - `recipe.samples.accept-multi-turn-policy-samples`: train all calls of an attempt as one sample;
   on by default in this recipe.
 - `recipe.jobs.job-samples`: the samples of one job; 4 in the example, equal to `global-batch-size`.
@@ -72,8 +72,9 @@ No measured results. The tests and the smoke run check the wiring, not learning.
 ```text
 coral/
   __init__.py            exports the adapter and CoralRecipe
-  recipe.py              CoralRecipe: the CORAL stages with the tttd objective
-  stages.py              CoralSamples, CoralGrouping and CoralJobData: sibling groups of one parent commit
+  recipe.py              CoralRecipe: the class of each step; the algorithm is TTT-Discover's
+  samples.py             samples service: CoralSamples and CoralGrouping, sibling groups of one parent commit
+  jobs.py                control: CoralJobData, complete sibling groups as one job
   middleware.py          ReefGatewayMiddleware: Reef scenario and tag headers on CORAL's gateway calls, and receipts
   gateway_launcher.py    puts the middleware inside CORAL's gateway
   journal.py             CallJournal: the append-only journal of the gateway's calls

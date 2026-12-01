@@ -8,9 +8,9 @@ from dataclasses import replace
 import pytest
 from tests.support.trajectories import policy_trajectory
 
-from recipes.tttd.objective import adaptive_entropic_advantages
+from recipes.tttd.advantages import adaptive_entropic_advantages
 from recipes.tttd.recipe import TTTDRecipe
-from recipes.tttd.tinker import TttdTinkerLoss, TttdTinkerObjective
+from recipes.tttd.tinker import TttdTinkerLoss
 from reef.core.plugins import PluginConfigError
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.tinker_backend.loss_families import BUILTIN_LOSS_FAMILIES, resolve_loss_family
@@ -160,7 +160,8 @@ def test_an_unknown_name_lists_the_names_of_the_recipe_and_the_built_ins():
 def test_a_recipe_provides_its_loss_family_with_its_objective():
     recipe = TTTDRecipe.objectives["tinker"]
     objective = resolve_objective("tttd", recipe)
-    assert isinstance(objective, TttdTinkerObjective)
+    # The recipe names its algorithm class, which prepares each job itself.
+    assert isinstance(objective.algorithm, TttdTinkerLoss)
     assert isinstance(resolve_loss_family(objective.loss_family, recipe), TttdTinkerLoss)
 
 
