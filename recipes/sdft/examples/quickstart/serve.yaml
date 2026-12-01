@@ -23,8 +23,8 @@ recipe:
     # A job starts when four reports wait: one optimizer step.
     job-samples: ${training.config.global_batch_size}
   algorithm:
-    # The teacher stays the model as it was at the start.
-    teacher-update-rate: 0
+    # SDFT's own loss: KL(teacher || student) over the whole vocabulary.
+    divergence: forward
 
 # Slime: where it saves, the batch, the model's architecture, the optimizer.
 training:

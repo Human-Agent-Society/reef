@@ -60,6 +60,19 @@ RECIPE_CARDS = [
     (2, 5, 6, "Commits a version", ["nothing to write"]),
     (1, 6, 7, "Serves it", ["nothing to write"]),
 ]
+# SDFT's ideas at the steps of the loop: the cards of "Example: SDFT".
+SDFT_CARDS = [
+    (0, 0, None, "Calls the model", ["through Reef"]),
+    (0, 1, None, "Reports the call", ["with a", "demonstration"]),
+    (0, 6, None, "Calls again", ["gets the", "new version"]),
+    (1, 0, 1, "The student", ["answers without", "the demonstration"]),
+    (2, 1, 2, "Demonstration", ["`teacher_context", "of the report"]),
+    (3, 2, 3, "Teacher's request", ["`samples.py", "adds the block"]),
+    (2, 3, 4, "A job", ["the samples", "as they come"]),
+    (4, 4, 5, "Self-teacher, KL", ["`slime/worker.py", "teacher's pass, loss"]),
+    (2, 5, 6, "Commits a version", ["nothing to write"]),
+    (1, 6, 7, "Serves it", ["nothing to write"]),
+]
 # The arrows between the cards, as (from card index, to card index).
 LOOP_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 2)]
 
@@ -188,6 +201,21 @@ def recipe_by_service(theme: str, fonts) -> str:
         "it: nothing to write.",
         "The four classes of a recipe",
         "A recipe names one class at each of the steps 2 to 5. Reef does the other steps.",
+    )
+
+
+def example_sdft(theme: str, fonts) -> str:
+    return loop_figure(
+        theme,
+        fonts,
+        SDFT_CARDS,
+        "The ideas of SDFT at the steps of the loop, from top to bottom. Inference: the student answers the call "
+        "without the demonstration. Control: the report holds the demonstration as its teacher_context. Samples: "
+        "samples.py makes the teacher's request, the student's request with the demonstration. Control: a job "
+        "holds the samples as they come. Training: slime/worker.py runs the self-teacher's pass and the KL loss. "
+        "Control commits a version, and inference serves it: nothing to write.",
+        "SDFT on Reef",
+        "The method's three ideas are at the steps 2, 3 and 5. Reef does the other steps.",
     )
 
 
@@ -344,6 +372,7 @@ def production_choices(theme: str, fonts) -> str:
 FIGURES = {
     "reef-loop": reef_loop,
     "recipe-by-service": recipe_by_service,
+    "example-sdft": example_sdft,
     "production-choices": production_choices,
 }
 
