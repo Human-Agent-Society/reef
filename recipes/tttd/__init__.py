@@ -11,7 +11,7 @@
 - ``slime`` — the training service and its GPU workers: ``TttdAlgorithm``, and the worker module with the KL
   penalty to the frozen base model and the importance-sampling loss. Only the workers import the worker module,
   which needs torch.
-- ``tinker`` — the training service on Tinker: ``TttdTinkerLoss``, the same advantages and KL penalty on Tinker's
+- ``tinker`` — the training service on Tinker: ``TttdTinkerAlgorithm``, the same advantages and KL penalty on Tinker's
   built-in importance-sampling loss. It imports no Tinker SDK.
 """
 

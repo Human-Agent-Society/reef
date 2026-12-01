@@ -112,19 +112,19 @@ def _recipe(config: dict) -> TTTDRecipe:
 @pytest.mark.unit
 def test_tttd_recipe_names_one_class_for_each_service() -> None:
     from recipes.tttd.slime.algorithm import TttdAlgorithm
-    from recipes.tttd.tinker import TttdTinkerLoss
+    from recipes.tttd.tinker import TttdTinkerAlgorithm
 
     # control: the report type. samples and control: the two stages.
     assert _recipe({"data": {}}).report_type is TTTDGroupedRolloutReport
     assert TTTDRecipe.pipeline_spec() == PipelineSpec(record2sample=TTTDSamples, sample2job=TTTDJobData)
     # training: each job names the algorithm as its objective, and each backend imports its class by reference.
     assert TTTDRecipe.default_parameters() == {"trajectory": {"objective": "tttd"}, "task": {"objective": "tttd"}}
-    slime, tinker = "recipes.tttd.slime.algorithm:TttdAlgorithm", "recipes.tttd.tinker:TttdTinkerLoss"
+    slime, tinker = "recipes.tttd.slime.algorithm:TttdAlgorithm", "recipes.tttd.tinker:TttdTinkerAlgorithm"
     assert TTTDRecipe.objectives == {
         "slime": RecipeObjectives({"tttd": slime}, {"tttd": slime}),
         "tinker": RecipeObjectives({"tttd": tinker}, {"tttd": tinker}),
     }
-    assert (TttdAlgorithm.loss_family, TttdTinkerLoss.loss_family) == ("tttd", "tttd")
+    assert (TttdAlgorithm.loss_family, TttdTinkerAlgorithm.loss_family) == ("tttd", "tttd")
     assert TttdAlgorithm.worker_module == "recipes.tttd.slime.worker"
 
 

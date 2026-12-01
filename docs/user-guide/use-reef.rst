@@ -60,8 +60,8 @@ each file holds the complete code.
      - `examples/client.py <../../recipes/minimal/examples/client.py>`__
      - Your side: about 60 lines that call the model through Reef and report on each run.
 
-The recipe class names one class for each service
-(`Write a recipe <../developer-guide/write-a-recipe.rst>`__ explains each line):
+The recipe class names five classes, one for each step of the loop that the recipe defines
+(`Write a recipe <../developer-guide/write-a-recipe.rst>`__ defines each one):
 
 .. code:: python
 
@@ -73,6 +73,8 @@ The recipe class names one class for each service
    jobs = DistillJobData
    # training: the built-in sft algorithm. Every job trains, with cross-entropy on each reply of the model.
    algorithm = "sft"
+   # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+   evaluation = AlwaysActivate
 
 The deployment file selects that class by its module and name, and sets two of its settings:
 
@@ -460,7 +462,7 @@ Common tasks
 Next steps
 ----------
 
-- `Write a recipe <../developer-guide/write-a-recipe.rst>`__: define your own method, one class for each service.
+- `Write a recipe <../developer-guide/write-a-recipe.rst>`__: define your own method as five classes, each with a base class that says what to implement.
 - `Evolve a model <evolve-your-model.rst>`__ and `Evolve a harness <evolve-your-harness.rst>`__: one recipe of each
   kind, from its ideas to its code.
 - `Connect an agent <connect-an-agent.rst>`__: your own client, or a coding agent.

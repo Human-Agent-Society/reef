@@ -1,6 +1,6 @@
 """Training, on Tinker: TTT-Discover's algorithm, with Tinker's built-in importance-sampling loss.
 
-The training service resolves ``TttdTinkerLoss`` for a job whose ``objective`` is ``tttd``. Once for each job, it
+The training service resolves ``TttdTinkerAlgorithm`` for a job whose ``objective`` is ``tttd``. Once for each job, it
 calls ``prepare_job`` with the job's complete data, which gives each rollout its adaptive-entropic advantage
 (``advantages.py``), as the Slime algorithm does. For each optimizer step, it calls ``inputs`` with the rows of
 the step. Tinker computes the loss on its side: ``importance_sampling`` takes a log-probability and an advantage
@@ -17,17 +17,17 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from recipes.tttd.advantages import comparison_set_advantages
-from reef.train.tinker_backend.losses import MatrixInput, TinkerLoss, TokenRow
+from reef.train.tinker_backend.losses import MatrixInput, TinkerAlgorithm, TokenRow
 from reef.train.tinker_backend.schedule import next_steps
 from reef.train.tinker_backend.signals import TrainingSignal
 from reef.train.types import JobData
 
 
-class TttdTinkerLoss(TinkerLoss):
+class TttdTinkerAlgorithm(TinkerAlgorithm):
     """The ``tttd`` algorithm on Tinker: adaptive-entropic advantages on Tinker's ``importance_sampling`` loss,
     with a centered KL penalty to the frozen base model.
 
-    Values: the attributes of ``TinkerLoss``; ``name`` is ``tttd``, the value of a job's
+    Values: the attributes of ``TinkerAlgorithm``; ``name`` is ``tttd``, the value of a job's
     ``objective`` parameter that selects the algorithm. ``loss_fn`` is Tinker's ``importance_sampling``. A job
     trains its data once.
     Purpose: ``TTTDRecipe.algorithm`` and ``CoralRecipe.algorithm`` name it. The training service calls
@@ -91,4 +91,4 @@ class TttdTinkerLoss(TinkerLoss):
         ]
 
 
-__all__ = ["TttdTinkerLoss"]
+__all__ = ["TttdTinkerAlgorithm"]

@@ -20,6 +20,7 @@ from typing import ClassVar
 from recipes.sdft.samples import SDFTSamples
 from recipes.sdft.slime.algorithm import SdftAlgorithm
 from reef.core.reports import TeacherContextReport
+from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
 from reef.train.sample2job import DistillJobData
 
@@ -52,3 +53,5 @@ class SDFTRecipe(WeightTrainingRecipe):
     # training: SdftAlgorithm trains every job. At each optimizer step it sends each sample's teacher sequence to
     # the GPU workers. Its worker module holds the self-teacher's pass before the step and the KL loss of the step.
     algorithm = SdftAlgorithm
+    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    evaluation = AlwaysActivate

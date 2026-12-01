@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import Any, ClassVar, Literal
+
+from reef.core.job_data import JobData, trajectories
 
 
 class BackendObjective:
@@ -28,8 +30,33 @@ class BackendObjective:
     loss_family: str = ""
 
 
-class BackendAlgorithm:
-    """The base of each training backend's algorithm class: what a recipe's ``algorithm`` names.
+@dataclass(frozen=True, slots=True)
+class TrainingSignal:
+    """What an algorithm's ``prepare_job`` returns for one job: whether the job trains, and what its loss reads.
+
+    Values: ``action`` is ``train`` or ``skip``. ``next_algorithm_state`` is the algorithm's state after the job,
+    which the ``prepare_job`` of the next job gets. A ``skip`` job trains nothing and saves no checkpoint, so the
+    component does not keep its ``next_algorithm_state``. ``metrics`` is the algorithm's telemetry, which the job
+    reports in its metrics. ``advantages`` has one value for each trajectory, in the order of the job's data, or
+    is None for a loss that reads none.
+    Purpose: ``BackendAlgorithm.prepare_job`` of each backend returns it, and the backend's component reads it
+    before it trains the job. The Slime and the Tinker backend use this one type.
+    """
+
+    action: Literal["train", "skip"]
+    next_algorithm_state: Mapping[str, Any]
+    metrics: Mapping[str, Any] = field(default_factory=dict)
+    advantages: tuple[float, ...] | None = None
+
+
+class Algorithm:
+    """The base class of a recipe's ``algorithm``: how one job trains.
+
+    An algorithm has a name and two parts. :meth:`prepare_job` runs once for each job, before the training, and
+    says whether the job trains and what its loss reads. The loss runs at each optimizer step in the training
+    backend, where the model is. Each backend takes a loss in its own form, so each has a subclass that says how
+    a class gives its loss: ``SlimeAlgorithm`` and ``TinkerAlgorithm``. An algorithm of a recipe subclasses the
+    one of its backend.
 
     Values: ``backend`` is the key of the backend, as in ``BackendObjective``. A concrete class declares
     ``name``, the algorithm's non-empty name: the value of a job's ``objective`` parameter that selects the
@@ -37,7 +64,8 @@ class BackendAlgorithm:
     class that declares only ``name`` has it as ``loss_family`` too. A subclass of an algorithm that gives another
     ``name`` keeps the ``loss_family`` of its base: another job name for the same loss. A class that declares
     only ``loss_family`` has it as its name (``objective_name``).
-    Purpose: ``declared_objectives`` reads the values of the classes that a recipe names.
+    Purpose: ``declared_objectives`` reads the values of the classes that a recipe names, and the training
+    component of the backend calls :meth:`prepare_job` and the loss.
     """
 
     backend: ClassVar[str] = ""
@@ -53,6 +81,30 @@ class BackendAlgorithm:
     def objective_name(cls) -> str:
         """The value of a job's ``objective`` parameter that selects the algorithm: ``name``, else ``loss_family``."""
         return cls.name or cls.loss_family
+
+    def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+        """What one job trains, from the job's complete data and the algorithm's state after the jobs before.
+
+        The result says whether the job trains, gives each sample's advantage when the loss reads one, and
+        proposes the next state; the component commits the state with the job's last checkpoint. The method
+        gets the complete data, so a statistic over a group of samples does not depend on how the backend cuts
+        the job into optimizer steps. It mutates neither argument, and it runs without a model and without a GPU.
+        Default: every job trains, without advantages, and the state counts the jobs (``steps``).
+        """
+        steps = next_steps(state)
+        return TrainingSignal("train", {"steps": steps}, {"steps": steps, "samples": len(trajectories(data))})
+
+
+#: The older name of ``Algorithm``.
+BackendAlgorithm = Algorithm
+
+
+def next_steps(state: Mapping[str, Any]) -> int:
+    """The step counter of an algorithm's ``state`` plus one. ``ValueError``: it is not a non-negative int."""
+    steps = state.get("steps", 0)
+    if not isinstance(steps, int) or isinstance(steps, bool) or steps < 0:
+        raise ValueError("algorithm state 'steps' must be a non-negative integer")
+    return steps + 1
 
 
 def check_reference_table(table: Mapping[str, str], setting: str) -> Mapping[str, str]:

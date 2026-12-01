@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from recipes.opd.samples import OPDSamples
 from recipes.opd.slime.algorithm import OpdAlgorithm
 from reef.core.reports import TeacherContextReport
+from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
 from reef.train.sample2job import DistillJobData
 
@@ -53,3 +54,5 @@ class OPDRecipe(WeightTrainingRecipe):
     # training service asks before each step, or a checkpoint that the GPU workers run. Its worker module holds
     # the teacher's scores before the step, and the loss of the step: the reverse KL at each sampled token.
     algorithm = OpdAlgorithm
+    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    evaluation = AlwaysActivate

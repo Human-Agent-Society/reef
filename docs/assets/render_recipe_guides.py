@@ -4,7 +4,7 @@
 Writes, each in a light and a dark file:
 
 - reef-loop-*.svg: one model call and its report through the services, for "Use Reef";
-- recipe-by-service-*.svg: the four classes that a recipe names at those steps, for "Write a recipe";
+- recipe-by-service-*.svg: the five classes that a recipe names at those steps, for "Write a recipe";
 - example-sdft-*.svg, example-gepa-*.svg, example-reasoning-bank-*.svg: a method's ideas at those steps, for the
   three recipe examples;
 - production-choices-*.svg: where each part of a deployment can run, for "Run Reef in production";
@@ -60,18 +60,22 @@ LOOP_CARDS = [
 ]
 # The arrow from step 6 to step 8 is the default: the rule ``always`` asks for no evaluation.
 REEF_LOOP_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (8, 10), (10, 11), (11, 2)]
+# The classes of a recipe at the steps of the loop: the cards of "Write a recipe". The evaluation class decides
+# at step 7 whether the version of step 6 serves.
 RECIPE_CARDS = [
     (0, 0, None, "Calls the model", ["through Reef"]),
     (0, 1, None, "Reports the run", ["the fields of the", "report type"]),
-    (0, 6, None, "Calls again", ["gets the", "new version"]),
+    (0, 7, None, "Calls again", ["gets the", "new version"]),
     (1, 0, 1, "Stores the call", ["nothing to write"]),
-    (2, 1, 2, "report", ["`ReportBase", "what a report holds"]),
+    (2, 1, 2, "report", ["`ReportBase", "a report's fields"]),
     (3, 2, 3, "samples", ["`make_sample", "a report's sample"]),
     (2, 3, 4, "jobs", ["`make_job_data", "the data of a job"]),
     (4, 4, 5, "algorithm", ["`prepare_job", "and the loss"]),
-    (2, 5, 6, "Commits a version", ["nothing to write"]),
-    (1, 6, 7, "Serves it", ["nothing to write"]),
+    (2, 5, 6, "Commits it", ["as a new version:", "nothing to write"]),
+    (5, 6, 7, "evaluation", ["`ActivationRule", "whether it serves"]),
+    (1, 7, 8, "Serves it", ["nothing to write"]),
 ]
+RECIPE_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (10, 2)]
 # SDFT's ideas at the steps of the loop: the cards of "Example: SDFT".
 SDFT_CARDS = [
     (0, 0, None, "Calls the model", ["through Reef"]),
@@ -159,6 +163,13 @@ REEF_LOOP_LAYOUT = LoopLayout(
     tuple(HARNESS_LANES),
     tuple(REEF_LOOP_ARROWS),
     rows=9,
+    lane_pitch=HARNESS_LANE_PITCH,
+    card_width=HARNESS_CARD_WIDTH,
+)
+RECIPE_LAYOUT = LoopLayout(
+    tuple(HARNESS_LANES),
+    tuple(RECIPE_ARROWS),
+    rows=8,
     lane_pitch=HARNESS_LANE_PITCH,
     card_width=HARNESS_CARD_WIDTH,
 )
@@ -309,14 +320,16 @@ def recipe_by_service(theme: str, fonts) -> str:
         theme,
         fonts,
         RECIPE_CARDS,
-        "The four classes that a recipe names, at their steps of the loop, from top to bottom. Inference stores "
+        "The five classes that a recipe names, at their steps of the loop, from top to bottom. Inference stores "
         "the call: nothing to write. Control checks each report with the class report, a ReportBase: what a "
         "report holds. The samples service calls make_sample of the class samples: the sample of a report. "
         "Control calls make_job_data of the class jobs: the data of a job. The training service calls "
-        "prepare_job of the class algorithm, and then its loss. Control commits a version, and inference serves "
-        "it: nothing to write.",
-        "The four classes of a recipe",
-        "A recipe names one class at each of the steps 2 to 5. Reef does the other steps.",
+        "prepare_job of the class algorithm, and then its loss. Control commits a version: nothing to write. "
+        "The class evaluation, an ActivationRule, decides whether the version serves. Inference serves it: "
+        "nothing to write.",
+        "The five classes of a recipe",
+        "A recipe names one class at each of the steps 2 to 5 and 7. Reef does the other steps.",
+        RECIPE_LAYOUT,
     )
 
 

@@ -81,7 +81,7 @@ tttd/
   samples.py             samples service: TTTDSamples, one rollout as one sample; a step waits for its complete grid
   jobs.py                control: TTTDJobData, one complete grid as one job, without its constant-reward groups
   advantages.py          training service: the grouped adaptive-entropic advantages that both backends compute
-  tinker.py              training service on Tinker: TttdTinkerLoss, the advantages and the KL to the base model
+  tinker.py              training service on Tinker: TttdTinkerAlgorithm, the advantages and the KL to the base model
   slime/
     algorithm.py         training service: TttdAlgorithm, the advantages of each job; no torch
     worker.py            GPU workers: the KL to the base model, and the importance-sampling loss

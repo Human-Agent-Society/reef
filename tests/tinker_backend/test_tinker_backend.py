@@ -18,7 +18,7 @@ from tests.support.job_data import job_data_ref
 from tests.support.objectives import TINKER_OBJECTIVES
 from tests.support.serving import wait_for_serving
 
-from recipes.tttd.tinker import TttdTinkerLoss
+from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
@@ -722,7 +722,7 @@ def test_each_job_trains_the_loss_of_its_selected_objective(component, client, o
     first = train(component, batch(), objective.name)
     second = train(component, batch(), second_objective.name, start=first.checkpoints[0].path)
     assert isinstance(client.calls[0][2], ImportanceSamplingLoss)
-    assert isinstance(client.calls[1][2], TttdTinkerLoss)
+    assert isinstance(client.calls[1][2], TttdTinkerAlgorithm)
     # The second objective continues the first one's weights and optimizer state, not its objective state.
     assert client.calls[1][0].state_path == "tinker://update-1/state"
     assert second.job_id != first.job_id
@@ -814,11 +814,11 @@ def test_loss_alignment_mask_and_ttdd_centered_kl():
     with pytest.raises(ValueError, match="every response token"):
         rows[0].inputs([2.0])
     # Differences are .3 and .1 on selected tokens, mean .2.
-    inputs = TttdTinkerLoss().inputs(rows, [[-0.5, -0.8], [-0.7]], kl_coef=0.1)
+    inputs = TttdTinkerAlgorithm().inputs(rows, [[-0.5, -0.8], [-0.7]], kl_coef=0.1)
     assert inputs[0]["advantages"] == pytest.approx([0, 1.99, 2.0])
     assert inputs[1]["advantages"] == pytest.approx([-0.99])
     assert resolve_loss_family("tttd", OBJECTIVES).needs_base_logprobs
-    assert isinstance(resolve_loss_family("tttd", OBJECTIVES), TttdTinkerLoss)
+    assert isinstance(resolve_loss_family("tttd", OBJECTIVES), TttdTinkerAlgorithm)
 
 
 @pytest.mark.parametrize(
@@ -1199,7 +1199,7 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
         assert len(remote.calls) == 1
         assert len(remote.calls[0][1][0]) == 4
         assert max(abs(row.advantage) for row in remote.calls[0][1][0]) < 100
-        assert isinstance(remote.calls[0][2], TttdTinkerLoss)
+        assert isinstance(remote.calls[0][2], TttdTinkerAlgorithm)
 
     try:
         asyncio.run(run())

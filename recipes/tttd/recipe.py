@@ -24,7 +24,8 @@ from recipes.tttd.jobs import TTTDJobData
 from recipes.tttd.report import TTTDGroupedRolloutReport
 from recipes.tttd.samples import TTTDSamples
 from recipes.tttd.slime.algorithm import TttdAlgorithm
-from recipes.tttd.tinker import TttdTinkerLoss
+from recipes.tttd.tinker import TttdTinkerAlgorithm
+from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
 
 
@@ -54,5 +55,7 @@ class TTTDRecipe(WeightTrainingRecipe):
     # training: one class for each backend. Once for each job, prepare_job computes the adaptive-entropic
     # advantage of each rollout from its whole comparison set. At each optimizer step, the loss is the
     # importance-sampling loss on those advantages, with a KL penalty to the frozen base model: TttdAlgorithm's
-    # worker module computes it on Slime's GPU workers, and TttdTinkerLoss shapes it for Tinker's built-in loss.
-    algorithm = (TttdAlgorithm, TttdTinkerLoss)
+    # worker module computes it on Slime's GPU workers, and TttdTinkerAlgorithm shapes it for Tinker's built-in loss.
+    algorithm = (TttdAlgorithm, TttdTinkerAlgorithm)
+    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    evaluation = AlwaysActivate

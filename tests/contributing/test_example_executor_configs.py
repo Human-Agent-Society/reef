@@ -11,7 +11,6 @@ from reef.deploy.execution import process_executor_selection, validate_processes
 from reef.deploy.inference import INFERENCE_COMPONENT_PROCESS
 from reef.deploy.service_config import service_config_from_mapping
 from reef.execution.executor.config import role_executor_settings, select_executor
-from reef.recipe.config import recipe_config_from_file_layout
 from reef.recipe.registry import recipe_class_for
 from reef.train.slime_backend.launch import SlimeDeployment, slime_arguments
 
@@ -26,16 +25,9 @@ SERVICE_CONFIGS = (
     "recipes/beta/continual_envs/examples/terminalworld/serve.yaml",
     "recipes/tttd/examples/tttd/serve.yaml",
     "recipes/tttd/examples/guidance_ttt/serve.yaml",
-    "tutorials/evolve-your-harness/configs/serve.yaml",
-    "tutorials/evolve-your-harness/configs/serve-native.yaml",
-    "tutorials/evolve-your-harness/configs/deployment.yaml",
+    "recipes/beta/reefine/examples/configs/serve.yaml",
+    "recipes/beta/reefine/examples/configs/deployment.yaml",
 )
-EVOLUTION_CONFIGS = (
-    "tutorials/evolve-your-harness/configs/serve.yaml",
-    "tutorials/evolve-your-harness/configs/serve-native.yaml",
-    "tutorials/evolve-your-harness/configs/deployment.yaml",
-)
-
 TRAINING_CONFIGS = (
     "recipes/sao/examples/imo_answerbench/serve.yaml",
     "recipes/beta/coral/examples/coral_demo/serve.yaml",
@@ -107,21 +99,6 @@ def test_examples_select_service_executors_from_resources_and_slime_workers_on_r
     if config["reef"].get("training_backend") == "slime":
         assert config["execution"]["training"] == "ray"
         assert select_executor(role_executor_settings(config, "training"), role="training").settings.backend == "ray"
-
-
-@pytest.mark.parametrize("relative", EVOLUTION_CONFIGS)
-def test_cpu_evolution_examples_select_uni_then_mp_without_changing_isolation(relative):
-    config = recipe_config_from_file_layout(yaml.safe_load((ROOT / relative).read_text()))
-    evolution = config["evolution"]
-    assert config["execution"]["evolution"]["workers"] == 1
-    assert set(config["execution"]["evolution"]) == {"workers"}
-    assert not {"rollout_workers", "worker_executor", "worker_resources"} & evolution.keys()
-    assert evolution.get("executor", "local") == "local"
-    for workers, expected in ((1, "uni"), (2, "mp")):
-        config["execution"]["evolution"]["workers"] = workers
-        settings = role_executor_settings(config, "evolution")
-        assert settings.backend == "auto"
-        assert select_executor(settings, role="evolution").settings.backend == expected
 
 
 def test_gepa_allows_backend_selection_without_default_resource_boilerplate():

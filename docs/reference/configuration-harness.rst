@@ -1,7 +1,7 @@
 Harness evolution keys
 ======================
 
-Use the `tutorial configuration <../../tutorials/evolve-your-harness/configs/deployment.yaml>`__ to configure ``recipe.config.evolution``.
+Use `GEPA's example file <../../recipes/gepa/examples/aime/gepa.yaml>`__ as a model to configure ``recipe.config.evolution``.
 Select a seed directory, method, adapter and evaluation task source. A seed change applies only to new scenarios.
 
 Choose one task source: ``tasks``, ``task-manifest`` with ``tasks-root``, or ``imported-tasks``.

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from recipes.minimal.report import RunReport
 from recipes.minimal.samples import PassedRuns
+from reef.evaluation.activation import AlwaysActivate
 from reef.recipe import WeightTrainingRecipe
 from reef.train.sample2job import DistillJobData
 
@@ -33,3 +34,5 @@ class MinimalRecipe(WeightTrainingRecipe):
     jobs = DistillJobData
     # training: the built-in sft algorithm. Every job trains, with cross-entropy on each reply of the model.
     algorithm = "sft"
+    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    evaluation = AlwaysActivate

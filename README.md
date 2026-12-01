@@ -25,7 +25,7 @@ to train model weights with Slime and SGLang, or improve an agent's harness, inc
 
 </div>
 
-**🚀 [Get started](https://reefinfra.ai/docs/user-guide/use-reef/) |
+**🚀 [Get started](docs/user-guide/use-reef.rst) |
 🗺️ [Roadmap](https://github.com/Human-Agent-Society/reef/issues/25) |
 🗓️ [Office Hours](https://github.com/Human-Agent-Society/reef/issues/818) |
 📣 [Launch post](https://x.com/ao_qu18465/status/2094867930081337730) |
@@ -135,7 +135,7 @@ reef serve --inference.model-path Qwen/Qwen2.5-1.5B-Instruct
 
 The following example starts the SAO (arXiv:2607.07508) example deployment. Run it
 from a Reef checkout in an environment that satisfies the GPU requirements in
-[Evolve your model](https://reefinfra.ai/docs/user-guide/evolve-your-model/).
+[Evolve your model](docs/user-guide/evolve-your-model.rst).
 
 ```bash
 uv pip install -e ".[slime]" && uv pip install --no-deps --group runtime
@@ -236,35 +236,31 @@ use the current version without restarting Reef.
 Evolve a coding agent's skills and rules from scored feedback, using a model
 API instead of GPUs.
 
-A harness deployment serves `reef.recipe.harness:HarnessEvolutionRecipe`. The
-recipe keeps the agent harness as a tree of text files. At each step, a method
-edits a copy of that tree from the step's traces, the evaluation runs the real
-agent on tasks with the candidate, and a candidate that wins publishes as a
-snapshot that any client can pull. The
-[harness evolution tutorial](tutorials/evolve-your-harness/README.md) runs the
-smallest full loop on pi. It needs an OpenAI-compatible endpoint, and Node.js
-and npm for pi. From your Reef checkout and activated Python environment:
+A harness recipe keeps the agent's harness as a tree of text files. At each step, the recipe's method edits a copy
+of that tree from the step's runs, the evaluation runs the real agent on tasks with the candidate, and a candidate
+that wins publishes as a version that any client can pull.
+[Evolve a harness](docs/user-guide/evolve-your-harness.rst) goes through the five classes of
+one recipe, GEPA. Its example evolves the system prompt of a pi agent on AIME problems. It needs the pi
+harness and an OpenAI API key:
 
 ```bash
-cd tutorials/evolve-your-harness
-./run.sh
+cd recipes/gepa/examples/aime
+uv pip install -e .
+REEF_PI_BINARY=/path/to/pi ./run.sh --dry-run
+export OPENAI_API_KEY=...
+REEF_PI_BINARY=/path/to/pi ./run.sh
 ```
 
-`configs/serve.yaml` names the endpoint (`inference.upstream-url`, no `/v1`
-suffix) and the model (`inference.upstream-model`). Edit them to point at your
-own provider, and set `REEF_UPSTREAM_API_KEY` if the endpoint needs a key.
-`run.sh` starts Reef on `127.0.0.1:8900`, sends the tasks through it, reports
-each score, and pulls the published tree. Each run writes `work/replay.html`
-with the snapshot chain and the files each step changed.
+The dry run checks the pi version and the pinned AIME splits, and makes no model calls. The
+[example's README](recipes/gepa/examples/aime/README.md) describes the run and its output.
 
 `GET /reef/harness` serves the published tree, rendered for the deployment's
 adapter. The files carry no endpoint, key, or model: a client writes them
 where the agent reads them and binds the agent's model to this Reef (see
-[Use a published tree](https://reefinfra.ai/docs/user-guide/connect-an-agent/)).
+[Connect an agent](docs/user-guide/connect-an-agent.rst)).
 Write the tree outside the project the agent works in: a session can write
 files in its project, so a tree there could change what the next session
-runs. [Evolve agent prompts, rules, and skills](https://reefinfra.ai/docs/user-guide/evolve-your-harness/)
-explains the loop and its configuration.
+runs.
 
 ## 📚 Recipes and examples
 
@@ -280,7 +276,7 @@ The other implementations live in this repository's `recipes/` cookbook,
 selected by dotted class reference and not shipped in the Reef wheel.
 
 To write your own recipe, see
-[Write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/).
+[Write a recipe](docs/developer-guide/write-a-recipe.rst).
 [`recipes/minimal/`](recipes/minimal/) is the smallest complete recipe to start from.
 
 | Task type | Task shape | Evolves the model | Evolves the harness | Standard benchmarks |
@@ -291,7 +287,7 @@ To write your own recipe, see
 
 [`recipes/basic/`](recipes/basic/) is the record-only starting stack and stays
 outside the catalog. For a small walkthrough of feedback, candidate edits, and
-publication, start with [the coding harness tutorial](tutorials/evolve-your-harness/README.md).
+publication, start with [Evolve a harness](docs/user-guide/evolve-your-harness.rst).
 Each result page documents its task, evaluation setup, measurements, and
 limitations.
 
@@ -307,14 +303,14 @@ limitations.
 
 ## 📖 Learn more
 
-Six guides in the [documentation](https://reefinfra.ai/docs/) cover Reef from the first call to production:
+Six guides cover Reef from the first call to production:
 
-1. [Use Reef](https://reefinfra.ai/docs/user-guide/use-reef/): one workload through the whole loop, from a model call to a trained version that serves.
-2. [Write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/): define your own training method, one class for each service, and test it without a GPU.
-3. [Evolve a model](https://reefinfra.ai/docs/user-guide/evolve-your-model/): a weight recipe from its ideas to its code, with SDFT.
-4. [Evolve a harness](https://reefinfra.ai/docs/user-guide/evolve-your-harness/): a harness recipe from its ideas to its code, with GEPA.
-5. [Connect an agent](https://reefinfra.ai/docs/user-guide/connect-an-agent/): any OpenAI-compatible client, the Python client, or a coding agent such as Claude Code, Codex, OpenCode or pi.
-6. [Run Reef in production](https://reefinfra.ai/docs/user-guide/production/): PostgreSQL, your GPUs or Tinker, sandboxes on E2B or Modal, and the interfaces that you can replace.
+1. [Use Reef](docs/user-guide/use-reef.rst): one workload through the whole loop, from a model call to a trained version that serves.
+2. [Write a recipe](docs/developer-guide/write-a-recipe.rst): define your own training method as five classes, each with a base class that says what to implement.
+3. [Evolve a model](docs/user-guide/evolve-your-model.rst): the five classes of a weight recipe, with SDFT.
+4. [Evolve a harness](docs/user-guide/evolve-your-harness.rst): the five classes of a harness recipe, with GEPA.
+5. [Connect an agent](docs/user-guide/connect-an-agent.rst): any OpenAI-compatible client, the Python client, or a coding agent such as Claude Code, Codex, OpenCode or pi.
+6. [Run Reef in production](docs/user-guide/production.rst): PostgreSQL, your GPUs or Tinker, sandboxes on E2B or Modal, and the interfaces that you can replace.
 
 To look something up, use the [recipes](https://reefinfra.ai/docs/user-guide/recipes/), the [services](https://reefinfra.ai/docs/reference/services/), the [HTTP API](https://reefinfra.ai/docs/reference/http-api/), the [configuration](https://reefinfra.ai/docs/reference/configuration/) and the [glossary](https://reefinfra.ai/docs/reference/glossary/).
 

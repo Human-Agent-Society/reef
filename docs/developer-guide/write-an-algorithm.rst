@@ -5,8 +5,11 @@ An algorithm is the class of a recipe that the training service runs. Once for e
 trains, and at each optimizer step it gives the loss. A recipe names it in its attribute ``algorithm``
 (`Write a recipe <write-a-recipe.rst#the-algorithm-training>`__).
 
-An algorithm is one class for each training backend that the method supports: a ``TinkerLoss`` for Tinker and
-Spindle, a ``SlimeAlgorithm`` for Slime. This page gives the contract of both.
+The base class is ``Algorithm`` (`objectives.py <../../reef/train/objectives.py>`__): it defines the name and
+``prepare_job``. The loss runs in the training backend, so ``Algorithm`` has one subclass for each backend, which
+says how a class gives its loss: ``TinkerAlgorithm`` for Tinker and Spindle, and ``SlimeAlgorithm`` for Slime. An
+algorithm is one class for each backend that the method supports. This page gives every member of the three
+classes.
 
 What the training service calls
 -------------------------------
@@ -28,8 +31,8 @@ What the training service calls
    actor_pre_train(actor, batch)                                        # on the GPU workers, a worker hook
    loss, metrics = loss_hook(args, micro_batch, logits, ...)            # on the GPU workers, a worker hook
 
-The part that both backends share
----------------------------------
+The base class: ``Algorithm``
+-----------------------------
 
 .. list-table::
    :header-rows: 1
@@ -74,8 +77,8 @@ steps. This class gives each run its score as the advantage
            advantages = tuple(trajectory_reward(sample) for sample in trajectories(data))
            return TrainingSignal("train", {"jobs": jobs}, {"jobs": jobs}, advantages)
 
-On Tinker and Spindle: ``TinkerLoss``
--------------------------------------
+On Tinker and Spindle: ``TinkerAlgorithm``
+------------------------------------------
 
 Tinker computes the loss on its side. The class names a loss of Tinker and shapes the values that the loss reads
 (`losses.py <../../reef/train/tinker_backend/losses.py>`__).
@@ -103,7 +106,7 @@ The built-in ``sft`` algorithm on Tinker is the whole contract in one class:
 
 .. code:: python
 
-   class CrossEntropyLoss(TinkerLoss):
+   class CrossEntropyLoss(TinkerAlgorithm):
        """Supervised fine-tuning: Tinker's ``cross_entropy`` on every response token the loss mask selects."""
 
        name = "sft"
@@ -254,7 +257,7 @@ Test it
 -------
 
 - ``prepare_job`` without a GPU: ``OfflinePipeline.prepare(job, backend)``
-  (`Write a recipe <write-a-recipe.rst#test-the-recipe-without-a-gpu>`__).
+  (`Write a recipe <write-a-recipe.rst#run-the-recipe>`__).
 - The loss on small tensors on a CPU, as `test_sdft_worker.py <../../tests/recipes/sdft/test_sdft_worker.py>`__
   does.
 - The conventions of a Slime algorithm: add its name to

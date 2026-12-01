@@ -10,7 +10,7 @@ from reef.core.job_data import JobData, trajectories
 from reef.train.objectives import RecipeObjectives
 from reef.train.tinker_backend.config import ScoreCentering
 from reef.train.tinker_backend.loss_families import resolve_loss_family
-from reef.train.tinker_backend.losses import ScoreCenteredLoss, TinkerLoss, TokenRow
+from reef.train.tinker_backend.losses import ScoreCenteredLoss, TinkerAlgorithm, TokenRow
 from reef.train.tinker_backend.objectives import resolve_objective
 from reef.train.tinker_backend.schedule import StepScheduling, schedule_job_data
 
@@ -27,7 +27,7 @@ class TinkerSteps:
     Purpose: ``prepare_tinker_job`` makes it; the Tinker component trains it.
     """
 
-    loss: TinkerLoss | None
+    loss: TinkerAlgorithm | None
     steps: tuple[tuple[TokenRow, ...], ...]
     next_algorithm_state: Mapping[str, Any]
     metrics: Mapping[str, Any]

@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from reef.core.reports import ScoredRolloutReport
+from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.generated_tasks.jobs import GeneratedTaskJobData
 from reef.recipe.generated_tasks.samples import GeneratedTaskSamples
@@ -58,3 +59,5 @@ class GeneratedTaskRecipe(WeightTrainingRecipe):
     # training: the recipe names no algorithm. The deployment names the objective and the rollouts in
     # recipe.config.job_parameters, and the training service rolls the tasks out and trains on their rollouts.
     algorithm = None
+    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    evaluation = AlwaysActivate

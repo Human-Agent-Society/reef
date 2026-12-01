@@ -18,7 +18,7 @@ from reef.core.activation import ActivationRule
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports import ReportBase
-from reef.evaluation.activation import build_activation_rule
+from reef.evaluation.activation import AlwaysActivate, build_activation_rule
 from reef.recipe.config_fields import config_field
 from reef.recipe.errors import RecipeConfigError
 from reef.samples import NoSamples, Record2Sample
@@ -62,7 +62,8 @@ class Recipe:
 
     A subclass names one class for each service as a class attribute: :attr:`report` and :attr:`jobs` for
     control, :attr:`samples` for the samples service, and, in ``WeightTrainingRecipe`` and
-    ``HarnessEvolutionRecipe``, ``algorithm`` for the training service. :attr:`report_type` and
+    ``HarnessEvolutionRecipe``, ``algorithm`` for the training service and ``evaluation`` for the decision on
+    each version that training makes. :attr:`report_type` and
     :meth:`pipeline_spec` read them. A subclass also overrides :meth:`build_components` and :meth:`default_start`.
     It declares its settings as ``config_field`` fields, and its config sections with the class attributes
     ``config_sections``, ``refused_sections`` and ``section_defaults``. The deployment's ``activation`` section
@@ -225,10 +226,18 @@ class WeightTrainingRecipe(Recipe):
     recipe's task parameters (``reef.control.scenario.live_objects.check_recipe_objects``)."""
 
     algorithm: ClassVar[AlgorithmDeclaration] = None
-    """Training: the algorithm that trains each job. A built-in name such as ``sft``, one algorithm class, or one
-    class for each backend (``SlimeAlgorithm``, ``TinkerLoss``). Once for each job, its ``prepare_job`` decides
-    whether the job trains, and gives the advantages and the algorithm's state; at each optimizer step, the class
-    gives the loss and what the loss needs. None gives a job no default algorithm."""
+    """Training: the algorithm that trains each job, an ``Algorithm`` class. A built-in name such as ``sft``, one
+    algorithm class, or one class for each backend (``SlimeAlgorithm``, ``TinkerAlgorithm``). Once for each job,
+    its ``prepare_job`` decides whether the job trains, and gives the advantages and the algorithm's state; at each
+    optimizer step, the class gives the loss and what the loss needs. None gives a job no default algorithm."""
+
+    evaluation: ClassVar[type[ActivationRule]] = AlwaysActivate
+    """Evaluation: the rule that decides whether a version that training made serves, an ``ActivationRule`` class.
+    Control asks ``activates(made)`` when training makes the version. When the scenario evaluates its new versions,
+    the evaluation service scores the version on the scenario's tasks, and Reef asks
+    ``activates_evaluated(artifact_id, evaluation)``. The default, ``AlwaysActivate``, serves every version at
+    once. Reef builds the class without config. The deployment's ``activation`` section names another rule, with
+    its config, in place of this one, and a scenario can select a built-in rule for itself."""
 
     objective: ClassVar[ObjectiveDeclaration] = None
     """The older form of the training declaration: a separate class that prepares each job, beside
@@ -254,6 +263,27 @@ class WeightTrainingRecipe(Recipe):
             for backend, provided in cls.objectives.items()
         ):
             raise TypeError(f"{cls.__name__}.objectives must map a backend name to its RecipeObjectives")
+        if not (isinstance(cls.evaluation, type) and issubclass(cls.evaluation, ActivationRule)):
+            raise TypeError(f"{cls.__name__}.evaluation is an ActivationRule class, not {cls.evaluation!r}")
+
+    def __post_init__(self) -> None:
+        """Check the fields of ``Recipe``, and that :attr:`evaluation` builds without config."""
+        super().__post_init__()
+        self.activation_rule()
+
+    def activation_rule(self, reference: PluginReference | None = None) -> ActivationRule:
+        """The rule that decides whether a version that the recipe's trainers make serves: the one ``reference``
+        names, such as a scenario's own rule, else the ``activation`` section's, else :attr:`evaluation`."""
+        if reference is None and self.activation is None:
+            evaluation = type(self).evaluation
+            try:
+                return evaluation.from_config({})
+            except PluginConfigError as exc:
+                raise RecipeConfigError(
+                    f"{type(self).__name__}.evaluation names {evaluation.__name__}, which needs config: name the "
+                    f"rule and its config in the deployment's activation section ({exc})"
+                ) from exc
+        return super().activation_rule(reference)
 
     @classmethod
     def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:

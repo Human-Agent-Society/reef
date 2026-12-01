@@ -99,12 +99,11 @@ from dataclasses import dataclass, field
 from numbers import Real
 from typing import Any, ClassVar, Literal
 
-from reef.core.job_data import JobData, TrajectorySample, trajectories
+from reef.core.job_data import TrajectorySample
 from reef.core.trajectories import source_record_id, trajectory_reward
-from reef.train.objectives import BackendAlgorithm
+from reef.train.objectives import Algorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
-from reef.train.slime_backend.schedule import RolloutUnit, StepScheduling, next_steps
-from reef.train.slime_backend.signals import TrainingSignal
+from reef.train.slime_backend.schedule import RolloutUnit, StepScheduling
 
 #: ``none`` is ``f(r) = 1``; ``truncated`` is ``min(r, upper)``; ``masked`` is
 #: ``r`` strictly inside ``(lower, upper)`` and 0 outside.
@@ -182,7 +181,7 @@ def worker_hook(arg_name: str) -> Callable[[Callable], Callable]:
     return decorator
 
 
-class SlimeAlgorithm(BackendAlgorithm, ABC):
+class SlimeAlgorithm(Algorithm, ABC):
     """Base class for Slime training algorithms.
 
     Required (subclass must set):
@@ -271,19 +270,7 @@ class SlimeAlgorithm(BackendAlgorithm, ABC):
     registered primitive); families only declare the lane.
     """
 
-    # --- stage 0: prepare job (once for each job, in the training component) ---
-
-    def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
-        """What one job trains, from the job's complete data and the algorithm's state after the jobs before.
-
-        The result says whether the job trains, gives each sample's advantage when the loss reads one, and
-        proposes the next state; the component commits the state with the job's last checkpoint. The method
-        gets the complete data, so group-relative statistics do not depend on the data-parallel partitioning.
-        It mutates neither argument, and it runs without torch. Model-dependent terms belong to the worker hooks.
-        Default: every job trains, without advantages, and the state counts the jobs (``steps``).
-        """
-        steps = next_steps(state)
-        return TrainingSignal("train", {"steps": steps}, {"steps": steps, "samples": len(trajectories(data))})
+    # --- stage 0: prepare job (once for each job, in the training component): ``Algorithm.prepare_job`` ---
 
     def validate_scheduling(self, scheduling: StepScheduling) -> None:
         """Raise ``ValueError`` for a job schedule whose passes this algorithm's loss cannot train correctly.
