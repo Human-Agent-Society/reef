@@ -49,11 +49,13 @@ from reef.core.weight_layout import ArtifactFormat
 from reef.evaluation.harness import (
     POLICY_CLASSES,
     ComparePolicy,
+    EvaluationPolicy,
     EvaluationTasks,
     FloorPolicy,
     HarnessTaskEvaluator,
     History,
     NoEvaluationPolicy,
+    PublicationPolicy,
     TaskCollector,
     TaskScorer,
     evaluation_selection,
@@ -285,10 +287,14 @@ class HarnessTrainingComponent(LocalJobComponent):
 
     def build_policy(self, backend: HarnessBackend) -> CandidateEvaluationPlugin:
         """The publication policy of the deployment, measuring through ``backend``: the class that the recipe
-        names (``HarnessSettings.policy``), else the built-in class of ``evolution.evaluation.policy``. A class is
-        built as the built-in policy that it inherits, with the settings of ``evolution.evaluation``."""
+        names (``HarnessSettings.policy``), else the built-in class of ``evolution.evaluation.policy``. A
+        publication policy is built as the built-in policy that it inherits, with the settings of
+        ``evolution.evaluation``. Any other ``Evaluation`` is built without arguments and runs as an
+        ``EvaluationPolicy``."""
         evaluation = self.settings.evaluation
         policy_class = self.settings.policy or POLICY_CLASSES[evaluation.policy]
+        if not issubclass(policy_class, PublicationPolicy):
+            return EvaluationPolicy(backend, policy_class())
         if issubclass(policy_class, ComparePolicy):
             return policy_class(backend, statistic=evaluation.statistic, min_margin=evaluation.min_margin)
         if issubclass(policy_class, FloorPolicy):

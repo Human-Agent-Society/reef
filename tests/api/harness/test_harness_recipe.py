@@ -391,7 +391,7 @@ def test_a_recipe_class_with_a_wrong_declaration_is_refused_when_it_is_defined()
         class WrongAlgorithm(HarnessEvolutionRecipe):
             algorithm = ComparePolicy  # type: ignore[assignment]  # the refused value
 
-    with pytest.raises(TypeError, match="evaluation is a publication policy class"):
+    with pytest.raises(TypeError, match="evaluation is an Evaluation class"):
 
         class WrongEvaluation(HarnessEvolutionRecipe):
             evaluation = IdleMethod  # type: ignore[assignment]  # the refused value

@@ -16,7 +16,7 @@ A method's recipe is a subclass that names one class for each service::
         samples = TraceSamples           # samples: what a reported run becomes
         jobs = TraceJobData              # control: the runs of one step
         algorithm = MyMethod             # training: the Method that makes the step's tree
-        evaluation = ComparePolicy       # evaluation: whether the step's tree is kept
+        evaluation = ComparePolicy       # evaluation: the Evaluation that says whether the step's tree is kept
 
 The first three have these defaults. A deployment may also use the base class and name the
 ``reef.train.harness_backend.Method`` in ``evolution.method``::
@@ -44,12 +44,13 @@ from reef.artifact.repository import DefaultStart
 from reef.core.activation import ActivationRule
 from reef.core.config import Settings
 from reef.core.errors import ConfigError
+from reef.core.evaluation import Evaluation
 from reef.core.model_metadata import ModelMetadata
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports import ReportBase, ScoredRolloutReport
 from reef.core.values import deep_merge
 from reef.evaluation.activation import AlwaysActivate
-from reef.evaluation.harness import EvaluationSettings, PublicationPolicy
+from reef.evaluation.harness import EvaluationSettings, PublicationPolicy, policy_name_of
 from reef.execution.executor.config import ExecutorSettings, role_executor_settings
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError
@@ -184,8 +185,8 @@ class HarnessEvolutionRecipe(Recipe):
     ``evaluation_settings.scorer`` and ``evaluation_settings.collector`` the scorer and the
     collector. A subclass that names :attr:`algorithm` has that class as its
     ``evolution.method``, and ``__post_init__`` refuses a deployment that
-    names another method. A subclass that names :attr:`evaluation` has that
-    class's ``policy_name`` as the default of ``evolution.evaluation.policy``;
+    names another method. A subclass that names :attr:`evaluation` has the
+    policy name of that class (``policy_name_of``) as the default of ``evolution.evaluation.policy``;
     a deployment may name another policy. ``seed`` is the first tree of a new scenario. ``models`` and
     ``model_metadata`` are the parsed ``evolution`` entries.
     ``worker_executor`` places the run workers (``execution.evolution``).
@@ -229,13 +230,15 @@ class HarnessEvolutionRecipe(Recipe):
     deployment's ``evolution.method``. The class is the default of ``evolution.method``; a deployment gives the
     method's own settings in ``evolution.method.config``."""
 
-    evaluation: ClassVar[type[PublicationPolicy] | None] = None
-    """Evaluation, a step of each job in the training service, after the method: the publication policy that
-    decides whether the tree of the step is kept. ``ComparePolicy``,
-    ``FloorPolicy``, ``NoEvaluationPolicy``, or a subclass of one. None leaves the policy to the deployment's
-    ``evolution.evaluation.policy``. The class's ``policy_name`` and ``setting_defaults`` are the defaults of
-    the ``evolution.evaluation`` section. A deployment that sets ``evolution.evaluation.policy`` to another name
-    gets the built-in policy of that name."""
+    evaluation: ClassVar[type[Evaluation] | None] = None
+    """Evaluation, a step of each job in the training service, after the method: the ``Evaluation`` class that
+    decides whether the tree of the step is kept. The job scores the sides that the class names on the tasks of
+    ``evolution.evaluation``, and asks ``accepts`` with those scores. Reef has ``ComparePolicy``, ``FloorPolicy``
+    and ``NoEvaluationPolicy``; a recipe names one, a subclass of one, or an ``Evaluation`` of its own. None leaves
+    the policy to the deployment's ``evolution.evaluation.policy``. The policy name of the class
+    (``policy_name_of``) and, for a publication policy, its ``setting_defaults`` are the defaults of the
+    ``evolution.evaluation`` section. A deployment that sets ``evolution.evaluation.policy`` to another name gets
+    the built-in policy of that name."""
 
     name: str = field(default="harness_evolution", kw_only=True)
 
@@ -253,9 +256,10 @@ class HarnessEvolutionRecipe(Recipe):
                 raise TypeError(f"{cls.__name__}.algorithm is a Method class, not {algorithm!r}")
             evolution["method"] = {"module": class_reference(algorithm)}
         if evaluation is not None:
-            if not (isinstance(evaluation, type) and issubclass(evaluation, PublicationPolicy)):
-                raise TypeError(f"{cls.__name__}.evaluation is a publication policy class, not {evaluation!r}")
-            evolution["evaluation"] = {**evaluation.setting_defaults, "policy": evaluation.policy_name}
+            if not (isinstance(evaluation, type) and issubclass(evaluation, Evaluation)):
+                raise TypeError(f"{cls.__name__}.evaluation is an Evaluation class, not {evaluation!r}")
+            defaults = evaluation.setting_defaults if issubclass(evaluation, PublicationPolicy) else {}
+            evolution["evaluation"] = {**defaults, "policy": policy_name_of(evaluation)}
         cls.section_defaults = deep_merge({"evolution": evolution}, cls.section_defaults)
 
     def __post_init__(self) -> None:
@@ -309,11 +313,11 @@ class HarnessEvolutionRecipe(Recipe):
                 f"{method_class.__name__}. Remove its module, or use the recipe of that method"
             )
 
-    def publication_policy(self) -> type[PublicationPolicy] | None:
+    def publication_policy(self) -> type[Evaluation] | None:
         """The recipe's :attr:`evaluation` class when the deployment keeps its policy, else None: the built-in
         policy of the name that the deployment sets."""
         evaluation = type(self).evaluation
-        if evaluation is None or evaluation.policy_name != self.evaluation_settings.policy:
+        if evaluation is None or policy_name_of(evaluation) != self.evaluation_settings.policy:
             return None
         return evaluation
 

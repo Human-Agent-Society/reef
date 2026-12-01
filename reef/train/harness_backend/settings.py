@@ -16,8 +16,9 @@ from typing import Any
 
 from reef.core.config import Settings, config_option
 from reef.core.errors import ConfigError
+from reef.core.evaluation import Evaluation
 from reef.core.tasks import TaskSplitError, manifest_task_paths
-from reef.evaluation.harness import EvaluationSettings, PublicationPolicy
+from reef.evaluation.harness import EvaluationSettings, policy_name_of
 from reef.execution.executor.config import ExecutorSettings
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.tree import HarnessTree
@@ -190,8 +191,8 @@ class HarnessSettings:
 
     Values: ``evolution`` and ``evaluation`` are the parsed sections. ``seed`` is the first tree of a new scenario,
     the files of ``evolution.seed``. ``worker_executor`` places the run workers (``execution.evolution``).
-    ``runs_offline`` is True when the jobs roll out the imported train tasks. ``policy`` is the publication
-    policy class that the recipe names (``HarnessEvolutionRecipe.evaluation``), whose ``policy_name`` is
+    ``runs_offline`` is True when the jobs roll out the imported train tasks. ``policy`` is the evaluation
+    class that the recipe names (``HarnessEvolutionRecipe.evaluation``), whose policy name (``policy_name_of``) is
     ``evaluation.policy``; None is the built-in class of ``evaluation.policy``. Every other field is a value that
     the deployment config states; the settings hold no object that runs.
     Purpose: ``HarnessEvolutionRecipe.harness_settings`` makes one from the recipe's fields, and
@@ -204,13 +205,13 @@ class HarnessSettings:
     seed: HarnessTree = field(default_factory=lambda: HarnessTree({}))
     worker_executor: ExecutorSettings = field(default_factory=ExecutorSettings)
     runs_offline: bool = False
-    policy: type[PublicationPolicy] | None = None
+    policy: type[Evaluation] | None = None
 
     def __post_init__(self) -> None:
-        if self.policy is not None and self.policy.policy_name != self.evaluation.policy:
+        if self.policy is not None and policy_name_of(self.policy) != self.evaluation.policy:
             raise ConfigError(
-                f"the recipe's publication policy {self.policy.__name__} is a {self.policy.policy_name!r} policy: "
-                f"evolution.evaluation.policy must be {self.policy.policy_name}, not {self.evaluation.policy}"
+                f"the recipe's evaluation {self.policy.__name__} is a {policy_name_of(self.policy)!r} policy: "
+                f"evolution.evaluation.policy must be {policy_name_of(self.policy)}, not {self.evaluation.policy}"
             )
 
     def task_directories(self, descriptor: AdapterDescriptor) -> bool:

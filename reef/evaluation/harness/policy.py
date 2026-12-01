@@ -32,10 +32,12 @@ from typing import Any, ClassVar
 
 from reef.core.evaluation import (
     CandidateEvaluationPlugin,
+    Evaluation,
     EvaluationResult,
     RolloutScores,
     SelectionDecision,
     UpdateCandidate,
+    VersionScores,
     mean_score,
 )
 from reef.evaluation.evaluators import check_floor, compare_scores
@@ -46,19 +48,46 @@ POLICIES = ("compare", "floor", "none")
 STATISTICS = ("wins", "mean")
 
 
-class PublicationPolicy(CandidateEvaluationPlugin, ABC):
-    """The base of the publication policies of harness evolution: what a recipe's ``evaluation`` names.
+def scores_of(evaluation: EvaluationResult) -> VersionScores:
+    """The scores that ``evaluation`` holds for each side: ``candidate_scores`` and ``current_scores`` of its
+    metrics. A side that the evaluation did not run is None."""
+    candidate = evaluation.metrics.get("candidate_scores")
+    current = evaluation.metrics.get("current_scores")
+    return VersionScores(
+        None if not candidate else RolloutScores.from_json(candidate),
+        None if not current else RolloutScores.from_json(current),
+    )
+
+
+def evaluation_of(scores: VersionScores) -> EvaluationResult:
+    """An evaluation result that holds ``scores``, as ``decide`` of a policy reads them."""
+    metrics: dict[str, Any] = {"evaluation_sides": []}
+    for side, held in (("candidate", scores.candidate), ("current", scores.current)):
+        if held is not None:
+            metrics[f"{side}_scores"] = held.to_json()
+            metrics["evaluation_sides"].append(side)
+    return EvaluationResult(evaluator="scores", evaluator_version="1", metrics=metrics)
+
+
+class PublicationPolicy(CandidateEvaluationPlugin, Evaluation, ABC):
+    """The base of the publication policies of harness evolution: the ``Evaluation`` classes that Reef has for a
+    harness recipe. A policy also runs the evaluation (``evaluate``) and records its decision (``decide``).
 
     Values: ``policy_name`` is the ``evolution.evaluation.policy`` name of the class, one of ``POLICIES``; a
     subclass of a built-in policy keeps its name, and the harness training component builds the subclass as it
     builds that policy. ``setting_defaults`` maps keys of the ``evolution.evaluation`` section to the values that a
     recipe with this class has unless the deployment sets them: for example ``{"statistic": "mean"}``.
+    Operations: ``accepts(scores)``, the method of ``Evaluation``, is what ``decide`` selects for an evaluation
+    that holds ``scores``.
     Purpose: ``HarnessEvolutionRecipe.evaluation`` names a subclass; the recipe reads the two values, and the
     harness training component builds the class for each scenario component (``build_policy``).
     """
 
     policy_name: ClassVar[str]
     setting_defaults: ClassVar[Mapping[str, Any]] = MappingProxyType({})
+
+    def accepts(self, scores: VersionScores) -> bool:
+        return self.decide(UpdateCandidate("scores"), evaluation_of(scores)).selected
 
 
 class TaskScorePolicy(PublicationPolicy, ABC):
@@ -190,12 +219,65 @@ class NoEvaluationPolicy(PublicationPolicy):
     """
 
     policy_name = "none"
+    sides = ()
 
     def evaluate(self, candidate: UpdateCandidate) -> EvaluationResult:
         return EvaluationResult(evaluator="none", evaluator_version="1", metrics={"evaluation_sides": []})
 
     def decide(self, candidate: UpdateCandidate, evaluation: EvaluationResult) -> SelectionDecision:
         return SelectionDecision(True, "none", "the deployment keeps every valid candidate", evaluation)
+
+
+#: The ``evolution.evaluation.policy`` name of each ``Evaluation.sides``: the policy that runs the same sides.
+POLICY_OF_SIDES: Mapping[tuple[str, ...], str] = MappingProxyType(
+    {(): "none", ("candidate",): "floor", EVALUATION_SIDES: "compare"}
+)
+
+
+def policy_name_of(evaluation: type[Evaluation]) -> str:
+    """The ``evolution.evaluation.policy`` name of a recipe's evaluation class: its ``policy_name``, or for a
+    class that is no publication policy the name of the policy that runs the sides of the class."""
+    if issubclass(evaluation, PublicationPolicy):
+        return evaluation.policy_name
+    return POLICY_OF_SIDES[evaluation.sides]
+
+
+class EvaluationPolicy(PublicationPolicy):
+    """The publication policy of a harness recipe whose ``evaluation`` is an ``Evaluation`` that is no policy
+    itself.
+
+    Values: ``evaluator`` scores the candidate, and ``evaluation`` is the recipe's evaluation, built without
+    arguments.
+    Operations: ``evaluate`` runs the sides that the evaluation names, and no task for an evaluation without
+    sides. ``decide`` selects exactly when ``evaluation.accepts`` is true for the scores of those sides; an
+    evaluation that reads scores selects nothing when no task was scored.
+    Purpose: the harness training component builds one for each job (``build_policy``).
+    """
+
+    def __init__(self, evaluator: HarnessCandidateEvaluator, evaluation: Evaluation) -> None:
+        if not isinstance(evaluation, Evaluation):
+            raise TypeError("EvaluationPolicy holds an Evaluation")
+        self.evaluator = evaluator
+        self.evaluation = evaluation
+        self.policy = policy_name_of(type(evaluation))
+
+    def evaluate(self, candidate: UpdateCandidate) -> EvaluationResult:
+        if not self.evaluation.sides:
+            return EvaluationResult(evaluator="none", evaluator_version="1", metrics={"evaluation_sides": []})
+        return self.evaluator.evaluate(candidate, sides=self.evaluation.sides)
+
+    def decide(self, candidate: UpdateCandidate, evaluation: EvaluationResult) -> SelectionDecision:
+        name = type(self.evaluation).__name__
+        metrics = {"evaluation_class": name}
+        scores = scores_of(evaluation)
+        if self.evaluation.sides and scores.candidate is None:
+            return SelectionDecision(False, self.policy, "no evaluation task was scored", evaluation, metrics)
+        accepted = self.evaluation.accepts(scores)
+        reason = f"{name} accepted the candidate" if accepted else f"{name} did not accept the candidate"
+        return SelectionDecision(accepted, self.policy, reason, evaluation, metrics)
+
+    def accepts(self, scores: VersionScores) -> bool:
+        return self.evaluation.accepts(scores)
 
 
 #: The built-in policy class of each ``evolution.evaluation.policy`` name.
@@ -207,8 +289,10 @@ POLICY_CLASSES: Mapping[str, type[PublicationPolicy]] = MappingProxyType(
 __all__ = [
     "POLICIES",
     "POLICY_CLASSES",
+    "POLICY_OF_SIDES",
     "STATISTICS",
     "ComparePolicy",
+    "EvaluationPolicy",
     "FloorPolicy",
     "NoEvaluationPolicy",
     "PublicationPolicy",

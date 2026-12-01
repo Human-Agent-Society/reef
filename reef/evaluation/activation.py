@@ -29,7 +29,7 @@ from collections.abc import Mapping
 from typing import Any, Self
 
 from reef.core.activation import ActivationRule, MadeArtifact
-from reef.core.evaluation import PolicyEvaluation
+from reef.core.evaluation import Evaluation, PolicyEvaluation, VersionScores
 from reef.core.plugins import PluginConfigError, PluginReference
 
 
@@ -65,14 +65,21 @@ class AlwaysActivate(ActivationRule):
     def activates(self, made: MadeArtifact) -> bool:
         return not (made.changed_kinds & self.review_kinds)
 
+    def accepts(self, scores: VersionScores) -> bool:
+        return True
+
 
 class NeverActivate(ActivationRule):
     """Activate no artifact: a person activates each one.
 
-    Operations: ``activates`` and ``activates_evaluated`` are false. Purpose: the ``never`` activation section.
+    Operations: ``activates``, ``activates_evaluated`` and ``accepts`` are false. Purpose: the ``never`` activation
+    section.
     """
 
     def activates(self, made: MadeArtifact) -> bool:
+        return False
+
+    def accepts(self, scores: VersionScores) -> bool:
         return False
 
 
@@ -82,8 +89,11 @@ class EvaluatedActivation(ActivationRule):
     Values: ``min_mean_score`` is a finite number. Operations: ``activates`` is false.
     ``activates_evaluated(artifact_id, evaluation)`` is true exactly when ``evaluation.mean_score`` is not None
     and at least ``min_mean_score``. An evaluation whose rollouts all failed has no mean score, so it activates
-    nothing. Purpose: the ``evaluated`` activation section.
+    nothing. ``accepts(scores)`` is the same condition on ``scores.mean_score``. Purpose: the ``evaluated``
+    activation section.
     """
+
+    sides = ("candidate",)
 
     def __init__(self, min_mean_score: float) -> None:
         if (
@@ -109,9 +119,40 @@ class EvaluatedActivation(ActivationRule):
     def activates_evaluated(self, artifact_id: str, evaluation: PolicyEvaluation) -> bool:
         return self.meets_threshold(evaluation.mean_score)
 
+    def accepts(self, scores: VersionScores) -> bool:
+        return self.meets_threshold(scores.mean_score)
+
     def meets_threshold(self, score: float | None) -> bool:
         """Whether the evaluation has a score at or above the threshold."""
         return score is not None and score >= self.min_mean_score
+
+
+class EvaluationActivation(ActivationRule):
+    """The activation rule of a weight recipe whose ``evaluation`` is an ``Evaluation`` that is no rule itself.
+
+    Values: ``evaluation`` is the recipe's evaluation, built without arguments.
+    Operations: for an evaluation without sides, ``activates(made)`` is ``evaluation.accepts`` of no scores, and
+    ``activates_evaluated`` is false. For an evaluation that reads the candidate's scores, ``activates`` is false,
+    and ``activates_evaluated(artifact_id, evaluation)`` is ``evaluation.accepts`` of the scores of that
+    evaluation. Purpose: ``WeightTrainingRecipe.activation_rule`` makes it.
+    """
+
+    def __init__(self, evaluation: Evaluation) -> None:
+        if not isinstance(evaluation, Evaluation):
+            raise TypeError("EvaluationActivation holds an Evaluation")
+        self.evaluation = evaluation
+
+    def reads_scores(self) -> bool:
+        return bool(self.evaluation.sides)
+
+    def activates(self, made: MadeArtifact) -> bool:
+        return not self.reads_scores() and self.evaluation.accepts(VersionScores())
+
+    def activates_evaluated(self, artifact_id: str, evaluation: PolicyEvaluation) -> bool:
+        return self.reads_scores() and self.evaluation.accepts(VersionScores(candidate=evaluation.scores))
+
+    def accepts(self, scores: VersionScores) -> bool:
+        return self.evaluation.accepts(scores)
 
 
 #: The built-in rules by the name an ``activation`` section gives them.
@@ -171,6 +212,7 @@ __all__ = [
     "BUILT_IN_RULES",
     "AlwaysActivate",
     "EvaluatedActivation",
+    "EvaluationActivation",
     "NeverActivate",
     "activation_reference",
     "activation_setting",

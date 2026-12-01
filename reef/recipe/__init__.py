@@ -27,7 +27,7 @@ weights or the harness*. This package holds everything a method binds to:
 
 The package also gives the base class of each class that a weight recipe names, so that one import holds the whole
 contract: ``ReportBase`` (``report``), ``ReportSamples`` (``samples``), ``Sample2Job`` (``jobs``), ``Algorithm``
-(``algorithm``) and ``ActivationRule`` (``evaluation``).
+(``algorithm``) and ``Evaluation`` (``evaluation``), with the ``VersionScores`` that an evaluation reads.
 
 The activation rule is part of this contract, not a separate subsystem:
 every ``Recipe`` carries ``activation``, built from the top-level
@@ -57,6 +57,7 @@ consumes recipes. Recipes depend on ``train``, ``harness``, ``artifact`` and
 """
 
 from reef.core.activation import ActivationRule
+from reef.core.evaluation import Evaluation, VersionScores
 from reef.core.reports import ReportBase
 from reef.recipe.base import Recipe, WeightTrainingRecipe
 from reef.recipe.composite import CompositeRecipe
@@ -73,11 +74,13 @@ __all__ = [
     "ActivationRule",
     "Algorithm",
     "CompositeRecipe",
+    "Evaluation",
     "Recipe",
     "RecipeConfigError",
     "ReportBase",
     "ReportSamples",
     "Sample2Job",
+    "VersionScores",
     "WeightTrainingRecipe",
     "build_recipe",
     "config_field",

@@ -613,8 +613,9 @@ or only when a person activates it.
 Reef builds the rule from the ``activation`` section when the deployment loads, so a wrong section stops the
 startup.
 
-**Select it.** A weight recipe names its rule in the attribute ``evaluation``
-(`Write a recipe <write-a-recipe.rst#the-evaluation-evaluation>`__); the default is ``always``. The ``activation``
+**Select it.** A weight recipe names an ``Evaluation`` class in its attribute ``evaluation``
+(`Write a recipe <write-a-recipe.rst#the-evaluation-evaluation>`__); the default is ``always``. An activation rule
+is an ``Evaluation``. The ``activation``
 section of the deployment file names another rule in its place, for every scenario
 (`deployment.yaml <../../recipes/beta/reefine/examples/configs/deployment.yaml>`__):
 

@@ -70,7 +70,7 @@ def method_step(theme: str, fonts) -> str:
         "One training job from the method's view. Reef writes the workspace: a copy of the head in harness, "
         "the job's material, and the method's state from the last job. Reef calls run(job) once; the "
         "method reads the workspace, calls the services, and writes the candidate tree, its state and its output. "
-        "Reef then checks the candidate and evaluates it; a selected candidate is a snapshot, which the activation "
+        "Reef then checks the candidate and asks the evaluation; an accepted candidate is a snapshot, which the activation "
         "rule serves or holds for a person.",
         "One training job, from the method's view",
         "Reef calls run(job) once for each job, and then decides whether the tree that the method leaves is kept.",
@@ -124,7 +124,7 @@ def method_step(theme: str, fonts) -> str:
     o.append(cap(56, BAND_TOP + 24, "after run returns, Reef runs", p["reef"]))
     band_row = BAND_TOP + 44
     o.append(card(p, right, band_row, STEP_COL, "reef", "Check", "`validate_tree", number=2))
-    o.append(card(p, middle, band_row, STEP_COL, "reef", "Publication policy", "`compare · floor · none", number=3))
+    o.append(card(p, middle, band_row, STEP_COL, "reef", "Evaluation", "`accepts(scores)", number=3))
     o.append(card(p, left, band_row, STEP_COL, "reef", "Activation rule", "serve or hold", number=4))
     o.append(path(p, [(right + STEP_COL // 2, zone_bottom), (right + STEP_COL // 2, band_row)]))
     o.append(write(right + STEP_COL // 2 + 12, zone_bottom + 26, "the candidate", LABEL_SIZE, p["muted"]))

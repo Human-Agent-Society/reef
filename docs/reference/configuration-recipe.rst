@@ -66,7 +66,7 @@ Set ``training.backend`` if a component trains weights. Otherwise set ``inferenc
 The ``activation`` section
 --------------------------
 
-Without this section, the ``evaluation`` class of a weight recipe decides whether a new artifact activates
+Without this section, the ``evaluation`` class of a weight recipe, an ``Evaluation``, decides whether a new artifact activates
 (`Write a recipe <../developer-guide/write-a-recipe.rst#the-evaluation-evaluation>`__). Its default is ``always``.
 The section names another rule in its place. Use ``never`` to keep new artifacts inactive.
 A scenario can override the rule through `scenario updates <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
