@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Any
 
 from recipes.sdpo.report import SDPOReport
 from reef.core.config import config_option
@@ -25,7 +25,6 @@ from reef.core.job_data import TrajectorySample
 from reef.core.trajectories import make_trajectory
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
-from reef.samples.context import PipelineContext
 from reef.samples.distill import student_call, student_sample
 
 
@@ -69,7 +68,7 @@ class SDPOGrouping(ReportGrouping):
 
     Values: ``groups_per_step`` and ``rollouts_per_group`` are the grid of ``SDPOSettings``. ``failed_steps``
     maps the number of each discarded step to the reason.
-    Purpose: ``SDPOSamples`` builds one and gives it to ``ReportSamples``, which calls ``placement`` for each
+    Purpose: ``SDPOSamples.make_grouping`` builds one for ``ReportSamples``, which calls ``placement`` for each
     report that has a sample and ``decide`` each time a report joins a step.
     """
 
@@ -125,23 +124,16 @@ class SDPOSamples(ReportSamples):
     whose metadata holds, under ``sdpo``, what ``SDPOJobData`` reads to write the teacher's request. It raises
     ``ValueError`` for a report that is no ``SDPOReport``, for coordinates outside the grid, for a report without
     a finite score, and for a request that does not end with a user message.
-
-    The stage has a constructor of its own because the grouping is an object with state, built from the settings.
     """
 
     settings_type = SDPOSettings
     settings: SDPOSettings
+    # An attempt is the data of one report, so a report that ends releases its inference record with it.
+    exclusive_sources = True
 
-    def __init__(self, context: PipelineContext, settings: SDPOSettings) -> None:
-        super().__init__(
-            context, SDPOGrouping(settings.groups_per_step, settings.rollouts_per_group), exclusive_sources=True
-        )
-        self.settings = settings
-        self.assembly = SampleAssembly(settings)
-
-    @classmethod
-    def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
-        return cls(context, cls.settings_type.parse(config, plugin_class=cls))
+    def make_grouping(self) -> SDPOGrouping:
+        # One sampling step of the settings' grid is one group.
+        return SDPOGrouping(self.settings.groups_per_step, self.settings.rollouts_per_group)
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:
         parsed = context.parsed_report
@@ -153,7 +145,7 @@ class SDPOSamples(ReportSamples):
         # 1. The student's call is the sample: the question as the served model read it, and its own reply. The
         #    score says which attempts are correct, so every report needs one. The loss does not read it: the
         #    teacher's distribution is the target.
-        sample = student_sample(self.assembly, context, context.require_score())
+        sample = student_sample(SampleAssembly(self.settings), context, context.require_score())
         call = student_call(sample)
         messages, tools = call.messages, call.tools
 

@@ -8,9 +8,9 @@ A group whose rollouts all have the same reward has no relative signal, so the s
 only now, with the complete step, as ``remove_constant_reward_groups`` of the reference implementation does. When
 every group is constant, the stage keeps the first group, and the job trains a zero-gradient step.
 
-One job's data is exactly one step. The stage reads the grid from ``TTTDSamples`` and sets ``max_job_samples``
-to its size, so the trainer refuses a larger ``job_samples``. A deployment sets ``job_samples`` to the size of
-the grid under ``recipe.jobs``.
+One job's data is exactly one step. The stage reads the grid from the settings of ``TTTDSamples`` and sets
+``max_job_samples`` to its size, so the trainer refuses a larger ``job_samples``. A deployment sets
+``job_samples`` to the size of the grid under ``recipe.jobs``.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ class TTTDJobData(Sample2Job):
     and it logs the reward statistics of the step in the namespace ``tttd``.
 
     The stage has a constructor and a ``from_config`` of its own because it needs the scenario's ``TTTDSamples``
-    stage, which holds the grid.
+    stage, whose settings hold the grid.
     """
 
     def __init__(
@@ -51,8 +51,8 @@ class TTTDJobData(Sample2Job):
         buffer_size: int | None,
         job_samples: int | None,
     ) -> None:
-        self.groups_per_step = record2sample.groups_per_step
-        self.rollouts_per_group = record2sample.rollouts_per_group
+        self.groups_per_step = record2sample.settings.groups_per_step
+        self.rollouts_per_group = record2sample.settings.rollouts_per_group
         super().__init__(
             context, buffer_size, job_samples, max_job_samples=self.groups_per_step * self.rollouts_per_group
         )

@@ -84,19 +84,17 @@ class ComparisonSetGrouping(ReportGrouping):
 class ComparisonSetSamples(ReportSamples):
     """One report as one sample in its comparison set (``ComparisonSetGrouping``)."""
 
-    def __init__(self, context: PipelineContext, settings: SampleAssemblySettings | None = None) -> None:
-        super().__init__(context, ComparisonSetGrouping())
-        self.assembly = SampleAssembly(SampleAssemblySettings() if settings is None else settings)
+    settings_type = SampleAssemblySettings
+    settings: SampleAssemblySettings
 
-    @classmethod
-    def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
-        return cls(context, SampleAssemblySettings.parse(config, plugin_class=cls))
+    def make_grouping(self) -> ComparisonSetGrouping:
+        return ComparisonSetGrouping()
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:
         set_id = comparison_set_id(context.report)
         if set_id is None:
             raise ValueError("grouped training requires metadata.comparison_set")
-        return replace(self.assembly.build(context, context.require_score()), group_id=set_id)
+        return replace(SampleAssembly(self.settings).build(context, context.require_score()), group_id=set_id)
 
 
 class GroupedPolicyJobData(Sample2Job):

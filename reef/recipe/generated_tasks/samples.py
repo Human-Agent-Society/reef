@@ -448,6 +448,8 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
     goes_stale = False
     settings_type = GeneratedTaskSettings
     settings: GeneratedTaskSettings
+    # A terminal report owns its sources.
+    exclusive_sources = True
 
     # The stage has a constructor and a ``from_config`` of its own, because it needs more than its settings: the
     # deployment's task generator, the scenario's task store, and a worker for the generations.
@@ -461,8 +463,7 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         worker: BackgroundJobWorker | None = None,
     ) -> None:
         self.source_grouping = SourceSessionGrouping(source_tag_of(settings.source_tag))
-        super().__init__(context, self.source_grouping, exclusive_sources=True)
-        self.settings = settings
+        super().__init__(context, settings, grouping=self.source_grouping)
         self.jobs_per_round = settings.jobs_per_round
         self.sources_per_round = settings.source_records_per_round
         self.min_sources_per_round = settings.min_source_records_per_round

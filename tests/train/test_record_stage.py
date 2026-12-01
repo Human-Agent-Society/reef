@@ -178,8 +178,10 @@ class PairSamples(ReportSamples):
     """Trains pairs of reports (``PairGrouping``); each report becomes a task named after it. Reports whose ID starts
     with ``skip`` cannot train."""
 
+    exclusive_sources = True
+
     def __init__(self, context: PipelineContext) -> None:
-        super().__init__(context, PairGrouping(), exclusive_sources=True)
+        super().__init__(context, grouping=PairGrouping())
         self.fail_assembly = False
 
     def make_sample(self, context: ReportContext) -> Sample | SkippedReport:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,7 +13,17 @@ from reef.core.job_data import JobData, Sample, SampleKind
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.reports import ReportBase
 from reef.recipe import WeightTrainingRecipe, load_recipe
-from reef.samples import NoSamples, Record2Sample, ReportContext, ReportSamples, SkippedReport
+from reef.recipe.config import stage_config_in_pipeline
+from reef.samples import (
+    GroupDecision,
+    NoSamples,
+    Record2Sample,
+    ReportContext,
+    ReportGrouping,
+    ReportSamples,
+    SkippedReport,
+)
+from reef.samples.context import PipelineContext
 from reef.testing import OfflinePipeline
 from reef.train.objectives import RecipeObjectives, declared_algorithms, declared_objectives
 from reef.train.pipeline import PipelineSpec
@@ -52,6 +62,36 @@ class KeptRuns(ReportSamples):
         if context.score is None or context.score < self.settings.min_score:
             return SkippedReport("below min_score")
         return super().make_sample(context)
+
+
+@dataclass(frozen=True)
+class GroupedRunsSettings(PluginSettings):
+    """The settings of ``GroupedRuns``: the runs that train together."""
+
+    group_size: int = config_option(2, help="The runs of one group.")
+
+
+class RunGroups(ReportGrouping):
+    """All runs are of one group key, and a group is ready at ``group_size`` runs."""
+
+    def __init__(self, group_size: int) -> None:
+        self.group_size = group_size
+
+    def placement(self, context: ReportContext) -> tuple[Hashable | None, Hashable | None]:
+        return "runs", None
+
+    def decide(self, key: Hashable, members: tuple[ReportContext, ...]) -> GroupDecision:
+        return GroupDecision.READY if len(members) >= self.group_size else GroupDecision.INCOMPLETE
+
+
+class GroupedRuns(ReportSamples):
+    """A stage whose grouping depends on its settings, with no constructor of its own."""
+
+    settings_type = GroupedRunsSettings
+    settings: GroupedRunsSettings
+
+    def make_grouping(self) -> RunGroups:
+        return RunGroups(self.settings.group_size)
 
 
 @dataclass(frozen=True)
@@ -118,6 +158,14 @@ class DeclaredRecipe(WeightTrainingRecipe):
     samples = KeptRuns
     jobs = NewestFirst
     algorithm = (MyAlgorithm, MyTinkerLoss)
+
+
+@dataclass(frozen=True, kw_only=True)
+class GroupedRecipe(DeclaredRecipe):
+    """``DeclaredRecipe`` whose runs train in groups."""
+
+    name: str = "grouped"
+    samples = GroupedRuns
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -216,6 +264,31 @@ def test_a_stage_reads_its_settings_without_a_constructor_of_its_own() -> None:
     assert job.parameters == {"objective": "mine"}
     assert pipeline.prepare(job, "slime").action == "train"
     assert pipeline.prepare(job, "tinker").action == "train"
+
+
+@pytest.mark.unit
+def test_a_grouping_reads_the_settings_of_a_stage_without_a_constructor_of_its_own() -> None:
+    deployment = {"recipe": {"samples": {"group-size": 3}, "jobs": {"job-samples": 3}}}
+    recipe = load_recipe(GroupedRecipe, {"pipeline": stage_config_in_pipeline(deployment)["pipeline"]}, {})
+    pipeline = OfflinePipeline(recipe)
+    stage = pipeline.pipeline.record2sample
+    assert isinstance(stage, GroupedRuns) and stage.settings == GroupedRunsSettings(group_size=3)
+    assert isinstance(stage.grouping, RunGroups) and stage.grouping.group_size == 3
+
+    # The group of ``recipe.samples`` decides: two runs wait, and the third run makes the group ready.
+    for question in ("a", "b"):
+        pipeline.report([pipeline.call([{"role": "user", "content": question}], "answer")], score=1.0)
+    assert pipeline.samples() == ()
+    pipeline.report([pipeline.call([{"role": "user", "content": "c"}], "answer")], score=1.0)
+    assert len(pipeline.samples()) == 3
+
+    # Without settings, the grouping reads the defaults of ``settings_type``. A given grouping replaces the hook's.
+    default_grouping = GroupedRuns(PipelineContext("s")).grouping
+    assert isinstance(default_grouping, RunGroups) and default_grouping.group_size == 2
+    given = RunGroups(5)
+    assert GroupedRuns(PipelineContext("s"), grouping=given).grouping is given
+    with pytest.raises(TypeError, match="GroupedRuns takes GroupedRunsSettings settings, not KeptRunsSettings"):
+        GroupedRuns(PipelineContext("s"), KeptRunsSettings())
 
 
 @pytest.mark.unit

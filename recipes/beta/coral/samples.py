@@ -18,12 +18,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar
 
 from reef.core.config import config_option
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
-from reef.samples.context import PipelineContext
 from reef.train.types import TrajectorySample
 
 logger = logging.getLogger(__name__)
@@ -66,8 +65,8 @@ class CoralGrouping(ReportGrouping):
 
     Values: ``group_size`` is the ``group_size`` of ``CoralSettings``. ``mixed_artifact_groups`` maps each
     discarded group to the artifacts that its attempts came from.
-    Purpose: ``CoralSamples`` makes one for its base class, which calls ``placement`` for each report and
-    ``decide`` with the reports of one group. A group is ready once ``group_size`` siblings are present. A ready
+    Purpose: ``CoralSamples.make_grouping`` makes one for its base class, which calls ``placement`` for each report
+    and ``decide`` with the reports of one group. A group is ready once ``group_size`` siblings are present. A ready
     group trains as it is, and later siblings of its parent form a new group. A group whose attempts span
     artifacts is discarded, and ``status`` lists it under ``discarded_groups``.
     """
@@ -144,34 +143,23 @@ class CoralSamples(ReportSamples):
     ``ValueError`` for a report without ``metadata.coral`` and a commit hash, for one without a finite score, and
     for an attempt whose calls span artifacts. CORAL's sibling counts are dynamic, so the barrier ``group_size``
     is a setting of the recipe, not an invariant of CORAL.
-
-    The stage has a constructor of its own because its grouping needs the ``group_size`` of the settings.
     """
 
     settings_type: ClassVar[type[CoralSettings]] = CoralSettings
     settings: CoralSettings
+    # An attempt is the data of one report, so a report that ends releases its inference records with it.
+    exclusive_sources = True
 
-    def __init__(self, context: PipelineContext, settings: CoralSettings) -> None:
-        super().__init__(context, CoralGrouping(settings.group_size), exclusive_sources=True)
-        self.settings = settings
-        self.assembly = SampleAssembly(settings)
-
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        environ: Mapping[str, str],
-    ) -> Self:
-        return cls(context, cls.settings_type.parse(config, plugin_class=cls))
+    def make_grouping(self) -> CoralGrouping:
+        # The siblings of one parent commit are one group, complete at the settings' ``group_size``.
+        return CoralGrouping(self.settings.group_size)
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:
         coral = coral_metadata(context)
         if coral is None:
             raise ValueError("CoralJobData requires metadata.coral with a commit_hash")
         # 1. The sample is the attempt: its model calls as one trajectory, with the grader's score as the reward.
-        sample = self.assembly.build(context, context.require_score())
+        sample = SampleAssembly(self.settings).build(context, context.require_score())
         # 2. One artifact served the attempt: an attempt whose calls span artifacts is refused.
         artifact_ids = attempt_artifact_ids(context)
         if len(artifact_ids) > 1:

@@ -301,8 +301,10 @@ class AnyGroupReady(SlotGrouping):
 class AssembledSamples(ReportSamples):
     """One report as one assembled policy sample, in the groups of ``grouping``; a terminal report owns its sources."""
 
+    exclusive_sources = True
+
     def __init__(self, context: PipelineContext, grouping: ReportGrouping) -> None:
-        super().__init__(context, grouping, exclusive_sources=True)
+        super().__init__(context, grouping=grouping)
         self.assembly = SampleAssembly(SampleAssemblySettings())
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:

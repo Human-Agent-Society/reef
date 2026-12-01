@@ -10,7 +10,7 @@ rollouts, which the policy of one artifact sampled. ``TTTDGrouping`` holds the s
 of its grid has a report. It discards a complete step whose rollouts come from more than one artifact.
 
 The deployment writes the grid one time, under ``recipe.samples`` (``TTTDSettings``). The job-data stage reads
-the grid from this stage (``jobs.py``).
+the grid from this stage's settings (``jobs.py``).
 """
 
 from __future__ import annotations
@@ -18,12 +18,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar
 
 from reef.core.config import config_option
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
-from reef.samples.context import PipelineContext
 from reef.train.types import TrajectorySample
 
 logger = logging.getLogger(__name__)
@@ -56,9 +55,9 @@ class TTTDGrouping(ReportGrouping):
 
     Values: ``groups_per_step`` and ``rollouts_per_group`` are the grid of ``TTTDSettings``.
     ``failed_step_versions`` maps each discarded step to the artifacts that its rollouts came from.
-    Purpose: ``TTTDSamples`` makes one for its base class, which calls ``placement`` for each report and ``decide``
-    with the reports of one step. A slot keeps its first report; a later report of that slot ends without
-    training.
+    Purpose: ``TTTDSamples.make_grouping`` makes one for its base class, which calls ``placement`` for each report
+    and ``decide`` with the reports of one step. A slot keeps its first report; a later report of that slot ends
+    without training.
     """
 
     def __init__(self, groups_per_step: int, rollouts_per_group: int) -> None:
@@ -111,42 +110,23 @@ class TTTDGrouping(ReportGrouping):
 class TTTDSamples(ReportSamples):
     """TTT-Discover's samples stage: one rollout becomes one sample, and a complete step becomes ready as a whole.
 
-    Values: the fields of ``ReportSamples``; ``settings`` is a ``TTTDSettings``, and ``groups_per_step`` and
-    ``rollouts_per_group`` are its grid. The grouping is a ``TTTDGrouping`` of that grid. A report that ends owns
+    Values: the fields of ``ReportSamples``; ``settings`` is a ``TTTDSettings``, whose ``groups_per_step`` and
+    ``rollouts_per_group`` are the grid. The grouping is a ``TTTDGrouping`` of that grid. A report that ends owns
     its inference records.
     Purpose: ``TTTDRecipe.samples`` names it. ``make_sample`` returns the rollout as a trajectory sample with its
     grid coordinates and its artifact in the metadata ``tttd``. It raises ``ValueError`` for a report without the
     recipe's report type, and for a report that announces another grid than the scenario's. ``TTTDJobData`` reads
-    the grid from this stage.
-
-    The stage has a constructor of its own because its grouping needs the grid of the settings.
+    the grid from this stage's settings.
     """
 
     settings_type: ClassVar[type[TTTDSettings]] = TTTDSettings
     settings: TTTDSettings
+    # A rollout is the data of one report, so a report that ends releases its inference record with it.
+    exclusive_sources = True
 
-    def __init__(self, context: PipelineContext, settings: TTTDSettings) -> None:
-        super().__init__(
-            context,
-            TTTDGrouping(settings.groups_per_step, settings.rollouts_per_group),
-            exclusive_sources=True,
-        )
-        self.settings = settings
-        #: The comparison groups in one step.
-        self.groups_per_step = settings.groups_per_step
-        #: The sibling rollouts in each group.
-        self.rollouts_per_group = settings.rollouts_per_group
-        self.assembly = SampleAssembly(settings)
-
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        environ: Mapping[str, str],
-    ) -> Self:
-        return cls(context, cls.settings_type.parse(config, plugin_class=cls))
+    def make_grouping(self) -> TTTDGrouping:
+        # One step of the settings' grid is one group.
+        return TTTDGrouping(self.settings.groups_per_step, self.settings.rollouts_per_group)
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:
         parsed: Any = context.parsed_report
@@ -154,14 +134,15 @@ class TTTDSamples(ReportSamples):
             raise ValueError("TTTD requires the recipe's report schema")
         # 1. The report announces its grid, which must be the scenario's grid: the barrier counts the slots of
         #    the scenario's grid.
-        if parsed.groups_per_step != self.groups_per_step or parsed.rollouts_per_group != self.rollouts_per_group:
+        grid = (self.settings.groups_per_step, self.settings.rollouts_per_group)
+        if (parsed.groups_per_step, parsed.rollouts_per_group) != grid:
             raise ValueError(
                 f"report announces a {parsed.groups_per_step}x{parsed.rollouts_per_group} grid; "
-                f"this scenario trains on {self.groups_per_step}x{self.rollouts_per_group}"
+                f"this scenario trains on {grid[0]}x{grid[1]}"
             )
         # 2. The sample is the rollout: the model call that the report references, as a trajectory with the
         #    report's score as its reward. A report without a finite score is refused.
-        sample = self.assembly.build(context, context.require_score())
+        sample = SampleAssembly(self.settings).build(context, context.require_score())
         # 3. The sample keeps its place in the grid, from which the job-data stage lays the step out again, and
         #    the artifact that sampled it.
         return sample.with_metadata(

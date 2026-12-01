@@ -11,9 +11,8 @@ teacher context comes from other samples of the same job data, as SDPO's does, w
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar
 
 from reef.core.chat_rendering import TeacherRequest, flatten_content, normalize_messages_for_template, trajectory_tools
 from reef.core.config import config_option
@@ -21,7 +20,6 @@ from reef.core.job_data import TrajectorySample
 from reef.core.reports import TeacherContextReport
 from reef.core.trajectories import atif_messages, make_trajectory
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
-from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportContext, ReportSamples
 
 
@@ -31,7 +29,8 @@ class DistillSamplesSettings(SampleAssemblySettings):
 
     Values: ``max_teacher_tokens`` is a non-negative int, 0 for no limit; the other keys are as in
     ``SampleAssemblySettings``. The constructor refuses other values.
-    Purpose: ``DistillSamples.from_config`` parses it from ``recipe.samples``; a recipe's stage extends it.
+    Purpose: ``DistillSamples`` parses it from ``recipe.samples`` and reads it as ``self.settings``; a recipe's
+    stage extends it.
     """
 
     max_teacher_tokens: int = config_option(
@@ -97,26 +96,25 @@ class DistillSamples(ReportSamples):
     its inference records.
 
     A subclass with more settings names its dataclass, a ``DistillSamplesSettings`` subclass, in ``settings_type``.
+
+    Values: the fields of ``ReportSamples``; ``settings`` is a ``DistillSamplesSettings``. ``assembly`` is the
+    ``SampleAssembly`` of ``settings``, and ``max_teacher_tokens`` is the value of ``settings``.
     """
 
     settings_type: ClassVar[type[DistillSamplesSettings]] = DistillSamplesSettings
     settings: DistillSamplesSettings
+    # A distillation sample is the data of one report, so a report that ends releases its inference records with it.
+    exclusive_sources = True
 
-    def __init__(self, context: PipelineContext, settings: DistillSamplesSettings) -> None:
-        super().__init__(context, exclusive_sources=True)
-        self.settings = settings
-        self.assembly = SampleAssembly(settings)
-        self.max_teacher_tokens = settings.max_teacher_tokens
+    @property
+    def assembly(self) -> SampleAssembly:
+        """The sample assembly of the stage's settings, which ``student_sample`` takes."""
+        return SampleAssembly(self.settings)
 
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        environ: Mapping[str, str],
-    ) -> Self:
-        return cls(context, cls.settings_type.parse(config, plugin_class=cls))
+    @property
+    def max_teacher_tokens(self) -> int:
+        """The longest teacher sequence that trains, 0 for no limit (``DistillSamplesSettings.max_teacher_tokens``)."""
+        return self.settings.max_teacher_tokens
 
     def teacher_request(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, response: str, teacher_context: str

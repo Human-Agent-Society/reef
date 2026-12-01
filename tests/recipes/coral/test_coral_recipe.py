@@ -73,7 +73,8 @@ def test_example_pipeline_section_builds_the_coral_stages():
     assert isinstance(pipeline.record2sample, CoralSamples)
     assert isinstance(pipeline.record2sample.grouping, CoralGrouping)
     assert pipeline.record2sample.grouping.group_size == 2
-    assert pipeline.record2sample.assembly.settings.accept_multi_turn_policy_samples
+    assert pipeline.record2sample.exclusive_sources, "each attempt owns its inference records"
+    assert pipeline.record2sample.settings.accept_multi_turn_policy_samples
     assert isinstance(pipeline.sample2job, CoralJobData)
     # Each stage keeps its parsed settings.
     assert pipeline.record2sample.settings.group_size == 2

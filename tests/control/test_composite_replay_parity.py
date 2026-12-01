@@ -51,7 +51,6 @@ from reef.evaluation.harness import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
 from reef.execution.workers import SERVICE_NAMES
 from reef.samples import GroupDecision, JudgedSamples, RecordJudging, ReportContext, ReportGrouping
-from reef.samples.assembly import SampleAssemblySettings
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts, lags_behind
 from reef.train.harness_backend.settings import EvolutionSettings
@@ -141,9 +140,10 @@ class _StepGrouping(ReportGrouping):
 class _StepSamples(ThresholdSamples):
     """``ThresholdSamples`` in ``_StepGrouping``'s groups, with exclusive sources."""
 
-    def __init__(self, context: PipelineContext, settings: SampleAssemblySettings | None = None) -> None:
-        super().__init__(context, settings, grouping=_StepGrouping())
-        self.exclusive_sources = True
+    exclusive_sources = True
+
+    def make_grouping(self) -> _StepGrouping:
+        return _StepGrouping()
 
 
 def step_stages() -> PipelineSettings:

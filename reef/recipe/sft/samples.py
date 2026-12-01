@@ -21,7 +21,6 @@ from reef.core.plugins import PluginSettings
 from reef.core.reports import TeacherContextReport
 from reef.core.trajectories import make_trajectory
 from reef.samples import ReportContext, ReportSamples
-from reef.samples.context import PipelineContext
 
 #: ``demonstration`` trains the report's ``teacher_context``. ``response`` trains the recorded response.
 SFT_TARGETS = ("demonstration", "response")
@@ -64,20 +63,16 @@ class SFTSamples(ReportSamples):
     staleness concerns tokens that an older model version sampled, and an SFT target is fixed text, not sampled
     tokens.
 
-    Values: the fields of ``ReportSamples``; ``settings`` is an ``SFTSettings``, the default settings until
-    ``from_config`` sets the parsed ones. ``target`` and ``max_tokens`` are the values of ``settings``.
+    Values: the fields of ``ReportSamples``; ``settings`` is an ``SFTSettings``. ``target`` and ``max_tokens`` are
+    the values of ``settings``.
     Purpose: ``SFTRecipe.samples`` names it.
     """
 
     goes_stale = False
     settings_type = SFTSettings
     settings: SFTSettings
-
-    def __init__(self, context: PipelineContext, settings: SFTSettings | None = None) -> None:
-        # The stage has a constructor only for ``exclusive_sources``, which the base class takes as an argument:
-        # each report owns its inference records.
-        super().__init__(context, exclusive_sources=True)
-        self.settings = SFTSettings() if settings is None else settings
+    # Each report owns its inference records.
+    exclusive_sources = True
 
     @property
     def target(self) -> str:

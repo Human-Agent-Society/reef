@@ -12,6 +12,7 @@ from tests.support.trajectories import policy_trajectory
 
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe, TTTDSamples, TTTDSettings
 from recipes.tttd.advantages import adaptive_entropic_advantages
+from recipes.tttd.samples import TTTDGrouping
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ReportValidationError
@@ -144,9 +145,12 @@ def test_tttd_pipeline_section_sets_the_grid_once_for_every_stage() -> None:
 
     assert isinstance(pipeline.record2sample, TTTDSamples)
     assert isinstance(pipeline.sample2job, TTTDJobData)
-    assert (pipeline.record2sample.groups_per_step, pipeline.record2sample.rollouts_per_group) == (2, 3)
+    grouping = pipeline.record2sample.grouping
+    assert isinstance(grouping, TTTDGrouping)
+    assert (grouping.groups_per_step, grouping.rollouts_per_group) == (2, 3)
     assert (pipeline.sample2job.groups_per_step, pipeline.sample2job.rollouts_per_group) == (2, 3)
-    assert pipeline.record2sample.assembly.settings.accept_multi_turn_policy_samples
+    assert pipeline.record2sample.exclusive_sources, "each report owns its inference record"
+    assert pipeline.record2sample.settings.accept_multi_turn_policy_samples
     assert pipeline.sample2job.max_job_samples == 6
     # Each stage keeps its parsed settings.
     assert pipeline.record2sample.settings == TTTDSettings(
@@ -398,7 +402,7 @@ def test_tttd_refuses_reports_before_their_inferences() -> None:
 def test_tttd_invalid_single_report_does_not_wait_for_missing_inference() -> None:
     processor = _processor()
     with pytest.raises(ReportValidationError):
-        processor.push(_report(0, processor.record2sample.groups_per_step, 0, 1.0))
+        processor.push(_report(0, processor.record2sample.settings.groups_per_step, 0, 1.0))
     assert not processor.ready(6)
 
 

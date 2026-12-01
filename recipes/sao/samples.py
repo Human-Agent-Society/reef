@@ -23,7 +23,6 @@ from reef.core.config import config_option
 from reef.core.job_data import Sample, TrajectorySample
 from reef.samples import ReportContext, ReportSamples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
-from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts, lags_behind
 
 
@@ -64,10 +63,8 @@ class SAOSamples(ReportSamples):
 
     settings_type = SAOSettings
     settings: SAOSettings
-
-    def __init__(self, context: PipelineContext) -> None:
-        # A rollout is the data of one report, so a report that ends releases its inference records with it.
-        super().__init__(context, exclusive_sources=True)
+    # A rollout is the data of one report, so a report that ends releases its inference records with it.
+    exclusive_sources = True
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:
         # 1. The rollout is the sample, and the report's score is its reward. The sample is the last call of

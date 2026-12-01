@@ -252,6 +252,8 @@ def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job(
     from reef.train.sample2job import Sample2Job
 
     class MixedTasks(ReportSamples):
+        exclusive_sources = True
+
         def make_sample(self, context):
             source = context.inferences[0]
             return (
@@ -267,7 +269,7 @@ def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job(
     context = PipelineContext("mixed")
     processor = TrainingPipeline(
         context,
-        record2sample=MixedTasks(context, exclusive_sources=True),
+        record2sample=MixedTasks(context),
         sample2job=MixedJobData(context, None, None),
     )
     for index, payload in enumerate(

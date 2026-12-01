@@ -69,7 +69,6 @@ from reef.execution.jobs import SupportsReceipt
 from reef.execution.workers import SERVICE_NAMES
 from reef.recipe import CompositeRecipe, Recipe
 from reef.samples import GroupDecision, JudgedSamples, RecordJudging, ReportContext, ReportGrouping
-from reef.samples.assembly import SampleAssemblySettings
 from reef.samples.context import PipelineContext
 from reef.samples.service import SAMPLES_QUEUE
 from reef.samples.staleness import ServedArtifacts, lags_behind
@@ -811,8 +810,8 @@ class _SlotGrouping(ReportGrouping):
 class _SlottedSamples(ThresholdSamples):
     """The threshold stage with ``_SlotGrouping``."""
 
-    def __init__(self, context: PipelineContext, settings: SampleAssemblySettings | None = None) -> None:
-        super().__init__(context, settings, grouping=_SlotGrouping())
+    def make_grouping(self) -> _SlotGrouping:
+        return _SlotGrouping()
 
 
 def slotted_recipe() -> CompositeRecipe:
