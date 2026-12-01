@@ -70,14 +70,14 @@ class OpenclawrlSettings:
 class OpenclawrlAlgorithm(SlimeAlgorithm):
     """The ``openclawrl`` algorithm: the judge's reward and distillation toward the frozen teacher that read a hint.
 
-    Values: the attributes of ``SlimeAlgorithm``; ``loss_family`` is ``openclawrl``, the loss is a custom loss,
+    Values: the attributes of ``SlimeAlgorithm``; ``name`` is ``openclawrl``, the loss is a custom loss,
     each sample has an advantage, and a job trains its data once. The settings are ``OpenclawrlSettings``.
     Purpose: ``OpenClawRLRecipe.algorithm`` names it, and a job's ``objective`` parameter ``openclawrl`` selects
     it. Each worker imports ``worker_module`` for the four hooks: the frozen teacher at the worker's start, the
     student's top-K and the teacher's passes before each step, the advantages, and the loss of the step.
     """
 
-    loss_family = "openclawrl"
+    name = "openclawrl"
     loss_type = "custom_loss"
     advantages = "required"
     # The OPD branch takes its old-policy log-probs from the same actor forward

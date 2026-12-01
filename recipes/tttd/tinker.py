@@ -27,7 +27,7 @@ class TttdTinkerLoss(TinkerLoss):
     """The ``tttd`` algorithm on Tinker: adaptive-entropic advantages on Tinker's ``importance_sampling`` loss,
     with a centered KL penalty to the frozen base model.
 
-    Values: the attributes of ``TinkerLoss``; ``loss_family`` is ``tttd``, which is also the value of a job's
+    Values: the attributes of ``TinkerLoss``; ``name`` is ``tttd``, the value of a job's
     ``objective`` parameter that selects the algorithm. ``loss_fn`` is Tinker's ``importance_sampling``. A job
     trains its data once.
     Purpose: ``TTTDRecipe.algorithm`` and ``CoralRecipe.algorithm`` name it. The training service calls
@@ -35,7 +35,7 @@ class TttdTinkerLoss(TinkerLoss):
     service also gives the log-probabilities of each row's response tokens under the frozen base model.
     """
 
-    loss_family = "tttd"
+    name = "tttd"
     # The KL penalty reads the frozen base model's log-probability of each response token.
     needs_base_logprobs = True
     # The ratio of the loss is not clipped, so a second pass over the data, which is off-policy, is refused.

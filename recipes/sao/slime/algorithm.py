@@ -127,7 +127,7 @@ class SaoSchedule:
 class SaoAlgorithm(SlimeAlgorithm):
     """The ``sao`` algorithm: a critic trains beside the actor, and its values make the actor's advantages.
 
-    Values: the attributes of ``SlimeAlgorithm``; ``loss_family`` is ``sao``, the loss is Slime's ``policy_loss``
+    Values: the attributes of ``SlimeAlgorithm``; ``name`` is ``sao``, the loss is Slime's ``policy_loss``
     with SAO's per-token term, and a job may train its data more than once. An instance that ``bind`` made holds
     ``schedule``, the ``SaoSchedule`` of the run.
     Purpose: ``SAORecipe.algorithm`` names it, and a job's ``objective`` parameter ``sao`` selects it. ``train``
@@ -136,7 +136,7 @@ class SaoAlgorithm(SlimeAlgorithm):
     (``sao_advantages``), and the per-token policy loss (``sao_loss``).
     """
 
-    loss_family = "sao"
+    name = "sao"
     # SAO keeps Slime's policy loss and replaces only its per-token term, with ``sao_loss``.
     loss_type = "policy_loss"
     uses_pg_loss_primitive = True

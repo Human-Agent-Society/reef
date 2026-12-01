@@ -74,7 +74,7 @@ class NewestFirst(Sample2Job):
 class MyAlgorithm(SlimeAlgorithm):
     """An algorithm that trains a job only when it has two samples or more."""
 
-    loss_family = "mine"
+    name = "mine"
     loss_type = "custom_loss"
 
     def validate_specific_args(self, args: Any, source: str) -> None:
@@ -95,7 +95,7 @@ class MySlimeObjective(SlimeObjective):
 
 
 class MyTinkerLoss(TinkerLoss):
-    loss_family = "mine"
+    name = "mine"
 
     def inputs(self, rows: Any, advantages: Any, base_logprobs: Any) -> Any:
         return {}

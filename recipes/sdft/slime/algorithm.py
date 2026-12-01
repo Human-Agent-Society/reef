@@ -39,14 +39,14 @@ class SdftSettings(DistillAlgorithmSettings):
 class SdftAlgorithm(DistillAlgorithm):
     """The ``sdft`` algorithm: a per-token divergence between the model and its self-teacher.
 
-    Values: the attributes of ``DistillAlgorithm``; ``loss_family`` is ``sdft``, the settings are
+    Values: the attributes of ``DistillAlgorithm``; ``name`` is ``sdft``, the settings are
     ``SdftSettings``, and a job trains its data once.
     Purpose: ``SDFTRecipe.algorithm`` names it, and a job's ``objective`` parameter ``sdft`` selects it. Each
     worker imports ``worker_module`` for the two hooks of a step: the self-teacher's pass before the step, and the
     loss of the step.
     """
 
-    loss_family = "sdft"
+    name = "sdft"
     # The teacher is the policy at the start of the step; a second pass over
     # the data would distil a teacher the first pass already moved away from.
     supports_multiple_epochs = False

@@ -5,7 +5,7 @@ abstract method, and declare the class in the recipe's
 ``WeightTrainingRecipe.objectives`` (``reef.train.slime_backend.loss_families``)::
 
     class MyAlgo(SlimeAlgorithm):
-        loss_family = "my-algo"
+        name = "my-algo"
         loss_type = "custom_loss"
 
         def validate_specific_args(self, args, source):
@@ -189,13 +189,13 @@ class SlimeAlgorithm(BackendAlgorithm, ABC):
     """Base class for Slime training algorithms.
 
     Required (subclass must set):
-        ``loss_family``      — canonical family name used on the wire.
+        ``name``             — the algorithm's name: the value of a job's ``objective`` that selects it, and
+                               the prefix of its Slime flags (``--<name>-*``). It is also ``loss_family``, the
+                               name on the wire, unless the class sets that too.
         ``loss_type``        — Slime ``--loss-type`` value.
         ``validate_specific_args`` — validate algorithm-specific backend args.
 
     Optional (sensible defaults provided):
-        ``name``                      — the value of a job's ``objective`` that selects the algorithm, when it
-                                        is not ``loss_family``.
         ``prepare_job``               — what one job trains, from the job's complete data.
         ``supports_multiple_epochs``  — whether a job may train its data more than once.
         ``rollout_unit``              — the rows that one optimizer step keeps together.

@@ -28,7 +28,7 @@ class TttdAlgorithm(SlimeAlgorithm):
     """The ``tttd`` algorithm: adaptive-entropic advantages, a KL penalty to the frozen base model, and an
     importance-sampling loss that is summed over tokens.
 
-    Values: the attributes of ``SlimeAlgorithm``; ``loss_family`` is ``tttd``, which is also the value of a job's
+    Values: the attributes of ``SlimeAlgorithm``; ``name`` is ``tttd``, the value of a job's
     ``objective`` parameter that selects the algorithm. A job trains its data once. An optimizer step can hold a
     part of a comparison set (``rollout_unit`` is ``sample``).
     Purpose: ``TTTDRecipe.algorithm`` and ``CoralRecipe.algorithm`` name it. The training service calls
@@ -41,7 +41,7 @@ class TttdAlgorithm(SlimeAlgorithm):
     ``validate_specific_args`` refuses a value that is not a positive finite number.
     """
 
-    loss_family = "tttd"
+    name = "tttd"
     # The worker module's ``tttd_loss`` is the whole loss, in place of Slime's ``policy_loss``.
     loss_type = "custom_loss"
     # The loss reads one advantage for each rollout, which ``prepare_job`` gives.

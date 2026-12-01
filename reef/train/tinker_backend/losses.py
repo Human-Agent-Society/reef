@@ -136,8 +136,8 @@ class TinkerLoss(BackendAlgorithm, ABC):
     """One algorithm on Tinker: what each job trains, a built-in ``loss_fn``, and the inputs it reads.
 
     Once for each job, ``prepare_job`` gets the job's complete data and returns what the job trains; the default
-    trains every job. ``name`` is the value of a job's ``objective`` that selects the algorithm, when it is not
-    ``loss_family``. ``supports_multiple_epochs`` is whether the loss stays valid when a job trains its data more
+    trains every job. ``name`` is the algorithm's name: the value of a job's ``objective`` that selects it.
+    ``supports_multiple_epochs`` is whether the loss stays valid when a job trains its data more
     than once, and ``rollout_unit`` is the rows that one optimizer step keeps together: ``"sample"`` or
     ``"comparison_set"``.
 
@@ -210,7 +210,7 @@ class TinkerLoss(BackendAlgorithm, ABC):
 class ImportanceSamplingLoss(TinkerLoss):
     """The trajectory advantage on every response token the loss mask selects."""
 
-    loss_family = "importance_sampling"
+    name = "importance_sampling"
 
     def check_kl_coef(self, kl_coef: float) -> None:
         if kl_coef:
@@ -290,7 +290,7 @@ class ScoreCenteredLoss(TinkerLoss):
 class CrossEntropyLoss(TinkerLoss):
     """Supervised fine-tuning: Tinker's ``cross_entropy`` on every response token the loss mask selects."""
 
-    loss_family = "sft"
+    name = "sft"
     loss_fn = "cross_entropy"
     uses_rollout_log_probs = False
     uses_advantages = False

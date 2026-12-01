@@ -32,15 +32,22 @@ class BackendAlgorithm:
     """The base of each training backend's algorithm class: what a recipe's ``algorithm`` names.
 
     Values: ``backend`` is the key of the backend, as in ``BackendObjective``. A concrete class declares
-    ``loss_family``, its non-empty name on the backend: the prefix of its options. ``name`` is the value of a
-    job's ``objective`` parameter that selects the algorithm; an empty ``name`` is ``loss_family``
-    (``objective_name``).
+    ``name``, the algorithm's non-empty name: the value of a job's ``objective`` parameter that selects the
+    algorithm. ``loss_family`` is the name of the loss on the backend, and the prefix of its options there; a
+    class that declares only ``name`` has it as ``loss_family`` too. A subclass of an algorithm that gives another
+    ``name`` keeps the ``loss_family`` of its base: another job name for the same loss. A class that declares
+    only ``loss_family`` has it as its name (``objective_name``).
     Purpose: ``declared_objectives`` reads the values of the classes that a recipe names.
     """
 
     backend: ClassVar[str] = ""
     loss_family: str = ""
     name: str = ""
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        if cls.name and not cls.loss_family:
+            cls.loss_family = cls.name
 
     @classmethod
     def objective_name(cls) -> str:
@@ -135,7 +142,7 @@ def declared_algorithms(algorithm: AlgorithmDeclaration) -> tuple[str | None, di
         if not (isinstance(declared, type) and issubclass(declared, BackendAlgorithm)):
             raise TypeError(f"a recipe's algorithm is a name or algorithm classes, not {declared!r}")
         if not declared.backend or not declared.loss_family:
-            raise TypeError(f"{declared.__name__} declares no name: an algorithm class sets loss_family")
+            raise TypeError(f"{declared.__name__} declares no name: an algorithm class sets name")
         if declared.backend in by_backend:
             raise TypeError(f"a recipe names one algorithm for each backend, and two for {declared.backend}")
         by_backend[declared.backend] = declared
