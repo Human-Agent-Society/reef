@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import math
 import re
@@ -12,7 +13,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,6 +25,7 @@ from reef_client.serve import CapturedTurn
 from tests.support.polling import wait_until
 
 from reef.artifact.artifact import Artifact
+from reef.control.dispatcher import Dispatcher
 from reef.core.errors import ReefError, UpstreamLimit
 from reef.core.evaluation import FAILED, EvaluationCall, EvaluationTrajectory, PolicyModel, RolloutScore
 from reef.core.messages import MessageError
@@ -72,13 +74,21 @@ from reef.evaluation.task_templates import DockerfileTemplateBuilder, TaskTempla
 from reef.evaluation.trials import EvaluationTrial, TrialObserver
 from reef.execution.sandbox.agentenv.build import AgentEnvBuildError
 from reef.execution.sandbox.task_environment import environment_config
-from reef.execution.workers import ItemFailedError, ServiceWorkers, WorkerStoppedError
+from reef.execution.workers import ItemDeferredError, ItemFailedError, ServiceWorkers, WorkerStoppedError
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkLeaseLostError, WorkQueue
+from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.sql.coordination import SQLiteCoordinationDatabase, SQLWorkQueue, memory_coordination
+
+
+def candidate_artifacts() -> Mock:
+    """A mock candidate provider whose ``hold_task`` holds nothing, as the default of ``CandidateArtifacts``."""
+    artifacts = Mock(spec=CandidateArtifacts)
+    artifacts.hold_task.side_effect = lambda path: nullcontext()
+    return artifacts
 
 
 def rollout(repeat: int = 0) -> EvaluationRollout:
@@ -114,7 +124,7 @@ def test_each_rollout_opens_its_candidate_with_its_own_session_key(monkeypatch) 
             return None
 
     monkeypatch.setattr(rollout_worker, "ArtifactEndpoint", RecordedEndpoint)
-    artifacts = Mock(spec=CandidateArtifacts)
+    artifacts = candidate_artifacts()
     artifacts.candidate.return_value = (Mock(), Mock())
     endpoints = LocalCandidateEndpoints(artifacts)
     for value in (rollout(0), rollout(1), rollout(0)):
@@ -122,6 +132,43 @@ def test_each_rollout_opens_its_candidate_with_its_own_session_key(monkeypatch) 
             pass
     # The repeats of one task are other conversations; an attempt again of one rollout is the same one.
     assert opened == ["evaluation:e1:2:0", "evaluation:e1:2:1", "evaluation:e1:2:0"]
+
+
+def test_the_default_endpoints_hold_the_task_directory_in_its_task_file_store(tmp_path) -> None:
+    artifacts = candidate_artifacts()
+    task = tmp_path / "add"
+    artifacts.candidate_task_version.return_value = (task, None)
+    events = []
+
+    @contextmanager
+    def hold(path):
+        events.append(("hold", path))
+        yield
+        events.append(("release", path))
+
+    artifacts.hold_task.side_effect = hold
+    endpoints = LocalCandidateEndpoints(artifacts)
+    with endpoints.held_task_version(rollout()) as (path, digest):
+        events.append(("trial", path))
+    assert (digest, events) == (None, [("hold", task), ("trial", task), ("release", task)])
+    # A task file store that has no room for the files makes the rollout wait, not fail.
+    artifacts.candidate_task_version.side_effect = OSError(errno.ENOSPC, "the task cache needs 10 more bytes")
+    with pytest.raises(ItemDeferredError, match="waiting for task file space"), endpoints.held_task_version(rollout()):
+        pass
+    artifacts.candidate_task_version.side_effect = OSError(errno.EIO, "the disk failed")
+    with pytest.raises(OSError, match="the disk failed"), endpoints.held_task_version(rollout()):
+        pass
+
+
+def test_the_dispatcher_holds_a_task_directory_in_the_deployments_task_file_store(tmp_path) -> None:
+    store = Mock()
+    dispatcher = Mock(data_store=Mock(task_files=store))
+    assert Dispatcher.hold_task(dispatcher, tmp_path) is store.hold.return_value
+    store.hold.assert_called_once_with(tmp_path)
+    with Dispatcher.hold_task(Mock(data_store=None), tmp_path):
+        pass
+    with LocalTaskFileStore(tmp_path / "files").hold(tmp_path):
+        pass
 
 
 class ServedWorker(EvaluationRolloutWorker):
@@ -912,7 +959,7 @@ def provider_rollouts(
     task = tmp_path / "tasks" / "add"
     task.mkdir(parents=True)
     (task / "task.toml").write_text("")
-    artifacts = Mock(spec=CandidateArtifacts)
+    artifacts = candidate_artifacts()
     artifacts.candidate.return_value = (
         ProviderRuntime(provider_url),
         Artifact(SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact-1"),
@@ -1606,7 +1653,7 @@ def test_template_and_trial_resolve_the_same_local_task(tmp_path, pinned, resolv
             assert Path(task_path) == expected[0]
             return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
-    artifacts = Mock(spec=CandidateArtifacts)
+    artifacts = candidate_artifacts()
     artifacts.task_owner.return_value = None
     artifacts.candidate_task.return_value = current
     current_digest, admitted_digest, custom_digest = "0" * 64, "1" * 64, "2" * 64

@@ -6,7 +6,7 @@ import logging
 import time
 import uuid
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -1250,6 +1250,11 @@ class Dispatcher(
             # The candidate's own component is made local; the snapshot's other components stay in the store.
             selected, snapshot = current.resolve_artifact(artifact_id, component)
             return runtime, current.components.component_artifact(snapshot, selected.component).materialize()
+
+    def hold_task(self, task_directory: Path) -> AbstractContextManager[None]:
+        """Keep a task directory of the deployment's task file store on disk until the block ends
+        (``CandidateArtifacts``)."""
+        return nullcontext() if self.data_store is None else self.data_store.task_files.hold(task_directory)
 
     def candidate_task(self, scenario: str, task_name: str) -> Path:
         """The directory of the Harbor task ``task_name`` of ``scenario`` here (``CandidateArtifacts``)."""
