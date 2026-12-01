@@ -144,6 +144,15 @@ def test_the_last_tasks_come_when_no_run_works(tmp_path: Path) -> None:
     assert asyncio.run(generator.generate(request(*session("c", 1.0), generation=1))) == ()
 
 
+def test_a_round_with_no_failure_takes_the_tasks_that_are_there_and_returns(tmp_path: Path) -> None:
+    service = MemoryGenerationService(polls_to_end=100, publish_per_read=1)
+    generator = traffic_generator(tmp_path, service, min_tasks=1)
+    first = asyncio.run(generator.generate(request(*session("a", 0.0), *session("b", 0.0), generation=0)))
+    # The run works on: a round with no failure looks once and takes the task that it published since.
+    second = asyncio.run(generator.generate(request(*session("c", 1.0), generation=1)))
+    assert len(first) == 1 and len(second) == 1 and service.reads["run-1"] == 2
+
+
 def test_a_stuck_run_is_cancelled_and_gives_what_it_published(tmp_path: Path) -> None:
     service = MemoryGenerationService(polls_to_end=10**9, stalled=True)
     generator = traffic_generator(tmp_path, service, min_tasks=8, stall_seconds=0.01)

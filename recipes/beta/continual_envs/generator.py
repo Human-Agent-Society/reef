@@ -6,8 +6,10 @@ The flow of one generation, in the order it runs:
                     scored at most ``max_score`` go to a new generation run of ``spec`` as a ``records`` source. The
                     generator then collects: it reads every run of the scenario that still works, this round's and
                     those of earlier rounds, and takes each task that a run published since the last collection. It
-                    returns as soon as ``min_tasks`` new tasks downloaded, or when no run still works. So a run goes
-                    on across rounds: a task that one round's training does not wait for trains in a later round.
+                    returns as soon as ``min_tasks`` new tasks downloaded, or when no run still works. A round with
+                    no failed session (a collection round of the stage) takes the tasks that are there and returns.
+                    So a run goes on across rounds: a task that one round's training does not wait for trains in a
+                    later round.
                     Each task gets the record IDs of the session that it came from as its source records.
     validate        Harbor's oracle and nop agents on this host: the reference solution scores 1 and doing nothing
                     scores below 1. The training rollouts run on this host, so a task whose environment does not
@@ -99,7 +101,7 @@ class TrafficGeneratorSettings:
     publishes the tasks. ``params`` and ``targets`` go to each run as they are. A session is a failure when its
     report's score is at most ``max_score``, in [0, 1]; 1 sends every scored session. ``max_source_bytes`` > 0 bounds
     the files of one run's source. A generation returns once ``min_tasks`` > 0 new tasks are there (one task job's
-    tasks), or when no run works. The runs are read every ``poll_seconds`` > 0, and a running run whose stage counts
+    tasks), or when no run works; a generation with no failed session looks once. The runs are read every ``poll_seconds`` > 0, and a running run whose stage counts
     have not changed for ``stall_seconds`` > 0 is stuck and is cancelled. ``oracle_check`` runs Harbor's oracle and nop agents on each task, in the
     Harbor environment ``oracle_environment``.
     Purpose: ``TrafficTaskGenerator.from_config`` reads it from the section's config.
@@ -204,7 +206,7 @@ class TrafficTaskGenerator(TaskGenerator):
                 self.state.write(f"pending/{request.generation:05d}", json.dumps(files))
         else:
             logger.info("generation %d has no failed session", request.generation)
-        return await self.collected(request.generation)
+        return await self.collected(request.generation, wait=bool(sessions))
 
     async def started_run(self, generation: int, files: Mapping[str, str]) -> GenerationRun:
         """The run of ``generation``: the one that the state names, or a new one. A generation has one run: a later
@@ -258,9 +260,10 @@ class TrafficTaskGenerator(TaskGenerator):
             self.state.remove(key)
         return len(self.state.keys("pending/"))
 
-    async def collected(self, generation: int) -> tuple[HarborTask, ...]:
-        """The tasks that the runs published and no generation took yet, once ``min_tasks`` of them downloaded or no
-        run works. A run that ended, and whose tasks were all delivered, is done and is not read again."""
+    async def collected(self, generation: int, *, wait: bool) -> tuple[HarborTask, ...]:
+        """The tasks that the runs published and no generation took yet. With ``wait``, once ``min_tasks`` of them
+        downloaded or no run works; without it, after one look. A run that ended, and whose tasks were all delivered, is done and is not read again.
+        """
         tasks: list[HarborTask] = []
         while True:
             fresh: dict[str, list[str]] = {}
@@ -295,7 +298,7 @@ class TrafficTaskGenerator(TaskGenerator):
             for run_generation, state in ended.items():
                 if all(self.state.read(f"delivered/{name}") is not None for name in fresh[run_generation]):
                     self.state.write(f"done/{run_generation}", json.dumps({"state": state}))
-            if len(tasks) >= self.settings.min_tasks or not working:
+            if not wait or len(tasks) >= self.settings.min_tasks or not working:
                 break
             await asyncio.sleep(self.settings.poll_seconds)
         logger.info("generation %d: %d tasks, %d runs work", generation, len(tasks), working)

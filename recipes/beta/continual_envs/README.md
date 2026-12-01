@@ -69,7 +69,8 @@ The generator's keys, in `recipe.samples.generator.config`:
 - `oracle_check` (true), `oracle_environment` (`docker`): Harbor's oracle and nop check of each task on this host.
 
 The stage's keys, in `recipe.samples`: `source-tag` (`source=traffic`), and `source-records-per-round` and
-`min-source-records-per-round` at the window size. `generation-deadline-seconds` bounds one generation's wait for
+`min-source-records-per-round` at the window size. `collect-interval-seconds` starts a round without a new window, so
+the tasks that the runs made since the last round train. `generation-deadline-seconds` bounds one generation's wait for
 `min_tasks`. The example also trains each task again in a training pool (`pool-capacity` and the `review-*` keys). See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst)
 and the [settings reference](../../../docs/reference/configuration-settings.rst#recipe).
 

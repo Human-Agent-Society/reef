@@ -668,6 +668,22 @@ def test_a_round_waits_until_its_least_share_of_sessions_waits(tmp_path: Path) -
     assert source_ids(task_generator.requests[-1]) == ["rec-c", "rep-c", "rec-d", "rep-d"]
 
 
+def test_a_collection_round_starts_without_a_share_of_sessions(tmp_path: Path) -> None:
+    task_generator = ScriptedGenerator()
+    p, _ = rounds(tmp_path, task_generator, min_source_records_per_round=2, collect_interval_seconds=60, **SOURCES)
+    sessions(p, "a")
+    stage = p.record2sample
+    assert isinstance(stage, GeneratedTaskSamples)
+    stage.advance(1000.0)
+    stage.advance(1059.0)
+    # One session waits, fewer than the share: no round starts before the interval.
+    assert task_generator.requests == []
+    stage.advance(1060.0)
+    looked(p)
+    # The collection round takes the session that waits.
+    assert [source_ids(request) for request in task_generator.requests] == [["rec-a", "rep-a"]]
+
+
 def test_a_source_sessions_records_stay_until_the_round_that_uses_it_finishes(tmp_path: Path) -> None:
     worker = DeferredWorker()
     p, _ = rounds(tmp_path, ScriptedGenerator(), worker=worker, **SOURCES)
