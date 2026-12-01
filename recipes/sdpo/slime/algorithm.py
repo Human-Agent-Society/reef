@@ -48,14 +48,14 @@ class SdpoAlgorithm(DistillAlgorithm):
     """The ``sdpo`` algorithm: a per-token divergence between the model and its self-teacher, on the student's
     top-K ids, with one optimizer step for each complete sampling step.
 
-    Values: the attributes of ``DistillAlgorithm``; ``loss_family`` is ``sdpo``, the settings are
+    Values: the attributes of ``DistillAlgorithm``; ``name`` is ``sdpo``, the settings are
     ``SdpoSettings``, and a job trains its data once.
     Purpose: ``SDPORecipe.algorithm`` names it, and a job's ``objective`` parameter ``sdpo`` selects it. Each
     worker imports ``worker_module`` for the two hooks of a step: the self-teacher's pass before the step, and the
     loss of the step. A sample whose teacher read no demonstration and no feedback has the weight 0 in its row.
     """
 
-    loss_family = "sdpo"
+    name = "sdpo"
     # The teacher scores a step once, from the weights that the step starts with; a second pass over
     # the data would distil a teacher the first pass already moved away from.
     supports_multiple_epochs = False

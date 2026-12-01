@@ -58,14 +58,14 @@ class OpdAlgorithm(DistillAlgorithm):
     """The ``opd`` algorithm: the reverse KL between the student and a separate teacher, estimated at each token
     that the student sampled.
 
-    Values: the attributes of ``DistillAlgorithm``; ``loss_family`` is ``opd``, the settings are ``OpdSettings``,
+    Values: the attributes of ``DistillAlgorithm``; ``name`` is ``opd``, the settings are ``OpdSettings``,
     and a job trains its data once.
     Purpose: ``OPDRecipe.algorithm`` names it, and a job's ``objective`` parameter ``opd`` selects it. Each
     worker imports ``worker_module`` for the two hooks of a step: the teacher's scores before the step, and the
     loss of the step.
     """
 
-    loss_family = "opd"
+    name = "opd"
     # The loss estimates KL(student || teacher) at the tokens that the student sampled, by default without an
     # importance weight. A second pass over the data would train tokens that the moved weights did not sample.
     supports_multiple_epochs = False
