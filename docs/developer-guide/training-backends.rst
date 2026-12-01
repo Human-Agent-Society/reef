@@ -4,6 +4,9 @@ Write a training backend
 A training backend runs training jobs with a framework or a hosted service, and saves their checkpoints.
 Reef ships ``slime`` and ``tinker``. To change only the loss, write an `algorithm <write-an-algorithm.rst>`__.
 
+See also: `Production interfaces <production-interfaces.rst#training-backend>`__, for the built-in backends and how
+a deployment selects one.
+
 What you implement
 ------------------
 

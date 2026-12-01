@@ -3,6 +3,9 @@ Write a serving runtime
 
 A serving runtime serves a scenario's snapshots through an engine or a provider, and binds each route to the artifact whose weights answer it.
 
+See also: `Production interfaces <production-interfaces.rst#serving-runtime>`__, for the built-in runtimes and how
+a deployment selects one.
+
 What you implement
 ------------------
 

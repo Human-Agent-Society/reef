@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 import pytest
+from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
 
 from recipes.minimal import MinimalRecipe, PassedRuns, RunReport
 from reef.cli import main as cli_main
@@ -31,34 +32,10 @@ GUIDES = (
 ENVIRONMENT = {"REEF_TOKEN": "test-token", "TINKER_API_KEY": "test-key", "REEF_MINIMAL_STATE_DIR": "/tmp/reef-minimal"}
 
 
-def code_blocks(source: str, language: str) -> list[str]:
-    """The text of each ``.. code:: <language>`` block of an RST page, at any indent, without the block's indent."""
-    blocks = []
-    for match in re.finditer(rf"^( *)\.\. code:: {language}\n\n", source, re.MULTILINE):
-        indent = match.group(1) + "   "
-        lines = []
-        for line in source[match.end() :].split("\n"):
-            if line and not line.startswith(indent):
-                break
-            lines.append(line.removeprefix(indent))
-        blocks.append("\n".join(lines).strip("\n") + "\n")
-    return blocks
-
-
 @pytest.fixture
 def environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for name, value in ENVIRONMENT.items():
         monkeypatch.setenv(name, value)
-
-
-def stripped_lines(text: str) -> list[str]:
-    """The lines of ``text`` without their indent, leaving out empty lines."""
-    return [line.strip() for line in text.splitlines() if line.strip()]
-
-
-def holds(lines: list[str], excerpt: list[str]) -> bool:
-    """Whether ``excerpt`` is a run of consecutive lines of ``lines``."""
-    return any(lines[start : start + len(excerpt)] == excerpt for start in range(len(lines) - len(excerpt) + 1))
 
 
 @pytest.mark.unit

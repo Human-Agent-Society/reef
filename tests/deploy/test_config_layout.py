@@ -299,14 +299,28 @@ def test_a_backend_without_algorithm_options_refuses_them(tmp_path):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
-def test_the_settings_that_the_production_guide_shows_are_settings_of_reef():
-    """Each YAML block of "Run Reef in production" holds only sections and keys that the deployment layout takes."""
-    import re
+@pytest.mark.parametrize(
+    ("guide", "least_blocks"),
+    [("user-guide/production.rst", 4), ("developer-guide/production-interfaces.rst", 9)],
+)
+def test_the_settings_that_the_production_guide_shows_are_settings_of_reef(guide, least_blocks):
+    """Each YAML block of "Run Reef in production" and of "Production interfaces" holds only sections and keys that
+    the deployment layout takes. A block that shows a harness adapter's descriptor is no deployment file."""
     from pathlib import Path
 
-    guide = Path(__file__).resolve().parents[2] / "docs" / "user-guide" / "production.rst"
-    blocks = re.findall(r"\.\. code:: yaml\n\n((?:   .*\n|\n)+)", guide.read_text(encoding="utf-8"))
-    assert len(blocks) >= 4
+    from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
+
+    root = Path(__file__).resolve().parents[2]
+    descriptors = [
+        stripped_lines(path.read_text(encoding="utf-8"))
+        for path in (root / "reef" / "harness" / "adapters").glob("*/adapter.yaml")
+    ]
+    blocks = [
+        block
+        for block in code_blocks((root / "docs" / guide).read_text(encoding="utf-8"), "yaml")
+        if not any(holds(descriptor, stripped_lines(block)) for descriptor in descriptors)
+    ]
+    assert len(blocks) >= least_blocks
     for block in blocks:
         # The layout refuses a section or a key that no setting declares.
         translate_layout(yaml.safe_load(block))

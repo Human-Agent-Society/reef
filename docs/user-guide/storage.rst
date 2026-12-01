@@ -94,3 +94,5 @@ Related
 -------
 
 `Operate a deployment <operate.rst>`__ and `Run the services in separate processes <split-services.rst>`__.
+See also: `Production interfaces <../developer-guide/production-interfaces.rst#storage>`__, for the base class of a
+store of your own.

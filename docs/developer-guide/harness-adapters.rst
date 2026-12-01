@@ -5,6 +5,9 @@ A harness adapter connects a coding agent to Reef: which files Reef may evolve, 
 how a run starts it headless, and where it writes sessions.
 Reef ships ``claude``, ``codex``, ``dsh``, ``hermes``, ``native``, ``opencode``, ``pi`` and ``python``.
 
+See also: `Production interfaces <production-interfaces.rst#harness-adapter>`__, for the built-in adapters and how
+a deployment selects one.
+
 What you implement
 ------------------
 

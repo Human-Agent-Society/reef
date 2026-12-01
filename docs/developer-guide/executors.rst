@@ -7,6 +7,9 @@ workers on executors.
 The built-in executors are ``uni`` (in process), ``mp`` (spawned processes) and ``ray`` (Ray actors);
 ``auto`` runs locally unless cluster options or placement need Ray.
 
+See also: `Production interfaces <production-interfaces.rst#more-plug-points>`__, for the other plug points of a
+deployment.
+
 What you implement
 ------------------
 

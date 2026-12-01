@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Rebuild the figures of the three core guides: python3 docs/assets/render_recipe_guides.py
+"""Rebuild the figures of the core guides: python3 docs/assets/render_recipe_guides.py
 
 Writes, each in a light and a dark file:
 
 - reef-loop-*.svg: one model call and its report through the services, for "Use Reef";
 - recipe-by-service-*.svg: what a recipe defines at each of those steps, and the default, for "Write a recipe";
-- production-choices-*.svg: where each part of a deployment can run, for "Run Reef in production".
+- production-choices-*.svg: where each part of a deployment can run, for "Run Reef in production";
+- production-interfaces-*.svg: the plug points of a deployment, each with its setting and its base class, for
+  "Production interfaces".
 
 The colors of the services and the fonts are those of render_service_architecture.py.
 """
@@ -369,11 +371,167 @@ def production_choices(theme: str, fonts) -> str:
     return "\n".join(out)
 
 
+# The plug points of a deployment: the clients that call Reef, Reef's services, the classes that the services call,
+# and the stores below.
+INTERFACES_WIDTH, INTERFACES_HEIGHT = 920, 866
+# The left column: the clients. (title, lines, the indexes of the services that it calls) A line that starts with a
+# backquote is code.
+CLIENTS = [
+    ("Any client", ["`POST /v1/chat/completions", "`POST /reef/report", "the client contract (HTTP)"], (0, 1)),
+    ("A coding agent", ["Claude Code · Codex", "OpenCode · pi", "`reef-client harness connect"], (6,)),
+]
+# The right column: the plug points. (palette key, title, the setting, the base class, the index of the service
+# that calls it)
+PLUG_POINTS = [
+    ("inference", "Serving runtime", "inference.serving", "RuntimeFactory", 0),
+    ("control", "Activation rule", "activation", "ActivationRule", 1),
+    ("training", "Training backend", "training.backend", "TrainingDeployment", 3),
+    ("evaluation", "Sandbox", "evolution.executor", "RemoteExecutor", 4),
+    ("harness", "Harness adapter", "evolution.adapter", "AdapterDescriptor", 6),
+]
+# The band under the three columns: the stores. (name, the setting, the base class)
+STORES = [
+    ("Records, commits, settings", "storage.record-backend", "ScenarioStorage"),
+    ("Versions (artifacts)", "storage.artifact-backend", "ConfigurableRepositoryBackendFactory"),
+    ("Data items", "storage.data-store", "DataStore"),
+    ("Trajectory segments", "storage.segment-backend", "SegmentStore"),
+    ("Task files", "storage.task-file-backend", "TaskFileStore"),
+]
+
+
+def production_interfaces(theme: str, fonts) -> str:
+    palette = THEMES[theme]
+    out = opening(
+        palette,
+        fonts,
+        INTERFACES_WIDTH,
+        INTERFACES_HEIGHT,
+        "The plug points of a Reef deployment around its seven services. On the left, any client calls inference "
+        "with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent "
+        "connects to the harness service with reef-client harness connect. On the right, each plug point has a "
+        "setting and a base class. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control "
+        "calls the activation rule: activation, ActivationRule. Training calls the training backend: "
+        "training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: evolution.executor, "
+        "RemoteExecutor. The harness service gives the tree of the harness adapter: evolution.adapter, "
+        "AdapterDescriptor. Below, every service reads and writes the stores: storage.record-backend, "
+        "ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, "
+        "DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.",
+        "The production interfaces",
+        "Each card is one plug point: the setting that selects it, and the base class of a class of your own.",
+    )
+    left, middle, right = CHOICE_COLUMNS
+    left_width, middle_width, right_width = CHOICE_WIDTHS
+    top = 92
+
+    # Middle: Reef and its services.
+    row_height, row_gap, rows_top = 60, 10, top + 62
+    reef_bottom = rows_top + len(SERVICES) * (row_height + row_gap) + 4
+    out.append(
+        f'<rect x="{middle}" y="{top}" width="{middle_width}" height="{reef_bottom - top}" rx="12" '
+        f'fill="{palette["card"]}" stroke="{palette["store"]}" stroke-width="2"/>'
+    )
+    out.append(write(middle + 16, top + 28, "Reef", 18, palette["ink"], 600))
+    out.append(write(middle + 16, top + 48, "one process, or one for each service", 13, palette["muted"]))
+    service_y = []
+    for index, (kind, name, line) in enumerate(SERVICES):
+        y = rows_top + index * (row_height + row_gap)
+        service_y.append(y + row_height / 2)
+        out.append(
+            f'<rect x="{middle + 12}" y="{y}" width="{middle_width - 24}" height="{row_height}" rx="7" '
+            f'fill="{palette["tint"]}" stroke="{palette[kind]}" stroke-width="1.3"/>'
+        )
+        out.append(write(middle + 26, y + 25, name, 16, palette[kind], 600))
+        out.append(write(middle + 26, y + 45, line, 13, palette["ink"]))
+
+    # Left: the clients. A card spans the services that it calls, and one arrow goes to each of them.
+    out.append(cap(left, top + 44, "what calls Reef", palette["muted"], size=12))
+    for name, lines, services in CLIENTS:
+        height = 46 + 20 * len(lines)
+        y = max(top + 62, (service_y[services[0]] + service_y[services[-1]]) / 2 - height / 2)
+        if y + height > reef_bottom:
+            y = reef_bottom - height
+        out.append(
+            f'<rect x="{left}" y="{y}" width="{left_width}" height="{height}" rx="9" fill="{palette["card"]}" '
+            f'stroke="{palette["store"]}" stroke-width="1.5" stroke-dasharray="6 4"/>'
+        )
+        out.append(write(left + 16, y + 28, name, 16, palette["ink"], 600))
+        for line_index, line in enumerate(lines):
+            code = line.startswith("`")
+            out.append(
+                write(
+                    left + 16,
+                    y + 51 + 20 * line_index,
+                    line.lstrip("`"),
+                    12 if code else 13.5,
+                    palette["ink"],
+                    mono=code,
+                )
+            )
+        for service in services:
+            target = service_y[service]
+            out.append(
+                f'<path d="M{left + left_width} {target} L{middle + 12} {target}" fill="none" '
+                f'stroke="{palette["line"]}" stroke-width="1.4"/>'
+            )
+            out.append(arrow(middle + 12, target, "right", palette["line"]))
+
+    # Right: the plug points. Each card sits beside the service that calls it, in the color of that service.
+    out.append(cap(right, top + 44, "what Reef calls", palette["muted"], size=12))
+    card_height, card_gap, bottom = 86, 14, top + 62
+    for kind, name, setting, base, service in PLUG_POINTS:
+        y = max(bottom, service_y[service] - card_height / 2)
+        bottom = y + card_height + card_gap
+        out.append(
+            f'<rect x="{right}" y="{y}" width="{right_width}" height="{card_height}" rx="9" fill="{palette["card"]}" '
+            f'stroke="{palette[kind]}" stroke-width="1.5"/>'
+        )
+        out.append(write(right + 16, y + 28, name, 16, palette[kind], 600))
+        out.append(write(right + 16, y + 50, setting, 12, palette["ink"], mono=True))
+        out.append(write(right + 16, y + 70, base, 12, palette["muted"], mono=True))
+        start_y, target, elbow = y + card_height / 2, service_y[service], right - 20
+        out.append(
+            f'<path d="M{middle + middle_width - 12} {target} L{elbow} {target} L{elbow} {start_y} L{right} {start_y}" '
+            f'fill="none" stroke="{palette[kind]}" stroke-width="1.5" stroke-linejoin="round"/>'
+        )
+        out.append(arrow(right, start_y, "right", palette[kind]))
+
+    # Below: the stores that every service reads and writes, one row for each.
+    band_top = reef_bottom + 40
+    band_height = INTERFACES_HEIGHT - band_top - 16
+    center = middle + middle_width / 2
+    out.append(
+        f'<path d="M{center} {reef_bottom} L{center} {band_top}" fill="none" stroke="{palette["line"]}" '
+        f'stroke-width="1.4"/>'
+    )
+    out.append(arrow(center, band_top, "down", palette["line"]))
+    out.append(arrow(center, reef_bottom, "up", palette["line"]))
+    out.append(
+        f'<rect x="{left}" y="{band_top}" width="{right + right_width - left}" height="{band_height}" rx="12" '
+        f'fill="{palette["card"]}" stroke="{palette["store"]}" stroke-width="2"/>'
+    )
+    out.append(write(left + 16, band_top + 30, "Storage", 18, palette["ink"], 600))
+    out.append(write(left + 16, band_top + 52, "every service", 13, palette["muted"]))
+    out.append(write(left + 16, band_top + 70, "reads and writes it", 13, palette["muted"]))
+    table_left, table_width = left + 158, right + right_width - 14 - (left + 158)
+    out.append(
+        f'<rect x="{table_left}" y="{band_top + 12}" width="{table_width}" height="{band_height - 24}" rx="7" '
+        f'fill="{palette["tint"]}"/>'
+    )
+    for index, (name, setting, base) in enumerate(STORES):
+        y = band_top + 37 + 24 * index
+        out.append(write(table_left + 14, y, name, 13.5, palette["ink"], 600))
+        out.append(write(table_left + 210, y, setting, 12, palette["ink"], mono=True))
+        out.append(write(table_left + 420, y, base, 12, palette["muted"], mono=True))
+    out.append("</svg>")
+    return "\n".join(out)
+
+
 FIGURES = {
     "reef-loop": reef_loop,
     "recipe-by-service": recipe_by_service,
     "example-sdft": example_sdft,
     "production-choices": production_choices,
+    "production-interfaces": production_interfaces,
 }
 
 

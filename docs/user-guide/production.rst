@@ -39,6 +39,8 @@ Each choice is one section of this page:
      - ``reef.tokens``, ``observability``
 
 `On AWS and Google Cloud <#on-aws-and-google-cloud>`__ says which cloud service fills each part.
+`Production interfaces <../developer-guide/production-interfaces.rst>`__ gives the contract of each part: what is
+built in, what the tests cover, and the base class of a class of your own.
 
 Before you start
 ----------------
