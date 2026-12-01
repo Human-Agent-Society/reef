@@ -14,14 +14,14 @@ Unknown fields fail validation.
      - The recipe's fields, such as ``training-mode``.
      - The recipe class's ``config_field`` fields.
    * - ``samples``
-     - The settings of the recipe's sample stage, such as ``min-score`` of the minimal recipe.
-     - The stage's settings class (``Record2Sample.from_config``).
+     - The settings of the recipe's class ``samples``, such as ``min-score`` of the minimal recipe.
+     - The class's ``settings_type``.
    * - ``jobs``
-     - The settings of the job-data stage. ``job-samples`` is the job size.
-     - The ``Sample2Job`` class's settings.
-   * - ``objective``
-     - The options of the recipe's objective. Slime only.
-     - The loss family's options.
+     - The settings of the recipe's class ``jobs``. ``job-samples`` is the job size.
+     - The class's ``settings_type``.
+   * - ``algorithm``
+     - The options of the recipe's algorithm. Slime only.
+     - The algorithm class's settings.
 
 .. code:: yaml
 
@@ -31,13 +31,15 @@ Unknown fields fail validation.
        max-teacher-tokens: 8192
      jobs:
        job-samples: 4
-     objective:
+     algorithm:
        divergence: forward
 
-On Slime, each ``objective`` option ``name`` is the flag ``--<loss family>-<name>`` of the objective's
-`loss family <../developer-guide/loss-families.rst>`__, here ``--sdft-divergence``.
-Reef also sets ``training.options.loss-type`` to the loss family's. Set a flag in one section only: a flag in both
-fails the deployment. The Tinker and Spindle backends take no ``objective`` options.
+Each key names the recipe's attribute that it configures (`Write a recipe <../developer-guide/write-a-recipe.rst>`__).
+On Slime, each ``algorithm`` option ``name`` is the flag ``--<algorithm>-<name>`` of the recipe's
+`algorithm <../developer-guide/write-an-algorithm.rst>`__, here ``--sdft-divergence``.
+Reef also sets ``training.options.loss-type`` to the algorithm's. Set a flag in one section only: a flag in both
+fails the deployment. The Tinker and Spindle backends take no ``algorithm`` options.
+A file with the older key ``objective`` still loads.
 
 A command line override uses the same names, such as ``--recipe.jobs.job-samples 8``.
 
@@ -49,7 +51,7 @@ Choose a ``recipe.implementation``:
 
 Only dotted classes accept ``samples``, ``jobs`` and the top-level ``pipeline`` and ``activation`` sections.
 The Reef server validates these settings and ``recipe.config.training-mode`` at startup. ``--print-config`` skips this validation.
-For backend job parameters see `Job parameters <../developer-guide/write-a-recipe.rst#control-the-data-of-a-job>`__.
+For backend job parameters see `Job parameters <../developer-guide/write-a-recipe.rst#the-jobs-control>`__.
 
 Composite recipes
 -----------------
@@ -85,6 +87,6 @@ Omit ``pipeline`` to use the recipe's stages. To replace a stage class, set ``pi
 ``pipeline.sample2job.module`` to a ``package.module:ClassName``. The stage's settings stay in ``recipe.samples`` or
 ``recipe.jobs``.
 
-See `job size <../developer-guide/write-a-recipe.rst#control-the-data-of-a-job>`__,
-`staleness <../developer-guide/write-a-recipe.rst#samples-the-samples-of-a-report>`__ and
+See `job size <../developer-guide/write-a-recipe.rst#the-jobs-control>`__,
+`staleness <../developer-guide/write-a-recipe.rst#the-samples-samples-service>`__ and
 `per-scenario overrides <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.

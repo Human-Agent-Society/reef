@@ -1,9 +1,26 @@
 Write a harness method
 ======================
 
-A harness method edits an agent's harness tree into a candidate, once for each job of the harness recipe
-(``reef.recipe.harness:HarnessEvolutionRecipe``). Reef checks and evaluates the candidate; the activation rule decides whether it serves.
+A harness method edits an agent's harness tree into a candidate, once for each job of a harness recipe.
+It is the ``algorithm`` of the recipe: the class that the training service runs.
+Reef checks and evaluates the candidate; the activation rule decides whether it serves.
 `Harness evolution settings <../reference/configuration-settings.rst#harness-evolution>`__ lists the keys below.
+
+This page is the reference of the classes. `Example: GEPA <example-gepa.rst>`__ and
+`Example: ReasoningBank <example-reasoning-bank.rst>`__ each go through a whole method.
+
+The recipe class of a method
+----------------------------
+
+A method's recipe subclasses ``HarnessEvolutionRecipe`` and names one class for each service
+(`A recipe that evolves a harness <write-a-recipe.rst#a-recipe-that-evolves-a-harness>`__). GEPA's recipe
+(`recipes/gepa/recipe.py <../../recipes/gepa/recipe.py>`__) names its own jobs class, its method and its
+publication policy, and keeps the default report type and samples class. A deployment selects the recipe class in
+``recipe.implementation``, and gives the method's own settings in ``recipe.config.evolution.method.config``.
+
+A method without a recipe class of its own runs with the base class: the deployment selects
+``reef.recipe.harness:HarnessEvolutionRecipe`` and names the method in ``recipe.config.evolution.method``, as the
+example below does.
 
 What you implement
 ------------------
@@ -13,10 +30,22 @@ Method
 
 - **Hook:** ``Method.run(job)``; set ``runs_agent = True`` to use the coding agent.
 - **Called by:** the `training service <../reference/services.rst#training>`__, once for each job, in a new workspace.
-- **Selected by:** ``recipe.config.evolution.method``.
+- **Selected by:** the recipe's attribute ``algorithm``, or ``recipe.config.evolution.method`` with the base recipe.
 - **Contract:** `contract.py <../../reef/train/harness_backend/contract.py>`__ and
   `workspace.py <../../reef/train/harness_backend/workspace.py>`__.
   A method that is only prompts uses ``AgentMethod`` and its `agent protocol <../../reef/train/harness_backend/agent/protocol.md>`__.
+
+Publication policy
+~~~~~~~~~~~~~~~~~~
+
+- **Hook:** a subclass of ``ComparePolicy``, ``FloorPolicy`` or ``NoEvaluationPolicy``. ``setting_defaults`` gives
+  the class's own defaults of the ``evolution.evaluation`` settings, and ``decide(candidate, evaluation)`` says
+  whether the job keeps the tree.
+- **Called by:** the training service, in each job, after ``Method.run`` made a tree.
+- **Selected by:** the recipe's attribute ``evaluation``, as the default of
+  ``recipe.config.evolution.evaluation.policy``. A deployment that sets another policy name gets the built-in
+  policy of that name.
+- **Contract:** `policy.py <../../reef/evaluation/harness/policy.py>`__.
 
 Task scorer
 ~~~~~~~~~~~

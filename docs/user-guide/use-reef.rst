@@ -260,7 +260,7 @@ A part that you leave out keeps its default.
      - The recipe's defaults
    * - training
      - Trains each job and saves a checkpoint
-     - ``training``: the backend and its options. ``recipe.objective``: the options of the recipe's objective
+     - ``training``: the backend and its options. ``recipe.algorithm``: the options of the recipe's algorithm
      - The Slime backend
    * - evaluation
      - Scores a version on tasks, when you start an evaluation

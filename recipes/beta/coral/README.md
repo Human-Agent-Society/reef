@@ -10,7 +10,7 @@ train the model. The recipe is beta ([issue #422](https://github.com/Human-Agent
 The served model's weights; the example trains a rank-32 LoRA of Qwen3-8B on Slime. The feedback is CORAL's grader
 score of each attempt: a watcher reports each finalized attempt once, with the inference records of its calls. The
 scored attempts that start from one parent commit form a group. When `group_size` of them have a score, the group
-trains one step with the `tttd` objective and loss family (grouped leave-one-out advantages), and later attempts run
+trains one step with the `tttd` algorithm (grouped leave-one-out advantages), and later attempts run
 on the new weights. [`samples.py`](samples.py) gives the grouping, and [`recipe.py`](recipe.py) names the training.
 
 ## When to use it

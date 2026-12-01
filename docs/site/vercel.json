@@ -302,12 +302,22 @@
     },
     {
       "source": "/docs/loss-families",
-      "destination": "/docs/developer-guide/loss-families",
+      "destination": "/docs/developer-guide/write-an-algorithm",
       "permanent": true
     },
     {
       "source": "/docs/loss-families/",
-      "destination": "/docs/developer-guide/loss-families/",
+      "destination": "/docs/developer-guide/write-an-algorithm/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/loss-families",
+      "destination": "/docs/developer-guide/write-an-algorithm",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/loss-families/",
+      "destination": "/docs/developer-guide/write-an-algorithm/",
       "permanent": true
     },
     {

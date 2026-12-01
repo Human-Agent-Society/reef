@@ -342,7 +342,8 @@ its own loss writes one algorithm class for each training backend that it suppor
      - Cross-entropy on each reply of the model that the sample marks as trained. Every job trains.
    * - ``slime_dataset``
      - Slime
-     - Slime's own rollouts and loss on a prompt dataset (`the dataset recipe <../user-guide/recipes/dataset.rst>`__).
+     - Slime's own rollouts and loss on a prompt dataset or on tasks
+       (`Training configuration <../reference/configuration-training.rst>`__).
 
 **Contract of a class of your own.**
 
@@ -396,8 +397,8 @@ A recipe names the class, or one class for each backend:
    algorithm = (MyAlgorithm, MyTinkerLoss)
 
 An algorithm with a loss of its own on Slime has two more files, which the
-`SDFT example <recipe-examples.rst#sdft-weights>`__ writes in full: ``slime/algorithm.py`` for the class, and
-``slime/worker.py`` for the loss on the GPU workers. `Write an algorithm <loss-families.rst>`__ is the reference of
+`SDFT example <example-sdft.rst>`__ writes in full: ``slime/algorithm.py`` for the class, and
+``slime/worker.py`` for the loss on the GPU workers. `Write an algorithm <write-an-algorithm.rst>`__ is the reference of
 both base classes.
 
 **Settings.** A deployment sets the algorithm's options under ``recipe.algorithm``. On Slime, the option
@@ -614,7 +615,8 @@ class, and it names one more class, ``evaluation``: the policy that decides whet
      - ``PublicationPolicy``
      - The deployment's ``evolution.evaluation.policy``
 
-`Recipe examples <recipe-examples.rst>`__ writes two harness recipes in full.
+`Example: GEPA <example-gepa.rst>`__ and `Example: ReasoningBank <example-reasoning-bank.rst>`__ each write a
+harness recipe in full.
 
 Package the recipe
 ------------------
@@ -645,8 +647,9 @@ add a new deployment file to its list of examples.
 Next steps
 ----------
 
-- `Recipe examples <recipe-examples.rst>`__: SDFT, GEPA and ReasoningBank, each from the method's ideas to the
-  class and the function that runs each idea.
+- Three worked examples, each from the method's ideas to the class and the function that runs each idea:
+  `SDFT <example-sdft.rst>`__ trains weights, `GEPA <example-gepa.rst>`__ evolves the rules and skills of a
+  harness, and `ReasoningBank <example-reasoning-bank.rst>`__ builds a memory.
 - `Production interfaces <production-interfaces.rst>`__: the contract of the training backend, the serving runtime,
   the sandbox, the stores and the harness adapter.
 - `Recipe configuration <../reference/configuration-recipe.rst>`__: the keys of the ``recipe`` section.

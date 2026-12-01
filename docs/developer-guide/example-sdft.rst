@@ -349,4 +349,4 @@ Next steps
 
 - `Example: GEPA <example-gepa.rst>`__ and `Example: ReasoningBank <example-reasoning-bank.rst>`__: two recipes that
   evolve a harness.
-- `The SDFT recipe <../user-guide/recipes/sdft.rst>`__: its settings and its measured results.
+- `The SDFT recipe <../../recipes/sdft/README.md>`__: its settings and its measured results.

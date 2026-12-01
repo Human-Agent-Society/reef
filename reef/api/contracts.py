@@ -147,8 +147,8 @@ SERVICES: tuple[ServiceContract, ...] = (
             "artifact repository: reads the start snapshot and writes checkpoint files",
         ),
         recipe=(
-            "The job parameters (``WeightTrainingRecipe.default_parameters``) and the objectives and loss families "
-            "that the recipe provides (``WeightTrainingRecipe.objectives``), or, for harness evolution, the method "
+            "The job parameters (``WeightTrainingRecipe.default_parameters``) and the algorithms "
+            "that the recipe names (``WeightTrainingRecipe.algorithm``), or, for harness evolution, the method "
             "(``Method``), the task scorer and the task collector."
         ),
         lease="No control lease.",

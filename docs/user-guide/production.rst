@@ -180,7 +180,7 @@ Slime trains one scenario for each deployment, and every weight recipe that ship
        state-dir: /var/lib/reef/tinker
        lora-rank: 32
 
-Tinker's sampler serves the model: text chat only, with no tool calls. Tinker trains the ``sft`` objective and
+Tinker's sampler serves the model: text chat only, with no tool calls. Tinker trains the ``sft`` algorithm and
 TTT-Discover. `Train with Tinker <tinker.rst>`__ has the limits, and the Spindle deployment.
 
 **Your own backend.** ``training.backend`` also takes the ``package.module:ClassName`` of a ``TrainingDeployment``
