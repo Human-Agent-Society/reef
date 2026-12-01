@@ -83,13 +83,14 @@ def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
 
 
 @pytest.mark.unit
-def test_the_client_calls_only_what_the_pinned_reef_client_has() -> None:
-    """The example's client runs with the reef-client that Reef pins: each method that it calls exists."""
+def test_the_clients_call_only_what_the_pinned_reef_client_has() -> None:
+    """The example's two clients run with the reef-client that Reef pins: each method that they call exists."""
     from reef_client import ReefClient
 
-    called = set(re.findall(r"\bclient\.(\w+)\(", CLIENT.read_text(encoding="utf-8")))
-    assert called == {"post", "get", "inference_with_record", "report"}
-    assert all(callable(getattr(ReefClient, name)) for name in called)
+    for client in (CLIENT, EXAMPLES / "agent.py"):
+        called = set(re.findall(r"\bclient\.(\w+)\(", client.read_text(encoding="utf-8")))
+        assert called == {"post", "get", "inference_with_record", "report"}
+        assert all(callable(getattr(ReefClient, name)) for name in called)
 
 
 @pytest.mark.unit
