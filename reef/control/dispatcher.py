@@ -656,7 +656,7 @@ class Dispatcher(
         """What ``scenario`` accepts. ``parameters_schema`` is the JSON Schema of a training job's parameters, by the
         kind of its samples: only the kinds whose schema the training component declares
         (``TrainingComponent.parameters_schema``). ``report_schema`` is the JSON Schema of a report body
-        (``ReportBase.json_schema``) of the scenario's report type, or ``None`` when the recipe declares none."""
+        (``Report.json_schema``) of the scenario's report type, or ``None`` when the recipe declares none."""
         with self.registry.lock_for(scenario):
             current = self.registry.require(scenario)
             pipeline = current.trainer.pipeline

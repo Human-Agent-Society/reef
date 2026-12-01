@@ -75,7 +75,7 @@ sdpo/
   recipe.py              SDPORecipe: the class of each step
   report.py              control: SDPOReport, TeacherContextReport with the attempt's step, group and rollout
   samples.py             samples service: one step's reports wait for the complete grid; each attempt is one sample
-  jobs.py                control: one grid, one job; a correct sibling's response goes into the teacher's request
+  jobs.py                samples, the data of a job: one grid, one job; a correct sibling's response goes into the teacher's request
   slime/
     algorithm.py         training service: SDPO's settings; a sample's row holds its teacher sequence and weight
     worker.py            GPU workers: the self-teacher's pass before each step, and the loss of each step

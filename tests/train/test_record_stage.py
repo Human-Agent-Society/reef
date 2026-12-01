@@ -27,12 +27,12 @@ from reef.samples import (
     GroupDecision,
     InferenceRecordSamples,
     NoSamples,
-    Record2Sample,
     RecordSet,
     ReportContext,
     ReportGrouping,
     ReportSamples,
     SampleResult,
+    Samples,
     SingleRecordSet,
     SkippedReport,
 )
@@ -46,7 +46,7 @@ from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
 from reef.train import PipelineContext, Trainer
 from reef.train.pipeline import REQUEST_BATCH_SAMPLES, TrainingPipeline
-from reef.train.sample2job import Sample2Job, Sample2JobSettings
+from reef.train.sample2job import Jobs, JobsSettings
 from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
 
 
@@ -91,7 +91,7 @@ class RecordingSamples(InferenceRecordSamples):
         return SampleResult.skipped()
 
 
-class RecordingJobData(Sample2Job):
+class RecordingJobData(Jobs):
     """Makes job data of the samples as they come; in ``manual`` it takes requests."""
 
     def __init__(self, context: PipelineContext, job_samples: int | None = None) -> None:
@@ -110,7 +110,7 @@ class RecordingPipeline(TrainingPipeline):
         super().__init__(context, record2sample=self.stage, sample2job=self.batches)
 
 
-class LaterSamples(Record2Sample):
+class LaterSamples(Samples):
     """Holds each inference record; ``finish`` gives the result of its set, which forms at the next ``advance``, as
     the end of a background job does."""
 
@@ -201,7 +201,7 @@ def task_names(job_data: JobData) -> list[str]:
     return [sample.metadata["name"] for sample in job_data.samples]
 
 
-class PairJobData(Sample2Job):
+class PairJobData(Jobs):
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
         return JobData(data_id, samples)
 
@@ -752,7 +752,7 @@ def test_the_stage_sizes_are_its_own() -> None:
     with pytest.raises(ValueError, match="job_samples must be None or a positive int"):
         PairJobData(PipelineContext("s"), None, 0)
     with pytest.raises(ValueError, match="job_samples must be None or a positive int"):
-        Sample2JobSettings(job_samples=0)
+        JobsSettings(job_samples=0)
 
 
 class MadeSamples(RecordingSamples):

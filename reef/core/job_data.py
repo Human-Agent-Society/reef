@@ -188,7 +188,7 @@ class WrittenSamples:
     number, a non-negative int, and it is 0 exactly when ``kind`` is None.
 
     Purpose: the training pipeline sets ``JobData.written_samples`` when it writes a job's samples in batches, so
-    that it holds one batch and not the job (``reef.train.pipeline``). ``Sample2Job.job_parameters`` reads the kind
+    that it holds one batch and not the job (``reef.train.pipeline``). ``Jobs.job_parameters`` reads the kind
     from it, since it cannot read the samples.
     """
 
@@ -245,12 +245,12 @@ class JobData:
     ``written_samples`` is None for data that holds its samples. Otherwise the samples are in the job's data
     directory already, ``samples`` is empty, and it describes them (``WrittenSamples``): only the training
     pipeline writes a job's samples in batches, and only for a stage that builds job data in batches.
-    Purpose: ``Sample2Job.make_job_data`` makes it, and the training component
+    Purpose: ``Jobs.make_job_data`` makes it, and the training component
     (``TrainingJob.data``) or the harness backend reads it. The consuming
     algorithm decides which sample kinds it supports and refuses the others
     explicitly.
 
-    One job's data holds samples of one kind: ``Sample2Job.job_parameters`` and the job data directory refuse data
+    One job's data holds samples of one kind: ``Jobs.job_parameters`` and the job data directory refuse data
     with both trajectories and tasks. The component reads the samples from that directory
     (``reef.storage.data.job_data``), so they must hold only JSON values (``to_dict``).
     """
@@ -404,7 +404,7 @@ class JobOutcome:
     encodes as JSON and that Reef records without reading, such as a task job's ``rollout_rewards``;
     ``error`` is a non-empty string exactly when ``event`` is ``failed``. Purpose: the weight trainer's job
     loop makes it when it commits a job's end and keeps the last one in its state; the samples service gives it to the
-    record-to-sample stage (``Record2Sample.job_ended``).
+    record-to-sample stage (``Samples.job_ended``).
     """
 
     job_id: str

@@ -18,7 +18,7 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import RECORDS_COMPONENT
 from reef.core.errors import ReefError
 from reef.core.records_types import AgentRecord
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 from reef.core.served_models import ScenarioModel, ServedBesideArtifact
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity, RootSource
@@ -180,7 +180,7 @@ class Scenario:
         return {} if component is None else self._serving_config.component(component)
 
     @property
-    def report_type(self) -> type[ReportBase] | None:
+    def report_type(self) -> type[Report] | None:
         """The recipe's declared report contract, enforced at ingress when set."""
         return self._binding.report_type
 

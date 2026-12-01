@@ -30,7 +30,7 @@ from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStore
 from reef.train.pipeline import TrainingPipeline
-from reef.train.sample2job import Sample2JobSettings
+from reef.train.sample2job import JobsSettings
 
 DESCRIPTION = "shell tasks with hidden state under /var and /etc"
 
@@ -157,20 +157,20 @@ class CommittingPipeline(TrainingPipeline):
         return consumed
 
 
-def stage_settings(config: Mapping[str, object]) -> tuple[GeneratedTaskSettings, Sample2JobSettings]:
+def stage_settings(config: Mapping[str, object]) -> tuple[GeneratedTaskSettings, JobsSettings]:
     """Split one flat config, as a test writes it, into the settings of the two stages."""
     sample_names = {field.name for field in dataclasses.fields(GeneratedTaskSettings)}
-    batch_names = {field.name for field in dataclasses.fields(Sample2JobSettings)}
+    batch_names = {field.name for field in dataclasses.fields(JobsSettings)}
     unknown = sorted(set(config) - sample_names - batch_names)
     if unknown:
         raise ValueError(f"unknown stage settings: {', '.join(unknown)}")
     return (
         GeneratedTaskSettings(**{key: value for key, value in config.items() if key in sample_names}),
-        Sample2JobSettings(**{key: value for key, value in config.items() if key in batch_names}),
+        JobsSettings(**{key: value for key, value in config.items() if key in batch_names}),
     )
 
 
-def job_data_stage(settings: Sample2JobSettings, context: PipelineContext) -> GeneratedTaskJobData:
+def job_data_stage(settings: JobsSettings, context: PipelineContext) -> GeneratedTaskJobData:
     return GeneratedTaskJobData(context, buffer_size=settings.buffer_size, job_samples=settings.job_samples)
 
 

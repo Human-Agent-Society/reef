@@ -6,12 +6,12 @@ import functools
 from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar
 
-from reef.core.reports.base import JSON_SCHEMA_DIALECT, ReportBase, ReportValidationError
+from reef.core.reports.base import JSON_SCHEMA_DIALECT, Report, ReportValidationError
 
 __all__ = ["AnyComponentReport", "any_component_report", "shared_report_type"]
 
 
-class AnyComponentReport(ReportBase):
+class AnyComponentReport(Report):
     """A report contract that a payload meets when any of ``report_types`` parses it.
 
     Values: the class is a contract only, and no instance of it is made. ``report_types`` holds the contracts of
@@ -25,10 +25,10 @@ class AnyComponentReport(ReportBase):
     component's contract, so ingress refuses only a report that no component takes.
     """
 
-    report_types: ClassVar[tuple[type[ReportBase], ...]] = ()
+    report_types: ClassVar[tuple[type[Report], ...]] = ()
 
     @classmethod
-    def from_dict(cls, payload: Mapping[str, Any]) -> ReportBase:
+    def from_dict(cls, payload: Mapping[str, Any]) -> Report:
         refusals = []
         for report_type in cls.report_types:
             try:
@@ -54,21 +54,21 @@ class AnyComponentReport(ReportBase):
 
 
 @functools.cache
-def any_component_report(report_types: tuple[type[ReportBase], ...]) -> type[ReportBase]:
+def any_component_report(report_types: tuple[type[Report], ...]) -> type[Report]:
     """The contract a payload meets when any of ``report_types`` parses it, named after them. The same
     ``report_types`` give the same class at every call."""
     name = "AnyOf" + "".join(item.__name__ for item in report_types)
     return type(name, (AnyComponentReport,), {"report_types": report_types})
 
 
-def shared_report_type(report_types: Iterable[type[ReportBase] | None]) -> type[ReportBase] | None:
+def shared_report_type(report_types: Iterable[type[Report] | None]) -> type[Report] | None:
     """The one report contract of a scenario whose components declare ``report_types``, in order.
 
     ``None`` entries declare no contract and are left out, and so is a repeat. The result is ``None`` when no
     contract is left, which keeps ingress open. It is the contract itself when one is left. Else it is the
     ``any_component_report`` of the contracts that are left.
     """
-    declared: list[type[ReportBase]] = []
+    declared: list[type[Report]] = []
     for report_type in report_types:
         if report_type is not None and report_type not in declared:
             declared.append(report_type)

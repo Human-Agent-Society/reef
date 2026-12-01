@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from reef.core.job_data import JobData, Sample, trajectories
-from reef.core.reports import ReportBase, ReportValidationError
+from reef.core.reports import Report, ReportValidationError
 from reef.core.trajectories import trajectory_reward
 from reef.recipe import WeightTrainingRecipe, load_recipe
 from reef.samples import ReportContext, ReportSamples, SkippedReport
@@ -23,7 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @dataclass(frozen=True)
-class CheckedReport(ReportBase):
+class CheckedReport(Report):
     """A run's score and whether the client's check passed it."""
 
     passed: bool

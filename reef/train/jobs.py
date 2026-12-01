@@ -2,7 +2,7 @@
 
 A trainer does not drive training steps. When a job's data is ready, the
 pipeline's sample-to-job stage gives the job's data and parameters
-(``Sample2Job.make_job_data`` and ``Sample2Job.job_parameters``), and the
+(``Jobs.make_job_data`` and ``Jobs.job_parameters``), and the
 ``JobLoop`` submits the job to the trainer's ``TrainingComponent``. The trainer commits the
 submission, which consumes the records of the job's data. While the job runs, the
 trainer commits each checkpoint that it saves as an artifact. Training never

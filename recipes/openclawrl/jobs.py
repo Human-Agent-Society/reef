@@ -1,4 +1,4 @@
-"""Control: the data of one OpenClaw-RL job, the judged turns as they come, and the PRM record file.
+"""Samples, the data of one OpenClaw-RL job: the judged turns as they come, and the PRM record file.
 
 When ``job_samples`` judged turns wait, control calls ``make_job_data`` with the samples of the next job. Each
 turn stays its own sample: rewards pass through raw (upstream ``--n-samples-per-prompt 1``; no grouping, no
@@ -21,16 +21,16 @@ from recipes.openclawrl.samples import OpenClawRLSamples
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectories import source_record_id, trajectory_reward
-from reef.samples import Record2Sample
+from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import Sample2Job, Sample2JobSettings
+from reef.train.sample2job import Jobs, JobsSettings
 from reef.train.types import JobData, Sample, TrajectorySample
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
-class OpenClawRLJobSettings(Sample2JobSettings):
+class OpenClawRLJobSettings(JobsSettings):
     """The settings of ``OpenClawRLJobData``, which a deployment sets under ``recipe.jobs``: ``buffer_size``, the
     job size, and the PRM record file."""
 
@@ -40,10 +40,10 @@ class OpenClawRLJobSettings(Sample2JobSettings):
     )
 
 
-class OpenClawRLJobData(Sample2Job):
+class OpenClawRLJobData(Jobs):
     """Judged turns into job data, and the PRM record file.
 
-    Values: the fields of ``Sample2Job``; ``settings`` is an ``OpenClawRLJobSettings``. ``record_path`` is the
+    Values: the fields of ``Jobs``; ``settings`` is an ``OpenClawRLJobSettings``. ``record_path`` is the
     path of the PRM record file, or None without one. ``openclawrl_judging`` is the judging of the scenario's
     ``OpenClawRLSamples``.
     Purpose: ``OpenClawRLRecipe.jobs`` names it. The stage has a constructor and a ``from_config`` of its own
@@ -72,7 +72,7 @@ class OpenClawRLJobData(Sample2Job):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = cls.settings_type.parse(config, plugin_class=cls)

@@ -46,7 +46,7 @@ from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario import Scenario
 from reef.core import AgentRecord, RequestType
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
 from reef.execution.workers import SERVICE_NAMES
@@ -171,7 +171,7 @@ class _TTTDHarnessRecipe(TextHarnessRecipe):
     """The text harness recipe whose trainer parses each report as a TTTD rollout report."""
 
     @property
-    def report_type(self) -> type[ReportBase]:  # type: ignore[override]
+    def report_type(self) -> type[Report]:  # type: ignore[override]
         return TTTDGroupedRolloutReport
 
 

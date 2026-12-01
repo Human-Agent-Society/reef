@@ -1,4 +1,4 @@
-"""Control: the data of one job in the CORAL recipe, complete sibling groups as comparison sets.
+"""Samples, the data of one job in the CORAL recipe: complete sibling groups as comparison sets.
 
 When sibling groups are ready (``samples.py``), the trainer of the scenario calls ``make_job_data`` with the
 samples of the next job: up to ``buffer_size`` samples, and the rest of each group that those touch. The job's
@@ -15,7 +15,7 @@ import logging
 from dataclasses import replace
 
 from reef.core.trajectories import trajectory_reward
-from reef.train.sample2job import Sample2Job
+from reef.train.sample2job import Jobs
 from reef.train.types import JobData, Sample, TrajectorySample, trajectories
 
 logger = logging.getLogger(__name__)
@@ -26,10 +26,10 @@ def coral_group_id(sample: TrajectorySample) -> str:
     return sample.group_id if sample.group_id is not None else str(sample.metadata["coral"]["group"])
 
 
-class CoralJobData(Sample2Job):
+class CoralJobData(Jobs):
     """CORAL's job-data stage: the samples of complete sibling groups become the data of one job.
 
-    Values: the fields of ``Sample2Job``; ``settings`` is a ``Sample2JobSettings`` (``buffer_size`` and
+    Values: the fields of ``Jobs``; ``settings`` is a ``JobsSettings`` (``buffer_size`` and
     ``job_samples``), which a deployment sets under ``recipe.jobs``.
     Purpose: ``CoralRecipe.jobs`` names it. ``make_job_data`` returns the samples in their order, each with its
     group as ``group_id``. It logs the rewards of each group in the namespace ``coral``. ``CoralSamples`` decides

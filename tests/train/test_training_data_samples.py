@@ -249,7 +249,7 @@ def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job(
     from reef.samples import ReportSamples
     from reef.samples.context import PipelineContext
     from reef.train.pipeline import TrainingPipeline
-    from reef.train.sample2job import Sample2Job
+    from reef.train.sample2job import Jobs
 
     class MixedTasks(ReportSamples):
         exclusive_sources = True
@@ -262,7 +262,7 @@ def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job(
                 else make_trajectory(context.inferences)
             )
 
-    class MixedJobData(Sample2Job):
+    class MixedJobData(Jobs):
         def make_job_data(self, samples, data_id):
             return JobData(data_id, samples)
 

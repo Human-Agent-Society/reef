@@ -33,7 +33,7 @@ class OfflineJob:
     """The data and the parameters of one training job, as control submits the job to the training service.
 
     Values: ``data`` is the job data that the recipe's sample-to-job stage made from the waiting samples.
-    ``parameters`` are the job's parameters (``Sample2Job.job_parameters(data)``), such as its ``objective``.
+    ``parameters`` are the job's parameters (``Jobs.job_parameters(data)``), such as its ``objective``.
     Purpose: ``OfflinePipeline.next_job`` makes it, and ``OfflinePipeline.prepare`` reads it.
     """
 

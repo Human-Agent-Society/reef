@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from reef.artifact.artifact import Artifact
 from reef.artifact.components import ScenarioComponents
 from reef.core.activation import ActivationRule
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 from reef.inference.interfaces import InferenceRuntime
 from reef.storage.coordination.served_models import ServedModels
 from reef.train.component import TrainingComponent
@@ -28,7 +28,7 @@ class ScenarioBinding:
     #: The report contract selected by the recipe while building its trainer;
     #: when set, every report on this scenario is parsed through it at
     #: ingress. ``None`` keeps open ingress.
-    report_type: type[ReportBase] | None = None
+    report_type: type[Report] | None = None
     #: The training component of a weight-training recipe, which its trainer submits jobs to.
     training_component: TrainingComponent | None = None
     #: The actual serving routes, or None for a scenario without them, whose served artifact is unknown.

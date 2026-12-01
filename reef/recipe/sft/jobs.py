@@ -1,4 +1,4 @@
-"""Control: the data of one SFT job, its samples as they come.
+"""Samples, the data of one SFT job: its samples as they come.
 
 Control calls ``SFTJobData.make_job_data`` with the samples of the next job, and submits the data to the training
 service. A job holds the samples that ``SFTSamples`` makes of reports and of uploaded ATIF trajectories, or

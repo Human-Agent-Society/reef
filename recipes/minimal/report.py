@@ -8,11 +8,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 
 
 @dataclass(frozen=True)
-class RunReport(ReportBase):
+class RunReport(Report):
     """The report of one agent run.
 
     Values: ``score`` is the report's top-level ``score``, a finite number that the client's check gave the run.

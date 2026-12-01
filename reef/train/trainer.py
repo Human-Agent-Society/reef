@@ -23,7 +23,7 @@ from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 from reef.core.training_request import TrainingRequest
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
@@ -154,7 +154,7 @@ class Trainer:
         job_loop: JobLoop | None = None,
         root: ScenarioRoot | None = None,
         algorithm_state: Mapping[str, Any] | None = None,
-        report_type: type[ReportBase] | None = None,
+        report_type: type[Report] | None = None,
         experiment_logger: ExperimentLogger | None = None,
         training_mode: str = "auto",
         task_storage: TaskStorage | None = None,
@@ -360,7 +360,7 @@ class Trainer:
         """
         return self._pipeline.accepts_imported_tasks
 
-    def admit_reports_of(self, report_type: type[ReportBase] | None) -> None:
+    def admit_reports_of(self, report_type: type[Report] | None) -> None:
         """Name the contract the scenario's ingress admits, when several trainers share one scenario."""
         with self._lock:
             self._pipeline.admit_reports_of(report_type)

@@ -399,9 +399,9 @@ def test_build_dispatcher_hands_the_pipeline_section_to_the_recipe(stub_reposito
 @pytest.mark.parametrize(
     ("recipe", "error", "message"),
     [
-        (OPENCLAWRL_RECIPE, RecipeConfigError, "must name a class that inherits Record2Sample"),
+        (OPENCLAWRL_RECIPE, RecipeConfigError, "must name a class that inherits Samples"),
         # A recipe that trains no weights reads the section too, and refuses the same mistake.
-        ("reef.recipe.base:Recipe", RecipeConfigError, "must name a class that inherits Record2Sample"),
+        ("reef.recipe.base:Recipe", RecipeConfigError, "must name a class that inherits Samples"),
         # A preset sets its pipeline section in its own file.
         ("recipe", ValueError, "pipeline and activation sections in the preset file"),
     ],

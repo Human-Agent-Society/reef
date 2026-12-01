@@ -35,17 +35,17 @@ from recipes.tttd.recipe import TTTDRecipe
 from reef.core import AgentRecord, RequestType
 from reef.core.config import config_option
 from reef.core.plugins import NoSettings, PluginSettings
-from reef.core.reports import ReportBase, TeacherContextReport
+from reef.core.reports import Report, TeacherContextReport
 from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import SupportsReceipt
 from reef.samples import (
     GroupDecision,
     JudgedSamples,
-    Record2Sample,
     RecordJudging,
     ReportContext,
     ReportGrouping,
     ReportSamples,
+    Samples,
 )
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.distill import DistillSamples
@@ -56,7 +56,7 @@ from reef.storage.sql.coordination import memory_coordination
 from reef.train import PipelineContext, Trainer
 from reef.train.jobs import JobLoop
 from reef.train.pipeline import PipelineSpec
-from reef.train.sample2job import DistillJobData, Sample2Job, Sample2JobSettings
+from reef.train.sample2job import DistillJobData, Jobs, JobsSettings
 from reef.train.sample2job.traces import TraceJobData
 from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
@@ -140,7 +140,7 @@ class StreamRun:
 
     spec: PipelineSpec
     pipeline: Mapping[str, object] = field(default_factory=dict)
-    report_type: type[ReportBase] | None = None
+    report_type: type[Report] | None = None
     training_mode: str = "auto"
     job_samples: int = 1
     served: ServedArtifacts = field(default_factory=ServedArtifacts)
@@ -329,17 +329,17 @@ class OrderedMixSamples(AssembledSamples):
         return cls(context, AnyGroupReady())
 
 
-class SlotJobData(Sample2Job):
+class SlotJobData(Jobs):
     @classmethod
     def from_config(
         cls,
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
-        settings = Sample2JobSettings.parse(config, plugin_class=cls)
+        settings = JobsSettings.parse(config, plugin_class=cls)
         return cls(context, settings.buffer_size, settings.job_samples)
 
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
@@ -436,17 +436,17 @@ class ToySamples(JudgedSamples):
         )
 
 
-class ToyJobData(Sample2Job):
+class ToyJobData(Jobs):
     @classmethod
     def from_config(
         cls,
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
-        settings = Sample2JobSettings.parse(config, plugin_class=cls)
+        settings = JobsSettings.parse(config, plugin_class=cls)
         return cls(context, settings.buffer_size, settings.job_samples)
 
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:

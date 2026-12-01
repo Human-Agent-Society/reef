@@ -79,7 +79,7 @@ tttd/
   recipe.py              TTTDRecipe: the class of each step
   report.py              control: TTTDGroupedRolloutReport, one rollout's score and its place in the grid
   samples.py             samples service: TTTDSamples, one rollout as one sample; a step waits for its complete grid
-  jobs.py                control: TTTDJobData, one complete grid as one job, without its constant-reward groups
+  jobs.py                samples, the data of a job: TTTDJobData, one complete grid as one job, without its constant-reward groups
   advantages.py          training service: the grouped adaptive-entropic advantages that both backends compute
   tinker.py              training service on Tinker: TttdTinkerAlgorithm, the advantages and the KL to the base model
   slime/

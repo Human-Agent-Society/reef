@@ -8,10 +8,10 @@
 that the trainer gives records to and takes job data from. A recipe writes the
 stages; it does not subclass the pipeline:
 
-* the record-to-sample stage (:class:`~reef.samples.Record2Sample`)
+* the record-to-sample stage (:class:`~reef.samples.Samples`)
   decides which records train, in which record sets and units, and turns each
   record set into samples;
-* the sample-to-job stage (:class:`~reef.train.sample2job.Sample2Job`) bounds
+* the sample-to-job stage (:class:`~reef.train.sample2job.Jobs`) bounds
   the size of a job and shapes its samples into the job's data.
 
 The pipeline owns what is the same for every recipe: it routes records, saves the samples of each
@@ -28,15 +28,15 @@ takes whole groups, so it can hold more.
 
 A client can also upload an ATIF trajectory. It is not a record, so the
 record-to-sample stage never reads it as a record; the stage renders it into
-its training sample (``Record2Sample.uploaded_sample``), which counts as one
+its training sample (``Samples.uploaded_sample``), which counts as one
 sample. It waits in the store with the other samples, in store order.
 
 A record-to-sample stage can also make samples from no record set, such as the
-generated-task recipe's tasks (``Record2Sample.made_samples``). The pipeline
-stores them like the samples of a unit, and they train like any other sample. The stage reads each job's end (``Record2Sample.job_ended``).
+generated-task recipe's tasks (``Samples.made_samples``). The pipeline
+stores them like the samples of a unit, and they train like any other sample. The stage reads each job's end (``Samples.job_ended``).
 
 The samples service decides which stored samples are stale (``mark_stale``, with the
-stage's ``Record2Sample.is_stale``) and marks them in the store. The automatic
+stage's ``Samples.is_stale``) and marks them in the store. The automatic
 jobs leave a marked sample out; the pipeline runs no staleness check of its own.
 """
 
@@ -55,17 +55,17 @@ from typing import Any
 from reef.core.job_data import SAMPLE_KINDS, JobOutcome, SampleKind, WrittenSamples
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 from reef.core.training_request import TrainingRequest
 from reef.observability import ExperimentLogger
-from reef.samples import NoSamples, Record2Sample, RecordSetUnit
+from reef.samples import NoSamples, RecordSetUnit, Samples
 from reef.samples.context import PipelineContext
 from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.store import MAX_QUERY_LIMIT
 from reef.storage.scenario.samples import StoredSample, consumed_sample_id, memory_samples
-from reef.train.sample2job import NoJobData, Sample2Job
+from reef.train.sample2job import Jobs, NoJobData
 from reef.train.types import JobData, Sample, TrajectorySample
 
 #: The samples of a training request that the pipeline reads at a time, both to check the request and to write its
@@ -109,15 +109,15 @@ MAX_READ_RECORDS = 100_000
 class PipelineSpec:
     """A recipe's default stage classes. A deployment's ``pipeline`` section can name others."""
 
-    record2sample: type[Record2Sample] = NoSamples
-    sample2job: type[Sample2Job] = NoJobData
+    record2sample: type[Samples] = NoSamples
+    sample2job: type[Jobs] = NoJobData
 
 
 @dataclass(frozen=True)
 class PipelineSettings:
     """The two stages of a recipe's pipeline: each stage's class and its config.
 
-    Values: ``record2sample`` names a ``Record2Sample`` class and ``sample2job`` a ``Sample2Job`` class, each
+    Values: ``record2sample`` names a ``Samples`` class and ``sample2job`` a ``Jobs`` class, each
     with the config that the class parses. ``environ`` is the environment that the stages read. The constructor
     refuses a reference to another class, and a record-to-sample config that sets the removed
     ``max_staleness``, with ``PluginConfigError``.
@@ -135,8 +135,8 @@ class PipelineSettings:
     environ: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        Record2Sample.referenced_class(self.record2sample)
-        Sample2Job.referenced_class(self.sample2job)
+        Samples.referenced_class(self.record2sample)
+        Jobs.referenced_class(self.sample2job)
         if {"max_staleness", "max-staleness"} & set(self.record2sample.config):
             raise PluginConfigError(
                 "recipe.samples.max_staleness was removed: the samples service asks the "
@@ -159,9 +159,9 @@ class PipelineSettings:
         record2sample, sample2job = (section.get(stage) for stage in PIPELINE_STAGES)
         return cls(
             record2sample=stage_reference(spec.record2sample, record2sample, "record2sample")
-            or Record2Sample.reference(record2sample, setting="pipeline.record2sample"),
+            or Samples.reference(record2sample, setting="pipeline.record2sample"),
             sample2job=stage_reference(spec.sample2job, sample2job, "sample2job")
-            or Sample2Job.reference(sample2job, setting="pipeline.sample2job"),
+            or Jobs.reference(sample2job, setting="pipeline.sample2job"),
             environ=dict(environ),
         )
 
@@ -171,10 +171,10 @@ class PipelineSettings:
 
     def build(self, context: PipelineContext) -> TrainingPipeline:
         """Build the pipeline of one scenario: each stage from its config, the job stage with the sample stage."""
-        record2sample = Record2Sample.referenced_class(self.record2sample).from_config(
+        record2sample = Samples.referenced_class(self.record2sample).from_config(
             self.record2sample.config, context=context, environ=self.environ
         )
-        sample2job = Sample2Job.referenced_class(self.sample2job).from_config(
+        sample2job = Jobs.referenced_class(self.sample2job).from_config(
             self.sample2job.config, context=context, record2sample=record2sample, environ=self.environ
         )
         return TrainingPipeline(
@@ -187,7 +187,7 @@ class PipelineSettings:
 
 def staleness_rule(stage: PluginReference) -> str:
     """The name of the staleness rule of a record-to-sample stage: a digest of its class and its config as
-    canonical JSON. Two stages with one name judge the same samples alike (``Record2Sample.is_stale``)."""
+    canonical JSON. Two stages with one name judge the same samples alike (``Samples.is_stale``)."""
     stage_class = stage.plugin_class
     text = json.dumps(
         {"class": f"{stage_class.__module__}:{stage_class.__qualname__}", "config": stage.config},
@@ -248,8 +248,8 @@ class TrainingPipeline:
         self,
         context: PipelineContext,
         *,
-        record2sample: Record2Sample | None = None,
-        sample2job: Sample2Job | None = None,
+        record2sample: Samples | None = None,
+        sample2job: Jobs | None = None,
         staleness_rule: str | None = None,
     ) -> None:
         self.context = context
@@ -330,7 +330,7 @@ class TrainingPipeline:
 
     @property
     def accepts_imported_tasks(self) -> bool:
-        """Whether the recipe trains the scenario's imported ``train`` tasks (``Sample2Job.accepts_imported_tasks``)."""
+        """Whether the recipe trains the scenario's imported ``train`` tasks (``Jobs.accepts_imported_tasks``)."""
         return self.sample2job.accepts_imported_tasks
 
     @property
@@ -363,7 +363,7 @@ class TrainingPipeline:
             self.store_sequence = 0
         self.record2sample.context_changed(self.context)
 
-    def admit_reports_of(self, report_type: type[ReportBase] | None) -> None:
+    def admit_reports_of(self, report_type: type[Report] | None) -> None:
         """Name the contract the scenario's ingress admits when it is wider than this recipe's own."""
         self.context = replace(self.context, admitted_report_type=report_type)
         self.record2sample.context_changed(self.context)
@@ -390,7 +390,7 @@ class TrainingPipeline:
         request, when this trainer runs it. None without a queued request, and for a request of another trainer.
 
         This trainer runs a request whose samples it trains (``request_entries``), one or more. A stage that reads
-        requests (``Sample2Job.reads_requests``) runs a request with no sample too. A failed request
+        requests (``Jobs.reads_requests``) runs a request with no sample too. A failed request
         (``request_failure``) counts: its data is a skip row.
         """
         request = next(iter(self.training_requests.values()), None)
@@ -536,7 +536,7 @@ class TrainingPipeline:
         that commit, or a later one, under this rule (``TrainerSamples.judged_commit``). A new pipeline judges once
         in any case (``judged_once``). Else, for a stage that ``goes_stale``, it asks the stage
         about each group of this trainer's stored samples that no job trained and that carry no stale mark
-        (``Record2Sample.is_stale``) and marks every sample of a stale group (``TrainerSamples.mark_stale``). Then it
+        (``Samples.is_stale``) and marks every sample of a stale group (``TrainerSamples.mark_stale``). Then it
         stores the judgment (``TrainerSamples.write_judged``). The samples that the pipeline stores later are judged
         against ``served`` when they are stored (``write_record_samples``), so a sample is judged once when it is
         written, and again only when the served history or the rule changes.
@@ -967,7 +967,7 @@ class TrainingPipeline:
         return self.record2sample.background_jobs_running()
 
     def next_due(self) -> float | None:
-        """The monotonic time at which ``produce`` can make samples without a new record (``Record2Sample.next_due``)."""
+        """The monotonic time at which ``produce`` can make samples without a new record (``Samples.next_due``)."""
         return self.record2sample.next_due()
 
     def operational_metrics(self) -> Mapping[str, float | int]:
