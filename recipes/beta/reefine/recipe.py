@@ -3,7 +3,7 @@
 ``ReefineRecipe`` names one class for each Reef service. Read the files in this order to follow one request to
 one tree:
 
-1. ``recipe.py``: the five classes, the defaults of the ``evolution`` section, and the checks of a deployment.
+1. ``recipe.py``: the four classes, the defaults of the ``evolution`` section, and the checks of a deployment.
 2. ``algorithm.py``: ``ReefineMethod.run``, one job step by step.
 3. ``agent.py`` and ``answer.py``: the two ways the method answers a request, the coding agent on pi and the
    served model in text.
@@ -45,7 +45,6 @@ from reef.recipe.errors import RecipeConfigError
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.samples.traces import TraceSamples
 from reef.train.objectives import class_reference
-from reef.train.sample2job.traces import TraceJobData
 
 #: The first tree of a new Reefine scenario: the starter skill.
 SEED_DIRECTORY = Path(__file__).with_name("seed")
@@ -78,10 +77,9 @@ class ReefineRecipe(HarnessEvolutionRecipe):
     report = ScoredRolloutReport
     # samples: what one reported run becomes. TraceSamples makes one trace: the requests as Reef served them, with
     # the reported score and feedback. The method shows the traces beside a request, and learns a skill from them.
+    # A job holds the request of a person and the traces that the request names, possibly none. With training_mode
+    # auto, each report also starts a job with its one trace.
     samples = TraceSamples
-    # control: the data of one job. TraceJobData holds the request of a person and the traces that the request
-    # names, possibly none. With training_mode auto, each report also starts a job with its one trace.
-    jobs = TraceJobData
     # training: ReefineMethod.run makes the tree of the job. It answers the request with a change to the tree:
     # the coding agent on pi, else the served model in text. A job without a request learns one skill.
     algorithm = ReefineMethod

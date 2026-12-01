@@ -60,7 +60,7 @@ class SAORecipe(WeightTrainingRecipe):
     # score as its reward. Each rollout trains by itself, and a rollout that lags more than max_artifact_lag
     # artifacts behind the served one does not train.
     samples = SAOSamples
-    # control: the data of one job. SAOJobData holds the samples as they come: job_samples single rollouts,
+    # samples, the data of one job: SAOJobData holds the samples as they come: job_samples single rollouts,
     # with no comparison group.
     jobs = SAOJobData
     # training: SaoAlgorithm trains a critic beside the actor. Its train method runs the critic's updates and then

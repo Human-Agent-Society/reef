@@ -50,7 +50,7 @@ class CoralRecipe(WeightTrainingRecipe):
     # samples: what a report becomes. CoralSamples.make_sample makes the attempt one sample. The samples of one
     # parent commit become ready together, when group_size siblings have a score.
     samples = CoralSamples
-    # control: the data of one job. CoralJobData gives each sample its sibling group as its comparison set.
+    # samples, the data of one job: CoralJobData gives each sample its sibling group as its comparison set.
     jobs = CoralJobData
     # training: TTT-Discover's classes, one for each backend. Once for each job, prepare_job computes the
     # adaptive-entropic advantage of each attempt from its sibling group. At each optimizer step, the loss is

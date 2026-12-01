@@ -22,7 +22,6 @@ from recipes.sdft.slime.algorithm import SdftAlgorithm
 from reef.core.reports import TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
-from reef.train.sample2job import DistillJobData
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -48,8 +47,6 @@ class SDFTRecipe(WeightTrainingRecipe):
     # samples: what a report becomes. SDFTSamples.make_sample keeps the student's call as the sample and adds the
     # teacher's request: the student's request with the demonstration block.
     samples = SDFTSamples
-    # control: the data of one job. DistillJobData holds the samples as they come.
-    jobs = DistillJobData
     # training: SdftAlgorithm trains every job. At each optimizer step it sends each sample's teacher sequence to
     # the GPU workers. Its worker module holds the self-teacher's pass before the step and the KL loss of the step.
     algorithm = SdftAlgorithm

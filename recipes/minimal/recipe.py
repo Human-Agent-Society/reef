@@ -11,7 +11,6 @@ from recipes.minimal.report import RunReport
 from recipes.minimal.samples import PassedRuns
 from reef.evaluation.activation import AlwaysActivate
 from reef.recipe import WeightTrainingRecipe
-from reef.train.sample2job import DistillJobData
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -30,8 +29,6 @@ class MinimalRecipe(WeightTrainingRecipe):
     report = RunReport
     # samples: what a report becomes. The samples service calls PassedRuns.make_sample once for each report.
     samples = PassedRuns
-    # control: the data of one job. DistillJobData is the default: a job holds its samples as they come.
-    jobs = DistillJobData
     # training: the built-in sft algorithm. Every job trains, with cross-entropy on each reply of the model.
     algorithm = "sft"
     # evaluation: every new version serves at once. The deployment's activation section can name another rule.

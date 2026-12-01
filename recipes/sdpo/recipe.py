@@ -55,7 +55,7 @@ class SDPORecipe(WeightTrainingRecipe):
     # and discards a step that two policies sampled. SDPOSamples.make_sample keeps each attempt's call as one
     # sample.
     samples = SDPOSamples
-    # control: the data of one job. SDPOJobData.make_job_data takes one complete step. For each attempt it finds
+    # samples, the data of one job: SDPOJobData.make_job_data takes one complete step. For each attempt it finds
     # the first correct sibling, and writes the teacher's request: the question with that sibling's reply.
     jobs = SDPOJobData
     # training: SdpoAlgorithm trains every job as one optimizer step. It sends each sample's teacher sequence and

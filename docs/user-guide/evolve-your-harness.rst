@@ -8,16 +8,17 @@ rewrites one text. GEPA accepts the new tree, the child, when it scores higher t
 An accepted child then runs every evaluation task. This is GEPA's validation pass. The child serves when its mean
 score is above the served tree's.
 
-This page shows the five classes of the GEPA recipe (`recipes/gepa/ <../../recipes/gepa/recipe.py>`__).
+This page shows the four classes of the GEPA recipe (`recipes/gepa/ <../../recipes/gepa/recipe.py>`__).
 `Write a recipe <../developer-guide/write-a-recipe.rst>`__ defines each class.
 
 .. figure:: ../assets/example-gepa-light.svg
    :alt: The ideas of GEPA at the steps of the loop. The agent runs a task with the served tree and reports the run with its score. Control: the report is the default report type. Samples: TraceSamples makes one trace of the run and its score. Control: jobs.py makes one job of one minibatch. Training, in job N: GEPA.run reflects on the minibatch and accepts a child that beats its parent. Evaluation, in the same job N: evaluation.py runs the validation pass and keeps the child by the mean score. Control commits the tree when it is kept, and the agent pulls it. Training, in job N+1: archive_for_job updates the archive and its Pareto fronts with the validation scores of job N.
 
-The five classes of GEPA
+The four classes of GEPA
 ------------------------
 
-A recipe is five classes. GEPA writes three of them, and takes two from Reef:
+A recipe is four classes. GEPA writes two of them, the algorithm and the evaluation, and takes two from Reef.
+It also writes a jobs class, which arranges the samples of a job:
 
 .. list-table::
    :header-rows: 1
@@ -31,13 +32,10 @@ A recipe is five classes. GEPA writes three of them, and takes two from Reef:
      - Reef
      - A report holds the score of one run of the served tree
    * - ``samples``
-     - ``TraceSamples``
-     - Reef
-     - One reported run becomes one trace: a task, a reply and a score
-   * - ``jobs``
-     - ``MinibatchJobData``
-     - GEPA
-     - One job holds one minibatch: ``minibatch_size`` traces
+     - ``TraceSamples``, with ``MinibatchJobData`` for the data of a job
+     - Reef, and GEPA for the jobs class
+     - One reported run becomes one trace: a task, a reply and a score. One job holds one minibatch:
+       ``minibatch_size`` traces
    * - ``algorithm``
      - ``GEPA``
      - GEPA
@@ -49,7 +47,7 @@ A recipe is five classes. GEPA writes three of them, and takes two from Reef:
      - It runs the child on every evaluation task, and keeps the child when its mean score is above the served
        tree's
 
-The recipe class names the five classes (`recipe.py <../../recipes/gepa/recipe.py>`__):
+The recipe class names them (`recipe.py <../../recipes/gepa/recipe.py>`__):
 
 .. code:: python
 
@@ -58,8 +56,8 @@ The recipe class names the five classes (`recipe.py <../../recipes/gepa/recipe.p
    # samples: one reported run becomes one trace with its score: one example of a minibatch. The feedback text
    # that reflection reads about the example is made later, in the job (feedback.py says why).
    samples = TraceSamples
-   # control: one job is one minibatch. MinibatchJobData starts a job when minibatch_size runs wait, and the job
-   # holds exactly those runs.
+   # samples, the data of one job: one minibatch. MinibatchJobData starts a job when minibatch_size runs wait,
+   # and the job holds exactly those runs.
    jobs = MinibatchJobData
    # training: GEPA.run makes the job's tree. It first folds the validation of the job before into the archive
    # (the Pareto fronts). Then it samples a parent from the fronts, reflects on the minibatch to rewrite one
@@ -81,15 +79,15 @@ Reef calls the classes in this order. The names are short for the real ones:
    trace = TraceSamples.make_sample(context)                    # 2. samples
 
    # control, when minibatch_size traces wait
-   data = MinibatchJobData.make_job_data(traces, data_id)       # 3. jobs
+   data = MinibatchJobData.make_job_data(traces, data_id)       #    samples, the data of a job
 
    # training service, job N
-   GEPA.run(job)                                                # 4. algorithm: leaves the child as the job's tree
-   evaluation = ValidationMeanPolicy.evaluate(child)            # 5. evaluation: the validation pass
+   GEPA.run(job)                                                # 3. algorithm: leaves the child as the job's tree
+   evaluation = ValidationMeanPolicy.evaluate(child)            # 4. evaluation: the validation pass
    decision = ValidationMeanPolicy.decide(child, evaluation)    #    keep the child?
 
    # training service, job N+1
-   GEPA.run(job)                                                # 4. first reads the scores of job N
+   GEPA.run(job)                                                # 3. first reads the scores of job N
 
 In a harness job, the method makes a tree, and then the policy evaluates it. So ``GEPA.run`` reads the scores of
 its validation pass when the next job starts.
@@ -120,13 +118,14 @@ that the report references, as Reef served them, with the reported score. The me
 a task, a reply and a score. Reflection also reads a feedback text about each example. The method makes that text
 in the job, in step 5 of ``run``; `feedback.py <../../recipes/gepa/feedback.py>`__ says why.
 
-3. The jobs (control): one minibatch
-------------------------------------
+The data of a job: one minibatch
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**Class:** ``MinibatchJobData`` (`jobs.py <../../recipes/gepa/jobs.py>`__), written by GEPA.
+**Class:** ``MinibatchJobData`` (`jobs.py <../../recipes/gepa/jobs.py>`__), written by GEPA. It is the attribute
+``jobs``, the second step of the samples.
 
 **Implements:** the constructor. It keeps the ``make_job_data(samples, data_id)`` of Reef's ``TraceJobData``
-(`definition <../developer-guide/write-a-recipe.rst#the-jobs-control>`__).
+(`definition <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__).
 
 A GEPA iteration compares a parent and its child on one minibatch, so a job must hold exactly one minibatch.
 ``TraceJobData``, the jobs class that a harness recipe has by default, starts a job for each trace.
@@ -142,7 +141,7 @@ constructor gives that one size to ``TraceJobData`` twice, as the most traces th
 A deployment sets the size once, as ``minibatch_size`` in the method's config. The default is 3.
 ``GEPARecipe.stages`` gives that value to the jobs class as ``job_samples``.
 
-4. The algorithm (training): one GEPA iteration
+3. The algorithm (training): one GEPA iteration
 -----------------------------------------------
 
 **Class:** ``GEPA`` (`algorithm.py <../../recipes/gepa/algorithm.py>`__), written by GEPA.
@@ -159,7 +158,7 @@ tree that GEPA accepted, with its validation scores, one for each evaluation tas
 
 **Step 1: the archive update of the job before.** The archive that the last job committed can hold a pending
 candidate: an accepted child without validation scores. The policy of
-`section 5 <#the-evaluation-training-after-the-method-the-validation-pass>`__ scored that child after ``run``
+`section 4 <#the-evaluation-training-after-the-method-the-validation-pass>`__ scored that child after ``run``
 returned. So ``run`` now reads the policy's decision and the scores of both trees from the scenario's history
 (``archive_for_job``). ``Archive.settle`` gives the pending candidate its validation scores. When the policy kept
 the child, the candidate becomes the served one (`archive.py <../../recipes/gepa/archive.py>`__):
@@ -291,7 +290,7 @@ of the job:
 
 Every ending of ``run`` writes the archive to ``state/`` (``GEPA.finish``).
 
-5. The evaluation (training, after the method): the validation pass
+4. The evaluation (training, after the method): the validation pass
 -------------------------------------------------------------------
 
 **Class:** ``ValidationMeanPolicy`` (`evaluation.py <../../recipes/gepa/evaluation.py>`__), written by GEPA.

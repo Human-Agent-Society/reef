@@ -4,7 +4,7 @@
 Writes, each in a light and a dark file:
 
 - reef-loop-*.svg: one model call and its report through the services, for "Use Reef";
-- recipe-by-service-*.svg: the five classes that a recipe names at those steps, for "Write a recipe";
+- recipe-by-service-*.svg: the four classes that a recipe names at those steps, for "Write a recipe";
 - example-sdft-*.svg, example-gepa-*.svg, example-reasoning-bank-*.svg: a method's ideas at those steps, for the
   three recipe examples;
 - production-choices-*.svg: where each part of a deployment can run, for "Run Reef in production";
@@ -69,7 +69,7 @@ RECIPE_CARDS = [
     (1, 0, 1, "Stores the call", ["nothing to write"]),
     (2, 1, 2, "report", ["`ReportBase", "a report's fields"]),
     (3, 2, 3, "samples", ["`make_sample", "a report's sample"]),
-    (2, 3, 4, "jobs", ["`make_job_data", "the data of a job"]),
+    (2, 3, 4, "Makes a job", ["the samples as", "they come"]),
     (4, 4, 5, "algorithm", ["`prepare_job", "and the loss"]),
     (2, 5, 6, "Commits it", ["as a new version:", "nothing to write"]),
     (5, 6, 7, "evaluation", ["`accepts", "whether it serves"]),
@@ -320,15 +320,15 @@ def recipe_by_service(theme: str, fonts) -> str:
         theme,
         fonts,
         RECIPE_CARDS,
-        "The five classes that a recipe names, at their steps of the loop, from top to bottom. Inference stores "
+        "The four classes that a recipe names, at their steps of the loop, from top to bottom. Inference stores "
         "the call: nothing to write. Control checks each report with the class report, a ReportBase: what a "
         "report holds. The samples service calls make_sample of the class samples: the sample of a report. "
-        "Control calls make_job_data of the class jobs: the data of a job. The training service calls "
-        "prepare_job of the class algorithm, and then its loss. Control commits a version: nothing to write. "
-        "Reef calls accepts of the class evaluation, which decides whether the version serves. Inference serves "
-        "it: nothing to write.",
-        "The five classes of a recipe",
-        "A recipe names one class at each of the steps 2 to 5 and 7. Reef does the other steps.",
+        "Control makes a job from the samples that wait, as they come: nothing to write. The training service "
+        "calls prepare_job of the class algorithm, and then its loss. Control commits a version: nothing to "
+        "write. Reef calls accepts of the class evaluation, which decides whether the version serves. Inference "
+        "serves it: nothing to write.",
+        "The four classes of a recipe",
+        "A recipe names one class at each of the steps 2, 3, 5 and 7. Reef does the other steps.",
         RECIPE_LAYOUT,
     )
 

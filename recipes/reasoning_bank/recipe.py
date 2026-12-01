@@ -25,7 +25,6 @@ from recipes.reasoning_bank.samples import RunSamples
 from reef.core.reports import ScoredRolloutReport
 from reef.evaluation.harness import NoEvaluationPolicy
 from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.train.sample2job.traces import TraceJobData
 
 
 @dataclass(frozen=True)
@@ -47,10 +46,9 @@ class ReasoningBankRecipe(HarnessEvolutionRecipe):
     report = ScoredRolloutReport
     # samples: what the traffic becomes. RunSamples.make_samples makes one unscored trace sample of each model
     # call that ends a run, and none of a call in the middle of a run. It gives the run no label: see algorithm.
+    # Each sample starts one job, so one finished run makes one step: the paper extracts the memory items when a
+    # task is completed. recipe.jobs.job-samples sets more runs.
     samples = RunSamples
-    # control: the runs of one step. TraceJobData starts a job for each sample, so one finished run makes one
-    # step: the paper extracts the memory items when a task is completed. recipe.jobs.job-samples sets more runs.
-    jobs = TraceJobData
     # training: ReasoningBank.run makes the step's tree. It labels each run a success or a failure (by its score,
     # else by a judge model), extracts memory items from the run, screens them, consolidates the bank, and writes
     # each item of the bank as one skill.

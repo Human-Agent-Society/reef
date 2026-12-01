@@ -25,7 +25,7 @@ from reef.recipe.errors import RecipeConfigError
 from reef.samples import NoSamples, Record2Sample
 from reef.train.objectives import AlgorithmDeclaration, ObjectiveDeclaration, RecipeObjectives, declared_objectives
 from reef.train.pipeline import PipelineSettings, PipelineSpec
-from reef.train.sample2job import NoJobData, Sample2Job
+from reef.train.sample2job import DistillJobData, NoJobData, Sample2Job
 
 
 @dataclass(frozen=True)
@@ -61,10 +61,10 @@ class Recipe:
     a function of the configuration and its arguments, and a recipe builds no
     runtime, training component or store.
 
-    A subclass names one class for each service as a class attribute: :attr:`report` and :attr:`jobs` for
-    control, :attr:`samples` for the samples service, and, in ``WeightTrainingRecipe`` and
-    ``HarnessEvolutionRecipe``, ``algorithm`` for the training service and ``evaluation`` for the decision on
-    each version that training makes. :attr:`report_type` and
+    A subclass names four classes as class attributes: :attr:`report` for what a report holds, :attr:`samples`
+    for what a report becomes, and, in ``WeightTrainingRecipe`` and ``HarnessEvolutionRecipe``, ``algorithm`` for
+    how a job trains and ``evaluation`` for the decision on each version that training makes. :attr:`jobs`, the
+    data of one job, belongs to the samples and has a default. :attr:`report_type` and
     :meth:`pipeline_spec` read them. A subclass also overrides :meth:`build_components` and :meth:`default_start`.
     It declares its settings as ``config_field`` fields, and its config sections with the class attributes
     ``config_sections``, ``refused_sections`` and ``section_defaults``. The deployment's ``activation`` section
@@ -80,8 +80,11 @@ class Recipe:
     ``make_sample`` makes the sample of one report. The default makes no sample."""
 
     jobs: ClassVar[type[Sample2Job]] = NoJobData
-    """Control: the class that makes the data of one job from its samples. ``DistillJobData`` holds the samples as
-    they come. The default makes no job data, and a recipe that trains names a class."""
+    """The second step of the samples: the class that makes the data of one job from the samples that wait. Control
+    calls it when enough samples wait. Most recipes keep the default of their base class: ``DistillJobData`` for a
+    weight recipe and ``TraceJobData`` for a harness recipe, which hold the samples as they come. A recipe names a
+    class of its own only when it arranges the samples of a job, such as groups of rollouts. The default of
+    ``Recipe`` itself makes no job data: it records traffic and trains nothing."""
 
     config_sections: ClassVar[tuple[str, ...]] = ()
     """The keys under ``recipe.config`` that the loader keeps as config sections, at the top of the flat recipe
@@ -221,6 +224,9 @@ class WeightTrainingRecipe(Recipe):
             "component refuses a parameter it does not take."
         ),
     )
+
+    jobs: ClassVar[type[Sample2Job]] = DistillJobData
+    """The data of one job: the samples as they come, unless the recipe names another class (``Recipe.jobs``)."""
 
     trains_task_jobs: ClassVar[bool] = False
     """Whether every job of the recipe is a task job. The deployment's training component must then take the

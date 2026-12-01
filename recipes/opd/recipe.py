@@ -23,7 +23,6 @@ from recipes.opd.slime.algorithm import OpdAlgorithm
 from reef.core.reports import TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
-from reef.train.sample2job import DistillJobData
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -48,8 +47,6 @@ class OPDRecipe(WeightTrainingRecipe):
     # samples: what a report becomes. OPDSamples.make_sample keeps the student's call as the sample. Its teacher
     # request names no messages: the teacher's sequence is the student's own token sequence.
     samples = OPDSamples
-    # control: the data of one job. DistillJobData holds the samples as they come.
-    jobs = DistillJobData
     # training: OpdAlgorithm trains every job. The teacher is a separate, frozen model: an engine that the
     # training service asks before each step, or a checkpoint that the GPU workers run. Its worker module holds
     # the teacher's scores before the step, and the loss of the step: the reverse KL at each sampled token.

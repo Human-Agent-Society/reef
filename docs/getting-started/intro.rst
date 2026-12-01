@@ -16,10 +16,10 @@ Six guides cover Reef from the first call to production:
 
 #. `Use Reef <../user-guide/use-reef.rst>`__: one workload through the whole loop, from a model call to a trained
    version that serves.
-#. `Write a recipe <../developer-guide/write-a-recipe.rst>`__: define your own training method as five classes,
+#. `Write a recipe <../developer-guide/write-a-recipe.rst>`__: define your own training method as four classes,
    each with a base class that says what to implement.
-#. `Evolve a model <../user-guide/evolve-your-model.rst>`__: the five classes of a weight recipe, with SDFT.
-#. `Evolve a harness <../user-guide/evolve-your-harness.rst>`__: the five classes of a harness recipe, with
+#. `Evolve a model <../user-guide/evolve-your-model.rst>`__: the four classes of a weight recipe, with SDFT.
+#. `Evolve a harness <../user-guide/evolve-your-harness.rst>`__: the four classes of a harness recipe, with
    GEPA.
 #. `Connect an agent <../user-guide/connect-an-agent.rst>`__: any OpenAI-compatible client, the Python client, or a
    coding agent, and the adapters.

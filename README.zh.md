@@ -226,7 +226,7 @@ reef.post(
 用模型 API（而非 GPU），根据打分反馈进化编码 agent 的 skills 和 rules。
 
 Harness recipe 把 agent 的 harness 保存为一个文本文件 tree。每一步，recipe 的 method 根据该步的运行记录修改这个 tree 的副本，评估用候选版本让真实的 agent 运行任务，胜出的候选版本发布为任何客户端都能拉取的版本。
-[进化 harness](docs/user-guide/evolve-your-harness.rst) 以 GEPA 这个 recipe 为例，逐个讲它的五个类。它的示例在 AIME 题目上进化一个 pi agent 的系统提示词，需要 pi harness 和 OpenAI API key：
+[进化 harness](docs/user-guide/evolve-your-harness.rst) 以 GEPA 这个 recipe 为例，逐个讲它的四个类。它的示例在 AIME 题目上进化一个 pi agent 的系统提示词，需要 pi harness 和 OpenAI API key：
 
 ```bash
 cd recipes/gepa/examples/aime
@@ -278,9 +278,9 @@ recipe 链接到其指南，每个已测 benchmark 链接到其结果页，[Reci
 六篇核心指南覆盖从第一次调用到生产部署：
 
 1. [使用 Reef](docs/user-guide/use-reef.rst)：一个工作负载走完整个循环，从一次模型调用到训练出并上线的新版本。
-2. [编写 recipe](docs/developer-guide/write-a-recipe.rst)：把你自己的训练方法定义为五个类，每个类有一个基类，基类规定要实现什么。
-3. [进化模型](docs/user-guide/evolve-your-model.rst)：以 SDFT 为例，讲一个权重 recipe 的五个类。
-4. [进化 harness](docs/user-guide/evolve-your-harness.rst)：以 GEPA 为例，讲一个 harness recipe 的五个类。
+2. [编写 recipe](docs/developer-guide/write-a-recipe.rst)：把你自己的训练方法定义为四个类，每个类有一个基类，基类规定要实现什么。
+3. [进化模型](docs/user-guide/evolve-your-model.rst)：以 SDFT 为例，讲一个权重 recipe 的四个类。
+4. [进化 harness](docs/user-guide/evolve-your-harness.rst)：以 GEPA 为例，讲一个 harness recipe 的四个类。
 5. [接入 agent](docs/user-guide/connect-an-agent.rst)：任意 OpenAI 兼容客户端、Python 客户端，或 Claude Code、Codex、OpenCode、pi 等 coding agent。
 6. [在生产环境运行 Reef](docs/user-guide/production.rst)：PostgreSQL、自己的 GPU 或 Tinker、E2B 或 Modal 上的沙箱，以及可以替换的接口。
 

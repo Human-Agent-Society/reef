@@ -25,6 +25,7 @@ from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.config_fields import resolve_config_field_values
 from reef.recipe.loading import load_recipe
 from reef.train.pipeline import PipelineSettings, PipelineSpec
+from reef.train.sample2job import NoJobData
 
 
 @dataclass(frozen=True)
@@ -278,6 +279,9 @@ def test_default_build_requires_a_sample2job_stage() -> None:
 
     @dataclass(frozen=True)
     class NoSample2JobRecipe(WeightTrainingRecipe):
+        # A weight recipe's default holds the samples as they come; this recipe names the class that makes no job.
+        jobs = NoJobData
+
         @classmethod
         def default_parameters(cls):
             return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}

@@ -36,7 +36,7 @@ class DatasetRecipe(WeightTrainingRecipe):
     report = None
     # samples: the recipe makes no sample. The prompts of a job come from the dataset that the job's parameters name.
     samples = NoSamples
-    # control: the data of one job. DatasetJobData makes one job with no samples for each training request, with
+    # samples, the data of one job: DatasetJobData makes one job with no samples for each training request, with
     # the request's parameters over the recipe's.
     jobs = DatasetJobData
     # training: the built-in slime_dataset algorithm of the Slime backend. Slime rolls the dataset's prompts out,

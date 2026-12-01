@@ -52,8 +52,8 @@ class GEPARecipe(HarnessEvolutionRecipe):
     # samples: one reported run becomes one trace with its score: one example of a minibatch. The feedback text
     # that reflection reads about the example is made later, in the job (feedback.py says why).
     samples = TraceSamples
-    # control: one job is one minibatch. MinibatchJobData starts a job when minibatch_size runs wait, and the job
-    # holds exactly those runs.
+    # samples, the data of one job: one minibatch. MinibatchJobData starts a job when minibatch_size runs wait,
+    # and the job holds exactly those runs.
     jobs = MinibatchJobData
     # training: GEPA.run makes the job's tree. It first folds the validation of the job before into the archive
     # (the Pareto fronts). Then it samples a parent from the fronts, reflects on the minibatch to rewrite one

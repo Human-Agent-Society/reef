@@ -54,7 +54,7 @@ class GeneratedTaskRecipe(WeightTrainingRecipe):
     # samples: where the samples come from. GeneratedTaskSamples starts each round of task generation and hands
     # each saved train task to the pipeline as a task sample. It makes no sample from a report.
     samples = GeneratedTaskSamples
-    # control: the data of one job. GeneratedTaskJobData holds the tasks of the next job as they come.
+    # samples, the data of one job: GeneratedTaskJobData holds the tasks of the next job as they come.
     jobs = GeneratedTaskJobData
     # training: the recipe names no algorithm. The deployment names the objective and the rollouts in
     # recipe.config.job_parameters, and the training service rolls the tasks out and trains on their rollouts.

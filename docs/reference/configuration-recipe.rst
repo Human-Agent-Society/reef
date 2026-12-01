@@ -51,7 +51,7 @@ Choose a ``recipe.implementation``:
 
 Only dotted classes accept ``samples``, ``jobs`` and the top-level ``pipeline`` and ``activation`` sections.
 The Reef server validates these settings and ``recipe.config.training-mode`` at startup. ``--print-config`` skips this validation.
-For backend job parameters see `Job parameters <../developer-guide/write-a-recipe.rst#the-jobs-control>`__.
+For backend job parameters see `Job parameters <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__.
 
 Composite recipes
 -----------------
@@ -89,6 +89,6 @@ Omit ``pipeline`` to use the recipe's stages. To replace a stage class, set ``pi
 ``pipeline.sample2job.module`` to a ``package.module:ClassName``. The stage's settings stay in ``recipe.samples`` or
 ``recipe.jobs``.
 
-See `job size <../developer-guide/write-a-recipe.rst#the-jobs-control>`__,
+See `job size <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__,
 `staleness <../developer-guide/write-a-recipe.rst#the-samples-samples-service>`__ and
 `per-scenario overrides <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.

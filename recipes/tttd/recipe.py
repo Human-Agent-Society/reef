@@ -49,7 +49,7 @@ class TTTDRecipe(WeightTrainingRecipe):
     # samples: what a report becomes. TTTDSamples.make_sample makes the rollout one sample. The samples of a step
     # become ready together, when every slot of the grid has a report.
     samples = TTTDSamples
-    # control: the data of one job. TTTDJobData lays one complete step out as its groups, and leaves out each
+    # samples, the data of one job: TTTDJobData lays one complete step out as its groups, and leaves out each
     # group whose rollouts all have the same reward. Each group is one comparison set.
     jobs = TTTDJobData
     # training: one class for each backend. Once for each job, prepare_job computes the adaptive-entropic

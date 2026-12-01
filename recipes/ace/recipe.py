@@ -25,7 +25,6 @@ from reef.recipe.errors import RecipeConfigError
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.samples.traces import TraceSamples
 from reef.train.harness_backend import Method
-from reef.train.sample2job.traces import TraceJobData
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -46,11 +45,9 @@ class ACERecipe(HarnessEvolutionRecipe):
     report = ScoredRolloutReport
     # samples: what a reported run becomes. TraceSamples makes one trace of each report: the session as Reef
     # served it, with the report's score and feedback. A deployment without reports names InferenceSamples in
-    # pipeline.record2sample; each model call is then one trace without a score.
+    # pipeline.record2sample; each model call is then one trace without a score. One trace starts one job unless
+    # the deployment sets recipe.jobs.job_samples, so the playbook learns from each run before the next run reads it.
     samples = TraceSamples
-    # control: the runs of one step. TraceJobData takes one trace for each job unless the deployment sets
-    # recipe.jobs.job_samples, so the playbook learns from each run before the next run reads it.
-    jobs = TraceJobData
     # training: ACE.run makes the step's tree. For each run of the job, the Reflector tags the bullets and the
     # Curator adds bullets. Then code removes the harmful bullets and the bullets past the cap, and writes the
     # playbook into its block of rules.md.
