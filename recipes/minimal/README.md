@@ -52,7 +52,7 @@ The client sends runs until four have scored 1, and prints `a new version serves
 - `recipe.samples.min-score`: the lowest score of a run that trains (1.0).
 - `recipe.jobs.job-samples`: the runs of one job (4 in the example).
 - `training.options`: the Tinker options, such as `batch-size` and `learning-rate`
-  (see [Train with Tinker](../../docs/user-guide/tinker.rst)).
+  (see [Train with Tinker](../../docs/user-guide/production.rst#train-with-tinker)).
 
 ## Results
 
@@ -68,6 +68,8 @@ minimal/
   samples.py             samples: PassedRuns, what a report becomes
   examples/
     client.py            calls the model, reports each run, waits for the new version
+    agent.py             the same loop for an agent whose run is two model calls
+    versions.py          lists the versions, and serves the first one again
     slime/serve.yaml     a deployment on two GPUs
     tinker/serve.yaml    a deployment on Tinker
 ```

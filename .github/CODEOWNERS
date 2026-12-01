@@ -55,14 +55,11 @@
 # Documentation defaults to these owners. Domain references override it.
 /docs/ @BobbyZhouZijian @Benjamin-eecs
 /docs/user-guide/evolve-your-harness.rst @Benjamin-eecs @quao627
-/docs/developer-guide/harness-adapters.rst @Benjamin-eecs @quao627
-/docs/developer-guide/write-a-harness-method.rst @Benjamin-eecs @quao627
+/docs/user-guide/connect-an-agent.rst @Benjamin-eecs @quao627
+/docs/user-guide/evolve-your-harness-memory.rst @Benjamin-eecs @quao627
 /docs/developer-guide/write-a-recipe.rst @Benjamin-eecs @quao627
 /docs/user-guide/recipes.rst @Benjamin-eecs @quao627
 /docs/user-guide/recipes/ @Benjamin-eecs @quao627
 /docs/user-guide/evolve-your-model.rst @hanfeiyu @MikeZheng777
 /docs/developer-guide/write-an-algorithm.rst @hanfeiyu @MikeZheng777
 /docs/reference/cli.rst @BobbyZhouZijian @quao627
-# The python-api pages merge the former recipe/surface and batch/processor/preparer
-# pages, so they keep both prior owners.
-/docs/reference/python-api*.rst @Benjamin-eecs @hanfeiyu

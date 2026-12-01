@@ -32,12 +32,12 @@
     },
     {
       "source": "/docs/concepts",
-      "destination": "/docs/getting-started/quickstart",
+      "destination": "/docs/user-guide/connect-an-agent",
       "permanent": true
     },
     {
       "source": "/docs/concepts/",
-      "destination": "/docs/getting-started/quickstart/",
+      "destination": "/docs/user-guide/connect-an-agent/",
       "permanent": true
     },
     {
@@ -62,32 +62,32 @@
     },
     {
       "source": "/docs/quickstart",
-      "destination": "/docs/getting-started/quickstart",
+      "destination": "/docs/user-guide/connect-an-agent",
       "permanent": true
     },
     {
       "source": "/docs/quickstart/",
-      "destination": "/docs/getting-started/quickstart/",
+      "destination": "/docs/user-guide/connect-an-agent/",
       "permanent": true
     },
     {
       "source": "/docs/architecture",
-      "destination": "/docs/concepts/core-loop",
+      "destination": "/docs/user-guide/use-reef",
       "permanent": true
     },
     {
       "source": "/docs/architecture/",
-      "destination": "/docs/concepts/core-loop/",
+      "destination": "/docs/user-guide/use-reef/",
       "permanent": true
     },
     {
       "source": "/docs/getting-started/architecture",
-      "destination": "/docs/concepts/core-loop",
+      "destination": "/docs/user-guide/use-reef",
       "permanent": true
     },
     {
       "source": "/docs/getting-started/architecture/",
-      "destination": "/docs/concepts/core-loop/",
+      "destination": "/docs/user-guide/use-reef/",
       "permanent": true
     },
     {
@@ -152,12 +152,12 @@
     },
     {
       "source": "/docs/troubleshooting",
-      "destination": "/docs/user-guide/troubleshooting",
+      "destination": "/docs/user-guide/operate",
       "permanent": true
     },
     {
       "source": "/docs/troubleshooting/",
-      "destination": "/docs/user-guide/troubleshooting/",
+      "destination": "/docs/user-guide/operate/",
       "permanent": true
     },
     {
@@ -242,22 +242,22 @@
     },
     {
       "source": "/docs/write-a-harness-method",
-      "destination": "/docs/developer-guide/write-a-harness-method",
+      "destination": "/docs/developer-guide/write-a-recipe",
       "permanent": true
     },
     {
       "source": "/docs/write-a-harness-method/",
-      "destination": "/docs/developer-guide/write-a-harness-method/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
       "permanent": true
     },
     {
       "source": "/docs/harness-adapters",
-      "destination": "/docs/developer-guide/harness-adapters",
+      "destination": "/docs/user-guide/connect-an-agent",
       "permanent": true
     },
     {
       "source": "/docs/harness-adapters/",
-      "destination": "/docs/developer-guide/harness-adapters/",
+      "destination": "/docs/user-guide/connect-an-agent/",
       "permanent": true
     },
     {
@@ -352,12 +352,12 @@
     },
     {
       "source": "/docs/python-api",
-      "destination": "/docs/reference/python-api",
+      "destination": "/docs/developer-guide/write-a-recipe",
       "permanent": true
     },
     {
       "source": "/docs/python-api/",
-      "destination": "/docs/reference/python-api/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
       "permanent": true
     },
     {
@@ -372,92 +372,92 @@
     },
     {
       "source": "/docs/reference/python-api-recipe",
-      "destination": "/docs/reference/python-api",
+      "destination": "/docs/developer-guide/write-a-recipe",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-recipe/",
-      "destination": "/docs/reference/python-api/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-pipeline",
-      "destination": "/docs/reference/python-api",
+      "destination": "/docs/developer-guide/write-a-recipe",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-pipeline/",
-      "destination": "/docs/reference/python-api/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-job-data",
-      "destination": "/docs/reference/python-api",
+      "destination": "/docs/developer-guide/write-a-recipe",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-job-data/",
-      "destination": "/docs/reference/python-api/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-training",
-      "destination": "/docs/reference/python-api",
+      "destination": "/docs/developer-guide/write-a-recipe",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-training/",
-      "destination": "/docs/reference/python-api/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-harness",
-      "destination": "/docs/reference/python-api",
+      "destination": "/docs/developer-guide/write-a-recipe",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-harness/",
-      "destination": "/docs/reference/python-api/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-inference",
-      "destination": "/docs/reference/python-api",
+      "destination": "/docs/developer-guide/write-a-recipe",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-inference/",
-      "destination": "/docs/reference/python-api/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-scenario-stores",
-      "destination": "/docs/reference/python-api",
+      "destination": "/docs/developer-guide/write-a-recipe",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-scenario-stores/",
-      "destination": "/docs/reference/python-api/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-data-stores",
-      "destination": "/docs/reference/python-api",
+      "destination": "/docs/developer-guide/write-a-recipe",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-data-stores/",
-      "destination": "/docs/reference/python-api/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-artifacts",
-      "destination": "/docs/reference/python-api",
+      "destination": "/docs/developer-guide/write-a-recipe",
       "permanent": true
     },
     {
       "source": "/docs/reference/python-api-artifacts/",
-      "destination": "/docs/reference/python-api/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
       "permanent": true
     },
     {
@@ -522,12 +522,12 @@
     },
     {
       "source": "/docs/getting-started/core-loop",
-      "destination": "/docs/concepts/core-loop",
+      "destination": "/docs/user-guide/use-reef",
       "permanent": true
     },
     {
       "source": "/docs/getting-started/core-loop/",
-      "destination": "/docs/concepts/core-loop/",
+      "destination": "/docs/user-guide/use-reef/",
       "permanent": true
     },
     {
@@ -588,6 +588,196 @@
     {
       "source": "/docs/reference/http-api-data-sets/",
       "destination": "/docs/reference/http-api-data-items/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/getting-started/quickstart",
+      "destination": "/docs/user-guide/connect-an-agent",
+      "permanent": true
+    },
+    {
+      "source": "/docs/getting-started/quickstart/",
+      "destination": "/docs/user-guide/connect-an-agent/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/getting-started/harness-tutorial",
+      "destination": "/docs/user-guide/evolve-your-harness",
+      "permanent": true
+    },
+    {
+      "source": "/docs/getting-started/harness-tutorial/",
+      "destination": "/docs/user-guide/evolve-your-harness/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/concepts/core-loop",
+      "destination": "/docs/user-guide/use-reef",
+      "permanent": true
+    },
+    {
+      "source": "/docs/concepts/core-loop/",
+      "destination": "/docs/user-guide/use-reef/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/troubleshooting",
+      "destination": "/docs/user-guide/operate",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/troubleshooting/",
+      "destination": "/docs/user-guide/operate/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/split-services",
+      "destination": "/docs/user-guide/production",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/split-services/",
+      "destination": "/docs/user-guide/production/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/storage",
+      "destination": "/docs/user-guide/production",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/storage/",
+      "destination": "/docs/user-guide/production/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/tinker",
+      "destination": "/docs/user-guide/production",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/tinker/",
+      "destination": "/docs/user-guide/production/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/write-a-harness-method",
+      "destination": "/docs/developer-guide/write-a-recipe",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/write-a-harness-method/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/harness-adapters",
+      "destination": "/docs/user-guide/connect-an-agent",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/harness-adapters/",
+      "destination": "/docs/user-guide/connect-an-agent/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/training-backends",
+      "destination": "/docs/developer-guide/production-interfaces",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/training-backends/",
+      "destination": "/docs/developer-guide/production-interfaces/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/serving-runtimes",
+      "destination": "/docs/developer-guide/production-interfaces",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/serving-runtimes/",
+      "destination": "/docs/developer-guide/production-interfaces/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/sandboxes",
+      "destination": "/docs/developer-guide/production-interfaces",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/sandboxes/",
+      "destination": "/docs/developer-guide/production-interfaces/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/executors",
+      "destination": "/docs/developer-guide/production-interfaces",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/executors/",
+      "destination": "/docs/developer-guide/production-interfaces/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/components",
+      "destination": "/docs/developer-guide/write-a-recipe",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/components/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/task-generators",
+      "destination": "/docs/developer-guide/write-a-recipe",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/task-generators/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/python-api",
+      "destination": "/docs/developer-guide/write-a-recipe",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/python-api/",
+      "destination": "/docs/developer-guide/write-a-recipe/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/example-sdft",
+      "destination": "/docs/user-guide/evolve-your-model",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/example-sdft/",
+      "destination": "/docs/user-guide/evolve-your-model/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/example-gepa",
+      "destination": "/docs/user-guide/evolve-your-harness",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/example-gepa/",
+      "destination": "/docs/user-guide/evolve-your-harness/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/example-reasoning-bank",
+      "destination": "/docs/user-guide/evolve-your-harness-memory",
+      "permanent": true
+    },
+    {
+      "source": "/docs/developer-guide/example-reasoning-bank/",
+      "destination": "/docs/user-guide/evolve-your-harness-memory/",
       "permanent": true
     }
   ]

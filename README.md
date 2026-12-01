@@ -25,7 +25,7 @@ to train model weights with Slime and SGLang, or improve an agent's harness, inc
 
 </div>
 
-**🚀 [Get started](https://reefinfra.ai/docs/getting-started/quickstart/) |
+**🚀 [Get started](https://reefinfra.ai/docs/user-guide/use-reef/) |
 🗺️ [Roadmap](https://github.com/Human-Agent-Society/reef/issues/25) |
 🗓️ [Office Hours](https://github.com/Human-Agent-Society/reef/issues/818) |
 📣 [Launch post](https://x.com/ao_qu18465/status/2094867930081337730) |
@@ -260,7 +260,7 @@ with the snapshot chain and the files each step changed.
 `GET /reef/harness` serves the published tree, rendered for the deployment's
 adapter. The files carry no endpoint, key, or model: a client writes them
 where the agent reads them and binds the agent's model to this Reef (see
-[Use a published tree](https://reefinfra.ai/docs/user-guide/evolve-your-harness/#use-a-published-tree)).
+[Use a published tree](https://reefinfra.ai/docs/user-guide/connect-an-agent/)).
 Write the tree outside the project the agent works in: a session can write
 files in its project, so a tree there could change what the next session
 runs. [Evolve agent prompts, rules, and skills](https://reefinfra.ai/docs/user-guide/evolve-your-harness/)
@@ -307,16 +307,16 @@ limitations.
 
 ## 📖 Learn more
 
-The [documentation](https://reefinfra.ai/docs/) has one group for each thing you want to do:
+Six guides in the [documentation](https://reefinfra.ai/docs/) cover Reef from the first call to production:
 
-- **Try it:** [Quickstart](https://reefinfra.ai/docs/getting-started/quickstart/): install Reef, connect a client, and see the version history.
-- **Understand it:** [The core loop](https://reefinfra.ai/docs/concepts/core-loop/): how Reef serves, records feedback, trains and publishes.
-- **Use it:** [Use Reef](https://reefinfra.ai/docs/user-guide/use-reef/): one workload through the whole loop, from a model call to a trained version that serves.
-- **Run it:** [Evolve your model](https://reefinfra.ai/docs/user-guide/evolve-your-model/) and [Evolve your harness](https://reefinfra.ai/docs/user-guide/evolve-your-harness/): set up and operate a deployment.
-- **Run it in production:** [Run Reef in production](https://reefinfra.ai/docs/user-guide/production/): PostgreSQL, your GPUs or Tinker, sandboxes on E2B or Modal, and coding agents.
-- **Choose a recipe:** [Recipes](https://reefinfra.ai/docs/user-guide/recipes/): every recipe by task type, with its code, example and results.
-- **Write a recipe:** [Write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/): what a recipe defines for each service, with an example of each step, and how to test one without a GPU.
-- **Look it up:** [Services](https://reefinfra.ai/docs/reference/services/) (what each service does and the messages between them), the [HTTP API](https://reefinfra.ai/docs/reference/http-api/), the [configuration](https://reefinfra.ai/docs/reference/configuration/) and the [glossary](https://reefinfra.ai/docs/reference/glossary/).
+1. [Use Reef](https://reefinfra.ai/docs/user-guide/use-reef/): one workload through the whole loop, from a model call to a trained version that serves.
+2. [Write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/): define your own training method, one class for each service, and test it without a GPU.
+3. [Evolve a model](https://reefinfra.ai/docs/user-guide/evolve-your-model/): a weight recipe from its ideas to its code, with SDFT.
+4. [Evolve a harness](https://reefinfra.ai/docs/user-guide/evolve-your-harness/): a harness recipe from its ideas to its code, with GEPA.
+5. [Connect an agent](https://reefinfra.ai/docs/user-guide/connect-an-agent/): any OpenAI-compatible client, the Python client, or a coding agent such as Claude Code, Codex, OpenCode or pi.
+6. [Run Reef in production](https://reefinfra.ai/docs/user-guide/production/): PostgreSQL, your GPUs or Tinker, sandboxes on E2B or Modal, and the interfaces that you can replace.
+
+To look something up, use the [recipes](https://reefinfra.ai/docs/user-guide/recipes/), the [services](https://reefinfra.ai/docs/reference/services/), the [HTTP API](https://reefinfra.ai/docs/reference/http-api/), the [configuration](https://reefinfra.ai/docs/reference/configuration/) and the [glossary](https://reefinfra.ai/docs/reference/glossary/).
 
 ## 🤝 Community & Contributing
 

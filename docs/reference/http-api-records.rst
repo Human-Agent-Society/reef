@@ -4,7 +4,7 @@ HTTP API: records
 A record is an inference exchange or a report of one scenario, stored under a unique ``agent_record_id``. Reef keeps
 one for each model request; a report gives feedback on earlier records; an import stores exchanges made elsewhere.
 All records use the same storage and training. Retention removes the oldest records above a total size
-(`Record retention <../user-guide/storage.rst#record-retention>`__). Each operation, such as a training commit or a
+(`Record retention <../user-guide/production.rst#record-retention>`__). Each operation, such as a training commit or a
 selection change, adds one row to the operation history.
 
 ``POST /reef/report``

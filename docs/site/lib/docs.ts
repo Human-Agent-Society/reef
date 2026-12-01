@@ -63,29 +63,27 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     files: [
       "getting-started/intro.rst",
       "getting-started/installation.rst",
-      "getting-started/quickstart.rst",
-      "getting-started/harness-tutorial.rst",
     ],
   },
   {
-    title: "Concepts",
-    files: [
-      "concepts/core-loop.rst",
-      "concepts/state-model.rst",
-    ],
-  },
-  {
-    title: "Guides",
+    title: "Core Guides",
     files: [
       "user-guide/use-reef.rst",
+      "developer-guide/write-a-recipe.rst",
       "user-guide/evolve-your-model.rst",
       "user-guide/evolve-your-harness.rst",
-      "user-guide/tinker.rst",
+      "user-guide/connect-an-agent.rst",
       "user-guide/production.rst",
+    ],
+  },
+  {
+    title: "More Guides",
+    files: [
+      "user-guide/evolve-your-harness-memory.rst",
+      "developer-guide/write-an-algorithm.rst",
+      "developer-guide/production-interfaces.rst",
       "user-guide/operate.rst",
-      "user-guide/split-services.rst",
-      "user-guide/storage.rst",
-      "user-guide/troubleshooting.rst",
+      "concepts/state-model.rst",
     ],
   },
   {
@@ -114,25 +112,6 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "../recipes/beta/autoenvscaling/README.md",
       "../recipes/beta/continual_envs/README.md",
       "../recipes/beta/spade/README.md",
-    ],
-  },
-  {
-    title: "Extend Reef",
-    files: [
-      "developer-guide/write-a-recipe.rst",
-      "developer-guide/example-sdft.rst",
-      "developer-guide/example-gepa.rst",
-      "developer-guide/example-reasoning-bank.rst",
-      "developer-guide/write-an-algorithm.rst",
-      "developer-guide/write-a-harness-method.rst",
-      "developer-guide/production-interfaces.rst",
-      "developer-guide/task-generators.rst",
-      "developer-guide/components.rst",
-      "developer-guide/training-backends.rst",
-      "developer-guide/serving-runtimes.rst",
-      "developer-guide/harness-adapters.rst",
-      "developer-guide/sandboxes.rst",
-      "developer-guide/executors.rst",
     ],
   },
   {
@@ -165,7 +144,6 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "reference/http-api-data-items.rst",
       "reference/http-api-data-upload.rst",
       "reference/http-api-status.rst",
-      "reference/python-api.rst",
       "reference/glossary.rst",
     ],
   },
@@ -556,16 +534,20 @@ const docDescriptions: Partial<Record<string, string>> = {
     "Train model weights or update an agent's harness from feedback.",
   "getting-started/installation":
     "Install the service, GPU training image, or client.",
-  "getting-started/quickstart":
-    "Send a model request and report a score using its receipt.",
-  "getting-started/harness-tutorial":
-    "Use feedback from a pi session to update its rules.",
+  "user-guide/use-reef":
+    "One workload through the whole loop: call, report, train, serve.",
+  "developer-guide/write-a-recipe":
+    "Define a training method: one class for each service.",
   "user-guide/recipes":
     "Choose a recipe for your workload, feedback and compute budget.",
   "user-guide/evolve-your-harness":
-    "Propose, test and publish changes to an agent's harness.",
+    "A harness recipe from its ideas to its code, with GEPA.",
   "user-guide/evolve-your-model":
-    "Train model weights from feedback and serve selected checkpoints.",
+    "A weight recipe from its ideas to its code, with SDFT.",
+  "user-guide/connect-an-agent":
+    "Connect a client or a coding agent, and write an adapter.",
+  "user-guide/production":
+    "Processes, state, training, serving and sandboxes for production.",
   "reference/http-api":
     "Find routes for inference, feedback, scenarios, data and artifacts.",
 };

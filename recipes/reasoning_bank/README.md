@@ -51,7 +51,7 @@ the repository root:
 reef serve -c recipes/reasoning_bank/examples/serve.yaml
 ```
 
-Connect pi clients as [Evolve your harness](../../docs/user-guide/evolve-your-harness.rst#use-a-published-tree)
+Connect pi clients as [Evolve your harness](../../docs/user-guide/connect-an-agent.rst#a-coding-agent)
 describes. Reef records every model call, and each call that ends a run starts one job, so no client reports a
 score. Each published snapshot carries the bank as `skills/rb-*`.
 

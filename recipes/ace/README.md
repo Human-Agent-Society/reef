@@ -48,7 +48,7 @@ export REEF_UPSTREAM_URL=http://127.0.0.1:8000 REEF_UPSTREAM_MODEL=qwen3-8b
 reef serve -c recipes/ace/examples/serve.yaml
 ```
 
-Connect pi as [Evolve your harness](../../docs/user-guide/evolve-your-harness.rst#use-a-published-tree) describes.
+Connect pi as [Evolve your harness](../../docs/user-guide/connect-an-agent.rst#a-coding-agent) describes.
 After each session, post a report (`POST /reef/report`) with a `score` and the receipt of the session's last model
 call. Each report starts one job. The new `rules.md` has a `## Playbook` block below the seed's base rules, and the
 job's record is under `recipes/ace/work/harness/<scenario>/harness/steps/<step>/`.

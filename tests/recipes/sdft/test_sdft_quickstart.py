@@ -1,6 +1,6 @@
 """The SDFT quickstart: what Reef makes of one report with a demonstration, without a GPU.
 
-The page "Example: SDFT" (``docs/developer-guide/example-sdft.rst``) shows these values.
+The page "Evolve a model" (``docs/user-guide/evolve-your-model.rst``) shows these values.
 """
 
 from __future__ import annotations

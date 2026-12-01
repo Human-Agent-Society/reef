@@ -143,11 +143,11 @@ port and access token. The `run.sh` demo keeps its separate configuration and st
 
 Pull the tree from this service with `GET /reef/harness` and report feedback
 against the receipt of a session's last model call with `POST /reef/report`, as
-[Use a published tree](../../docs/user-guide/evolve-your-harness.rst#use-a-published-tree)
+[Use a published tree](../../docs/user-guide/connect-an-agent.rst#a-coding-agent)
 describes. Adapt `deployment.yaml`'s tasks and `harness/evolution.py`'s grader
 for your workload before starting the deployment.
 
-`deployment.yaml` also sets the `activation` section's `review_kinds: [extension]`: when a win touches an `extension` file, its snapshot stays inactive, because an evolved extension runs in pi's process with your privileges. An inactive artifact is served to no client until a person activates it. To activate it, find the newest row in `GET /reef/harness/artifacts` with `"checkpoint": true` and `"activated": false`. Send `POST /reef/scenarios/{scenario}/update` with `{"served": {"<artifact_id>": 100}}`, where `<artifact_id>` is that row's `artifact_id`. The curl is under [Activate an inactive artifact](../../docs/user-guide/evolve-your-harness.rst#activate-an-inactive-artifact) in the user guide. `serve.yaml` and `serve-native.yaml` set no `activation` section, so only a kind that is always reviewed, such as native's `native_loop`, waits for a person.
+`deployment.yaml` also sets the `activation` section's `review_kinds: [extension]`: when a win touches an `extension` file, its snapshot stays inactive, because an evolved extension runs in pi's process with your privileges. An inactive artifact is served to no client until a person activates it. To activate it, find the newest row in `GET /reef/harness/artifacts` with `"checkpoint": true` and `"activated": false`. Send `POST /reef/scenarios/{scenario}/update` with `{"served": {"<artifact_id>": 100}}`, where `<artifact_id>` is that row's `artifact_id`. The curl is under [Activate an inactive artifact](../../docs/user-guide/evolve-your-harness.rst#review-a-tree-before-it-serves) in the user guide. `serve.yaml` and `serve-native.yaml` set no `activation` section, so only a kind that is always reviewed, such as native's `native_loop`, waits for a person.
 
 ## Notebook
 

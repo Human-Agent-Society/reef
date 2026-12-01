@@ -1,4 +1,5 @@
-"""The guide "Production interfaces" shows only code of the repository, and its deployment files load.
+"""The guides "Production interfaces" and "Connect an agent" show only code of the repository, and the deployment
+files of the first load.
 
 A code block that is a run of lines of a file cannot go out of date without a failure here. The two deployment
 files of this suite name a class of the repository's test doubles at each plug point.
@@ -28,7 +29,10 @@ from reef.harness.adapters import get_adapter
 from reef.inference.registry import runtime_factory_for
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-GUIDE = REPO_ROOT / "docs" / "developer-guide" / "production-interfaces.rst"
+GUIDES = (
+    REPO_ROOT / "docs" / "developer-guide" / "production-interfaces.rst",
+    REPO_ROOT / "docs" / "user-guide" / "connect-an-agent.rst",
+)
 DEPLOYMENTS = Path(__file__).parent / "data" / "production_interfaces"
 #: The directories whose Python modules a Python block of the guide can show.
 PYTHON_SOURCES = ("reef", "tests", "recipes", "tutorials")
@@ -53,19 +57,20 @@ def loaded(name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Servic
 
 
 @pytest.mark.unit
-def test_each_code_block_of_the_guide_is_code_of_the_repository() -> None:
+@pytest.mark.parametrize("guide", GUIDES, ids=lambda guide: guide.name)
+def test_each_code_block_of_the_guide_is_code_of_the_repository(guide: Path) -> None:
     """A Python block is a run of lines of a module, and a YAML block a run of lines of a YAML file."""
     sources = {
         "python": [path for directory in PYTHON_SOURCES for path in (REPO_ROOT / directory).rglob("*.py")],
         "yaml": [path for directory in YAML_SOURCES for path in (REPO_ROOT / directory).rglob("*.yaml")],
     }
-    text = GUIDE.read_text(encoding="utf-8")
+    text = guide.read_text(encoding="utf-8")
     for language, paths in sources.items():
         files = [stripped_lines(path.read_text(encoding="utf-8")) for path in paths]
         blocks = code_blocks(text, language)
-        assert blocks, f"{GUIDE.name} shows no {language} block"
+        assert blocks, f"{guide.name} shows no {language} block"
         for block in blocks:
-            assert any(holds(lines, stripped_lines(block)) for lines in files), f"{GUIDE.name}:\n{block}"
+            assert any(holds(lines, stripped_lines(block)) for lines in files), f"{guide.name}:\n{block}"
 
 
 @pytest.mark.unit

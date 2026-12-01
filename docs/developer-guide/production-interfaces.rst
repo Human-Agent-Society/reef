@@ -92,7 +92,7 @@ on the run that the call belongs to. A client needs no Reef package.
 **Who calls it, and when.** The client calls Reef. The inference service answers each model call, stores it as a
 record, and returns the record's ID: the receipt. Control answers each report, and checks it with the recipe's
 `report type <write-a-recipe.rst#the-report-control>`__. In a
-`split deployment <../user-guide/split-services.rst>`__ the two services have their own addresses.
+`split deployment <../user-guide/production.rst#split-the-services>`__ the two services have their own addresses.
 
 **Select it.** The client sets its base URL to Reef's address and its API key to a token of the deployment. The
 deployment sets the address and the tokens (`external-provider.yaml <../../recipes/basic/external-provider.yaml>`__):
@@ -151,7 +151,8 @@ contract; the `HTTP API <../reference/http-api.rst>`__ has every route.
      - Model call: the route
      - Yes
      - The body is the request body of the provider's API. ``/v1/responses``, ``/v1/messages`` and
-       ``/v1/messages/count_tokens`` take the Responses and the Anthropic bodies.
+       ``/v1/messages/count_tokens`` take the Responses and the Anthropic bodies, when the model behind Reef
+       answers that route (`Connect an agent <../user-guide/connect-an-agent.rst#the-model-call>`__).
    * - ``Authorization: Bearer <token>``
      - Both calls: request header
      - Yes, when the deployment sets a token
@@ -220,7 +221,7 @@ it. One run, from the call to the report:
 with the receipt, and ``ReefClient.report`` sends the report with its ``references``
 (`Use Reef <../user-guide/use-reef.rst>`__). ``reef-client harness connect`` installs the harness that a harness
 recipe serves, and routes the agent's model calls through this contract
-(`Update a coding agent's rules <../getting-started/harness-tutorial.rst>`__).
+(`Update a coding agent's rules <../user-guide/evolve-your-harness.rst>`__).
 
 **Limits and open gaps.**
 
@@ -415,7 +416,7 @@ A deployment names the factory by its reference
      serving-config:
        replicas: 2
 
-`Write a serving runtime <serving-runtimes.rst>`__ has the rules that a runtime keeps, and the check with real
+`Write a serving runtime <#serving-runtime>`__ has the rules that a runtime keeps, and the check with real
 engines.
 
 **Limits and open gaps.**
@@ -487,7 +488,7 @@ then ``status`` until the job ends. The other services read only the backend's f
      - Fake: `test_spindle_full.py <../../tests/tinker_backend/test_spindle_full.py>`__ replaces the SDK, Modal
        and the Hugging Face Hub
 
-`Train with Tinker <../user-guide/tinker.rst>`__ has the options of the two hosted backends.
+`Train with Tinker <../user-guide/production.rst#train-with-tinker>`__ has the options of the two hosted backends.
 
 **Write your own.** A backend is three classes: the deployment class that ``training.backend`` names
 (`reef/train/deployment.py <../../reef/train/deployment.py>`__), a factory, and the training component that the
@@ -584,7 +585,7 @@ A deployment names the deployment class by its reference, or by the name of an e
        lora-rank: 8
 
 ``training.options`` are the fields of the dataclass that the factory's ``config_type`` returns, with a hyphen for
-each underscore. `Write a training backend <training-backends.rst>`__ has the rules that a backend keeps.
+each underscore. `Write a training backend <#training-backend>`__ has the rules that a backend keeps.
 
 **Limits and open gaps.**
 
@@ -931,7 +932,7 @@ The session:
 A deployment names the executor class by its reference, as the block of "Select it" does.
 `remote_sandbox_plugin.py <../../tests/support/remote_sandbox_plugin.py>`__ is the smallest subclass, and
 `the E2B executor <../../reef/execution/sandbox/e2b/executor.py>`__ a complete one.
-`Sandboxes <sandboxes.rst>`__ has the rules that a provider keeps.
+`Sandboxes <#sandbox>`__ has the rules that a provider keeps.
 
 **Limits and open gaps.**
 
@@ -1138,7 +1139,7 @@ example of the Meta-Harness recipe registers its adapter ``terminus`` this way
    [project.entry-points."reef.harness_adapters"]
    terminus = "reef_terminus:descriptor"
 
-`Write a harness adapter <harness-adapters.rst>`__ has the parts of a tree and the rules that an adapter keeps.
+`Write a harness adapter <../user-guide/connect-an-agent.rst#write-an-adapter>`__ has the parts of a tree and the rules that an adapter keeps.
 
 **Limits and open gaps.**
 
@@ -1259,7 +1260,7 @@ hosts must all reach the same ones.
      - Fake: `test_artifact_sources.py <../../tests/artifact/test_artifact_sources.py>`__ replaces the S3
        client for reads. The writer of exports has no test in the repository.
 
-`Choose where a deployment stores its data <../user-guide/storage.rst>`__ has the Hugging Face config, the backup
+`Choose where a deployment stores its data <../user-guide/production.rst#keep-the-state>`__ has the Hugging Face config, the backup
 and the upgrade.
 
 **Write your own.** Each store has one base class. Reef builds each class with its ``from_config``:
@@ -1414,12 +1415,12 @@ contract.
      - ``TrainingManager``
      - Control, at an interval, for each trainer of a scenario in ``auto`` mode. It decides what trains, in
        place of the ``job-samples`` rule.
-     - `Write a training backend <training-backends.rst>`__
+     - `Write a training backend <#training-backend>`__
    * - Trial observer
      - ``evaluation.trial-observer``
      - ``TrialObserver``
      - The evaluation service, after each trial and before it removes the trial directory
-     - `Sandboxes <sandboxes.rst>`__
+     - `Sandboxes <#sandbox>`__
    * - Task template builder
      - ``evaluation.task-template-builder``
      - ``TaskTemplateBuilder``
@@ -1440,7 +1441,7 @@ contract.
      - ``execution.<role>.backend``
      - ``Executor``
      - ``reef serve``, for the processes and the workers that it starts
-     - `Executors <executors.rst>`__
+     - `Executors <#sandbox>`__
 
 Reef ships no Kubernetes chart. Each service is one
 ``reef serve --service NAME`` process with ``/healthz``, so a process manager or an orchestrator of your choice

@@ -1,5 +1,5 @@
-Example: ReasoningBank (memory)
-===============================
+Evolve a harness: the ReasoningBank example (memory)
+===================================================
 
 `ReasoningBank <https://arxiv.org/abs/2509.25140>`__ gives an agent a memory that the agent builds from its own
 runs, without ground truth. After each run, a model judges whether the run succeeded. A model then writes short
@@ -8,7 +8,7 @@ reads the items that fit the task.
 
 On Reef, each memory item is one skill of the agent's harness tree.
 This page follows the ReasoningBank recipe from the method's ideas to the class and the function that runs each
-one. `Write a recipe <write-a-recipe.rst>`__ gives the contract of each class.
+one. `Write a recipe <../developer-guide/write-a-recipe.rst>`__ gives the contract of each class.
 
 .. figure:: ../assets/example-reasoning-bank-light.svg
    :alt: The ideas of ReasoningBank at the steps of the loop. The agent runs a task and calls the model through Reef. Inference stores each call. Samples: samples.py makes one sample of a finished run; no client reports. Control: one run is one job, the default job data. Training: algorithm.py labels the run with the judge and extracts memory items with the extractor, and memory.py writes one skill for each item. Evaluation: the default policy keeps the tree, and no task runs. Control commits the tree. The agent pulls the tree, and opens the skills that fit its task.
@@ -383,7 +383,7 @@ Start Reef from the repository root:
    reef serve -c recipes/reasoning_bank/examples/serve.yaml
 
 Connect a pi client in a second terminal. The command installs the served tree and makes the ``pi`` command run
-through Reef (`Use a published tree <../user-guide/evolve-your-harness.rst#use-a-published-tree>`__):
+through Reef (`Use a published tree <connect-an-agent.rst#a-coding-agent>`__):
 
 .. code:: bash
 
@@ -470,7 +470,7 @@ Limits
 Next steps
 ----------
 
-- `Example: SDFT <example-sdft.rst>`__: a recipe that trains weights.
-- `Example: GEPA <example-gepa.rst>`__: a recipe that rewrites the rules, skills and commands of a harness.
+- `Example: SDFT <evolve-your-model.rst>`__: a recipe that trains weights.
+- `Example: GEPA <evolve-your-harness.rst>`__: a recipe that rewrites the rules, skills and commands of a harness.
 - `The ReasoningBank recipe <../../recipes/reasoning_bank/README.md>`__: its configuration and its differences
   from the paper.

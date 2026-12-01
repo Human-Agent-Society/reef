@@ -28,9 +28,9 @@ CLIENT = EXAMPLES / "client.py"
 GUIDES = (
     REPO_ROOT / "docs" / "user-guide" / "use-reef.rst",
     REPO_ROOT / "docs" / "developer-guide" / "write-a-recipe.rst",
-    REPO_ROOT / "docs" / "developer-guide" / "example-sdft.rst",
-    REPO_ROOT / "docs" / "developer-guide" / "example-gepa.rst",
-    REPO_ROOT / "docs" / "developer-guide" / "example-reasoning-bank.rst",
+    REPO_ROOT / "docs" / "user-guide" / "evolve-your-model.rst",
+    REPO_ROOT / "docs" / "user-guide" / "evolve-your-harness.rst",
+    REPO_ROOT / "docs" / "user-guide" / "evolve-your-harness-memory.rst",
 )
 # The deployment files whose lines the YAML blocks of the guides show.
 DEPLOYMENT_FILES = (
@@ -72,12 +72,12 @@ def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
 
 @pytest.mark.unit
 def test_the_clients_call_only_what_the_pinned_reef_client_has() -> None:
-    """The example's two clients run with the reef-client that Reef pins: each method that they call exists."""
+    """The example's scripts run with the reef-client that Reef pins: each method that they call exists."""
     from reef_client import ReefClient
 
-    for client in (CLIENT, EXAMPLES / "agent.py"):
+    for client in (CLIENT, EXAMPLES / "agent.py", EXAMPLES / "versions.py"):
         called = set(re.findall(r"\bclient\.(\w+)\(", client.read_text(encoding="utf-8")))
-        assert called == {"post", "get", "inference_with_record", "report"}
+        assert {"post", "get"} <= called <= {"post", "get", "inference_with_record", "report"}
         assert all(callable(getattr(ReefClient, name)) for name in called)
 
 

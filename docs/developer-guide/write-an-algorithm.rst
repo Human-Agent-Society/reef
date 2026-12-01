@@ -219,7 +219,7 @@ SDFT's loss function (`recipes/sdft/slime/worker.py <../../recipes/sdft/slime/wo
        sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
 
-`Example: SDFT <example-sdft.rst>`__ goes through both files.
+`Example: SDFT <../user-guide/evolve-your-model.rst>`__ goes through both files.
 
 An algorithm with a second model
 --------------------------------

@@ -397,7 +397,7 @@ A recipe names the class, or one class for each backend:
    algorithm = (MyAlgorithm, MyTinkerLoss)
 
 An algorithm with a loss of its own on Slime has two more files, which the
-`SDFT example <example-sdft.rst>`__ writes in full: ``slime/algorithm.py`` for the class, and
+`SDFT example <../user-guide/evolve-your-model.rst>`__ writes in full: ``slime/algorithm.py`` for the class, and
 ``slime/worker.py`` for the loss on the GPU workers. `Write an algorithm <write-an-algorithm.rst>`__ is the reference of
 both base classes.
 
@@ -552,7 +552,7 @@ Check the file. The command prints each setting with its source, and starts no p
    reef serve -c serve.yaml --print-config
 
 Then follow `Use Reef <../user-guide/use-reef.rst>`__ from step 1 with your file.
-In a `split deployment <../user-guide/split-services.rst>`__, the control, samples, training and inference
+In a `split deployment <../user-guide/production.rst#split-the-services>`__, the control, samples, training and inference
 processes each import the recipe's package.
 
 What a recipe does not hold
@@ -571,10 +571,10 @@ A recipe holds the method. The deployment holds where and how the method runs:
        ``ActivationRule`` class (`the activation section <../reference/configuration-recipe.rst#the-activation-section>`__)
      - ``always``
    * - The training backend
-     - ``training.backend`` (`Training backends <training-backends.rst>`__)
+     - ``training.backend`` (`Training backends <production-interfaces.rst#training-backend>`__)
      - Slime
    * - The engine that serves the model
-     - ``inference`` (`Serving runtimes <serving-runtimes.rst>`__)
+     - ``inference`` (`Serving runtimes <production-interfaces.rst#serving-runtime>`__)
      - SGLang on this host's GPUs
    * - The stores
      - ``storage``
@@ -617,8 +617,58 @@ The training service runs both in one job: first the method, then the policy on 
      - ``PublicationPolicy``
      - The deployment's ``evolution.evaluation.policy``
 
-`Example: GEPA <example-gepa.rst>`__ and `Example: ReasoningBank <example-reasoning-bank.rst>`__ each write a
-harness recipe in full.
+The classes that a harness recipe writes:
+
+- **The method** (``algorithm``): a ``Method`` subclass with ``run(job)``. The training service calls it once for
+  each job, in a new workspace. It edits the tree in ``job.workspace``, and takes what runs from ``job.services``:
+  the models, the tree check, the evaluation and the coding agent. Set ``runs_agent = True`` to use the coding
+  agent. Contract: `contract.py <../../reef/train/harness_backend/contract.py>`__ and
+  `workspace.py <../../reef/train/harness_backend/workspace.py>`__. A method that is only prompts uses
+  ``AgentMethod`` and its `agent protocol <../../reef/train/harness_backend/agent/protocol.md>`__.
+- **The publication policy** (``evaluation``): a subclass of ``ComparePolicy``, ``FloorPolicy`` or
+  ``NoEvaluationPolicy``. ``setting_defaults`` gives the class's own defaults of the ``evolution.evaluation``
+  settings, and ``decide(candidate, evaluation)`` says whether the job keeps the tree. Contract:
+  `policy.py <../../reef/evaluation/harness/policy.py>`__. A deployment that sets another policy name gets the
+  built-in policy of that name.
+- **A task scorer**: ``TaskScorer.score(task, result)`` scores each evaluation run. A deployment selects it in
+  ``recipe.config.evolution.evaluation.scorer``. Contract:
+  `scoring.py <../../reef/evaluation/harness/scoring.py>`__.
+- **A task collector**: ``TaskCollector.collect(samples)`` chooses the trace prompts that become evaluation tasks,
+  when ``evolution.evaluation.collect_failures`` is true. A deployment selects it in
+  ``recipe.config.evolution.evaluation.collector``. Contract:
+  `tasks.py <../../reef/evaluation/harness/tasks.py>`__.
+
+Rules of a method:
+
+- Write only files that a part of the adapter takes; ``workspace.host()["parts"]`` lists them.
+- An unchanged or invalid tree skips the job. An exception fails it, and Reef keeps none of its changes.
+- ``workspace.step`` counts ended jobs, failed ones included, plus one. A retry keeps its step: ignore history at or
+  after it.
+- Wrap trace text in ``untrusted_text``, and keep credentials out of tree files.
+
+A method without a recipe class of its own runs with the base class: the deployment selects
+``reef.recipe.harness:HarnessEvolutionRecipe`` and names the method in ``recipe.config.evolution.method``.
+To test a method, call ``run`` on a ``Workspace.create`` workspace with a canned model, as
+`ACE's tests <../../tests/recipes/ace/test_ace.py>`__ do.
+
+`Evolve a harness <../user-guide/evolve-your-harness.rst>`__ (GEPA) and
+`its memory example <../user-guide/evolve-your-harness-memory.rst>`__ (ReasoningBank) each write a harness recipe in
+full.
+
+Less common parts of a recipe
+-----------------------------
+
+- **Components.** A recipe whose versions hold more than weights or a harness tree overrides
+  ``Recipe.build_components(scenario)``. It returns a ``ComponentSpec`` for each named part of a version: how Reef
+  checks it, whether it takes imports, what a client pulls, and whether inference loads it
+  (`components.py <../../reef/artifact/components.py>`__). Build the declaration from the recipe's configuration
+  alone.
+- **A task generator.** The built-in recipe ``reef.recipe.generated_tasks:GeneratedTaskRecipe`` trains on tasks
+  that a ``TaskGenerator`` makes. A deployment selects the generator in ``recipe.samples.generator``. The samples
+  service calls ``generate``, then ``validate`` for each task, and ``record_results`` after the rollouts
+  (`generator.py <../../reef/recipe/generated_tasks/generator.py>`__;
+  `Generated tasks <../reference/configuration-generated-tasks.rst>`__). `SPADE <../../recipes/beta/spade/README.md>`__
+  is an example.
 
 Package the recipe
 ------------------
@@ -650,8 +700,9 @@ Next steps
 ----------
 
 - Three worked examples, each from the method's ideas to the class and the function that runs each idea:
-  `SDFT <example-sdft.rst>`__ trains weights, `GEPA <example-gepa.rst>`__ evolves the rules and skills of a
-  harness, and `ReasoningBank <example-reasoning-bank.rst>`__ builds a memory.
+  `SDFT <../user-guide/evolve-your-model.rst>`__ trains weights, `GEPA <../user-guide/evolve-your-harness.rst>`__
+  evolves the rules and skills of a harness, and
+  `ReasoningBank <../user-guide/evolve-your-harness-memory.rst>`__ builds a memory.
 - `Production interfaces <production-interfaces.rst>`__: the contract of the training backend, the serving runtime,
   the sandbox, the stores and the harness adapter.
 - `Recipe configuration <../reference/configuration-recipe.rst>`__: the keys of the ``recipe`` section.

@@ -28,4 +28,4 @@ Docker needs a running daemon. E2B needs ``reef-infra[e2b]`` and ``E2B_API_KEY``
 Modal needs ``reef-infra[modal]``, ``MODAL_TOKEN_ID`` and ``MODAL_TOKEN_SECRET``.
 
 Reef starts the generator before HTTP. Select its executor with ``execution.generator``.
-To implement a generator, see `Task generators <../developer-guide/task-generators.rst>`__.
+To implement a generator, see `Task generators <../developer-guide/write-a-recipe.rst#less-common-parts-of-a-recipe>`__.
