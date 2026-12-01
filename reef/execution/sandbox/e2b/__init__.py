@@ -18,6 +18,7 @@ from reef.execution.sandbox.e2b.trial import (
     build_task_main_image,
     build_task_template,
     dockerfile_with_copy_modes,
+    task_template_alias,
 )
 
 CAPACITY_WAIT_SHARE = trial.CAPACITY_WAIT_SHARE
@@ -48,5 +49,6 @@ __all__ = [
     "build_task_template",
     "dockerfile_with_copy_modes",
     "ensure_template",
+    "task_template_alias",
     "template_alias",
 ]

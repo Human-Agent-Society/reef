@@ -20,6 +20,7 @@ requires Harbor 0.25, installed through ``reef-infra[e2b]``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -91,6 +92,13 @@ COPY_MODES_TEMPLATE_SUFFIX = "__copy-modes"
 #: The end of the template alias that ``aenv build`` builds, so that it never names a template of E2B's template API,
 #: which AgentENV builds without the task's files.
 AENV_TEMPLATE_SUFFIX = "__aenv"
+#: A character that a template alias on AgentENV must not hold. AgentENV answers every call of such an alias with
+#: HTTP 400 ("snapshot alias only supports ASCII letters, digits, hyphens, and underscores"). Harbor's template name
+#: replaces only ``/`` and ``.``, and a generated task that a training pool uses again is named
+#: ``<task name>@<use index>``, so an environment name can hold one.
+TEMPLATE_ALIAS_OTHER_CHARACTER = re.compile(r"[^A-Za-z0-9_-]")
+#: The hexadecimal digits of the digest that ``task_template_alias`` adds to an alias whose name it changed.
+TEMPLATE_ALIAS_DIGEST_LENGTH = 8
 #: The shell command that waits, for at most about 130 s, until a task image whose first process is systemd emptied
 #: ``/tmp`` at boot (``systemd-tmpfiles-setup.service``), or until the boot ended. A trial uploads its agent's files to
 #: ``/tmp`` after the start, and that boot step deletes them. An image whose first process is not systemd returns at
@@ -109,6 +117,20 @@ SYSTEMD_TMP_CLEANUP_WAIT = (
 SYSTEMD_TMP_CLEANUP_WAIT_SECONDS = 150
 #: The longest wait for the deletion of a sandbox whose start failed, in seconds.
 DELETE_WAIT_SECONDS = 30.0
+
+
+def task_template_alias(name: str) -> str:
+    """``name`` as a template alias that AgentENV accepts.
+
+    A ``name`` without ``TEMPLATE_ALIAS_OTHER_CHARACTER`` is the alias. Else each such character becomes a hyphen, and
+    the alias ends with a hyphen and the first ``TEMPLATE_ALIAS_DIGEST_LENGTH`` hexadecimal digits of the SHA-256
+    digest of ``name``. The digest keeps two names that differ only in those characters apart: ``a@1`` and ``a-1``
+    get two aliases.
+    """
+    if TEMPLATE_ALIAS_OTHER_CHARACTER.search(name) is None:
+        return name
+    digest = hashlib.sha256(name.encode()).hexdigest()[:TEMPLATE_ALIAS_DIGEST_LENGTH]
+    return f"{TEMPLATE_ALIAS_OTHER_CHARACTER.sub('-', name)}-{digest}"
 
 
 def dockerfile_with_copy_modes(dockerfile: str, context_dir: Path) -> str:
@@ -190,6 +212,7 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
     Values: those of ``E2BEnvironment``. Harbor makes one from a trial's environment config, so the sandbox's lifetime
     (``sandbox_timeout_secs``), its metadata, its startup environment and its network options are the parent's, and
     ``type()`` is ``e2b``. ``dockerfile_build`` is the value of ``REEF_E2B_DOCKERFILE_BUILD`` when it was made. The
+    template alias is the parent's template name in AgentENV's alias grammar (``task_template_alias``). The
     template is the parent's, with two differences for a task that builds its image from a Dockerfile:
 
     - With ``dockerfile_build`` ``aenv``, ``aenv build`` builds the template on the AgentENV deployment
@@ -237,6 +260,9 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
     emptied ``/tmp`` (``SYSTEMD_TMP_CLEANUP_WAIT``). ``build_task_template`` makes one that builds templates.
     """
 
+    #: The template alias, which Harbor's constructor makes from the environment name.
+    _template_name: str
+
     def __init__(
         self,
         *args: Any,
@@ -250,6 +276,8 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
         if (prepared_images is None) != (task_directory is None):
             raise ValueError("prepared_images and task_directory are given together")
         super().__init__(*args, **kwargs)
+        # Harbor's template name can hold a character that AgentENV's alias grammar refuses.
+        self._template_name = task_template_alias(self._template_name)
         self.builds_templates = builds_templates
         #: The ``time.monotonic()`` value when ``start`` began, or None before it.
         self.started_at: float | None = None
@@ -861,4 +889,5 @@ __all__ = [
     "build_task_template",
     "dockerfile_with_copy_modes",
     "task_environments",
+    "task_template_alias",
 ]
