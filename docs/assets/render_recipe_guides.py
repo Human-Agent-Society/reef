@@ -52,13 +52,13 @@ RECIPE_CARDS = [
     (0, 0, None, "Calls the model", ["through Reef"]),
     (0, 1, None, "Reports the run", ["the fields of the", "report type"]),
     (0, 6, None, "Calls again", ["gets the", "new version"]),
-    (1, 0, 1, "Nothing to write", ["Reef stores", "the call"]),
-    (2, 1, 2, "The report type", ["`ReportBase", "default: score only"]),
-    (3, 2, 3, "The samples", ["`make_sample", "default: 1 per report"]),
-    (2, 3, 4, "The job's data", ["`make_job_data", "default: in order"]),
-    (4, 4, 5, "The objective", ["`prepare", "default: sft"]),
-    (2, 5, 6, "Activation rule", ["`activates", "default: always"]),
-    (1, 6, 7, "The components", ["`build_components", "default: weights"]),
+    (1, 0, 1, "Stores the call", ["nothing to write"]),
+    (2, 1, 2, "report", ["`ReportBase", "what a report holds"]),
+    (3, 2, 3, "samples", ["`make_sample", "a report's sample"]),
+    (2, 3, 4, "jobs", ["`make_job_data", "the data of a job"]),
+    (4, 4, 5, "algorithm", ["`prepare_job", "and the loss"]),
+    (2, 5, 6, "Commits a version", ["nothing to write"]),
+    (1, 6, 7, "Serves it", ["nothing to write"]),
 ]
 # The arrows between the cards, as (from card index, to card index).
 LOOP_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 2)]
@@ -180,14 +180,14 @@ def recipe_by_service(theme: str, fonts) -> str:
         theme,
         fonts,
         RECIPE_CARDS,
-        "What a recipe defines at each step of the loop, from top to bottom. Inference stores the call: nothing to "
-        "write. Control checks the report with the report type, a ReportBase; the default checks only the score. "
-        "Samples calls make_sample; the default makes one sample for each report. Control calls make_job_data; "
-        "the default puts the samples in the job in order. Training calls prepare of the objective; the default "
-        "is sft. Control asks the activation rule, activates; the default is always. Inference serves the "
-        "components that build_components names; the default is the weights.",
-        "What a recipe defines, step by step",
-        "At each step the recipe names a class. Write the class, or keep the default.",
+        "The four classes that a recipe names, at their steps of the loop, from top to bottom. Inference stores "
+        "the call: nothing to write. Control checks each report with the class report, a ReportBase: what a "
+        "report holds. The samples service calls make_sample of the class samples: the sample of a report. "
+        "Control calls make_job_data of the class jobs: the data of a job. The training service calls "
+        "prepare_job of the class algorithm, and then its loss. Control commits a version, and inference serves "
+        "it: nothing to write.",
+        "The four classes of a recipe",
+        "A recipe names one class at each of the steps 2 to 5. Reef does the other steps.",
     )
 
 

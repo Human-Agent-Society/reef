@@ -141,7 +141,7 @@ def test_a_run_trains_only_when_its_check_passes(environment) -> None:
     replies = [step["message"] for step in samples[0].trajectory["steps"] if step["source"] == "agent"]
     assert replies == ["Let me add them.", "2"]
 
-    # Four samples make one job, which trains the built-in sft objective.
+    # Four samples make one job, which trains the built-in sft algorithm.
     job = pipeline.next_job()
     assert job is not None and len(job.data.samples) == 4
     assert job.parameters == {"objective": "sft"}
