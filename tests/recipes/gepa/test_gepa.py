@@ -1,8 +1,9 @@
-"""Guarantees of the recipes/gepa method, hermetic: GEPA's archive rules, its reflection prompt, and whole steps.
+"""Guarantees of the recipes/gepa method, hermetic: GEPA's archive rules, its reflection prompt, whole steps, and
+the recipe class.
 
 No reflection model is reached: a fake binding answers. A step runs through
-the phases the trainer runs (``backend_step``), decided by the ``compare``
-policy on the mean as a GEPA deployment decides it. Its tasks run a fake
+the phases the trainer runs (``backend_step``), decided by the recipe's
+policy, ``ValidationMeanPolicy``, as a GEPA deployment decides it. Its tasks run a fake
 pi binary through the real adapter path: the binary answers with the rules it
 was given, and a prompt that holds ``CRASH`` leaves a session that cannot be
 read, so that run has no score. The scorer prefers rules with the marker.
@@ -17,21 +18,44 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.harness_jobs import TreeArtifacts, build_harness_backend, harness_recipe, rebuilt_recipe
+from tests.support.harness_jobs import (
+    TreeArtifacts,
+    build_harness_backend,
+    configured_live,
+    evolution_config,
+    harness_component,
+    harness_recipe,
+    make_pi_binary,
+    rebuilt_recipe,
+)
 from tests.support.harness_service import backend_step
 from tests.support.trajectories import recorded_trajectory
 
-from recipes.gepa import GEPA, GEPASettings, ScoreFeedback, components, reflection
+from recipes.gepa import (
+    GEPA,
+    GEPARecipe,
+    GEPASettings,
+    MinibatchJobData,
+    ScoreFeedback,
+    ValidationMeanPolicy,
+    components,
+    reflection,
+)
+from recipes.gepa.algorithm import ARCHIVE_FILE, archive_for_job
 from recipes.gepa.archive import Archive, Candidate
-from recipes.gepa.method import ARCHIVE_FILE, archive_for_job
 from reef.core.evaluation import RolloutScore
 from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginConfigError
-from reef.evaluation.harness import ComparePolicy, DecisionRecord, FailureObservation, History, RunRecord
+from reef.core.reports import ScoredRolloutReport
+from reef.evaluation.harness import DecisionRecord, FailureObservation, History, RunRecord
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
+from reef.recipe import RecipeConfigError, load_recipe
+from reef.samples.context import PipelineContext
+from reef.samples.traces import TraceSamples
+from reef.testing.pipeline import OfflinePipeline
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.state import HarnessState
 from reef.train.types import JobData, TrainingCommit
@@ -101,8 +125,8 @@ def gepa_backend(
 
 
 def step(backend: HarnessBackend, number: int, state: dict[str, Any], *samples: TrajectorySample) -> TrainingCommit:
-    """Step ``number`` on ``samples``, decided by the compare policy on the mean."""
-    policy = ComparePolicy(backend, statistic="mean")
+    """Step ``number`` on ``samples``, decided by the recipe's policy: the mean validation score."""
+    policy = ValidationMeanPolicy(backend)
     return backend_step(backend, JobData(f"demo:{number}", samples), state, policy, commit_number=number - 1)
 
 
@@ -539,3 +563,92 @@ def test_a_pending_candidate_whose_step_reached_no_decision_is_dropped(tmp_path:
     # Step 3 left a candidate pending, and the history holds no decision on it: the backend skipped that step.
     archive = archive_of(step(backend, 4, committed(pending), sample("a1", 0.0)))
     assert (archive.pending, archive.served, archive.candidates[1].val_scores) == (None, 0, None)
+
+
+# -- the recipe class: one class for each service -----------------------------------
+
+
+def recipe_config(tmp_path: Path, *, method: dict[str, Any] | None = None, **evaluation: Any) -> dict[str, Any]:
+    """A deployment config of ``GEPARecipe`` that names no method class. ``method`` is the method's own config, and
+    ``evaluation`` sets keys of ``evolution.evaluation`` beside the tasks and the scorer."""
+    settings = evolution_config(
+        evaluation=evaluation, binary=str(make_pi_binary(tmp_path)), state_dir=str(tmp_path / "state")
+    )
+    settings["evolution"]["method"] = {"config": dict(method or {})}
+    return settings
+
+
+def test_the_recipe_class_names_one_class_for_each_service(tmp_path: Path) -> None:
+    declared = (GEPARecipe.report, GEPARecipe.samples, GEPARecipe.jobs, GEPARecipe.algorithm, GEPARecipe.evaluation)
+    assert declared == (ScoredRolloutReport, TraceSamples, MinibatchJobData, GEPA, ValidationMeanPolicy)
+    built = load_recipe(GEPARecipe, recipe_config(tmp_path), {})
+    assert isinstance(built, GEPARecipe) and built.name == "gepa"
+    # A deployment that sets no statistic keeps a candidate by its mean score, not by the section's default, wins.
+    assert (built.evaluation_settings.policy, built.evaluation_settings.statistic) == ("compare", "mean")
+    live = configured_live(built)
+    assert type(harness_component(live).method) is GEPA
+    backend = build_harness_backend(built, live)
+    try:
+        selection = harness_component(live).build_policy(backend)
+        assert type(selection) is ValidationMeanPolicy
+        assert (selection.statistic, selection.min_margin) == ("mean", 0.0)
+        with pytest.raises(ValueError, match="statistic must be mean, not wins"):
+            ValidationMeanPolicy(backend, statistic="wins")
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize(
+    ("evaluation", "message"),
+    [
+        ({"statistic": "wins"}, "evolution.evaluation.statistic must be mean, not wins"),
+        ({"policy": "floor"}, "evolution.evaluation.policy must be compare, not floor"),
+        ({"policy": "none", "scorer": None, "tasks": []}, "evolution.evaluation.policy must be compare, not none"),
+    ],
+    ids=["wins", "floor", "none"],
+)
+def test_the_recipe_refuses_an_evaluation_that_is_not_the_validation_pass(
+    tmp_path: Path, evaluation: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(RecipeConfigError, match=message):
+        load_recipe(GEPARecipe, recipe_config(tmp_path, **evaluation), {})
+
+
+def test_one_job_of_the_recipe_is_one_minibatch(tmp_path: Path) -> None:
+    """The deployment sets the minibatch size once, in the method's config, and the job stage takes it."""
+    built = load_recipe(GEPARecipe, recipe_config(tmp_path, method={"minibatch_size": 2}), {})
+    offline = OfflinePipeline(built)
+    stage = offline.pipeline.sample2job
+    assert (type(stage), stage.job_samples, stage.buffer_size) == (MinibatchJobData, 2, 2)
+    # Control starts a job when two reported runs wait, and the job holds exactly those two.
+    sizes = []
+    for number in range(3):
+        offline.report([offline.call([{"role": "user", "content": f"task {number}"}], "4")], score=1.0)
+        offline.pipeline.produce()
+        if offline.pipeline.ready(stage.job_samples):
+            data = offline.pipeline.build_job_data(stage.job_samples)
+            offline.pipeline.acknowledge(data.data_id)
+            sizes.append(len(data.samples))
+    assert sizes == [2] and len(offline.samples()) == 1
+    # Without a size in the method's config, a job holds the method's default minibatch.
+    assert load_recipe(GEPARecipe, recipe_config(tmp_path), {}).stages().sample2job.config == {"job_samples": 3}
+
+
+def test_a_job_size_that_is_not_the_minibatch_size_is_refused(tmp_path: Path) -> None:
+    def with_jobs(**jobs: int) -> dict[str, Any]:
+        config = recipe_config(tmp_path, method={"minibatch_size": 2})
+        return {**config, "pipeline": {"sample2job": {"config": jobs}}}
+
+    with pytest.raises(
+        RecipeConfigError, match=r"job-samples is 3 and evolution\.method\.config\.minibatch_size is 2"
+    ):
+        load_recipe(GEPARecipe, with_jobs(**{"job-samples": 3}), {})
+    # A deployment file that sets both to one size, as the files before the recipe class did, loads as before.
+    assert load_recipe(GEPARecipe, with_jobs(**{"job-samples": 2}), {}).stages().sample2job.config == {
+        "job_samples": 2
+    }
+    # A job never takes a run beyond its minibatch, and the stage has no job size of its own.
+    with pytest.raises(PluginConfigError, match="buffer_size 4 is not job_samples 2"):
+        OfflinePipeline(load_recipe(GEPARecipe, with_jobs(**{"buffer-size": 4}), {}))
+    with pytest.raises(PluginConfigError, match="MinibatchJobData needs job_samples"):
+        MinibatchJobData(PipelineContext("demo"), None, None)

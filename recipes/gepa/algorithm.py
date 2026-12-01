@@ -1,20 +1,20 @@
-"""GEPA's reflective search as a harness evolution method, one GEPA iteration per job.
+"""GEPA's reflective search as a harness evolution method: the training service's part of each GEPA iteration.
 
-``GEPA`` runs the part of an iteration that GEPA calls the reflective
-mutation. It samples a parent from the archive's Pareto front, takes the
-parent's minibatch, reflects on one component with the feedback that the
-minibatch produced, runs the child on the same minibatch, and accepts only a
-strict improvement. The accepted child is the job's candidate: the method
-writes it to ``harness/``.
+One GEPA iteration on Reef runs in two jobs and three places. Read them in this order:
 
-The rest of the iteration is GEPA's validation pass, and the job's
-evaluation runs it. The ``compare`` policy with ``statistic: mean`` scores
-the child on every evaluation task and keeps it only when its mean is
-strictly above the served tree's. The served tree's scores come from the
-history's score cache, so they are the scores it was validated with, as
-GEPA keeps them. The next job reads the validation and the decision from
-the history and folds them into the archive (``archive_for_job``) before it
-samples the next parent.
+1. ``GEPA.run``, in job N (this file): the reflective mutation. It samples a parent from the archive's Pareto
+   front, takes the parent's minibatch, reflects on one component with the feedback that the minibatch produced,
+   runs the child on the same minibatch, and accepts only a strict improvement. The accepted child is the job's
+   candidate: the method writes it to ``harness/``.
+2. ``ValidationMeanPolicy``, in job N after ``run`` returns (``evaluation.py``): GEPA's validation pass. The
+   harness training component runs the job's evaluation with it. It scores the child on every evaluation task
+   and keeps it only when its mean is strictly above the served tree's. The served tree's scores come from the
+   history's score cache, so they are the scores it was validated with, as GEPA keeps them. A job whose ``run``
+   left no child has no evaluation.
+3. ``archive_for_job``, at the start of ``GEPA.run`` in job N+1 (this file): the archive update. It reads the
+   validation scores and the decision of job N from the scenario's history and folds them into the archive, before
+   the next parent is sampled. So the archive that job N commits holds its child as a pending candidate without
+   validation scores, and the last child of a search gets them only when one more job runs.
 
 The parent's minibatch costs no runs when the parent is the served
 tree: the job's traces are that tree's own run, scores included. Any other
@@ -24,18 +24,19 @@ validation, every parent and child minibatch, and every accepted candidate's
 validation. So a budget means what it means upstream. With
 ``evolution.evaluation.repeats`` above 1, a validation pass costs one call
 per run, and a task's validation score is the mean of its repeats.
+
+GEPA's merge (the crossover of two candidates) is not implemented: every child comes from one parent by reflection.
 """
 
 from __future__ import annotations
 
 import json
-from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Self
 
 from reef.core.config import config_option
-from reef.core.plugins import ConfiguredPlugin, PluginSettings
+from reef.core.plugins import PluginSettings
 from reef.evaluation.harness import History
 from reef.harness.adapters import get_adapter
 from reef.harness.tree import HarnessTree
@@ -43,59 +44,11 @@ from reef.train.harness_backend import Method, MethodJob, Services, Trace, Works
 
 from .archive import Archive
 from .components import candidate_tree, texts_of
+from .feedback import Example, Feedback, ScoreFeedback, reflective_dataset
 from .reflection import extract_new_text, render_prompt
 
-#: GEPA's reflective dataset keys. The names are load bearing: the copied
-#: prompt tells the reflection model to read them.
-INPUTS_KEY = "Inputs"
-OUTPUTS_KEY = "Generated Outputs"
-FEEDBACK_KEY = "Feedback"
 #: The archive's file in the method's ``state/`` directory.
 ARCHIVE_FILE = "archive.json"
-
-
-class Feedback(ConfiguredPlugin, ABC):
-    """What the reflection model reads about one minibatch example.
-
-    Purpose: a deployment names a subclass in the ``feedback`` setting of
-    ``GEPA``; ``ScoreFeedback`` is the default. ``feedback`` returns the
-    sentence that the example's reflective record shows.
-    """
-
-    @abstractmethod
-    def feedback(self, task: str, output: str, score: float) -> str:
-        """The sentence about ``output``, the answer to ``task`` that scored ``score``."""
-
-
-class ScoreFeedback(Feedback):
-    """GEPA's default feedback: the score restated as text.
-
-    It is weak on purpose. A benchmark that can say why an answer was wrong
-    should say so through its own ``Feedback``, because that sentence is the
-    whole signal that reflection gets.
-    Purpose: ``GEPA`` uses it when its settings name no ``feedback``.
-    """
-
-    def feedback(self, task: str, output: str, score: float) -> str:
-        return f"This response scored {score:.3f}. A better response would score higher."
-
-
-@dataclass(frozen=True)
-class Example:
-    """One minibatch example as reflection sees it: input, output, grade.
-
-    Values: ``task`` is the prompt, ``output`` the final answer the parent's
-    run gave, and ``score`` its grade, 0.0 for a run that gave none.
-    ``error`` says why the run failed, empty when it did not; it replaces
-    the feedback, because the failure is the only feedback there is.
-    Purpose: ``GEPA.minibatch`` makes one per minibatch task, and
-    ``GEPA.records`` renders them into the reflective dataset.
-    """
-
-    task: str
-    output: str
-    score: float
-    error: str = ""
 
 
 @dataclass(frozen=True)
@@ -103,7 +56,8 @@ class GEPASettings(PluginSettings):
     """The configuration of ``GEPA``.
 
     Values: ``minibatch_size`` > 0 is the number of examples a parent and its
-    child are compared on. ``seed`` seeds the archive's random generator.
+    child are compared on; ``GEPARecipe`` also gives it to the job stage, so a job holds one minibatch.
+    ``seed`` seeds the archive's random generator.
     ``skip_perfect_score`` skips an iteration whose parent scored at least
     ``perfect_score`` on every example. ``max_metric_calls`` > 0 is the
     metric-call budget, ``None`` for none. ``components`` names the parts
@@ -154,7 +108,7 @@ class GEPA(Method):
 
     Values: ``settings`` is the configuration, and ``feedback`` writes the
     feedback sentence of each reflective record.
-    Purpose: a deployment names the class in ``evolution.method``, and the
+    Purpose: ``GEPARecipe.algorithm`` names the class, or a deployment names it in ``evolution.method``, and the
     backend calls ``run`` once per job. The search lives in the archive,
     ``state/archive.json``, which the backend commits with each job.
     """
@@ -174,52 +128,63 @@ class GEPA(Method):
         return cls(settings, feedback)
 
     def run(self, job: MethodJob) -> None:
-        workspace, services = job.workspace, job.services
+        """One GEPA iteration on the job's runs: the steps below, in GEPA's order.
+
+        An accepted child goes to ``harness/``, and the job's evaluation then runs GEPA's validation pass on it
+        (``ValidationMeanPolicy``). Every other ending leaves ``harness/`` as it is, so the backend skips the job.
+        Each ending commits the archive and says what the iteration did (``finish``).
+        """
+        workspace, services, settings = job.workspace, job.services, self.settings
+        tasks, head = workspace.tasks(), workspace.tree()
         path = workspace.state / ARCHIVE_FILE
-        tasks = workspace.tasks()
-        head = workspace.tree()
+
+        # Step 1, the archive update of the LAST iteration. The evaluation of the job that proposed the pending
+        # candidate was its validation pass: its scores join the archive, and with them the Pareto fronts.
         archive = archive_for_job(
             path.read_text(encoding="utf-8") if path.is_file() else None,
             workspace.history(),
             tasks,
-            texts_of(head, get_adapter(str(workspace.host()["adapter"])).layout, self.settings.components),
+            texts_of(head, get_adapter(str(workspace.host()["adapter"])).layout, settings.components),
             # The evaluation's runs per task and tree: 0 without a scorer, and GEPA's count needs at least 1.
             repeats=max(1, workspace.evaluation_repeats()),
-            rng_seed=self.settings.seed,
+            rng_seed=settings.seed,
         )
-        summary, record = self.iterate(archive, workspace, services, head, len(tasks))
-        path.write_text(json.dumps(archive.to_state(), indent=2) + "\n", encoding="utf-8")
-        workspace.write_output(summary, {**record, "metric_calls": archive.metric_calls})
 
-    def iterate(
-        self, archive: Archive, workspace: Workspace, services: Services, head: HarnessTree, valset_size: int
-    ) -> tuple[str, dict[str, Any]]:
-        """One GEPA iteration on ``archive``: the job's summary and the iteration's record.
-
-        An accepted child goes to ``harness/``. Every other ending leaves
-        ``harness/`` as it is, so the backend skips the job.
-        """
-        settings = self.settings
+        # Step 2, the budget. The search stops when the archive has spent its metric calls.
         if settings.max_metric_calls is not None and archive.metric_calls >= settings.max_metric_calls:
             reason = f"the budget of {settings.max_metric_calls} metric calls is spent"
-            return reason, {"stopped": reason}
+            return self.finish(workspace, archive, reason, {"stopped": reason})
+
+        # Step 3, the selection. Sample a parent from the Pareto front of the archive (``Archive.select_parent``).
         if settings.trainset_size is None:
-            parent = archive.take_parent(valset_size)
+            parent = archive.take_parent(len(tasks))
         else:
-            parent = int(archive.plan(settings.trainset_size, valset_size, settings.minibatch_size)["parent"])
+            parent = int(archive.plan(settings.trainset_size, len(tasks), settings.minibatch_size)["parent"])
+
+        # Step 4, the minibatch. Which runs make one step is control's concern: a job of ``GEPARecipe`` holds one
+        # minibatch (``MinibatchJobData``). A request's job, and a deployment that names the method without the
+        # recipe, can hold more runs, so the first ``minibatch_size`` of them are the minibatch.
         # A trace without a task (a request with no user prompt) is no example: there is nothing to run again.
         traces = [(task, trace) for trace in workspace.traces() if (task := trace.task)][: settings.minibatch_size]
         if not traces:
-            return skipped("the step's traces hold no task to run")
+            reason = "the step's traces hold no task to run"
+            return self.finish(workspace, archive, reason, {"skipped": reason})
         minibatch = self.minibatch(archive, parent, traces, services, head)
         if settings.skip_perfect_score and all(example.score >= settings.perfect_score for example in minibatch):
-            return skipped("the parent scored perfectly on the minibatch")
+            reason = "the parent scored perfectly on the minibatch"
+            return self.finish(workspace, archive, reason, {"skipped": reason})
+
+        # Step 5, the reflective mutation. One component of the parent, round robin (``Archive.next_component``),
+        # is rewritten by the reflection model from the minibatch's records (``reflection.py``).
         parent_texts = archive.candidates[parent].texts
         keys = sorted(parent_texts)
         if not keys:
-            return skipped("the served tree holds no evolvable file")
+            reason = "the served tree holds no evolvable file"
+            return self.finish(workspace, archive, reason, {"skipped": reason})
         component = archive.next_component(parent, keys)
-        prompt = render_prompt(parent_texts[component], self.records(minibatch))
+        # The feedback text of a record is computed from one run alone. That is the concern of the samples service;
+        # ``feedback.py`` says why the training service computes it.
+        prompt = render_prompt(parent_texts[component], reflective_dataset(minibatch, self.feedback))
         reflection = services.models.get(settings.reflection_model, services.models.served)
         reply = reflection.chat([{"role": "user", "content": prompt}])
         new_text = extract_new_text(reply)
@@ -236,14 +201,17 @@ class GEPA(Method):
         }
         if not new_text.strip():
             archive.log_proposal(record)
-            return f"the reflection on {component} wrote no new text", record
+            return self.finish(workspace, archive, f"the reflection on {component} wrote no new text", record)
         child_texts = {**parent_texts, component: new_text}
         child = candidate_tree(head, child_texts)
         validation = services.check(child)
         if not validation.passed:
             record["problems"] = list(validation.problems)
             archive.log_proposal(record)
-            return f"the child fails validation: {validation.message()}", record
+            return self.finish(workspace, archive, f"the child fails validation: {validation.message()}", record)
+
+        # Step 6, the acceptance on the minibatch. The child runs the parent's tasks, and only a strictly higher
+        # sum of scores accepts it.
         task_runs = services.evaluate(child, [example.task for example in minibatch])
         archive.charge(len(task_runs))
         child_scores = task_scores([task_run.score.value for task_run in task_runs], repeats=1)
@@ -253,19 +221,25 @@ class GEPA(Method):
             # The one ending GEPA counts as a spent iteration: a child that lost the minibatch comparison.
             archive.reject()
             archive.log_proposal(record)
-            return f"the child scored {child_total:g} on the minibatch and its parent {parent_total:g}", record
+            summary = f"the child scored {child_total:g} on the minibatch and its parent {parent_total:g}"
+            return self.finish(workspace, archive, summary, record)
         if child == head:
             # The child differs from its parent but not from the served tree: there is no candidate to evaluate.
             archive.log_proposal(record)
-            return "the child holds the texts of the served tree", record
+            return self.finish(workspace, archive, "the child holds the texts of the served tree", record)
+
+        # Step 7, the candidate. The child joins the archive as the pending candidate and becomes the job's tree.
+        # The validation pass is the evaluation's part (``ValidationMeanPolicy``), which runs after this method
+        # returns; step 1 of the next job reads its result.
         record["accepted"] = True
         record["candidate"] = archive.add(child_texts, parent, child_scores, workspace.step)
         archive.log_proposal(record)
         workspace.write_tree(child)
-        return (
+        summary = (
             f"rewrote {component} of candidate {parent}: the child scored {child_total:g} on the minibatch "
             f"and its parent {parent_total:g}, so candidate {record['candidate']} goes to validation"
-        ), record
+        )
+        return self.finish(workspace, archive, summary, record)
 
     def minibatch(
         self, archive: Archive, parent: int, traces: Sequence[tuple[str, Trace]], services: Services, head: HarnessTree
@@ -294,16 +268,11 @@ class GEPA(Method):
             for task, task_run in zip(tasks, task_runs, strict=True)
         ]
 
-    def records(self, minibatch: Sequence[Example]) -> list[dict[str, Any]]:
-        """GEPA's reflective dataset: one record per minibatch example."""
-        return [
-            {
-                INPUTS_KEY: example.task,
-                OUTPUTS_KEY: example.output,
-                FEEDBACK_KEY: example.error or self.feedback.feedback(example.task, example.output, example.score),
-            }
-            for example in minibatch
-        ]
+    def finish(self, workspace: Workspace, archive: Archive, summary: str, record: Mapping[str, Any]) -> None:
+        """End the iteration: write ``archive`` to ``state/``, which the backend commits with the job, and say what
+        the iteration did: ``summary``, and ``record`` with the archive's metric calls as the job's notes."""
+        (workspace.state / ARCHIVE_FILE).write_text(json.dumps(archive.to_state(), indent=2) + "\n", encoding="utf-8")
+        workspace.write_output(summary, {**record, "metric_calls": archive.metric_calls})
 
 
 def archive_for_job(
@@ -316,6 +285,8 @@ def archive_for_job(
     rng_seed: int = 0,
 ) -> Archive:
     """The archive as a job starts: the committed one, its pending candidate settled, its served candidate current.
+
+    This is the archive update of a GEPA iteration, which runs one job after the iteration's proposal.
 
     ``text`` is the committed ``archive.json``, ``None`` before the first
     job. The pending candidate's validation pass is the evaluation of the
@@ -363,16 +334,4 @@ def task_scores(values: Sequence[float | None], *, repeats: int) -> list[float]:
     return [sum(zeroed[start : start + repeats]) / repeats for start in range(0, len(zeroed), repeats)]
 
 
-def skipped(reason: str) -> tuple[str, dict[str, Any]]:
-    """An iteration that ends before reflection: ``reason`` is its summary, and its record says it skipped."""
-    return reason, {"skipped": reason}
-
-
-__all__ = [
-    "ARCHIVE_FILE",
-    "GEPA",
-    "Feedback",
-    "GEPASettings",
-    "ScoreFeedback",
-    "archive_for_job",
-]
+__all__ = ["ARCHIVE_FILE", "GEPA", "GEPASettings", "archive_for_job"]
