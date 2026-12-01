@@ -7,9 +7,8 @@ The recipe class names one class for each step of the loop, by the service that 
 this order to follow one report to one optimizer step:
 
 1. ``samples.py`` — the report's demonstration goes into the teacher's request.
-2. ``slime/objective.py`` — every job trains.
-3. ``slime/algorithm.py`` — the settings of the loss, and the row that a sample becomes.
-4. ``slime/worker.py`` — the self-teacher's pass before each step, and the KL loss of each step.
+2. ``slime/algorithm.py`` — every job trains; the settings of the loss, and the row that a sample becomes.
+3. ``slime/worker.py`` — the self-teacher's pass before each step, and the KL loss of each step.
 """
 
 from __future__ import annotations
@@ -20,7 +19,6 @@ from typing import ClassVar
 
 from recipes.sdft.samples import SDFTSamples
 from recipes.sdft.slime.algorithm import SdftAlgorithm
-from recipes.sdft.slime.objective import SdftObjective
 from reef.core.reports import TeacherContextReport
 from reef.recipe.base import WeightTrainingRecipe
 from reef.train.sample2job import DistillJobData
@@ -32,7 +30,7 @@ class SDFTRecipe(WeightTrainingRecipe):
 
     Values: the fields of ``WeightTrainingRecipe``; ``name`` is ``sdft``.
     Purpose: a deployment selects it as ``recipes.sdft.recipe:SDFTRecipe``. A client reports one model call with
-    a demonstration of the reply. Each report becomes one sample, and each job trains the ``sdft`` objective on
+    a demonstration of the reply. Each report becomes one sample, and each job trains the ``sdft`` algorithm on
     its samples with Slime. With a Slime ``--global-batch-size`` of 1 a report trains as soon as it arrives.
     A deployment sets the options of the samples under ``recipe.samples`` (``SDFTSettings``) and the options of
     the loss under ``recipe.objective`` (``SdftSettings``, the ``--sdft-*`` flags of Slime).
@@ -51,8 +49,6 @@ class SDFTRecipe(WeightTrainingRecipe):
     samples = SDFTSamples
     # control: the data of one job. DistillJobData holds the samples as they come.
     jobs = DistillJobData
-    # training, once for each job: SdftObjective trains every job and names the sdft algorithm.
-    objective = SdftObjective
-    # training, at each optimizer step: SdftAlgorithm sends each sample's teacher sequence to the GPU workers.
-    # Its worker module holds the self-teacher's pass before each step and the KL loss of each step.
+    # training: SdftAlgorithm trains every job. At each optimizer step it sends each sample's teacher sequence to
+    # the GPU workers. Its worker module holds the self-teacher's pass before the step and the KL loss of the step.
     algorithm = SdftAlgorithm

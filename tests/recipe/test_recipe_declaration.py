@@ -1,4 +1,4 @@
-"""A weight recipe declares one class for each step: ``report``, ``samples``, ``jobs``, ``objective``, ``algorithm``."""
+"""A weight recipe declares one class for each service: ``report``, ``samples``, ``jobs``, ``algorithm``."""
 
 from __future__ import annotations
 
@@ -15,11 +15,13 @@ from reef.core.reports import ReportBase
 from reef.recipe import WeightTrainingRecipe, load_recipe
 from reef.samples import NoSamples, ReportContext, ReportSamples, SkippedReport
 from reef.testing import OfflinePipeline
-from reef.train.objectives import RecipeObjectives, declared_objectives
+from reef.train.objectives import RecipeObjectives, declared_algorithms, declared_objectives
 from reef.train.pipeline import PipelineSpec
 from reef.train.sample2job import DistillJobData, NoJobData, Sample2Job, Sample2JobSettings
+from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
 from reef.train.slime_backend.objectives import SlimeObjective
+from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.slime_backend.signals import TrainingSignal as SlimeSignal
 from reef.train.tinker_backend.losses import TinkerLoss
 from reef.train.tinker_backend.objectives import TinkerObjective
@@ -70,11 +72,18 @@ class NewestFirst(Sample2Job):
 
 
 class MyAlgorithm(SlimeAlgorithm):
+    """An algorithm that trains a job only when it has two samples or more."""
+
     loss_family = "mine"
     loss_type = "custom_loss"
 
     def validate_specific_args(self, args: Any, source: str) -> None:
         return None
+
+    def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> SlimeSignal:
+        if len(data.samples) < 2:
+            return SlimeSignal("skip", {})
+        return super().prepare_job(data, state)
 
 
 class MySlimeObjective(SlimeObjective):
@@ -102,12 +111,20 @@ class MyTinkerObjective(TinkerObjective):
 
 @dataclass(frozen=True, kw_only=True)
 class DeclaredRecipe(WeightTrainingRecipe):
-    """A recipe in the standard form: one class for each step."""
+    """A recipe in the standard form: one class for each service."""
 
     name: str = "declared"
     report = ScoredReport
     samples = KeptRuns
     jobs = NewestFirst
+    algorithm = (MyAlgorithm, MyTinkerLoss)
+
+
+@dataclass(frozen=True, kw_only=True)
+class OlderRecipe(WeightTrainingRecipe):
+    """A recipe in the older form: a separate objective class prepares each job."""
+
+    name: str = "older"
     objective = (MySlimeObjective, MyTinkerObjective)
     algorithm = (MyAlgorithm, MyTinkerLoss)
 
@@ -123,9 +140,48 @@ def test_the_declared_classes_are_what_each_service_reads() -> None:
     assert recipe.report_type is ScoredReport
     # samples and control: the two stages.
     assert DeclaredRecipe.pipeline_spec() == PipelineSpec(record2sample=KeptRuns, sample2job=NewestFirst)
-    # training: each job's objective, and the classes of each backend by reference.
+    # training: each job names the algorithm, and each backend imports its class by reference.
     assert DeclaredRecipe.default_parameters() == {"trajectory": {"objective": "mine"}, "task": {"objective": "mine"}}
     assert DeclaredRecipe.objectives == {
+        "slime": RecipeObjectives({"mine": module_reference(MyAlgorithm)}, {"mine": module_reference(MyAlgorithm)}),
+        "tinker": RecipeObjectives({"mine": module_reference(MyTinkerLoss)}, {"mine": module_reference(MyTinkerLoss)}),
+    }
+
+
+@pytest.mark.unit
+def test_the_algorithm_class_prepares_each_job_and_checks_its_schedule() -> None:
+    recipe = load_recipe(DeclaredRecipe, {"pipeline": {"sample2job": {"config": {"job-samples": 1}}}}, {})
+    pipeline = OfflinePipeline(recipe)
+    receipt = pipeline.call([{"role": "user", "content": "a"}], "answer")
+    pipeline.report([receipt], score=1.0)
+    job = pipeline.next_job()
+    assert job is not None
+    # Slime: MyAlgorithm.prepare_job skips a job of one sample. Tinker: the default trains every job.
+    assert pipeline.prepare(job, "slime").action == "skip"
+    tinker_signal = pipeline.prepare(job, "tinker", {"steps": 4})
+    assert (tinker_signal.action, tinker_signal.next_algorithm_state) == ("train", {"steps": 5})
+
+    objective = slime_objectives.resolve_objective("mine", DeclaredRecipe.objectives["slime"])
+    assert (objective.name, objective.loss_family, objective.rollout_unit) == ("mine", "mine", "sample")
+    with pytest.raises(ValueError, match="does not support 2 epochs"):
+        objective.validate_scheduling(StepScheduling(epochs=2))
+
+
+@pytest.mark.unit
+def test_an_algorithm_with_a_name_of_its_own_is_selected_by_that_name() -> None:
+    class Renamed(MyAlgorithm):
+        name = "renamed"
+
+    name, provided = declared_algorithms(Renamed)
+    reference = f"{__name__}:{Renamed.__qualname__}"
+    assert name == "renamed"
+    assert provided == {"slime": RecipeObjectives({"renamed": reference}, {"mine": reference})}
+
+
+@pytest.mark.unit
+def test_a_recipe_in_the_older_form_keeps_its_objective_classes() -> None:
+    assert OlderRecipe.default_parameters()["trajectory"] == {"objective": "mine"}
+    assert OlderRecipe.objectives == {
         "slime": RecipeObjectives(
             {"mine": module_reference(MySlimeObjective)}, {"mine": module_reference(MyAlgorithm)}
         ),
@@ -133,6 +189,9 @@ def test_the_declared_classes_are_what_each_service_reads() -> None:
             {"mine": module_reference(MyTinkerObjective)}, {"mine": module_reference(MyTinkerLoss)}
         ),
     }
+    # The objective class prepares the job, not the algorithm's prepare_job.
+    objective = slime_objectives.resolve_objective("mine", OlderRecipe.objectives["slime"])
+    assert isinstance(objective, MySlimeObjective)
 
 
 @pytest.mark.unit
@@ -167,14 +226,17 @@ def test_a_stage_refuses_a_setting_that_its_settings_type_does_not_have() -> Non
 
 
 @pytest.mark.unit
-def test_a_recipe_without_declarations_makes_no_sample_and_names_no_objective() -> None:
+def test_a_recipe_without_declarations_makes_no_sample_and_names_no_algorithm() -> None:
     assert WeightTrainingRecipe.pipeline_spec() == PipelineSpec(record2sample=NoSamples, sample2job=NoJobData)
     assert WeightTrainingRecipe.default_parameters() == {}
     assert WeightTrainingRecipe.objectives == {}
 
 
 @pytest.mark.unit
-def test_a_name_selects_a_built_in_objective_and_its_algorithm() -> None:
+def test_a_name_selects_a_built_in_algorithm() -> None:
+    assert declared_algorithms("sft") == ("sft", {})
+    assert declared_objectives(None, "sft") == ("sft", {})
+    # The older form: a named objective, alone or with the name of its algorithm.
     assert declared_objectives("sft", None) == ("sft", {})
     assert declared_objectives("sft", "sft") == ("sft", {})
     # One objective class with the built-in algorithm that it names.
@@ -206,7 +268,10 @@ def test_a_hook_that_a_recipe_still_overrides_wins() -> None:
 @pytest.mark.parametrize(
     ("objective", "algorithm", "message"),
     [
-        (None, MyAlgorithm, "names its objective too"),
+        (None, "", "non-empty name"),
+        (None, MySlimeObjective, "a name or algorithm classes"),
+        (None, (MyAlgorithm, MyAlgorithm), "two for slime"),
+        (None, SlimeAlgorithm, "declares no name"),
         ("", None, "non-empty name"),
         ("sft", MyAlgorithm, "name the objective's class"),
         (MyAlgorithm, None, "a name or objective classes"),
@@ -223,8 +288,8 @@ def test_a_declaration_that_does_not_fit_is_refused(objective: Any, algorithm: A
 
 @pytest.mark.unit
 def test_a_recipe_class_with_a_wrong_declaration_is_refused_when_it_is_defined() -> None:
-    with pytest.raises(TypeError, match="names its objective too"):
+    with pytest.raises(TypeError, match="a name or algorithm classes"):
 
         @dataclass(frozen=True, kw_only=True)
         class Wrong(WeightTrainingRecipe):
-            algorithm = MyAlgorithm
+            algorithm = MySlimeObjective  # type: ignore[assignment]  # the refused value

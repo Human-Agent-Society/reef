@@ -223,21 +223,22 @@ class WeightTrainingRecipe(Recipe):
     """Control: the class that makes the data of one job from its samples. ``DistillJobData`` holds the samples as
     they come. The default makes no job data, and a recipe that trains names a class."""
 
-    objective: ClassVar[ObjectiveDeclaration] = None
-    """Training, once for each job: what a job trains. A built-in name such as ``sft``, one objective class, or one
-    class for each backend (``SlimeObjective``, ``TinkerObjective``). Its ``prepare`` decides whether the job
-    trains, and gives the advantages and the method's state. None gives a job no default objective."""
-
     algorithm: ClassVar[AlgorithmDeclaration] = None
-    """Training, at each optimizer step: the loss and what it needs. None for the built-in algorithm that the
-    objective names, that name, one algorithm class, or one class for each backend (``SlimeAlgorithm``,
-    ``TinkerLoss``)."""
+    """Training: the algorithm that trains each job. A built-in name such as ``sft``, one algorithm class, or one
+    class for each backend (``SlimeAlgorithm``, ``TinkerLoss``). Once for each job, its ``prepare_job`` decides
+    whether the job trains, and gives the advantages and the algorithm's state; at each optimizer step, the class
+    gives the loss and what the loss needs. None gives a job no default algorithm."""
+
+    objective: ClassVar[ObjectiveDeclaration] = None
+    """The older form of the training declaration: a separate class that prepares each job, beside
+    :attr:`algorithm`. A name, one objective class, or one class for each backend (``SlimeObjective``,
+    ``TinkerObjective``). A recipe in the standard form names only :attr:`algorithm`."""
 
     objectives: ClassVar[Mapping[str, RecipeObjectives]] = {}
-    """The objectives and algorithms that the recipe provides, by backend: ``slime`` for the Slime backend, and
-    ``tinker`` for the Tinker and Spindle backends. The service passes the selected backend's value to its training
-    component, which resolves a job's ``objective`` through it before its built-in objectives. The class derives it
-    from :attr:`objective` and :attr:`algorithm`; a class that still writes the table itself keeps its own."""
+    """The algorithms that the recipe provides, by backend: ``slime`` for the Slime backend, and ``tinker`` for the
+    Tinker and Spindle backends. The service passes the selected backend's value to its training component, which
+    resolves a job's ``objective`` parameter through it before its built-in names. The class derives it from
+    :attr:`algorithm` (and :attr:`objective`); a class that still writes the table itself keeps its own."""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -267,7 +268,8 @@ class WeightTrainingRecipe(Recipe):
     def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
         """The recipe's own parameters of a training job, by the kind of the job's samples.
 
-        The default names :attr:`objective` for every kind, and is empty without one. Each value belongs to the
+        The default names :attr:`algorithm` as the ``objective`` parameter of every kind, and is empty without
+        one. Each value belongs to the
         training component, and Reef passes it unread. A recipe whose kinds train other methods, or that gives
         other parameters, overrides it.
         """

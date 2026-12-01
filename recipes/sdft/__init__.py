@@ -5,8 +5,8 @@
   ``teacher_context``.
 - ``samples`` — the samples service: ``SDFTSamples`` makes the student's call the sample and adds the teacher's
   request, which is the student's request with the demonstration block.
-- ``slime`` — the training service and its GPU workers: ``SdftObjective`` (every job trains), ``SdftAlgorithm``
-  (the settings and the row of a sample), and the worker module with the self-teacher's pass and the KL loss.
+- ``slime`` — the training service and its GPU workers: ``SdftAlgorithm`` (every job trains; the settings and
+  the row of a sample), and the worker module with the self-teacher's pass and the KL loss.
   Only the workers import the worker module, which needs torch.
 """
 

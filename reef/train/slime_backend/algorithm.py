@@ -11,9 +11,16 @@ abstract method, and declare the class in the recipe's
         def validate_specific_args(self, args, source):
             ...
 
+An algorithm is the whole training of a job on Slime. Once for each job,
+``prepare_job`` gets the job's complete data and returns what the job trains;
+the default trains every job. Then each optimizer step goes through the
+pipeline stages below.
+
 Pipeline stages (each a method on the class; defaults are no-ops or shared
 implementations — override only what your algorithm needs):
 
+    0. **prepare job** — ``prepare_job``: whether a job trains, its advantages
+       and the algorithm's state, from the job's complete data.
     1. **configure**  — ``parse_specific_options`` / ``apply_driver_options`` /
        ``validate_specific_args``: CLI parsing and backend-arg validation.
     2. **shape row**   — ``shape_sample_row``: per-sample wire-row serialization.
@@ -95,10 +102,12 @@ from dataclasses import dataclass, field
 from numbers import Real
 from typing import Any, ClassVar, Literal
 
-from reef.core.job_data import TrajectorySample
+from reef.core.job_data import JobData, TrajectorySample, trajectories
 from reef.core.trajectories import source_record_id, trajectory_reward
 from reef.train.objectives import BackendAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
+from reef.train.slime_backend.schedule import RolloutUnit, StepScheduling, next_steps
+from reef.train.slime_backend.signals import TrainingSignal
 
 #: ``none`` is ``f(r) = 1``; ``truncated`` is ``min(r, upper)``; ``masked`` is
 #: ``r`` strictly inside ``(lower, upper)`` and 0 outside.
@@ -185,6 +194,12 @@ class SlimeAlgorithm(BackendAlgorithm, ABC):
         ``validate_specific_args`` — validate algorithm-specific backend args.
 
     Optional (sensible defaults provided):
+        ``name``                      — the value of a job's ``objective`` that selects the algorithm, when it
+                                        is not ``loss_family``.
+        ``prepare_job``               — what one job trains, from the job's complete data.
+        ``supports_multiple_epochs``  — whether a job may train its data more than once.
+        ``rollout_unit``              — the rows that one optimizer step keeps together.
+        ``validate_scheduling``       — refuse a job schedule that the loss cannot train.
         ``build_rollout_data``        — custom payload builder.
         ``shape_sample_row``          — custom wire-row shaper.
         ``parse_specific_options``    — parse family-specific CLI flags.
@@ -204,6 +219,12 @@ class SlimeAlgorithm(BackendAlgorithm, ABC):
     loss_type: str
 
     # --- optional class attributes (defaults shown) ---
+    #: Whether the loss stays valid when a job trains its data more than once. Old-policy log-probs are computed
+    #: once before the first pass, so later passes are off-policy: a clipped PPO-style ratio tolerates that, an
+    #: unclipped one does not.
+    supports_multiple_epochs: bool = False
+    #: The rows that one optimizer step keeps together: ``"sample"`` or ``"comparison_set"``.
+    rollout_unit: RolloutUnit = "sample"
     #: Whether the family trains on rows whose rollout log-probabilities come from Slime's own engines, as dataset
     #: jobs do; every other family trains rows without them, so it refuses ``--use-rollout-logprobs``.
     accepts_rollout_logprobs: bool = False
@@ -252,6 +273,31 @@ class SlimeAlgorithm(BackendAlgorithm, ABC):
     adapter layer owns the routing (it points Slime's CISPO callsite at the
     registered primitive); families only declare the lane.
     """
+
+    # --- stage 0: prepare job (once for each job, in the training component) ---
+
+    def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+        """What one job trains, from the job's complete data and the algorithm's state after the jobs before.
+
+        The result says whether the job trains, gives each sample's advantage when the loss reads one, and
+        proposes the next state; the component commits the state with the job's last checkpoint. The method
+        gets the complete data, so group-relative statistics do not depend on the data-parallel partitioning.
+        It mutates neither argument, and it runs without torch. Model-dependent terms belong to the worker hooks.
+        Default: every job trains, without advantages, and the state counts the jobs (``steps``).
+        """
+        steps = next_steps(state)
+        return TrainingSignal("train", {"steps": steps}, {"steps": steps, "samples": len(trajectories(data))})
+
+    def validate_scheduling(self, scheduling: StepScheduling) -> None:
+        """Raise ``ValueError`` for a job schedule whose passes this algorithm's loss cannot train correctly.
+
+        The default refuses ``epochs`` above 1 without ``supports_multiple_epochs``.
+        """
+        if scheduling.epochs > 1 and not self.supports_multiple_epochs:
+            raise ValueError(
+                f"objective {self.objective_name()!r} does not support {scheduling.epochs} epochs per job: "
+                "its loss is not clipped for off-policy passes"
+            )
 
     # --- stage 1: configure (must implement) ---
 

@@ -80,8 +80,8 @@ def test_a_class_reference_resolves_without_a_recipe_declaration():
 @pytest.mark.parametrize(
     ("reference", "message"),
     [
-        ("plain_preparation", "must name a class that inherits SlimeObjective"),
-        ("TrainingSignal", "must name a class that inherits SlimeObjective"),
+        ("plain_preparation", "must name a class that inherits SlimeAlgorithm or SlimeObjective"),
+        ("TrainingSignal", "must name a class that inherits SlimeAlgorithm or SlimeObjective"),
         ("MissingObjective", "cannot import Slime objective"),
         ("SlimeObjective", "names an abstract class"),
         ("NoFamilyObjective", "non-empty loss_family"),
@@ -98,7 +98,7 @@ def test_an_unknown_name_lists_the_names_of_the_recipe_and_the_built_ins():
         ValueError,
         match=(
             r"unknown Slime objective 'missing': the recipe provides test-example-objective; "
-            r"the built-in ones are sft, slime_dataset; or name a 'package\.module:Objective' class"
+            r"the built-in ones are sft, slime_dataset; or name a 'package\.module:Algorithm' class"
         ),
     ):
         resolve_objective("missing", EXAMPLE)
@@ -188,8 +188,8 @@ def test_group_advantages_are_computed_before_optimizer_partitioning():
 
 
 def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_class():
-    # The process imports the recipe class that the config names, and nothing that registers an objective. CORAL
-    # names TTTD's classes in its declaration, so no module of recipes.tttd loads before the resolution.
+    # The process imports the recipe class that the config names, and nothing that registers an objective. A recipe
+    # names its algorithm classes, so the recipe's import loads their modules. They load no torch, Ray or Slime.
     subprocess.run(
         [
             sys.executable,
@@ -198,10 +198,8 @@ def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_c
                 "import sys\n"
                 "from reef.recipe.registry import recipe_class_for\n"
                 "coral = recipe_class_for('recipes.beta.coral.recipe:CoralRecipe')\n"
-                "assert not {name for name in sys.modules if name.startswith('recipes.tttd')}\n"
                 "recipes = [coral] + [recipe_class_for(f'recipes.{name}.recipe:{cls}') for name, cls in (\n"
                 "    ('tttd', 'TTTDRecipe'), ('sao', 'SAORecipe'), ('openclawrl', 'OpenClawRLRecipe'))]\n"
-                "assert not {'recipes.tttd.slime', 'recipes.tttd.tinker', 'recipes.sao.slime'} & sys.modules.keys()\n"
                 "from reef.train.slime_backend.loss_families import loss_family_reference, resolve_loss_family\n"
                 "from reef.train.slime_backend.objectives import resolve_objective\n"
                 "from reef.train.slime_backend.schedule import StepScheduling\n"

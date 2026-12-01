@@ -20,7 +20,7 @@ class MinimalRecipe(WeightTrainingRecipe):
     Values: the fields of ``WeightTrainingRecipe``; ``name`` is ``minimal``.
     Purpose: a deployment selects it as ``recipes.minimal.recipe:MinimalRecipe``. A client reports every run with
     the score of its check (``RunReport``). Each run that scores at least ``min_score`` becomes one trajectory sample
-    (``PassedRuns``), and each job trains the built-in ``sft`` objective on its samples.
+    (``PassedRuns``), and each job trains the built-in ``sft`` algorithm on its samples.
     """
 
     name: str = "minimal"
@@ -31,7 +31,5 @@ class MinimalRecipe(WeightTrainingRecipe):
     samples = PassedRuns
     # control: the data of one job. DistillJobData is the default: a job holds its samples as they come.
     jobs = DistillJobData
-    # training, once for each job: the built-in sft objective trains every job.
-    objective = "sft"
-    # training, at each optimizer step: the built-in sft algorithm, cross-entropy on each reply of the model.
+    # training: the built-in sft algorithm. Every job trains, with cross-entropy on each reply of the model.
     algorithm = "sft"

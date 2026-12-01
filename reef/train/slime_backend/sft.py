@@ -20,6 +20,8 @@ class SftAlgorithm(SlimeAlgorithm):
     loss_family = "sft"
     loss_type = "sft_loss"
     advantages = "forbidden"
+    # The target is fixed and the loss reads no old-policy log probs. Thus each pass trains the same loss.
+    supports_multiple_epochs = True
     forbidden_advantages_message = (
         "sft ignores advantages: Slime's sft_loss trains each response token with the same weight. "
         "It would silently discard the advantages of the payload. For a reward-weighted objective, "
