@@ -1,23 +1,21 @@
-"""OpenClaw-RL (arXiv:2603.10165): one method, one package.
+"""OpenClaw-RL (arXiv:2603.10165): one method, one package, one file for each service.
 
-- ``recipe`` — the OpenClaw-RL recipe class, its default job parameters, and
-  its ``PipelineSpec``.
-- ``judging`` — the correlation and the judge: sessions correlated from
-  record tags or, as a fallback, matching traces; turns judged on a PRM worker.
-- ``stages`` — the record-to-sample stage ``OpenClawRLSamples``, which runs
-  the judging, and the sample-to-job stage: judged turns into samples and
-  batches, and the PRM record file.
-- ``sessions`` / ``turns`` / ``prm`` — the derivation machinery the
-  judging calls: how a session is recognized, what one turn's judgment
-  gets and answers, what one PRM call does.
-- ``slime`` — the Slime loss family, its torch objective, and the frozen
-  Megatron teacher. Imported by the Slime training component and workers only; this
-  package's public surface never loads it.
+- ``recipe`` — ``OpenClawRLRecipe``: the class of each step of the loop. The recipe takes no report type: the
+  feedback on a turn is the next state of its session.
+- ``samples`` — the samples service: ``OpenClawRLSamples`` finds the session of each turn, gives each turn with
+  its next state to the PRM judge, and makes one sample of each judged turn.
+- ``sessions`` / ``turns`` / ``prm`` — the parts that ``samples`` calls: how a session is recognized, what one
+  turn's judgment gets and answers, and what one call of the PRM judge does.
+- ``jobs`` — control: ``OpenClawRLJobData`` holds the judged turns of a job as they come, and writes the PRM
+  record file.
+- ``slime`` — the training service and its GPU workers: ``OpenclawrlAlgorithm`` (every job trains; the options
+  and the row of a sample), and the worker module with the frozen Megatron teacher and the loss.
+  Only the workers import the worker module, which needs torch.
 """
 
-from recipes.openclawrl.judging import OpenClawRLJudgingSettings
+from recipes.openclawrl.jobs import OpenClawRLJobData, OpenClawRLJobSettings
 from recipes.openclawrl.recipe import OpenClawRLRecipe
-from recipes.openclawrl.stages import OpenClawRLJobData, OpenClawRLJobSettings, OpenClawRLSamples
+from recipes.openclawrl.samples import OpenClawRLJudgingSettings, OpenClawRLSamples
 
 __all__ = [
     "OpenClawRLJobData",

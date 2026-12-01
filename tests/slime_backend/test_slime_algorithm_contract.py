@@ -207,7 +207,7 @@ def test_openclawrl_validation_refuses_a_diverged_old_actor() -> None:
 def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
     # The objective reads its knobs off args by name, so the parse -> stamp
     # path is what keeps a Megatron actor from silently running a default.
-    from recipes.openclawrl.slime import OpenclawrlSettings
+    from recipes.openclawrl.slime.algorithm import OpenclawrlSettings
 
     topk = resolve_loss_family("openclawrl", SLIME_OBJECTIVES)
     settings, remaining = topk.parse_driver_options(
@@ -260,7 +260,7 @@ def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
 @pytest.mark.parametrize("name", ["w_rl", "w_opd", "adv_diff_clip"])
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), True, "1.0", None])
 def test_openclawrl_rejects_non_finite_numeric_settings(name, value) -> None:
-    from recipes.openclawrl.slime import OpenclawrlSettings
+    from recipes.openclawrl.slime.algorithm import OpenclawrlSettings
 
     with pytest.raises(ValueError, match=name):
         OpenclawrlSettings(**{name: value})
@@ -280,7 +280,7 @@ def test_openclawrl_rejects_non_finite_numeric_settings(name, value) -> None:
     ],
 )
 def test_openclawrl_rejects_unknown_choices_and_a_bad_topk(name, value) -> None:
-    from recipes.openclawrl.slime import OpenclawrlSettings
+    from recipes.openclawrl.slime.algorithm import OpenclawrlSettings
 
     with pytest.raises(ValueError, match=name):
         OpenclawrlSettings(**{name: value})
@@ -299,7 +299,7 @@ def test_openclawrl_settings_validate_on_the_cli_path_too() -> None:
 
 @pytest.mark.unit
 def test_openclawrl_keeps_valid_configurations() -> None:
-    from recipes.openclawrl.slime import OpenclawrlSettings
+    from recipes.openclawrl.slime.algorithm import OpenclawrlSettings
 
     assert OpenclawrlSettings() == OpenclawrlSettings(
         w_rl=1.0,

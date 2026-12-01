@@ -1,13 +1,24 @@
-"""OpenClaw-RL's judging: every main turn is judged by its next state.
+"""Samples: what recorded traffic becomes in OpenClaw-RL, one judged turn as one sample.
 
-:class:`~recipes.openclawrl.stages.OpenClawRLSamples` is a
-:class:`~reef.samples.JudgedSamples` that runs :class:`OpenClawRLJudging`
-on a PRM worker. ``observe`` correlates main turns into sessions and hands each
-completed turn over for judgment; ``judge`` is upstream's combine dispatch. The
-deployment configures it in ``recipe.samples``
-(:class:`OpenClawRLJudgingSettings`).
+The agent sends no report. The method reads its whole signal from the model calls that Reef records. The samples
+service gives each record to ``OpenClawRLSamples`` in store order (``push``). The base class ``JudgedSamples``
+(``reef.samples.judging``) holds each record until its judgment is ready. The method is three steps, which this
+file holds in this order:
 
-No proxy and no judgment on the wire: the method derives every verdict
+1. ``OpenClawRLJudging.observe``, for each record: find the session of a main turn (``sessions.py``). The next
+   request of the session holds the turn's next state: the user's next message, or the result of a tool. When
+   that request arrives, the turn before it goes to the judge.
+2. ``OpenClawRLJudging.judge``, on the stage's PRM worker: the judge model reads the turn's reply and its next
+   state (``prm.py``). The judge is a process reward model (PRM) on its own SGLang server. Its votes give the
+   turn a score of +1, -1 or 0, and hindsight hints: what the next state shows would have improved the reply.
+3. ``OpenClawRLSamples.make_sample``: a judged turn becomes one trajectory sample. Its reward is the score. Its
+   teacher candidates are the turn's request with one accepted hint each. The frozen teacher reads them on the GPU
+   workers (``slime/teacher.py``).
+
+A turn trains when the judge scores it +1 or -1, or accepts a hint. Without ``prm_url`` the stage only finds
+sessions: nothing is judged, and nothing trains.
+
+No proxy and no judgment on the wire: the method derives every judgment
 from the traffic the agent already produces. Correlation prefers a
 harness-stamped ``x-reef-tag-session`` and falls back to trace matching,
 which holds only for agents that resend their transcript each turn.
@@ -17,9 +28,9 @@ from __future__ import annotations
 
 import asyncio
 import collections
-import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar, Self
 
 from recipes.openclawrl.prm import (
     PRMJudge,
@@ -28,34 +39,30 @@ from recipes.openclawrl.prm import (
     collect_hint_candidates,
     render_response_fallback,
 )
-from recipes.openclawrl.sessions import DEFAULT_MAX_SESSIONS, SessionIndex
-from recipes.openclawrl.turns import TurnJob, TurnJudgment, main_turn_message, turn_job, turn_request_messages
+from recipes.openclawrl.sessions import DEFAULT_MAX_SESSIONS, CorrelationWarnings, SessionIndex
+from recipes.openclawrl.turns import (
+    TurnJob,
+    TurnJudgment,
+    main_turn_message,
+    session_tag,
+    turn_job,
+    turn_request_messages,
+)
+from reef.core.chat_rendering import TeacherRequest, trajectory_tools
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
+from reef.core.trajectories import make_trajectory
+from reef.execution.jobs import BackgroundJobWorker
 from reef.samples import JudgedSamples, RecordJudging
-
-logger = logging.getLogger(__name__)
-
-# How often a run may repeat the "nothing is binding" warning, and how many
-# dead-on-arrival sessions it takes to raise it at all. A conversation whose
-# last turn never got a next state is ordinary; a run where those outnumber
-# the turns that did bind is a correlation failure.
-UNBOUND_WARN_INTERVAL_S = 300.0
-UNBOUND_WARN_FLOOR = 8
-
-
-def session_tag(payload: Any) -> str | None:
-    """The harness-declared conversation id (``x-reef-tag-session``), if any."""
-    metadata = payload.get("metadata") if isinstance(payload, dict) else None
-    tags = metadata.get("tags") if isinstance(metadata, dict) else None
-    value = tags.get("session") if isinstance(tags, dict) else None
-    return str(value).strip() or None if value is not None else None
+from reef.samples.context import PipelineContext
+from reef.train.types import TrajectorySample
 
 
 @dataclass(frozen=True)
 class OpenClawRLJudgingSettings(PluginSettings):
-    """The config of ``OpenClawRLSamples``: session correlation and the PRM judge.
+    """The settings of ``OpenClawRLSamples``, which a deployment sets under ``recipe.samples``: session correlation
+    and the PRM judge.
 
     An empty ``prm_url`` is correlate-only mode: sessions resolve, nothing is
     judged, and nothing trains.
@@ -119,7 +126,7 @@ def prm_clients(settings: OpenClawRLJudgingSettings) -> tuple[Any, Any]:
 
 
 class OpenClawRLJudging(RecordJudging):
-    """Turns judged by their next state; terminal exclusions mirror upstream.
+    """Steps 1 and 2 of the method: turns judged by their next state; terminal exclusions mirror upstream.
 
     Side calls, retried turns, session-final turns, and reports retire
     terminal instead of ever being judged. ``clients`` (PRM judge, renderer)
@@ -133,13 +140,16 @@ class OpenClawRLJudging(RecordJudging):
         # Correlation reports itself through the log, not the record file:
         # the failure worth catching is "nothing ever bound", and a run in
         # that state never produces the batch that would write a line.
-        self.warned_untagged = False
-        self.warned_evicted = False
-        self.last_unbound_warning = -UNBOUND_WARN_INTERVAL_S
-        # What the judge actually saw, since the record-to-sample stage last wrote the PRM record file.
+        self.correlation_warnings = CorrelationWarnings()
+        # What the judge actually saw, since the sample-to-job stage last wrote the PRM record file.
         self.judged: collections.Counter[str] = collections.Counter()
 
     def observe(self, item: AgentRecord, now: float, stage: JudgedSamples) -> None:
+        """Step 1, for each record: the session of a main turn, and the turn that just got its next state.
+
+        Runs on the thread that reads the records and must not block. ``stage`` gives the verbs: ``retire`` a
+        record that never trains, ``dispatch`` a turn to the judging worker, ``track`` a turn that waits.
+        """
         # 1. The stage has caught up: expiry ran before this read, so an
         #    expired session can never capture this request as its successor.
         # 2. Reports never train here; owning them keeps the store
@@ -177,7 +187,9 @@ class OpenClawRLJudging(RecordJudging):
         stage.track(item)
 
     async def judge(self, job: TurnJob) -> TurnJudgment:
-        """Upstream combine dispatch: evaluative and directive judges per turn.
+        """Step 2, on the judging worker: the PRM's score and hints for one turn with its next state.
+
+        Upstream combine dispatch: evaluative and directive judges per turn.
 
         ┌────────────────┬──────────────┬──────────────────────────────────┐
         │ hint accepted? │ eval = ±1?   │ judgment                         │
@@ -251,47 +263,73 @@ class OpenClawRLJudging(RecordJudging):
         those records would stay protected from compaction forever.
         """
         retired = self.index.expire(now)
-        self.warn_on_correlation(now)
+        self.correlation_warnings.warn(self.index.stats, now)
         return retired
 
-    def warn_on_correlation(self, now: float) -> None:
-        """Say out loud when correlation is producing nothing.
 
-        A turn that never binds is never judged and never trains, and it does
-        so without an error: the only symptom is a training set that stays
-        empty, which is invisible without reading this file. WARNING because
-        reef configures no logging and anything below it is discarded; rate
-        limited because this is reached once per record.
-        """
-        stats = self.index.stats
-        if stats.untagged and not self.warned_untagged:
-            self.warned_untagged = True
-            logger.warning(
-                "openclawrl: correlating by trace matching — this traffic carries no "
-                "x-reef-tag-session tag. Trace matching binds only agents that resend their "
-                "whole transcript on every request; an agent that keeps or rewrites its "
-                "history locally yields no trainable turns. Stamp x-reef-tag-session, stable "
-                "and unique per conversation, to correlate reliably."
+class OpenClawRLSamples(JudgedSamples):
+    """Step 3 of the method, and the stage that runs all three: one judged turn becomes one sample.
+
+    The sample is the turn's call as an ATIF trajectory, whose reply trains, with its teacher candidates in
+    ``extra.reef.teacher_candidates`` (``reef.core.chat_rendering.teacher_candidates``). Every trained sample carries
+    at least one teacher candidate; a declined or candidate-less judgment retires the turn. The training component
+    renders the sample and its candidates, and the actor computes the student's top-K.
+
+    Values: ``settings`` is the stage's ``OpenClawRLJudgingSettings``. ``openclawrl_judging`` is the judging of
+    steps 1 and 2. ``worker`` runs its ``judge`` in the background, ``prm_concurrency`` turns at a time, or is
+    None: then nothing is judged.
+    Purpose: ``OpenClawRLRecipe.samples`` names it. The stage has a constructor of its own because it holds live
+    objects: the PRM's clients and the judging worker. Without a ``worker``, the stage starts one when the settings
+    name a PRM judge. ``worker`` and ``clients`` (PRM judge, renderer) replace the configured ones in tests.
+    """
+
+    settings_type: ClassVar[type[OpenClawRLJudgingSettings]] = OpenClawRLJudgingSettings
+
+    def __init__(
+        self,
+        settings: OpenClawRLJudgingSettings,
+        *,
+        worker: BackgroundJobWorker | None = None,
+        clients: tuple[Any, Any] | None = None,
+    ) -> None:
+        self.settings = settings
+        #: The judging that the job data reads for the PRM record file.
+        self.openclawrl_judging = OpenClawRLJudging(settings, clients)
+        if worker is None and self.openclawrl_judging.prm is not None:
+            worker = BackgroundJobWorker(
+                self.openclawrl_judging, thread_name="openclawrl-judging", concurrency=settings.prm_concurrency
             )
-        if stats.evicted and not self.warned_evicted:
-            self.warned_evicted = True
-            logger.warning(
-                "openclawrl: the session table hit max_open_sessions and is evicting the least "
-                "recently active sessions (%d so far); their pending turns retire untrained. "
-                "Unmatched requests each open a session, so this usually means correlation is "
-                "failing rather than that the traffic has that many live conversations.",
-                stats.evicted,
-            )
-        if (
-            stats.dropped_unbound >= UNBOUND_WARN_FLOOR
-            and stats.dropped_unbound > stats.bound
-            and now - self.last_unbound_warning >= UNBOUND_WARN_INTERVAL_S
-        ):
-            self.last_unbound_warning = now
-            logger.warning(
-                "openclawrl: %d session(s) expired without ever binding a turn, against %d bound "
-                "turn(s). Unbound turns are never judged and never train — check that every "
-                "inference in a conversation carries the same x-reef-tag-session value.",
-                stats.dropped_unbound,
-                stats.bound,
-            )
+        super().__init__(self.openclawrl_judging, worker)
+
+    @classmethod
+    def from_config(
+        cls,
+        config: Mapping[str, Any],
+        *,
+        context: PipelineContext,
+        environ: Mapping[str, str],
+    ) -> Self:
+        return cls(cls.settings_type.parse(config, plugin_class=cls))
+
+    def make_sample(self, record: AgentRecord, judgment: TurnJudgment) -> TrajectorySample | None:
+        """Step 3: the sample of one judged turn, or None for a turn that does not train."""
+        # 1. A declined judgment never trains. (Narrow on the score itself.)
+        if judgment.score is None:
+            return None
+        # 2. Every trained sample carries at least one teacher candidate — upstream constructs one per sample by
+        #    design (RL-only turns get the anchor), so a candidate-less judgment means candidate construction failed
+        #    and the turn retires instead of training a shape the reference never produces.
+        if not judgment.teacher_cands:
+            return None
+        # 3. The turn's call, whose reply trains; the training component renders it and each candidate, and the
+        #    actor computes the student's top-K from the weights the step starts from.
+        sample = make_trajectory((record,), judgment.score)
+        tools = trajectory_tools(sample.trajectory)
+        candidates = [
+            {"hint": str(candidate.get("hint", "")), **TeacherRequest(candidate.get("messages"), tools).as_json()}
+            for candidate in judgment.teacher_cands
+        ]
+        return sample.with_metadata(teacher_candidates=candidates)
+
+
+__all__ = ["OpenClawRLJudging", "OpenClawRLJudgingSettings", "OpenClawRLSamples", "prm_clients"]

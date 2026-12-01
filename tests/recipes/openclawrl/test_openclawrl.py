@@ -13,10 +13,10 @@ from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import policy_trajectory
 
 from recipes.openclawrl import OpenClawRLJobData, OpenClawRLRecipe
-from recipes.openclawrl.judging import OpenClawRLJudgingSettings
+from recipes.openclawrl.jobs import OpenClawRLJobSettings
 from recipes.openclawrl.prm import PRMJudge
+from recipes.openclawrl.samples import OpenClawRLJudgingSettings, OpenClawRLSamples
 from recipes.openclawrl.sessions import SessionIndex
-from recipes.openclawrl.stages import OpenClawRLJobSettings, OpenClawRLSamples
 from recipes.openclawrl.turns import TurnJudgment
 from reef.api.training import training_recipe_config
 from reef.control.scenario.live_objects import scenario_components
