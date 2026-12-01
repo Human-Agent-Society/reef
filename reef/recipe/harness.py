@@ -230,7 +230,8 @@ class HarnessEvolutionRecipe(Recipe):
     method's own settings in ``evolution.method.config``."""
 
     evaluation: ClassVar[type[PublicationPolicy] | None] = None
-    """Evaluation: the publication policy that decides whether the tree of a step is kept. ``ComparePolicy``,
+    """Evaluation, a step of each job in the training service, after the method: the publication policy that
+    decides whether the tree of the step is kept. ``ComparePolicy``,
     ``FloorPolicy``, ``NoEvaluationPolicy``, or a subclass of one. None leaves the policy to the deployment's
     ``evolution.evaluation.policy``. The class's ``policy_name`` and ``setting_defaults`` are the defaults of
     the ``evolution.evaluation`` section. A deployment that sets ``evolution.evaluation.policy`` to another name

@@ -828,7 +828,7 @@ def review_answer(
     reason; or ``None`` and the reason the job has no review, which the job records so the page says the one
     check of whether the files deliver the request did not run. New commands are judged by ``adapter``'s own
     command surface."""
-    # A check of the candidate, which is near the evaluation service's concern, and it stays in the method: its
+    # A check of the candidate, which is near the publication policy's concern, and it stays in the method: its
     # points go into the prompt of the next answer, and it selects one answer among the job's own. A publication
     # policy gets the scores of evaluation runs alone: no model, no request text and no second answer.
     written: dict[str, Any] = {"files": patch.to_json()}

@@ -12,7 +12,7 @@ harness, or learn one skill from the job's traces.
    design with its How to use paragraph, and the review.
 
 The other services give the job its input and decide on its result. The samples service makes each trace from
-one report, control puts the request and the traces into the job, and the evaluation service decides whether
+one report, control puts the request and the traces into the job, and the publication policy decides whether
 the tree is kept (``recipes.beta.reefine.recipe.ReefineRecipe`` names the classes).
 """
 

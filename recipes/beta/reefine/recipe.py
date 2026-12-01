@@ -93,7 +93,7 @@ class ReefineRecipe(HarnessEvolutionRecipe):
 
     #: The defaults that no class attribute names; the deployment's keys win. The seed is the starter skill
     #: beside this module. The agent runs unless ``evolution.agent`` is null. The scorer is a class of the
-    #: evaluation service that a recipe has no attribute for: ``AnswerScorer`` scores the health task.
+    #: evaluation step that a recipe has no attribute for: ``AnswerScorer`` scores the health task.
     section_defaults: ClassVar[Mapping[str, Any]] = {
         "evolution": {
             "seed": str(SEED_DIRECTORY),

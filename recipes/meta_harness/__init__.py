@@ -7,7 +7,7 @@
 - ``population`` — the candidates of the scenario's history that a proposal may branch from.
 - ``excerpts`` — what a prompt shows of the candidates' evaluation runs.
 - ``proposal`` — the fields of the proposer's reply, and the files that a proposal must keep.
-- ``evaluation`` — the evaluation service: ``KeepHigherMean`` keeps a tree whose mean score is above the head's.
+- ``evaluation`` — the evaluation step of a job: ``KeepHigherMean`` keeps a tree whose mean score is above the head's.
 """
 
 from recipes.meta_harness.algorithm import MetaHarness, MetaHarnessSettings

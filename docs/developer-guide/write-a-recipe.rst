@@ -587,6 +587,7 @@ A recipe that evolves a harness
 
 A harness recipe has the same form. It subclasses ``HarnessEvolutionRecipe``, whose ``algorithm`` is a ``Method``
 class, and it names one more class, ``evaluation``: the policy that decides whether the tree of a step is kept.
+The training service runs both in one job: first the method, then the policy on the method's tree.
 
 .. list-table::
    :header-rows: 1
@@ -612,7 +613,7 @@ class, and it names one more class, ``evaluation``: the policy that decides whet
      - ``Method``
      - None: the recipe names it
    * - ``evaluation``
-     - evaluation
+     - training, after the method
      - ``PublicationPolicy``
      - The deployment's ``evolution.evaluation.policy``
 

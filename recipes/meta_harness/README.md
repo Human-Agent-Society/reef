@@ -88,7 +88,7 @@ meta_harness/
   population.py        the candidates of the history that a proposal may branch from
   excerpts.py          what a prompt shows of the candidates' evaluation runs
   proposal.py          the fields of the proposer's reply, and the files that a proposal must keep
-  evaluation.py        evaluation service: KeepHigherMean keeps a tree whose mean score is above the head's
+  evaluation.py        the evaluation step of a job: KeepHigherMean keeps a tree whose mean score is above the head's
   system_prompt.md     the proposer's system prompt
   proposal_prompt.md   the instructions in front of the search state
   agent/               the same search with a coding agent as the proposer (AgentMethod prompts)
