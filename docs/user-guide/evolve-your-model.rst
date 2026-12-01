@@ -55,7 +55,7 @@ The recipe class names them (`recipe.py <../../recipes/sdft/recipe.py>`__):
    # teacher's request: the student's request with the demonstration block.
    samples = SDFTSamples
    # training: SdftAlgorithm trains every job. At each optimizer step it sends each sample's teacher sequence to
-   # the GPU workers. Its worker module holds the self-teacher's pass before the step and the KL loss of the step.
+   # the GPU workers. It names their two functions: the self-teacher's pass before the step, and the KL loss.
    algorithm = SdftAlgorithm
    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
    evaluation = AlwaysActivate
@@ -148,23 +148,27 @@ loss is in `slime/worker.py <../../recipes/sdft/slime/worker.py>`__.
 
 SDFT trains on Slime, so the class is a ``SlimeAlgorithm``. It has two parts.
 
-**The class** gives the name of the algorithm and names the module that holds the loss:
+**The class** gives the name of the algorithm and names the two functions of the loss:
 
 .. code:: python
 
    name = "sdft"
-   # The teacher is the policy at the start of the step; a second pass over
-   # the data would distil a teacher the first pass already moved away from.
-   supports_multiple_epochs = False
    settings_type = SdftSettings
-   worker_module = "recipes.sdft.slime.worker"
+   # GPU workers, before each optimizer step: the self-teacher scores the student's reply of every sample.
+   before_step = "recipes.sdft.slime.worker:sdft_actor_pre_train"
+   # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
+   loss = "recipes.sdft.slime.worker:sdft_loss"
 
 The class writes no ``prepare_job``. The default trains every job without advantages: the signal of a sample is
 its teacher's distribution, which the loss computes. ``settings_type`` holds the options of the loss, such as
 ``divergence``, which a deployment sets under ``recipe.algorithm``.
 
-**The loss** is two functions in ``slime/worker.py``, which run on the GPU workers. Before each optimizer step,
-the self-teacher scores the student's reply of every sample:
+``before_step`` and ``loss`` each name a function as ``package.module:function``. The training service reads the
+two names and never imports the module, which imports torch. Each GPU worker imports the two functions when it
+starts.
+
+**The loss** is those two functions in ``slime/worker.py``, which run on the GPU workers. ``before_step`` names
+``sdft_actor_pre_train``. Before each optimizer step, the self-teacher scores the student's reply of every sample:
 
 .. code:: python
 
@@ -177,7 +181,8 @@ the self-teacher scores the student's reply of every sample:
    with timer("distill_teacher"):
        compute_teacher_rows(actor, rollout_data, self_teacher, settings)
 
-At each optimizer step, the loss is the divergence between the two distributions at each token of the reply:
+``loss`` names ``sdft_loss``. At each optimizer step, the loss is the divergence between the two distributions at
+each token of the reply:
 
 .. code:: python
 

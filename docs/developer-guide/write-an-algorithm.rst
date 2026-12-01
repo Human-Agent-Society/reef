@@ -28,8 +28,8 @@ What the training service calls
    # Slime: for each optimizer step of the job
    rows = [algorithm.shape_sample_row(sample) for sample in step]       # in the training service
    batch = algorithm.build_rollout_data(payload, rows)                  # in the training service
-   actor_pre_train(actor, batch)                                        # on the GPU workers, a worker hook
-   loss, metrics = loss_hook(args, micro_batch, logits, ...)            # on the GPU workers, a worker hook
+   before_step(actor, batch)                                            # on the GPU workers: algorithm.before_step
+   loss, metrics = loss(args, micro_batch, logits, ...)                 # on the GPU workers: algorithm.loss
 
 The base class: ``Algorithm``
 -----------------------------
@@ -139,7 +139,7 @@ On Slime: ``SlimeAlgorithm``
 ----------------------------
 
 On Slime the loss runs in the GPU workers of Megatron, in another process than the training service. So a Slime
-algorithm has two files:
+algorithm has two files, and the class names each function of the second one:
 
 .. code:: text
 
@@ -162,9 +162,10 @@ algorithm has two files:
    * - ``validate_specific_args(args, source)``
      - Yes
      - Checks the backend's arguments for this algorithm, and raises for a deployment that the loss cannot train.
-   * - ``worker_module``
-     - For a loss of your own
-     - The dotted path of the module with the worker functions, such as ``recipes.sdft.slime.worker``.
+   * - ``loss``, ``token_loss``, ``token_advantages``, ``before_step``, ``at_worker_start``
+     - ``loss`` for a loss of your own
+     - The worker functions. Each attribute names one function as a reference ``package.module:function``, such
+       as ``recipes.sdft.slime.worker:sdft_loss``.
    * - ``parse_specific_options``, ``apply_driver_options``
      - No
      - Parse the algorithm's own flags, ``--<name>-<option>``, which a deployment sets under ``recipe.algorithm``.
@@ -186,35 +187,50 @@ SDFT's class sets only the names, because its base class ``DistillAlgorithm`` ho
 .. code:: python
 
    name = "sdft"
-   # The teacher is the policy at the start of the step; a second pass over
-   # the data would distil a teacher the first pass already moved away from.
-   supports_multiple_epochs = False
    settings_type = SdftSettings
-   worker_module = "recipes.sdft.slime.worker"
+   # GPU workers, before each optimizer step: the self-teacher scores the student's reply of every sample.
+   before_step = "recipes.sdft.slime.worker:sdft_actor_pre_train"
+   # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
+   loss = "recipes.sdft.slime.worker:sdft_loss"
 
-**The worker functions.** A decorator names the point of the step at which the worker calls a function:
+**The worker functions.** Each attribute names the function that the workers call at one point of the training.
+The training service sends a job to the workers in one call for each checkpoint that the job saves. So a job that
+saves only its last checkpoint is one call, and a call holds one or more optimizer steps.
 
 .. list-table::
    :header-rows: 1
 
-   * - Decorator argument
+   * - Attribute
      - The worker calls the function
-   * - ``custom_loss_function_path``
+     - Signature
+   * - ``loss``
      - For each micro-batch, for the loss. The algorithm's ``loss_type`` is ``custom_loss``.
-   * - ``custom_pg_loss_function_path``
-     - For each micro-batch, for the per-token term of Slime's ``policy_loss``.
-   * - ``custom_advantage_function_path``
-     - Before the loss, for advantages that need the model, such as a critic's values.
-   * - ``reef_actor_pre_train_hook_path``
-     - Once before each optimizer step, with the samples of the step.
-   * - ``reef_actor_init_hook_path``
+     - ``loss(args, batch, logits, sum_of_sample_mean)`` returns the loss and its metrics.
+   * - ``token_loss``
+     - For each micro-batch, for the per-token term of Slime's ``policy_loss``. The class sets
+       ``uses_pg_loss_primitive``.
+     - ``token_loss(args, ppo_kl, log_probs, advantages)`` returns the loss of each token and the clipped
+       fraction.
+   * - ``token_advantages``
+     - Once in each call, before the first optimizer step, for advantages that need the model, such as a critic's
+       values. The class sets ``allows_slime_advantage_computation``.
+     - ``token_advantages(args, rollout_data)`` sets ``advantages`` and ``returns`` in ``rollout_data``.
+   * - ``before_step``
+     - Once at the start of each call, with the samples of the call. With jobs of one step, that is before each
+       optimizer step.
+     - ``before_step(actor, rollout_data)`` adds to ``rollout_data`` what the loss reads.
+   * - ``at_worker_start``
      - Once when the worker starts.
+     - ``at_worker_start(actor)``
+
+The training service checks only the form of a reference: it never imports the module of the functions, which
+imports torch. Each worker imports the functions when it starts. A module that does not import, or that holds no
+such function, fails there, and the error names the class, the attribute and the reference.
 
 SDFT's loss function (`recipes/sdft/slime/worker.py <../../recipes/sdft/slime/worker.py>`__):
 
 .. code:: python
 
-   @worker_hook("custom_loss_function_path")
    def sdft_loss(
        args: Namespace,
        batch: dict[str, Any],
@@ -223,6 +239,10 @@ SDFT's loss function (`recipes/sdft/slime/worker.py <../../recipes/sdft/slime/wo
    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
 
 `Example: SDFT <../user-guide/evolve-your-model.rst>`__ goes through both files.
+
+Reef also reads an older form, which SAO and OPD use: the class names the module of its functions in
+``worker_module``, and each function there has the decorator ``@worker_hook``. A function that the class names
+replaces a decorated one.
 
 An algorithm with a second model
 --------------------------------

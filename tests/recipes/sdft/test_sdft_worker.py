@@ -1,4 +1,4 @@
-"""SDFT's worker hooks on CPU torch: the steps that the recipe writes out against the library's general hooks.
+"""SDFT's worker functions on CPU torch: the steps that the recipe writes out against the library's general ones.
 
 ``recipes/sdft/slime/worker.py`` writes the loss and the self-teacher's pass as explicit steps. For every setting
 of SDFT's method they must give what ``distill_loss`` and ``distill_actor_pre_train`` give. The tests run both on
@@ -21,7 +21,9 @@ from tests.support.distill_cpu import FakeActor, install_cpu_batch_adapters, stu
 
 from recipes.sdft.slime import worker
 from recipes.sdft.slime.algorithm import SdftAlgorithm, SdftSettings
+from reef.train.slime_backend.algorithm import WORKER_HOOKS
 from reef.train.slime_backend.distill import objective, teacher
+from reef.train.slime_backend.loss_families import resolve_objective_paths
 
 RESPONSE_LENGTHS = [3, 2]
 SAMPLED_TOKENS = torch.tensor([0, 3, 6, 2, 5])
@@ -223,3 +225,16 @@ def test_an_option_outside_the_method_scores_with_the_library_pass(monkeypatch: 
     worker.sdft_actor_pre_train(actor, batch)
 
     assert calls == [(actor, batch)]
+
+
+@pytest.mark.unit
+def test_a_worker_resolves_the_two_functions_that_the_class_names() -> None:
+    # A worker gets the algorithm's reference on its arguments, and imports the functions that the class names.
+    args = Namespace(loss_family="sdft", loss_family_ref="recipes.sdft.slime.algorithm:SdftAlgorithm")
+
+    resolve_objective_paths(args)
+
+    assert args.custom_loss_function_path == "recipes.sdft.slime.worker.sdft_loss"
+    assert args.reef_actor_pre_train_hook_path == "recipes.sdft.slime.worker.sdft_actor_pre_train"
+    # The worker module registers nothing: it has no decorator.
+    assert "recipes.sdft.slime.worker" not in WORKER_HOOKS

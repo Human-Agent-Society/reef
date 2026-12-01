@@ -1,8 +1,8 @@
-"""GPU workers: SDFT's two hooks of an optimizer step, the self-teacher's pass and the loss.
+"""GPU workers: SDFT's two functions of an optimizer step, the self-teacher's pass and the loss.
 
-Each Megatron worker imports this module when it starts (``SdftAlgorithm.worker_module``). For each optimizer
-step it calls ``sdft_actor_pre_train`` once, with the samples of the step. It then calls ``sdft_loss`` for each
-micro-batch, with the logits of the training forward pass.
+``SdftAlgorithm`` names the two functions, in ``before_step`` and ``loss``, and each Megatron worker imports them
+when it starts. For each optimizer step the worker calls ``sdft_actor_pre_train`` once, with the samples of the
+step. It then calls ``sdft_loss`` for each micro-batch, with the logits of the training forward pass.
 
 A sample holds two token sequences. The samples service gives their requests (``samples.py``), and the training
 service renders them:
@@ -14,8 +14,8 @@ So the teacher and the student each give a next-token distribution at each token
 the demonstration and the student did not. The loss moves the student's distribution toward the teacher's.
 
 Each step below is a function of ``reef.train.slime_backend.distill``, which holds the tensor-parallel details.
-The hooks write out SDFT's method: the model as its own teacher, and a divergence over the whole vocabulary.
-For a deployment that sets an option outside the method, they call the library's hooks, which train every
+The functions write out SDFT's method: the model as its own teacher, and a divergence over the whole vocabulary.
+For a deployment that sets an option outside the method, they call the library's functions, which train every
 setting of a distillation algorithm.
 """
 
@@ -27,7 +27,6 @@ from typing import Any
 
 import torch
 
-from reef.train.slime_backend.algorithm import worker_hook
 from reef.train.slime_backend.distill import DistillAlgorithmSettings, settings_from_args
 from reef.train.slime_backend.distill.objective import (
     batch_sample_weights,
@@ -44,7 +43,7 @@ from reef.train.slime_backend.distill.teacher import compute_teacher_rows, proce
 
 
 def outside_sdft_method(args: Namespace, settings: DistillAlgorithmSettings) -> bool:
-    """Whether the deployment set an option outside SDFT's method, which the library's hooks train.
+    """Whether the deployment set an option outside SDFT's method, which the library's functions train.
 
     The options are a separate teacher (``teacher: separate``, from a checkpoint or a teacher engine), the
     teacher's values at K ids in place of its whole distribution (``top-k`` above 0), and score centering.
@@ -52,12 +51,12 @@ def outside_sdft_method(args: Namespace, settings: DistillAlgorithmSettings) -> 
     return settings.teacher != "self" or not settings.exact or bool(args.score_centering)
 
 
-@worker_hook("reef_actor_pre_train_hook_path")
 def sdft_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
     """Before each optimizer step: the self-teacher scores the student's reply of every sample.
 
-    ``rollout_data`` holds the samples of the step. The hook adds ``distill_teacher_log_probs`` to it: for each
-    sample, the teacher's log-probabilities over the vocabulary at each token of the reply.
+    ``SdftAlgorithm.before_step`` names this function. ``rollout_data`` holds the samples of the step. The
+    function adds ``distill_teacher_log_probs`` to it: for each sample, the teacher's log-probabilities over the
+    vocabulary at each token of the reply.
     """
     from slime.observability.timer import timer
 
@@ -76,7 +75,6 @@ def sdft_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
         compute_teacher_rows(actor, rollout_data, self_teacher, settings)
 
 
-@worker_hook("custom_loss_function_path")
 def sdft_loss(
     args: Namespace,
     batch: dict[str, Any],
@@ -85,10 +83,11 @@ def sdft_loss(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Each optimizer step: the divergence between the self-teacher and the student at each token of the reply.
 
-    ``batch`` is one micro-batch, with the teacher's rows that ``sdft_actor_pre_train`` kept. ``logits`` is the
-    training forward pass over the student's sequences, which hold no demonstration. ``sum_of_sample_mean`` takes
-    the mean over the tokens of each sample and adds the means. Returns the loss and the metrics of the
-    micro-batch; Slime divides the loss by the batch size of the step.
+    ``SdftAlgorithm.loss`` names this function. ``batch`` is one micro-batch, with the teacher's rows that
+    ``sdft_actor_pre_train`` kept. ``logits`` is the training forward pass over the student's sequences, which
+    hold no demonstration. ``sum_of_sample_mean`` takes the mean over the tokens of each sample and adds the
+    means. Returns the loss and the metrics of the micro-batch; Slime divides the loss by the batch size of the
+    step.
     """
     settings = settings_from_args(args)
     if outside_sdft_method(args, settings):

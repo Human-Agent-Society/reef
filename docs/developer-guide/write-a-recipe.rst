@@ -275,8 +275,8 @@ backend, which says how a class gives its loss:
    * - Slime
      - ``SlimeAlgorithm``
      - On your GPUs, in the worker processes of Slime
-     - ``loss_type`` names a loss of Slime, or ``worker_module`` names the module with your own loss function
-       (``slime/worker.py``)
+     - ``loss_type`` names a loss of Slime, or ``loss`` names your own loss function, which the GPU workers
+       import (``slime/worker.py``)
    * - Tinker
      - ``TinkerAlgorithm``
      - On Tinker's side
@@ -358,8 +358,21 @@ the loss of a class that Reef has, and writes only ``prepare_job``
            advantages = tuple(trajectory_reward(sample) for sample in trajectories(data))
            return TrainingSignal("train", {"jobs": jobs}, {"jobs": jobs}, advantages)
 
-**A loss of your own** on Slime is a function in ``slime/worker.py``.
-`Evolve a model <../user-guide/evolve-your-model.rst>`__ writes one in full, for SDFT, and
+**A loss of your own** on Slime is a function in ``slime/worker.py``, which runs on the GPU workers. The class
+names it in ``loss``, as a reference ``package.module:function``. SDFT's class names two functions: the loss, and
+the function that the workers call before each optimizer step
+(`slime/algorithm.py <../../recipes/sdft/slime/algorithm.py>`__):
+
+.. code:: python
+
+   name = "sdft"
+   settings_type = SdftSettings
+   # GPU workers, before each optimizer step: the self-teacher scores the student's reply of every sample.
+   before_step = "recipes.sdft.slime.worker:sdft_actor_pre_train"
+   # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
+   loss = "recipes.sdft.slime.worker:sdft_loss"
+
+`Evolve a model <../user-guide/evolve-your-model.rst>`__ writes both functions in full, and
 `Write an algorithm <write-an-algorithm.rst>`__ lists every member of both base classes.
 
 **Classes that Reef has.** ``sft`` on both backends, and ``slime_dataset`` on Slime: Slime's own rollouts and loss
