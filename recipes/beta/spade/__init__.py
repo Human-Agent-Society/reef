@@ -6,20 +6,26 @@ the Environment Designer's adversarial experience section, the hint arm each tas
 based regret as the Designer's signal.
 
 - ``generation``: the experience section (results sorted by regret into the frontier, the mastered and the
-  out of reach), a generation's records and its report document.
+  out of reach), the Designer's score of a task (``designer_score``) and the advantages of a generation's replies
+  (``centered_advantages``), a generation's records and its report document.
 - ``generator``: ``SpadeTaskGenerator``, the Designer's generations through the generator.
-
-The Designer's own training follows.
+- ``slime``: ``SpadeObjective``, the Slime objective of SPADE's task jobs, which a deployment names by its reference
+  ``recipes.beta.spade.slime:SpadeObjective``: SPADE's z-score of the plays, and the Designer's delayed replies in the
+  job's first optimizer step.
 """
 
 from recipes.beta.spade.generation import (
     GenerationRecord,
     PlayRecord,
     ProposalRecord,
+    ScoreSettings,
     TaskMeasure,
+    centered_advantages,
+    designer_score,
     experience_for,
     experience_text,
     load_experience,
+    plateau_reward,
 )
 from recipes.beta.spade.generator import SpadeTaskGenerator
 
@@ -27,9 +33,13 @@ __all__ = [
     "GenerationRecord",
     "PlayRecord",
     "ProposalRecord",
+    "ScoreSettings",
     "SpadeTaskGenerator",
     "TaskMeasure",
+    "centered_advantages",
+    "designer_score",
     "experience_for",
     "experience_text",
     "load_experience",
+    "plateau_reward",
 ]

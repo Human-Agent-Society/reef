@@ -96,6 +96,11 @@ Headers
    ``x-reef-rollout`` : request
        ``1`` or ``true``: a call of Reef's own rollouts, without a record; a stream returns 400.
 
+   ``x-reef-record-training`` : request
+       ``1`` or ``true``: the record also keeps the call's exact sample as ``response.training``; the response does
+       not change. A stream or a call without a record returns 400; `chat completions <http-api-inference.rst>`__
+       gives the other 400 cases.
+
    ``x-reef-agent-record-id`` : response
        The receipt of a model request.
 

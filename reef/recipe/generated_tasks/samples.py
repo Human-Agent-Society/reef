@@ -29,6 +29,16 @@ whose recent rewards are outside the band or do not spread (:mod:`reef.recipe.ge
 scenario stops using the sample of a retired task that waits. The task store and the scenario's items hold the pool,
 so a restart continues it.
 
+With ``designer_delay`` d above 0, the task jobs also train the Designer's replies. When the generator has taken the
+results of generation g, it gives the advantage of each Designer reply of g that trains
+(``TaskGenerator.designer_advantages``). The delivery makes the delayed sample of each such reply from the record
+that the stage holds, and saves the replies as ``designer/<g>`` before it marks g delivered. The replies of g train in
+the first task job that holds a task of round g + d, beside its task rollouts (``JobData.delayed``). A round that
+published no train task passes them to the next round that did. The tasks of that round wait until g is delivered.
+``GeneratedTaskJobData`` (``jobs.py``) reads the replies from the task store, so control builds the job data in its
+own process. A reply whose data lags more than ``max_artifact_lag`` artifacts behind the served one when control
+builds the job data does not train (``GeneratedTaskSamples.is_stale``).
+
 The stage trains on no report. It holds the reports that are source sessions for the rounds, and releases the
 others, such as a generator's own reports.
 """
@@ -36,7 +46,7 @@ others, such as a generator's own reports.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
@@ -45,24 +55,30 @@ from reef.core import AgentRecord
 from reef.core.config import config_option
 from reef.core.job_data import JobOutcome, TaskSample
 from reef.core.plugins import PluginConfigError, PluginSettings
+from reef.core.tasks import read_harbor_task
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, SupportsReceipt
 from reef.recipe.generated_tasks.generation import (
     DELIVERY_RECEIPT,
     DeliveryJob,
     DeliveryOutcome,
+    DesignerSampleCounts,
     GenerationJob,
     GenerationOutcome,
     GenerationRunner,
+    carried_generations,
     complete_generation_count,
     completed_source_record_ids,
     deliverable_generations,
+    designer_record_ids,
     find_generation,
     next_generation,
     task_counts,
+    task_round,
+    train_rounds_of,
 )
 from reef.recipe.generated_tasks.generator import GeneratorState, TaskGenerator
 from reef.recipe.generated_tasks.pool import PoolReviewRule, TrainingPool
-from reef.recipe.generated_tasks.results import TaskRolloutResult, rollout_results
+from reef.recipe.generated_tasks.results import TaskRolloutResult, delivered_generations, rollout_results
 from reef.recipe.generated_tasks.training import (
     TASK_STORE_NAME,
     SingleUseTraining,
@@ -71,13 +87,16 @@ from reef.recipe.generated_tasks.training import (
     sample_name,
     task_item,
     task_items,
+    train_task_names,
 )
 from reef.samples import ReportContext, ReportGrouping, ReportSamples
 from reef.samples.context import PipelineContext
 from reef.samples.generator.client import Generator, HttpGenerator
 from reef.samples.reports import report_score
+from reef.samples.staleness import ServedArtifacts, lags_behind
 from reef.storage.data.tasks import TaskStore
 from reef.storage.scenario.samples import TrainerSamples
+from reef.train.types import Sample
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +171,8 @@ class GeneratedTaskSettings(PluginSettings):
       a review retires it.
     * Each ``review_*`` value is None, for the default of its ``PoolReviewRule`` field, or a value of that field. A
       value that is not None needs ``pool_capacity`` above 0.
+    * ``designer_delay`` is a non-negative int; 0 trains no Designer reply.
+    * ``max_artifact_lag`` is a non-negative int.
 
     None stands for a key that the config leaves out. The constructor refuses other values.
     Purpose: ``GeneratedTaskSamples.from_config`` parses it from ``recipe.samples``, and
@@ -248,6 +269,20 @@ class GeneratedTaskSettings(PluginSettings):
             "turns this off; default 0."
         ),
     )
+    designer_delay: int = config_option(
+        0,
+        help=(
+            "The rounds after which the Designer replies of a generation train, beside the task rollouts of "
+            "the first job of that later round; 0 trains no Designer reply."
+        ),
+    )
+    max_artifact_lag: int = config_option(
+        0,
+        help=(
+            "The artifacts that the scenario served after the one that drew a Designer reply, at most, for the "
+            "reply to train; 0 trains only replies of the served artifact. Tasks never go stale."
+        ),
+    )
 
     def __post_init__(self) -> None:
         if self.jobs_per_round < 0:
@@ -273,6 +308,18 @@ class GeneratedTaskSettings(PluginSettings):
             raise ValueError("eval_fraction must be between 0 and 1")
         if isinstance(self.split_seed, bool) or not isinstance(self.split_seed, int):
             raise ValueError("split_seed must be an integer")
+        if (
+            isinstance(self.designer_delay, bool)
+            or not isinstance(self.designer_delay, int)
+            or self.designer_delay < 0
+        ):
+            raise ValueError("designer_delay must be a non-negative integer")
+        if (
+            isinstance(self.max_artifact_lag, bool)
+            or not isinstance(self.max_artifact_lag, int)
+            or self.max_artifact_lag < 0
+        ):
+            raise ValueError("max_artifact_lag must be a non-negative integer")
         if self.rounds > 0 and not self.description.strip():
             raise ValueError("rounds need a description (what the tasks are about)")
         if self.generator is not None:
@@ -459,6 +506,22 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
     again until a review retires it, and a round has room while fewer tasks than its capacity are active. After the
     stage saved the results of a job's end, the ``TaskTraining`` gives the samples that come next, and the tasks that
     no longer train (``reuse_tasks``).
+
+    **Designer replies.** With ``designer_delay`` d above 0, each delivery of generation g also saves
+    ``designer(g)`` of :mod:`reef.recipe.generated_tasks.results`: the generator's advantages of g's Designer
+    replies, and the delayed sample of each reply, made of the record that the stage holds. The stage holds the
+    records that can hold a Designer reply of g's train tasks (``held_designer_record_ids``) from the publication of
+    g's train tasks until g is delivered, so a restart before that delivery reads them again. Then the record of each
+    saved reply ends, whether or not a report owns it, unless a live report or a round still needs it
+    (``saved_designer_records``). A job's deliveries
+    get the held records (``designer_records``); after a job's end, the delivery waits for the next ``advance``,
+    which comes after the samples service read the records. Let the carrier round of g be the first complete
+    generation at or after g + d that published a train task (``carrier_round``). The stage hands the tasks of a
+    round to the pipeline only when each generation that the round carries reached the generator, or failed to reach
+    it since this start. ``GeneratedTaskJobData`` reads ``designer(g)`` into the job data of the carrier round's first
+    task job. A carried reply trains only while its data lags at most
+    ``max_artifact_lag`` artifacts behind the served one (``is_stale``), which the pipeline judges when control
+    builds the job data.
     """
 
     goes_stale = False
@@ -526,6 +589,7 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
             eval_fraction=settings.eval_fraction,
             split_seed=settings.split_seed,
             validation_concurrency=settings.validation_concurrency,
+            designer_delay=settings.designer_delay,
         )
         if self.worker is None and self.rounds > 0:
             self.worker = BackgroundJobWorker(
@@ -544,6 +608,26 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         #: How often each train task trains, and when a round has room (``GeneratedTaskSettings.task_training``).
         self.task_training = settings.task_training(self.scenario, self.task_store)
         self.last_error = ""
+        #: The rounds after which a generation's Designer replies train; 0 trains none.
+        self.designer_delay = settings.designer_delay
+        #: The artifacts that the scenario may have served after the one that drew a Designer reply, for it to train.
+        self.max_artifact_lag = settings.max_artifact_lag
+        #: The generations whose results reached the generator, as ``refresh_designer_state`` last read them.
+        self.delivered: frozenset[int] = frozenset()
+        #: The complete generations that published a train task, in increasing order, as last read.
+        self.train_rounds: tuple[int, ...] = ()
+        #: The generations whose delivery failed since this start; the tasks of their carrier rounds do not wait.
+        self.undelivered: set[int] = set()
+        #: The records that can hold the Designer replies of each complete generation's train tasks.
+        self.generation_designer_records: dict[int, frozenset[str]] = {}
+        #: Whether a job's end asked for a delivery that the next ``advance`` submits; only with designer_delay.
+        self.delivery_due = False
+        #: The delivery jobs on the worker whose outcome the stage has not read; counted only with designer_delay.
+        self.deliveries_in_flight = 0
+        #: The Designer replies that deliveries saved since this start, and the records that they skipped.
+        self.designer_counts = DesignerSampleCounts()
+        #: The read records of the Designer replies that deliveries saved and that the stage has not released.
+        self.saved_designer_records: set[str] = set()
         store = self.task_store
         self.next_round = next_generation(store) if store is not None else 0
         self.completed_rounds = complete_generation_count(store) if store is not None else 0
@@ -557,10 +641,12 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
                 if published.name not in stored:
                     self.made.append(task_item(store, generation, published))
             self.made.extend(self.task_training.start_samples(stored, frozenset(saved)))
+        if self.designer_delay > 0:
+            self.refresh_designer_state()
         # A trained task without a result waits for the end of its task job (job_ended).
         # Results that a stop kept from the generator go out now, even when no other job is due.
         if store is not None and self.worker is not None and deliverable_generations(store):
-            self.worker.submit(DeliveryJob(receipt=DELIVERY_RECEIPT))
+            self.deliver_later()
 
     @classmethod
     def from_config(
@@ -627,8 +713,12 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         return training.has_room(self.unfinished, self.samples)
 
     def advance(self, now: float) -> None:
-        """End the rounds that finished, then start the next round when it is due, or stop the rounds at the limit."""
+        """Submit a delivery that a job's end asked for, end the rounds that finished, then start the next round
+        when it is due, or stop the rounds at the limit."""
         super().advance(now)
+        if self.delivery_due:
+            self.delivery_due = False
+            self.submit_delivery()
         if self.last_round_ended_at is None:
             self.last_round_ended_at = now
         for result in self.finished_rounds():
@@ -682,18 +772,102 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         }
         if self.running_round is not None:
             held |= self.running_round.record_ids()
-        return super().releasable_record_ids() - held
+        held |= self.held_designer_record_ids()
+        # The task store keeps the saved replies, so their records end, even those that no report owns.
+        saved = self.saved_designer_records - self.live_references() - held
+        return (super().releasable_record_ids() - held) | saved
+
+    def release_records(self, agent_record_ids: frozenset[str]) -> None:
+        super().release_records(agent_record_ids)
+        self.saved_designer_records -= agent_record_ids
 
     def background_jobs_running(self) -> bool:
-        """Return True while a round runs: its end can start the next round without a new record."""
-        return self.running_round is not None or super().background_jobs_running()
+        """Return True while a round runs: its end can start the next round without a new record. With
+        ``designer_delay`` above 0, also while a delivery is due or runs: its end can release the tasks that wait
+        for it."""
+        return (
+            self.running_round is not None
+            or self.delivery_due
+            or self.deliveries_in_flight > 0
+            or super().background_jobs_running()
+        )
 
     def made_samples(self) -> tuple[tuple[str, TaskSample], ...]:
-        """The samples of published train tasks that the pipeline has not stored, each named by ``sample_name``:
-        ``generated-tasks/<task name>``, or ``generated-tasks/<task name>@<k>`` for use ``k`` of a training pool.
-        """
-        made, self.made = self.made, []
-        return tuple((sample_name(task), task) for task in made)
+        """The samples of published train tasks that the pipeline has not stored and that do not wait for Designer
+        replies (``is_released``), each named by ``sample_name``: ``generated-tasks/<task name>``, or
+        ``generated-tasks/<task name>@<k>`` for use ``k`` of a training pool."""
+        released: list[TaskSample] = []
+        waiting: list[TaskSample] = []
+        for task in self.made:
+            (released if self.is_released(task) else waiting).append(task)
+        self.made = waiting
+        return tuple((sample_name(task), task) for task in released)
+
+    def is_stale(self, samples: Sequence[Sample], served: ServedArtifacts) -> bool:
+        """Whether a sample of ``samples`` lags more than ``max_artifact_lag`` artifacts behind what the scenario
+        serves (``lags_behind``). A task never lags, and ``goes_stale`` is False, so the samples service marks no
+        stored sample: the pipeline asks this of the Designer replies that a job's data carries
+        (``TrainingPipeline.without_stale_delayed``)."""
+        return lags_behind(samples, served, self.max_artifact_lag)
+
+    def refresh_designer_state(self) -> None:
+        """Read the delivered generations and the generations that published a train task again."""
+        if self.task_store is None:
+            return
+        self.delivered = delivered_generations(self.task_store)
+        self.train_rounds = train_rounds_of(self.task_store)
+
+    def is_released(self, task: TaskSample) -> bool:
+        """Whether the pipeline may store ``task``: with ``designer_delay`` above 0, each generation that its round
+        carries reached the generator, so ``designer(g)`` is saved, or failed to reach it since this start."""
+        round_number = task_round(task)
+        if self.designer_delay == 0 or round_number is None:
+            return True
+        return all(
+            generation in self.delivered or generation in self.undelivered
+            for generation in carried_generations(round_number, self.train_rounds, self.designer_delay)
+        )
+
+    def designer_records_of(self, generation: int) -> frozenset[str]:
+        """The records that can hold the Designer replies of the train tasks of the complete ``generation``."""
+        cached = self.generation_designer_records.get(generation)
+        if cached is not None:
+            return cached
+        store = self.task_store
+        state = None if store is None else store.generation(generation)
+        if store is None or state is None:
+            return frozenset()
+        published = {stored.name: stored for stored in store.tasks(split="train")}
+        found = frozenset(
+            record_id
+            for name in train_task_names(state)
+            if name in published
+            for record_id in designer_record_ids(read_harbor_task(store.path(published[name].files_digest)))
+        )
+        self.generation_designer_records[generation] = found
+        return found
+
+    def held_designer_record_ids(self) -> frozenset[str]:
+        """The records that the stage holds so that a delivery makes the delayed samples of the Designer replies: with
+        ``designer_delay`` above 0, those that can hold a reply of the train tasks of each complete generation that
+        the generator has not taken."""
+        if self.designer_delay == 0:
+            return frozenset()
+        return frozenset(
+            record_id
+            for generation in self.train_rounds
+            if generation not in self.delivered
+            for record_id in self.designer_records_of(generation)
+        )
+
+    def designer_records(self) -> tuple[AgentRecord, ...]:
+        """The held Designer records (``held_designer_record_ids``) that the stage read, in record ID order: what a
+        job's deliveries make delayed samples of."""
+        return tuple(
+            self.inferences[record_id]
+            for record_id in sorted(self.held_designer_record_ids())
+            if record_id in self.inferences
+        )
 
     def unfinished_task_count(self) -> int:
         """The number of published train tasks without a result: each waits for a job, or for its job's end."""
@@ -716,7 +890,12 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
             return True
         existing = find_generation(self.task_store, tuple(record.agent_record_id for record in remaining))
         generation = next_generation(self.task_store) if existing is None else existing.generation
-        job = GenerationJob(receipt=f"generation-{generation:05d}", generation=generation, source_records=remaining)
+        job = GenerationJob(
+            receipt=f"generation-{generation:05d}",
+            generation=generation,
+            source_records=remaining,
+            designer_records=self.designer_records(),
+        )
         if self.worker is None or not self.worker.submit(job):
             self.last_error = "the round worker is closed or broken; no further round runs"
             return False
@@ -728,11 +907,20 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         finished, self.ended_rounds = list(self.ended_rounds), []
         if self.worker is None:
             return tuple(finished)
-        for outcome in self.worker.poll():
+        outcomes = self.worker.poll()
+        for outcome in outcomes:
             if outcome.receipt == DELIVERY_RECEIPT:
-                self.last_error = (
-                    outcome.error if isinstance(outcome, DeliveryOutcome) else "the delivery did not finish"
-                )
+                self.deliveries_in_flight = max(0, self.deliveries_in_flight - 1)
+                if isinstance(outcome, DeliveryOutcome):
+                    self.last_error = outcome.error
+                    self.undelivered.update(outcome.undelivered)
+                    self.designer_counts += outcome.designer
+                    self.saved_designer_records.update(self.inferences.keys() & outcome.saved_record_ids)
+                else:
+                    self.last_error = "the delivery did not finish"
+                    if self.designer_delay > 0 and self.task_store is not None:
+                        # No round waits for a delivery that cannot run.
+                        self.undelivered.update(state.generation for state in deliverable_generations(self.task_store))
                 continue
             self.generation_in_flight = None
             if isinstance(outcome, Failed):
@@ -752,8 +940,14 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
             finished.append(RoundResult(made_train_tasks=bool(outcome.tasks), retry=not outcome.is_complete))
             self.made.extend(outcome.tasks)
             self.unfinished.update(task.metadata["task"]["name"] for task in outcome.tasks)
+            self.undelivered.update(outcome.undelivered)
+            self.designer_counts += outcome.designer
+            self.saved_designer_records.update(self.inferences.keys() & outcome.saved_record_ids)
             if outcome.tasks:
                 self.task_training.tasks_published()
+        # A delivery saves Designer replies, and a generation publishes train tasks: both change which tasks wait.
+        if outcomes and self.designer_delay > 0:
+            self.refresh_designer_state()
         return tuple(finished)
 
     def close(self) -> None:
@@ -761,11 +955,18 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
             self.worker.close()
 
     def operational_metrics(self) -> Mapping[str, float | int]:
-        return {
+        metrics: dict[str, float | int] = {
             **super().operational_metrics(),
             "waiting_source_sessions": len(self.waiting_sources),
             "generation_in_flight": 0 if self.generation_in_flight is None else 1,
         }
+        if self.designer_delay > 0:
+            metrics.update(
+                saved_designer_samples=self.designer_counts.saved,
+                uncaptured_designer_records=self.designer_counts.uncaptured,
+                missing_designer_records=self.designer_counts.missing,
+            )
+        return metrics
 
     def status(self) -> Mapping[str, Any]:
         store = self.task_store
@@ -793,8 +994,9 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         return await self.generation_runner.run(job)
 
     async def deliver_results(self) -> str:
-        """Deliver completed generations through the stage's execution owner."""
-        return await self.generation_runner.deliver_results()
+        """Deliver completed generations through the stage's execution owner; return the error of the last delivery
+        that failed."""
+        return (await self.generation_runner.deliver(self.designer_records())).error
 
     def save_result(self, result: TaskRolloutResult) -> None:
         """Save a task's first training result through the stage's execution owner."""
@@ -835,6 +1037,21 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         self.deliver_later()
 
     def deliver_later(self) -> None:
-        """Send the generator the results that it has not received, on the worker, after the jobs before it."""
-        if self.worker is not None:
-            self.worker.submit(DeliveryJob(receipt=DELIVERY_RECEIPT))
+        """Send the generator the results that it has not received, on the worker, after the jobs before it.
+
+        With ``designer_delay`` above 0, the next ``advance`` submits the delivery: it comes after the samples service
+        read the records, so the delivery gets the Designer records that a restart reads again.
+        """
+        if self.designer_delay > 0:
+            self.delivery_due = True
+            return
+        self.submit_delivery()
+
+    def submit_delivery(self) -> None:
+        """Submit a delivery with the held Designer records (``designer_records``)."""
+        job = DeliveryJob(receipt=DELIVERY_RECEIPT, designer_records=self.designer_records())
+        if self.worker is None or not self.worker.submit(job):
+            return
+        if self.designer_delay > 0:
+            # Tasks can wait for the delivery's Designer replies: the samples service polls until it ends.
+            self.deliveries_in_flight += 1

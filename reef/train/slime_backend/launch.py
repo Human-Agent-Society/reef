@@ -320,11 +320,15 @@ class SlimeComponentFactory(TrainingComponentFactory):
     def facts(self, config: Mapping[str, Any], model_path: str, environ: Mapping[str, str]) -> TrainingBackendFacts:
         """The ``SlimeFacts`` of the config's training options, with their configuration references resolved.
 
-        The teacher's options state no fact, so the teacher's URL is not read. ``RuntimeConfigError`` for options
-        that state no facts, such as ones without ``hf-checkpoint``.
+        The teacher's options state no fact, so the teacher's URL is not read. The facts resolve a job's objective
+        through the recipe's Slime objectives in the config, as the component does; a config without them provides
+        none. ``RuntimeConfigError`` for options that state no facts, such as ones without ``hf-checkpoint``.
         """
         try:
-            return SlimeFacts.from_arguments(native_arguments(slime_options(config["settings"])))
+            return SlimeFacts.from_arguments(
+                native_arguments(slime_options(config["settings"])),
+                objectives=RecipeObjectives.from_json(config.get("objectives", {})),
+            )
         except ValueError as exc:
             raise RuntimeConfigError(str(exc)) from exc
 

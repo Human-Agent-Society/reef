@@ -27,8 +27,9 @@ Answers an OpenAI Chat Completions request and stores its record.
 
 **Served by:** `inference <services.rst#inference>`__
 
-**Request:** headers ``x-reef-scenario``, and optionally ``x-reef-session-key``, ``x-reef-tag-*`` and
-``x-reef-rollout`` (`Headers <http-api.rst#headers>`__). Reef reads these keys of the provider body:
+**Request:** headers ``x-reef-scenario``, and optionally ``x-reef-session-key``, ``x-reef-tag-*``,
+``x-reef-rollout`` and ``x-reef-record-training`` (`Headers <http-api.rst#headers>`__). Reef reads these keys of the
+provider body:
 
 .. container:: config
 
@@ -46,6 +47,10 @@ Answers an OpenAI Chat Completions request and stores its record.
 Sampling parameters pass through, with the scenario's ``serving_config``. A weight engine replaces ``lora_path``
 with the served adapter.
 
+With ``x-reef-record-training``, the record keeps the engine's exact sample as ``response.training``: the prompt and
+reply token IDs, the sampled log-probabilities, the finish reason and the sampling distribution. ``POST /v1/messages``
+keeps it too; the response does not change.
+
 **Response:** 200 with the engine's body and:
 
 .. container:: config
@@ -59,7 +64,10 @@ with the served adapter.
 
 **Errors:**
 
-- 400: a body that is not a JSON object or that the handler refuses, or a streaming rollout call.
+- 400: a body that is not a JSON object or that the handler refuses, or a streaming rollout call. With
+  ``x-reef-record-training``, also a stream; a ``temperature``, ``top_p`` or ``top_k`` that neither the body nor the
+  scenario's ``serving_config`` names; or an engine that gives no exact sample. Only SGLang or vLLM chat on a route
+  that names one weight load, without ``min_p``, penalties or logit bias, gives one.
 - 404: a scenario that does not exist or serves nothing.
 - 503: while the artifact starts, the JSON ``{"error": {"type": "inference_starting", ...}}`` with
   ``Retry-After: 30``; after a failed start, type ``inference_start_failed``. Also when Reef cannot write the
@@ -147,7 +155,7 @@ opens it.
 
 **Errors:**
 
-- 400: ``"stream": true``.
+- 400: ``"stream": true``, or ``x-reef-record-training`` (the call has no record).
 
 ``POST /reef/scenarios/{scenario}/components/{component}/evaluation/v1/{route}``
 --------------------------------------------------------------------------------
@@ -329,7 +337,9 @@ The routed request:
   - 400: no scenario or model, an unknown target, the private entrypoint as ``model``, a repeated ``x-reef-*``,
     ``authorization``, ``x-api-key`` or ``content-type`` header, a client ``x-reef-routing-*``,
     ``x-reef-sr-decision``, ``x-selected-model`` or nonempty ``x-reef-artifact-id``, a body with repeated keys or
-    non-finite numbers, ``x-reef-rollout`` (``unsupported_rollout``), or messages that the router cannot classify.
+    non-finite numbers, ``x-reef-rollout`` (``unsupported_rollout``), ``x-reef-record-training``
+    (``unsupported_record_training``: an external target gives no exact sample), or messages that the router cannot
+    classify.
   - 403: a scenario that the manifest does not list (``unknown_scenario``), or another scenario's target
     (``target_not_allowed``).
   - 408: a managed deployment's body that did not arrive within 30 seconds.

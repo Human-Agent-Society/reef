@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Any
 
 from reef.core.chat_rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, rendered_job_data
-from reef.core.job_data import TaskSample
+from reef.core.job_data import DelayedSampleLimit, TaskSample
 from reef.core.weight_layout import ArtifactFormat
 from reef.execution.executor import resolve
 from reef.storage.data.job_data import JobDataKind
@@ -81,11 +81,15 @@ from reef.train.slime_backend.distill import DistillAlgorithm
 from reef.train.slime_backend.facts import SLIME_COMPONENT, SlimeFacts
 from reef.train.slime_backend.harbor_rollouts import (
     TaskJobSource,
+    TaskRolloutResult,
+    check_delayed_task_job,
     check_rollout_can_train,
     check_task_job_options,
+    delayed_sample_limit,
     has_group_baseline,
     read_task_rollout_results,
     task_job_metrics,
+    write_delayed_rows,
 )
 from reef.train.slime_backend.loss_families import UnknownLossFamilyError, loss_family_reference, resolve_loss_family
 from reef.train.slime_backend.objectives import resolve_objective
@@ -207,7 +211,7 @@ class SlimeJobs(LocalJobComponent):
     @property
     def facts(self) -> SlimeFacts:
         """The facts of the arguments that the workers started with."""
-        return SlimeFacts.from_parsed(self.args, lora=self.lora)
+        return SlimeFacts.from_parsed(self.args, lora=self.lora, objectives=self.objectives)
 
     @property
     def name(self) -> str:
@@ -271,11 +275,20 @@ class SlimeJobs(LocalJobComponent):
         elif dataset_family and job.kind != "task":
             raise ValueError(f"the {SLIME_NATIVE_FAMILY!r} loss family trains only dataset jobs and task jobs")
         if job.kind == "task":
-            tasks = [item for item in job.read_data().samples if isinstance(item, TaskSample)]
+            data = job.read_data()
+            tasks = [item for item in data.samples if isinstance(item, TaskSample)]
             self.check_task_jobs(job.parameters)
             names = [task_name(task) for task in tasks]
             if len(set(names)) != len(names):
                 raise ValueError("the tasks of one job need distinct names: each name groups its task's samples")
+            if data.delayed:
+                limit = self.delayed_sample_limit(job.parameters)
+                if limit is None:
+                    raise ValueError(
+                        f"the objective {parameters.objective!r} trains no delayed samples; submit the job's tasks "
+                        "without them"
+                    )
+                limit.check(data.delayed)
         elif parameters.harbor is not None:
             raise ValueError("the harbor parameter applies only to a job of tasks")
         loss_family = resolve_objective(parameters.objective, self.objectives).loss_family
@@ -290,12 +303,14 @@ class SlimeJobs(LocalJobComponent):
 
         Slime computes its advantages and trains its loss, so the job's objective has the ``slime`` loss family, and
         Slime's options must leave that loop's generate step and data source to the job (``check_task_job_options``).
-        ``ValueError``: the parameters or the options do not allow it.
+        An objective with its own advantage rule, or one that carries delayed samples, also needs the options that
+        ``check_delayed_task_job`` names. ``ValueError``: the parameters or the options do not allow it.
         """
         job_parameters = self.job_parameters(parameters)
         if job_parameters.harbor is None:
             raise ValueError("a task job needs the harbor parameter as an object")
-        family = resolve_objective(job_parameters.objective, self.objectives).loss_family
+        objective = resolve_objective(job_parameters.objective, self.objectives)
+        family = objective.loss_family
         if family != SLIME_NATIVE_FAMILY:
             raise ValueError(
                 f"a task job's objective needs the {SLIME_NATIVE_FAMILY!r} loss family, not {family!r}; "
@@ -307,6 +322,17 @@ class SlimeJobs(LocalJobComponent):
                 "so remove learning_rate_schedule and scheduling"
             )
         check_task_job_options(self.args)
+        check_delayed_task_job(self.args, objective)
+
+    def delayed_sample_limit(self, parameters: Mapping[str, Any]) -> DelayedSampleLimit | None:
+        """A task job whose objective carries samples trains them in its first optimizer step, within the limit of
+        Slime's parsed options (``harbor_rollouts.delayed_sample_limit``), which equals the facts' limit
+        (``SlimeFacts.delayed_sample_limit``); a job of another objective trains none."""
+        objective = resolve_objective(self.job_parameters(parameters).objective, self.objectives)
+        if not objective.carries_samples:
+            return None
+        check_delayed_task_job(self.args, objective)
+        return delayed_sample_limit(self.args)
 
 
 class SlimeJobRunner(SlimeJobs):
@@ -644,21 +670,41 @@ class SlimeJobRunner(SlimeJobs):
         """Train a task job with Slime's own loop, whose generate step runs one Harbor rollout of each sample's task.
 
         The job trains every task at least once: the last rollout's batch wraps to the first tasks when the tasks do
-        not fill it, as Slime's data source wraps to its next epoch.
+        not fill it, as Slime's data source wraps to its next epoch. When the job's objective carries samples, the
+        first rollout leads with the delayed groups, which hold the job data's delayed samples, so the rollouts hold
+        the tasks and those groups.
         """
         done = self.resume_slime_loop(job, directory)
+        data = job.read_data()
+        objective = resolve_objective(self.job_parameters(job.parameters).objective, self.objectives)
         tasks = tuple(
             # The task's path keeps its links: prepared task images name each task by its os.path.abspath.
             (task_name(item), os.path.abspath(item.task_path))
-            for item in job.read_data().samples
+            for item in data.samples
             if isinstance(item, TaskSample)
         )
+        # ``check_job`` refused delayed samples that the objective or the options cannot train.
+        delayed = data.delayed if objective.carries_samples else ()
+        if objective.carries_samples:
+            write_delayed_rows(directory, delayed)
         source = TaskJobSource(
-            job.job_id, uuid.uuid4().hex, tasks, settings, str(directory.resolve()), self.train_timeout_s, done
+            job.job_id,
+            uuid.uuid4().hex,
+            tasks,
+            settings,
+            str(directory.resolve()),
+            self.train_timeout_s,
+            done,
+            carries_samples=objective.carries_samples,
+            delayed_count=len(delayed),
+            advantage_rule=objective.advantage_rule,
         )
         write_json(self.root / DATASET_FILE, source.to_record())
-        total = math.ceil(len(tasks) / self.args.rollout_batch_size)
+        prompts = len(tasks) + source.delayed_groups(self.args.n_samples_per_prompt)
+        total = math.ceil(prompts / self.args.rollout_batch_size)
         metrics = self.run_slime_loop(job, directory, done, total, save_interval, source)
+        if objective.carries_samples:
+            metrics["delayed_samples"] = len(delayed)
         names = [name for name, _ in tasks]
         return {"task_rollouts": total, **metrics, **task_job_metrics(names, read_task_rollout_results(directory))}
 
@@ -695,13 +741,16 @@ class SlimeJobRunner(SlimeJobs):
         Each rollout runs Slime's sequence: the engines take the workers' weights, generate the rollout and release
         their memory, and the workers train it. Every ``save_interval`` rollouts (None: only the last) and the last
         save a checkpoint, whose step counts the job's rollouts. With ``tasks``, a rollout whose prompt groups cannot
-        train fails the job (``check_rollout_can_train``).
+        train fails the job (``check_rollout_can_train``). A job that carries samples ranks its checkpoint for
+        retention by the mean reward of the rollout's task rollouts, since Slime's raw reward also counts its delayed
+        rows.
         """
         if self.rollout_group is None:
             raise RuntimeError("Slime's own loop rolls out on the serving session, which this runner lacks")
         interval = save_interval or total
         metrics: dict[str, Any] = {}
         results_read = 0
+        rollout_results: list[TaskRolloutResult] = []
         for index in range(done, total):
             if self.stopping(directory):
                 break
@@ -711,7 +760,10 @@ class SlimeJobRunner(SlimeJobs):
             self.rollout_group.release()
             if tasks is not None:
                 results = [r for r in read_task_rollout_results(directory) if r.token == tasks.token]
-                check_rollout_can_train(results[results_read:], group_size=2 if has_group_baseline(self.args) else 1)
+                rollout_results = results[results_read:]
+                # A rule of the objective centers each reward on its group, as Slime's group baseline does.
+                centered = tasks.advantage_rule is not None or has_group_baseline(self.args)
+                check_rollout_can_train(rollout_results, group_size=2 if centered else 1)
                 results_read = len(results)
             self.resolve(self.group.async_train(rollout_id, data))
             rollout_metrics = merge_rank_metrics(self.resolve(self.group.async_pop_metrics()))
@@ -722,6 +774,9 @@ class SlimeJobRunner(SlimeJobs):
                 continue
             rollout = SlimeRound(rollout_id, step, None, None, None, {})
             reward = rollout_metrics.get("rollout/raw_reward", rollout_metrics.get("rollout/rewards", 0.0))
+            if tasks is not None and tasks.carries_samples:
+                rewards = [result.reward for result in rollout_results if result.reward is not None]
+                reward = math.fsum(rewards) / len(rewards) if rewards else 0.0
             protected = set() if self.loaded_rollout_id is None else {self.loaded_rollout_id}
             with self.storage.admit(rollout_id=rollout_id, active_rollouts=protected) as storage_plan:
                 if storage_plan["blocked"]:
@@ -901,6 +956,21 @@ class SlimeTrainingComponent(SlimeJobs):
                 "the --megatron-lora-* options with their full names"
             )
         super().__init__(args, lora=lora, objectives=settings.objectives)
+
+    def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
+        """The checks of ``SlimeJobs.check_task_jobs``, and for an objective that carries samples, that the options as
+        written state the delayed sample limit that Slime parsed: control builds the job data with the facts' limit
+        (``SlimeFacts.delayed_sample_limit``)."""
+        super().check_task_jobs(parameters)
+        parsed = self.delayed_sample_limit(parameters)
+        written_facts = SlimeFacts.from_arguments(self.settings.arguments, objectives=self.objectives)
+        written = written_facts.delayed_sample_limit(parameters)
+        if written != parsed:
+            raise ValueError(
+                f"Slime's options as written state the delayed sample limit {written}, but Slime parsed {parsed}: "
+                "write --rollout-batch-size, --global-batch-size, --n-samples-per-prompt and the --rollout-* "
+                "sampling options with their full names"
+            )
 
     def check_start(self, job: TrainingJob, parameters: SlimeJobParameters) -> None:
         """A job's driver loads the checkpoint that the job continues: any rollout whose Megatron checkpoint

@@ -113,9 +113,10 @@ class Jobs(ABC, Plugin):
     accepts_imported_tasks: bool = False
     #: Whether ``make_job_data`` reads each sample on its own, so that the data of one job is the data of its
     #: batches, in order: ``make_job_data(first + second).samples`` equals
-    #: ``make_job_data(first).samples + make_job_data(second).samples`` for every split of the samples.
-    #: A stage that compares, groups, sorts or counts the samples of a job leaves this False, and the pipeline then
-    #: gives it every sample of the job at once, as before.
+    #: ``make_job_data(first).samples + make_job_data(second).samples`` for every split of the samples, and the data
+    #: carries no delayed samples (``JobData.delayed``).
+    #: A stage that compares, groups, sorts or counts the samples of a job, or adds delayed samples to its data,
+    #: leaves this False, and the pipeline then gives it every sample of the job at once, as before.
     #: With True, the pipeline builds a request's job data in batches and holds one batch, so its memory does not
     #: grow with the number of samples that the request names (``TrainingPipeline.build_job_data``).
     builds_job_data_in_batches: bool = False

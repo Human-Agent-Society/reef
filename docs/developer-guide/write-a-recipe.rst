@@ -645,6 +645,11 @@ Less common parts of a recipe
   ``TaskGenerator`` makes (`generator.py <../../reef/recipe/generated_tasks/generator.py>`__;
   `Generated tasks <../reference/configuration-generated-tasks.rst>`__).
   `SPADE <../../recipes/beta/spade/README.md>`__ is an example.
+- **Delayed samples.** A task job that also trains earlier served calls, each with an advantage that the recipe
+  gives, such as SPADE's Designer replies: the recipe returns True from ``carries_delayed_samples()``, and its jobs
+  class puts the calls in ``JobData.delayed`` within ``context.delayed_sample_limit``
+  (`job_data.py <../../reef/core/job_data.py>`__;
+  `Designer replies <../reference/configuration-generated-tasks.rst#designer-replies>`__).
 - **A method without a recipe class.** A deployment selects ``reef.recipe.harness:HarnessEvolutionRecipe`` and
   names the method in ``recipe.config.evolution.method``. A method that is only prompts uses ``AgentMethod`` and
   its `agent protocol <../../reef/train/harness_backend/agent/protocol.md>`__.

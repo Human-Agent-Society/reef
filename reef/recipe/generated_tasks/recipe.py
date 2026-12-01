@@ -14,11 +14,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
 from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.generated_tasks.jobs import GeneratedTaskJobData
 from reef.recipe.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples import Samples
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -39,7 +41,11 @@ class GeneratedTaskRecipe(WeightTrainingRecipe):
     says in the backend's own shape: ``objective``, a dotted reference to a method
     that the deployment provides, and the rollouts (``rollout`` on Tinker, ``harbor``
     on Slime). The recipe requires both: the deployment's training component checks them
-    (``reef.control.scenario.live_objects.check_recipe_objects``).
+    (``reef.control.scenario.live_objects.check_recipe_objects``). With ``recipe.samples.designer_delay``
+    above 0, the task jobs also train the Designer's replies (``carries_delayed_samples``),
+    so the training backend and the objective must train delayed samples: ``check_recipe_objects``
+    refuses the deployment otherwise, and the stages build only the delayed samples that the
+    backend's limit keeps.
 
     Enabled rounds save each task and its train/eval split in the scenario's task store before their rollouts run.
     Eval tasks stay in the store without rollouts or training feedback.
@@ -54,10 +60,23 @@ class GeneratedTaskRecipe(WeightTrainingRecipe):
     # samples: where the samples come from. GeneratedTaskSamples starts each round of task generation and hands
     # each saved train task to the pipeline as a task sample. It makes no sample from a report.
     samples = GeneratedTaskSamples
-    # samples, the data of one job: GeneratedTaskJobData holds the tasks of the next job as they come.
+    # samples, the data of one job: GeneratedTaskJobData holds the tasks of the next job as they come, and the
+    # Designer replies that the job carries.
     jobs = GeneratedTaskJobData
     # training: the recipe names no algorithm. The deployment names the objective and the rollouts in
     # recipe.config.job_parameters, and the training service rolls the tasks out and trains on their rollouts.
     algorithm = None
     # evaluation: every new version serves at once. The deployment's activation section can name another rule.
     evaluation = AlwaysActivate
+
+    def carries_delayed_samples(self) -> bool:
+        """Whether the record-to-sample stage is a ``GeneratedTaskSamples`` whose ``designer_delay`` is above 0. A
+        config that the stage refuses carries none here: the stage refuses it when a scenario builds it."""
+        stage = self.stages().record2sample
+        stage_class = Samples.referenced_class(stage)
+        if not issubclass(stage_class, GeneratedTaskSamples):
+            return False
+        try:
+            return stage_class.settings_type.parse(stage.config, plugin_class=stage_class).designer_delay > 0
+        except PluginConfigError:
+            return False

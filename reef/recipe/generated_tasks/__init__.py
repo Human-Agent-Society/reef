@@ -21,8 +21,9 @@ generator's method:
 - ``jobs``: control. ``GeneratedTaskJobData`` makes task jobs of the generated tasks, which the
   training component rolls out on its own sampler.
 - ``stages``: the old path of these classes, which stays importable.
-- ``results``: each train task's first rollout result and the generations
-  delivered to the generator, kept in the task store's documents.
+- ``results``: each train task's first rollout result, the generations
+  delivered to the generator and the Designer replies that train
+  (``DesignerReplies``), kept in the task store's documents.
 - ``training``: how the stage trains its train tasks (``TaskTraining``): once
   each (``SingleUseTraining``), or again from a training pool, and the task
   samples that both read.

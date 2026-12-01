@@ -538,6 +538,11 @@ factory builds (`reef/train/component.py <../../reef/train/component.py>`__).
      - No
      - Before a job enters the queue
      - Nothing; a raise refuses the job, and the job uses no sample
+   * - ``TrainingBackendFacts.delayed_sample_limit(parameters)``, ``TrainingComponent.delayed_sample_limit(parameters)``
+     - No
+     - A recipe's task jobs carry delayed samples (``recipe.samples.designer-delay`` above 0)
+     - The ``DelayedSampleLimit`` of a task job with ``parameters``, the same in the facts and the component.
+       ``None``, the default, or a ``ValueError`` makes every service refuse ``designer-delay`` at start.
 
 ``InProcessTrainingDeployment`` writes ``prepare`` and ``component_config`` for a backend that runs in the Reef
 process: the subclass names only its factory. The test double of the repository is such a backend

@@ -185,11 +185,13 @@ def test_in_process_serving_boots_on_cpu_without_loading_slime_or_ray(tmp_path):
     config_path = tmp_path / "serve.yaml"
     config_path.write_text(yaml.safe_dump(raw))
     # The recipe names its Slime algorithm class: the service imports at most the modules of the algorithm's base
-    # class and of Slime's objectives, which load no torch, and nothing else of the Slime backend.
+    # class and of Slime's objectives (the group advantage rule of a task job's objective is one), which load no
+    # torch, and nothing else of the Slime backend.
     script = """
 import sys
 SLIME_OBJECTIVE_MODULES = {
-    'reef.train.slime_backend.' + name for name in ('algorithm', 'objectives', 'policy_rows', 'schedule', 'signals')
+    'reef.train.slime_backend.' + name
+    for name in ('algorithm', 'group_advantages', 'objectives', 'policy_rows', 'schedule', 'signals')
 }
 class NoGPU:
     def find_spec(self, fullname, path=None, target=None):

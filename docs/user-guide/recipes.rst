@@ -77,8 +77,8 @@ defines your own.
      - Verifier scores of the tasks
      - Slime, Tinker
    * - `SPADE <../../recipes/beta/spade/README.md>`__ (beta)
-     - Weights, on tasks that the same policy writes
-     - Verifier scores of the tasks
+     - Weights, on tasks that the same policy writes, and on its Designer replies (Slime)
+     - Verifier scores of the tasks; the Designer's task scores
      - Slime, Tinker
 
 Choose by what you train and the feedback you have. Weights need `Slime with GPUs <evolve-your-model.rst>`__ or

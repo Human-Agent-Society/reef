@@ -195,7 +195,7 @@ built-in generated-task recipe runs the tasks and trains on them. Writing, check
 (`reef.samples.generator`, the generator `reef serve` starts beside the
 Reef server). The package holds the method: the Designer's adversarial
 experience section, the hint arm each task asks for, and the hint based regret
-reported against the Designer's receipt. The Designer's own training follows.
+reported against the Designer's receipt. On Slime, a task job also trains the Designer's replies of an earlier generation (`train_designer`, `designer-delay`).
 
 [AutoEnvScaling](beta/autoenvscaling/README.md) (preprint forthcoming) is beta
 under `recipes/beta/autoenvscaling/`. It is a task generator: a coding agent
