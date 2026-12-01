@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from reef.core.evaluation import Evaluation
 from reef.recipe.base import Recipe, WeightTrainingRecipe
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.train.objectives import declared_algorithms
@@ -71,6 +72,8 @@ def test_a_recipe_class_names_one_class_for_each_service(recipe: type[Recipe]) -
         reference(recipe), set()
     )
     assert not overridden, f"{reference(recipe)} overrides {', '.join(sorted(overridden))}: name the classes instead"
+    # One base class for the evaluation of every recipe, weights or harness.
+    assert issubclass(recipe.evaluation, Evaluation)
     if issubclass(recipe, WeightTrainingRecipe):
         # The table of references is the one that the algorithm gives: the recipe writes none of its own.
         assert recipe.objectives == declared_algorithms(recipe.algorithm)[1]

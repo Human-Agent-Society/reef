@@ -72,7 +72,7 @@ RECIPE_CARDS = [
     (2, 3, 4, "jobs", ["`make_job_data", "the data of a job"]),
     (4, 4, 5, "algorithm", ["`prepare_job", "and the loss"]),
     (2, 5, 6, "Commits it", ["as a new version:", "nothing to write"]),
-    (5, 6, 7, "evaluation", ["`ActivationRule", "whether it serves"]),
+    (5, 6, 7, "evaluation", ["`accepts", "whether it serves"]),
     (1, 7, 8, "Serves it", ["nothing to write"]),
 ]
 RECIPE_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (10, 2)]
@@ -325,8 +325,8 @@ def recipe_by_service(theme: str, fonts) -> str:
         "report holds. The samples service calls make_sample of the class samples: the sample of a report. "
         "Control calls make_job_data of the class jobs: the data of a job. The training service calls "
         "prepare_job of the class algorithm, and then its loss. Control commits a version: nothing to write. "
-        "The class evaluation, an ActivationRule, decides whether the version serves. Inference serves it: "
-        "nothing to write.",
+        "Reef calls accepts of the class evaluation, which decides whether the version serves. Inference serves "
+        "it: nothing to write.",
         "The five classes of a recipe",
         "A recipe names one class at each of the steps 2 to 5 and 7. Reef does the other steps.",
         RECIPE_LAYOUT,

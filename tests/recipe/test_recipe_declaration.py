@@ -8,13 +8,21 @@ from typing import Any
 
 import pytest
 
-from reef.core.activation import ActivationRule, MadeArtifact
+from reef.core.activation import MadeArtifact
 from reef.core.config import config_option
-from reef.core.evaluation import PolicyEvaluation
+from reef.core.evaluation import (
+    Evaluation,
+    PolicyEvaluation,
+    PolicyHarness,
+    PolicyModel,
+    RolloutScore,
+    RolloutScores,
+    VersionScores,
+)
 from reef.core.job_data import JobData, Sample, SampleKind
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.reports import ReportBase
-from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
+from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
 from reef.recipe import WeightTrainingRecipe, load_recipe
 from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
@@ -153,16 +161,14 @@ class MyTinkerObjective(TinkerObjective):
         return TinkerSignal("train", {})
 
 
-class PassingVersions(ActivationRule):
-    """Serve a new version only after an evaluation of it, when the mean score is at least a half."""
+class PassingVersions(Evaluation):
+    """Accept a new version when its mean score on the evaluation tasks is at least a half."""
 
-    def activates(self, made: MadeArtifact) -> bool:
-        # Asked when training makes the version: do not serve it yet.
-        return False
+    # The decision reads the scores of the new version. Reef runs the evaluation tasks with it first.
+    sides = ("candidate",)
 
-    def activates_evaluated(self, artifact_id: str, evaluation: PolicyEvaluation) -> bool:
-        # Asked when the evaluation service scored the version on the scenario's tasks.
-        return evaluation.mean_score is not None and evaluation.mean_score >= 0.5
+    def accepts(self, scores: VersionScores) -> bool:
+        return scores.mean_score is not None and scores.mean_score >= 0.5
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -218,9 +224,18 @@ def test_the_declared_classes_are_what_each_service_reads() -> None:
 @pytest.mark.unit
 def test_the_evaluation_class_decides_whether_a_new_version_serves() -> None:
     settings = {"pipeline": {"sample2job": {"config": {"job-samples": 2}}}}
-    # Without an activation section, the recipe's class is the rule.
+    # Without an activation section, the recipe's class decides. It reads scores, so a new version does not serve
+    # when training makes it: it serves after the evaluation service scored it, when the class accepts the scores.
     rule = load_recipe(DeclaredRecipe, settings, {}).activation_rule()
-    assert isinstance(rule, PassingVersions) and not rule.activates(MadeArtifact("weights"))
+    assert isinstance(rule, EvaluationActivation) and isinstance(rule.evaluation, PassingVersions)
+    assert rule.reads_scores() and not rule.activates(MadeArtifact("weights"))
+
+    def scored(*values: float) -> PolicyEvaluation:
+        scores = RolloutScores((("task", tuple(RolloutScore.scored(value) for value in values)),))
+        return PolicyEvaluation(PolicyHarness("terminus-2"), PolicyModel("m"), scores)
+
+    assert rule.activates_evaluated("artifact:1", scored(1.0, 0.0))
+    assert not rule.activates_evaluated("artifact:1", scored(0.0, 0.0))
     # The deployment's activation section names another rule in its place.
     never = load_recipe(DeclaredRecipe, {**settings, "activation": {"module": "never"}}, {})
     assert isinstance(never.activation_rule(), NeverActivate)
@@ -228,8 +243,18 @@ def test_the_evaluation_class_decides_whether_a_new_version_serves() -> None:
     assert OlderRecipe.evaluation is AlwaysActivate
     assert isinstance(load_recipe(OlderRecipe, settings, {}).activation_rule(), AlwaysActivate)
 
-    with pytest.raises(TypeError, match=r"Broken\.evaluation is an ActivationRule class"):
+    with pytest.raises(TypeError, match=r"Broken\.evaluation is an Evaluation class"):
         type("Broken", (WeightTrainingRecipe,), {"evaluation": "always"})
+
+    class BetterThanCurrent(Evaluation):
+        sides = ("candidate", "current")
+
+        def accepts(self, scores: VersionScores) -> bool:
+            return (scores.mean_score or 0.0) > (scores.current_mean_score or 0.0)
+
+    # Reef scores only the new version of a weight recipe.
+    with pytest.raises(TypeError, match=r"Compared\.evaluation reads the scores of the current version"):
+        type("Compared", (WeightTrainingRecipe,), {"evaluation": BetterThanCurrent})
 
     @dataclass(frozen=True, kw_only=True)
     class ThresholdRecipe(DeclaredRecipe):

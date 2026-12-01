@@ -296,8 +296,9 @@ Every ending of ``run`` writes the archive to ``state/`` (``GEPA.finish``).
 
 **Class:** ``ValidationMeanPolicy`` (`evaluation.py <../../recipes/gepa/evaluation.py>`__), written by GEPA.
 
-**Implements:** ``setting_defaults``. It keeps the ``evaluate`` and the ``decide`` of Reef's ``ComparePolicy``
-(`definition <../developer-guide/write-a-recipe.rst#a-recipe-that-evolves-a-harness>`__).
+**Implements:** ``setting_defaults``. It keeps the decision of Reef's ``ComparePolicy``, an ``Evaluation`` that
+reads the scores of the child and of the served tree
+(`definition <../developer-guide/write-a-recipe.rst#the-evaluation-evaluation>`__).
 
 GEPA needs a validation pass, so that the tree with the highest mean score on the evaluation tasks serves. When
 ``run`` leaves a child, the training service calls the policy in the same job. ``evaluate`` runs the child on every

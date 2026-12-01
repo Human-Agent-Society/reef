@@ -15,10 +15,11 @@ from reef.artifact.artifact import Artifact, ArtifactValidator
 from reef.artifact.components import AcceptAnyArtifact, ComponentSpec, ScenarioComponents
 from reef.artifact.repository import DefaultStart
 from reef.core.activation import ActivationRule
+from reef.core.evaluation import Evaluation
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports import ReportBase
-from reef.evaluation.activation import AlwaysActivate, build_activation_rule
+from reef.evaluation.activation import AlwaysActivate, EvaluationActivation, build_activation_rule
 from reef.recipe.config_fields import config_field
 from reef.recipe.errors import RecipeConfigError
 from reef.samples import NoSamples, Record2Sample
@@ -231,13 +232,14 @@ class WeightTrainingRecipe(Recipe):
     its ``prepare_job`` decides whether the job trains, and gives the advantages and the algorithm's state; at each
     optimizer step, the class gives the loss and what the loss needs. None gives a job no default algorithm."""
 
-    evaluation: ClassVar[type[ActivationRule]] = AlwaysActivate
-    """Evaluation: the rule that decides whether a version that training made serves, an ``ActivationRule`` class.
-    Control asks ``activates(made)`` when training makes the version. When the scenario evaluates its new versions,
-    the evaluation service scores the version on the scenario's tasks, and Reef asks
-    ``activates_evaluated(artifact_id, evaluation)``. The default, ``AlwaysActivate``, serves every version at
-    once. Reef builds the class without config. The deployment's ``activation`` section names another rule, with
-    its config, in place of this one, and a scenario can select a built-in rule for itself."""
+    evaluation: ClassVar[type[Evaluation]] = AlwaysActivate
+    """Evaluation: the class that decides whether a version that training made serves, an ``Evaluation`` class.
+    A class without sides decides when training makes the version: Reef asks ``accepts`` with no scores. For a
+    class that reads the candidate's scores, the evaluation service scores the version on the scenario's tasks
+    (``artifact_evaluation``), and Reef asks ``accepts`` with those scores. A weight recipe has no scores of the
+    current version, so the class does not name that side. The default, ``AlwaysActivate``, serves every version at
+    once. Reef builds the class without arguments. The deployment's ``activation`` section names a rule, with its
+    config, in place of this class, and a scenario can select a built-in rule for itself."""
 
     objective: ClassVar[ObjectiveDeclaration] = None
     """The older form of the training declaration: a separate class that prepares each job, beside
@@ -263,8 +265,13 @@ class WeightTrainingRecipe(Recipe):
             for backend, provided in cls.objectives.items()
         ):
             raise TypeError(f"{cls.__name__}.objectives must map a backend name to its RecipeObjectives")
-        if not (isinstance(cls.evaluation, type) and issubclass(cls.evaluation, ActivationRule)):
-            raise TypeError(f"{cls.__name__}.evaluation is an ActivationRule class, not {cls.evaluation!r}")
+        if not (isinstance(cls.evaluation, type) and issubclass(cls.evaluation, Evaluation)):
+            raise TypeError(f"{cls.__name__}.evaluation is an Evaluation class, not {cls.evaluation!r}")
+        if "current" in cls.evaluation.sides:
+            raise TypeError(
+                f"{cls.__name__}.evaluation reads the scores of the current version: Reef scores only the new "
+                "version of a weight recipe, so the class names the side 'candidate' or no side"
+            )
 
     def __post_init__(self) -> None:
         """Check the fields of ``Recipe``, and that :attr:`evaluation` builds without config."""
@@ -276,6 +283,8 @@ class WeightTrainingRecipe(Recipe):
         names, such as a scenario's own rule, else the ``activation`` section's, else :attr:`evaluation`."""
         if reference is None and self.activation is None:
             evaluation = type(self).evaluation
+            if not issubclass(evaluation, ActivationRule):
+                return EvaluationActivation(evaluation())
             try:
                 return evaluation.from_config({})
             except PluginConfigError as exc:

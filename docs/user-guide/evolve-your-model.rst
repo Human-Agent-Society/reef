@@ -235,11 +235,12 @@ Each numbered step is a function of the distillation library that SDFT shares wi
 
 **Class:** ``AlwaysActivate`` (`activation.py <../../reef/evaluation/activation.py>`__), a class that Reef has.
 
-**Implements:** ``activates(made)``
+**Implements:** ``accepts(scores)``, with no sides
 (`definition <../developer-guide/write-a-recipe.rst#the-evaluation-evaluation>`__).
 
-Every version that a job trains serves at once. To serve a version only after it passes tasks, name the rule
-``evaluated`` in the deployment's ``activation`` section.
+The class accepts every version without scores. So every version that a job trains serves at once, and no
+evaluation task runs. To serve a version only after it passes tasks, name the rule ``evaluated`` in the
+deployment's ``activation`` section, or write an ``Evaluation`` that reads the scores of the new version.
 
 Run it
 ------

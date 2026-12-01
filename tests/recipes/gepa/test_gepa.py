@@ -43,11 +43,11 @@ from recipes.gepa import (
 )
 from recipes.gepa.algorithm import ARCHIVE_FILE, archive_for_job
 from recipes.gepa.archive import Archive, Candidate
-from reef.core.evaluation import RolloutScore
+from reef.core.evaluation import Evaluation, RolloutScore, VersionScores
 from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
-from reef.evaluation.harness import DecisionRecord, FailureObservation, History, RunRecord
+from reef.evaluation.harness import DecisionRecord, EvaluationPolicy, FailureObservation, History, RunRecord
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TaskResult
@@ -594,6 +594,29 @@ def test_the_recipe_class_names_one_class_for_each_service(tmp_path: Path) -> No
         assert (selection.statistic, selection.min_margin) == ("mean", 0.0)
         with pytest.raises(ValueError, match="statistic must be mean, not wins"):
             ValidationMeanPolicy(backend, statistic="wins")
+    finally:
+        backend.close()
+
+
+def test_a_recipe_runs_an_evaluation_class_of_its_own_as_its_policy(tmp_path: Path) -> None:
+    class BetterMean(Evaluation):
+        sides = ("candidate", "current")
+
+        def accepts(self, scores: VersionScores) -> bool:
+            mine, theirs = scores.mean_score, scores.current_mean_score
+            return mine is not None and theirs is not None and mine > theirs
+
+    class OwnEvaluationGEPA(GEPARecipe):
+        evaluation = BetterMean
+
+    built = load_recipe(OwnEvaluationGEPA, recipe_config(tmp_path), {})
+    # The class reads the scores of both trees, so the job runs the sides of the compare policy.
+    assert built.evaluation_settings.policy == "compare"
+    live = configured_live(built)
+    backend = build_harness_backend(built, live)
+    try:
+        selection = harness_component(live).build_policy(backend)
+        assert type(selection) is EvaluationPolicy and type(selection.evaluation) is BetterMean
     finally:
         backend.close()
 

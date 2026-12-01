@@ -32,9 +32,9 @@ has a base class, and the base class says what you implement:
      - ``Algorithm``
      - ``prepare_job(data, state)`` and the loss
    * - ``evaluation``
-     - Does the new version serve?
-     - ``ActivationRule``
-     - ``activates(made)``
+     - Does Reef accept the new version?
+     - ``Evaluation``
+     - ``accepts(scores)``
 
 The recipe itself is a subclass of ``WeightTrainingRecipe``, and ``reef.recipe`` exports it with the five base
 classes. For each class you either write a subclass of the base class, or name a class that Reef has. This page
@@ -93,13 +93,13 @@ The loop calls the classes in this order. The names are short for the real ones:
 
    # control, for each checkpoint
    version = commit(checkpoint)
-   if recipe.evaluation.activates(version):                # 5. evaluation: serve it at once?
-       serve(version)                                      # inference loads it
 
-   # evaluation service, for each version, when the scenario has evaluation tasks
-   evaluation = run(tasks, version)                        # the score of each task with the new version
-   if recipe.evaluation.activates_evaluated(version, evaluation):
-       serve(version)                                      # 5. evaluation: serve it after its scores?
+   # evaluation service, for a recipe whose evaluation reads scores
+   scores = run(tasks, version)                            # the score of each evaluation task with the new version
+
+   # control
+   if recipe.evaluation.accepts(scores):                   # 5. evaluation
+       serve(version)                                      # inference loads it
 
 1. The report (control)
 -----------------------
@@ -375,7 +375,8 @@ on a prompt dataset or on tasks. A deployment sets the options of an algorithm u
 5. The evaluation (evaluation)
 ------------------------------
 
-The evaluation class decides whether a version that training made serves.
+The evaluation class decides whether Reef accepts a version that training made. It reads the scores of the version
+on the evaluation tasks.
 
 .. list-table::
    :header-rows: 1
@@ -383,66 +384,114 @@ The evaluation class decides whether a version that training made serves.
    * - Part
      - Definition
    * - Base class
-     - ``ActivationRule`` (`activation.py <../../reef/core/activation.py>`__)
+     - ``Evaluation`` (`evaluation.py <../../reef/core/evaluation.py>`__)
    * - Reef calls it
-     - In the control service: ``activates(made)`` when training makes a version, and
-       ``activates_evaluated(artifact_id, evaluation)`` when the evaluation service has scored the version
+     - After training made a version. For a class that reads scores, Reef first runs the evaluation tasks with
+       the new version
    * - You implement
-     - ``activates(made)``, and ``activates_evaluated(artifact_id, evaluation)`` for a rule that reads the
-       scores. The default of the second method is ``False``
+     - ``accepts(scores)``, and the attribute ``sides``: the versions whose scores the method reads
    * - Input
-     - ``made``: the new version, a ``MadeArtifact``. ``evaluation``: a ``PolicyEvaluation`` with the score of
-       each evaluation run and their ``mean_score``
+     - ``scores``, a ``VersionScores``. ``scores.candidate`` holds the score of each evaluation run of the new
+       version, and ``scores.mean_score`` is their mean. With the side ``current``, ``scores.current`` holds the
+       scores of the version that the new one would replace, on the same tasks
    * - Output
-     - ``True``: Reef serves the version. ``False``: the version is stored, and it does not serve
+     - ``True``: Reef accepts the version
    * - Rules
-     - Each method decides from its arguments alone. Reef builds the class without arguments
+     - The method decides from ``scores`` alone. Reef builds the class without arguments
 
-The evaluation service scores a version only when the scenario has evaluation tasks: the setting
-``artifact_evaluation`` of the scenario
-(`scenario settings <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). It runs each
-task with the new version, and then Reef asks ``activates_evaluated``.
+``sides`` says what Reef runs before it asks:
 
-**The example.** ``minimal`` names ``AlwaysActivate``, a class that Reef has: every version serves at once, and no
-task runs.
+.. list-table::
+   :header-rows: 1
 
-**An evaluation class of your own.** This rule serves a version only after its evaluation, when the mean score is
-at least a half (`test_recipe_declaration.py <../../tests/recipe/test_recipe_declaration.py>`__):
+   * - ``sides``
+     - What Reef runs
+     - What ``accepts`` gets
+   * - ``()``
+     - No task
+     - No scores
+   * - ``("candidate",)``, the default
+     - The evaluation tasks, with the new version
+     - ``scores.candidate``
+   * - ``("candidate", "current")``
+     - The evaluation tasks, with the new version and with the version that it would replace
+     - ``scores.candidate`` and ``scores.current``. Only a harness recipe has this side
+
+One base class serves both kinds of recipe. What an accepted version is, and where the tasks come from, differ:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Kind of recipe
+     - An accepted version
+     - A version that is not accepted
+     - The evaluation tasks
+   * - Weights
+     - Serves
+     - Is stored, and does not serve
+     - The setting ``artifact_evaluation`` of the scenario
+       (`scenario settings <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). The
+       evaluation service runs them
+   * - Harness
+     - Is kept as a new version of the tree
+     - Is dropped
+     - ``evolution.evaluation`` of the deployment. The job runs them, after the method
+
+**The example.** ``minimal`` names ``AlwaysActivate``, a class that Reef has: it has no sides, and it accepts
+every version. So every version serves at once, and no task runs.
+
+**An evaluation class of your own.** This class accepts a version when its mean score on the evaluation tasks is at
+least a half (`test_recipe_declaration.py <../../tests/recipe/test_recipe_declaration.py>`__):
 
 .. code:: python
 
-   class PassingVersions(ActivationRule):
-       """Serve a new version only after an evaluation of it, when the mean score is at least a half."""
+   class PassingVersions(Evaluation):
+       """Accept a new version when its mean score on the evaluation tasks is at least a half."""
 
-       def activates(self, made: MadeArtifact) -> bool:
-           # Asked when training makes the version: do not serve it yet.
-           return False
+       # The decision reads the scores of the new version. Reef runs the evaluation tasks with it first.
+       sides = ("candidate",)
 
-       def activates_evaluated(self, artifact_id: str, evaluation: PolicyEvaluation) -> bool:
-           # Asked when the evaluation service scored the version on the scenario's tasks.
-           return evaluation.mean_score is not None and evaluation.mean_score >= 0.5
+       def accepts(self, scores: VersionScores) -> bool:
+           return scores.mean_score is not None and scores.mean_score >= 0.5
 
-**Classes that Reef has.**
+**Classes that Reef has.** Each one is an ``Evaluation``:
 
 .. list-table::
    :header-rows: 1
 
    * - Class
-     - Name in a deployment
-     - A new version serves
+     - Kind of recipe
+     - Sides
+     - Accepts
    * - ``AlwaysActivate``
-     - ``always``
-     - At once. The default of a recipe
+     - Weights
+     - None
+     - Every version. The default of a weight recipe
    * - ``NeverActivate``
-     - ``never``
-     - When a person selects it (`Use Reef <../user-guide/use-reef.rst>`__, step 5)
+     - Weights
+     - None
+     - No version. A person selects what serves (`Use Reef <../user-guide/use-reef.rst>`__, step 5)
    * - ``EvaluatedActivation``
-     - ``evaluated``
-     - After its evaluation, when the mean score is at least ``min_mean_score``
+     - Weights
+     - The candidate
+     - A version whose mean score is at least ``min_mean_score``
+   * - ``NoEvaluationPolicy``
+     - Harness
+     - None
+     - Every tree
+   * - ``FloorPolicy``
+     - Harness
+     - The candidate
+     - A tree whose every task reaches ``floor_score``
+   * - ``ComparePolicy``
+     - Harness
+     - The candidate and the current tree
+     - A tree that scores better than the current tree
 
-A deployment can name another rule in place of the recipe's class, in its ``activation`` section
-(`the activation section <../reference/configuration-recipe.rst#the-activation-section>`__). A rule with settings,
-such as ``evaluated``, gets them there.
+A deployment can name another class in place of the recipe's: for a weight recipe in its ``activation`` section
+(`the activation section <../reference/configuration-recipe.rst#the-activation-section>`__), and for a harness
+recipe in ``evolution.evaluation.policy``. A class with settings, such as ``EvaluatedActivation``, gets them
+there.
 
 6. Run the recipe
 -----------------
@@ -499,15 +548,15 @@ A recipe that evolves a harness
 -------------------------------
 
 A harness recipe has the same five attributes, and it subclasses ``HarnessEvolutionRecipe``. A version is a tree
-of text files, not weights. So two of the five classes have other base classes: the algorithm is a ``Method``,
-which edits the tree, and the evaluation is a ``PublicationPolicy``, which decides whether the edited tree is
-kept. The training service runs both in one job: first the method, then the policy on the method's tree.
+of text files, not weights. So one of the five classes has another base class: the algorithm is a ``Method``,
+which edits the tree. The evaluation is an ``Evaluation``, as for weights: it decides whether the edited tree is
+kept. The training service runs both in one job: first the method, then the evaluation of the method's tree.
 
 .. figure:: ../assets/harness-method-step-light.svg
-   :alt: One training job from the method's view. Reef writes a workspace: a copy of the head tree, the job's material and the method's state from the last job. The method reads it, calls the services and leaves a tree, its state and its output. Reef then checks the tree, runs the publication policy and applies the activation rule.
+   :alt: One training job from the method's view. Reef writes a workspace: a copy of the head tree, the job's material and the method's state from the last job. The method reads it, calls the services and leaves a tree, its state and its output. Reef then checks the tree, asks the evaluation whether it keeps the tree, and applies the activation rule.
    :width: 100%
 
-   One job of a harness recipe. Reef writes the workspace, the method edits the tree, and the policy decides
+   One job of a harness recipe. Reef writes the workspace, the method edits the tree, and the evaluation decides
    whether the tree is kept.
 
 .. list-table::
@@ -529,8 +578,8 @@ kept. The training service runs both in one job: first the method, then the poli
      - ``Method``
      - None: the recipe names it
    * - ``evaluation``
-     - ``PublicationPolicy``
-     - The policy that the deployment's ``evolution.evaluation.policy`` names
+     - ``Evaluation``
+     - The class that the deployment's ``evolution.evaluation.policy`` names: ``compare``, ``floor`` or ``none``
 
 **The algorithm of a harness recipe** is a ``Method``:
 
@@ -559,44 +608,12 @@ kept. The training service runs both in one job: first the method, then the poli
        the agent from ``job.services``. Wrap trace text in ``untrusted_text``, and keep credentials out of the
        tree
 
-**The evaluation of a harness recipe** is a ``PublicationPolicy``:
-
-.. list-table::
-   :header-rows: 1
-
-   * - Part
-     - Definition
-   * - Base class
-     - ``ComparePolicy``, ``FloorPolicy`` or ``NoEvaluationPolicy``
-       (`policy.py <../../reef/evaluation/harness/policy.py>`__)
-   * - Reef calls it
-     - In the training service, after the method: ``evaluate(candidate)`` runs the evaluation tasks with the
-       candidate tree, and ``decide(candidate, evaluation)`` reads their scores
-   * - You implement
-     - ``setting_defaults``: the recipe's defaults of the ``evolution.evaluation`` settings. For a decision of
-       your own, also ``decide(candidate, evaluation)``
-   * - Input
-     - ``candidate``: the tree of the job. ``evaluation``: the scores of the evaluation runs
-   * - Output
-     - A ``SelectionDecision``: whether the job keeps the tree, and the reason
-   * - Rules
-     - A deployment that sets another ``evolution.evaluation.policy`` gets Reef's policy of that name
-
-.. list-table::
-   :header-rows: 1
-
-   * - Policy that Reef has
-     - Name
-     - The job keeps the tree
-   * - ``ComparePolicy``
-     - ``compare``
-     - When the candidate scores better than the tree that serves, on the same tasks
-   * - ``FloorPolicy``
-     - ``floor``
-     - When every task of the candidate reaches ``floor_score``
-   * - ``NoEvaluationPolicy``
-     - ``none``
-     - Always: no task runs
+**The evaluation of a harness recipe** has the definition of
+`section 5 <#the-evaluation-evaluation>`__. The job scores the sides that the class names on the tasks of
+``evolution.evaluation``, and asks ``accepts`` with those scores. Reef has three classes for a harness recipe:
+``ComparePolicy``, ``FloorPolicy`` and ``NoEvaluationPolicy``. A subclass of one sets the recipe's defaults of the
+``evolution.evaluation`` settings in ``setting_defaults``
+(`policy.py <../../reef/evaluation/harness/policy.py>`__).
 
 A tree that the job keeps is a new version. The deployment's ``activation`` section then decides whether the
 version serves, as for weights. A tree that changes a part that the adapter marks for review waits for a person.

@@ -37,7 +37,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.core.activation import ActivationRule
 from reef.core.errors import ReefError, ScenarioCapacityFullError, ScenarioNotFoundError
 from reef.core.plugins import PluginConfigError
-from reef.evaluation.activation import EvaluatedActivation, activation_setting, scenario_activation_reference
+from reef.evaluation.activation import activation_setting, scenario_activation_reference
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import ExperimentReportQueue
 from reef.recipe.base import Recipe
@@ -345,7 +345,7 @@ class ScenarioRegistry:
                 activation=stored_activation,
             )
             rule = self.activation_rule(settings)
-            if artifact_evaluation is None and isinstance(rule, EvaluatedActivation):
+            if artifact_evaluation is None and rule.reads_scores():
                 raise ValueError(
                     "the evaluated activation activates an artifact only after its evaluation: "
                     "set artifact_evaluation, or select another activation"
@@ -619,9 +619,9 @@ class ScenarioRegistry:
         except BaseException:
             instance.close()
             raise
-        if settings.artifact_evaluation is None and isinstance(rule, EvaluatedActivation):
+        if settings.artifact_evaluation is None and rule.reads_scores():
             logger.warning(
-                "Scenario %r activates no new artifact: its activation is evaluated, and it has no artifact_evaluation",
+                "Scenario %r activates no new artifact: its activation reads scores, and it has no artifact_evaluation",
                 instance.name,
             )
 

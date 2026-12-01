@@ -69,7 +69,7 @@ The recipe class names the five classes
    evaluation = NoEvaluationPolicy
 
 The class subclasses ``HarnessEvolutionRecipe``. So the algorithm is a ``Method``, which edits the tree, and the
-evaluation is a ``PublicationPolicy``, which decides whether the job keeps the edited tree
+evaluation, an ``Evaluation`` as for weights, decides whether the job keeps the edited tree
 (`A recipe that evolves a harness <../developer-guide/write-a-recipe.rst#a-recipe-that-evolves-a-harness>`__).
 
 1. The report (control): no report is needed
@@ -214,8 +214,8 @@ header with the name and the description, then the title and the content:
 **Class:** ``NoEvaluationPolicy`` (`policy.py <../../reef/evaluation/harness/policy.py>`__), a class that Reef
 has.
 
-**Implements:** ``evaluate(candidate)`` and ``decide(candidate, evaluation)``
-(`definition <../developer-guide/write-a-recipe.rst#a-recipe-that-evolves-a-harness>`__).
+**Implements:** ``accepts(scores)``, with no sides
+(`definition <../developer-guide/write-a-recipe.rst#the-evaluation-evaluation>`__).
 
 The paper adds new items to the memory with "a simple addition operation". So ReasoningBank names the policy that
 keeps every tree that passed validation. The training service calls the policy in the same job, after ``run``

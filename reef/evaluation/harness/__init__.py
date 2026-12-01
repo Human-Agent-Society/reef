@@ -30,10 +30,12 @@ from reef.evaluation.harness.history import CandidateRecord, DecisionRecord, His
 from reef.evaluation.harness.policy import (
     POLICY_CLASSES,
     ComparePolicy,
+    EvaluationPolicy,
     FloorPolicy,
     NoEvaluationPolicy,
     PublicationPolicy,
     TaskScorePolicy,
+    policy_name_of,
 )
 from reef.evaluation.harness.runner import EvaluationWorkerPool, TaskEvaluationWorker, evaluation_selection
 from reef.evaluation.harness.scoring import (
@@ -53,6 +55,7 @@ __all__ = [
     "ComparePolicy",
     "DecisionRecord",
     "EvaluationContext",
+    "EvaluationPolicy",
     "EvaluationSettings",
     "EvaluationTasks",
     "EvaluationWorkerPool",
@@ -73,5 +76,6 @@ __all__ = [
     "TaskScorer",
     "VerifierRewardScorer",
     "evaluation_selection",
+    "policy_name_of",
     "verifier_reward",
 ]
