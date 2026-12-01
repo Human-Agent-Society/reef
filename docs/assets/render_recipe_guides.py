@@ -43,18 +43,23 @@ HARNESS_LANES = [*LANES, ("evaluation", "evaluation")]
 HARNESS_LANE_PITCH, HARNESS_CARD_WIDTH = 146, 134
 
 # A card: (lane, row, step number or None, title, lines). A line that starts with a backquote is code.
+# The loop of "Use Reef", with the evaluation service: step 7 runs only with the activation rule ``evaluated``.
 LOOP_CARDS = [
     (0, 0, None, "Calls the model", ["through Reef"]),
     (0, 1, None, "Reports the run", ["its receipt", "and a score"]),
-    (0, 6, None, "Calls again", ["gets the", "new version"]),
+    (0, 8, None, "Calls again", ["gets the", "new version"]),
     (1, 0, 1, "Answers the call", ["stores the record,", "returns its receipt"]),
     (2, 1, 2, "Checks the report", ["with the recipe's", "report type"]),
     (3, 2, 3, "Makes samples", ["from the report", "and its calls"]),
     (2, 3, 4, "Makes a job", ["when enough", "samples wait"]),
     (4, 4, 5, "Trains the job", ["saves a checkpoint"]),
-    (2, 5, 6, "Commits a version", ["decides whether", "it serves"]),
-    (1, 6, 7, "Serves it", ["on the same", "endpoint"]),
+    (2, 5, 6, "Commits it", ["as a new version"]),
+    (5, 6, 7, "Scores it on tasks", ["only with the rule", "`evaluated"]),
+    (2, 7, 8, "Activates it", ["by the activation", "rule"]),
+    (1, 8, 9, "Serves it", ["on the same", "endpoint"]),
 ]
+# The arrow from step 6 to step 8 is the default: the rule ``always`` asks for no evaluation.
+REEF_LOOP_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (8, 10), (10, 11), (11, 2)]
 RECIPE_CARDS = [
     (0, 0, None, "Calls the model", ["through Reef"]),
     (0, 1, None, "Reports the run", ["the fields of the", "report type"]),
@@ -150,6 +155,13 @@ class LoopLayout:
 
 
 LOOP_LAYOUT = LoopLayout(tuple(LANES), tuple(LOOP_ARROWS))
+REEF_LOOP_LAYOUT = LoopLayout(
+    tuple(HARNESS_LANES),
+    tuple(REEF_LOOP_ARROWS),
+    rows=9,
+    lane_pitch=HARNESS_LANE_PITCH,
+    card_width=HARNESS_CARD_WIDTH,
+)
 GEPA_LAYOUT = LoopLayout(
     tuple(HARNESS_LANES),
     tuple(GEPA_ARROWS),
@@ -282,10 +294,13 @@ def reef_loop(theme: str, fonts) -> str:
         "through Reef. Inference answers the call, stores the record and returns its receipt. The agent reports "
         "the run with its receipt and a score. Control checks the report with the recipe's report type. Samples "
         "makes samples from the report and its calls. Control makes a job when enough samples wait. Training "
-        "trains the job and saves a checkpoint. Control commits a version and decides whether it serves. "
-        "Inference serves it on the same endpoint, and the agent's next call gets the new version.",
+        "trains the job and saves a checkpoint. Control commits a version. With the activation rule evaluated, "
+        "evaluation scores the version on tasks. Control activates the version by the activation rule: at once "
+        "with the default rule, or after the evaluation. Inference serves it on the same endpoint, and the "
+        "agent's next call gets the new version.",
         "One call, one report, one new version",
-        "Each step is the work of one service. The agent only calls the model and reports.",
+        "Each step is the work of one service. Step 7 runs only when the activation rule asks for an evaluation.",
+        REEF_LOOP_LAYOUT,
     )
 
 

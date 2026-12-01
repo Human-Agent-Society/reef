@@ -5,7 +5,7 @@ Reef sits between an agent and its model. It records each model call, takes your
 model on that feedback, and serves the new version on the same endpoint.
 
 .. figure:: ../assets/reef-loop-light.svg
-   :alt: One model call and its report through Reef. The agent calls the model, and inference answers, stores the call and returns its receipt. The agent reports on the run. Control checks the report, samples makes samples, control makes a job, training trains it, control commits the new version, and inference serves it.
+   :alt: One model call and its report through Reef. The agent calls the model, and inference answers, stores the call and returns its receipt. The agent reports on the run. Control checks the report, samples makes samples, control makes a job, training trains it, and control commits the new version. With the activation rule evaluated, evaluation scores the version on tasks. Control activates the version by the activation rule, and inference serves it.
 
 This page takes one workload through the whole loop. You will:
 
@@ -174,8 +174,10 @@ The client checks each answer itself, and sends runs until four have passed:
 4. Watch Reef train and serve a new version
 -------------------------------------------
 
-After the fourth run that passed, Reef has enough samples for a job. Steps 4 to 7 of the figure at the top happen
-now: control makes the job, training trains it, control commits the new version, and inference serves it.
+After the fourth run that passed, Reef has enough samples for a job. Steps 4 to 9 of the figure at the top happen
+now: control makes the job, training trains it, control commits the new version and activates it, and inference
+serves it. Step 7 does not run here: the example keeps the default activation rule, which serves every new version
+at once.
 The client waits for the result:
 
 .. code:: python
@@ -231,7 +233,8 @@ Reef answers with the new shares. The header ``x-reef-artifact-id`` of each mode
 answered.
 
 By default every new version serves at once. To hold new versions back, set an activation rule in the deployment file:
-``never`` waits for you, and ``evaluated`` waits for an evaluation score.
+``never`` waits for you. With ``evaluated``, the evaluation service scores each new version on tasks, and control
+activates the version when its score reaches the minimum that you set (step 7 of the figure).
 `Operate a deployment <operate.rst>`__ has these tasks, and the ones for checkpoints and recovery.
 
 6. Change the settings
