@@ -311,9 +311,11 @@ The [documentation](https://reefinfra.ai/docs/) has one group for each thing you
 
 - **Try it:** [Quickstart](https://reefinfra.ai/docs/getting-started/quickstart/): install Reef, connect a client, and see the version history.
 - **Understand it:** [The core loop](https://reefinfra.ai/docs/concepts/core-loop/): how Reef serves, records feedback, trains and publishes.
+- **Use it:** [Use Reef](https://reefinfra.ai/docs/user-guide/use-reef/): one workload through the whole loop, from a model call to a trained version that serves.
 - **Run it:** [Evolve your model](https://reefinfra.ai/docs/user-guide/evolve-your-model/) and [Evolve your harness](https://reefinfra.ai/docs/user-guide/evolve-your-harness/): set up and operate a deployment.
+- **Run it in production:** [Run Reef in production](https://reefinfra.ai/docs/user-guide/production/): PostgreSQL, your GPUs or Tinker, sandboxes on E2B or Modal, and coding agents.
 - **Choose a recipe:** [Recipes](https://reefinfra.ai/docs/user-guide/recipes/): every recipe by task type, with its code, example and results.
-- **Write a recipe:** [Write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/): the three parts of a recipe, and how to test one without a GPU.
+- **Write a recipe:** [Write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/): what a recipe defines for each service, with an example of each step, and how to test one without a GPU.
 - **Look it up:** [Services](https://reefinfra.ai/docs/reference/services/) (what each service does and the messages between them), the [HTTP API](https://reefinfra.ai/docs/reference/http-api/), the [configuration](https://reefinfra.ai/docs/reference/configuration/) and the [glossary](https://reefinfra.ai/docs/reference/glossary/).
 
 ## 🤝 Community & Contributing

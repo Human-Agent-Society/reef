@@ -76,6 +76,21 @@ class CheckedRecipe(WeightTrainingRecipe):
         return {"trajectory": {"objective": "scored"}}
 
 
+@dataclass(frozen=True, kw_only=True)
+class DefaultsRecipe(WeightTrainingRecipe):
+    """A weight recipe that keeps the default at every step: it names only the built-in classes."""
+
+    name: str = "defaults"
+
+    @classmethod
+    def pipeline_spec(cls) -> PipelineSpec:
+        return PipelineSpec(record2sample=ReportSamples, sample2job=DistillJobData)
+
+    @classmethod
+    def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
+        return {"trajectory": {"objective": "sft"}}
+
+
 def checked_pipeline(job_samples: int = 2) -> OfflinePipeline:
     recipe = load_recipe(CheckedRecipe, {"pipeline": {"sample2job": {"config": {"job-samples": job_samples}}}}, {})
     return OfflinePipeline(recipe)
@@ -110,6 +125,25 @@ def test_jobs_follow_one_another_and_the_recipe_s_objective_prepares_each() -> N
     second = pipeline.next_job()
     assert second is not None
     assert pipeline.prepare(second, "tinker", signal.next_algorithm_state).next_algorithm_state == {"jobs": 2}
+
+
+@pytest.mark.unit
+def test_a_recipe_that_keeps_every_default_trains_each_report_with_sft() -> None:
+    recipe = load_recipe(DefaultsRecipe, {"pipeline": {"sample2job": {"config": {"job-samples": 1}}}}, {})
+    pipeline = OfflinePipeline(recipe)
+    # Without a report type, control checks only the score and the references.
+    receipt = pipeline.call([{"role": "user", "content": "q"}], "a")
+    pipeline.report([receipt], metadata={"anything": "goes"})
+    with pytest.raises(ReportValidationError, match="score must be a number"):
+        pipeline.report([receipt], score="high")
+
+    # Each report is one sample of its run, and a job holds its samples as they come.
+    (sample,) = pipeline.samples()
+    job = pipeline.next_job()
+    assert job is not None and job.data.samples == (sample,)
+    assert job.parameters == {"objective": "sft"}
+    assert pipeline.prepare(job, "slime").action == "train"
+    assert pipeline.prepare(job, "tinker").action == "train"
 
 
 @pytest.mark.unit

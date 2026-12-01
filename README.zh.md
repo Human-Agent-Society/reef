@@ -275,9 +275,11 @@ recipe 链接到其指南，每个已测 benchmark 链接到其结果页，[Reci
 
 - **试用：**[快速上手](https://reefinfra.ai/docs/getting-started/quickstart/)：安装 Reef，接入客户端，查看版本历史。
 - **理解原理：**[核心循环](https://reefinfra.ai/docs/concepts/core-loop/)：Reef 如何提供服务、记录反馈、训练和发布。
+- **完整使用：**[使用 Reef](https://reefinfra.ai/docs/user-guide/use-reef/)：一个工作负载走完整个循环，从一次模型调用到训练出并上线的新版本。
 - **部署运行：**[进化你的模型](https://reefinfra.ai/docs/user-guide/evolve-your-model/)和[进化你的 harness](https://reefinfra.ai/docs/user-guide/evolve-your-harness/)：搭建并运维一个部署。
+- **生产部署：**[在生产环境运行 Reef](https://reefinfra.ai/docs/user-guide/production/)：PostgreSQL、自己的 GPU 或 Tinker、E2B 或 Modal 上的沙箱，以及各种 coding agent。
 - **选择 recipe：**[Recipes](https://reefinfra.ai/docs/user-guide/recipes/)：按任务类型列出所有 recipe，含代码、示例和结果。
-- **编写 recipe：**[编写 recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/)：recipe 的三个部分，以及如何不用 GPU 测试 recipe。
+- **编写 recipe：**[编写 recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/)：recipe 在每个 service 上定义什么，每一步都有例子，以及如何不用 GPU 测试 recipe。
 - **查阅参考：**[服务](https://reefinfra.ai/docs/reference/services/)（每个服务做什么，以及服务之间的消息）、[HTTP API](https://reefinfra.ai/docs/reference/http-api/)、[配置](https://reefinfra.ai/docs/reference/configuration/)和[术语表](https://reefinfra.ai/docs/reference/glossary/)。
 
 ## 🤝 社区与贡献
