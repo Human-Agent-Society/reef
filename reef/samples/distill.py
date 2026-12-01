@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 from reef.core.chat_rendering import TeacherRequest, flatten_content, normalize_messages_for_template, trajectory_tools
 from reef.core.config import config_option
@@ -31,7 +31,7 @@ class DistillSamplesSettings(SampleAssemblySettings):
 
     Values: ``max_teacher_tokens`` is a non-negative int, 0 for no limit; the other keys are as in
     ``SampleAssemblySettings``. The constructor refuses other values.
-    Purpose: ``DistillSamples.from_config`` parses it from ``recipe.samples``.
+    Purpose: ``DistillSamples.from_config`` parses it from ``recipe.samples``; a recipe's stage extends it.
     """
 
     max_teacher_tokens: int = config_option(
@@ -93,11 +93,18 @@ class DistillSamples(ReportSamples):
     ``extra.reef.teacher`` (``TeacherRequest``). The training component renders the teacher sequence: the request with
     the chat template, then the student's reply tokens verbatim, so a teacher pass scores the student's own tokens. A
     sequence longer than ``max_teacher_tokens`` does not train. A recipe's subclass overrides :meth:`teacher_request`
-    with its composition. Each report trains by itself and owns its inference records.
+    with its composition, or :meth:`make_sample` to write the whole sample. Each report trains by itself and owns
+    its inference records.
+
+    A subclass with more settings names its dataclass, a ``DistillSamplesSettings`` subclass, in ``settings_type``.
     """
+
+    settings_type: ClassVar[type[DistillSamplesSettings]] = DistillSamplesSettings
+    settings: DistillSamplesSettings
 
     def __init__(self, context: PipelineContext, settings: DistillSamplesSettings) -> None:
         super().__init__(context, exclusive_sources=True)
+        self.settings = settings
         self.assembly = SampleAssembly(settings)
         self.max_teacher_tokens = settings.max_teacher_tokens
 
@@ -109,7 +116,7 @@ class DistillSamples(ReportSamples):
         context: PipelineContext,
         environ: Mapping[str, str],
     ) -> Self:
-        return cls(context, DistillSamplesSettings.parse(config, plugin_class=cls))
+        return cls(context, cls.settings_type.parse(config, plugin_class=cls))
 
     def teacher_request(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, response: str, teacher_context: str

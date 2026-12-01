@@ -48,10 +48,12 @@ every ten steps. `SDFT_STEPS=2 ./run.sh --stream smoke` checks the stack.
   Sample again after the new artifact serves: an older response does not train.
 - `recipe.samples.max-teacher-tokens`: set it to the trainer's `seq-length`.
 - `recipe.samples.context-template`: the demonstration block of the teacher prompt
-  ([`SDFTSettings`](stages.py)).
+  ([`SDFTSettings`](samples.py)).
 - `recipe.objective`: the options of the
   [distillation base](../../reef/train/slime_backend/distill/algorithm.py), each the Slime flag `sdft-<name>`. The
   example sets `teacher-update-rate: 0`, a frozen teacher; its runs with a moving teacher collapsed.
+  SDFT's method is `teacher: self` with `top-k: 0`. With `teacher: separate` or a `top-k` above 0, the workers
+  run the general hooks of the distillation base.
   The recipe refuses an `optimization` section.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the keys of `DistillSamples`
@@ -64,14 +66,17 @@ and the other keys.
 
 ## Files
 
+Each file holds the part of the method that one service runs:
+
 ```text
 sdft/
-  __init__.py            exports the recipe and its stage; registers the sdft objective
-  recipe.py              SDFTRecipe: the report contract TeacherContextReport, the sdft objective, the stages
-  stages.py              SDFTSamples: DistillSamples with the demonstration added to the recorded request
+  __init__.py            exports the recipe and its samples stage
+  recipe.py              SDFTRecipe: the class of each step; the report is TeacherContextReport
+  samples.py             samples service: the teacher's request is the student's request with the demonstration
   slime/
-    __init__.py          the Slime loss family: SDFT's defaults on the distillation base
-    objective.py         the worker hooks: the distillation loss and the teacher pass
+    objective.py         training service, once for each job: every job trains
+    algorithm.py         training service: SDFT's settings; a sample's row holds its teacher sequence
+    worker.py            GPU workers: the self-teacher's pass before each step, and the KL loss of each step
   examples/
     skill_stream/        Tool Use, then Science Q&A, against an SFT control
 ```

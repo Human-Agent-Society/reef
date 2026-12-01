@@ -1,60 +1,58 @@
-"""Self-Distillation Fine-Tuning recipe."""
+"""The SDFT recipe: Self-Distillation Fine-Tuning (arXiv:2601.19897) on Reef.
+
+The served model is its own teacher. The teacher reads the request with a demonstration added. Its next-token
+distributions over the student's own reply are the target of a per-token KL divergence.
+
+The recipe class names one class for each step of the loop, by the service that runs it. Read the files in
+this order to follow one report to one optimizer step:
+
+1. ``samples.py`` — the report's demonstration goes into the teacher's request.
+2. ``slime/objective.py`` — every job trains.
+3. ``slime/algorithm.py`` — the settings of the loss, and the row that a sample becomes.
+4. ``slime/worker.py`` — the self-teacher's pass before each step, and the KL loss of each step.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import ClassVar
 
-from recipes.sdft.stages import SDFTSamples
-from reef.core.job_data import SAMPLE_KINDS, SampleKind
-from reef.core.reports import ReportBase, TeacherContextReport
+from recipes.sdft.samples import SDFTSamples
+from recipes.sdft.slime.algorithm import SdftAlgorithm
+from recipes.sdft.slime.objective import SdftObjective
+from reef.core.reports import TeacherContextReport
 from reef.recipe.base import WeightTrainingRecipe
-from reef.train.objectives import RecipeObjectives
-from reef.train.pipeline import PipelineSpec
 from reef.train.sample2job import DistillJobData
 
 
 @dataclass(frozen=True, kw_only=True)
 class SDFTRecipe(WeightTrainingRecipe):
-    """Self-Distillation Fine-Tuning (arXiv:2601.19897) on Reef.
+    """Self-Distillation Fine-Tuning: the served model learns from demonstrations on its own replies.
 
-    The served model is its own teacher: it reads the request with a
-    demonstration added and its next-token distributions over the student's
-    on-policy response become the target of a per-token KL. Each report
-    carries one rollout's receipt and the demonstration as ``teacher_context``; with
-    a Slime ``--global-batch-size`` of 1 a report trains as soon as it arrives.
-
-    The recipe binds the objective, the step schedule, and the report
-    contract. Its stages are ``SDFTSamples`` and ``DistillJobData``.
-    ``recipe.samples`` takes ``max_teacher_tokens`` and
-    ``context_template``; the training component renders the student and the
-    teacher sequences with the model's chat template. A batch holds Slime's
-    ``--global-batch-size`` of samples; each sample is its own DP
-    unit.
-
-    The objective's options, such as the KL direction, are the ``--sdft-*``
-    flags of Slime; a deployment sets them in ``recipe.objective``.
+    Values: the fields of ``WeightTrainingRecipe``; ``name`` is ``sdft``.
+    Purpose: a deployment selects it as ``recipes.sdft.recipe:SDFTRecipe``. A client reports one model call with
+    a demonstration of the reply. Each report becomes one sample, and each job trains the ``sdft`` objective on
+    its samples with Slime. With a Slime ``--global-batch-size`` of 1 a report trains as soon as it arrives.
+    A deployment sets the options of the samples under ``recipe.samples`` (``SDFTSettings``) and the options of
+    the loss under ``recipe.objective`` (``SdftSettings``, the ``--sdft-*`` flags of Slime).
     """
 
     name: str = "sdft"
-    objectives: ClassVar[Mapping[str, RecipeObjectives]] = {
-        "slime": RecipeObjectives(
-            {"sdft": "recipes.sdft.slime:SdftObjective"}, {"sdft": "recipes.sdft.slime:SdftAlgorithm"}
-        ),
-    }
     refused_sections: ClassVar[Mapping[str, str]] = {
         "optimization": "set the SDFT objective's options in recipe.objective"
     }
 
-    @property
-    def report_type(self) -> type[ReportBase]:
-        return TeacherContextReport
-
-    @classmethod
-    def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
-        return {kind: {"objective": "sdft"} for kind in SAMPLE_KINDS}
-
-    @classmethod
-    def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(record2sample=SDFTSamples, sample2job=DistillJobData)
+    # control: what a report holds. The demonstration is the report's teacher_context; its references name the
+    # one model call that the demonstration answers.
+    report = TeacherContextReport
+    # samples: what a report becomes. SDFTSamples.make_sample keeps the student's call as the sample and adds the
+    # teacher's request: the student's request with the demonstration block.
+    samples = SDFTSamples
+    # control: the data of one job. DistillJobData holds the samples as they come.
+    jobs = DistillJobData
+    # training, once for each job: SdftObjective trains every job and names the sdft algorithm.
+    objective = SdftObjective
+    # training, at each optimizer step: SdftAlgorithm sends each sample's teacher sequence to the GPU workers.
+    # Its worker module holds the self-teacher's pass before each step and the KL loss of each step.
+    algorithm = SdftAlgorithm

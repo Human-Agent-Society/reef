@@ -169,8 +169,20 @@ def teacher_weights(settings: DistillAlgorithmSettings) -> TeacherWeights:
 #: Log-probs are stored in float16; the floor keeps every stored value inside
 #: its range while ``exp`` of it is still exactly zero in float32.
 TEACHER_LOG_PROB_FLOOR = -1.0e4
-#: The teacher of this process: built from the settings on the first pass.
+#: The teacher of this process: ``process_teacher_weights`` builds it at its first call.
 _TEACHER: TeacherWeights | None = None
+
+
+def process_teacher_weights(settings: DistillAlgorithmSettings) -> TeacherWeights:
+    """The teacher's weights of this worker process.
+
+    The first call builds them from ``settings`` (:func:`teacher_weights`). Each later call returns the same
+    object, so a copy that moves toward the policy keeps its state from one step to the next.
+    """
+    global _TEACHER
+    if _TEACHER is None:
+        _TEACHER = teacher_weights(settings)
+    return _TEACHER
 
 
 def pack_forward_schedule(lengths: list[int], budget: int) -> list[list[int]]:
@@ -387,21 +399,27 @@ def student_topk(
 
 
 def compute_teacher_rows(
-    actor: Any, rollout_data: dict[str, Any], settings: DistillAlgorithmSettings | None = None
+    actor: Any,
+    rollout_data: dict[str, Any],
+    teacher: TeacherWeights,
+    settings: DistillAlgorithmSettings | None = None,
 ) -> None:
-    """Score every sample's teacher sequence with the teacher and fill the batch's ``distill_teacher_*`` keys.
+    """Score every sample's teacher sequence with ``teacher`` and fill the batch's ``distill_teacher_*`` keys.
 
-    The teacher's weights (:mod:`.weights`) are switched in for the pass and
-    the actor's switched back afterwards; a copy that moves toward the
+    One forward-only pass runs over the teacher sequences (``rollout_data["teacher_tokens"]``) and keeps the
+    teacher's distribution at each response position: its whole rows when ``settings.exact``, else its values at
+    K ids. ``teacher`` is the weights of the pass, normally :func:`process_teacher_weights`. They are switched in
+    for the pass and the actor's switched back afterwards; a copy that moves toward the
     policy moves before the pass. When the settings select the top-K ids
     with the student, :func:`student_topk_ids` runs first, on the actor's
-    weights, and the teacher pass scores those ids.
+    weights, and the teacher pass scores those ids. ``settings`` None reads the settings from ``actor.args``.
     """
     from megatron.core import mpu
     from slime.backends.megatron_utils.data import DataIterator
     from slime.backends.megatron_utils.model import forward_only
 
-    global _TEACHER
+    if not rollout_data.get("teacher_tokens"):
+        raise ValueError("every distill sample must carry teacher_tokens")
     args = actor.args
     if settings is None:
         settings = settings_from_args(args)
@@ -430,14 +448,12 @@ def compute_teacher_rows(
         "response_lengths": response_lengths,
         "micro_batch_indices": schedule,
     }
-    if _TEACHER is None:
-        _TEACHER = teacher_weights(settings)
     callback: Any = gather_teacher_log_probs if settings.exact else gather_teacher_topk
     if not settings.exact and settings.top_k_source == "student":
         selected = student_topk_ids(actor, rollout_data, budget)
         if selected:
             callback = TeacherTopKAtSelectedIds(schedule, selected)
-    _TEACHER.switch_in(actor)
+    teacher.switch_in(actor)
     try:
         result = forward_only(
             callback,
@@ -447,7 +463,7 @@ def compute_teacher_rows(
             [len(schedule)],
         )
     finally:
-        _TEACHER.switch_out(actor)
+        teacher.switch_out(actor)
     if not result:
         return  # not the last pipeline stage; the loss does not run here
     rollout_data.update(result)
@@ -467,6 +483,7 @@ __all__ = [
     "gather_teacher_topk",
     "mix_teacher_weights",
     "pack_forward_schedule",
+    "process_teacher_weights",
     "student_topk_ids",
     "teacher_weights",
 ]

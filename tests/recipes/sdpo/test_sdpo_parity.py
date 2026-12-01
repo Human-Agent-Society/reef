@@ -125,7 +125,8 @@ def test_student_support_survives_teacher_packing_and_duplicate_sequences(monkey
         "response_lengths": [1, 1],
         "loss_masks": [torch.ones(1), torch.ones(1)],
     }
-    teacher.compute_teacher_rows(SimpleNamespace(args=args, model=object()), batch, settings)
+    actor = SimpleNamespace(args=args, model=object())
+    teacher.compute_teacher_rows(actor, batch, teacher.process_teacher_weights(settings), settings)
     # One student pass and one teacher pass, each one packed microbatch of both samples.
     assert passes == [[[0, 1]], [[0, 1]]]
     assert [ids.item() for ids in batch["distill_teacher_topk_ids"]] == [1, 2]

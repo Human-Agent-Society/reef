@@ -11,7 +11,7 @@ Slime family
 ~~~~~~~~~~~~
 
 - **Hook:** a ``SlimeAlgorithm`` subclass, and its worker hooks, registered with ``@worker_hook(channel)`` in
-  ``objective.py``.
+  ``objective.py``, or in the module that the class names in ``worker_module``.
 - **Called by:** the `training service <../reference/services.rst#training>`__: the training component runs the
   checks and the batch build, and the Megatron workers run the worker hooks.
 - **Selected by:** the objective's ``loss_family``: a name in the recipe's ``objectives``
@@ -63,6 +63,8 @@ Rules
 -----
 
 - Keep ``slime/__init__.py`` free of torch imports; put torch code in ``objective.py``. Import public backend modules, not ``reef_adapters``.
+- A family whose class is not in ``slime/__init__.py`` names the module of its worker hooks in ``worker_module``,
+  as `SDFT <../../recipes/sdft/slime/algorithm.py>`__ does. The module of the class stays free of torch imports.
 - Declare the class by its reference, and give it a constructor without arguments: a worker imports it.
 - Reef sets ``training.options.loss-type`` to the family's ``loss_type``:
   ``sft_loss`` for ``sft``; ``policy_loss`` for ``slime`` and ``sao``; ``custom_loss`` for ``importance_sampling``,

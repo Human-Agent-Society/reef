@@ -20,7 +20,7 @@ implementations — override only what your algorithm needs):
     3. **build batch** — ``build_rollout_data``: wire rows → Slime batch dict.
     4. **prepare**     — ``prepare_rollout``: pre-training work (teacher scoring,
        advantage hooks, etc.) in the training component.
-    5. **compute loss** — registered via ``@worker_hook`` in ``objective.py``
+    5. **compute loss** — registered via ``@worker_hook`` in the family's worker module
        (worker-side, resolved by ``loss_families.resolve_objective_paths``). Two lanes:
        a family either replaces Slime's whole loss (``loss_type =
        "custom_loss"`` + a ``custom_loss_function_path`` hook) or keeps
@@ -39,15 +39,17 @@ Stages 1-4 and 6 run in the training component's process (the Reef server).
 Stage 5 runs in Megatron workers that only receive a serialized ``args``
 Namespace. The component stamps
 ``args.loss_family``; the worker calls ``loss_families.resolve_objective_paths`` during
-init to import the algorithm's ``objective.py`` (triggering ``@worker_hook``
-decorators) and project the dotted paths onto ``args``.
+init to import the algorithm's worker module (triggering ``@worker_hook``
+decorators) and project the dotted paths onto ``args``. The worker module is
+the one that the class names in ``worker_module``; a class that names none has
+the module ``objective`` beside its own module.
 ``bind()`` returns a runtime-bound instance (``self`` for stateless algorithms;
 override to carry per-run state such as a teacher client or a train schedule).
 
 Adding a family
 ---------------
 
-A family lives in its method package beside its objective hooks:
+A family lives in its method package beside its worker hooks:
 
     my_method/slime/
       __init__.py     the spec: a SlimeAlgorithm subclass, no torch; when the
@@ -56,6 +58,15 @@ A family lives in its method package beside its objective hooks:
       objective.py    the @worker_hook hooks, torch (worker side)
       <concern>.py    further worker-side torch modules, imported only from
                       objective.py's hooks (e.g. a Megatron teacher)
+
+A family whose files follow the services names its worker module instead, as
+SDFT does:
+
+    my_method/slime/
+      objective.py    the SlimeObjective subclass: what one job trains
+      algorithm.py    the spec, no torch, with
+                      ``worker_module = "my_method.slime.worker"``
+      worker.py       the @worker_hook hooks, torch (worker side)
 
 Register each declared hook with ``@worker_hook`` so the worker resolves and
 validates it at init time::
@@ -68,8 +79,8 @@ The recipe names the objective and the family by reference in
 the Slime side. The first resolution of the objective imports ``my_method.slime``.
 Naming conventions, enforced by
 ``tests/slime_backend/test_slime_algorithm_contract.py``: the spec class is
-``<Pkg>Algorithm`` and its driver options ``<Pkg>Settings``, both importable
-from the family package root; ``@worker_hook`` entry points are ``<pkg>_loss``,
+``<Pkg>Algorithm`` and its driver options ``<Pkg>Settings``, both in the
+spec's module; ``@worker_hook`` entry points are ``<pkg>_loss``,
 ``<pkg>_advantages``, ``<pkg>_actor_init`` / ``<pkg>_actor_pre_train``; family
 CLI flags are ``--<pkg>-*``.
 """
@@ -143,7 +154,7 @@ class TrainResult:
 # --- worker hook registration (worker-side) ---
 
 WORKER_HOOKS: dict[str, dict[str, str]] = {}
-"""Maps ``objective.py`` module paths to ``{arg_name: fn_name}`` dicts.
+"""Maps the path of a worker module to its ``{arg_name: fn_name}`` dict.
 
 Populated at import time by the :func:`worker_hook` decorator.  The worker
 calls ``loss_families.resolve_objective_paths`` to project these onto ``args``.
@@ -155,7 +166,7 @@ def worker_hook(arg_name: str) -> Callable[[Callable], Callable]:
 
     Records the function's dotted path so the worker can resolve it via
     ``loss_families.resolve_objective_paths`` without the driver ever importing the
-    (torch-dependent) ``objective.py`` module.
+    (torch-dependent) worker module.
     """
 
     def decorator(fn: Callable) -> Callable:
@@ -184,6 +195,7 @@ class SlimeAlgorithm(BackendAlgorithm, ABC):
         ``train``                     — critic→actor orchestration.
         ``rollout_metrics``           — telemetry after training.
         ``policy_gradient_weight``    — the loss's per-token weight, for score centering.
+        ``worker_module``             — the module of the worker hooks, when it is not ``objective``.
     """
 
     # --- required class attributes (set in subclass) ---
@@ -222,6 +234,10 @@ class SlimeAlgorithm(BackendAlgorithm, ABC):
     """Microbatch key selecting the tokens the critic's explained-variance metric covers."""
     required_objective_hooks: tuple[str, ...] = ()
     """Worker-side objective channels that must be registered during init."""
+    worker_module: ClassVar[str | None] = None
+    """The dotted path of the module that holds the family's ``@worker_hook`` functions, which each worker
+    imports at its start. None is the module ``objective`` beside the module of the family's class
+    (:meth:`worker_module_path`)."""
     critic_value_head_zero_init: bool = False
     """Leave the critic value head's bias at its worker-local zero initialization.
 
@@ -326,6 +342,14 @@ class SlimeAlgorithm(BackendAlgorithm, ABC):
         return
 
     # --- stage 5: compute loss (worker-side, via @worker_hook decorator) ---
+
+    @classmethod
+    def worker_module_path(cls) -> str:
+        """The dotted path of the module that a worker imports for the family's hooks: ``worker_module``, or
+        ``<module of the class>.objective`` for a class that names none."""
+        if cls.worker_module is None:
+            return f"{cls.__module__}.objective"
+        return cls.worker_module
 
     # --- stage 6: train step ---
 

@@ -17,8 +17,9 @@ import pytest
 from tests.support.chat_templates import CharTemplate
 
 from recipes.sdft import SDFTRecipe
-from recipes.sdft.slime import SdftObjective, SdftSettings
-from recipes.sdft.stages import DEFAULT_CONTEXT_TEMPLATE, SDFTSamples, SDFTSettings
+from recipes.sdft.samples import DEFAULT_CONTEXT_TEMPLATE, SDFTSamples, SDFTSettings
+from recipes.sdft.slime.algorithm import SdftSettings
+from recipes.sdft.slime.objective import SdftObjective
 from reef.api.training import training_recipe_config
 from reef.core import AgentRecord, RequestType
 from reef.core.chat_rendering import TeacherRequest, rendered_job_data
@@ -209,7 +210,7 @@ def test_sdft_recipe_resolves_by_dotted_reference() -> None:
     assert isinstance(pipeline.sample2job, DistillJobData)
     assert pipeline.sample2job.buffer_size is None, "without a trainer default the buffer holds every sample"
     assert pipeline.record2sample.max_teacher_tokens == 0
-    assert pipeline.record2sample.template == DEFAULT_CONTEXT_TEMPLATE
+    assert pipeline.record2sample.settings.context_template == DEFAULT_CONTEXT_TEMPLATE
 
 
 @pytest.mark.unit
@@ -227,7 +228,7 @@ def test_sdft_recipe_hands_each_stage_its_pipeline_config() -> None:
     assert isinstance(pipeline.record2sample, SDFTSamples)
     assert (pipeline.sample2job.job_samples, pipeline.sample2job.buffer_size) == (4, 16)
     assert pipeline.record2sample.max_teacher_tokens == 24000
-    assert pipeline.record2sample.template == "Example: {context}"
+    assert pipeline.record2sample.settings.context_template == "Example: {context}"
 
 
 @pytest.mark.unit

@@ -433,14 +433,30 @@ def _family_package_name(loss_family: str) -> str:
     return resolve_loss_family(loss_family, SLIME_OBJECTIVES).loss_family
 
 
-def _family_package_dir(loss_family: str) -> Path:
-    """The source directory holding a family's spec module and its ``objective.py``.
+def _module_source_file(module_name: str) -> Path:
+    """The source file of a module of the repository: a package's ``__init__.py``, else ``<module>.py``.
 
     Derived from the module name, not ``__file__``, so the contracts read the
     repository sources even when the suite runs against an installed wheel.
     """
-    module_name = type(resolve_loss_family(loss_family, SLIME_OBJECTIVES)).__module__
-    return _REPO_ROOT.joinpath(*module_name.split("."))
+    path = _REPO_ROOT.joinpath(*module_name.split("."))
+    return path / "__init__.py" if path.is_dir() else path.with_suffix(".py")
+
+
+def _family_spec_file(loss_family: str) -> Path:
+    """The source file of the module that defines a family's spec class."""
+    return _module_source_file(type(resolve_loss_family(loss_family, SLIME_OBJECTIVES)).__module__)
+
+
+def _family_package_dir(loss_family: str) -> Path:
+    """The source directory holding a family's spec module and its worker module."""
+    return _family_spec_file(loss_family).parent
+
+
+def _family_worker_file(loss_family: str) -> Path:
+    """The source file of a family's worker module: the one that ``worker_module`` names, else ``objective.py``
+    beside the spec module."""
+    return _module_source_file(resolve_loss_family(loss_family, SLIME_OBJECTIVES).worker_module_path())
 
 
 def _family_source_files() -> list[Path]:
@@ -554,7 +570,7 @@ def test_spec_and_settings_class_names_follow_the_package() -> None:
 @pytest.mark.parametrize("family", _BUNDLED_FAMILIES)
 def test_objective_entry_points_are_named_by_channel(family: str) -> None:
     pkg = _family_package_name(family)
-    objective_path = _family_package_dir(family) / "objective.py"
+    objective_path = _family_worker_file(family)
     if not objective_path.exists():
         assert not _EXPECTED_OBJECTIVE_CHANNELS[family], family
         return
@@ -604,6 +620,34 @@ def test_objective_resolution_only_ignores_the_missing_objective_module(monkeypa
     args = SimpleNamespace(loss_family="sft")
     resolve_objective_paths(args)
     assert vars(args) == {"loss_family": "sft"}
+
+
+@pytest.mark.unit
+def test_objective_resolution_imports_the_worker_module_that_the_family_names(monkeypatch, tmp_path) -> None:
+    # A family whose hooks are not in ``objective`` beside its class names their module in ``worker_module``.
+    module_name = "named_worker_module_hooks"
+    (tmp_path / f"{module_name}.py").write_text(
+        "from reef.train.slime_backend.algorithm import worker_hook\n"
+        "\n"
+        "@worker_hook('custom_loss_function_path')\n"
+        "def toy_objective_loss(args, batch, logits, sum_of_sample_mean):\n"
+        "    return None\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(tmp_path)
+    monkeypatch.setattr(CustomLossToyAlgorithm, "worker_module", module_name)
+    assert CustomLossToyAlgorithm.worker_module_path() == module_name
+    args = SimpleNamespace(loss_family="toy_objective", loss_family_ref=f"{__name__}:CustomLossToyAlgorithm")
+    try:
+        resolve_objective_paths(args)
+    finally:
+        WORKER_HOOKS.pop(module_name, None)
+        sys.modules.pop(module_name, None)
+    assert args.custom_loss_function_path == f"{module_name}.toy_objective_loss"
+
+    # A family that names no module keeps the convention; SDFT names its module.
+    assert resolve_loss_family("sdpo", SLIME_OBJECTIVES).worker_module_path() == "recipes.sdpo.slime.objective"
+    assert resolve_loss_family("sdft", SLIME_OBJECTIVES).worker_module_path() == "recipes.sdft.slime.worker"
 
 
 @pytest.mark.unit
@@ -678,11 +722,11 @@ def test_objective_resolution_propagates_nested_import_failures(monkeypatch, err
 def test_family_spec_modules_stay_driver_side() -> None:
     # The spec module is the driver-side half of a family package: the driver
     # imports it without the GPU stack, so no torch/megatron/slime imports at
-    # any scope. Every other module of the package is worker side, reached
-    # only through objective.py's hooks.
+    # any scope. The worker module and the modules that only its hooks
+    # import are worker side.
     offenders: list[str] = []
     for family in _BUNDLED_FAMILIES:
-        path = _family_package_dir(family) / "__init__.py"
+        path = _family_spec_file(family)
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             targets: list[str] = []

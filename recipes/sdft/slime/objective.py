@@ -1,33 +1,42 @@
-"""SDFT's worker hooks: the backend's distillation loss and teacher pass under this family's names.
+"""Training, once for each job: what an SDFT job trains.
 
-Slime's Megatron workers resolve the hooks by path; the base's
-``reef.train.slime_backend.distill.objective`` does the work, and these entry
-points exist so the family's hooks carry its name, as the loss-family
-contract asks. Torch is imported only when a hook runs.
+The training service calls ``SdftObjective.prepare`` with the data of one job, before the job goes to the GPU
+workers. SDFT trains every job. The signal of a sample is its teacher's distribution, which the workers compute
+(``worker.py``), so the objective gives no advantages. ``loss_family`` names the algorithm of each optimizer step
+(``algorithm.py``). This module imports no torch.
 """
 
 from __future__ import annotations
 
-from argparse import Namespace
-from collections.abc import Callable
+from collections.abc import Mapping
 from typing import Any
 
-from reef.train.slime_backend.algorithm import worker_hook
+from reef.train.slime_backend.objectives import SlimeObjective
+from reef.train.slime_backend.schedule import next_steps
+from reef.train.slime_backend.signals import TrainingSignal
+from reef.train.types import JobData, trajectories
 
 
-@worker_hook("custom_loss_function_path")
-def sdft_loss(
-    args: Namespace, batch: dict[str, Any], logits: Any, sum_of_sample_mean: Callable[[Any], Any]
-) -> tuple[Any, dict[str, Any]]:
-    """``--custom-loss-function-path`` entry point: the per-sample mean token divergence to the self-teacher."""
-    from reef.train.slime_backend.distill.objective import distill_loss
+class SdftObjective(SlimeObjective):
+    """The ``sdft`` objective on Slime: every job trains, with the ``sdft`` algorithm.
 
-    return distill_loss(args, batch, logits, sum_of_sample_mean)
+    Values: the attributes of ``SlimeObjective``; ``name`` and ``loss_family`` are ``sdft``, and a job trains its
+    data once.
+    Purpose: ``SDFTRecipe.objective`` names it, and a job's ``objective`` parameter ``sdft`` selects it.
+    ``prepare`` returns the signal ``train`` without advantages. The state that it proposes counts the jobs
+    (``steps``).
+    """
+
+    name = "sdft"
+    loss_family = "sdft"
+    # The teacher is the policy at the start of the step; a second pass over
+    # the data would distil a teacher the first pass already moved away from.
+    supports_multiple_epochs = False
+
+    def prepare(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+        samples = trajectories(data)
+        steps = next_steps(state)
+        return TrainingSignal("train", {"steps": steps}, {"steps": steps, "samples": len(samples)})
 
 
-@worker_hook("reef_actor_pre_train_hook_path")
-def sdft_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
-    """Move the teacher toward the policy (seeding it on the first step), then score every teacher sequence."""
-    from reef.train.slime_backend.distill.objective import distill_actor_pre_train
-
-    distill_actor_pre_train(actor, rollout_data)
+__all__ = ["SdftObjective"]
