@@ -347,7 +347,15 @@ Run it against a new deployment, in place of the client of step 2:
    export REEF_TOKEN=reef-local
    python recipes/minimal/examples/agent.py
 
-AGENT_RUN_OUTPUT
+The agent prints each run, and then one line when the new version serves:
+
+.. code:: text
+
+   0 + 2 -> '2': score 1.0
+   1 + 2 -> '3': score 1.0
+   2 + 2 -> '4': score 1.0
+   3 + 2 -> '5': score 1.0
+   a new version serves
 
 Both replies of each run train: the sample of a run holds every reply of the served model in it.
 For Claude Code, Codex, OpenCode or pi, see `Connect an agent <production.rst#connect-an-agent>`__.
