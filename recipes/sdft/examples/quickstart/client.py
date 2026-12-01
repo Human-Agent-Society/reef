@@ -1,10 +1,11 @@
-"""A client of the SDFT recipe: teach the served model an answer format from demonstrations.
+"""A client of the SDFT recipe: the served model answers, and the client reports a demonstration for each answer.
 
-The model answers each question on its own. The client then reports the answer's receipt with a demonstration:
-an answer in the format ``Answer: <number>``. After every four reports Reef trains one step and serves the new
-version. The client counts the answers in the format before the first step and after the steps.
+The model answers each question on its own. The client then reports the answer's receipt with a demonstration,
+``Answer: <number>``. After every four reports Reef trains one step and serves the new version. The client prints
+the loss of each step, and the model's answer to one question before the first step and after the last one.
 
-Run it against ``serve.yaml`` beside this file. ``SDFT_STEPS`` sets the number of steps.
+Run it against ``serve.yaml`` beside this file. ``SDFT_STEPS`` sets the number of steps. Each step saves a
+checkpoint of about 13 GB.
 """
 
 import os
@@ -13,9 +14,9 @@ import time
 from reef_client import ReefClient
 
 SCENARIO = "sdft-quickstart"
-STEPS = int(os.environ.get("SDFT_STEPS", "20"))
+STEPS = int(os.environ.get("SDFT_STEPS", "5"))
 REPORTS_PER_STEP = 4  # recipe.jobs.job-samples of serve.yaml
-TEST_QUESTIONS = [f"What is {left} + {right}?" for left, right in ((3, 9), (14, 5), (8, 8), (21, 6), (7, 15), (2, 19))]
+TEST_QUESTION = "What is 3 + 9?"
 
 client = ReefClient(os.environ.get("REEF_URL", "http://127.0.0.1:8900"), token=os.environ["REEF_TOKEN"], timeout_s=900)
 
@@ -42,13 +43,6 @@ def demonstrate(receipt: str, demonstration: str) -> None:
     client.report(SCENARIO, {"metadata": {"teacher_context": demonstration}}, references=[receipt])
 
 
-def answers_in_format() -> int:
-    """How many of the test questions the served model answers in the format; the first answer is printed."""
-    answers = [ask(question, temperature=0.0)[0] for question in TEST_QUESTIONS]
-    print(f"  {TEST_QUESTIONS[0]!r} -> {answers[0]!r}")
-    return sum(answer.strip().startswith("Answer:") for answer in answers)
-
-
 def new_version(after_commit_number: int) -> dict | None:
     """The commit of the version that training made after the commit ``after_commit_number``, when it serves."""
     commits = client.get(f"/reef/scenarios/{SCENARIO}/commits")["commits"]
@@ -63,7 +57,7 @@ def new_version(after_commit_number: int) -> dict | None:
 # A scenario holds one workload: its records, its samples and its versions.
 client.post("/reef/scenarios", SCENARIO, {"name": SCENARIO})
 wait_until_the_model_serves()
-print(f"before: {answers_in_format()} of {len(TEST_QUESTIONS)} answers in the format")
+print(f"before: {TEST_QUESTION!r} -> {ask(TEST_QUESTION, temperature=0.0)[0]!r}")
 
 commit_number = 0
 for step in range(STEPS):
@@ -79,5 +73,4 @@ for step in range(STEPS):
     commit_number = commit["commit_number"]
     wait_until_the_model_serves()
     print(f"step {step + 1}: commit {commit_number}, loss {commit['metrics'].get('train/loss')}")
-    if (step + 1) % 5 == 0:
-        print(f"after {step + 1} steps: {answers_in_format()} of {len(TEST_QUESTIONS)} answers in the format")
+print(f"after {STEPS} steps: {TEST_QUESTION!r} -> {ask(TEST_QUESTION, temperature=0.0)[0]!r}")

@@ -78,7 +78,7 @@ sdft/
     algorithm.py         training service: every job trains; SDFT's settings; a sample's row holds its teacher sequence
     worker.py            GPU workers: the self-teacher's pass before each step, and the KL loss of each step
   examples/
-    quickstart/          two GPUs: teach an answer format from demonstrations
+    quickstart/          two GPUs: five steps of the loop on sums, with a demonstration for each answer
     skill_stream/        Tool Use, then Science Q&A, against an SFT control
 ```
 

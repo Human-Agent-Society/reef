@@ -248,7 +248,8 @@ tensor-parallel details.
 Run it
 ------
 
-The example teaches the served model an answer format, ``Answer: <number>``. It needs two GPUs, inside the
+The example runs five steps of SDFT on sums, with ``Answer: <number>`` as the demonstration. It needs two GPUs,
+inside the
 `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__, with
 ``Qwen/Qwen2.5-1.5B-Instruct`` in ``~/models/``.
 
@@ -296,7 +297,26 @@ version:
    while (commit := new_version(commit_number)) is None:
        time.sleep(10)
 
-SDFT_RUN_OUTPUT
+The client prints the loss of each step, and the model's answer to one question before and after. On two H100
+GPUs a step takes about three and a half minutes:
+
+.. code:: text
+
+   before: 'What is 3 + 9?' -> '3 + 9 equals 12.'
+   step 1: commit 2, loss 1.2190157175064087
+   step 2: commit 5, loss 0.31696051359176636
+   step 3: commit 8, loss 0.1347462236881256
+   step 4: commit 11, loss 0.11605717986822128
+   step 5: commit 14, loss 0.1879480481147766
+   after 5 steps: 'What is 3 + 9?' -> "Sure, let's break down the problem step by step:\n\n1. First, I need to ..."
+
+The loss is the divergence between the teacher and the student. The answer moves toward what the teacher says with
+the demonstration block in view, and the default block asks for "a response of your own, including the thinking
+process". The example shows the loop of the method. Five steps of four reports do not teach the model the format
+of the demonstration; the `skill stream <../../recipes/sdft/examples/skill_stream/README.md>`__ has the measured
+results of SDFT on Reef.
+
+Each step saves a checkpoint of about 13 GB under ``work/checkpoints``.
 
 Test it without a GPU
 ---------------------
