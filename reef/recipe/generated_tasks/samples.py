@@ -144,6 +144,7 @@ class GeneratedTaskSettings(PluginSettings):
     * ``source_records_per_round`` is a non-negative int; above 0 it needs a ``source_tag`` of the form
       ``name=value``.
     * ``min_source_records_per_round`` is an int from 0 to ``source_records_per_round``.
+    * ``collect_interval_seconds`` is a non-negative number; 0 turns collection rounds off.
     * ``generator`` is ``None`` or a ``TaskGenerator`` reference ``{module, config}``.
     * ``eval_fraction`` is a number in [0, 1]; ``split_seed`` an int.
     * ``generation_attempts`` and ``generation_deadline_seconds`` are positive.
@@ -176,6 +177,14 @@ class GeneratedTaskSettings(PluginSettings):
         help=(
             "A round starts only when at least this many source sessions wait; 0 starts it with the sessions "
             "that wait, or with none. At most source-records-per-round."
+        ),
+    )
+    collect_interval_seconds: float = config_option(
+        0.0,
+        help=(
+            "Above 0, a round also starts this many seconds after the last round ended, with the source sessions "
+            "that wait, also fewer than min-source-records-per-round or none. So the tasks that the generator made "
+            "since then train without new source sessions. 0 turns this off."
         ),
     )
     source_tag: str = config_option(
@@ -253,6 +262,8 @@ class GeneratedTaskSettings(PluginSettings):
             raise ValueError("source_records_per_round needs a source_tag that marks the source sessions")
         if not 0 <= self.min_source_records_per_round <= self.source_records_per_round:
             raise ValueError("min_source_records_per_round must be from 0 to source_records_per_round")
+        if self.collect_interval_seconds < 0:
+            raise ValueError("collect_interval_seconds must be non-negative")
         source_tag_of(self.source_tag)
         if self.rounds < 0:
             raise ValueError("rounds must be non-negative")
@@ -415,6 +426,11 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
     * ``jobs_per_round`` task jobs finished since the last round started (always, with ``jobs_per_round`` 0);
     * no train task waits for a job or trains in one (``is_idle``), so no job end can come.
 
+    A round also needs ``min_source_records_per_round`` source sessions that wait, except a round that takes the
+    sessions of an incomplete generation again, and a collection round: ``collect_interval_seconds`` passed since the
+    last round ended. A collection round takes the sessions that wait, or none, so the tasks that the generator made
+    since the last round train without new sessions.
+
     At the limit, the stage stops the rounds and holds no more source sessions.
 
     **Source sessions.** A source session is a report that ``SourceSessionGrouping.is_source_report`` accepts, with
@@ -467,6 +483,9 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         self.jobs_per_round = settings.jobs_per_round
         self.sources_per_round = settings.source_records_per_round
         self.min_sources_per_round = settings.min_source_records_per_round
+        self.collect_interval_seconds = settings.collect_interval_seconds
+        # The monotonic time of the last round's end, or of the first advance; a collection round counts from it.
+        self.last_round_ended_at: float | None = None
         self.running_round: TaskGenerationRound | None = None
         # The first round after a start is due at once.
         self.follow_at_once = True
@@ -588,12 +607,18 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         if self.source_grouping.is_source_report(context):
             self.waiting_sources.append(context)
 
-    def round_due(self) -> bool:
-        """Whether the next round should start now."""
+    def round_due(self, now: float) -> bool:
+        """Whether the next round should start at the monotonic time ``now``."""
         if self.rounds_stopped or self.running_round is not None:
             return False
-        # A round that takes its sessions again after an incomplete generation does not wait for new ones.
-        if not self.retry_sources and len(self.waiting_sources) < self.min_sources_per_round:
+        # A round that takes its sessions again after an incomplete generation does not wait for new ones. A
+        # collection round does not either: it takes the tasks that the generator made since the last round.
+        collection_due = (
+            self.collect_interval_seconds > 0
+            and self.last_round_ended_at is not None
+            and now - self.last_round_ended_at >= self.collect_interval_seconds
+        )
+        if not self.retry_sources and len(self.waiting_sources) < self.min_sources_per_round and not collection_due:
             return False
         training = self.task_training
         # With no task that waits or trains, no job end comes to count toward the next round.
@@ -604,15 +629,18 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
     def advance(self, now: float) -> None:
         """End the rounds that finished, then start the next round when it is due, or stop the rounds at the limit."""
         super().advance(now)
+        if self.last_round_ended_at is None:
+            self.last_round_ended_at = now
         for result in self.finished_rounds():
             finished = self.running_round
             self.running_round = None
+            self.last_round_ended_at = now
             self.follow_at_once = not result.made_train_tasks
             if result.counts:
                 self.completed_rounds += 1
             if result.retry and finished is not None and not self.rounds_stopped:
                 self.retry_sources = finished.sources
-        if not self.round_due():
+        if not self.round_due(now):
             return
         if self.completed_rounds >= self.rounds:
             self.stop_rounds()
