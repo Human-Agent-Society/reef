@@ -523,6 +523,13 @@ Write an adapter to connect another coding agent. An adapter is one file, ``adap
 Reef may change, how the agent reaches the model, how a run starts the agent, and where the agent writes its
 sessions.
 
+.. figure:: ../assets/harness-adapter-modes-light.svg
+   :alt: One adapter.yaml, three ways an agent runs. Reef renders the harness tree with the adapter. In an evaluation run in Reef, the agent runs one task in a root that holds only the rendered tree. In a Harbor task, Reef installs the agent in the task's container and the task's tests give the score. On a person's machine, the agent's own command installs the tree as a plugin, and changed files go back to the tree.
+   :width: 100%
+
+   The same file serves three kinds of run: an evaluation run in Reef, a Harbor task in its container, and a
+   person's machine.
+
 The file
 ~~~~~~~~
 

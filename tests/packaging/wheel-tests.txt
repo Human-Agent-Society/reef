@@ -34,7 +34,6 @@ tests/harness/test_evolution_executor_ray.py
 tests/harness/test_harbor_tasks.py
 tests/harness/test_harness_contracts.py
 tests/harness/test_harness_run.py
-tests/harness/test_harness_evolve_runner.py
 tests/harness/test_harness_model_route.py
 tests/harness/test_harness_read.py
 tests/harness/test_harness_render.py
@@ -113,7 +112,6 @@ tests/deploy/test_startup_diagnostics.py
 tests/deploy/test_training_startup.py
 tests/deploy/test_worker_resource_config.py
 tests/api/harness/test_harness_channel.py
-tests/api/harness/test_harness_example.py
 tests/api/harness/test_harness_recipe.py
 tests/api/harness/test_harness_requests.py
 tests/api/harness/test_harness_step_record.py

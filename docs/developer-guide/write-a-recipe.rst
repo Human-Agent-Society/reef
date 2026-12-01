@@ -617,6 +617,13 @@ The training service runs both in one job: first the method, then the policy on 
      - ``PublicationPolicy``
      - The deployment's ``evolution.evaluation.policy``
 
+.. figure:: ../assets/harness-method-step-light.svg
+   :alt: One training job from the method's view. Reef writes a workspace: a copy of the head tree, the job's material and the method's state from the last job. The method reads it, calls the services and leaves a tree, its state and its output. Reef then checks the tree, runs the publication policy and applies the activation rule.
+   :width: 100%
+
+   One job of a harness recipe. Reef writes the workspace, the method edits the tree, and the policy decides
+   whether the tree is kept.
+
 The classes that a harness recipe writes:
 
 - **The method** (``algorithm``): a ``Method`` subclass with ``run(job)``. The training service calls it once for

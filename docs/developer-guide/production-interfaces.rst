@@ -614,7 +614,7 @@ Reef builds the rule from the ``activation`` section when the deployment loads, 
 startup.
 
 **Select it.** The ``activation`` section of the deployment file names the rule for every scenario
-(`deployment.yaml <../../tutorials/evolve-your-harness/configs/deployment.yaml>`__):
+(`deployment.yaml <../../recipes/beta/reefine/examples/configs/deployment.yaml>`__):
 
 .. code:: yaml
 
@@ -952,13 +952,13 @@ agent reaches the model, how a run starts it, and where it writes its sessions.
 the agent on each task. The harness service gives the rendered tree to the clients that connect.
 
 **Select it.** ``recipe.config.evolution.adapter`` names the adapter; the default is ``pi``
-(`deployment.yaml <../../tutorials/evolve-your-harness/configs/deployment.yaml>`__):
+(`gepa.yaml <../../recipes/gepa/examples/aime/gepa.yaml>`__):
 
 .. code:: yaml
 
    recipe:
-     implementation: reef.recipe.harness:HarnessEvolutionRecipe
-     # The recipe uses the upstream runtime's model for evaluation as well as serving.
+     implementation: recipes.gepa.recipe:GEPARecipe
+
      config:
        evolution:
          adapter: pi
