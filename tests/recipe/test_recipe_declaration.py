@@ -1,0 +1,230 @@
+"""A weight recipe declares one class for each step: ``report``, ``samples``, ``jobs``, ``objective``, ``algorithm``."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+
+from reef.core.config import config_option
+from reef.core.job_data import JobData, Sample, SampleKind
+from reef.core.plugins import PluginConfigError, PluginSettings
+from reef.core.reports import ReportBase
+from reef.recipe import WeightTrainingRecipe, load_recipe
+from reef.samples import NoSamples, ReportContext, ReportSamples, SkippedReport
+from reef.testing import OfflinePipeline
+from reef.train.objectives import RecipeObjectives, declared_objectives
+from reef.train.pipeline import PipelineSpec
+from reef.train.sample2job import DistillJobData, NoJobData, Sample2Job, Sample2JobSettings
+from reef.train.slime_backend.algorithm import SlimeAlgorithm
+from reef.train.slime_backend.objectives import SlimeObjective
+from reef.train.slime_backend.signals import TrainingSignal as SlimeSignal
+from reef.train.tinker_backend.losses import TinkerLoss
+from reef.train.tinker_backend.objectives import TinkerObjective
+from reef.train.tinker_backend.signals import TrainingSignal as TinkerSignal
+
+
+@dataclass(frozen=True)
+class ScoredReport(ReportBase):
+    """A report with a required score."""
+
+    score: float
+
+
+@dataclass(frozen=True)
+class KeptRunsSettings(PluginSettings):
+    """The settings of ``KeptRuns``: the lowest score that trains."""
+
+    min_score: float = config_option(0.5, help="The lowest score whose run trains.")
+
+
+class KeptRuns(ReportSamples):
+    """A stage with settings and no constructor of its own."""
+
+    settings_type = KeptRunsSettings
+    settings: KeptRunsSettings
+
+    def make_sample(self, context: ReportContext) -> Sample | SkippedReport:
+        if context.score is None or context.score < self.settings.min_score:
+            return SkippedReport("below min_score")
+        return super().make_sample(context)
+
+
+@dataclass(frozen=True)
+class NewestFirstSettings(Sample2JobSettings):
+    """The settings of ``NewestFirst``: whether the newest sample comes first."""
+
+    reverse: bool = config_option(True, help="Put the newest sample first.")
+
+
+class NewestFirst(Sample2Job):
+    """A job-data stage with settings and no ``from_config`` of its own."""
+
+    settings_type = NewestFirstSettings
+    settings: NewestFirstSettings
+
+    def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
+        return JobData(data_id, samples[::-1] if self.settings.reverse else samples)
+
+
+class MyAlgorithm(SlimeAlgorithm):
+    loss_family = "mine"
+    loss_type = "custom_loss"
+
+    def validate_specific_args(self, args: Any, source: str) -> None:
+        return None
+
+
+class MySlimeObjective(SlimeObjective):
+    name = "mine"
+    loss_family = "mine"
+
+    def prepare(self, data: JobData, state: Mapping[str, Any]) -> SlimeSignal:
+        return SlimeSignal("train", {})
+
+
+class MyTinkerLoss(TinkerLoss):
+    loss_family = "mine"
+
+    def inputs(self, rows: Any, advantages: Any, base_logprobs: Any) -> Any:
+        return {}
+
+
+class MyTinkerObjective(TinkerObjective):
+    name = "mine"
+    loss_family = "mine"
+
+    def prepare(self, data: JobData, state: Mapping[str, Any]) -> TinkerSignal:
+        return TinkerSignal("train", {})
+
+
+@dataclass(frozen=True, kw_only=True)
+class DeclaredRecipe(WeightTrainingRecipe):
+    """A recipe in the standard form: one class for each step."""
+
+    name: str = "declared"
+    report = ScoredReport
+    samples = KeptRuns
+    jobs = NewestFirst
+    objective = (MySlimeObjective, MyTinkerObjective)
+    algorithm = (MyAlgorithm, MyTinkerLoss)
+
+
+def module_reference(declared: type) -> str:
+    return f"{__name__}:{declared.__name__}"
+
+
+@pytest.mark.unit
+def test_the_declared_classes_are_what_each_service_reads() -> None:
+    recipe = load_recipe(DeclaredRecipe, {"pipeline": {"sample2job": {"config": {"job-samples": 2}}}}, {})
+    # control: the report type.
+    assert recipe.report_type is ScoredReport
+    # samples and control: the two stages.
+    assert DeclaredRecipe.pipeline_spec() == PipelineSpec(record2sample=KeptRuns, sample2job=NewestFirst)
+    # training: each job's objective, and the classes of each backend by reference.
+    assert DeclaredRecipe.default_parameters() == {"trajectory": {"objective": "mine"}, "task": {"objective": "mine"}}
+    assert DeclaredRecipe.objectives == {
+        "slime": RecipeObjectives(
+            {"mine": module_reference(MySlimeObjective)}, {"mine": module_reference(MyAlgorithm)}
+        ),
+        "tinker": RecipeObjectives(
+            {"mine": module_reference(MyTinkerObjective)}, {"mine": module_reference(MyTinkerLoss)}
+        ),
+    }
+
+
+@pytest.mark.unit
+def test_a_stage_reads_its_settings_without_a_constructor_of_its_own() -> None:
+    config = {
+        "pipeline": {
+            "record2sample": {"config": {"min-score": 0.8}},
+            "sample2job": {"config": {"job-samples": 2}},
+        }
+    }
+    pipeline = OfflinePipeline(load_recipe(DeclaredRecipe, config, {}))
+    assert pipeline.pipeline.record2sample.settings == KeptRunsSettings(min_score=0.8)
+    assert pipeline.pipeline.sample2job.settings == NewestFirstSettings(job_samples=2)
+    for question, score in (("a", 0.9), ("b", 0.7), ("c", 1.0)):
+        receipt = pipeline.call([{"role": "user", "content": question}], "answer")
+        pipeline.report([receipt], score=score)
+
+    # The run below min-score made no sample, and the job holds the newest sample first.
+    first, second = pipeline.samples()
+    job = pipeline.next_job()
+    assert job is not None and job.data.samples == (second, first)
+    assert job.parameters == {"objective": "mine"}
+    assert pipeline.prepare(job, "slime").action == "train"
+    assert pipeline.prepare(job, "tinker").action == "train"
+
+
+@pytest.mark.unit
+def test_a_stage_refuses_a_setting_that_its_settings_type_does_not_have() -> None:
+    recipe = load_recipe(DeclaredRecipe, {"pipeline": {"record2sample": {"config": {"minimum": 1}}}}, {})
+    with pytest.raises(PluginConfigError, match="minimum"):
+        OfflinePipeline(recipe)
+
+
+@pytest.mark.unit
+def test_a_recipe_without_declarations_makes_no_sample_and_names_no_objective() -> None:
+    assert WeightTrainingRecipe.pipeline_spec() == PipelineSpec(record2sample=NoSamples, sample2job=NoJobData)
+    assert WeightTrainingRecipe.default_parameters() == {}
+    assert WeightTrainingRecipe.objectives == {}
+
+
+@pytest.mark.unit
+def test_a_name_selects_a_built_in_objective_and_its_algorithm() -> None:
+    assert declared_objectives("sft", None) == ("sft", {})
+    assert declared_objectives("sft", "sft") == ("sft", {})
+    # One objective class with the built-in algorithm that it names.
+    name, provided = declared_objectives(MySlimeObjective, "mine")
+    assert name == "mine" and provided == {"slime": RecipeObjectives({"mine": module_reference(MySlimeObjective)})}
+
+
+@pytest.mark.unit
+def test_a_hook_that_a_recipe_still_overrides_wins() -> None:
+    @dataclass(frozen=True, kw_only=True)
+    class OldStyle(WeightTrainingRecipe):
+        objective = MySlimeObjective
+        objectives = {"slime": RecipeObjectives({"other": "pkg.module:Other"})}
+
+        @classmethod
+        def pipeline_spec(cls) -> PipelineSpec:
+            return PipelineSpec(record2sample=ReportSamples, sample2job=DistillJobData)
+
+        @classmethod
+        def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
+            return {"trajectory": {"objective": "other"}}
+
+    assert OldStyle.pipeline_spec().sample2job is DistillJobData
+    assert OldStyle.default_parameters() == {"trajectory": {"objective": "other"}}
+    assert OldStyle.objectives == {"slime": RecipeObjectives({"other": "pkg.module:Other"})}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("objective", "algorithm", "message"),
+    [
+        (None, MyAlgorithm, "names its objective too"),
+        ("", None, "non-empty name"),
+        ("sft", MyAlgorithm, "name the objective's class"),
+        (MyAlgorithm, None, "a name or objective classes"),
+        ((MySlimeObjective, MySlimeObjective), None, "two for slime"),
+        (MySlimeObjective, "sft", "trains the algorithm 'mine'"),
+        (MySlimeObjective, MyTinkerLoss, "no algorithm of the recipe's objective on tinker"),
+        (MySlimeObjective, MySlimeObjective, "a name or algorithm classes"),
+    ],
+)
+def test_a_declaration_that_does_not_fit_is_refused(objective: Any, algorithm: Any, message: str) -> None:
+    with pytest.raises(TypeError, match=message):
+        declared_objectives(objective, algorithm)
+
+
+@pytest.mark.unit
+def test_a_recipe_class_with_a_wrong_declaration_is_refused_when_it_is_defined() -> None:
+    with pytest.raises(TypeError, match="names its objective too"):
+
+        @dataclass(frozen=True, kw_only=True)
+        class Wrong(WeightTrainingRecipe):
+            algorithm = MyAlgorithm

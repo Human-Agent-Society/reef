@@ -77,7 +77,7 @@ CLI flags are ``--<pkg>-*``.
 from __future__ import annotations
 
 import math
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -165,7 +165,7 @@ def worker_hook(arg_name: str) -> Callable[[Callable], Callable]:
     return decorator
 
 
-class SlimeAlgorithm(BackendAlgorithm):
+class SlimeAlgorithm(BackendAlgorithm, ABC):
     """Base class for Slime training algorithms.
 
     Required (subclass must set):

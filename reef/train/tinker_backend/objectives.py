@@ -9,7 +9,7 @@ imports no Tinker SDK.
 
 from __future__ import annotations
 
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any, ClassVar
@@ -21,7 +21,7 @@ from reef.train.tinker_backend.schedule import RolloutUnit, StepScheduling, next
 from reef.train.tinker_backend.signals import TrainingSignal
 
 
-class TinkerObjective(BackendObjective):
+class TinkerObjective(BackendObjective, ABC):
     """A method's data preparation and its Tinker loss family.
 
     Values: a subclass declares a non-empty ``name``, the name that a job's

@@ -8,13 +8,12 @@ then through its built-in objectives, then as a ``package.module:Name`` referenc
 
 from __future__ import annotations
 
-from abc import ABC
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import ClassVar
 
 
-class BackendObjective(ABC):
+class BackendObjective:
     """The base of each training backend's objective class: what a recipe's ``objective`` names.
 
     Values: ``backend`` is the key of the backend in ``WeightTrainingRecipe.objectives``, which the backend's own
@@ -28,7 +27,7 @@ class BackendObjective(ABC):
     loss_family: str = ""
 
 
-class BackendAlgorithm(ABC):
+class BackendAlgorithm:
     """The base of each training backend's algorithm class: what a recipe's ``algorithm`` names.
 
     Values: ``backend`` is the key of the backend, as in ``BackendObjective``. A concrete class declares

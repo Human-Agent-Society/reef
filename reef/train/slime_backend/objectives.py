@@ -10,7 +10,7 @@ service validates a job without the GPU stack.
 
 from __future__ import annotations
 
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any, ClassVar
@@ -22,7 +22,7 @@ from reef.train.slime_backend.schedule import RolloutUnit, StepScheduling, next_
 from reef.train.slime_backend.signals import TrainingSignal
 
 
-class SlimeObjective(BackendObjective):
+class SlimeObjective(BackendObjective, ABC):
     """A method's data preparation and its Slime loss family.
 
     Values: a subclass declares a non-empty ``name``, the name that a job's

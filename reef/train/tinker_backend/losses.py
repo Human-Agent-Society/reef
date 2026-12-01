@@ -17,7 +17,7 @@ method registers its own there.
 from __future__ import annotations
 
 import math
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
@@ -130,7 +130,7 @@ class MatrixInput:
             raise ValueError("a float32 Tinker matrix input holds finite numbers")
 
 
-class TinkerLoss(BackendAlgorithm):
+class TinkerLoss(BackendAlgorithm, ABC):
     """One loss family on Tinker: a built-in ``loss_fn`` and the inputs it reads.
 
     ``base_logprobs`` holds one frozen-base log probability per response token
