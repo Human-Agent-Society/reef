@@ -52,7 +52,7 @@ the test split every five steps. `SDPO_STEPS=2 ./run.sh` checks the stack.
   Sample the next grid after the new artifact serves.
 - `recipe.jobs.success-reward-threshold`: the score of a correct attempt (0.5 by default). `recipe.jobs` also
   chooses the demonstration and the environment feedback ([`SDPODemonstrationSettings`](jobs.py)).
-- `recipe.objective`: the options of the
+- `recipe.algorithm`: the options of the
   [distillation base](../../reef/train/slime_backend/distill/algorithm.py), each the Slime flag `sdpo-<name>`.
   SDPO's method is `teacher: self` with `top-k-source: student` and `top-k-distribution: tail`. With another
   value of these, or a `top-k` of 0, the workers run the general hooks of the distillation base.

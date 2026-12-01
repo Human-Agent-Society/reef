@@ -38,13 +38,13 @@ class SDPORecipe(WeightTrainingRecipe):
     attempt with its score and its coordinates. The complete grid becomes one job, and the job trains the
     ``sdpo`` algorithm on it with Slime, as one optimizer step. A deployment sets the grid and the teacher's two
     token limits under ``recipe.samples`` (``SDPOSettings``), the choice of the demonstration and of the feedback
-    under ``recipe.jobs`` (``SDPODemonstrationSettings``), and the options of the loss under ``recipe.objective``
+    under ``recipe.jobs`` (``SDPODemonstrationSettings``), and the options of the loss under ``recipe.algorithm``
     (``SdpoSettings``, the ``--sdpo-*`` flags of Slime).
     """
 
     name: str = "sdpo"
     refused_sections: ClassVar[Mapping[str, str]] = {
-        "optimization": "set the SDPO objective's options in recipe.objective"
+        "optimization": "set the SDPO algorithm's options in recipe.algorithm"
     }
 
     # control: what a report holds. One attempt at one question: the receipt of its model call, its score, its

@@ -954,7 +954,7 @@ def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, c
     assert args.teacher_model_path == "/models/qwen3-32b"
     assert args.teacher_num_gpus == 2
     flags = native_arguments(config["reef"]["training_backend_options"])
-    objective = config["reef"]["objective_options"]
+    objective = config["reef"]["algorithm_options"]
     assert (objective["teacher"], objective["top-k"]) == ("separate", "1")
     assert "teacher-checkpoint" not in objective
     assert "--rollout-temperature=1.0" in flags

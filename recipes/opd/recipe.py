@@ -35,7 +35,7 @@ class OPDRecipe(WeightTrainingRecipe):
     samples with Slime. A Slime ``--global-batch-size`` of replies is one optimizer step; the client waits for
     the new artifact before it samples the next batch. A deployment sets the longest sequence that trains under
     ``recipe.samples`` (``DistillSamplesSettings``), and the teacher's checkpoint and the options of the loss
-    under ``recipe.objective`` (``OpdSettings``, the ``--opd-*`` flags of Slime). A teacher engine is the
+    under ``recipe.algorithm`` (``OpdSettings``, the ``--opd-*`` flags of Slime). A teacher engine is the
     deployment's ``teacher`` section.
     """
 

@@ -243,15 +243,15 @@ class ServiceSettings:
             public_path=("training", "options"),
         ),
     )
-    objective_options: Mapping[str, Any] = field(
+    algorithm_options: Mapping[str, Any] = field(
         default_factory=dict,
         metadata=config_metadata(
             (
-                "Options of the recipe's objective, by name. On Slime, each option is the flag "
-                "<loss family>-<name> of the objective's loss family, and Reef also sets loss-type to the "
-                "family's. Other backends take no objective options."
+                "Options of the recipe's algorithm, by name. On Slime, each option is the flag "
+                "<algorithm>-<name>, and Reef also sets loss-type to the algorithm's. Other backends take no "
+                "algorithm options. The older key recipe.objective still loads."
             ),
-            public_path=("recipe", "objective"),
+            public_path=("recipe", "algorithm"),
         ),
     )
     #: The OpenAI-compatible provider no-update recipes proxy to (no ``/v1``

@@ -5,7 +5,7 @@
 # critic's value head train, and the rollout engine serves the adapter. The
 # architecture flags are Slime's reference set for the Qwen3.5 hybrid
 # (scripts/models/qwen3.5-27B.sh; sizes come from the HF config) and the
-# objective settings are the SAO example's, with the learning rates raised
+# algorithm settings are the SAO example's, with the learning rates raised
 # for adapters. A rollout is one agent turn of the benchmark's bash agent; a
 # finished week's turns are reported together with the week's credit: its
 # change in company value (cash plus the subscription run-rate over the weeks
@@ -73,7 +73,7 @@ recipe:
   jobs:
     # The fewest samples of one job: one optimizer step of Slime's global batch.
     job-samples: ${training.config.global_batch_size}
-  objective:
+  algorithm:
     length-adaptive-lambda: true
     lambda-alpha: "1.5"
 training:
@@ -90,7 +90,7 @@ training:
       min_free_space_fraction: 0.10
       policy: latest
     global_batch_size: 8
-  # SAO objective as slime flags: --use-critic creates the value-model group;
+  # SAO algorithm as slime flags: --use-critic creates the value-model group;
   # the algorithm spec sets the skip-observation GAE and hard-masked DIS hook
   # paths. Value-model settings are the paper's (critic lr 5e-6 against the
   # 1e-6 policy lr) except the critic-only warm-up, two commits here.

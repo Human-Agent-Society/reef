@@ -174,7 +174,7 @@ storage:
 ```
 
 Training examples put the config of the recipe's stages in `recipe.samples` and
-`recipe.jobs`, the options of its objective in `recipe.objective`, other native training flags in
+`recipe.jobs`, the options of its algorithm in `recipe.algorithm`, other native training flags in
 `training.options`, engine flags in `inference.options`, and inference GPU capacity/parallelism in `inference.num-gpus`
 and `inference.tensor-parallel-size`; Reef assembles their worker topology. Do not add `service` or `services` to Reef YAML. HTTP
 settings belong in `reef`. Deploy method-owned servers independently and pass

@@ -3,7 +3,7 @@
 The training service resolves ``SdpoAlgorithm`` when it starts, and so does each GPU worker. Once for each job,
 the service calls ``prepare_job`` with the job's data, which is one complete sampling step (``jobs.py``). Every
 job trains, and no sample has an advantage: the signal of a sample is its teacher's distribution, which the
-workers compute. For each optimizer step, the class parses the options of ``recipe.objective``, the ``--sdpo-*``
+workers compute. For each optimizer step, the class parses the options of ``recipe.algorithm``, the ``--sdpo-*``
 flags, into ``SdpoSettings``, checks the backend's arguments, and shapes each sample into the row that the
 workers get: the student's tokens, the teacher sequence, and the sample's weight. The base class
 ``DistillAlgorithm`` holds that part, which SDPO shares with SDFT and OPD. This module imports no torch. The loss

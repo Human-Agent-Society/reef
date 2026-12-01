@@ -49,7 +49,7 @@ every ten steps. `SDFT_STEPS=2 ./run.sh --stream smoke` checks the stack.
 - `recipe.samples.max-teacher-tokens`: set it to the trainer's `seq-length`.
 - `recipe.samples.context-template`: the demonstration block of the teacher prompt
   ([`SDFTSettings`](samples.py)).
-- `recipe.objective`: the options of the
+- `recipe.algorithm`: the options of the
   [distillation base](../../reef/train/slime_backend/distill/algorithm.py), each the Slime flag `sdft-<name>`. The
   example sets `teacher-update-rate: 0`, a frozen teacher; its runs with a moving teacher collapsed.
   SDFT's method is `teacher: self` with `top-k: 0`. With `teacher: separate` or a `top-k` above 0, the workers

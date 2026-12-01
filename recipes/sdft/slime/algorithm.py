@@ -3,7 +3,7 @@
 The training service resolves ``SdftAlgorithm`` when it starts, and so does each GPU worker. Once for each job,
 the service calls ``prepare_job`` with the job's data. SDFT keeps the default: every job trains, and no sample has
 an advantage, because the signal of a sample is its teacher's distribution, which the workers compute. For each
-optimizer step, the class parses the options of ``recipe.objective``, the ``--sdft-*`` flags, into
+optimizer step, the class parses the options of ``recipe.algorithm``, the ``--sdft-*`` flags, into
 ``SdftSettings``, checks the backend's arguments, and shapes each sample into the row that the workers get: the
 student's tokens, with the teacher sequence beside them. The base class ``DistillAlgorithm`` holds that part, which SDFT shares with SDPO
 and OPD. This module imports no torch. The loss runs on the GPU workers, in the module that ``worker_module``

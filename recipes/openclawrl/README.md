@@ -48,7 +48,7 @@ simulated student. Each session's result is in `~/reef-run/lab/trials/gsm8k-sNNN
   ([`OpenClawRLJudgingSettings`](samples.py)).
 - `recipe.jobs.job-samples`: set it to Slime's `global-batch-size`.
 - `recipe.jobs.prm-record-file`: a JSON line of the judged turns for each job.
-- `recipe.objective`: the options of [`slime/algorithm.py`](slime/algorithm.py), each the Slime flag
+- `recipe.algorithm`: the options of [`slime/algorithm.py`](slime/algorithm.py), each the Slime flag
   `openclawrl-<name>`. Serving and training use one chat template.
 
 A turn trains when the judge scores it +1 or -1 or accepts a hint. The

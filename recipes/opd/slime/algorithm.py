@@ -3,7 +3,7 @@
 The training service resolves ``OpdAlgorithm`` when it starts, and so does each GPU worker. Once for each job,
 the service calls ``prepare_job`` with the job's data. Every job trains, and no sample has an advantage: the
 signal of a sample is its teacher's log-probabilities. For each optimizer step, the class parses the options of
-``recipe.objective``, the ``--opd-*`` flags, into ``OpdSettings``, checks the backend's arguments, and shapes
+``recipe.algorithm``, the ``--opd-*`` flags, into ``OpdSettings``, checks the backend's arguments, and shapes
 each sample into the row that the workers get: the student's tokens, with the teacher sequence beside them,
 which in OPD is the same sequence. The base class ``DistillAlgorithm`` holds that part, which OPD shares with
 SDFT and SDPO. This module imports no torch.
@@ -15,7 +15,7 @@ process scores the batch:
   gives its address as ``--opd-teacher-url``. ``DistillAlgorithm.bind`` then makes a ``TeacherEngine`` client,
   and ``DistillAlgorithm.prepare_rollout`` sends each sample's token sequence to the engine before the step, in
   the training service. The engine returns the teacher's log-probability of each token of the reply.
-- a teacher checkpoint, ``teacher-checkpoint`` under ``recipe.objective``: weights that fit the student's
+- a teacher checkpoint, ``teacher-checkpoint`` under ``recipe.algorithm``: weights that fit the student's
   model and parallel layout. The GPU workers load them once and score the batch before each step
   (``worker.py``).
 

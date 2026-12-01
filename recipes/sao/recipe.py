@@ -40,7 +40,7 @@ class SAORecipe(WeightTrainingRecipe):
     (§4.1): the critic needs that many samples in a step to learn. A batch size of 1, one step for each rollout,
     is a smoke setting and not the paper's estimator.
     A deployment sets the options of the samples under ``recipe.samples`` (``SAOSettings``), the size of a job
-    under ``recipe.jobs`` (``job-samples``), and the options of the algorithm under ``recipe.objective``
+    under ``recipe.jobs`` (``job-samples``), and the options of the algorithm under ``recipe.algorithm``
     (``SaoSettings``, the ``--sao-*`` flags of Slime). Slime's own settings stay in ``training.options``: the
     critic (``use-critic``, ``critic-lr``), the schedule (``critic-steps-per-actor``,
     ``num-critic-only-steps``), the bounds of the importance ratio (``eps-clip``, ``eps-clip-high``) and the GAE
@@ -49,7 +49,7 @@ class SAORecipe(WeightTrainingRecipe):
 
     name: str = "sao"
     refused_sections: ClassVar[Mapping[str, str]] = {
-        "optimization": "set the SAO objective's options in recipe.objective"
+        "optimization": "set the SAO algorithm's options in recipe.algorithm"
     }
 
     # control: what a report holds. One rollout and its score: the report references the rollout's last model

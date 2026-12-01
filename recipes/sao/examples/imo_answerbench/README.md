@@ -180,7 +180,7 @@ same Ray cluster. No manual wiring is needed. Serving records no tokens or
 log-probabilities: the training component renders each rollout with the
 model's chat template, and the actor computes the old-policy log-probabilities
 that SAO needs with the weights of the job's start.
-`training.options` holds the model and Slime settings, and `recipe.objective` the
+`training.options` holds the model and Slime settings, and `recipe.algorithm` the
 SAO options. CLI overrides use the same paths, for example
 `--training.options.lr 0.000002`.
 

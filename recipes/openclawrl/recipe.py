@@ -36,7 +36,7 @@ class OpenClawRLRecipe(WeightTrainingRecipe):
     one sample, and each job trains the ``openclawrl`` algorithm on its samples with Slime. A deployment sets the
     sessions and the PRM judge under ``recipe.samples`` (``OpenClawRLJudgingSettings``), the job size and the PRM
     record file under ``recipe.jobs`` (``OpenClawRLJobSettings``), and the options of the loss under
-    ``recipe.objective`` (``OpenclawrlSettings``, the ``--openclawrl-*`` flags of Slime). Without ``prm_url`` the
+    ``recipe.algorithm`` (``OpenclawrlSettings``, the ``--openclawrl-*`` flags of Slime). Without ``prm_url`` the
     recipe is correlate-only: sessions resolve, nothing trains, and records stay compactable. A job holds Slime's
     ``--global-batch-size`` of judged turns (each turn-sample is its own rollout). Teacher scoring is on the
     trainer: the Megatron teacher pass computes exact log-probs on the trainer's own tempered scale.

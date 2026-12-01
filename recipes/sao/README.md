@@ -49,7 +49,7 @@ makes one job and one snapshot. The first ten steps train only the critic. The s
   (the paper uses 128, the smoke example 1).
 - `recipe.samples.max-artifact-lag`: how many artifacts a rollout may lag behind the served one and
   still train ([`SAOSettings`](samples.py); 0 by default, 18 in the example).
-- `recipe.objective`: the options of [`slime/algorithm.py`](slime/algorithm.py), such as `length-adaptive-lambda` and
+- `recipe.algorithm`: the options of [`slime/algorithm.py`](slime/algorithm.py), such as `length-adaptive-lambda` and
   `lambda-alpha`, each the Slime flag `sao-<name>`.
 - `training.options`: the objective's Slime flags: `use-critic`, `eps-clip` and `eps-clip-high` (the DIS mask),
   `critic-lr`, `critic-steps-per-actor` and `num-critic-only-steps`. The recipe refuses an `optimization` section.

@@ -33,12 +33,12 @@ class SDFTRecipe(WeightTrainingRecipe):
     a demonstration of the reply. Each report becomes one sample, and each job trains the ``sdft`` algorithm on
     its samples with Slime. With a Slime ``--global-batch-size`` of 1 a report trains as soon as it arrives.
     A deployment sets the options of the samples under ``recipe.samples`` (``SDFTSettings``) and the options of
-    the loss under ``recipe.objective`` (``SdftSettings``, the ``--sdft-*`` flags of Slime).
+    the loss under ``recipe.algorithm`` (``SdftSettings``, the ``--sdft-*`` flags of Slime).
     """
 
     name: str = "sdft"
     refused_sections: ClassVar[Mapping[str, str]] = {
-        "optimization": "set the SDFT objective's options in recipe.objective"
+        "optimization": "set the SDFT algorithm's options in recipe.algorithm"
     }
 
     # control: what a report holds. The demonstration is the report's teacher_context; its references name the

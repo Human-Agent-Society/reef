@@ -233,14 +233,14 @@ def test_recipe_config_refuses_a_stage_setting(tmp_path):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
-def test_the_recipe_section_holds_the_settings_of_the_recipe_s_stages_and_objective(tmp_path):
+def test_the_recipe_section_holds_the_settings_of_the_recipe_s_stages_and_algorithm(tmp_path):
     raw = {
         "inference": {"model-path": "/models/demo"},
         "recipe": {
             "implementation": "recipes.sao.recipe:SAORecipe",
             "samples": {"max-artifact-lag": 2},
             "jobs": {"job-samples": 4},
-            "objective": {"lambda-alpha": 0.5},
+            "algorithm": {"lambda-alpha": 0.5},
         },
         "pipeline": {"record2sample": {"module": "recipes.sao.samples:SAOSamples"}},
         "training": {"options": {"global-batch-size": 4}},
@@ -251,26 +251,51 @@ def test_the_recipe_section_holds_the_settings_of_the_recipe_s_stages_and_object
         "record2sample": {"module": "recipes.sao.samples:SAOSamples", "config": {"max-artifact-lag": 2}},
         "sample2job": {"config": {"job-samples": 4}},
     }
-    assert settings.objective_options == {"lambda-alpha": 0.5}
+    assert settings.algorithm_options == {"lambda-alpha": 0.5}
 
-    overrides = {"recipe.jobs.job-samples": "8", "recipe.objective.lambda-alpha": "0.25"}
+    overrides = {"recipe.jobs.job-samples": "8", "recipe.algorithm.lambda-alpha": "0.25"}
     config, _ = orchestrator.resolve_deployment_config(raw, overrides, tmp_path / "config.yaml")
     settings = service_config_from_mapping(config)
     assert settings.pipeline_settings["sample2job"] == {"config": {"job-samples": 8}}
-    assert settings.objective_options == {"lambda-alpha": 0.25}
+    assert settings.algorithm_options == {"lambda-alpha": 0.25}
 
     raw["pipeline"] = {"sample2job": {"config": {"job-samples": 2}}}
     with pytest.raises(DeployConfigError, match=r"recipe\.jobs and pipeline\.sample2job\.config both set"):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
-def test_a_backend_without_objective_options_refuses_them(tmp_path):
+def test_the_older_key_recipe_objective_still_sets_the_algorithm_s_options(tmp_path):
+    raw = {
+        "inference": {"model-path": "/models/demo"},
+        "recipe": {
+            "implementation": "recipes.sao.recipe:SAORecipe",
+            "jobs": {"job-samples": "${recipe.objective.batch}"},
+            "objective": {"lambda-alpha": 0.5, "batch": 4},
+        },
+        "training": {"options": {"global-batch-size": 4}},
+    }
+    config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+    settings = service_config_from_mapping(config)
+    assert settings.algorithm_options == {"lambda-alpha": 0.5, "batch": 4}
+    # A reference to the older key resolves too.
+    assert settings.pipeline_settings["sample2job"] == {"config": {"job-samples": "4"}}
+
+    overrides = {"recipe.objective.lambda-alpha": "0.25"}
+    config, _ = orchestrator.resolve_deployment_config(raw, overrides, tmp_path / "config.yaml")
+    assert service_config_from_mapping(config).algorithm_options["lambda-alpha"] == 0.25
+
+    raw["recipe"]["algorithm"] = {"lambda-alpha": 0.1}
+    with pytest.raises(DeployConfigError, match=r"recipe\.algorithm and recipe\.objective both set"):
+        orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+
+
+def test_a_backend_without_algorithm_options_refuses_them(tmp_path):
     raw = {
         "inference": {"model-path": "Qwen/Qwen3-8B"},
-        "recipe": {"implementation": "recipes.minimal.recipe:MinimalRecipe", "objective": {"label-smoothing": 0.1}},
+        "recipe": {"implementation": "recipes.minimal.recipe:MinimalRecipe", "algorithm": {"label-smoothing": 0.1}},
         "training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "tinker")}},
     }
-    with pytest.raises(DeployConfigError, match=r"tinker takes no recipe\.objective options"):
+    with pytest.raises(DeployConfigError, match=r"tinker takes no recipe\.algorithm options"):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 

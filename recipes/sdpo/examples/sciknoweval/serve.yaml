@@ -57,7 +57,7 @@ recipe:
     include-environment-feedback: false  # Section 3's generalization sweep disables it
   # The sdpo loss family: the backend's distillation loss against an EMA
   # teacher that rereads the question with a successful sibling's response.
-  objective:
+  algorithm:
     teacher: self
     divergence: jsd
     jsd-beta: "0.5"

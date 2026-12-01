@@ -244,7 +244,7 @@ def test_sdft_recipe_refuses_a_tokenizer_path_and_backend_objective_config() -> 
     recipe = sdft_recipe({"pipeline": {"record2sample": {"config": {"tokenizer_path": "/models/served"}}}})
     with pytest.raises(PluginConfigError, match="unknown config fields: tokenizer_path"):
         recipe.stages().build(PipelineContext("science", TeacherContextReport))
-    with pytest.raises(RecipeConfigError, match=r"recipe\.objective"):
+    with pytest.raises(RecipeConfigError, match=r"recipe\.algorithm"):
         sdft_recipe({"optimization": {"kl_direction": "reverse"}})
 
 

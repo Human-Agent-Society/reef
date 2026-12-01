@@ -203,7 +203,7 @@ def test_sao_recipe_refuses_a_bad_stage_config_when_the_pipeline_builds(
 def test_sao_recipe_rejects_backend_objective_config() -> None:
     from reef.recipe.errors import RecipeConfigError
 
-    with pytest.raises(RecipeConfigError, match=r"recipe\.objective"):
+    with pytest.raises(RecipeConfigError, match=r"recipe\.algorithm"):
         load_recipe(SAORecipe, {"optimization": {"eps_low": 0.8}}, {})
 
 

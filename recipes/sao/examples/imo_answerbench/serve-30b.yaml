@@ -1,7 +1,7 @@
 # SAO at the paper's model scale: Qwen3-30B-A3B-Thinking-2507 on 16 GPUs,
 # two 8-GPU nodes of one Ray cluster (RAY_ADDRESS). Eight GPUs train (a TP8
 # actor, the critic on the same GPUs) and eight serve (one TP8 engine). The
-# objective settings are the paper's reasoning-domain values
+# algorithm settings are the paper's reasoning-domain values
 # (arXiv:2607.07508 §4.1). The batch follows
 # the paper's shape too: a group size of 1 (one rollout per prompt) and an
 # optimizer step over SAO_BATCH rollouts of different prompts, fed by
@@ -44,7 +44,7 @@ recipe:
   jobs:
     # The fewest samples of one job: one optimizer step of Slime's global batch.
     job-samples: ${training.config.global_batch_size}
-  objective:
+  algorithm:
     length-adaptive-lambda: true
     lambda-alpha: "1.5"
 training:

@@ -13,7 +13,7 @@ deployment sets ``use-critic`` in ``training.options``; SAO refuses to start wit
 The training service resolves ``SaoAlgorithm`` when it starts, and so does each GPU worker. Its parts, in the
 order of this file:
 
-- ``SaoSettings``: the options of ``recipe.objective``, the ``--sao-*`` flags.
+- ``SaoSettings``: the options of ``recipe.algorithm``, the ``--sao-*`` flags.
 - ``SaoSchedule``: how often each model trains. Each rollout updates the critic K times
   (``critic-steps-per-actor``), then the actor once. The first ``num-critic-only-steps`` rollouts update the
   critic only: the warmup.
@@ -59,7 +59,7 @@ DEFAULT_CRITIC_STEPS_PER_ACTOR = 2
 
 @dataclass(frozen=True)
 class SaoSettings:
-    """SAO's options, parsed from the ``--sao-*`` flags, which a deployment sets under ``recipe.objective``.
+    """SAO's options, parsed from the ``--sao-*`` flags, which a deployment sets under ``recipe.algorithm``.
 
     Values: ``length_adaptive_lambda`` and ``freeze_critic_attention`` are bools; ``lambda_alpha`` and
     ``critic_lambda`` are floats. ``SaoAlgorithm.validate_specific_args`` checks their ranges on Slime's

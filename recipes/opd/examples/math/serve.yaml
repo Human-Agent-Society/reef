@@ -40,7 +40,7 @@ recipe:
   jobs:
     # The fewest samples of one job: one optimizer step of Slime's global batch.
     job-samples: ${training.config.global_batch_size}
-  objective:
+  algorithm:
     teacher: separate
     teacher-update-rate: '0'
     divergence: reverse
