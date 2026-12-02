@@ -1,14 +1,22 @@
-"""A jobs class gives each job the parameters of its samples' kind, with its request's merged in."""
+"""A jobs class gives each job the parameters of its samples' kind, with its request's merged in.
+
+Control builds that kind's parameters from the recipe's, over the training component's own defaults
+(``reef.control.scenario.factory.read_trainer_spec``).
+"""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 import pytest
+from tests.support.runtime_stubs import StubFacts, StubTrainingComponent
 
+from reef.control.scenario.factory import read_trainer_specs
+from reef.control.scenario.live_objects import LiveObjects
 from reef.core.job_data import JobData, TaskSample, TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingRequest
+from reef.recipe.sft import SFTRecipe
 from reef.samples.context import PipelineContext
 from reef.train.sample2job import DistillJobData
 
@@ -18,6 +26,16 @@ TASK = TaskSample(Path("task-a"))
 
 def stage(job_parameters) -> DistillJobData:
     return DistillJobData(PipelineContext("s", job_parameters=job_parameters), None, 1)
+
+
+def test_the_components_defaults_go_under_the_recipes_parameters() -> None:
+    component = StubTrainingComponent(job_defaults={"batch_size": 4, "learning_rate": 0.001})
+    live = LiveObjects(training_component=component, training_facts=StubFacts(component))
+    spec = read_trainer_specs(SFTRecipe(job_parameters={"learning_rate": 0.01}), live)
+    # The recipe's learning rate wins; the component's batch size fills what the recipe leaves out.
+    assert spec.job_parameters == {"trajectory": {"objective": "sft", "batch_size": 4, "learning_rate": 0.01}}
+    # SFT trains trajectories only, and a kind that the recipe leaves out keeps no defaults of the component.
+    assert set(spec.job_parameters) == {"trajectory"}
 
 
 def test_a_job_gets_the_parameters_of_its_samples_kind() -> None:

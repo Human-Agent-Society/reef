@@ -415,6 +415,24 @@ class TrainingBackendFacts(ABC):
         """The JSON Schema of the complete parameters of a job of ``kind`` samples, or None when the backend
         declares none (``TrainingComponent.parameters_schema``)."""
 
+    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
+        """The backend's own default parameters of a job of ``kind`` samples; an empty mapping for none.
+
+        Each key is a parameter of this backend. Its value is the one that a job of ``kind`` trains with when
+        neither the recipe nor the training request names the parameter. The result validates against
+        ``parameters_schema(kind)``, and it is the same at every call, because a job's parameters are part of its
+        identity. The default declares none: a backend that reads its own defaults when it runs a job needs no
+        value here.
+
+        The value is a function of the backend's settings, as ``parameters_schema`` is, so the facts state it and
+        the component answers the same.
+
+        Purpose: control merges the result under the recipe's parameters of the kind
+        (``reef.control.scenario.factory.read_trainer_spec``), so the parameters of a job name every value that
+        trains it.
+        """
+        return {}
+
     @property
     @abstractmethod
     def start_files(self) -> tuple[str, ...] | None:
@@ -595,6 +613,14 @@ class TrainingComponent(ABC):
         ``check_job`` still checks each job.
         """
         return None
+
+    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
+        """The component's own default parameters of a job of ``kind`` samples; an empty mapping for none.
+
+        It equals the ``job_defaults`` of the facts of the same settings, which defines the value
+        (``TrainingBackendFacts.job_defaults``). The default declares none.
+        """
+        return {}
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """Raise ``ValueError`` unless the component can train jobs whose data are ``TaskSample`` values, with ``parameters``.

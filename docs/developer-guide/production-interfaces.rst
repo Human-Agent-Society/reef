@@ -538,6 +538,11 @@ factory builds (`reef/train/component.py <../../reef/train/component.py>`__).
      - No
      - Before a job enters the queue
      - Nothing; a raise refuses the job, and the job uses no sample
+   * - ``TrainingBackendFacts.job_defaults(kind)``
+     - No
+     - Control builds the trainer of a scenario
+     - The backend's own default parameters of a job of that kind. Control puts them under the recipe's
+       parameters of the kind, so a job's parameters name every value that trains it. The default declares none
 
 ``InProcessTrainingDeployment`` writes ``prepare`` and ``component_config`` for a backend that runs in the Reef
 process: the subclass names only its factory. The test double of the repository is such a backend

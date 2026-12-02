@@ -257,6 +257,9 @@ class TinkerJobComponent(LocalJobComponent, ABC):
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
         return self.facts.parameters_schema(kind)
 
+    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
+        return self.facts.job_defaults(kind)
+
     def check_job(self, job: TrainingJob) -> None:
         parameters = self.job_parameters(job.parameters)
         self.job_start(job)
