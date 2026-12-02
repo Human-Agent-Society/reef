@@ -2,6 +2,7 @@
 
 import json
 import shlex
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -227,3 +228,48 @@ def test_ordinary_run_reads_remote_trajectory_and_residue_and_closes(monkeypatch
     assert result.trajectory and (tmp_path / "record/result.jsonl").exists()
     assert "--ro-bind" in sandbox.commands.run.call_args.args[0]
     sandbox.kill.assert_called_once()
+
+
+def test_open_passes_sandbox_options_to_create(monkeypatch):
+    sandbox = Mock()
+    create_calls = []
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            create_calls.append(kwargs)
+            return sandbox
+
+    class CustomE2BExecutor(E2BExecutor):
+        def sandbox_options(self):
+            return {"lifecycle": {"on_timeout": "kill"}}
+
+    monkeypatch.setitem(sys.modules, "e2b", SimpleNamespace(Sandbox=FakeSandbox))
+    session = CustomE2BExecutor(api_key="test-key", template="custom").open()
+    try:
+        assert create_calls[0]["lifecycle"] == {"on_timeout": "kill"}
+        assert session.sandbox is sandbox
+    finally:
+        session.close()
+
+
+def test_open_kills_sandbox_and_skips_forwarding_when_check_sandbox_refuses(monkeypatch):
+    sandbox = Mock()
+    forward_calls = []
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            return sandbox
+
+    class CheckingE2BExecutor(E2BExecutor):
+        def check_sandbox(self, created):
+            assert created is sandbox
+            raise ProgramLaunchError("missing traffic token")
+
+    monkeypatch.setitem(sys.modules, "e2b", SimpleNamespace(Sandbox=FakeSandbox))
+    monkeypatch.setattr(E2BSession, "forward", lambda self, port, target: forward_calls.append((port, target)))
+    with pytest.raises(ProgramLaunchError, match="missing traffic token"):
+        CheckingE2BExecutor(api_key="test-key", template="custom", forward_ports=(8000,)).open()
+    sandbox.kill.assert_called_once()
+    assert forward_calls == []

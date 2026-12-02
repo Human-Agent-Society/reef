@@ -111,3 +111,16 @@ def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
     return ServiceSettings(
         **values, recipe_settings=_reef_section(config), preset_config=preset, execution_config=execution
     )
+
+
+def load_service_settings(
+    path: str | os.PathLike[str], *, overrides: Mapping[str, str] | None = None
+) -> ServiceSettings:
+    """Read a deployment YAML at ``path`` the same way ``reef serve -c`` does and return its ``ServiceSettings``."""
+    config_path = os.fspath(path)
+    if not config_path:
+        raise ValueError("config path must be non-empty")
+    from reef.deploy.orchestrator import load_deployment
+
+    loaded = load_deployment(config_path, dict(overrides) if overrides is not None else None)
+    return service_config_from_mapping(loaded.resolved)

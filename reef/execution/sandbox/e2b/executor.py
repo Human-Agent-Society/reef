@@ -166,6 +166,16 @@ class E2BExecutor(RemoteExecutor):
                     raise SandboxUnavailableError("E2B startup probe could not be cleaned up") from exc
         object.__setattr__(self, "validated", True)
 
+    def sandbox_options(self) -> dict[str, Any]:
+        """Return extra keyword arguments passed to ``Sandbox.create``."""
+        return {}
+
+    def check_sandbox(self, sandbox: Any) -> None:
+        """Inspect a newly created sandbox before port forwarding starts.
+
+        Raise :class:`ProgramLaunchError` to refuse the sandbox; :meth:`open` kills it.
+        """
+
     def open(self) -> E2BSession:
         if not self.template:
             raise ProgramLaunchError("an E2B sandbox needs a template")
@@ -181,9 +191,18 @@ class E2BExecutor(RemoteExecutor):
                 timeout=min(int(self.timeout_s + SANDBOX_MARGIN_S), SANDBOX_MAX_TIMEOUT_S),
                 api_key=self.api_key,
                 metadata=self.labels(),
+                **self.sandbox_options(),
             )
         except Exception as exc:
             raise ProgramLaunchError(f"the E2B sandbox did not start: {exc}") from exc
+        try:
+            self.check_sandbox(sandbox)
+        except BaseException:
+            try:
+                sandbox.kill()
+            except Exception:
+                logger.exception("failed to kill refused E2B sandbox")
+            raise
         session = E2BSession(sandbox, env=self.env)
         try:
             for index, port in enumerate(self.forward_ports):

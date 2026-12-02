@@ -11,7 +11,7 @@ import yaml
 
 from reef.api.settings import ServiceSettings, service_config_arguments
 from reef.cli import main as cli_main
-from reef.deploy import orchestrator
+from reef.deploy import load_service_settings, orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_parser
 from reef.deploy.config_utils import interpolate_environment, load_config
 from reef.deploy.service_config import normalize_service_config, parse_service_arguments, service_config_from_mapping
@@ -301,3 +301,22 @@ def test_a_routing_manifest_is_none_or_a_non_empty_path() -> None:
     assert (
         service_config_from_mapping({"reef": {"recipe": "recipe", "routing_manifest": " "}}).routing_manifest is None
     )
+
+
+def test_load_service_settings_matches_serve_loader(tmp_path: Path) -> None:
+    config_path = tmp_path / "stack.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "recipe": {"implementation": "recipe"},
+                "reef": {"port": 9123},
+                "inference": {"upstream-url": "http://localhost:8000", "upstream-model": "demo"},
+            }
+        )
+    )
+    overrides = {"reef.port": "9234"}
+    expected = service_config_from_mapping(orchestrator.load_deployment(str(config_path), overrides).resolved)
+    assert load_service_settings(config_path, overrides=overrides) == expected
+    assert load_service_settings(str(config_path)).port == 9123
+    with pytest.raises(ValueError, match="non-empty"):
+        load_service_settings("")
