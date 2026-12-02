@@ -121,25 +121,25 @@ def test_recipe_resolves_and_rejects_multiple_epochs() -> None:
     assert isinstance(pipeline.sample2job, DistillJobData)
     assert OpdAlgorithm.rollout_unit == "sample"
     # A job's ``objective`` parameter ``opd`` resolves to the recipe's algorithm class.
-    objective = resolve_objective("opd", OPD)
+    algorithm = resolve_objective("opd", OPD)
     assert OPD.objectives == OPD.loss_families == {"opd": "recipes.opd.slime.algorithm:OpdAlgorithm"}
     with pytest.raises(ValueError, match="epochs"):
-        objective.validate_scheduling(StepScheduling(epochs=2))
+        algorithm.validate_scheduling(StepScheduling(epochs=2))
 
 
 @pytest.mark.unit
 def test_algorithm_trains_every_job_and_refuses_a_job_without_samples(processor: TrainingPipeline) -> None:
-    objective = resolve_objective("opd", OPD)
+    algorithm = resolve_objective("opd", OPD)
     processor.push(inference())
     processor.push(report())
     batch = processor.build_job_data(1)
 
-    signal = objective.prepare(batch, {"steps": 2})
+    signal = algorithm.prepare_job(batch, {"steps": 2})
 
     assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
     assert signal.metrics == {"steps": 3, "samples": 1}
     with pytest.raises(ValueError, match="OPD requires student rollouts"):
-        objective.prepare(JobData("math:data:2"), {"steps": 3})
+        algorithm.prepare_job(JobData("math:data:2"), {"steps": 3})
 
 
 @pytest.mark.unit

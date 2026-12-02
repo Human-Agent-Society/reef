@@ -30,17 +30,14 @@ from reef.recipe.errors import RecipeConfigError
 from reef.samples import GroupDecision, NoSamples, ReportContext, ReportGrouping, ReportSamples, Samples, SkippedReport
 from reef.samples.context import PipelineContext
 from reef.testing import OfflinePipeline
-from reef.train.objectives import RecipeObjectives, declared_algorithms, declared_objectives
+from reef.train.objectives import RecipeObjectives, declared_algorithms
 from reef.train.pipeline import PipelineSpec
 from reef.train.sample2job import DistillJobData, Jobs, JobsSettings, NoJobData
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.objectives import SlimeObjective
 from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.slime_backend.signals import TrainingSignal as SlimeSignal
 from reef.train.tinker_backend.losses import TinkerAlgorithm
-from reef.train.tinker_backend.objectives import TinkerObjective
-from reef.train.tinker_backend.signals import TrainingSignal as TinkerSignal
 
 
 @dataclass(frozen=True)
@@ -131,27 +128,11 @@ class MyAlgorithm(SlimeAlgorithm):
         return super().prepare_job(data, state)
 
 
-class MySlimeObjective(SlimeObjective):
-    name = "mine"
-    loss_family = "mine"
-
-    def prepare(self, data: JobData, state: Mapping[str, Any]) -> SlimeSignal:
-        return SlimeSignal("train", {})
-
-
 class MyTinkerAlgorithm(TinkerAlgorithm):
     name = "mine"
 
     def inputs(self, rows: Any, advantages: Any, base_logprobs: Any) -> Any:
         return {}
-
-
-class MyTinkerObjective(TinkerObjective):
-    name = "mine"
-    loss_family = "mine"
-
-    def prepare(self, data: JobData, state: Mapping[str, Any]) -> TinkerSignal:
-        return TinkerSignal("train", {})
 
 
 class PassingVersions(Evaluation):
@@ -185,11 +166,10 @@ class GroupedRecipe(DeclaredRecipe):
 
 
 @dataclass(frozen=True, kw_only=True)
-class OlderRecipe(WeightTrainingRecipe):
-    """A recipe in the older form: a separate objective class prepares each job."""
+class AlgorithmOnlyRecipe(WeightTrainingRecipe):
+    """A recipe that names only its algorithm classes."""
 
-    name: str = "older"
-    objective = (MySlimeObjective, MyTinkerObjective)
+    name: str = "algorithm-only"
     algorithm = (MyAlgorithm, MyTinkerAlgorithm)
 
 
@@ -233,8 +213,8 @@ def test_the_evaluation_class_decides_whether_a_new_version_serves() -> None:
     never = load_recipe(DeclaredRecipe, {**settings, "activation": {"module": "never"}}, {})
     assert isinstance(never.activation_rule(), NeverActivate)
     # A recipe that names no class serves every version at once.
-    assert OlderRecipe.evaluation is AlwaysActivate
-    assert isinstance(load_recipe(OlderRecipe, settings, {}).activation_rule(), AlwaysActivate)
+    assert AlgorithmOnlyRecipe.evaluation is AlwaysActivate
+    assert isinstance(load_recipe(AlgorithmOnlyRecipe, settings, {}).activation_rule(), AlwaysActivate)
 
     with pytest.raises(TypeError, match=r"Broken\.evaluation is an Evaluation class"):
         type("Broken", (WeightTrainingRecipe,), {"evaluation": "always"})
@@ -271,10 +251,12 @@ def test_the_algorithm_class_prepares_each_job_and_checks_its_schedule() -> None
     tinker_signal = pipeline.prepare(job, "tinker", {"steps": 4})
     assert (tinker_signal.action, tinker_signal.next_algorithm_state) == ("train", {"steps": 5})
 
-    objective = slime_objectives.resolve_objective("mine", DeclaredRecipe.objectives["slime"])
-    assert (objective.name, objective.loss_family, objective.rollout_unit) == ("mine", "mine", "sample")
+    # A job's name resolves to one instance of the recipe's class: it prepares the job and is its loss.
+    algorithm = slime_objectives.resolve_objective("mine", DeclaredRecipe.objectives["slime"])
+    assert type(algorithm) is MyAlgorithm
+    assert (algorithm.name, algorithm.loss_family, algorithm.rollout_unit) == ("mine", "mine", "sample")
     with pytest.raises(ValueError, match="does not support 2 epochs"):
-        objective.validate_scheduling(StepScheduling(epochs=2))
+        algorithm.validate_scheduling(StepScheduling(epochs=2))
 
 
 @pytest.mark.unit
@@ -289,19 +271,15 @@ def test_an_algorithm_with_a_name_of_its_own_is_selected_by_that_name() -> None:
 
 
 @pytest.mark.unit
-def test_a_recipe_in_the_older_form_keeps_its_objective_classes() -> None:
-    assert OlderRecipe.default_parameters()["trajectory"] == {"objective": "mine"}
-    assert OlderRecipe.objectives == {
-        "slime": RecipeObjectives(
-            {"mine": module_reference(MySlimeObjective)}, {"mine": module_reference(MyAlgorithm)}
-        ),
-        "tinker": RecipeObjectives(
-            {"mine": module_reference(MyTinkerObjective)}, {"mine": module_reference(MyTinkerAlgorithm)}
-        ),
-    }
-    # The objective class prepares the job, not the algorithm's prepare_job.
-    objective = slime_objectives.resolve_objective("mine", OlderRecipe.objectives["slime"])
-    assert isinstance(objective, MySlimeObjective)
+def test_a_recipe_class_that_sets_the_older_objective_is_refused_when_it_is_defined() -> None:
+    with pytest.raises(TypeError, match="Older sets objective, which was removed: name the algorithm class"):
+
+        @dataclass(frozen=True, kw_only=True)
+        class Older(WeightTrainingRecipe):
+            objective = "sft"
+            algorithm = (MyAlgorithm, MyTinkerAlgorithm)
+
+    assert not hasattr(WeightTrainingRecipe, "objective")
 
 
 @pytest.mark.unit
@@ -398,20 +376,12 @@ def test_a_recipe_without_declarations_makes_no_sample_and_names_no_algorithm() 
 @pytest.mark.unit
 def test_a_name_selects_a_built_in_algorithm() -> None:
     assert declared_algorithms("sft") == ("sft", {})
-    assert declared_objectives(None, "sft") == ("sft", {})
-    # The older form: a named objective, alone or with the name of its algorithm.
-    assert declared_objectives("sft", None) == ("sft", {})
-    assert declared_objectives("sft", "sft") == ("sft", {})
-    # One objective class with the built-in algorithm that it names.
-    name, provided = declared_objectives(MySlimeObjective, "mine")
-    assert name == "mine" and provided == {"slime": RecipeObjectives({"mine": module_reference(MySlimeObjective)})}
 
 
 @pytest.mark.unit
 def test_a_hook_that_a_recipe_still_overrides_wins() -> None:
     @dataclass(frozen=True, kw_only=True)
     class OldStyle(WeightTrainingRecipe):
-        objective = MySlimeObjective
         objectives = {"slime": RecipeObjectives({"other": "pkg.module:Other"})}
 
         @classmethod
@@ -429,24 +399,17 @@ def test_a_hook_that_a_recipe_still_overrides_wins() -> None:
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("objective", "algorithm", "message"),
+    ("algorithm", "message"),
     [
-        (None, "", "non-empty name"),
-        (None, MySlimeObjective, "a name or algorithm classes"),
-        (None, (MyAlgorithm, MyAlgorithm), "two for slime"),
-        (None, SlimeAlgorithm, "declares no name"),
-        ("", None, "non-empty name"),
-        ("sft", MyAlgorithm, "name the objective's class"),
-        (MyAlgorithm, None, "a name or objective classes"),
-        ((MySlimeObjective, MySlimeObjective), None, "two for slime"),
-        (MySlimeObjective, "sft", "trains the algorithm 'mine'"),
-        (MySlimeObjective, MyTinkerAlgorithm, "no algorithm of the recipe's objective on tinker"),
-        (MySlimeObjective, MySlimeObjective, "a name or algorithm classes"),
+        ("", "non-empty name"),
+        (PassingVersions, "a name or algorithm classes"),
+        ((MyAlgorithm, MyAlgorithm), "two for slime"),
+        (SlimeAlgorithm, "declares no name"),
     ],
 )
-def test_a_declaration_that_does_not_fit_is_refused(objective: Any, algorithm: Any, message: str) -> None:
+def test_a_declaration_that_does_not_fit_is_refused(algorithm: Any, message: str) -> None:
     with pytest.raises(TypeError, match=message):
-        declared_objectives(objective, algorithm)
+        declared_algorithms(algorithm)
 
 
 @pytest.mark.unit
@@ -455,4 +418,4 @@ def test_a_recipe_class_with_a_wrong_declaration_is_refused_when_it_is_defined()
 
         @dataclass(frozen=True, kw_only=True)
         class Wrong(WeightTrainingRecipe):
-            algorithm = MySlimeObjective  # type: ignore[assignment]  # the refused value
+            algorithm = PassingVersions  # type: ignore[assignment]  # the refused value

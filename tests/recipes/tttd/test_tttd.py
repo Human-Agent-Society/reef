@@ -644,7 +644,7 @@ def test_tttd_objective_flags_a_batch_of_constant_groups() -> None:
     def sample(record_id: str, reward: float) -> TrajectorySample:
         return policy_trajectory(record_id, (5, 1), (1,), (-0.1,), reward)
 
-    objective = resolve_objective("tttd", TTTD)
+    algorithm = resolve_objective("tttd", TTTD)
     constant = JobData(
         "b",
         tuple(
@@ -662,5 +662,5 @@ def test_tttd_objective_flags_a_batch_of_constant_groups() -> None:
         ),
     )
 
-    assert objective.prepare(constant, {}).metrics["constant_groups_retained"] == 1
-    assert objective.prepare(mixed, {}).metrics["constant_groups_retained"] == 0
+    assert algorithm.prepare_job(constant, {}).metrics["constant_groups_retained"] == 1
+    assert algorithm.prepare_job(mixed, {}).metrics["constant_groups_retained"] == 0

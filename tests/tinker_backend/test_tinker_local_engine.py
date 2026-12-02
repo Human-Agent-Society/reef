@@ -32,7 +32,7 @@ from reef.train.objectives import RecipeObjectives
 from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.component import TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment
-from reef.train.tinker_backend.objectives import TinkerObjective
+from reef.train.tinker_backend.losses import ImportanceSamplingLoss
 from reef.train.tinker_backend.signals import TrainingSignal
 from reef.train.types import JobData, TrajectorySample
 
@@ -117,11 +117,10 @@ class Handler(InferenceHandler):
         raise AssertionError("unused")
 
 
-class SampleObjective(TinkerObjective):
-    loss_family = "importance_sampling"
+class SampleObjective(ImportanceSamplingLoss):
     name = "tinker-local-engine-objective"
 
-    def prepare(self, batch, state):
+    def prepare_job(self, batch, state):
         return TrainingSignal(
             "train", {"steps": state.get("steps", 0) + 1}, advantages=tuple(1.0 for _ in batch.samples)
         )

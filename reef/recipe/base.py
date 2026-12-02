@@ -23,7 +23,7 @@ from reef.evaluation.activation import AlwaysActivate, EvaluationActivation, bui
 from reef.recipe.config_fields import config_field
 from reef.recipe.errors import RecipeConfigError
 from reef.samples import NoSamples, Samples
-from reef.train.objectives import AlgorithmDeclaration, ObjectiveDeclaration, RecipeObjectives, declared_objectives
+from reef.train.objectives import AlgorithmDeclaration, RecipeObjectives, declared_algorithms
 from reef.train.pipeline import PipelineSettings, PipelineSpec
 from reef.train.sample2job import DistillJobData, Jobs, NoJobData
 
@@ -247,23 +247,23 @@ class WeightTrainingRecipe(Recipe):
     once. Reef builds the class without arguments. The deployment's ``activation`` section names a rule, with its
     config, in place of this class, and a scenario can select a built-in rule for itself."""
 
-    objective: ClassVar[ObjectiveDeclaration] = None
-    """The older form of the training declaration: a separate class that prepares each job, beside
-    :attr:`algorithm`. A name, one objective class, or one class for each backend (``SlimeObjective``,
-    ``TinkerObjective``). A recipe in the standard form names only :attr:`algorithm`."""
-
     objectives: ClassVar[Mapping[str, RecipeObjectives]] = {}
     """The algorithms that the recipe provides, by backend: ``slime`` for the Slime backend, and ``tinker`` for the
     Tinker and Spindle backends. The service passes the selected backend's value to its training component, which
     resolves a job's ``objective`` parameter through it before its built-in names. The class derives it from
-    :attr:`algorithm` (and :attr:`objective`); a class that still writes the table itself keeps its own."""
+    :attr:`algorithm`; a class that still writes the table itself keeps its own."""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         declared = vars(cls)
-        if "objective" in declared or "algorithm" in declared:
+        if "objective" in declared:
+            raise TypeError(
+                f"{cls.__name__} sets objective, which was removed: name the algorithm class, whose prepare_job "
+                "prepares each job, in algorithm"
+            )
+        if "algorithm" in declared:
             # The classes that the recipe names become the references that each backend imports.
-            _, provided_by_backend = declared_objectives(cls.objective, cls.algorithm)
+            _, provided_by_backend = declared_algorithms(cls.algorithm)
             if "objectives" not in declared:
                 cls.objectives = provided_by_backend
         if not isinstance(cls.objectives, Mapping) or not all(
@@ -309,7 +309,7 @@ class WeightTrainingRecipe(Recipe):
         training component, and Reef passes it unread. A recipe whose kinds train other methods, or that gives
         other parameters, overrides it.
         """
-        name, _ = declared_objectives(cls.objective, cls.algorithm)
+        name, _ = declared_algorithms(cls.algorithm)
         return {} if name is None else {kind: {"objective": name} for kind in SAMPLE_KINDS}
 
     @classmethod

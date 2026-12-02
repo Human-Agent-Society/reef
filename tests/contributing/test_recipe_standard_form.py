@@ -25,7 +25,7 @@ RECIPE_MODULES = sorted(
     for path in (REPO_ROOT / root).rglob("recipe.py")
 )
 #: The hooks that the declarations replace. A recipe that still overrides one says why in a comment, and is here.
-REPLACED_HOOKS = ("report_type", "pipeline_spec", "default_parameters", "objective")
+REPLACED_HOOKS = ("report_type", "pipeline_spec", "default_parameters")
 ALLOWED_OVERRIDES = {
     # SFT names its algorithm for trajectory jobs only: a task job takes its parameters from its request.
     "reef.recipe.sft.recipe:SFTRecipe": {"default_parameters"},

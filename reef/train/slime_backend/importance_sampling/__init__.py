@@ -1,6 +1,6 @@
 """The ``importance_sampling`` loss family on Slime: truncated importance sampling on Reef's advantages.
 
-Tinker has a built-in loss of this name. No built-in objective selects this
+Tinker has a built-in loss of this name. No built-in job name selects this
 family: a method that a deployment provides can, with the advantages it computes.
 
 The loss of one response token ``t`` is ``-A_t * sg[min(p_t / q_t, c)] * log p_t``,

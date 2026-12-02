@@ -445,11 +445,11 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
                     second,
                 ),
             )
-        objective = resolve_objective(recipe_type.default_parameters()["trajectory"]["objective"], declared)
-        signal = objective.prepare(batch, {})
+        algorithm = resolve_objective(recipe_type.default_parameters()["trajectory"]["objective"], declared)
+        signal = algorithm.prepare_job(batch, {})
         assert signal.action == "train"
-        assert objective.loss_family == expected_family, recipe_type.__name__
-        assert resolve_loss_family(objective.loss_family, declared).loss_family == expected_family
+        assert algorithm.loss_family == expected_family, recipe_type.__name__
+        assert resolve_loss_family(algorithm.loss_family, declared).loss_family == expected_family
         checked.add(recipe_type.__name__)
     assert checked == {"OpenClawRLRecipe", "SAORecipe", "TTTDRecipe"}
 

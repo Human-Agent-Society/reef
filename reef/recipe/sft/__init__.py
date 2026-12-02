@@ -13,7 +13,7 @@ A deployment selects the recipe as ``reef.recipe.sft:SFTRecipe``. Its
   uploaded ATIF trajectories and imported train tasks.
 - ``stages``: the old path of the three classes, which stays importable.
 
-The ``sft`` objective belongs to each training backend that supports it
+The ``sft`` algorithm belongs to each training backend that supports it
 (``reef.train.slime_backend.objectives``, ``reef.train.tinker_backend.objectives``).
 Another recipe can select it for a job with the job parameter ``objective``.
 """

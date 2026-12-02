@@ -1,4 +1,5 @@
-"""Contract for Slime's objectives: their resolution through the recipe, and the loss family that each selects."""
+"""Contract for Slime's algorithms by a job's ``objective``: their resolution through the recipe, the built-in names,
+and the loss family of each."""
 
 import subprocess
 import sys
@@ -15,19 +16,23 @@ from recipes.tttd.recipe import TTTDRecipe
 from recipes.tttd.slime.algorithm import TttdAlgorithm
 from reef.core.plugins import PluginConfigError
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
-from reef.train.slime_backend.loss_families import loss_family_reference, resolve_loss_family
-from reef.train.slime_backend.objectives import BUILTIN_OBJECTIVES, SftObjective, SlimeObjective, resolve_objective
+from reef.train.slime_backend.algorithm import SlimeAlgorithm
+from reef.train.slime_backend.loss_families import BUILTIN_LOSS_FAMILIES, loss_family_reference, resolve_loss_family
+from reef.train.slime_backend.native import SlimeNativeAlgorithm
+from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.slime_backend.sft import SftAlgorithm
 from reef.train.slime_backend.signals import TrainingSignal
 from reef.train.types import JobData
 
 
-class ExampleObjective(SlimeObjective):
-    name = "test-example-objective"
-    loss_family = "sft"
+class ExampleObjective(SftAlgorithm):
+    """Another name for the ``sft`` loss, whose jobs train nothing."""
 
-    def prepare(self, batch: JobData, state: Mapping[str, object]) -> TrainingSignal:
+    name = "test-example-objective"
+
+    def prepare_job(self, batch: JobData, state: Mapping[str, object]) -> TrainingSignal:
         return TrainingSignal("skip", {**state, "skipped": True}, metrics={"reason": "no signal"})
 
 
@@ -35,8 +40,11 @@ class MisnamedObjective(ExampleObjective):
     name = "test-another-name"
 
 
-class NoFamilyObjective(ExampleObjective):
-    loss_family = ""
+class NamelessObjective(SlimeAlgorithm):
+    loss_type = "sft_loss"
+
+    def validate_specific_args(self, args, source):
+        pass
 
 
 class TextEpochsObjective(ExampleObjective):
@@ -62,16 +70,36 @@ def test_a_name_that_the_recipe_provides_resolves_to_its_class():
         resolve_objective(ExampleObjective.name, misnamed)
 
 
-def test_a_built_in_name_resolves_without_a_recipe_declaration():
-    assert set(BUILTIN_OBJECTIVES) == {"sft", "slime_dataset"}
-    assert isinstance(resolve_objective("sft", NO_RECIPE_OBJECTIVES), SftObjective)
-    assert resolve_objective("sft", EXAMPLE) is BUILTIN_OBJECTIVES["sft"]
-    assert resolve_objective("slime_dataset", NO_RECIPE_OBJECTIVES).loss_family == "slime"
+def test_a_built_in_name_resolves_to_its_algorithm_class_without_a_recipe_declaration():
+    assert set(BUILTIN_ALGORITHMS) == {"sft", "slime_dataset"}
+    sft = resolve_objective("sft", EXAMPLE)
+    assert type(sft) is SftAlgorithm and sft.loss_family == "sft"
+    # Each resolution builds a new instance, which prepares the job.
+    assert resolve_objective("sft", NO_RECIPE_OBJECTIVES) is not sft
+    assert BUILTIN_ALGORITHMS["sft"] == BUILTIN_LOSS_FAMILIES["sft"]
+
+
+def test_slime_dataset_is_the_slime_family_and_prepares_no_job():
+    dataset = resolve_objective("slime_dataset", NO_RECIPE_OBJECTIVES)
+    assert type(dataset) is SlimeNativeAlgorithm
+    assert dataset.loss_family == "slime" and dataset.objective_name() == "slime_dataset"
+    with pytest.raises(RuntimeError, match="a dataset job trains on Slime's own rollouts"):
+        dataset.prepare_job(JobData("d", ()), {})
+    with pytest.raises(ValueError, match="'slime_dataset' does not support 2 epochs per job"):
+        dataset.validate_scheduling(StepScheduling(epochs=2))
+
+
+@pytest.mark.parametrize("family", ["importance_sampling", "slime"])
+def test_a_loss_family_that_no_built_in_name_gives_is_no_job_name(family):
+    assert family in BUILTIN_LOSS_FAMILIES
+    with pytest.raises(ValueError, match=f"unknown Slime objective '{family}'"):
+        resolve_objective(family, NO_RECIPE_OBJECTIVES)
 
 
 def test_a_class_reference_resolves_without_a_recipe_declaration():
     objective = resolve_objective(f"{__name__}:ExampleObjective", NO_RECIPE_OBJECTIVES)
-    assert isinstance(objective, ExampleObjective)
+    assert isinstance(objective, ExampleObjective) and objective.loss_family == "sft"
+    assert type(resolve_objective("recipes.tttd.slime.algorithm:TttdAlgorithm", NO_RECIPE_OBJECTIVES)) is TttdAlgorithm
     # A reference makes no name: the objective's own name stays unknown to the next resolution.
     with pytest.raises(ValueError, match="unknown Slime objective"):
         resolve_objective(ExampleObjective.name, NO_RECIPE_OBJECTIVES)
@@ -80,11 +108,11 @@ def test_a_class_reference_resolves_without_a_recipe_declaration():
 @pytest.mark.parametrize(
     ("reference", "message"),
     [
-        ("plain_preparation", "must name a class that inherits SlimeAlgorithm or SlimeObjective"),
-        ("TrainingSignal", "must name a class that inherits SlimeAlgorithm or SlimeObjective"),
+        ("plain_preparation", "must name a class that inherits SlimeAlgorithm"),
+        ("TrainingSignal", "must name a class that inherits SlimeAlgorithm"),
         ("MissingObjective", "cannot import Slime objective"),
-        ("SlimeObjective", "names an abstract class"),
-        ("NoFamilyObjective", "non-empty loss_family"),
+        ("SlimeAlgorithm", "names an abstract class"),
+        ("NamelessObjective", "non-empty name"),
         ("TextEpochsObjective", "supports_multiple_epochs as a bool"),
     ],
 )
@@ -117,6 +145,9 @@ def test_a_recipe_declaration_holds_names_and_class_references():
         RecipeObjectives({"a:b": f"{__name__}:ExampleObjective"})
     with pytest.raises(ValueError, match="take no keys"):
         RecipeObjectives.from_json({"objective": {}})
+    # A Tinker algorithm is no Slime algorithm.
+    with pytest.raises(ValueError, match="must name a class that inherits SlimeAlgorithm"):
+        resolve_objective("recipes.tttd.tinker:TttdTinkerAlgorithm", NO_RECIPE_OBJECTIVES)
     assert RecipeObjectives.from_json(SLIME_OBJECTIVES.to_json()) == SLIME_OBJECTIVES
 
 
@@ -140,8 +171,8 @@ def test_a_job_checks_its_schedule_against_its_objective():
     TttdAlgorithm().validate_scheduling(StepScheduling(shuffle=True))
 
 
-def test_objectives_keep_each_sample_its_own_rollout_by_default():
-    assert SlimeObjective.rollout_unit == "sample"
+def test_algorithms_keep_each_sample_its_own_rollout_by_default():
+    assert SlimeAlgorithm.rollout_unit == "sample"
     assert SaoAlgorithm.rollout_unit == TttdAlgorithm.rollout_unit == "sample"
 
 
