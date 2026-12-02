@@ -123,6 +123,12 @@ def render() -> str:
         "service asks another for work by adding an item to a work queue in that store. The other service runs the "
         "item and stores a result.",
         "",
+        ".. figure:: ../assets/services-light.svg",
+        "   :alt: The seven services around the shared store and the queues between them. Clients call inference, "
+        "which forwards each call to the engine and appends its record. Control runs the trainers, commits versions "
+        "and adds the work of the other services to their queues. Samples, training and evaluation take work from "
+        "their queues; data and harness answer their routes and ask control to commit. No service calls another.",
+        "",
         "``reef serve`` also starts processes that are not services: a local inference engine, the processes of a "
         "training backend, and the generator of a ``generator`` section. They have no contract here.",
         "",

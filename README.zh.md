@@ -269,7 +269,7 @@ recipe 链接到其指南，每个已测 benchmark 链接到其结果页，[Reci
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <img src="docs/assets/architecture-light.svg" alt="Reef 架构：Harness 请求经 Scenario 转发到推理服务；通过 receipt 关联的反馈进入记录与 recipe 训练，候选产物经评估和选择后发布新版本。候选被拒绝时，继续使用当前版本。" width="1200">
+  <img src="docs/assets/architecture-light.svg" alt="Reef 架构：你的 agent 通过 Reef 的推理服务调用模型，推理服务记录每次调用；agent 为每次运行发送 report。recipe 的四个类从中学习：report 类型检查每条 report，samples 类把 report 和调用变成样本和一个 job，algorithm 训练这个 job，evaluation 决定候选成为新版本，或者让当前版本继续服务。" width="1200">
 </picture>
 </div>
 
