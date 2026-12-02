@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -26,9 +26,9 @@ class RecordReader(ABC):
     """Reads again, by ID, the records that one trainer gives its pipeline from its stores.
 
     Values: ``given`` is the record that the trainer gives its pipeline from its stores now (``giving``), or None.
-    For each record ``r`` that the trainer gave so, ``read(r.agent_record_id)`` equals ``r`` while the scenario holds
-    ``r``, and is None after retention deleted ``r`` or the scenario stopped using it. A record that the pipeline
-    gets in another way, such as a record that a test pushes, is never ``given``.
+    For each record ``r`` that the trainer gave so, ``read_many`` maps ``r.agent_record_id`` to a record equal to
+    ``r`` while the scenario holds ``r``, and leaves the ID out after retention deleted ``r`` or the scenario stopped
+    using it. A record that the pipeline gets in another way, such as a record that a test pushes, is never ``given``.
     Purpose: ``Trainer.build`` gives one to the pipeline (``PipelineContext.records``). A stage can keep only the ID
     of a record that the reader ``gives``, and read its body again when it needs it.
     """
@@ -46,12 +46,14 @@ class RecordReader(ABC):
             self.given = None
 
     def gives(self, record: AgentRecord) -> bool:
-        """Whether ``record`` is the record that the trainer gives from its stores now, so ``read`` reads it again."""
+        """Whether ``record`` is the record that the trainer gives from its stores now, so ``read_many`` reads it
+        again."""
         return record is self.given
 
     @abstractmethod
-    def read(self, record_id: str) -> AgentRecord | None:
-        """The record ``record_id`` as the trainer read it, or None when the scenario no longer holds it."""
+    def read_many(self, record_ids: Sequence[str]) -> dict[str, AgentRecord]:
+        """The records of ``record_ids`` as the trainer read them, by ID, read together. An ID whose record the
+        scenario no longer holds is left out."""
 
 
 @dataclass(frozen=True)

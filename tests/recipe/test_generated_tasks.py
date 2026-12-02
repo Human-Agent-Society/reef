@@ -61,7 +61,7 @@ from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.record_items import ItemRecordStore
+from reef.storage.scenario.record_items import ItemRecordStore, used_records_named
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.scenario.store import ScenarioStore
@@ -913,9 +913,37 @@ def test_sessions_that_wait_keep_their_call_ids_and_a_restart_resumes_the_same_r
     restarted.close()
 
 
+class CountedRecords(ItemRecordStore):
+    """The record items of a scenario, with the record IDs that ``read`` was asked for (``reads``), and those of each
+    ``read_many`` (``batches``), in order."""
+
+    def __init__(self, data: DataStore, owner: str, scenario: str) -> None:
+        super().__init__(data, owner, scenario, data.scenario_generation(owner, scenario))
+        self.reads: list[str] = []
+        self.batches: list[tuple[str, ...]] = []
+
+    def read(self, scenario: str, agent_record_id: str) -> AgentRecord | None:
+        self.reads.append(agent_record_id)
+        return super().read(scenario, agent_record_id)
+
+    def read_many(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, AgentRecord]:
+        self.batches.append(tuple(agent_record_ids))
+        return super().read_many(scenario, agent_record_ids)
+
+
+def counted_trainer(
+    tmp_path: Path, task_generator: ScriptedGenerator, worker: InlineWorker, **config: object
+) -> tuple[Trainer, ScenarioStore, CountedRecords]:
+    """``replaying_trainer`` over the records of the scenario session under ``tmp_path``, which count their reads."""
+    _, samples = scenario_session(tmp_path)
+    counted = CountedRecords(samples.data, samples.owner, "tasks")
+    trainer, scenario_store = replaying_trainer(tmp_path, task_generator, worker, records=counted, **config)
+    return trainer, scenario_store, counted
+
+
 def test_records_pushed_into_a_trainers_pipeline_keep_their_bodies(tmp_path: Path) -> None:
     worker = DeferredWorker()
-    trainer, _ = replaying_trainer(tmp_path, ScriptedGenerator(), worker, **SOURCES)
+    trainer, _, counted = counted_trainer(tmp_path, ScriptedGenerator(), worker, **SOURCES)
     calls = source_calls("a", 2)
     pushed = [*calls, source_report("a", calls)]
     # No store holds these records, so the trainer's records cannot read them again: the stage keeps their bodies.
@@ -924,19 +952,56 @@ def test_records_pushed_into_a_trainers_pipeline_keep_their_bodies(tmp_path: Pat
     trainer.pipeline.produce()
     (job,) = worker.waiting
     assert isinstance(job, GenerationJob) and job.source_records == tuple(pushed)
+    assert counted.batches == [], "the round reads no body that the stage kept"
     trainer.close()
 
 
-class CountedRecords(ItemRecordStore):
-    """The record items of a scenario, with each record ID that ``read`` was asked for, in order (``reads``)."""
+def test_a_round_reads_the_stored_calls_of_each_session_at_once_and_leaves_out_one_that_is_gone(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    worker = DeferredWorker()
+    config = {**SOURCES, "source_records_per_round": 4, "min_source_records_per_round": 4}
+    trainer, scenario_store, counted = counted_trainer(tmp_path, ScriptedGenerator(), worker, **config)
+    # Scenario other of the same owner recorded the sessions x and y, which scenario tasks uses (RFC #1219).
+    data, owner = counted.data, counted.owner
+    other = ItemRecordStore(data, owner, "other", data.scenario_generation(owner, "other"))
+    for name in ("x", "y"):
+        calls = [dataclasses.replace(call, scenario="other") for call in source_calls(name, 2)]
+        records = [*calls, dataclasses.replace(source_report(name, calls), scenario="other")]
+        other.append_many(records)
+        # One use at a time, so the trainer reads each session's calls before its report.
+        for record in records:
+            data.update(owner, [f"other/{record.agent_record_id}"], {"scenarios": {"tasks": "train"}})
+    a_calls = source_calls("a", 3)
+    scenario_store.records.append_many([*a_calls, source_report("a", a_calls)])
+    trainer.produce_samples()
+    # Three sessions wait for a fourth. Meanwhile scenario tasks stops using a call of x.
+    data.update(owner, ["other/x-1"], {"scenarios": {"tasks": None}})
+    b_calls = source_calls("b", 2)
+    scenario_store.records.append_many([*b_calls, source_report("b", b_calls)])
+    trainer.produce_samples()
 
-    def __init__(self, data: DataStore, owner: str, scenario: str) -> None:
-        super().__init__(data, owner, scenario, data.scenario_generation(owner, scenario))
-        self.reads: list[str] = []
-
-    def read(self, scenario: str, agent_record_id: str) -> AgentRecord | None:
-        self.reads.append(agent_record_id)
-        return super().read(scenario, agent_record_id)
+    # The round reads the stored calls of each session in one read, in session order and call order. The trainer
+    # reads only each report's reference alone, to check that it is stored.
+    assert counted.batches == [
+        ("other/x-1", "other/x-2"),
+        ("other/y-1", "other/y-2"),
+        ("a-1", "a-2", "a-3"),
+        ("b-1", "b-2"),
+    ]
+    assert counted.reads == ["other/x-2", "other/y-2", "a-3", "b-2"]
+    # Session x is left out, and the other sessions go to the generator in order, y with the IDs of its origin.
+    assert "1 of its calls, such as 'other/x-1', are no longer stored" in caplog.text
+    (job,) = worker.waiting
+    y_ids = ["other/y-1", "other/y-2", "other/rep-y"]
+    native_ids = ["a-1", "a-2", "a-3", "rep-a", "b-1", "b-2", "rep-b"]
+    stored = {
+        **{record.agent_record_id: record for record in scenario_store.records.replay("tasks")},
+        **used_records_named(data, owner, "tasks", y_ids),
+    }
+    assert isinstance(job, GenerationJob)
+    assert job.source_records == tuple(stored[record_id] for record_id in (*y_ids, *native_ids))
+    trainer.close()
 
 
 def test_a_replay_reads_no_call_to_tell_a_source_session_or_to_replay_a_complete_one(tmp_path: Path) -> None:
@@ -958,7 +1023,7 @@ def test_a_replay_reads_no_call_to_tell_a_source_session_or_to_replay_a_complete
     restarted.produce_samples()
     # The trainer reads only the reference of each report, to check that it is stored. Telling the source sessions
     # reads no call, and the first round, of sessions that generation 0 used, reads none and submits nothing.
-    assert counted.reads == ["a-3", "b-2"]
+    assert counted.reads == ["a-3", "b-2"] and counted.batches == []
     assert restarted_worker.submitted == []
     restarted.close()
 

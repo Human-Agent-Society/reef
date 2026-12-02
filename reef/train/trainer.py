@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Any
@@ -33,7 +33,7 @@ from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.record_items import used_record, used_records
+from reef.storage.scenario.record_items import used_record, used_records, used_records_named
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleStore, TrainerSamples, memory_samples
 from reef.train.component import JobCheckPendingError, ScenarioRoot
@@ -142,7 +142,7 @@ class TrainerRecords(RecordReader):
     the scenario's sample store, whose data store holds the record items of other scenarios that the scenario uses.
     Purpose: ``Trainer.build`` makes it for a trainer that has a sample store and gives it to the pipeline
     (``PipelineContext.records``). ``Trainer.push_retained`` marks each record that it gives (``giving``), and
-    ``read`` gives a record as the trainer read it.
+    ``read_many`` gives records as the trainer read them.
     """
 
     def __init__(self, records: RecordStore, samples: SampleStore) -> None:
@@ -150,14 +150,16 @@ class TrainerRecords(RecordReader):
         self.records = records
         self.samples = samples
 
-    def read(self, record_id: str) -> AgentRecord | None:
-        """A record of the scenario (``RecordStore.read``), else a record item of another scenario that the scenario
-        uses (``used_record``); None when the scenario holds neither now."""
+    def read_many(self, record_ids: Sequence[str]) -> dict[str, AgentRecord]:
+        """Each record of ``record_ids`` that the scenario holds now, by ID: a record of the scenario
+        (``RecordStore.read_many``), else a record item of another scenario that the scenario uses
+        (``used_records_named``)."""
         scenario = self.samples.scenario
-        found = self.records.read(scenario, record_id)
-        if found is not None:
+        found = self.records.read_many(scenario, record_ids)
+        others = [record_id for record_id in record_ids if record_id not in found]
+        if not others:
             return found
-        return used_record(self.samples.data, self.samples.owner, scenario, record_id)
+        return {**found, **used_records_named(self.samples.data, self.samples.owner, scenario, others)}
 
 
 class Trainer:

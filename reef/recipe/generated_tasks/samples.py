@@ -689,12 +689,10 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
 
     def session_calls(self, calls: Sequence[str]) -> dict[str, AgentRecord] | None:
         """The source calls ``calls`` by ID, in order: the body that the stage kept, or the one that
-        ``trainer_records`` reads again. None, with a warning, when the trainer's stores no longer hold one."""
-        reader = self.trainer_records
-        bodies = {
-            call: reader.read(call) if reader is not None and self.source_calls[call] else self.inferences[call]
-            for call in calls
-        }
+        ``trainer_records`` reads in batches. None, with a warning, when the trainer's stores no longer hold one."""
+        stored = [call for call in calls if self.source_calls[call]]
+        read = {} if self.trainer_records is None or not stored else self.trainer_records.read_many(stored)
+        bodies = {call: read.get(call) if self.source_calls[call] else self.inferences[call] for call in calls}
         missing = [call for call, body in bodies.items() if body is None]
         if missing:
             logger.warning(
