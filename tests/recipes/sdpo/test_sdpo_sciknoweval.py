@@ -169,3 +169,25 @@ def test_a_step_ends_when_its_job_ended_and_the_engines_serve_its_snapshot(chemi
 
     assert chemistry.wait_for_training(1, timeout_s=60) == 1
     assert reads == [f"{chemistry.SERVICE_URL}/reef/status"] * 4
+
+
+@pytest.mark.unit
+def test_a_step_whose_job_failed_stops_the_stage(chemistry, monkeypatch) -> None:
+    """A failed job also counts as finished, but it publishes no weights: the step did not train."""
+    block = {
+        "commit_number": 3,
+        "finished_jobs": 1,
+        "served_artifact_id": "base",
+        "artifacts": {"weights": {"active": "base", "training_start": "base"}},
+        "last_training_commit": {
+            "commit_number": 3,
+            "metrics": {"training_job": {"job_id": "job-1", "event": "failed", "error": "checkpoint storage is full"}},
+        },
+    }
+    body = json.dumps({"scenarios": {chemistry.SCENARIO: block}}).encode()
+    monkeypatch.setattr(chemistry.urllib.request, "urlopen", lambda request, timeout: io.BytesIO(body))
+
+    # The run starts on such a scenario; its first step stops.
+    assert chemistry.wait_for_training(0, timeout_s=60) == 1
+    with pytest.raises(RuntimeError, match=r"training job 1 of scenario .* failed: checkpoint storage is full"):
+        chemistry.wait_for_training(1, timeout_s=60)
