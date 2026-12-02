@@ -98,7 +98,7 @@ def test_an_unknown_name_lists_the_names_of_the_recipe_and_the_built_ins():
         ValueError,
         match=(
             r"unknown Slime objective 'missing': the recipe provides test-example-objective; "
-            r"the built-in ones are sft, slime_dataset; or name a 'package\.module:Algorithm' class"
+            r"the built-in ones are sft, slime_dataset; or name a 'package\.module:WeightAlgorithm' class"
         ),
     ):
         resolve_objective("missing", EXAMPLE)

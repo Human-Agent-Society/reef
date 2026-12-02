@@ -63,7 +63,7 @@ The recipe class names the four classes
    # memory with "a simple addition operation", without a check of an item before it is kept.
    evaluation = NoEvaluationPolicy
 
-The class subclasses ``HarnessEvolutionRecipe``. So the algorithm is a ``Method``, which edits the tree, and the
+The class subclasses ``HarnessEvolutionRecipe``. So the algorithm is a ``HarnessAlgorithm``, which edits the tree, and the
 evaluation, an ``Evaluation`` as for weights, decides whether the job keeps the edited tree
 (`A recipe that evolves a harness <../developer-guide/write-a-recipe.rst#a-recipe-that-evolves-a-harness>`__).
 

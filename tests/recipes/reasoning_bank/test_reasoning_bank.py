@@ -28,7 +28,7 @@ from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree import HarnessTree, TreePatch, validate_tree
 from reef.recipe.config import recipe_config_from_file_layout
 from reef.recipe.loading import load_recipe
-from reef.train.harness_backend import MethodJob, Workspace
+from reef.train.harness_backend import HarnessJob, Workspace
 from reef.train.harness_backend.workspace import JobOutput
 
 PI = get_adapter("pi")
@@ -81,7 +81,7 @@ def run_step(
     )
     services = job_services(workspace, ModelBindings(served=MODEL, named={"judge": judge, "extract": extractor}))
     method = ReasoningBank.from_config({"judge_model": "judge", "extract_model": "extract", **config})
-    method.run(MethodJob(workspace, services))
+    method.run(HarnessJob(workspace, services))
     return workspace, workspace.read_output()
 
 

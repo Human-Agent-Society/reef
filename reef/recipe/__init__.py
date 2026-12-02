@@ -26,8 +26,9 @@ weights or the harness*. This package holds everything a method binds to:
 - ``config`` — recipe-config YAML loading; ``errors`` — the error family.
 
 The package also gives the base class of each class that a weight recipe names, so that one import holds the whole
-contract: ``Report`` (``report``), ``ReportSamples`` (``samples``), ``Jobs`` (``jobs``), ``Algorithm``
-(``algorithm``) and ``Evaluation`` (``evaluation``), with the ``VersionScores`` that an evaluation reads.
+contract: ``Report`` (``report``), ``ReportSamples`` (``samples``), ``Jobs`` (``jobs``), ``WeightAlgorithm`` or
+``HarnessAlgorithm`` (``algorithm``) and ``Evaluation`` (``evaluation``), with the ``VersionScores`` that an
+evaluation reads.
 
 The activation rule is part of this contract, not a separate subsystem:
 every ``Recipe`` carries ``activation``, built from the top-level
@@ -67,20 +68,22 @@ from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe, named_recipe_config
 from reef.recipe.registry import recipe_class_for
 from reef.samples import ReportSamples
-from reef.train.objectives import Algorithm
+from reef.train.harness_backend.contract import HarnessAlgorithm
+from reef.train.objectives import WeightAlgorithm
 from reef.train.sample2job import Jobs
 
 __all__ = [
     "ActivationRule",
-    "Algorithm",
     "CompositeRecipe",
     "Evaluation",
+    "HarnessAlgorithm",
     "Jobs",
     "Recipe",
     "RecipeConfigError",
     "Report",
     "ReportSamples",
     "VersionScores",
+    "WeightAlgorithm",
     "WeightTrainingRecipe",
     "build_recipe",
     "config_field",

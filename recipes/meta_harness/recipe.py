@@ -28,7 +28,7 @@ from reef.recipe.config_fields import config_field
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.samples.traces import TraceSamples
-from reef.train.harness_backend import Method
+from reef.train.harness_backend import HarnessAlgorithm
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -76,7 +76,7 @@ class MetaHarnessRecipe(HarnessEvolutionRecipe):
     def __post_init__(self) -> None:
         super().__post_init__()
         try:
-            reference = Method.reference(self.evolution.method, setting="evolution.method")
+            reference = HarnessAlgorithm.reference(self.evolution.method, setting="evolution.method")
             settings = MetaHarnessSettings.parse(reference.config, plugin_class=MetaHarness)
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc

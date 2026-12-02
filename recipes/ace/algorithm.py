@@ -27,7 +27,7 @@ from reef.core.plugins import PluginSettings
 from reef.core.prompts import untrusted_text
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree import TreePatch
-from reef.train.harness_backend import Method, MethodJob, Trace
+from reef.train.harness_backend import HarnessAlgorithm, HarnessJob, Trace
 
 PROMPTS_DIR = Path(__file__).with_name("prompts")
 REFLECTOR_PROMPT = (PROMPTS_DIR / "reflector.md").read_text(encoding="utf-8")
@@ -74,7 +74,7 @@ class ACESettings(PluginSettings):
         object.__setattr__(self, "sections", sections)
 
 
-class ACE(Method):
+class ACE(HarnessAlgorithm):
     """ACE's Reflector, Curator and merge as a harness method; the served agent is ACE's Generator.
 
     Values: ``settings`` is the parsed config.
@@ -108,7 +108,7 @@ class ACE(Method):
     def from_config(cls, config: Mapping[str, Any]) -> Self:
         return cls(ACESettings.parse(config, plugin_class=cls))
 
-    def run(self, job: MethodJob) -> None:
+    def run(self, job: HarnessJob) -> None:
         workspace, services = job.workspace, job.services
         settings = self.settings
         model = services.models[settings.model]

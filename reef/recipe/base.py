@@ -233,7 +233,7 @@ class WeightTrainingRecipe(Recipe):
     recipe's task parameters (``reef.control.scenario.live_objects.check_recipe_objects``)."""
 
     algorithm: ClassVar[AlgorithmDeclaration] = None
-    """Training: the algorithm that trains each job, an ``Algorithm`` class. A built-in name such as ``sft``, one
+    """Training: the algorithm that trains each job, an ``WeightAlgorithm`` class. A built-in name such as ``sft``, one
     algorithm class, or one class for each backend (``SlimeAlgorithm``, ``TinkerAlgorithm``). Once for each job,
     its ``prepare_job`` decides whether the job trains, and gives the advantages and the algorithm's state; at each
     optimizer step, the class gives the loss and what the loss needs. None gives a job no default algorithm."""

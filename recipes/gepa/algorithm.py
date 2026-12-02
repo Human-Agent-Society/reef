@@ -40,7 +40,7 @@ from reef.core.plugins import PluginSettings
 from reef.evaluation.harness import History
 from reef.harness.adapters import get_adapter
 from reef.harness.tree import HarnessTree
-from reef.train.harness_backend import Method, MethodJob, Services, Trace, Workspace
+from reef.train.harness_backend import HarnessAlgorithm, HarnessJob, Services, Trace, Workspace
 
 from .archive import Archive
 from .components import candidate_tree, texts_of
@@ -103,7 +103,7 @@ class GEPASettings(PluginSettings):
             raise ValueError("trainset_size must be positive when set")
 
 
-class GEPA(Method):
+class GEPA(HarnessAlgorithm):
     """GEPA's reflective search, one iteration per job.
 
     Values: ``settings`` is the configuration, and ``feedback`` writes the
@@ -127,7 +127,7 @@ class GEPA(Method):
         )
         return cls(settings, feedback)
 
-    def run(self, job: MethodJob) -> None:
+    def run(self, job: HarnessJob) -> None:
         """One GEPA iteration on the job's runs: the steps below, in GEPA's order.
 
         An accepted child goes to ``harness/``, and the job's evaluation then runs GEPA's validation pass on it

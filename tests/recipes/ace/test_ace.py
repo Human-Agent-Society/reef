@@ -38,7 +38,7 @@ from reef.recipe import RecipeConfigError, load_recipe_config
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.loading import build_recipe, load_recipe
 from reef.samples.traces import TraceSamples
-from reef.train.harness_backend import MethodJob, Workspace
+from reef.train.harness_backend import HarnessJob, Workspace
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import JobOutput
@@ -115,7 +115,7 @@ def ace_step(
         state_files=state,
     )
     services = job_services(workspace, ModelBindings(served=chat))
-    ACE(settings).run(MethodJob(workspace, services))
+    ACE(settings).run(HarnessJob(workspace, services))
     return workspace, workspace.read_output()
 
 

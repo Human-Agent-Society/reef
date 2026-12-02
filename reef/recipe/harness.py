@@ -15,11 +15,11 @@ A method's recipe is a subclass that names one class for each service::
         report = ScoredRolloutReport     # control: what a report holds
         samples = TraceSamples           # samples: what a reported run becomes
         jobs = TraceJobData              # control: the runs of one step
-        algorithm = MyMethod             # training: the Method that makes the step's tree
+        algorithm = MyMethod             # training: the HarnessAlgorithm that makes the step's tree
         evaluation = ComparePolicy       # evaluation: the Evaluation that says whether the step's tree is kept
 
 The first three have these defaults. A deployment may also use the base class and name the
-``reef.train.harness_backend.Method`` in ``evolution.method``::
+``reef.train.harness_backend.HarnessAlgorithm`` in ``evolution.method``::
 
     evolution:
       adapter: pi
@@ -63,7 +63,7 @@ from reef.recipe.config_fields import ConfigReader, reader_field, section_field
 from reef.recipe.errors import RecipeConfigError
 from reef.samples.base import Samples
 from reef.samples.traces import TraceSamples
-from reef.train.harness_backend.contract import Method
+from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessSettings, configured_tasks
 from reef.train.objectives import class_reference
 from reef.train.pipeline import PipelineSettings
@@ -181,7 +181,7 @@ class HarnessEvolutionRecipe(Recipe):
     ``evolution.evaluation``, which the loader reads (``section_field``);
     the loader reads the next five fields with their readers (``reader_field``).
     The two sections hold these settings:
-    ``evolution.method`` names the deployment's ``Method``, and
+    ``evolution.method`` names the deployment's ``HarnessAlgorithm``, and
     ``evaluation_settings.scorer`` and ``evaluation_settings.collector`` the scorer and the
     collector. A subclass that names :attr:`algorithm` has that class as its
     ``evolution.method``, and ``__post_init__`` refuses a deployment that
@@ -225,8 +225,8 @@ class HarnessEvolutionRecipe(Recipe):
     # control: the data of one job is the runs of one step of the method.
     jobs: ClassVar[type[Jobs]] = TraceJobData
 
-    algorithm: ClassVar[type[Method] | None] = None
-    """Training: the ``Method`` whose ``run`` makes the tree of each step. None leaves the method to the
+    algorithm: ClassVar[type[HarnessAlgorithm] | None] = None
+    """Training: the ``HarnessAlgorithm`` whose ``run`` makes the tree of each step. None leaves the method to the
     deployment's ``evolution.method``. The class is the default of ``evolution.method``; a deployment gives the
     method's own settings in ``evolution.method.config``."""
 
@@ -252,8 +252,8 @@ class HarnessEvolutionRecipe(Recipe):
         evolution: dict[str, Any] = {}
         algorithm, evaluation = cls.algorithm, cls.evaluation
         if algorithm is not None:
-            if not (isinstance(algorithm, type) and issubclass(algorithm, Method)):
-                raise TypeError(f"{cls.__name__}.algorithm is a Method class, not {algorithm!r}")
+            if not (isinstance(algorithm, type) and issubclass(algorithm, HarnessAlgorithm)):
+                raise TypeError(f"{cls.__name__}.algorithm is a HarnessAlgorithm class, not {algorithm!r}")
             evolution["method"] = {"module": class_reference(algorithm)}
         if evaluation is not None:
             if not (isinstance(evaluation, type) and issubclass(evaluation, Evaluation)):
@@ -304,7 +304,9 @@ class HarnessEvolutionRecipe(Recipe):
         if algorithm is None:
             return
         try:
-            method_class = Method.referenced_class(Method.reference(self.evolution.method, setting="evolution.method"))
+            method_class = HarnessAlgorithm.referenced_class(
+                HarnessAlgorithm.reference(self.evolution.method, setting="evolution.method")
+            )
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
         if method_class is not algorithm:

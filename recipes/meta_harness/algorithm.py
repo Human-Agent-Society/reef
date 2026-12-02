@@ -31,7 +31,7 @@ from reef.core.prompts import untrusted_text
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.parts import TreeLayout
 from reef.harness.tree import HarnessTree
-from reef.train.harness_backend import Method, MethodJob, Services, Workspace
+from reef.train.harness_backend import HarnessAlgorithm, HarnessJob, Services, Workspace
 
 #: ``full_history`` branches from any candidate; ``incumbent_only``, the greedy control, from the served one.
 MODES = ("full_history", "incumbent_only")
@@ -85,7 +85,7 @@ class MetaHarnessSettings(PluginSettings):
                 raise ValueError(f"{label} must be at least {least}")
 
 
-class MetaHarness(Method):
+class MetaHarness(HarnessAlgorithm):
     """Propose one complete tree per job from the whole search history.
 
     Values: ``settings`` is the method's config.
@@ -100,7 +100,7 @@ class MetaHarness(Method):
     def from_config(cls, config: Mapping[str, Any]) -> Self:
         return cls(MetaHarnessSettings.parse(config, plugin_class=cls))
 
-    def run(self, job: MethodJob) -> None:
+    def run(self, job: HarnessJob) -> None:
         workspace, services, settings = job.workspace, job.services, self.settings
 
         # 1. Refuse a deployment that the search cannot run on: a part to change that the adapter's tree does
