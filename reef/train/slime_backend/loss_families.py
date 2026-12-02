@@ -22,7 +22,7 @@ from types import MappingProxyType
 from reef.core.errors import InternalError
 from reef.core.plugins import PluginConfigError, import_plugin_class
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives, resolution_choices
-from reef.train.slime_backend.algorithm import WORKER_FUNCTION_ARGUMENTS, WORKER_HOOKS, SlimeAlgorithm
+from reef.train.slime_backend.algorithm import WORKER_FUNCTION_ARGUMENTS, SlimeAlgorithm
 
 
 class UnknownLossFamilyError(InternalError, RuntimeError):
@@ -69,6 +69,10 @@ def family_of_reference(reference: str) -> SlimeAlgorithm:
     spec = family_class()
     if not isinstance(spec.loss_family, str) or not spec.loss_family.strip():
         raise UnknownLossFamilyError(f"loss family {reference!r} must declare a non-empty loss_family")
+    # A wrong worker function fails here, in the training service, and not when a GPU worker starts.
+    problems = spec.worker_function_problems()
+    if problems:
+        raise UnknownLossFamilyError("; ".join(problems))
     return spec
 
 
@@ -111,39 +115,25 @@ def resolve_objective_paths(args: Namespace) -> None:
     Called when a worker starts, and when a job switches the worker to another family. The functions are the
     ones that the family's class names in its attributes (``SlimeAlgorithm.worker_functions``). The worker
     imports each one and sets its path on the argument of its kind (``WORKER_FUNCTION_ARGUMENTS``), where Slime
-    and Reef's actor find it.
-
-    The older form: the worker first imports the family's worker module
-    (``SlimeAlgorithm.worker_module_path``), whose ``@worker_hook`` decorators register its functions. A family
-    without that module registers none. A function that the class names replaces a registered one of the same
-    argument.
+    and Reef's actor find it. An argument of a function that the class does not name stays unset.
 
     ``RuntimeError``: a reference names a module that does not import, or a function that its module does not
-    hold; or the family needs a function that its class does not name and its worker module does not register.
-    The message names the class and the attribute. An import failure from inside a worker module of the older
-    form propagates, so a broken worker dependency cannot silently disable the training objective.
+    hold; or the family needs a function that its class does not name. The message names the class and the
+    attribute.
     """
     loss_family = getattr(args, "loss_family", None)
     if not loss_family:
         return
     spec = resolve_args_loss_family(args)
     class_name = type(spec).__name__
-
-    # The older form: the functions that the family's worker module registers.
-    module_path = spec.worker_module_path()
-    try:
-        importlib.import_module(module_path)
-    except ModuleNotFoundError as error:
-        if error.name != module_path:
-            raise
-        paths: dict[str, str] = {}
-    else:
-        paths = {
-            arg_name: f"{module_path}.{fn_name}" for arg_name, fn_name in WORKER_HOOKS.get(module_path, {}).items()
-        }
-
-    # The functions that the class names. The worker imports each one now, so that a wrong reference fails at
-    # the worker's start and not at its first optimizer step.
+    missing = sorted(spec.needed_worker_functions() - set(spec.worker_functions()))
+    if missing:
+        raise RuntimeError(
+            f"{class_name} names no worker function in {', '.join(missing)}: the loss family {loss_family!r} needs it"
+        )
+    # The worker imports each function now, so that a wrong reference fails at the worker's start and not at its
+    # first optimizer step.
+    paths: dict[str, str] = {}
     for attribute, reference in spec.worker_functions().items():
         function_module, _, function_name = reference.partition(":")
         try:
@@ -153,22 +143,6 @@ def resolve_objective_paths(args: Namespace) -> None:
                 f"{class_name}.{attribute} names {reference!r}, which the worker cannot import: {error}"
             ) from error
         paths[WORKER_FUNCTION_ARGUMENTS[attribute]] = f"{function_module}.{function_name}"
-
-    required_arguments = set(spec.required_objective_hooks)
-    if spec.loss_type == "custom_loss":
-        required_arguments.add("custom_loss_function_path")
-    if spec.uses_pg_loss_primitive:
-        required_arguments.add("custom_pg_loss_function_path")
-    missing_arguments = required_arguments.difference(paths)
-    if missing_arguments:
-        attributes = [
-            attribute for attribute, argument in WORKER_FUNCTION_ARGUMENTS.items() if argument in missing_arguments
-        ]
-        raise RuntimeError(
-            f"{class_name} names no worker function in {', '.join(attributes)}, and its worker module "
-            f"{module_path} registers none: the loss family {loss_family!r} needs "
-            f"{', '.join(sorted(missing_arguments))}"
-        )
     for arg_name, function_path in paths.items():
         setattr(args, arg_name, function_path)
 
@@ -180,6 +154,5 @@ def reset_objective_paths(args: Namespace) -> None:
     ``worker_hooks.switch_loss_family``); a function of the previous family
     that the next one does not have must not stay on ``args``.
     """
-    registered = {arg_name for hooks in WORKER_HOOKS.values() for arg_name in hooks}
-    for arg_name in registered.union(WORKER_FUNCTION_ARGUMENTS.values()):
+    for arg_name in WORKER_FUNCTION_ARGUMENTS.values():
         setattr(args, arg_name, None)

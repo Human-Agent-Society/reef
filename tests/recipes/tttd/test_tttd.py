@@ -125,7 +125,10 @@ def test_tttd_recipe_names_one_class_for_each_service() -> None:
         "tinker": RecipeObjectives({"tttd": tinker}, {"tttd": tinker}),
     }
     assert (TttdAlgorithm.loss_family, TttdTinkerAlgorithm.loss_family) == ("tttd", "tttd")
-    assert TttdAlgorithm.worker_module == "recipes.tttd.slime.worker"
+    assert TttdAlgorithm.worker_functions() == {
+        "token_advantages": "recipes.tttd.slime.worker:tttd_advantages",
+        "loss": "recipes.tttd.slime.worker:tttd_loss",
+    }
 
 
 @pytest.mark.unit

@@ -110,11 +110,16 @@ class SkipObjective(SlimeObjective):
 SKIP_OBJECTIVE = "tests.slime_backend.test_slime_component:SkipObjective"
 
 
+def options_family_loss(args, batch, logits, sum_of_sample_mean):
+    """The loss of ``OptionsFamily``; no test calls it on a worker."""
+
+
 class OptionsFamily(SlimeAlgorithm):
     """A family whose flags only a startup family could have parsed."""
 
     loss_family = "test-needs-options"
     loss_type = "custom_loss"
+    loss = f"{__name__}:options_family_loss"
     requires_driver_options = True
 
     def validate_specific_args(self, args, source):

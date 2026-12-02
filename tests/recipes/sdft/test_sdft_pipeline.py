@@ -282,11 +282,11 @@ def test_algorithm_trains_every_batch_and_refuses_multiple_epochs() -> None:
 def test_the_algorithm_names_its_two_worker_functions() -> None:
     # The class names the functions of the GPU workers by reference, so the training service imports no torch.
     assert SdftAlgorithm.worker_functions() == {
-        "before_step": "recipes.sdft.slime.worker:sdft_actor_pre_train",
+        "before_train": "recipes.sdft.slime.worker:sdft_actor_pre_train",
         "loss": "recipes.sdft.slime.worker:sdft_loss",
     }
-    # The class is not of the older form: it names no worker module for decorators.
-    assert SdftAlgorithm.worker_module is None
+    # The training service finds both functions in the source of the worker module, without importing it.
+    assert SdftAlgorithm().worker_function_problems() == []
 
 
 @pytest.mark.unit

@@ -194,8 +194,12 @@ def test_an_option_outside_the_method_scores_with_the_library_pass(monkeypatch: 
 
 
 @pytest.mark.unit
-def test_a_worker_resolves_its_hooks_in_the_worker_module() -> None:
-    # A worker gets the algorithm's reference on its arguments, and imports the module that the class names.
+def test_a_worker_imports_the_two_functions_that_the_class_names() -> None:
+    assert OpdAlgorithm.worker_functions() == {
+        "before_train": "recipes.opd.slime.worker:opd_actor_pre_train",
+        "loss": "recipes.opd.slime.worker:opd_loss",
+    }
+    # A worker gets the algorithm's reference on its arguments, and imports the functions that the class names.
     args = Namespace(loss_family="opd", loss_family_ref="recipes.opd.slime.algorithm:OpdAlgorithm")
 
     resolve_objective_paths(args)

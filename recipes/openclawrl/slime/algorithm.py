@@ -6,7 +6,7 @@ sample is the judge's score of its turn. For each optimizer step, the class pars
 ``recipe.algorithm``, the ``--openclawrl-*`` flags, into ``OpenclawrlSettings``, checks the backend's arguments,
 and shapes each sample into the row that the workers get: the student's tokens and reward, with the token sequence
 of each teacher candidate beside them. This module imports no torch. The frozen teacher's passes and the loss run
-on the GPU workers, in the module that ``worker_module`` names (``worker.py``).
+on the GPU workers, in the four functions of ``worker.py`` that the class names.
 """
 
 from __future__ import annotations
@@ -73,8 +73,9 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
     Values: the attributes of ``SlimeAlgorithm``; ``name`` is ``openclawrl``, the loss is a custom loss,
     each sample has an advantage, and a job trains its data once. The settings are ``OpenclawrlSettings``.
     Purpose: ``OpenClawRLRecipe.algorithm`` names it, and a job's ``objective`` parameter ``openclawrl`` selects
-    it. Each worker imports ``worker_module`` for the four hooks: the frozen teacher at the worker's start, the
-    student's top-K and the teacher's passes before each step, the advantages, and the loss of the step.
+    it. Each worker imports the four functions that the class names: the frozen teacher at the worker's start
+    (``at_worker_start``), the student's top-K and the teacher's passes before the worker trains the job's samples
+    (``before_train``), the advantages (``token_advantages``), and the loss of each optimizer step (``loss``).
     """
 
     name = "openclawrl"
@@ -88,13 +89,14 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
     # the GRPO branch. The objective's custom-advantage hook preserves the
     # externally supplied advantages while allowing that recomputation to run.
     allows_slime_advantage_computation = True
-    required_objective_hooks = (
-        "custom_loss_function_path",
-        "custom_advantage_function_path",
-        "reef_actor_init_hook_path",
-        "reef_actor_pre_train_hook_path",
-    )
-    worker_module = "recipes.openclawrl.slime.worker"
+    # GPU workers, once when a worker starts: the frozen teacher.
+    at_worker_start = "recipes.openclawrl.slime.worker:openclawrl_actor_init"
+    # GPU workers, before they train the job's samples: the student's top-K and the teacher's passes.
+    before_train = "recipes.openclawrl.slime.worker:openclawrl_actor_pre_train"
+    # GPU workers, in Slime's advantage pass: keep the advantages of the payload.
+    token_advantages = "recipes.openclawrl.slime.worker:openclawrl_advantages"
+    # GPU workers, at each optimizer step: the reward term plus the distillation term toward the teacher.
+    loss = "recipes.openclawrl.slime.worker:openclawrl_loss"
 
     # Wire surface the adapter layer serves generically: per-sample payload
     # keys, their tensor dtypes, the keys Megatron's get_batch forwards, and

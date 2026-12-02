@@ -25,11 +25,12 @@ What the training service calls
    inputs = algorithm.inputs(rows, base_logprobs, kl_coef=...)
    tinker.forward_backward(algorithm.loss_fn, inputs)
 
-   # Slime: for each optimizer step of the job
-   rows = [algorithm.shape_sample_row(sample) for sample in step]       # in the training service
+   # Slime: once for each job, then for each optimizer step of the job
+   rows = [algorithm.shape_sample_row(sample) for sample in data]       # in the training service
    batch = algorithm.build_rollout_data(payload, rows)                  # in the training service
-   before_step(actor, batch)                                            # on the GPU workers: algorithm.before_step
-   loss, metrics = loss(args, micro_batch, logits, ...)                 # on the GPU workers: algorithm.loss
+   before_train(actor, batch)                                           # on the GPU workers: algorithm.before_train
+   for step in steps:
+       loss, metrics = loss(args, micro_batch, logits, ...)             # on the GPU workers: algorithm.loss
 
 The base class: ``Algorithm``
 -----------------------------
@@ -162,7 +163,7 @@ algorithm has two files, and the class names each function of the second one:
    * - ``validate_specific_args(args, source)``
      - Yes
      - Checks the backend's arguments for this algorithm, and raises for a deployment that the loss cannot train.
-   * - ``loss``, ``token_loss``, ``token_advantages``, ``before_step``, ``at_worker_start``
+   * - ``loss``, ``token_loss``, ``token_advantages``, ``before_train``, ``at_worker_start``
      - ``loss`` for a loss of your own
      - The worker functions. Each attribute names one function as a reference ``package.module:function``, such
        as ``recipes.sdft.slime.worker:sdft_loss``.
@@ -188,8 +189,8 @@ SDFT's class sets only the names, because its base class ``DistillAlgorithm`` ho
 
    name = "sdft"
    settings_type = SdftSettings
-   # GPU workers, before each optimizer step: the self-teacher scores the student's reply of every sample.
-   before_step = "recipes.sdft.slime.worker:sdft_actor_pre_train"
+   # GPU workers, before they train the job's samples: the self-teacher scores the student's reply of each sample.
+   before_train = "recipes.sdft.slime.worker:sdft_actor_pre_train"
    # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
    loss = "recipes.sdft.slime.worker:sdft_loss"
 
@@ -215,17 +216,20 @@ saves only its last checkpoint is one call, and a call holds one or more optimiz
      - Once in each call, before the first optimizer step, for advantages that need the model, such as a critic's
        values. The class sets ``allows_slime_advantage_computation``.
      - ``token_advantages(args, rollout_data)`` sets ``advantages`` and ``returns`` in ``rollout_data``.
-   * - ``before_step``
-     - Once at the start of each call, with the samples of the call. With jobs of one step, that is before each
-       optimizer step.
-     - ``before_step(actor, rollout_data)`` adds to ``rollout_data`` what the loss reads.
+   * - ``before_train``
+     - Once at the start of each call, with the samples of the call: before the first optimizer step of the call,
+       not before each step.
+     - ``before_train(actor, rollout_data)`` adds to ``rollout_data`` what the loss reads.
    * - ``at_worker_start``
      - Once when the worker starts.
      - ``at_worker_start(actor)``
 
-The training service checks only the form of a reference: it never imports the module of the functions, which
-imports torch. Each worker imports the functions when it starts. A module that does not import, or that holds no
-such function, fails there, and the error names the class, the attribute and the reference.
+The training service never imports the module of the functions, which imports torch. When it resolves the
+algorithm, it reads the module's source file and checks that the file defines each function, and that the class
+names each function that the algorithm needs: ``loss`` for ``loss_type = "custom_loss"``, ``token_loss`` for
+``uses_pg_loss_primitive``, and the attributes of ``required_worker_functions``. A misspelt reference thus fails
+when Reef starts, with an error that names the class, the attribute and the reference. Each worker imports the
+functions when it starts.
 
 SDFT's loss function (`recipes/sdft/slime/worker.py <../../recipes/sdft/slime/worker.py>`__):
 
@@ -240,9 +244,9 @@ SDFT's loss function (`recipes/sdft/slime/worker.py <../../recipes/sdft/slime/wo
 
 `Example: SDFT <../user-guide/evolve-your-model.rst>`__ goes through both files.
 
-Reef also reads an older form, which SAO and OPD use: the class names the module of its functions in
-``worker_module``, and each function there has the decorator ``@worker_hook``. A function that the class names
-replaces a decorated one.
+An older form named a module in ``worker_module``, whose functions had the decorator ``@worker_hook``. It is
+removed: a class that sets ``worker_module``, ``required_objective_hooks`` or ``before_step`` is refused when
+Python defines it, with the attribute to set instead.
 
 An algorithm with a second model
 --------------------------------

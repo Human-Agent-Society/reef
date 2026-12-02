@@ -247,7 +247,7 @@ TEACHER_BATCH_KEYS = (
 class DistillAlgorithm(SlimeAlgorithm):
     """A per-token divergence between the student and a teacher on the student's own samples.
 
-    Before each step the pre-train hook scores every sample's teacher sequence
+    Before the workers train the samples of a job, ``before_train`` scores every sample's teacher sequence
     with the teacher (the student's own weights reading a privileged prefix,
     or a separate model); the loss then puts the student's distribution at the
     same positions, from the training forward over the plain request, against
@@ -269,7 +269,8 @@ class DistillAlgorithm(SlimeAlgorithm):
     }
     external_batch_keys = ("distill_sample_weights", *TEACHER_BATCH_KEYS)
     rollout_log_skip_keys = ("teacher_tokens", "distill_sample_weights", *TEACHER_BATCH_KEYS)
-    required_objective_hooks = ("custom_loss_function_path", "reef_actor_pre_train_hook_path")
+    # A distillation recipe names both: the teacher's pass before training, and the loss that reads it.
+    required_worker_functions = ("loss", "before_train")
     #: The recipe's settings type, with its defaults.
     settings_type: type[DistillAlgorithmSettings] = DistillAlgorithmSettings
 

@@ -154,8 +154,8 @@ SDFT trains on Slime, so the class is a ``SlimeAlgorithm``. It has two parts.
 
    name = "sdft"
    settings_type = SdftSettings
-   # GPU workers, before each optimizer step: the self-teacher scores the student's reply of every sample.
-   before_step = "recipes.sdft.slime.worker:sdft_actor_pre_train"
+   # GPU workers, before they train the job's samples: the self-teacher scores the student's reply of each sample.
+   before_train = "recipes.sdft.slime.worker:sdft_actor_pre_train"
    # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
    loss = "recipes.sdft.slime.worker:sdft_loss"
 
@@ -163,12 +163,13 @@ The class writes no ``prepare_job``. The default trains every job without advant
 its teacher's distribution, which the loss computes. ``settings_type`` holds the options of the loss, such as
 ``divergence``, which a deployment sets under ``recipe.algorithm``.
 
-``before_step`` and ``loss`` each name a function as ``package.module:function``. The training service reads the
-two names and never imports the module, which imports torch. Each GPU worker imports the two functions when it
-starts.
+``before_train`` and ``loss`` each name a function as ``package.module:function``. The training service never
+imports the module, which imports torch: it reads the module's source file and checks that it defines both
+functions, so a misspelt name fails when Reef starts. Each GPU worker imports the two functions when it starts.
 
-**The loss** is those two functions in ``slime/worker.py``, which run on the GPU workers. ``before_step`` names
-``sdft_actor_pre_train``. Before each optimizer step, the self-teacher scores the student's reply of every sample:
+**The loss** is those two functions in ``slime/worker.py``, which run on the GPU workers. ``before_train`` names
+``sdft_actor_pre_train``. Before a worker trains the samples of a job, the self-teacher scores the student's reply
+of each sample:
 
 .. code:: python
 

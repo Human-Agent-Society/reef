@@ -1,6 +1,7 @@
-"""GPU workers: SAO's two hooks, the advantages from the critic's values and the per-token policy loss.
+"""GPU workers: SAO's two worker functions, the advantages from the critic's values and the per-token policy loss.
 
-Each Megatron worker imports this module when it starts (``SaoAlgorithm.worker_module``). A worker holds the
+``SaoAlgorithm`` names the two functions, in ``token_advantages`` and ``token_loss``, and each Megatron worker
+imports them when it starts. A worker holds the
 actor or the critic. ``SaoAlgorithm.train`` calls the critic's workers first, then the actor's.
 
 - ``sao_advantages`` runs on the workers of both models, once before a model trains a rollout. It reads the
@@ -31,8 +32,6 @@ from argparse import Namespace
 from typing import Any
 
 import torch
-
-from reef.train.slime_backend.algorithm import worker_hook
 
 
 @torch.compile(dynamic=True)
@@ -76,7 +75,6 @@ def compute_sao_loss(
     return pg_losses, clipfrac
 
 
-@worker_hook("custom_pg_loss_function_path")
 def sao_loss(
     args: Namespace,
     ppo_kl: torch.Tensor,
@@ -172,7 +170,6 @@ def get_skip_observation_advantages_and_returns(
     return advantages.detach(), returns
 
 
-@worker_hook("custom_advantage_function_path")
 def sao_advantages(args: Namespace, rollout_data: dict[str, Any]) -> None:
     """Before a model trains a rollout: the advantage and the return of each response token, from the critic's values.
 

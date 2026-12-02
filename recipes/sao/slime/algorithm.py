@@ -25,8 +25,8 @@ order of this file:
 - ``SaoAlgorithm.configure_critic_args``: what differs for the critic, its GAE lambda and its frozen attention.
 - The options and the checks of Slime's arguments.
 
-This module imports no torch. The advantages and the policy loss run on the GPU workers, in the module that
-``worker_module`` names (``worker.py``). The row that a sample becomes is in ``rows.py``.
+This module imports no torch. The advantages and the policy loss run on the GPU workers, in the two functions of
+``worker.py`` that the class names. The row that a sample becomes is in ``rows.py``.
 """
 
 from __future__ import annotations
@@ -132,8 +132,8 @@ class SaoAlgorithm(SlimeAlgorithm):
     ``schedule``, the ``SaoSchedule`` of the run.
     Purpose: ``SAORecipe.algorithm`` names it, and a job's ``objective`` parameter ``sao`` selects it. ``train``
     runs the critic's updates and then the actor's update of each rollout, as ``schedule`` plans them. Each
-    worker imports ``worker_module`` for the two hooks: the advantages from the critic's values
-    (``sao_advantages``), and the per-token policy loss (``sao_loss``).
+    worker imports the two functions that the class names: the advantages from the critic's values
+    (``token_advantages``), and the per-token term of the policy loss (``token_loss``).
     """
 
     name = "sao"
@@ -142,8 +142,10 @@ class SaoAlgorithm(SlimeAlgorithm):
     uses_pg_loss_primitive = True
     # The SAO ratio is masked on both sides, so passes after the first stay bounded.
     supports_multiple_epochs = True
-    worker_module = "recipes.sao.slime.worker"
-    required_objective_hooks = ("custom_pg_loss_function_path", "custom_advantage_function_path")
+    # GPU workers, in Slime's advantage pass: each token's advantage from the critic's values.
+    token_advantages = "recipes.sao.slime.worker:sao_advantages"
+    # GPU workers, at each optimizer step: the per-token term of Slime's policy loss, with the masked ratio.
+    token_loss = "recipes.sao.slime.worker:sao_loss"
 
     # The critic. A job's payload holds no advantages: Slime's pass before each training calls ``sao_advantages``,
     # which makes them from the critic's values.

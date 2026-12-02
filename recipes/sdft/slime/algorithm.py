@@ -7,7 +7,7 @@ optimizer step, the class parses the options of ``recipe.algorithm``, the ``--sd
 ``SdftSettings``, checks the backend's arguments, and shapes each sample into the row that the workers get: the
 student's tokens, with the teacher sequence beside them. The base class ``DistillAlgorithm`` holds that part, which SDFT shares with SDPO
 and OPD. This module imports no torch. The loss runs on the GPU workers, in the two functions of ``worker.py``
-that the class names in ``before_step`` and ``loss``.
+that the class names in ``before_train`` and ``loss``.
 """
 
 from __future__ import annotations
@@ -40,8 +40,8 @@ class SdftAlgorithm(DistillAlgorithm):
     """The ``sdft`` algorithm: a per-token divergence between the model and its self-teacher.
 
     Values: the attributes of ``DistillAlgorithm``; ``name`` is ``sdft`` and the settings are ``SdftSettings``.
-    ``before_step`` and ``loss`` name the two functions of ``worker.py``. A job trains its data once: the teacher
-    is the policy at the start of the step, so a second pass over the data would distil a teacher that the first
+    ``before_train`` and ``loss`` name the two functions of ``worker.py``. A job trains its data once: the teacher
+    is the policy at the start of the job, so a second pass over the data would distil a teacher that the first
     pass already moved away from.
     Purpose: ``SDFTRecipe.algorithm`` names it, and a job's ``objective`` parameter ``sdft`` selects it. Each
     worker imports the two functions when it starts.
@@ -49,8 +49,8 @@ class SdftAlgorithm(DistillAlgorithm):
 
     name = "sdft"
     settings_type = SdftSettings
-    # GPU workers, before each optimizer step: the self-teacher scores the student's reply of every sample.
-    before_step = "recipes.sdft.slime.worker:sdft_actor_pre_train"
+    # GPU workers, before they train the job's samples: the self-teacher scores the student's reply of each sample.
+    before_train = "recipes.sdft.slime.worker:sdft_actor_pre_train"
     # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
     loss = "recipes.sdft.slime.worker:sdft_loss"
 
