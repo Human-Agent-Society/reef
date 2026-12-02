@@ -343,11 +343,13 @@ def test_worker_reaps_executor_process_before_publishing_cancellation(
     worker = BackgroundJobWorker(ProcessJobRunner(tmp_path), thread_name="process-close")
     worker.submit(SupportsReceipt("job"))
     deadline = time.monotonic() + 5
-    while not (tmp_path / "pid").exists() and time.monotonic() < deadline:
+    pid_file = tmp_path / "pid"
+    # write_text makes the file before it writes the pid: wait for the pid, not for the file.
+    while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < deadline:
         time.sleep(0.01)
     try:
-        assert (tmp_path / "pid").exists()
-        pid = int((tmp_path / "pid").read_text())
+        assert pid_file.exists() and pid_file.read_text()
+        pid = int(pid_file.read_text())
     finally:
         worker.close()
     assert worker.poll() == [Failed("job")]
