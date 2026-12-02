@@ -19,7 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 W, H = 1200, 550
-CYCLE = 12  # seconds for one lap of serve, observe, grow, commit
+CYCLE = 12  # seconds for one lap of inference, sample, train, evaluate
 
 THEMES = {
     "light": {
