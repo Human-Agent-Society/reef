@@ -297,7 +297,7 @@ limitations.
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <img src="docs/assets/architecture-light.svg" alt="Reef architecture: harness requests flow through a scenario to inference. Receipt-linked feedback feeds records and recipe training; artifact evaluation selects updates for versioned publication. Rejected candidates leave the current snapshot serving." width="1200">
+  <img src="docs/assets/architecture-light.svg" alt="Reef architecture: your agent calls the model through Reef inference, which records each call, and reports each run. The four classes of a recipe learn from them: the report type checks each report, the samples class turns reports and calls into samples and a job, the algorithm trains the job, and the evaluation accepts the candidate as the new version or keeps the current one serving." width="1200">
 </picture>
 </div>
 
