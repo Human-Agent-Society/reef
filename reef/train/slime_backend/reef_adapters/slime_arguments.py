@@ -190,15 +190,10 @@ def loss_family_job_args(args: SlimeArguments, spec: SlimeAlgorithm, reference: 
     ``spec``, which the workers import. The family brings
     its loss type, its advantage routing, its wire keys and its default driver
     options; every other option keeps its startup value, and the family is
-    validated against it. A family that needs driver options, or configures
-    the critic (which starts with the workers), must be the startup family.
+    validated against it. A family that configures the critic, which starts
+    with the workers, must be the startup family.
     """
     source = f"loss family {spec.loss_family!r} selected for a training job"
-    if spec.requires_driver_options:
-        raise RuntimeError(
-            f"{source} requires driver options, which only the startup family parses; "
-            "make its objective the recipe's default objective"
-        )
     if (
         type(spec).configure_critic_args is not SlimeAlgorithm.configure_critic_args
         or spec.critic_value_head_zero_init

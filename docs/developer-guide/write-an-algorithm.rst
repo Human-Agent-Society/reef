@@ -148,39 +148,47 @@ algorithm has two files, and the class names each function of the second one:
      algorithm.py    the algorithm class and its settings; runs in the training service; imports no torch
      worker.py       the functions that the GPU workers call; imports torch
 
-**The class** (`algorithm.py <../../reef/train/slime_backend/algorithm.py>`__ is the base class):
+**The class** (`algorithm.py <../../reef/train/slime_backend/algorithm.py>`__ is the base class). Its members
+are in three layers. Most algorithms write only the first:
 
 .. list-table::
    :header-rows: 1
 
-   * - Member
-     - Required
+   * - Layer
+     - Member
      - What it is
-   * - ``loss_type``
-     - Yes
+   * - The contract
+     - ``name``, ``prepare_job``
+     - As on every backend (see above).
+   * - The contract
+     - ``loss_type``
      - The ``--loss-type`` of Slime: ``custom_loss`` for a loss of your own, ``policy_loss`` or ``sft_loss`` for
-       one of Slime's. Reef sets the option for the deployment.
-   * - ``validate_specific_args(args, source)``
-     - Yes
-     - Checks the backend's arguments for this algorithm, and raises for a deployment that the loss cannot train.
-   * - ``loss``, ``token_loss``, ``token_advantages``, ``before_train``, ``at_worker_start``
-     - ``loss`` for a loss of your own
+       one of Slime's. Reef sets the option for the deployment. Required.
+   * - The contract
+     - ``loss``, ``token_loss``, ``token_advantages``, ``before_train``, ``at_worker_start``
      - The worker functions. Each attribute names one function as a reference ``package.module:function``, such
-       as ``recipes.sdft.slime.worker:sdft_loss``.
-   * - ``parse_specific_options``, ``apply_driver_options``
-     - No
-     - Parse the algorithm's own flags, ``--<name>-<option>``, which a deployment sets under ``recipe.algorithm``.
-   * - ``shape_sample_row``, ``build_rollout_data``
-     - No
-     - The row of one sample, and the batch of one step. The default row is the tokens, the loss mask, the rollout
-       log-probabilities and the reward.
-   * - ``advantages``
-     - No
-     - ``"required"``, ``"forbidden"`` or ``"optional"``: whether ``prepare_job`` gives advantages.
-   * - ``train``
-     - No
-     - Runs one optimizer step on the worker groups. Override it for an algorithm with a second model, such as
-       a critic.
+       as ``recipes.sdft.slime.worker:sdft_loss``. ``loss`` is required for ``custom_loss``.
+   * - The contract
+     - ``settings_type``
+     - The algorithm's options: a frozen dataclass. Each field ``name`` is the flag ``--<algorithm>-<name>``,
+       which a deployment sets under ``recipe.algorithm``: a ``bool`` field is a switch, another field takes one
+       value of its type. The base class parses the flags, checks the type of ``bind``'s config, and writes each
+       value on Slime's arguments as ``<algorithm>_<name>``, where the worker functions read it.
+   * - The contract
+     - ``validate_specific_args(args, source)``
+     - Checks the backend's arguments for this algorithm, and raises for a deployment that the loss cannot train.
+       Required.
+   * - Data shaping
+     - ``advantages``, ``shape_sample_row``, ``build_rollout_data``, ``rollout_data_keys``,
+       ``rollout_tensor_dtypes``, ``external_batch_keys``
+     - Whether ``prepare_job`` gives advantages (``"required"``, ``"forbidden"`` or ``"optional"``); the row of one
+       sample and the batch of one step, for an algorithm whose loss reads more than the tokens, the loss mask,
+       the rollout log-probabilities and the reward.
+   * - Backend plumbing
+     - ``train``, ``bind``, ``prepare_rollout``, ``configure_backend_args``, ``configure_critic_args``,
+       ``rollout_metrics`` and the ``critic_*`` attributes
+     - For an algorithm with a second model, such as a critic (SAO), or a teacher engine (the distillation
+       base): how one job runs on the worker groups.
 
 SDFT's class sets only the names, because its base class ``DistillAlgorithm`` holds the rest
 (`recipes/sdft/slime/algorithm.py <../../recipes/sdft/slime/algorithm.py>`__):
@@ -208,8 +216,8 @@ saves only its last checkpoint is one call, and a call holds one or more optimiz
      - For each micro-batch, for the loss. The algorithm's ``loss_type`` is ``custom_loss``.
      - ``loss(args, batch, logits, sum_of_sample_mean)`` returns the loss and its metrics.
    * - ``token_loss``
-     - For each micro-batch, for the per-token term of Slime's ``policy_loss``. The class sets
-       ``uses_pg_loss_primitive``.
+     - For each micro-batch, for the per-token term of Slime's ``policy_loss``, which Reef keeps for an algorithm
+       that names ``token_loss``.
      - ``token_loss(args, ppo_kl, log_probs, advantages)`` returns the loss of each token and the clipped
        fraction.
    * - ``token_advantages``

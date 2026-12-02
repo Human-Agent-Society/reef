@@ -98,7 +98,9 @@ CLI flags are ``--<pkg>-*``.
 
 from __future__ import annotations
 
+import argparse
 import ast
+import dataclasses
 import importlib.util
 import math
 import re
@@ -182,6 +184,10 @@ WORKER_FUNCTION_ARGUMENTS: Mapping[str, str] = MappingProxyType(
         "at_worker_start": "reef_actor_init_hook_path",
     }
 )
+#: The key of a field's metadata in an algorithm's ``settings_type`` that lists the older spellings of its flag.
+OLDER_FLAGS = "older_flags"
+#: The type of the value of an option's flag, by the field's annotation.
+OPTION_TYPES: Mapping[str, type] = MappingProxyType({"bool": bool, "int": int, "float": float, "str": str})
 #: The form of a reference to a worker function: ``package.module:function``, a function at module level.
 WORKER_FUNCTION_REFERENCE = re.compile(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)*:[A-Za-z_]\w*")
 
@@ -246,8 +252,8 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
         ``validate_scheduling``       — refuse a job schedule that the loss cannot train.
         ``build_rollout_data``        — custom payload builder.
         ``shape_sample_row``          — custom wire-row shaper.
-        ``parse_specific_options``    — parse family-specific CLI flags.
-        ``apply_driver_options``      — apply parsed options to Slime's Namespace.
+        ``settings_type``             — the algorithm's options, a frozen dataclass: the base class parses its
+                                        flags, checks ``bind``'s config, and writes each value on ``args``.
         ``configure_backend_args``    — project family settings onto backend args.
         ``bind``                      — return a runtime-bound instance.
         ``prepare_rollout``           — pre-training work in the training component.
@@ -278,8 +284,19 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
     advantages: Literal["required", "forbidden", "optional"] = "optional"
     forbidden_advantages_message: str | None = None
     allows_slime_advantage_computation: bool = False
-    requires_driver_options: bool = False
-    missing_driver_options_message: str | None = None
+
+    # --- the algorithm's options ---
+    settings_type: ClassVar[type | None] = None
+    """The algorithm's options: a frozen dataclass, or None for an algorithm without options. A deployment sets them
+    under ``recipe.algorithm``. Each field ``name`` is the Slime flag ``--<loss_family>-<name>`` (hyphens for
+    underscores): a ``bool`` field is a switch, a field of another type takes one value of its type (``int``,
+    ``float`` or ``str``). A field's metadata ``OLDER_FLAGS`` lists older spellings of its flag. The dataclass checks
+    the values in ``__post_init__``. ``parse_specific_options``, ``apply_driver_options`` and ``bind`` read it, so an
+    algorithm with options writes none of them."""
+    settings_attribute_prefix: ClassVar[str | None] = None
+    """The prefix of the attribute of each option on Slime's arguments, where the GPU workers read it:
+    ``args.<prefix>_<name>``. None is ``loss_family``; the distillation base shares ``distill`` across its
+    algorithms."""
 
     # --- optional wire-surface declarations (consumed generically by the
     # reef_adapters layer via ``configure_reef_loss_args``) ---
@@ -315,9 +332,8 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
     uses_pg_loss_primitive: bool = False
     """Lane B loss injection: keep Slime's ``policy_loss``, swap the pg primitive.
 
-    Declared with ``token_loss``. The adapter layer owns the routing (it
-    points Slime's CISPO callsite at the function); families only declare the
-    lane.
+    True for a class that names ``token_loss`` (``__init_subclass__``). The adapter layer owns the routing (it
+    points Slime's CISPO callsite at the function).
     """
 
     # --- the worker functions (stage 5) ---
@@ -384,6 +400,13 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
                 raise TypeError(
                     f"{cls.__name__}.{attribute} must be a 'package.module:function' reference, not {reference!r}"
                 )
+        if cls.token_loss is not None:
+            cls.uses_pg_loss_primitive = True
+        settings_type = cls.settings_type
+        if settings_type is not None and not (
+            isinstance(settings_type, type) and dataclasses.is_dataclass(settings_type)
+        ):
+            raise TypeError(f"{cls.__name__}.settings_type is a dataclass, not {settings_type!r}")
         unknown = sorted(set(cls.required_worker_functions) - set(WORKER_FUNCTION_ARGUMENTS))
         if unknown:
             raise TypeError(
@@ -444,8 +467,31 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
         """
 
     def parse_specific_options(self, arguments: Sequence[str]) -> tuple[Any | None, list[str]]:
-        """Parse family-specific CLI flags. Default: no-op."""
-        return None, list(arguments)
+        """The algorithm's options, from its flags in ``arguments``, and the arguments that are not its flags.
+
+        The flags are the fields of ``settings_type`` (see there); an option without a flag keeps the dataclass's
+        default. None and every argument for an algorithm without options.
+        """
+        if self.settings_type is None:
+            return None, list(arguments)
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, argument_default=argparse.SUPPRESS)
+        for option in dataclasses.fields(self.settings_type):
+            flags = [f"--{self.loss_family}-{option.name.replace('_', '-')}", *option.metadata.get(OLDER_FLAGS, ())]
+            kind = OPTION_TYPES[option.type if isinstance(option.type, str) else option.type.__name__]
+            if kind is bool:
+                parser.add_argument(*flags, dest=option.name, action="store_true")
+            else:
+                parser.add_argument(*flags, dest=option.name, type=kind)
+        options, remaining = parser.parse_known_args(list(arguments))
+        return self.settings_type(**vars(options)), remaining
+
+    def settings_attributes(self) -> dict[str, str]:
+        """The attribute on Slime's arguments of each option, by the option's name."""
+        prefix = self.settings_attribute_prefix or self.loss_family
+        names = (
+            [] if self.settings_type is None else [option.name for option in dataclasses.fields(self.settings_type)]
+        )
+        return {name: f"{prefix}_{name}" for name in names}
 
     def policy_gradient_weight(self, args: Namespace) -> PolicyGradientWeight | None:
         """The weight ``f(p / q)`` this family's loss puts on the sampled token's score.
@@ -471,12 +517,16 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
     def apply_driver_options(self, args: Namespace, options: Any) -> None:
         """Apply parsed options to Slime's Namespace.
 
-        Default: stamp ``loss_family`` so the worker can resolve the
-        algorithm spec and register objective paths.  Subclasses that
-        strip family-specific flags should call ``super()`` to preserve
-        this behavior.
+        Stamp ``loss_family``, so that a worker resolves the algorithm, and write each option of ``settings_type``
+        on ``args`` (``settings_attributes``), where the workers read it: the values of ``options``, or the
+        defaults of the dataclass when ``options`` is None. A subclass that writes more calls ``super()``.
         """
         args.loss_family = self.loss_family
+        if self.settings_type is None:
+            return
+        settings = options if isinstance(options, self.settings_type) else self.settings_type()
+        for name, attribute in self.settings_attributes().items():
+            setattr(args, attribute, getattr(settings, name))
 
     # --- stage 2: shape row ---
 
@@ -564,9 +614,17 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
         operator left the flag unset; a critic family substitutes its own
         default.
         """
-        if config is not None:
-            raise TypeError(f"loss family {self.loss_family!r} does not accept an algorithm config")
+        self.check_settings(config)
         return self
+
+    def check_settings(self, config: object | None) -> None:
+        """Raise ``TypeError`` unless ``config`` is None or an instance of ``settings_type``."""
+        if config is None:
+            return
+        if self.settings_type is None:
+            raise TypeError(f"loss family {self.loss_family!r} does not accept an algorithm config")
+        if not isinstance(config, self.settings_type):
+            raise TypeError(f"{self.loss_family} algorithm config must be {self.settings_type.__name__}")
 
     # --- template methods (do not override) ---
 
@@ -585,10 +643,4 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
         self.validate_specific_args(args, source)
 
     def parse_driver_options(self, arguments: Sequence[str]) -> tuple[Any | None, list[str]]:
-        options, remaining = self.parse_specific_options(arguments)
-        if self.requires_driver_options and options is None:
-            message = self.missing_driver_options_message or (
-                f"Slime loss family {self.loss_family!r} requires algorithm-specific driver options"
-            )
-            raise RuntimeError(message)
-        return options, remaining
+        return self.parse_specific_options(arguments)
