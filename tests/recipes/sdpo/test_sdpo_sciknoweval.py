@@ -8,6 +8,7 @@ its dataset directory is pointed at a fixture, the way
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import sys
 from pathlib import Path
@@ -131,3 +132,40 @@ def test_evaluation_is_unreported_and_asks_one_choice_per_request(chemistry) -> 
     assert len(asked) == 8
     assert all("n" not in payload for payload in asked)
     assert all(payload["temperature"] == 0.6 and payload["top_p"] == 0.95 for payload in asked)
+
+
+@pytest.mark.unit
+def test_a_step_ends_when_its_job_ended_and_the_engines_serve_its_snapshot(chemistry, monkeypatch) -> None:
+    """A job commits its submission, its checkpoint and its end, and the engines load the checkpoint after that.
+
+    The next grid must wait for the load: before it, Reef answers 503, and the grid would not be on-policy.
+    """
+
+    def status(commit_number: int, finished_jobs: int, served: str, active: str) -> bytes:
+        block = {
+            "commit_number": commit_number,
+            "finished_jobs": finished_jobs,
+            "served_artifact_id": served,
+            "artifacts": {"weights": {"active": active, "training_start": active}},
+        }
+        return json.dumps({"scenarios": {chemistry.SCENARIO: block}}).encode()
+
+    bodies = iter(
+        [
+            status(1, 0, "base", "base"),  # the job is submitted
+            status(2, 0, "base", "step-1"),  # its checkpoint is committed and activated
+            status(3, 1, "base", "step-1"),  # the job ended; the engines still load the checkpoint
+            status(3, 1, "step-1", "step-1"),  # the engines serve it
+        ]
+    )
+    reads = []
+
+    def urlopen(request, timeout):
+        reads.append(request.full_url)
+        return io.BytesIO(next(bodies))
+
+    monkeypatch.setattr(chemistry.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(chemistry.time, "sleep", lambda seconds: None)
+
+    assert chemistry.wait_for_training(1, timeout_s=60) == 1
+    assert reads == [f"{chemistry.SERVICE_URL}/reef/status"] * 4

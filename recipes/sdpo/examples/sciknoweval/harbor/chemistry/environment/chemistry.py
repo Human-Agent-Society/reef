@@ -161,7 +161,14 @@ def evaluate(client: ReefClient, rows: Sequence[dict[str, Any]], *, n: int, conc
 
 
 def training_step_count() -> int | None:
-    """Training steps committed so far; ``None`` while the service is busy, 0 before the scenario exists."""
+    """Training steps that serve now: the scenario's finished jobs, once its engines serve its active artifact.
+
+    ``None`` while the service is busy or the engines still load the active artifact, and 0 before the scenario
+    exists. Each step is one job, and a job writes several commits (its submission, its checkpoint and its end), so
+    the commit number is no step count. A checkpoint becomes the active artifact when it is committed, and the
+    engines load it after that. Until they serve it, a request runs on the weights before, or gets 503 while the
+    engines load.
+    """
     request = urllib.request.Request(f"{SERVICE_URL}/reef/status", headers={"Authorization": f"Bearer {TOKEN}"})
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
@@ -174,13 +181,16 @@ def training_step_count() -> int | None:
         return None  # stalled behind a train step; try again
     except TimeoutError:
         return None
-    # This run activates nothing and sets no training start, so each commit of the scenario is a training step.
     scenario = payload["scenarios"].get(SCENARIO)
-    return 0 if scenario is None else int(scenario["commit_number"])
+    if scenario is None:
+        return 0
+    if scenario["served_artifact_id"] != scenario["artifacts"]["weights"]["active"]:
+        return None  # the engines still load the active artifact; try again
+    return int(scenario["finished_jobs"])
 
 
 def wait_for_training(expected: int, timeout_s: float) -> int:
-    """Block until the scenario has committed ``expected`` training steps; return the count seen."""
+    """Block until ``expected`` training steps finished and the engines serve the last one; return the count seen."""
     deadline = time.time() + timeout_s
     while True:
         count = training_step_count()
@@ -189,5 +199,5 @@ def wait_for_training(expected: int, timeout_s: float) -> int:
         if count is not None and count >= expected:
             return count
         if time.time() > deadline:
-            raise TimeoutError(f"training step {expected} did not commit within {timeout_s:.0f}s (seen: {count})")
+            raise TimeoutError(f"training step {expected} did not serve within {timeout_s:.0f}s (seen: {count})")
         time.sleep(5.0)
