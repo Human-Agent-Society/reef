@@ -74,7 +74,7 @@ def test_the_recipe_names_one_class_for_each_service_and_the_example_names_only_
     # control and samples: a report with a score, one sample for each recorded run, and one run for each job.
     assert recipe.report_type is ScoredRolloutReport
     pipeline = recipe.stages().build(PipelineContext("s"))
-    assert (type(pipeline.record2sample), type(pipeline.sample2job)) == (RunSamples, TraceJobData)
+    assert (type(pipeline.samples), type(pipeline.sample2job)) == (RunSamples, TraceJobData)
     assert pipeline.sample2job.job_samples == 1
     # training: the recipe's method, with the example's config.
     method = configured_component(recipe).method
@@ -87,7 +87,7 @@ def test_a_deployment_may_name_the_stage_of_reported_runs_and_no_other_method() 
     reported = recipe_config_from_file_layout(
         {**example_file(), "pipeline": {"record2sample": {"module": "reef.samples.traces:TraceSamples"}}}
     )
-    assert load_recipe(ReasoningBankRecipe, reported, {}).stages().record2sample.plugin_class is TraceSamples
+    assert load_recipe(ReasoningBankRecipe, reported, {}).stages().samples.plugin_class is TraceSamples
     # The method keeps its name in the package, so a deployment may still name it.
     named = recipe_config_from_file_layout(example_file())
     named["evolution"]["method"]["module"] = "recipes.reasoning_bank:ReasoningBank"

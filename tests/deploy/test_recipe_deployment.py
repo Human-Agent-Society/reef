@@ -64,8 +64,8 @@ def test_recipe_endpoint_follows_cli_over_yaml_without_launching_a_process(tmp_p
     config, _ = resolve_deployment_config(
         raw,
         {
-            "pipeline.record2sample.config.prm_url": "http://other:9000",
-            "pipeline.record2sample.config.prm_tokenizer_path": "/models/other",
+            "pipeline.samples.config.prm_url": "http://other:9000",
+            "pipeline.samples.config.prm_tokenizer_path": "/models/other",
         },
         tmp_path / "serve.yaml",
     )
@@ -81,7 +81,7 @@ def test_recipe_endpoint_follows_cli_over_yaml_without_launching_a_process(tmp_p
     )
     recipe_config["pipeline"] = settings.pipeline_settings
     recipe = load_recipe(OpenClawRLRecipe, recipe_config, {})
-    assert recipe.stages().record2sample.config == {
+    assert recipe.stages().samples.config == {
         "prm_url": "http://other:9000",
         "prm_tokenizer_path": "/models/other",
     }

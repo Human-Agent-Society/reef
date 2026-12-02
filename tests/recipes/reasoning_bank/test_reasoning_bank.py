@@ -201,6 +201,6 @@ def test_the_example_deploys_the_method_without_runs_and_a_bad_setting_is_refuse
     component = configured_component(recipe)
     assert isinstance(component.method, ReasoningBank) and component.method.settings.max_items == 50
     assert (recipe.evaluation_settings.policy, component.scorer) == ("none", None)
-    assert recipe.stages().record2sample.plugin_class is RunSamples
+    assert recipe.stages().samples.plugin_class is RunSamples
     with pytest.raises(PluginConfigError, match="max_items_per_trace must be at least 1"):
         ReasoningBank.from_config({"max_items_per_trace": 0})

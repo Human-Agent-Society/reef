@@ -348,12 +348,12 @@ class SlotJobData(Jobs):
 
 # Each recipe builds its two stages. These specs name the same stages, as the recipe would.
 
-THRESHOLD_STAGES = PipelineSpec(record2sample=ThresholdSamples, sample2job=ThresholdJobData)
-SLOT_GROUP_STAGES = PipelineSpec(record2sample=SlotGroupSamples, sample2job=SlotJobData)
-ORDERED_MIX_STAGES = PipelineSpec(record2sample=OrderedMixSamples, sample2job=SlotJobData)
-DISTILL_STAGES = PipelineSpec(record2sample=DistillSamples, sample2job=DistillJobData)
+THRESHOLD_STAGES = PipelineSpec(samples=ThresholdSamples, sample2job=ThresholdJobData)
+SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, sample2job=SlotJobData)
+ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, sample2job=SlotJobData)
+DISTILL_STAGES = PipelineSpec(samples=DistillSamples, sample2job=DistillJobData)
 #: The harness-evolution pipeline of reported traces.
-TRACE_STAGES = PipelineSpec(record2sample=TraceSamples, sample2job=TraceJobData)
+TRACE_STAGES = PipelineSpec(samples=TraceSamples, sample2job=TraceJobData)
 
 
 @dataclass(frozen=True)
@@ -454,7 +454,7 @@ class ToyJobData(Jobs):
 
 
 #: Trains the judged records of ``ToyJudging``.
-TOY_COMPUTED_STAGES = PipelineSpec(record2sample=ToySamples, sample2job=ToyJobData)
+TOY_COMPUTED_STAGES = PipelineSpec(samples=ToySamples, sample2job=ToyJobData)
 
 
 def turn(record_id: str, *, version: str, completes: str | None = None, track: bool = True) -> AgentRecord:
@@ -694,7 +694,7 @@ def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
     """Every stream, built fresh: a run keeps its own record store and commits."""
     grid = {"groups_per_step": 2, "rollouts_per_group": 2}
     sdpo = stage_configs(
-        record2sample={
+        samples={
             "groups_per_step": 1,
             "rollouts_per_group": 2,
             "max_teacher_tokens": 18432,

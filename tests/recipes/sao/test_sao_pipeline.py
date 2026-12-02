@@ -68,7 +68,7 @@ EXAMPLES = Path(__file__).resolve().parents[3] / "recipes" / "sao" / "examples"
 def sao_processor(context: PipelineContext, job_samples: int | None = None) -> TrainingPipeline:
     return TrainingPipeline(
         context,
-        record2sample=SAOSamples.from_config({}, context=context, environ={}),
+        samples=SAOSamples.from_config({}, context=context, environ={}),
         sample2job=SAOJobData(context, None, job_samples),
     )
 
@@ -133,7 +133,7 @@ def test_sao_recipe_defaults_are_reef_side_only() -> None:
     # Objective defaults live with the Slime implementation. The Reef recipe
     # owns only its stages.
     stages = recipe.stages()
-    assert (stages.record2sample.plugin_class, stages.sample2job.plugin_class) == (SAOSamples, SAOJobData)
+    assert (stages.samples.plugin_class, stages.sample2job.plugin_class) == (SAOSamples, SAOJobData)
     # Without a configured buffer_size the buffer holds the data of one job.
     sized = SAORecipe(pipeline_stages=job_sized_stages(SAORecipe.pipeline_spec(), job_samples=128))
     assert sized.stages().build(PipelineContext("math")).buffer_size == 128
@@ -167,8 +167,8 @@ def test_example_pipeline_section_builds_the_sao_stages(example: str) -> None:
     pipeline = recipe.stages().build(PipelineContext("math"))
     assert pipeline.sample2job.job_samples == global_batch_size
 
-    assert isinstance(pipeline.record2sample, SAOSamples)
-    assert pipeline.record2sample.exclusive_sources, "every rollout owns its inference records"
+    assert isinstance(pipeline.samples, SAOSamples)
+    assert pipeline.samples.exclusive_sources, "every rollout owns its inference records"
     assert isinstance(pipeline.sample2job, SAOJobData)
     assert pipeline.buffer_size is not None and pipeline.buffer_size >= global_batch_size
 
@@ -294,7 +294,7 @@ def test_processor_rejects_non_finite_report_scores() -> None:
     with pytest.raises(ReportValidationError, match="finite"):
         processor.push(_sao_report("r1", "i1", float("nan")))
     assert not processor.ready(1)
-    assert processor.record2sample.releasable_record_ids().isdisjoint({"i1"})
+    assert processor.stage.releasable_record_ids().isdisjoint({"i1"})
 
 
 @pytest.mark.unit
@@ -318,12 +318,12 @@ def test_invalid_eligibility_report_does_not_block_valid_feedback(dead_report_fi
                 processor.push(item)
         else:
             processor.push(item)
-        processor.record2sample.releasable_record_ids()  # a read between arrivals must not latch the release
+        processor.stage.releasable_record_ids()  # a read between arrivals must not latch the release
 
     batch = processor.build_job_data(1)
     assert [source_record_id(sample) for sample in batch.samples] == ["i1"]
     processor.acknowledge(batch.data_id)
-    assert processor.record2sample.releasable_record_ids() == frozenset({"retry", "i1"})
+    assert processor.stage.releasable_record_ids() == frozenset({"retry", "i1"})
 
 
 # --- backend preparation ---------------------------------------------------

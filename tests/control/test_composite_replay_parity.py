@@ -328,7 +328,7 @@ def another_roles_report(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
         assert step(scenario, HARNESS) is None
         append_records(scenario, (turn("i3b", "s", 2),))
         trained = step(scenario, WEIGHTS)
-        released = scenario.trainer_for(HARNESS).pipeline.record2sample.releasable_record_ids()
+        released = scenario.trainer_for(HARNESS).pipeline.stage.releasable_record_ids()
         return trained, "i3" in released, stored_ids(scenario)
     finally:
         dispatcher.close()

@@ -72,7 +72,7 @@ from reef.recipe.generated_tasks.training import (
     task_item,
     task_items,
 )
-from reef.samples import ReportContext, ReportGrouping, ReportSamples
+from reef.samples import ReportContext, ReportGrouping, ReportSamples, ReportStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.generator.client import Generator, HttpGenerator
 from reef.samples.reports import report_score
@@ -397,8 +397,8 @@ class RoundResult:
     its sessions; such a round does not count toward the round limit.
     ``retry`` is True when the generation is incomplete, so the next round
     takes the same sessions again and finishes it.
-    Purpose: ``GeneratedTaskSamples.finished_rounds`` makes it when a round ends.
-    ``GeneratedTaskSamples.advance`` reads it.
+    Purpose: ``GeneratedTaskStage.finished_rounds`` makes it when a round ends.
+    ``GeneratedTaskStage.advance`` reads it.
     """
 
     made_train_tasks: bool = False
@@ -406,8 +406,92 @@ class RoundResult:
     retry: bool = False
 
 
-class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
-    """The generated-task stage: the source sessions, the pace of the rounds, and the source of their tasks.
+class GeneratedTaskSamples(ReportSamples):
+    """The generated-task samples class: the config of the rounds, the task generator and the source sessions.
+
+    Its stage (``GeneratedTaskStage``) holds the source sessions, paces the rounds and hands back their tasks.
+
+    Values: ``settings`` is the class's ``GeneratedTaskSettings``, and ``source_grouping`` its
+    ``SourceSessionGrouping``, which is also its ``grouping``. ``task_generator`` is the deployment's
+    ``TaskGenerator`` or None, ``generator_client`` the generator process that it calls or None, and ``worker`` the
+    worker of the generations or None; the stage makes the worker when it is None and rounds run. The constructor
+    refuses rounds without a task generator, without the generator's address, or without the task storage and the
+    samples of a scenario session (``ValueError``).
+    """
+
+    goes_stale = False
+    settings_type = GeneratedTaskSettings
+    settings: GeneratedTaskSettings
+    # A terminal report owns its sources.
+    exclusive_sources = True
+
+    # The class has a constructor and a ``from_config`` of its own, because it needs more than its settings: the
+    # deployment's task generator, the scenario's task store, and a worker for the generations.
+    def __init__(
+        self,
+        context: PipelineContext,
+        settings: GeneratedTaskSettings,
+        *,
+        task_generator: TaskGenerator | None = None,
+        generator_client: Generator | None = None,
+        worker: BackgroundJobWorker | None = None,
+    ) -> None:
+        self.source_grouping = SourceSessionGrouping(source_tag_of(settings.source_tag))
+        super().__init__(context, settings, grouping=self.source_grouping)
+        if settings.rounds > 0:
+            if task_generator is None:
+                raise ValueError("rounds need a task generator: set recipe.samples.generator")
+            if generator_client is None:
+                generator_url = settings.generator_url
+                if not generator_url or "${" in generator_url:
+                    raise ValueError(
+                        "rounds need generator_url: the generator's address, ${endpoints.generator} "
+                        "when the deployment has a generator section"
+                    )
+                generator_client = HttpGenerator(generator_url)
+            if context.task_storage is None or context.samples is None:
+                raise ValueError("rounds need the task storage and the samples of a scenario session")
+        self.task_generator = task_generator
+        self.generator_client = generator_client
+        self.worker = worker
+
+    @classmethod
+    def from_config(
+        cls,
+        config: Mapping[str, Any],
+        *,
+        context: PipelineContext,
+        environ: Mapping[str, str],
+    ) -> Self:
+        """Build the rounds of one scenario, with the ``TaskGenerator`` that ``generator`` names.
+
+        The generator gets its state in the stage's task store. Raises ``PluginConfigError`` if the config names
+        a generator and the context has no task storage.
+        """
+        settings = cls.settings_type.parse(config, plugin_class=cls)
+        task_generator = None
+        if settings.generator is not None:
+            generator = TaskGenerator.reference(settings.generator, setting="recipe.samples.generator")
+            generator_class = TaskGenerator.referenced_class(generator)
+            if context.task_storage is None:
+                raise PluginConfigError(
+                    "recipe.samples.generator needs the task storage of a scenario session: "
+                    "the generator keeps its state in the task store"
+                )
+            task_generator = generator_class.from_config(
+                generator.config,
+                scenario=context.scenario,
+                environ=environ,
+                state=StoredGeneratorState(context.task_storage.open(TASK_STORE_NAME)),
+            )
+        return cls(context, settings, task_generator=task_generator)
+
+    def make_stage(self, context: PipelineContext) -> SampleStage:
+        return GeneratedTaskStage(self, context)
+
+
+class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
+    """The stage of ``GeneratedTaskSamples``: the source sessions, the pace of the rounds, and the source of their tasks.
 
     GenerationRunner owns generation execution, publication and result delivery.
 
@@ -461,25 +545,12 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
     no longer train (``reuse_tasks``).
     """
 
-    goes_stale = False
-    settings_type = GeneratedTaskSettings
-    settings: GeneratedTaskSettings
-    # A terminal report owns its sources.
-    exclusive_sources = True
+    samples: GeneratedTaskSamples
 
-    # The stage has a constructor and a ``from_config`` of its own, because it needs more than its settings: the
-    # deployment's task generator, the scenario's task store, and a worker for the generations.
-    def __init__(
-        self,
-        context: PipelineContext,
-        settings: GeneratedTaskSettings,
-        *,
-        task_generator: TaskGenerator | None = None,
-        generator_client: Generator | None = None,
-        worker: BackgroundJobWorker | None = None,
-    ) -> None:
-        self.source_grouping = SourceSessionGrouping(source_tag_of(settings.source_tag))
-        super().__init__(context, settings, grouping=self.source_grouping)
+    def __init__(self, samples: GeneratedTaskSamples, context: PipelineContext) -> None:
+        super().__init__(samples, context)
+        settings = samples.settings
+        self.source_grouping = samples.source_grouping
         self.jobs_per_round = settings.jobs_per_round
         self.sources_per_round = settings.source_records_per_round
         self.min_sources_per_round = settings.min_source_records_per_round
@@ -496,22 +567,10 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         #: The sessions of a round whose generation is incomplete; the next round takes exactly these.
         self.retry_sources: tuple[ReportContext, ...] = ()
         self.rounds = settings.rounds
-        if self.rounds > 0:
-            if task_generator is None:
-                raise ValueError("rounds need a task generator: set recipe.samples.generator")
-            if generator_client is None:
-                generator_url = settings.generator_url
-                if not generator_url or "${" in generator_url:
-                    raise ValueError(
-                        "rounds need generator_url: the generator's address, ${endpoints.generator} "
-                        "when the deployment has a generator section"
-                    )
-                generator_client = HttpGenerator(generator_url)
-            if context.task_storage is None or context.samples is None:
-                raise ValueError("rounds need the task storage and the samples of a scenario session")
+        task_generator = samples.task_generator
         self.task_generator = task_generator
-        self.generator_client = generator_client
-        self.worker = worker
+        self.generator_client = samples.generator_client
+        self.worker = samples.worker
         if self.task_generator is not None:
             logger.info("scenario %r generates tasks with %s", self.scenario, type(self.task_generator).__name__)
         # With no rounds, the stage still trains the train tasks that earlier generations saved.
@@ -534,7 +593,7 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         #: Rounds that ended without a job, such as a round of sessions that a complete generation already used.
         self.ended_rounds: list[RoundResult] = []
         #: The scenario's samples as this trainer reads them, where the published train tasks train from.
-        self.samples: TrainerSamples | None = context.samples
+        self.trainer_samples: TrainerSamples | None = context.samples
         #: The published train tasks that the pipeline has not stored yet (``made_samples``).
         self.made: list[TaskSample] = []
         #: The names of the published train tasks without a result.
@@ -549,7 +608,7 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         self.completed_rounds = complete_generation_count(store) if store is not None else 0
         if store is not None:
             saved = rollout_results(store)
-            stored = {} if self.samples is None else task_items(self.samples)
+            stored = {} if self.trainer_samples is None else task_items(self.trainer_samples)
             for generation, published in published_train_tasks(store):
                 if published.name not in saved:
                     self.unfinished.add(published.name)
@@ -561,37 +620,6 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         # Results that a stop kept from the generator go out now, even when no other job is due.
         if store is not None and self.worker is not None and deliverable_generations(store):
             self.worker.submit(DeliveryJob(receipt=DELIVERY_RECEIPT))
-
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        environ: Mapping[str, str],
-    ) -> Self:
-        """Build the rounds of one scenario, with the ``TaskGenerator`` that ``generator`` names.
-
-        The generator gets its state in the stage's task store. Raises ``PluginConfigError`` if the config names
-        a generator and the context has no task storage.
-        """
-        settings = cls.settings_type.parse(config, plugin_class=cls)
-        task_generator = None
-        if settings.generator is not None:
-            generator = TaskGenerator.reference(settings.generator, setting="recipe.samples.generator")
-            generator_class = TaskGenerator.referenced_class(generator)
-            if context.task_storage is None:
-                raise PluginConfigError(
-                    "recipe.samples.generator needs the task storage of a scenario session: "
-                    "the generator keeps its state in the task store"
-                )
-            task_generator = generator_class.from_config(
-                generator.config,
-                scenario=context.scenario,
-                environ=environ,
-                state=StoredGeneratorState(context.task_storage.open(TASK_STORE_NAME)),
-            )
-        return cls(context, settings, task_generator=task_generator)
 
     def handle_other_report(self, report: AgentRecord) -> None:
         # The report ends here. releasable_record_ids holds back a session's records until its round ends.
@@ -624,7 +652,7 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         # With no task that waits or trains, no job end comes to count toward the next round.
         if not (self.follow_at_once or self.trained_jobs >= self.jobs_per_round or training.is_idle(self.unfinished)):
             return False
-        return training.has_room(self.unfinished, self.samples)
+        return training.has_room(self.unfinished, self.trainer_samples)
 
     def advance(self, now: float) -> None:
         """End the rounds that finished, then start the next round when it is due, or stop the rounds at the limit."""
@@ -769,8 +797,8 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
 
     def status(self) -> Mapping[str, Any]:
         store = self.task_store
-        trainer = "" if self.samples is None else self.samples.trainer
-        items = {} if self.samples is None else task_items(self.samples)
+        trainer = "" if self.trainer_samples is None else self.trainer_samples.trainer
+        items = {} if self.trainer_samples is None else task_items(self.trainer_samples)
         trained = frozenset(
             name for name, samples in items.items() if any(sample.train_count(trainer) > 0 for sample in samples)
         )
@@ -812,7 +840,7 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         if not isinstance(rewards, Mapping):
             raise TypeError("a task job's rollout_rewards metric must map task names to rewards")
         error = outcome.error or "no rollout of the task ran"
-        store, samples = self.task_store, self.samples
+        store, samples = self.task_store, self.trainer_samples
         if store is not None and samples is not None:
             items = task_items(samples)
             uses = self.task_training.ended_uses(outcome.job_id, rewards, items, samples.trainer)

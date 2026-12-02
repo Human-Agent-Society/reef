@@ -57,7 +57,7 @@ def test_sao_takes_its_lag_bound_in_its_own_settings() -> None:
         recipe = SAORecipe(pipeline_stages=pipeline_stages(SAORecipe, {"record2sample": {"config": config}}))
         return recipe_trainer(
             recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT
-        ).pipeline.record2sample
+        ).pipeline.samples
 
     assert stage({}).settings.max_artifact_lag == 0
     assert stage({"max_artifact_lag": 18}).settings.max_artifact_lag == 18
@@ -240,7 +240,7 @@ def test_cookbook_recipes_reject_multi_turn_policy_samples(recipe, metadata) -> 
         )
 
     assert not pipeline.ready(1)
-    assert "r1" not in pipeline.record2sample.releasable_record_ids()
+    assert "r1" not in pipeline.stage.releasable_record_ids()
 
 
 def test_openclawrl_recipe_never_trains_on_reports() -> None:
@@ -264,7 +264,7 @@ def test_openclawrl_recipe_never_trains_on_reports() -> None:
         )
     )
     assert not pipeline.ready(1)
-    decision = pipeline.record2sample.releasable_record_ids()
+    decision = pipeline.stage.releasable_record_ids()
     assert "r1" in decision
     assert "r1" in decision
     trainer.close()
@@ -278,7 +278,7 @@ def test_recipe_factory_keeps_method_configuration_inside_recipe() -> None:
     )
 
     assert isinstance(recipe, TTTDRecipe)
-    record2sample = recipe.stages().build(PipelineContext("math")).record2sample
+    record2sample = recipe.stages().build(PipelineContext("math")).samples
     assert (record2sample.settings.groups_per_step, record2sample.settings.rollouts_per_group) == (2, 3)
 
 

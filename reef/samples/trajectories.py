@@ -23,7 +23,7 @@ from reef.core.plugins import PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectories import make_trajectory
 from reef.core.trajectory_index import TrajectoryIndex
-from reef.samples.base import SampleResult, Samples
+from reef.samples.base import SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet
 
@@ -73,32 +73,22 @@ class TrajectorySettings(PluginSettings):
 class TrajectorySamples(Samples):
     """Make one sample per trajectory whose last call had no continuing call for ``trajectory_idle_seconds``.
 
-    The stage keeps each inference record, with the time of its call, until its release. That time is the record's
-    ``created_at`` on the monotonic clock, and never later than the push, so a stage that reads old records again,
-    such as after a restart, does not wait again. At each ``advance``, a record that ends its trajectory
-    (``TrajectoryIndex.is_end``) and whose call is at least ``trajectory_idle_seconds`` old forms the set of its
-    trajectory's calls; the calls on its path that a retry
-    replaced end. A trajectory that holds a call of an earlier set, as a branch of one conversation does, or a call
-    that the stage released, ends without a set, with its other calls. The sample of a set is
+    Its stage (``TrajectoryStage``) forms the set of each trajectory that ended. The sample of a set is
     ``trajectory_sample``, whose source records are the trajectory's calls.
 
     Config: ``TrajectorySettings``.
     """
 
     def __init__(self, context: PipelineContext, *, trajectory_idle_seconds: float = 300.0) -> None:
-        super().__init__()
-        self.scenario = context.scenario
         self.trajectory_idle_seconds = trajectory_idle_seconds
-        #: The inference records, by ID, until their release.
-        self.inferences: dict[str, AgentRecord] = {}
-        #: The monotonic time of the call of each inference record that no set holds yet.
-        self.called_at: dict[str, float] = {}
-        self.trajectories = TrajectoryIndex()
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
         settings = TrajectorySettings.parse(config, plugin_class=cls)
         return cls(context, trajectory_idle_seconds=settings.trajectory_idle_seconds)
+
+    def make_stage(self, context: PipelineContext) -> SampleStage:
+        return TrajectoryStage(self, context)
 
     def trajectory_sample(self, record_set: TrajectorySet) -> TrajectorySample:
         """The sample of a trajectory without a report: its calls as one ATIF trajectory, without a reward."""
@@ -108,6 +98,35 @@ class TrajectorySamples(Samples):
         trajectory = trajectory_set(record_set)
         sample = self.trajectory_sample(trajectory)
         return SampleResult.ready((replace(sample, source_agent_record_ids=trajectory.record_ids()),))
+
+
+class TrajectoryStage(SampleStage):
+    """The stage of a ``TrajectorySamples``: it forms the set of each trajectory whose last call waited long enough.
+
+    The stage keeps each inference record, with the time of its call, until its release. That time is the record's
+    ``created_at`` on the monotonic clock, and never later than the push, so a stage that reads old records again,
+    such as after a restart, does not wait again. At each ``advance``, a record that ends its trajectory
+    (``TrajectoryIndex.is_end``) and whose call is at least ``trajectory_idle_seconds`` old forms the set of its
+    trajectory's calls; the calls on its path that a retry replaced end. A trajectory that holds a call of an
+    earlier set, as a branch of one conversation does, or a call that the stage released, ends without a set, with
+    its other calls.
+
+    Values: ``samples`` is the ``TrajectorySamples`` of the pipeline, whose ``trajectory_idle_seconds`` the stage
+    reads. ``scenario`` is the pipeline's.
+    Purpose: ``TrajectorySamples.make_stage`` makes it, and the pipeline drives it.
+    """
+
+    samples: TrajectorySamples
+
+    def __init__(self, samples: TrajectorySamples, context: PipelineContext) -> None:
+        super().__init__(samples)
+        self.scenario = context.scenario
+        self.trajectory_idle_seconds = samples.trajectory_idle_seconds
+        #: The inference records, by ID, until their release.
+        self.inferences: dict[str, AgentRecord] = {}
+        #: The monotonic time of the call of each inference record that no set holds yet.
+        self.called_at: dict[str, float] = {}
+        self.trajectories = TrajectoryIndex()
 
     def push(self, record: AgentRecord) -> None:
         if record.scenario != self.scenario:
@@ -177,4 +196,4 @@ def trajectory_set(record_set: RecordSet) -> TrajectorySet:
     return record_set
 
 
-__all__ = ["TrajectorySamples", "TrajectorySet", "TrajectorySettings", "trajectory_set"]
+__all__ = ["TrajectorySamples", "TrajectorySet", "TrajectorySettings", "TrajectoryStage", "trajectory_set"]

@@ -52,7 +52,7 @@ def task_recipe(sample2job: type[Jobs] = TaskReadingJobData) -> Recipe:
     """A recipe that trains nothing, whose jobs class is ``sample2job``."""
     return Recipe(
         pipeline_stages=PipelineSettings(
-            record2sample=PluginReference(NoSamples, {}), sample2job=PluginReference(sample2job, {})
+            samples=PluginReference(NoSamples, {}), sample2job=PluginReference(sample2job, {})
         )
     )
 

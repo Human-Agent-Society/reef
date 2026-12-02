@@ -255,9 +255,9 @@ def test_each_component_trainer_takes_only_its_own_record2sample_keys(tmp_path: 
         algorithm_states={},
         root=_root_of(recipe, tmp_path / "root"),
     )
-    assert trainers[1].trainer.pipeline.record2sample.trajectory_idle_seconds == 7
+    assert trainers[1].trainer.pipeline.samples.trajectory_idle_seconds == 7
     # The other component's stage is its recipe's own.
-    assert not isinstance(trainers[0].trainer.pipeline.record2sample, type(trainers[1].trainer.pipeline.record2sample))
+    assert not isinstance(trainers[0].trainer.pipeline.samples, type(trainers[1].trainer.pipeline.samples))
 
 
 @pytest.mark.unit
@@ -837,9 +837,7 @@ class _RolloutTreeRecipe(_TreeRecipe):
             def from_config(cls, config, *, context, record2sample, environ):
                 return cls(context, closing, rollout_done)
 
-        return PipelineSettings(
-            record2sample=PluginReference(ThresholdSamples, {}), sample2job=PluginReference(JobData, {})
-        )
+        return PipelineSettings(samples=PluginReference(ThresholdSamples, {}), sample2job=PluginReference(JobData, {}))
 
 
 @pytest.mark.unit

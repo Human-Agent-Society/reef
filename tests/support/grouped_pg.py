@@ -120,6 +120,6 @@ def grouped_policy_pipeline(
     """Reports grouped by ``metadata.comparison_set``, two to a group."""
     return TrainingPipeline(
         context,
-        record2sample=ComparisonSetSamples(context),
+        samples=ComparisonSetSamples(context),
         sample2job=GroupedPolicyJobData(context, buffer_size, job_samples),
     )

@@ -472,7 +472,7 @@ def _judge_one_turn(judge):
     stage = OpenClawRLSamples(OpenClawRLJudgingSettings(), clients=(judge, None))
     processor = TrainingPipeline(
         context,
-        record2sample=stage,
+        samples=stage,
         sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
     )
     job = TurnJob(
@@ -560,7 +560,7 @@ def test_processor_attaches_teacher_candidates_that_the_component_renders() -> N
     stage = OpenClawRLSamples(OpenClawRLJudgingSettings(), worker=worker)
     processor = TrainingPipeline(
         context,
-        record2sample=stage,
+        samples=stage,
         sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
     )
     # Two sessions with distinct prefixes; each first turn gets a successor.

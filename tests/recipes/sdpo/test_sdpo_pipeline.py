@@ -60,7 +60,7 @@ def processor(**config: Any) -> TrainingPipeline:
     record2sample = SDPOSamples(context, _settings(SDPOSettings))
     return TrainingPipeline(
         context,
-        record2sample=record2sample,
+        samples=record2sample,
         sample2job=SDPOJobData(context, _settings(SDPODemonstrationSettings), record2sample),
     )
 
@@ -272,7 +272,7 @@ def test_sdpo_recipe_trains_samples_from_the_paper_grid() -> None:
     assert recipe.report_type is SDPOReport
     assert resolve_objective(recipe.default_parameters()["trajectory"]["objective"], SDPO).rollout_unit == "sample"
     pipeline = recipe.stages().build(PipelineContext("science", SDPOReport))
-    record2sample, sample2job = pipeline.record2sample, pipeline.sample2job
+    record2sample, sample2job = pipeline.samples, pipeline.sample2job
     assert isinstance(record2sample, SDPOSamples)
     assert isinstance(sample2job, SDPOJobData)
     grouping = record2sample.grouping
@@ -325,7 +325,7 @@ def test_the_pipeline_section_configures_each_stage_and_the_job_stage_reads_the_
         }
     )
     pipeline = recipe.stages().build(PipelineContext("science", SDPOReport))
-    record2sample, sample2job = pipeline.record2sample, pipeline.sample2job
+    record2sample, sample2job = pipeline.samples, pipeline.sample2job
     assert isinstance(record2sample, SDPOSamples) and isinstance(sample2job, SDPOJobData)
     # The job stage reads the grid and the teacher's windows from the sample stage.
     assert (record2sample.settings.groups_per_step, record2sample.settings.rollouts_per_group) == (4, 2)

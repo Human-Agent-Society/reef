@@ -206,10 +206,10 @@ def rounds(
     built = CommittingPipeline(
         context,
         session,
-        record2sample=generation,
+        samples=generation,
         sample2job=job_data_stage(batch_settings, context),
     )
-    worker.generation = generation
+    worker.generation = built.stage
     return built, service
 
 

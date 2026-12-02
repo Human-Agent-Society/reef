@@ -417,7 +417,7 @@ def test_tttd_raises_for_grid_mismatch_and_schema_violations() -> None:
     record2sample = TTTDSamples(context, TTTDSettings(groups_per_step=2, rollouts_per_group=3))
     processor = TrainingPipeline(
         context,
-        record2sample=record2sample,
+        samples=record2sample,
         sample2job=TTTDJobData(context, record2sample, None, None),
     )
     processor.push(

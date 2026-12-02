@@ -14,11 +14,10 @@ from tests.support.harness_service import harness_dispatcher
 from reef.api.app import create_app
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.samples import LocalSampleProducers
-from reef.core import AgentRecord
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.recipe import Recipe
-from reef.samples import SampleResult, Samples
+from reef.samples import NoStage, SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.service import Selection
 from reef.samples.sets import RecordSet
@@ -39,18 +38,17 @@ class StateSettings(PluginSettings):
 
 
 class WindowSamples(Samples):
-    """A stage that keeps its ``window``. It makes no sample."""
+    """A samples class that keeps its ``window``. It makes no sample."""
 
     def __init__(self, window: int) -> None:
-        super().__init__()
         self.window = window
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
         return cls(StateSettings.parse(config, plugin_class=cls).window)
 
-    def push(self, record: AgentRecord) -> None:
-        return
+    def make_stage(self, context: PipelineContext) -> SampleStage:
+        return NoStage(self)
 
     def make_samples(self, record_set: RecordSet) -> SampleResult:
         raise TypeError("WindowSamples forms no record set")
@@ -72,7 +70,7 @@ def dispatcher(tmp_path):
 
 
 def window(dispatcher) -> int:
-    stage = dispatcher.registry.require("s").trainer.pipeline.record2sample
+    stage = dispatcher.registry.require("s").trainer.pipeline.samples
     assert isinstance(stage, WindowSamples)
     return stage.window
 

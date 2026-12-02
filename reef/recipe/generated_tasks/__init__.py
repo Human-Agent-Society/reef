@@ -11,9 +11,10 @@ generator's method:
   ``RejectedTask``, ``HeldOutTask``, ``RolledOutTask`` and ``FailedTask``. The request,
   ``TaskGenerationRequest``, is the generator's
   (``reef.samples.generator.inputs``).
-- ``samples``: the samples service. ``GeneratedTaskSamples`` holds the source
+- ``samples``: the samples service. ``GeneratedTaskSamples`` is the samples class and
+  ``GeneratedTaskSettings`` its config; its stage ``GeneratedTaskStage`` holds the source
   sessions, starts each task-generation round when it is due, and hands the saved train tasks
-  to the sample store. ``GeneratedTaskSettings`` is its config.
+  to the sample store.
   ``StoredGeneratorState`` is the generator's state in the scenario's task store.
 - ``generation``: the samples service, on the stage's worker. ``GenerationRunner`` owns
   generation, validation, task publication and result delivery. The module also holds the generation jobs and
@@ -48,7 +49,12 @@ from reef.recipe.generated_tasks.generator import (
 )
 from reef.recipe.generated_tasks.jobs import GeneratedTaskJobData
 from reef.recipe.generated_tasks.recipe import GeneratedTaskRecipe
-from reef.recipe.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings, StoredGeneratorState
+from reef.recipe.generated_tasks.samples import (
+    GeneratedTaskSamples,
+    GeneratedTaskSettings,
+    GeneratedTaskStage,
+    StoredGeneratorState,
+)
 
 __all__ = [
     "FailedTask",
@@ -57,6 +63,7 @@ __all__ = [
     "GeneratedTaskResult",
     "GeneratedTaskSamples",
     "GeneratedTaskSettings",
+    "GeneratedTaskStage",
     "GeneratorState",
     "HeldOutTask",
     "RejectedTask",
