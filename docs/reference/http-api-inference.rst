@@ -312,17 +312,21 @@ record-only recipe with a service token sends ``POST /v1/chat/completions`` to e
 The routed request:
 
 - **Request.** ``x-reef-scenario`` is a manifest scenario. ``model`` is the automatic model name, for which the router
-  selects a target from the messages, or a target ID of the scenario, which pins it. Reef changes only ``model``, and
-  every attempt keeps the target.
-- **Response.** 200 with the target's body and ``x-reef-agent-record-id``; no ``x-reef-artifact-id``.
-- **Record.** Each attempt stores an inference record with ``payload.metadata.routing``: ``target_id``, ``role``,
+  selects a target from the messages, or a target ID of the scenario, which pins it. For the primary request,
+  Reef changes only ``model``. All retries use the selected primary.
+- **Response.** The client receives the primary answer. A successful JSON response carries the primary record ID
+  in the ``x-reef-agent-record-id`` header. A successful stream carries it in an SSE event at the end.
+  External targets have no Reef artifact ID.
+- **Record.** Each primary attempt stores an inference record with ``purpose: serve`` in ``payload.metadata.routing``.
+  Routing fields include ``target_id``, ``role``,
   ``provider_model``, ``model_revision``, ``identity_source``, ``snapshot_version``, ``router_config_hash``,
   ``original_selector``, ``reason`` (``default``, ``rule`` or ``explicit_pin``), ``rule_name``, ``policy_id``,
-  ``policy_version``, ``purpose``, ``request_id``, ``attempt_index``, ``prior_attempt_ids``, ``execution_outcome``
+  ``policy_version``, ``request_id``, ``attempt_index``, ``prior_attempt_ids``, ``execution_outcome``
   (``completed``, ``aborted``, ``error``, ``timeout``, ``cancelled``, ``unknown``), ``delivery_outcome``
   (``not_started``, ``incomplete``, ``unconfirmed``), ``client_visible`` and ``elapsed_seconds``. A pin has null
   ``router_config_hash`` and ``rule_name``. ``model_revision`` is the configured identity, not a check of the
-  weights. Reef writes the record before it delivers the answer, so the delivery fields do not confirm receipt.
+  weights. Reef writes the record before it sends the receipt. The delivery fields do not confirm that the
+  client received it.
   Report on the receipt of the attempt that succeeded.
 - **Errors**, before a target runs. Reef does not retry them or try another target; the text starts with the code.
 
@@ -337,3 +341,23 @@ The routed request:
   - 502: a malformed router reply, a selection that does not fit the manifest, or refused router credentials.
   - 503: a disabled target, an unreachable router (``routing_unavailable``), or a router runtime that is not verified
     or changed (``routing_unpublished``, ``routing_runtime_changed``).
+
+Shadow records
+~~~~~~~~~~~~~~
+
+When a scenario has a `shadow target <configuration-routing.rst#shadow-targets>`__, the client receives only
+the primary response and receipt. The next conversation turn continues the primary trajectory.
+
+The shadow has its own trajectory, ``request_id`` and inference record. To pair the records, match the
+shadow's ``primary_request_id`` to the primary's ``request_id``. Both carry the original selector, snapshot
+version and router config hash. The shadow records its own target with ``purpose: shadow``,
+``reason: shadow_target``, ``rule_name: null``, ``client_visible: false`` and ``delivery_outcome: not_started``.
+
+Reef skips the record if it skips the shadow or cancels it before the provider call starts. After dispatch,
+the write is bound to the original scenario instance or storage generation. A managed service rejects late
+writes after the instance is unloaded, replaced or deleted. An external replica rejects writes to an archived
+generation.
+
+Native inference routes return 400 for client-supplied ``metadata.routing.purpose: shadow`` or
+``metadata.routing.primary_request_id``. Imported records can retain these fields. A custom processor
+determines whether to use them for training.

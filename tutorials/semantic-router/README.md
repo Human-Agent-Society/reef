@@ -37,8 +37,10 @@ What this covers, and what it does not:
 - Routing uses a default target, keyword rules, optional rules on a
   pretrained domain classifier's prediction, and explicit pins. Every rule
   names one target (SR's static selection). Other SR policies, such as
-  learned model selectors, confidence escalation, fallback or shadow
-  requests, are not used.
+  learned model selectors, confidence escalation, fallback or SR's own shadow
+  requests, are not used. A Scenario's optional `shadow_target` is Reef's:
+  Reef also calls that fixed target and records its answer, and the client
+  gets only the primary answer.
 - The service records inference and feedback. It does not train models.
 - Any holder of a Reef server token may name any configured Scenario. Binding
   callers to Scenarios belongs to a gateway in front of Reef.
@@ -137,7 +139,10 @@ edit it:
   keyword instead of any one, and `case_sensitive: true` stops ignoring case.
   A rule may instead name `domains`; see
   [Route by a pretrained domain classifier](#route-by-a-pretrained-domain-classifier).
-  Scenarios may share a target.
+  Scenarios may share a target. Optional `shadow_target` names one more
+  enabled target that Reef also calls, once per request whose primary target
+  is another one, without making the client wait; see
+  [Shadow targets](../../docs/reference/configuration-routing.rst#shadow-targets).
 - `deployment` names no image, so Reef builds it (step 1). To use your own,
   add `semantic_router_image` with a repository digest or local image ID;
   image tags without a digest are rejected.
@@ -404,9 +409,10 @@ target's `api_key_env` must name a variable that was already set when
 `reef serve` started; exporting it later in a shell does not reach the running
 Reef.
 
-Reef first checks the new manifest's providers with its own credentials. If a
-credential is missing or a provider does not list its model, the update is
-rejected and the current policy keeps serving. Otherwise Reef pauses admission
+Reef first checks that configured credentials are present and that providers
+used for primary requests list their models. It skips the availability check
+for a provider used only as a shadow. If a check fails, the current policy
+keeps serving. Otherwise Reef pauses admission
 and waits for admitted requests to select their provider, including requests
 still uploading. It updates SR in place, verifies the active runtime, publishes
 the matching manifest and handlers in Reef, checks providers and Scenarios, and
