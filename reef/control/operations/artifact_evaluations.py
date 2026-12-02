@@ -244,7 +244,12 @@ def rollout_ended(item: WorkItem) -> bool:
 
 def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now: float) -> dict[str, JsonValue]:
     """The progress of ``stored`` from ``items``, its rollouts in the queue (RFC #1287): ``{total, ended, scored,
-    failed, cancelled, running, mean_score, eta_seconds, benchmarks}``.
+    failed, cancelled, running, timed_out, truncated, mean_score, eta_seconds, benchmarks}``.
+
+    ``timed_out`` and ``truncated`` count scored rollouts, so they say how much of ``mean_score`` a limit cut short:
+    ``timed_out`` the ones whose agent ran out of the task's time (``AgentTimeoutError``), and ``truncated`` the ones
+    with one or more agent replies that the token limit cut short. A rollout that an older Reef scored counts in
+    neither.
 
     ``ended`` counts the final rollouts that no cancel or stop ended. ``mean_score`` follows the request's weighting
     and includes only scores from those rollouts. ``eta_seconds`` divides the rollouts left by the rate in the last
@@ -257,7 +262,9 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
 
     def _counts(rollouts: Sequence[WorkItem], task_count: int) -> dict[str, JsonValue]:
         ended = [item for item in rollouts if rollout_ended(item) and not rollout_cancelled(item)]
-        scores = [rollout_result(item).score for item in ended if item.state == "finished"]
+        results = [rollout_result(item) for item in ended if item.state == "finished"]
+        scores = [result.score for result in results]
+        scored_results = [result for result in results if not result.score.is_failed]
         numbers = [score.value for score in scores if score.value is not None]
         scored = len(numbers)
         full = sum(score >= 1 for score in numbers)
@@ -278,6 +285,8 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
             "failed": len(ended) - scored,
             "cancelled": cancelled,
             "running": sum(item.state in ("assigned", "running") for item in rollouts),
+            "timed_out": sum(result.trial_exception == "AgentTimeoutError" for result in scored_results),
+            "truncated": sum(result.truncated_calls > 0 for result in scored_results),
             "mean_score": mean_score(scores),
         }
 
@@ -1925,6 +1934,8 @@ class ArtifactEvaluations:
                 # A rollout that finished with a failed score keeps its reason in its result. A rollout that
                 # waits for a retry shows no result of its last attempt.
                 "error": None if waits else (item.error if result is None else result.error),
+                "trial_exception": None if result is None else result.trial_exception,
+                "truncated_calls": None if result is None else result.truncated_calls,
             }
         request = stored.request
         ordered: Iterator[tuple[int, int]]
@@ -1950,6 +1961,8 @@ class ArtifactEvaluations:
                 "score": None,
                 "rewards": None,
                 "error": None,
+                "trial_exception": None,
+                "truncated_calls": None,
             }
             for index, repeat in ordered
         ]

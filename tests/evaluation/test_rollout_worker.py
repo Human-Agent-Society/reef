@@ -478,7 +478,64 @@ def test_a_rollout_that_called_the_model_and_failed_finishes_with_its_reason(tmp
         "score": FAILED,
         "rewards": None,
         "error": "VerifierTimeoutError: the verifier ran past 600 s",
+        "trial_exception": None,
+        "truncated_calls": 0,
     }
+
+
+class TimedOutThenScoredLab(CalledThenFailedLab):
+    """A lab whose agent calls the model and runs out of the task's time, and whose verifier then scores what the agent
+    left: Harbor records ``AgentTimeoutError`` in the trial's ``result.json`` under ``root``, with a reward of 0.25."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+        trial = self.root / key
+        trial.mkdir(parents=True)
+        error = "AgentTimeoutError: the agent ran past 900 s"
+        result = {"exception_info": {"exception_type": "AgentTimeoutError", "exception_message": error}}
+        (trial / "result.json").write_text(json.dumps(result))
+        return RolloutRow(rewards={"reward": 0.25}, error=error, trial_uri=trial.as_uri())
+
+
+@pytest.mark.unit
+def test_a_scored_rollout_whose_agent_ran_out_of_time_keeps_the_class_of_the_error(tmp_path):
+    queue = memory_coordination().work_queue
+    value = replace(rollout(), agent={"name": "x", "kwargs": {"api_base": "{base_url}/v1"}})
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
+    lab = TimedOutThenScoredLab(tmp_path / "trials")
+    worker = ServedWorker(queue, AnsweringEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab)
+    assert worker.run_once() is True
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    # The score stands, and the result says that the time limit cut the rollout short.
+    assert (item.state, item.error) == ("finished", None)
+    assert item.result == {
+        "score": 0.25,
+        "rewards": {"reward": 0.25},
+        "error": None,
+        "trial_exception": "AgentTimeoutError",
+        "truncated_calls": 0,
+    }
+
+
+@pytest.mark.unit
+def test_the_calls_of_a_rollout_count_the_replies_that_the_token_limit_cut_short(tmp_path):
+    calls = RolloutCalls(OpenEndpoints(tmp_path), rollout(), 1, PendingCalls())
+    try:
+        for path, status, response in (
+            ("/v1/chat/completions", 200, {"choices": [{"finish_reason": "length"}]}),
+            ("/v1/chat/completions", 200, {"choices": [{"finish_reason": "stop"}]}),
+            ("/v1/responses", 200, {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}),
+            ("/v1/messages", 200, {"stop_reason": "max_tokens"}),
+            # A failed call has no reply, so it is not a truncated one.
+            ("/v1/chat/completions", 500, {"choices": [{"finish_reason": "length"}]}),
+        ):
+            calls.call_captured(turn(path, status, response))
+    finally:
+        calls.close()
+    assert calls.truncated == 3
 
 
 class CalledThenVerifierSandboxErrorLab(CalledThenFailedLab):
@@ -1937,9 +1994,21 @@ def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_b
     # The rollout result as ``run_item`` wrote it: ``{score, rewards, error}``, null too.
     scored = RolloutResult(RolloutScore(0.5), {"reward": 0.5, "steps": 3})
     failed = RolloutResult(RolloutScore(None), None, "the agent timed out")
-    assert scored.to_json() == {"score": 0.5, "rewards": {"reward": 0.5, "steps": 3}, "error": None}
-    assert failed.to_json() == {"score": FAILED, "rewards": None, "error": "the agent timed out"}
-    for result in (scored, failed):
+    cut_short = RolloutResult(RolloutScore(0.5), {"reward": 0.5}, None, "AgentTimeoutError", 2)
+    new_keys = {"trial_exception": None, "truncated_calls": 0}
+    assert scored.to_json() == {"score": 0.5, "rewards": {"reward": 0.5, "steps": 3}, "error": None} | new_keys
+    assert failed.to_json() == {"score": FAILED, "rewards": None, "error": "the agent timed out"} | new_keys
+    assert cut_short.to_json() == {
+        "score": 0.5,
+        "rewards": {"reward": 0.5},
+        "error": None,
+        "trial_exception": "AgentTimeoutError",
+        "truncated_calls": 2,
+    }
+    for refused in (True, -1, "2"):
+        with pytest.raises(MessageError, match="truncated_calls"):
+            RolloutResult.from_json({"score": 1.0, "truncated_calls": refused})
+    for result in (scored, failed, cut_short):
         assert RolloutResult.from_json(result.to_json()) == result
     # A result that an older Reef stored has only its score.
     assert RolloutResult.from_json({"score": 1.0}) == RolloutResult(RolloutScore(1.0))
@@ -2087,7 +2156,7 @@ def test_a_stopping_worker_requeues_or_finishes_the_rollouts_that_it_runs(
     assert (item.state, item.error) == (state, error)
     assert lab.cleaned_up["add"].is_set() == (on_stop == "requeue")
     if on_stop == "finish":
-        assert item.result == {"score": 1.0, "rewards": {"reward": 1.0}, "error": None}
+        assert item.result == RolloutResult(RolloutScore(1.0), {"reward": 1.0}).to_json()
         assert not worker.rollouts_cancelled.is_set()
     assert worker.cancel_timer is None and (timer is None or not timer.is_alive())
 
@@ -2147,7 +2216,7 @@ def test_a_stopping_worker_keeps_the_rollout_that_finishes_in_time_and_gives_bac
 
     finished = queue.read(EVALUATIONS_QUEUE, in_time.item_id())
     assert (finished.state, finished.attempt_count, finished.stopped_attempt_count) == ("finished", 1, 0)
-    assert finished.result == {"score": 1.0, "rewards": {"reward": 1.0}, "error": None}
+    assert finished.result == RolloutResult(RolloutScore(1.0), {"reward": 1.0}).to_json()
     given_back = queue.read(EVALUATIONS_QUEUE, at_cutoff.item_id())
     assert (given_back.state, given_back.error) == ("queued", "the worker stopped")
     assert (given_back.attempt_count, given_back.stopped_attempt_count) == (1, 1)

@@ -109,6 +109,8 @@ PREPARED_DIGEST_RESULT = "task_digest"
 #: number of agent calls that its worker captured (``RolloutCalls``). The worker writes it before the attempt ends; the
 #: calls can still be on their way to the data store then (``agent_calls_kept``).
 AGENT_CALLS_METADATA = "agent_calls"
+#: The finish reasons of a reply that the token limit cut short: of a chat completion, a response and a message.
+TRUNCATED_REASONS = frozenset({"length", "max_output_tokens", "max_tokens"})
 #: The most captured calls that one evaluation worker holds for the data store. A rollout that ends waits while its
 #: worker holds more, so the memory of the calls stays bounded when the store is slower than the agents.
 MAX_PENDING_CALLS = 1000
@@ -493,7 +495,8 @@ def item_position(item_id: str) -> tuple[str, int, int]:
 class RolloutResult(Message):
     """The result of a finished ``evaluation_rollout`` item: the score of the rollout.
 
-    A result that an older Reef stored has no ``rewards`` and no ``error``.
+    A result that an older Reef stored has no ``rewards``, no ``error``, no ``trial_exception`` and no
+    ``truncated_calls``.
 
     JSON keys:
 
@@ -504,14 +507,21 @@ class RolloutResult(Message):
       not its values: nothing scores with them. Missing reads as null.
     - ``error`` (string or null): why a ``"failed"`` score has no value; null for a scored rollout. Missing reads as
       null.
+    - ``trial_exception`` (string or null): the class name of the error that ended the trial, as Harbor recorded it,
+      such as ``AgentTimeoutError`` for a scored rollout whose agent ran out of the task's time; null for a trial with
+      no error and for a trial with no result file. Missing reads as null.
+    - ``truncated_calls`` (integer): the agent calls whose reply the token limit cut short (``TRUNCATED_REASONS``).
+      Missing reads as 0.
 
     Purpose: the evaluation service's ``EvaluationRolloutWorker`` stores it; control reads the score to end the
-    evaluation, and the rollout routes show all three keys as they are stored.
+    evaluation and counts the last two keys beside it, and the rollout routes show all five keys as they are stored.
     """
 
     score: RolloutScore
     rewards: Mapping[str, JsonValue] | None = None
     error: str | None = None
+    trial_exception: str | None = None
+    truncated_calls: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.score, RolloutScore):
@@ -520,12 +530,20 @@ class RolloutResult(Message):
             raise TypeError("rewards is a mapping or None")
         if self.error is not None and not isinstance(self.error, str):
             raise TypeError("error is a string or None")
+        if self.trial_exception is not None and not isinstance(self.trial_exception, str):
+            raise TypeError("trial_exception is a string or None")
+        if isinstance(self.truncated_calls, bool) or not isinstance(self.truncated_calls, int):
+            raise TypeError("truncated_calls is an integer")
+        if self.truncated_calls < 0:
+            raise ValueError("truncated_calls is at least 0")
 
     def to_json(self) -> dict[str, JsonValue]:
         return {
             "score": self.score.to_json(),
             "rewards": None if self.rewards is None else dict(self.rewards),
             "error": self.error,
+            "trial_exception": self.trial_exception,
+            "truncated_calls": self.truncated_calls,
         }
 
     @classmethod
@@ -535,7 +553,11 @@ class RolloutResult(Message):
         except ValueError as refused:
             raise MessageError(f"score: {refused}") from refused
         reason = None if value.get("error") is None else read_string(value, "error")
-        return cls(score, read_optional_object(value, "rewards"), reason)
+        trial_exception = None if value.get("trial_exception") is None else read_string(value, "trial_exception")
+        truncated_calls = value.get("truncated_calls", 0)
+        if isinstance(truncated_calls, bool) or not isinstance(truncated_calls, int) or truncated_calls < 0:
+            raise MessageError("truncated_calls: an integer of at least 0")
+        return cls(score, read_optional_object(value, "rewards"), reason, trial_exception, truncated_calls)
 
 
 @dataclass(frozen=True)
@@ -1092,6 +1114,7 @@ class RolloutCalls(CaptureObserver):
         self.pending = pending
         self.next_index = 0
         self.submitted = 0
+        self.truncated = 0
         self.all_answered = 0
         self.all_last_refusal: ModelCallRefusal | None = None
         self.tool_calls_seen = False
@@ -1141,9 +1164,11 @@ class RolloutCalls(CaptureObserver):
             if self.last_failed:
                 self.service_failures += 1
                 self.service_failure_seconds += turn.duration_s
+            call = evaluation_call(turn, self.rollout, self.attempt, index)
+            self.truncated += call.summary.finish_reason in TRUNCATED_REASONS
             self.pending.add()
             try:
-                self.writer.submit(self.keep, evaluation_call(turn, self.rollout, self.attempt, index))
+                self.writer.submit(self.keep, call)
             except RuntimeError:
                 # A call that ends after ``close`` is not kept, and the attempt's count leaves it out.
                 self.pending.done()
@@ -1351,8 +1376,7 @@ class EvaluationRolloutWorker(QueueWorker):
             timer.join()
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
-        score, rewards, error = self.score(rollout_of(item), lease_lost, item.attempt_count)
-        return RolloutResult(score, rewards, error).to_json()
+        return self.score(rollout_of(item), lease_lost, item.attempt_count).to_json()
 
     def served_candidate(self, rollout: EvaluationRollout, lease_lost: threading.Event) -> ServedArtifact | None:
         """Ask inference to serve the candidate of ``rollout``, wait until it is ready, and return the value that
@@ -1392,11 +1416,10 @@ class EvaluationRolloutWorker(QueueWorker):
             self.queue.cancel(SERVING_QUEUE, item_id, "the evaluation rollout stopped waiting for the candidate")
             raise
 
-    def score(
-        self, rollout: EvaluationRollout, lease_lost: threading.Event, attempt: int
-    ) -> tuple[RolloutScore, dict[str, JsonValue] | None, str | None]:
-        """Run ``rollout`` once, when its candidate is ready, and return its score, the rewards of its verifier
-        (``verifier_rewards``), and the reason of a failed score (None for a scored rollout). ``attempt`` is the
+    def score(self, rollout: EvaluationRollout, lease_lost: threading.Event, attempt: int) -> RolloutResult:
+        """Run ``rollout`` once, when its candidate is ready, and return its result: its score, the rewards of its
+        verifier (``verifier_rewards``), the reason of a failed score (None for a scored rollout), the class of the
+        error that ended its trial, and the count of its truncated agent calls. ``attempt`` is the
         1-based attempt of the rollout's work item; the rollout's calls are kept under it (``RolloutCalls``).
 
         A rollout that requires prepared templates runs only when its task's template item finished, and its trial
@@ -1534,8 +1557,10 @@ class EvaluationRolloutWorker(QueueWorker):
                 score = runner.rollout_score(result)
                 if score.is_failed:
                     # The rollout's item finishes with this score, so the item has no error; keep the reason in the result.
-                    return score, None, result.error
-                return score, verifier_rewards(result.rewards), None
+                    return RolloutResult(score, None, result.error, exception_type, calls.truncated)
+                # A trial that ended with an error can still have a score: the verifier scores what an agent left when
+                # it ran out of time. The class of the error stays with the score, so a reader can count such rollouts.
+                return RolloutResult(score, verifier_rewards(result.rewards), None, exception_type, calls.truncated)
 
     def write_agent_calls(self, rollout: EvaluationRollout, attempt: int, count: int) -> None:
         """Write that attempt ``attempt`` of ``rollout`` captured ``count`` agent calls (``AGENT_CALLS_METADATA``),
@@ -1702,6 +1727,7 @@ __all__ = [
     "RETRY_WAIT_METADATA",
     "TASK_TEMPLATE_KIND",
     "TASK_TEMPLATE_KIND_CONTRACT",
+    "TRUNCATED_REASONS",
     "VERIFIER_CALLS_FILE",
     "VERIFIER_JUDGE_DIR",
     "VERIFIER_TRAJECTORY_FILES",
