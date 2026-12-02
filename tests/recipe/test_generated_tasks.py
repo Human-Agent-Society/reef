@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from collections.abc import Callable, Mapping
+import tracemalloc
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,8 @@ from tests.recipe.support import (
     submit_job,
     train_job,
 )
-from tests.support.runtime_stubs import StubFacts, StubTrainingComponent
+from tests.support.conversations import conversation
+from tests.support.runtime_stubs import STUB_ROOT, StubFacts, StubTrainingComponent
 from tests.support.task_service_stubs import StandInGenerator, task_for
 
 from reef.artifact import SnapshotRef
@@ -56,10 +58,16 @@ from reef.recipe.loading import load_recipe
 from reef.samples import NoSamples, NoStage, RecordSet, SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.generator.inputs import TaskGenerationRequest
+from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord
+from reef.storage.scenario.record_items import ItemRecordStore
+from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
+from reef.storage.scenario.store import ScenarioStore
+from reef.train import Trainer
 from reef.train.component import TrainingComponent
+from reef.train.jobs import JobLoop
 from reef.train.pipeline import TrainingPipeline
 
 MODULE = "tests.recipe.test_generated_tasks"
@@ -773,6 +781,226 @@ def test_rounds_need_a_description_the_generator_and_task_storage() -> None:
         built(description="x", generator_url="${endpoints.generator}")
     with pytest.raises(ValueError, match="task storage"):
         built(description="x", generator_url="http://g:8910")
+
+
+# ---------------------------------------------------------------------------- replay from the trainer's records
+
+
+def source_calls(
+    name: str, call_count: int, *, filler: str = "", tags: Mapping[str, str] | None = None
+) -> list[AgentRecord]:
+    """The ``call_count`` calls of the conversation ``name``, each resending the calls before it, as an agent's calls
+    do. Each call carries ``tags``, the tag of a source session by default; ``filler`` makes each message longer."""
+    metadata = {"tags": dict({"source": "session"} if tags is None else tags)}
+    calls = (
+        conversation(f"{name}-{turns}", turns, scenario="tasks", filler=f" {name}{filler}")
+        for turns in range(1, call_count + 1)
+    )
+    return [dataclasses.replace(call, payload={**call.payload, "metadata": metadata}) for call in calls]
+
+
+def source_report(name: str, calls: Sequence[AgentRecord]) -> AgentRecord:
+    """The report of the session ``name`` on the last of its ``calls``, which ends its one trajectory."""
+    return report(f"rep-{name}", calls[-1].agent_record_id, None, 0.5, arm=None)
+
+
+def replaying_trainer(
+    tmp_path: Path,
+    task_generator: ScriptedGenerator,
+    worker: InlineWorker,
+    *,
+    records: RecordStore | None = None,
+    **config: object,
+) -> tuple[Trainer, ScenarioStore]:
+    """A trainer of scenario ``tasks`` that reads the records of the scenario session under ``tmp_path``, or
+    ``records``, as the samples service runs it, with the generated-task stage of ``config``; ``worker`` runs the
+    rounds. A second call with the same ``tmp_path`` is a restart."""
+    scenario_store, samples = scenario_session(tmp_path)
+    sample_settings, batch_settings = stage_settings(
+        {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, **config}
+    )
+
+    def stages(context: PipelineContext) -> TrainingPipeline:
+        generation = GeneratedTaskSamples(
+            context,
+            sample_settings,
+            task_generator=task_generator,
+            generator_client=StandInGenerator(tmp_path / "tasks"),
+            worker=worker,
+        )
+        pipeline = TrainingPipeline(context, samples=generation, sample2job=job_data_stage(batch_settings, context))
+        worker.generation = pipeline.stage
+        return pipeline
+
+    trainer = Trainer.build(
+        "tasks",
+        scenario_store.records if records is None else records,
+        pipeline_factory=stages,
+        job_loop=JobLoop(StubTrainingComponent(), scenario="tasks"),
+        root=STUB_ROOT,
+        task_storage=scenario_store.tasks,
+        samples=samples.for_trainer(""),
+    )
+    return trainer, scenario_store
+
+
+def generated_task_stage(trainer: Trainer) -> GeneratedTaskStage:
+    stage = trainer.pipeline.stage
+    assert isinstance(stage, GeneratedTaskStage)
+    return stage
+
+
+def replayed_records(scenario_store: ScenarioStore, record_ids: Sequence[str]) -> tuple[AgentRecord, ...]:
+    """The records ``record_ids`` as a replay of the scenario's records reads them."""
+    by_id = {record.agent_record_id: record for record in scenario_store.records.replay("tasks")}
+    return tuple(by_id[record_id] for record_id in record_ids)
+
+
+def test_sessions_that_wait_keep_their_call_ids_and_a_restart_resumes_the_same_round(tmp_path: Path) -> None:
+    config: dict[str, Any] = {"generation_attempts": 1, **SOURCES}
+    worker = DeferredWorker()
+    trainer, scenario_store = replaying_trainer(tmp_path, FailingGenerator(), worker, **config)
+    session_calls = {"a": source_calls("a", 3), "b": source_calls("b", 2), "c": source_calls("c", 2)}
+    session_calls["untagged"] = source_calls("untagged", 2, tags={"source": "other"})
+    reports = {name: source_report(name, calls) for name, calls in session_calls.items()}
+    for name in ("a", "b", "untagged"):
+        scenario_store.records.append_many([*session_calls[name], reports[name]])
+    # The report of session c comes later.
+    scenario_store.records.append_many(session_calls["c"])
+    trainer.produce_samples()
+    stage = generated_task_stage(trainer)
+    assert set(stage.inferences) == {call.agent_record_id for calls in session_calls.values() for call in calls}
+    assert not any(call.payload for call in stage.inferences.values()), "the stage keeps no body of a stored call"
+    # The first round reads the calls of its two sessions again, as a replay reads them.
+    (first,) = worker.waiting
+    a_and_b = [*(call.agent_record_id for call in session_calls["a"]), "rep-a"]
+    a_and_b += [*(call.agent_record_id for call in session_calls["b"]), "rep-b"]
+    assert isinstance(first, GenerationJob) and first.source_records == replayed_records(scenario_store, a_and_b)
+
+    # The late report makes its session wait; a retry of a stored report adds no record.
+    scenario_store.records.append(reports["c"])
+    assert not scenario_store.records.append_result(reports["a"]).inserted
+    assert trainer.produce_samples().records_read == 1
+    assert [source.report.agent_record_id for source in stage.waiting_sources] == ["rep-c"]
+
+    # The generation fails, so the next round takes the same sessions and reads their calls again.
+    worker.finish()
+    trainer.produce_samples()
+    (retried,) = worker.waiting
+    assert isinstance(retried, GenerationJob) and retried.source_records == first.source_records
+    assert generation_numbers(worker) == [0, 0]
+    trainer.close()
+
+    # A restart replays the records: the sessions wait again, and the first round resumes generation 0.
+    restarted_worker = DeferredWorker()
+    restarted, _ = replaying_trainer(tmp_path, ScriptedGenerator(), restarted_worker, **config)
+    restarted.produce_samples()
+    restarted_stage = generated_task_stage(restarted)
+    (resumed,) = restarted_worker.waiting
+    assert isinstance(resumed, GenerationJob)
+    assert (resumed.generation, resumed.source_records) == (0, first.source_records)
+    assert [source.report.agent_record_id for source in restarted_stage.waiting_sources] == ["rep-c"]
+    assert not any(call.payload for call in restarted_stage.inferences.values())
+
+    # Generation 0 completes: its reports are releasable, and the next round takes the late session.
+    restarted_worker.finish()
+    restarted.produce_samples()
+    (late,) = restarted_worker.waiting
+    assert isinstance(late, GenerationJob) and late.generation == 1
+    late_ids = [*(call.agent_record_id for call in session_calls["c"]), "rep-c"]
+    assert late.source_records == replayed_records(scenario_store, late_ids)
+    assert {"rep-a", "rep-b"} <= restarted_stage.releasable_record_ids()
+    restarted.close()
+
+
+def test_records_pushed_into_a_trainers_pipeline_keep_their_bodies(tmp_path: Path) -> None:
+    worker = DeferredWorker()
+    trainer, _ = replaying_trainer(tmp_path, ScriptedGenerator(), worker, **SOURCES)
+    calls = source_calls("a", 2)
+    pushed = [*calls, source_report("a", calls)]
+    # No store holds these records, so the trainer's records cannot read them again: the stage keeps their bodies.
+    for record in pushed:
+        trainer.pipeline.push(record)
+    trainer.pipeline.produce()
+    (job,) = worker.waiting
+    assert isinstance(job, GenerationJob) and job.source_records == tuple(pushed)
+    trainer.close()
+
+
+class CountedRecords(ItemRecordStore):
+    """The record items of a scenario, with each record ID that ``read`` was asked for, in order (``reads``)."""
+
+    def __init__(self, data: DataStore, owner: str, scenario: str) -> None:
+        super().__init__(data, owner, scenario, data.scenario_generation(owner, scenario))
+        self.reads: list[str] = []
+
+    def read(self, scenario: str, agent_record_id: str) -> AgentRecord | None:
+        self.reads.append(agent_record_id)
+        return super().read(scenario, agent_record_id)
+
+
+def test_a_replay_reads_no_call_to_tell_a_source_session_or_to_replay_a_complete_one(tmp_path: Path) -> None:
+    worker = DeferredWorker()
+    trainer, scenario_store = replaying_trainer(tmp_path, ScriptedGenerator(), worker, **SOURCES)
+    for name, call_count in (("a", 3), ("b", 2)):
+        calls = source_calls(name, call_count)
+        scenario_store.records.append_many([*calls, source_report(name, calls)])
+    trainer.produce_samples()
+    # Generation 0 takes both sessions and completes.
+    worker.finish()
+    trainer.produce_samples()
+    trainer.close()
+
+    _, samples = scenario_session(tmp_path)
+    counted = CountedRecords(samples.data, samples.owner, "tasks")
+    restarted_worker = DeferredWorker()
+    restarted, _ = replaying_trainer(tmp_path, ScriptedGenerator(), restarted_worker, records=counted, **SOURCES)
+    restarted.produce_samples()
+    # The trainer reads only the reference of each report, to check that it is stored. Telling the source sessions
+    # reads no call, and the first round, of sessions that generation 0 used, reads none and submits nothing.
+    assert counted.reads == ["a-3", "b-2"]
+    assert restarted_worker.submitted == []
+    restarted.close()
+
+
+def decoded_bytes(records: RecordStore, scenario: str) -> int:
+    """The traced bytes of all records of ``scenario``, decoded at once: what a stage that keeps every body holds."""
+    tracemalloc.start()
+    try:
+        everything = records.replay(scenario)
+        size = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    assert everything, "the records stay alive while they are measured"
+    return size
+
+
+@pytest.mark.integration
+def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(tmp_path: Path) -> None:
+    # Twelve pages of calls (``Trainer.read_records`` reads 256 records at a time). Each call resends its session's
+    # calls before it, so a call body is about 20 KB in memory.
+    session_count, call_count = 384, 8
+    scenario_store, _ = scenario_session(tmp_path)
+    for index in range(session_count):
+        calls = source_calls(f"s{index}", call_count, filler="x" * 2000)
+        scenario_store.records.append_many([*calls, source_report(f"s{index}", calls)])
+    all_bodies = decoded_bytes(scenario_store.records, "tasks")
+    worker = DeferredWorker()
+    trainer, _ = replaying_trainer(tmp_path, ScriptedGenerator(), worker, **SOURCES)
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        produced = trainer.produce_samples()
+        retained, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    stage = generated_task_stage(trainer)
+    assert produced.records_read == session_count * (call_count + 1)
+    assert len(worker.waiting) == 1 and len(stage.waiting_sources) == session_count - 2, "the first round runs"
+    # A stage that kept every body would keep all_bodies after the replay, and hold more at its peak.
+    assert retained - before < all_bodies / 8
+    assert peak - before < all_bodies / 2
+    trainer.close()
 
 
 # ------------------------------------------------------------------------------------------------- the recipe
