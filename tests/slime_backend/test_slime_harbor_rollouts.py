@@ -838,10 +838,11 @@ def log_on_own_loops(threads: int, rollouts: int, calls: int) -> tuple[list[obje
             lambda _, context: errors.append(context.get("exception") or context["message"])
         )
         for call in range(calls):
+            await asyncio.sleep(0.001)
             logging_worker.GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
                 success_callback((thread, index, call))
             )
-            await asyncio.sleep(0.001)
+        # The rollout ends as soon as its last model call returns: its callback is still queued.
 
     def run(thread: int) -> None:
         for index in range(rollouts):
@@ -849,12 +850,8 @@ def log_on_own_loops(threads: int, rollouts: int, calls: int) -> tuple[list[obje
             try:
                 loop.run_until_complete(rollout(thread, index))
             finally:
-                # As ``on_own_loop`` does: the tasks that the rollout leaves end with its loop.
-                left = asyncio.all_tasks(loop)
-                for leftover in left:
-                    leftover.cancel()
-                loop.run_until_complete(asyncio.gather(*left, return_exceptions=True))
-                loop.close()
+                # As ``on_own_loop`` does.
+                harbor_rollouts.end_rollout_loop(loop)
 
     workers = [threading.Thread(target=run, args=(thread,)) for thread in range(threads)]
     for worker in workers:
@@ -869,7 +866,8 @@ def test_rollouts_on_their_own_loops_share_litellms_logging_worker(monkeypatch) 
 
     # litellm's one worker of the process moves its queue to the loop of each caller: concurrent loops took it from
     # each other and logged "is bound to a different event loop", "cannot reuse already awaited coroutine" and "Task
-    # was destroyed but it is pending!". With a worker for each thread, each callback runs once and no loop errs.
+    # was destroyed but it is pending!". With a worker for each thread, each callback runs once and no loop errs, also
+    # the callback of a rollout's last call, which is still queued when the rollout ends.
     monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", logging_worker.GLOBAL_LOGGING_WORKER)
     harbor_rollouts.use_thread_logging_workers()
     harbor_rollouts.use_thread_logging_workers()
