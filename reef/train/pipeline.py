@@ -52,6 +52,7 @@ from dataclasses import dataclass, field, replace
 from itertools import batched
 from typing import Any
 
+from reef.core.compat import older_key_used
 from reef.core.job_data import SAMPLE_KINDS, JobOutcome, SampleKind, WrittenSamples
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.records_types import AgentRecord, RequestType
@@ -199,6 +200,8 @@ def pipeline_section(value: object) -> dict[str, Any]:
     section: dict[str, Any] = {}
     for key, stage_value in value.items():
         stage = OLDER_PIPELINE_STAGES.get(key, key)
+        if key in OLDER_PIPELINE_STAGES:
+            older_key_used(f"pipeline.{key}", f"pipeline.{stage}")
         if stage in section:
             older = next(name for name, new in OLDER_PIPELINE_STAGES.items() if new == stage)
             raise PluginConfigError(f"pipeline sets the {stage} stage under {stage} and under {older}; keep {stage}")

@@ -10,6 +10,7 @@ from reef.api.routes.payload import read_object
 from reef.api.wire import contract_with_older_keys
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
+from reef.core.compat import older_key_used
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.records_types import RequestType
 from reef.storage.data.store import check_owner
@@ -198,6 +199,8 @@ def register_scenario_writes(
                     request_handling.dispatcher.set_serving_config, name, payload["serving_config"]
                 )
             )
+        if "record2sample_config" in payload:
+            older_key_used("record2sample_config", "samples_config")
         samples_config = payload.get("samples_config", payload.get("record2sample_config"))
         if "samples_config" in payload or "record2sample_config" in payload:
             result.update(

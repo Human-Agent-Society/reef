@@ -15,6 +15,7 @@ from typing import Any
 
 from reef.api.settings import service_config_arguments, service_owned_keys
 from reef.api.training import training_recipe_config
+from reef.core.compat import older_key_used
 from reef.core.config import ConfigArgument, config_arguments, config_metadata, parse_config_values
 from reef.core.errors import DeployConfigError
 from reef.deploy.config_utils import config_value, interpolate_config, interpolate_config_values
@@ -134,6 +135,7 @@ def translate_layout(config: Mapping[str, Any]) -> dict[str, Any]:
         # ``recipe.objective`` is the older key of the algorithm's options.
         if "algorithm" in recipe_section:
             raise DeployConfigError("recipe.algorithm and recipe.objective both set the algorithm's options; keep one")
+        older_key_used(f"recipe.{OLDER_ALGORITHM_KEY}", "recipe.algorithm")
         recipe_section["algorithm"] = recipe_section.pop(OLDER_ALGORITHM_KEY)
     # A section name, like a field name, can use a hyphen for an underscore.
     extra = {section.replace("-", "_") for section in pending} - known_sections

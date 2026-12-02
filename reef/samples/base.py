@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Self
 
+from reef.core.compat import older_names
 from reef.core.errors import inference_incomplete
 from reef.core.job_data import JobOutcome, Sample, TrajectorySample
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError
@@ -285,10 +286,6 @@ class Samples(ABC, Plugin):
         return
 
 
-#: The older name of ``Samples``.
-Record2Sample = Samples
-
-
 class NoSamples(Samples):
     """Make no sample: the default of a pipeline that trains nothing. No config.
 
@@ -322,3 +319,7 @@ class InferenceRecordSamples(Samples, ABC):
             self.terminal.add(record.agent_record_id)
             return
         self.form(SingleRecordSet(set_id=record.agent_record_id, record=record))
+
+
+#: The older names of this module's renamed classes (``reef.core.compat``).
+__getattr__ = older_names(__name__, globals(), {"Record2Sample": "Samples"})

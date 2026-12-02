@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, TypeVar
 
+from reef.core.compat import older_names
 from reef.core.job_data import JobData, trajectories
 from reef.core.plugins import import_plugin_class
 
@@ -27,7 +28,7 @@ class TrainingSignal:
     component does not keep its ``next_algorithm_state``. ``metrics`` is the algorithm's telemetry, which the job
     reports in its metrics. ``advantages`` has one value for each trajectory, in the order of the job's data, or
     is None for a loss that reads none.
-    Purpose: ``BackendAlgorithm.prepare_job`` of each backend returns it, and the backend's component reads it
+    Purpose: ``WeightAlgorithm.prepare_job`` of each backend returns it, and the backend's component reads it
     before it trains the job. The Slime and the Tinker backend use this one type.
     """
 
@@ -103,11 +104,6 @@ class WeightAlgorithm:
         return TrainingSignal("train", {"steps": steps}, {"steps": steps, "samples": len(trajectories(data))})
 
 
-#: The older names of ``WeightAlgorithm``.
-Algorithm = WeightAlgorithm
-BackendAlgorithm = WeightAlgorithm
-
-
 def next_steps(state: Mapping[str, Any]) -> int:
     """The step counter of an algorithm's ``state`` plus one. ``ValueError``: it is not a non-negative int."""
     steps = state.get("steps", 0)
@@ -174,7 +170,7 @@ def resolution_choices(recipe_names: Mapping[str, str], builtin_names: Mapping[s
 
 
 #: What a recipe's ``algorithm`` attribute holds: no algorithm, a built-in name or a reference, or its classes.
-AlgorithmDeclaration = None | str | type[BackendAlgorithm] | tuple[type[BackendAlgorithm], ...]
+AlgorithmDeclaration = None | str | type[WeightAlgorithm] | tuple[type[WeightAlgorithm], ...]
 
 
 def class_reference(declared: type) -> str:
@@ -198,9 +194,9 @@ def declared_algorithms(algorithm: AlgorithmDeclaration) -> tuple[str | None, di
         if not algorithm.strip():
             raise TypeError("a recipe's algorithm is a non-empty name, or its algorithm classes")
         return algorithm, {}
-    by_backend: dict[str, type[BackendAlgorithm]] = {}
+    by_backend: dict[str, type[WeightAlgorithm]] = {}
     for declared in algorithm if isinstance(algorithm, tuple) else (algorithm,):
-        if not (isinstance(declared, type) and issubclass(declared, BackendAlgorithm)):
+        if not (isinstance(declared, type) and issubclass(declared, WeightAlgorithm)):
             raise TypeError(f"a recipe's algorithm is a name or algorithm classes, not {declared!r}")
         if not declared.backend or not declared.loss_family:
             raise TypeError(f"{declared.__name__} declares no name: an algorithm class sets name")
@@ -253,3 +249,7 @@ def resolve_algorithm(
     if reference != objective and name != objective:
         raise ValueError(f"the recipe provides objective {objective!r} as a class whose name is {name!r}")
     return algorithm
+
+
+#: The older names of this module's renamed classes (``reef.core.compat``).
+__getattr__ = older_names(__name__, globals(), {"Algorithm": "WeightAlgorithm", "BackendAlgorithm": "WeightAlgorithm"})

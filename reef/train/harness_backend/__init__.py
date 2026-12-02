@@ -33,17 +33,10 @@ The tree itself is ``reef.harness.tree``; the evaluation, the history and the
 publication policies are ``reef.evaluation.harness``.
 """
 
+from reef.core.compat import older_names
 from reef.harness.gateway import ModelCalls
 from reef.train.harness_backend.agent.method import AgentMethod
-from reef.train.harness_backend.contract import (
-    AgentExecution,
-    AgentOutcome,
-    HarnessAlgorithm,
-    HarnessJob,
-    Method,
-    MethodJob,
-    Services,
-)
+from reef.train.harness_backend.contract import AgentExecution, AgentOutcome, HarnessAlgorithm, HarnessJob, Services
 from reef.train.harness_backend.workspace import Trace, Workspace
 
 __all__ = [
@@ -52,10 +45,11 @@ __all__ = [
     "AgentOutcome",
     "HarnessAlgorithm",
     "HarnessJob",
-    "Method",
-    "MethodJob",
     "ModelCalls",
     "Services",
     "Trace",
     "Workspace",
 ]
+
+#: The older names of the classes that this package exports (``reef.core.compat``).
+__getattr__ = older_names(__name__, globals(), {"Method": "HarnessAlgorithm", "MethodJob": "HarnessJob"})

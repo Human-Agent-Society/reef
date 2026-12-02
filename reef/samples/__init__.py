@@ -65,7 +65,8 @@ The modules in this directory depend only on ``reef.core``, ``reef.execution.job
 and ``reef.samples.context``. Thus the trainer can use them without the generator.
 """
 
-from reef.samples.base import InferenceRecordSamples, NoSamples, Record2Sample, SampleResult, Samples, SampleStatus
+from reef.core.compat import older_names
+from reef.samples.base import InferenceRecordSamples, NoSamples, SampleResult, Samples, SampleStatus
 from reef.samples.judging import JudgedSamples, JudgedSet, RecordJudging
 from reef.samples.reports import (
     GroupDecision,
@@ -85,7 +86,6 @@ __all__ = [
     "JudgedSamples",
     "JudgedSet",
     "NoSamples",
-    "Record2Sample",
     "RecordJudging",
     "RecordSet",
     "RecordSetUnit",
@@ -104,3 +104,6 @@ __all__ = [
     "TrajectorySet",
     "TrajectorySettings",
 ]
+
+#: The older names of the classes that this package exports (``reef.core.compat``).
+__getattr__ = older_names(__name__, globals(), {"Record2Sample": "Samples"})

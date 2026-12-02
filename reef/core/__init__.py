@@ -29,18 +29,21 @@ so storage locators can be shared without pulling in backend implementations, an
 ``tests/contributing/test_dependency_boundaries.py``.
 """
 
+from reef.core.compat import older_names
 from reef.core.errors import ReefError, ScenarioNotFoundError
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import Report, ReportBase, ReportValidationError
+from reef.core.reports import Report, ReportValidationError
 from reef.core.snapshot import SnapshotRef
 
 __all__ = [
     "AgentRecord",
     "ReefError",
     "Report",
-    "ReportBase",
     "ReportValidationError",
     "RequestType",
     "ScenarioNotFoundError",
     "SnapshotRef",
 ]
+
+#: The older names of the classes that this package exports (``reef.core.compat``).
+__getattr__ = older_names(__name__, globals(), {"ReportBase": "Report"})

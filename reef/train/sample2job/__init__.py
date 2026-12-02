@@ -30,7 +30,8 @@ on ``reef.core``, ``reef.observability``, ``reef.samples.context``,
 packages, whose classes ``Jobs.from_config`` receives.
 """
 
-from reef.train.sample2job.base import Jobs, JobsSettings, NoJobData, Sample2Job, Sample2JobSettings
+from reef.core.compat import older_names
+from reef.train.sample2job.base import Jobs, JobsSettings, NoJobData
 from reef.train.sample2job.distill import DistillJobData
 
 __all__ = [
@@ -38,6 +39,7 @@ __all__ = [
     "Jobs",
     "JobsSettings",
     "NoJobData",
-    "Sample2Job",
-    "Sample2JobSettings",
 ]
+
+#: The older names of the classes that this package exports (``reef.core.compat``).
+__getattr__ = older_names(__name__, globals(), {"Sample2Job": "Jobs", "Sample2JobSettings": "JobsSettings"})

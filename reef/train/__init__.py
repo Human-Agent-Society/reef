@@ -38,10 +38,11 @@ for service-facing contracts, with runnable examples owned by their method
 packages.
 """
 
+from reef.core.compat import older_names
 from reef.samples.context import PipelineContext
 from reef.train.backend import PreparedHarnessJob
 from reef.train.pipeline import TrainingPipeline
-from reef.train.sample2job import Jobs, Sample2Job
+from reef.train.sample2job import Jobs
 from reef.train.trainer import ComponentTrainer, Trainer
 from reef.train.types import JobData, Sample, TaskSample, TrainingCommit, TrajectorySample
 
@@ -52,10 +53,12 @@ __all__ = [
     "PipelineContext",
     "PreparedHarnessJob",
     "Sample",
-    "Sample2Job",
     "TaskSample",
     "Trainer",
     "TrainingCommit",
     "TrainingPipeline",
     "TrajectorySample",
 ]
+
+#: The older names of the classes that this package exports (``reef.core.compat``).
+__getattr__ = older_names(__name__, globals(), {"Sample2Job": "Jobs"})

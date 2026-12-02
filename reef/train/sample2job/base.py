@@ -18,6 +18,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar, Self
 
+from reef.core.compat import older_names
 from reef.core.config import config_option
 from reef.core.job_data import JobData, Sample
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError, PluginSettings
@@ -65,10 +66,6 @@ class JobsSettings(PluginSettings):
     def __post_init__(self) -> None:
         require_optional_positive(self.buffer_size, "buffer_size")
         require_optional_positive(self.job_samples, "job_samples")
-
-
-#: The older name of ``JobsSettings``.
-Sample2JobSettings = JobsSettings
 
 
 class Jobs(ABC, Plugin):
@@ -236,10 +233,6 @@ class Jobs(ABC, Plugin):
         return
 
 
-#: The older name of ``Jobs``.
-Sample2Job = Jobs
-
-
 class NoJobData(Jobs):
     """Make no job data: the no-update default. A pipeline with it never becomes ready."""
 
@@ -263,3 +256,7 @@ class NoJobData(Jobs):
 
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
         raise RuntimeError(f"scenario {self.scenario!r} trains no weights and never produces job data")
+
+
+#: The older names of this module's renamed classes (``reef.core.compat``).
+__getattr__ = older_names(__name__, globals(), {"Sample2Job": "Jobs", "Sample2JobSettings": "JobsSettings"})

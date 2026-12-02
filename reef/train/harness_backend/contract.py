@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+from reef.core.compat import older_names
 from reef.core.plugins import ConfiguredPlugin
 from reef.evaluation.harness import RunRecord
 from reef.execution.sandbox.process import ProgramExecutor
@@ -223,8 +224,7 @@ class HarnessAlgorithm(ConfiguredPlugin, ABC):
         """
 
 
-#: The older names of ``HarnessAlgorithm`` and ``HarnessJob``.
-Method = HarnessAlgorithm
-MethodJob = HarnessJob
+__all__ = ["AgentExecution", "AgentOutcome", "HarnessAlgorithm", "HarnessJob", "Services"]
 
-__all__ = ["AgentExecution", "AgentOutcome", "HarnessAlgorithm", "HarnessJob", "Method", "MethodJob", "Services"]
+#: The older names of this module's renamed classes (``reef.core.compat``).
+__getattr__ = older_names(__name__, globals(), {"Method": "HarnessAlgorithm", "MethodJob": "HarnessJob"})

@@ -21,6 +21,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 
+from reef.core.compat import older_names
 from reef.core.job_data import TrajectorySample
 from reef.train.objectives import WeightAlgorithm
 from reef.train.tinker_backend.config import ScoreCentering
@@ -180,7 +181,6 @@ class TinkerAlgorithm(WeightAlgorithm, ABC):
 
 
 #: The older name of ``TinkerAlgorithm``, for a recipe that still imports it.
-TinkerLoss = TinkerAlgorithm
 
 
 class ImportanceSamplingLoss(TinkerAlgorithm):
@@ -309,3 +309,7 @@ class TinkerCustomLoss(TinkerAlgorithm):
         ``data`` holds the step's SDK ``Datum`` values, one per row with the row's ``inputs``. ``logprobs`` holds
         the token log probabilities of each.
         """
+
+
+#: The older names of this module's renamed classes (``reef.core.compat``).
+__getattr__ = older_names(__name__, globals(), {"TinkerLoss": "TinkerAlgorithm"})

@@ -31,6 +31,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from reef.core.compat import older_names
 from reef.core.errors import ReefError
 
 __all__ = [
@@ -226,10 +227,6 @@ class Report:
         return tuple(specs)
 
 
-#: The older name of ``Report``.
-ReportBase = Report
-
-
 @dataclass(frozen=True)
 class _WireSpec:
     name: str
@@ -316,3 +313,7 @@ def _checked(value: Any, annotation: type, nullable: bool, path: str) -> Any:
             raise ReportValidationError(f"{path} must map strings to strings")
         return dict(value)
     raise AssertionError(f"unhandled normalized report annotation: {annotation!r}")
+
+
+#: The older names of this module's renamed classes (``reef.core.compat``).
+__getattr__ = older_names(__name__, globals(), {"ReportBase": "Report"})

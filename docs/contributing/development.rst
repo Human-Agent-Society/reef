@@ -81,3 +81,22 @@ Use Node.js 22. Run these commands from the repository root.
 
 The checks validate links and documented contracts. Inspect changed pages
 with ``npm run dev`` after editing their structure or layout.
+
+Compatibility
+-------------
+
+**What is public.** The names that ``reef.recipe`` exports; the members of the base classes that
+`Write a recipe <../developer-guide/write-a-recipe.rst>`__ and
+`Write an algorithm <../developer-guide/write-an-algorithm.rst>`__ define; the keys of a deployment file in the
+`configuration reference <../reference/configuration.rst>`__; the job parameter ``objective``; and the routes and
+fields of the `HTTP API reference <../reference/http-api.rst>`__. Every other name may change in any release.
+
+**How a public name changes.** A patch release changes none. Before 1.0, a minor release may rename or remove one,
+with a deprecation: the older name keeps working for two minor releases, and it warns when it is used. An older
+Python name raises a ``DeprecationWarning`` (``reef.core.compat.older_names``); an older deployment key or HTTP
+field logs a warning once (``older_key_used``). `CHANGELOG.md <../../CHANGELOG.md>`__ lists each change with what
+replaces it. A name that never shipped in a release may change without a deprecation.
+
+**The check.** ``tests/contributing/test_public_surface.py`` compares the exports of ``reef.recipe`` and the members
+of the base classes with ``tests/contributing/public_surface.json``. A change to the contract regenerates the
+snapshot and adds a line to ``CHANGELOG.md``.

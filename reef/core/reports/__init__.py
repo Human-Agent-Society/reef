@@ -12,18 +12,21 @@ sees); method-specific contracts live with their method packages.
 declare several.
 """
 
+from reef.core.compat import older_names
 from reef.core.reports.any_component import AnyComponentReport, shared_report_type
-from reef.core.reports.base import Report, ReportBase, ReportValidationError, validate_report_payload
+from reef.core.reports.base import Report, ReportValidationError, validate_report_payload
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.reports.teacher_context import TeacherContextReport
 
 __all__ = [
     "AnyComponentReport",
     "Report",
-    "ReportBase",
     "ReportValidationError",
     "ScoredRolloutReport",
     "TeacherContextReport",
     "shared_report_type",
     "validate_report_payload",
 ]
+
+#: The older names of the classes that this package exports (``reef.core.compat``).
+__getattr__ = older_names(__name__, globals(), {"ReportBase": "Report"})
