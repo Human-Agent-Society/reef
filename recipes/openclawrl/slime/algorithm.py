@@ -11,17 +11,16 @@ on the GPU workers, in the four functions of ``worker.py`` that the class names.
 
 from __future__ import annotations
 
-import argparse
 import math
 from argparse import Namespace
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from numbers import Real
 from typing import Any
 
 from reef.core.job_data import JobData, TrajectorySample, trajectories
 from reef.core.trajectories import source_record_id, trajectory_reward
-from reef.train.slime_backend.algorithm import SlimeAlgorithm
+from reef.train.slime_backend.algorithm import OLDER_FLAGS, SlimeAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
@@ -41,18 +40,21 @@ class OpenclawrlSettings:
     (``selection.py``). ``subset_mode`` is one of ``SUBSET_MODES``: the ids that the distillation term compares.
     ``topk`` is a positive int: K of the student's top-K ids at each token (``S^q``), which the worker computes
     from the weights that the step starts from. The constructor refuses other values.
-    Purpose: ``OpenclawrlAlgorithm.parse_specific_options`` makes it from the training service's arguments, and
-    ``apply_driver_options`` writes each value onto ``args`` as ``args.openclawrl_*``, where the worker hooks read
+    Purpose: ``OpenclawrlAlgorithm.settings_type``: the base class parses the flags into it, and writes each value
+    onto ``args`` as ``args.openclawrl_*``, where the worker hooks read
     it. Upstream ships these through ray's runtime-env; carrying them on the driver's argv and stamping them onto
     ``args`` means a Megatron actor can never silently run a different value than the one configured. The defaults
     match the paper launcher.
     """
 
-    w_rl: float = 1.0
-    w_opd: float = 1.0
-    adv_diff_clip: float = 1.0
-    hint_selection: str = "sequence_optimal"
-    subset_mode: str = "student"
+    # The flags of the first five options were spelled --openclaw-topk-* before.
+    w_rl: float = field(default=1.0, metadata={OLDER_FLAGS: ("--openclaw-topk-w-rl",)})
+    w_opd: float = field(default=1.0, metadata={OLDER_FLAGS: ("--openclaw-topk-w-opd",)})
+    adv_diff_clip: float = field(default=1.0, metadata={OLDER_FLAGS: ("--openclaw-topk-adv-diff-clip",)})
+    hint_selection: str = field(
+        default="sequence_optimal", metadata={OLDER_FLAGS: ("--openclaw-topk-hint-selection",)}
+    )
+    subset_mode: str = field(default="student", metadata={OLDER_FLAGS: ("--openclaw-topk-subset-mode",)})
     topk: int = 4
 
     def __post_init__(self) -> None:
@@ -80,6 +82,8 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
 
     name = "openclawrl"
     loss_type = "custom_loss"
+    # The options of the ``--openclawrl-*`` flags, which the workers read as ``args.openclawrl_<name>``.
+    settings_type = OpenclawrlSettings
     advantages = "required"
     # The OPD branch takes its old-policy log-probs from the same actor forward
     # that produces the current ones, so a second pass would train against the
@@ -142,58 +146,6 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
         )
 
     # --- the options of the loss, and the backend's arguments ---
-
-    def parse_specific_options(self, arguments: Sequence[str]) -> tuple[OpenclawrlSettings, list[str]]:
-        # Canonical flags carry the package-name prefix (--openclawrl-*); the
-        # historical --openclaw-topk-* spellings remain as deprecated aliases.
-        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, argument_default=argparse.SUPPRESS)
-        parser.add_argument("--openclawrl-w-rl", "--openclaw-topk-w-rl", dest="w_rl", type=float)
-        parser.add_argument("--openclawrl-w-opd", "--openclaw-topk-w-opd", dest="w_opd", type=float)
-        parser.add_argument(
-            "--openclawrl-adv-diff-clip",
-            "--openclaw-topk-adv-diff-clip",
-            dest="adv_diff_clip",
-            type=float,
-        )
-        parser.add_argument(
-            "--openclawrl-hint-selection",
-            "--openclaw-topk-hint-selection",
-            dest="hint_selection",
-            choices=list(HINT_SELECTIONS),
-        )
-        parser.add_argument(
-            "--openclawrl-subset-mode",
-            "--openclaw-topk-subset-mode",
-            dest="subset_mode",
-            choices=list(SUBSET_MODES),
-        )
-        parser.add_argument("--openclawrl-topk", dest="topk", type=int)
-        options, remaining = parser.parse_known_args(list(arguments))
-        return OpenclawrlSettings(**vars(options)), remaining
-
-    def apply_driver_options(self, args: Namespace, options: object | None) -> None:
-        super().apply_driver_options(args, options)
-        settings = options if isinstance(options, OpenclawrlSettings) else OpenclawrlSettings()
-        args.openclawrl_w_rl = settings.w_rl
-        args.openclawrl_w_opd = settings.w_opd
-        args.openclawrl_adv_diff_clip = settings.adv_diff_clip
-        args.openclawrl_hint_selection = settings.hint_selection
-        args.openclawrl_subset_mode = settings.subset_mode
-        args.openclawrl_topk = settings.topk
-
-    def bind(
-        self,
-        config: object | None = None,
-        *,
-        critic_steps_per_actor: int | None = None,
-        critic_only_steps: int = 0,
-    ) -> OpenclawrlAlgorithm:
-        # The component forwards whatever parse_specific_options returned; the
-        # knobs themselves travel on args, so the bound instance stays
-        # stateless (same pattern as sao).
-        if config is not None and not isinstance(config, OpenclawrlSettings):
-            raise TypeError("openclawrl algorithm config must be OpenclawrlSettings")
-        return self
 
     def validate_specific_args(self, args: Namespace, source: str) -> None:
         # The OPD branch gathers ell_old on S^q from the actor forward that

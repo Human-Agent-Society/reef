@@ -110,22 +110,6 @@ class SkipObjective(SftAlgorithm):
 SKIP_OBJECTIVE = "tests.slime_backend.test_slime_component:SkipObjective"
 
 
-def options_family_loss(args, batch, logits, sum_of_sample_mean):
-    """The loss of ``OptionsFamily``; no test calls it on a worker."""
-
-
-class OptionsFamily(SlimeAlgorithm):
-    """A family whose flags only a startup family could have parsed."""
-
-    loss_family = "test-needs-options"
-    loss_type = "custom_loss"
-    loss = f"{__name__}:options_family_loss"
-    requires_driver_options = True
-
-    def validate_specific_args(self, args, source):
-        pass
-
-
 class CriticWarmupFamily(SlimeAlgorithm):
     """A supervised family trained as a critic-only warmup step: the actor never steps."""
 
@@ -149,12 +133,11 @@ class CriticWarmupObjective(CriticWarmupFamily):
         return TrainingSignal("train", {"steps": next_steps(state)}, {})
 
 
-#: The suite's families and this module's two test families, as one recipe declaration.
+#: The suite's families and this module's test family, as one recipe declaration.
 OBJECTIVES = RecipeObjectives(
     SLIME_OBJECTIVES.objectives,
     {
         **SLIME_OBJECTIVES.loss_families,
-        "test-needs-options": "tests.slime_backend.test_slime_component:OptionsFamily",
         "test-critic-warmup": "tests.slime_backend.test_slime_component:CriticWarmupFamily",
     },
 )
@@ -895,8 +878,6 @@ def test_a_jobs_objective_resolves_through_the_recipe_and_accepts_the_jobs_sched
 @pytest.mark.unit
 def test_a_family_the_workers_cannot_train_is_refused(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
-    with pytest.raises(RuntimeError, match="requires driver options"):
-        stack.component.algorithm_for_loss_family("test-needs-options")
     # A family that configures the critic started with the workers or not at all.
     with pytest.raises(RuntimeError, match="configures the critic"):
         stack.component.algorithm_for_loss_family("sao")

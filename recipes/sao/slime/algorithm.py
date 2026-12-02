@@ -31,7 +31,6 @@ This module imports no torch. The advantages and the policy loss run on the GPU 
 
 from __future__ import annotations
 
-import argparse
 import logging
 import time
 from argparse import Namespace
@@ -64,16 +63,19 @@ class SaoSettings:
     Values: ``length_adaptive_lambda`` and ``freeze_critic_attention`` are bools; ``lambda_alpha`` and
     ``critic_lambda`` are floats. ``SaoAlgorithm.validate_specific_args`` checks their ranges on Slime's
     arguments: ``lambda_alpha`` above 0 with ``length_adaptive_lambda``, and ``critic_lambda`` in [0, 1].
-    Purpose: ``SaoAlgorithm.parse_specific_options`` makes it, and ``apply_driver_options`` writes each value to
+    Purpose: ``SaoAlgorithm.settings_type``: the base class parses the flags into it, and writes each value to
     Slime's arguments as ``sao_<name>``, where the GPU workers read it.
     """
 
-    # The actor's GAE lambda grows with the length l of a response: 1 - 1/(alpha * l), in place of ``--lambd``.
+    #: The actor's GAE lambda grows with the length l of a response: 1 - 1/(alpha * l), in place of ``--lambd``
+    #: (arXiv:2607.07508, Section 4).
     length_adaptive_lambda: bool = False
+    #: alpha of the length-adaptive lambda.
     lambda_alpha: float = DEFAULT_LAMBDA_ALPHA
-    # The critic's GAE lambda. With 1, the critic's targets are Monte-Carlo returns.
+    #: The critic's GAE lambda; the critic never uses the length-adaptive lambda. With 1, its targets are
+    #: Monte-Carlo returns.
     critic_lambda: float = DEFAULT_CRITIC_LAMBDA
-    # Freeze the self-attention of a dense critic too. An MoE critic's attention is always frozen.
+    #: Freeze the self-attention of a dense critic too. An MoE critic's attention is always frozen.
     freeze_critic_attention: bool = False
 
 
@@ -137,9 +139,10 @@ class SaoAlgorithm(SlimeAlgorithm):
     """
 
     name = "sao"
-    # SAO keeps Slime's policy loss and replaces only its per-token term, with ``sao_loss``.
+    # SAO keeps Slime's policy loss and replaces only its per-token term, with ``sao_loss`` (``token_loss``).
     loss_type = "policy_loss"
-    uses_pg_loss_primitive = True
+    # The options of the ``--sao-*`` flags, which the workers read as ``args.sao_<name>``.
+    settings_type = SaoSettings
     # The SAO ratio is masked on both sides, so passes after the first stay bounded.
     supports_multiple_epochs = True
     # GPU workers, in Slime's advantage pass: each token's advantage from the critic's values.
@@ -204,8 +207,7 @@ class SaoAlgorithm(SlimeAlgorithm):
     ) -> SaoAlgorithm:
         """A new instance with the run's schedule, from Slime's ``--critic-steps-per-actor`` (the paper's K = 2
         when the flag is not set) and ``--num-critic-only-steps``."""
-        if config is not None and not isinstance(config, SaoSettings):
-            raise TypeError("sao algorithm config must be SaoSettings")
+        self.check_settings(config)
         bound = SaoAlgorithm()
         if critic_steps_per_actor is None:
             critic_steps_per_actor = DEFAULT_CRITIC_STEPS_PER_ACTOR
@@ -302,50 +304,6 @@ class SaoAlgorithm(SlimeAlgorithm):
         critic_args.lambd = float(critic_lambda)
 
     # --- the options: the ``--sao-*`` flags, and the checks of Slime's own arguments ---
-
-    def parse_specific_options(self, arguments: Sequence[str]) -> tuple[SaoSettings, list[str]]:
-        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, argument_default=argparse.SUPPRESS)
-        parser.add_argument(
-            "--sao-length-adaptive-lambda",
-            dest="length_adaptive_lambda",
-            action="store_true",
-            help=(
-                "Use SAO's length-adaptive GAE lambda lambda=1-1/(alpha*l) per sample instead of "
-                "the fixed --lambd (arXiv:2607.07508, Section 4). alpha is --sao-lambda-alpha."
-            ),
-        )
-        parser.add_argument(
-            "--sao-lambda-alpha",
-            dest="lambda_alpha",
-            type=float,
-            help=f"alpha in SAO's length-adaptive lambda=1-1/(alpha*l). Paper default {DEFAULT_LAMBDA_ALPHA}.",
-        )
-        parser.add_argument(
-            "--sao-critic-lambda",
-            dest="critic_lambda",
-            type=float,
-            help=(
-                "GAE lambda for the critic role's value targets. The critic never uses the "
-                "length-adaptive lambda; its returns regress toward lambda=1 Monte-Carlo returns "
-                f"(arXiv:2607.07508). Default {DEFAULT_CRITIC_LAMBDA}."
-            ),
-        )
-        parser.add_argument(
-            "--sao-freeze-critic-attention",
-            dest="freeze_critic_attention",
-            action="store_true",
-            help="Freeze critic self-attention, including dense models. MoE critics already freeze it by default.",
-        )
-        options, remaining = parser.parse_known_args(list(arguments))
-        return SaoSettings(**vars(options)), remaining
-
-    def apply_driver_options(self, args: Namespace, options: object | None) -> None:
-        super().apply_driver_options(args, options)
-        settings = options if isinstance(options, SaoSettings) else SaoSettings()
-        args.sao_length_adaptive_lambda = settings.length_adaptive_lambda
-        args.sao_lambda_alpha = settings.lambda_alpha
-        args.sao_critic_lambda = settings.critic_lambda
-        args.sao_freeze_critic_attention = settings.freeze_critic_attention
 
     def configure_backend_args(self, args: Namespace) -> None:
         # SAO deliberately keeps Slime's pre-train advantage pass: the critic
