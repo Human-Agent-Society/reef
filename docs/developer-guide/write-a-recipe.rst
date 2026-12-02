@@ -192,8 +192,10 @@ trajectory, in which each reply of the model is a step that trains.
 deployment sets it as ``recipe.samples.min-score``.
 
 **Classes that Reef has.** ``ReportSamples`` itself makes one trajectory sample of each report. A recipe that names
-no ``samples`` makes no sample of a report. The base class of every samples class is ``Samples``; a class that
-makes samples without reports subclasses it (`Less common parts <#less-common-parts-of-a-recipe>`__).
+no ``samples`` makes no sample of a report. A class that makes samples without reports subclasses another base of
+Reef (`Less common parts <#less-common-parts-of-a-recipe>`__). Each base names its stage, the part that Reef runs
+around the class: which records form a set, which sets are ready, and which records are released. A recipe writes
+only the samples class, not a stage.
 
 The data of a job
 ~~~~~~~~~~~~~~~~~
@@ -637,7 +639,8 @@ Less common parts of a recipe
   model judge: subclass ``JudgedSamples`` (`judging.py <../../reef/samples/judging.py>`__). Samples without a
   report, such as one sample for each run that ends: subclass ``InferenceSamples``
   (`traces.py <../../reef/samples/traces.py>`__), as
-  `ReasoningBank <../user-guide/evolve-your-harness-memory.rst>`__ does.
+  `ReasoningBank <../user-guide/evolve-your-harness-memory.rst>`__ does, or ``TrajectorySamples``
+  (`trajectories.py <../../reef/samples/trajectories.py>`__) for one sample of each trajectory.
 - **Components.** A recipe whose versions hold more than weights or a harness tree overrides
   ``Recipe.build_components(scenario)``. It returns a ``ComponentSpec`` for each named part of a version
   (`components.py <../../reef/artifact/components.py>`__).

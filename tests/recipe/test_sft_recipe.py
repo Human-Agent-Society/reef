@@ -142,7 +142,7 @@ def _samples(**config: Any) -> SFTSamples:
 
 def _pipeline(**config: Any) -> TrainingPipeline:
     context = PipelineContext("science", TeacherContextReport)
-    return TrainingPipeline(context, record2sample=_samples(**config), sample2job=DistillJobData(context, 1, None))
+    return TrainingPipeline(context, samples=_samples(**config), sample2job=DistillJobData(context, 1, None))
 
 
 def _pipeline_with_report() -> TrainingPipeline:
@@ -346,9 +346,9 @@ def test_sft_recipe_resolves_by_dotted_reference_and_builds_its_stages() -> None
     assert resolve_objective("sft", NO_RECIPE_OBJECTIVES).loss_family == "sft"
     assert SftAlgorithm.rollout_unit == "sample"
     pipeline = recipe.stages().build(PipelineContext("science", TeacherContextReport))
-    assert isinstance(pipeline.record2sample, SFTSamples)
-    assert pipeline.record2sample.settings == SFTSettings(target="response", max_tokens=8)
-    assert (pipeline.record2sample.target, pipeline.record2sample.max_tokens) == ("response", 8)
+    assert isinstance(pipeline.samples, SFTSamples)
+    assert pipeline.samples.settings == SFTSettings(target="response", max_tokens=8)
+    assert (pipeline.samples.target, pipeline.samples.max_tokens) == ("response", 8)
     assert isinstance(pipeline.sample2job, DistillJobData)
     assert pipeline.sample2job.buffer_size == 256
 
@@ -361,7 +361,7 @@ def test_sft_recipe_builds_without_stage_config_and_rejects_removed_keys_and_obj
         return recipe
 
     context = PipelineContext("science", TeacherContextReport)
-    assert sft_recipe({}).stages().build(context).record2sample.target == "demonstration"
+    assert sft_recipe({}).stages().build(context).samples.target == "demonstration"
     removed = {"pipeline": {"record2sample": {"config": {"tokenizer_path": "/models/served"}}}}
     with pytest.raises(PluginConfigError, match="unknown config fields: tokenizer_path"):
         sft_recipe(removed).stages().build(context)
@@ -534,7 +534,7 @@ def test_the_sft_recipe_takes_uploaded_trajectories_as_rendered_samples(tokenize
     context = PipelineContext("science", TeacherContextReport)
     pipeline = TrainingPipeline(
         context,
-        record2sample=_samples(),
+        samples=_samples(),
         sample2job=SFTJobData(context, None, 1),
     )
     samples = pipeline.store.store

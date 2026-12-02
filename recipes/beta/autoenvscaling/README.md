@@ -84,7 +84,7 @@ their slots to Claude Code's variants, 6 to 20 minutes each.
 
 **Train from saved tasks.** Run the generations with no trainer, as
 [`test_autoenvscaling_generator.py`](../../../tests/recipes/autoenvscaling/test_autoenvscaling_generator.py) does:
-`GeneratedTaskSamples.run(GenerationJob(...))` for each generation, on the scenario's storage, with the generator
+`run(GenerationJob(...))` of the stage of `GeneratedTaskSamples` for each generation, on the scenario's storage, with the generator
 service of a deployment that trains nothing. Then start the example with `--recipe.samples.rounds <n>`;
 it trains the saved tasks and generates no more.
 

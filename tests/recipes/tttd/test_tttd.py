@@ -98,7 +98,7 @@ def _processor(experiment_logger=None, job_samples=None) -> TrainingPipeline:
     record2sample = TTTDSamples(context, TTTDSettings(groups_per_step=2, rollouts_per_group=3))
     return TrainingPipeline(
         context,
-        record2sample=record2sample,
+        samples=record2sample,
         sample2job=TTTDJobData(context, record2sample, None, job_samples),
     )
 
@@ -116,7 +116,7 @@ def test_tttd_recipe_names_one_class_for_each_service() -> None:
 
     # control: the report type. samples and control: the two stages.
     assert _recipe({"data": {}}).report_type is TTTDGroupedRolloutReport
-    assert TTTDRecipe.pipeline_spec() == PipelineSpec(record2sample=TTTDSamples, sample2job=TTTDJobData)
+    assert TTTDRecipe.pipeline_spec() == PipelineSpec(samples=TTTDSamples, sample2job=TTTDJobData)
     # training: each job names the algorithm as its objective, and each backend imports its class by reference.
     assert TTTDRecipe.default_parameters() == {"trajectory": {"objective": "tttd"}, "task": {"objective": "tttd"}}
     slime, tinker = "recipes.tttd.slime.algorithm:TttdAlgorithm", "recipes.tttd.tinker:TttdTinkerAlgorithm"
@@ -146,17 +146,17 @@ def test_tttd_pipeline_section_sets_the_grid_once_for_every_stage() -> None:
 
     pipeline = recipe.stages().build(PipelineContext("discovery", report_type=recipe.report_type))
 
-    assert isinstance(pipeline.record2sample, TTTDSamples)
+    assert isinstance(pipeline.samples, TTTDSamples)
     assert isinstance(pipeline.sample2job, TTTDJobData)
-    grouping = pipeline.record2sample.grouping
+    grouping = pipeline.samples.grouping
     assert isinstance(grouping, TTTDGrouping)
     assert (grouping.groups_per_step, grouping.rollouts_per_group) == (2, 3)
     assert (pipeline.sample2job.groups_per_step, pipeline.sample2job.rollouts_per_group) == (2, 3)
-    assert pipeline.record2sample.exclusive_sources, "each report owns its inference record"
-    assert pipeline.record2sample.settings.accept_multi_turn_policy_samples
+    assert pipeline.samples.exclusive_sources, "each report owns its inference record"
+    assert pipeline.samples.settings.accept_multi_turn_policy_samples
     assert pipeline.sample2job.max_job_samples == 6
     # Each stage keeps its parsed settings.
-    assert pipeline.record2sample.settings == TTTDSettings(
+    assert pipeline.samples.settings == TTTDSettings(
         groups_per_step=2, rollouts_per_group=3, accept_multi_turn_policy_samples=True
     )
     assert pipeline.sample2job.settings == JobsSettings()
@@ -349,7 +349,7 @@ def test_tttd_rejects_and_releases_a_step_spanning_artifact_ids(caplog) -> None:
             "artifact_ids": ["checkpoint-1", "checkpoint-2"],
         }
     ]
-    retention = processor.record2sample.releasable_record_ids()
+    retention = processor.stage.releasable_record_ids()
     expected_ids = {
         f"{prefix}-0-{group}-{rollout}" for prefix in ("i", "r") for group in range(2) for rollout in range(3)
     }
@@ -405,7 +405,7 @@ def test_tttd_refuses_reports_before_their_inferences() -> None:
 def test_tttd_invalid_single_report_does_not_wait_for_missing_inference() -> None:
     processor = _processor()
     with pytest.raises(ReportValidationError):
-        processor.push(_report(0, processor.record2sample.settings.groups_per_step, 0, 1.0))
+        processor.push(_report(0, processor.samples.settings.groups_per_step, 0, 1.0))
     assert not processor.ready(6)
 
 

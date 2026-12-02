@@ -25,7 +25,7 @@ class GeneratedTaskJobData(DistillJobData):
     tasks, 1 by default, and at most ``buffer_size``, 4 by default or ``job_samples`` when that is more. The
     training component rolls the tasks out on its own sampler and trains on their rollouts (a task job; see the
     training component's job parameters). The commit that submits the job counts the tasks trained;
-    ``GeneratedTaskSamples.job_ended`` saves their results when the job ends. Imported train tasks train the same
+    ``GeneratedTaskStage.job_ended`` saves their results when the job ends. Imported train tasks train the same
     way; only generated tasks get results. With a training pool (``GeneratedTaskSettings.pool_capacity``), the
     generated tasks train again, and imported tasks still train once.
     """

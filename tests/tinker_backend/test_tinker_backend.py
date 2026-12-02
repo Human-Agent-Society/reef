@@ -1027,7 +1027,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
 
         @classmethod
         def pipeline_spec(cls):
-            return PipelineSpec(record2sample=ThresholdSamples, sample2job=ThresholdJobData)
+            return PipelineSpec(samples=ThresholdSamples, sample2job=ThresholdJobData)
 
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     settings = TinkerSettings(state_dir=str(tmp_path / "runtime"))

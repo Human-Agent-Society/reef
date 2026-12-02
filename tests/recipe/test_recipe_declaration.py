@@ -183,7 +183,7 @@ def test_the_declared_classes_are_what_each_service_reads() -> None:
     # control: the report type.
     assert recipe.report_type is ScoredReport
     # samples and control: the two stages.
-    assert DeclaredRecipe.pipeline_spec() == PipelineSpec(record2sample=KeptRuns, sample2job=NewestFirst)
+    assert DeclaredRecipe.pipeline_spec() == PipelineSpec(samples=KeptRuns, sample2job=NewestFirst)
     # training: each job names the algorithm, and each backend imports its class by reference.
     assert DeclaredRecipe.default_parameters() == {"trajectory": {"objective": "mine"}, "task": {"objective": "mine"}}
     assert DeclaredRecipe.objectives == {
@@ -291,7 +291,7 @@ def test_a_stage_reads_its_settings_without_a_constructor_of_its_own() -> None:
         }
     }
     pipeline = OfflinePipeline(load_recipe(DeclaredRecipe, config, {}))
-    assert pipeline.pipeline.record2sample.settings == KeptRunsSettings(min_score=0.8)
+    assert pipeline.pipeline.samples.settings == KeptRunsSettings(min_score=0.8)
     assert pipeline.pipeline.sample2job.settings == NewestFirstSettings(job_samples=2)
     for question, score in (("a", 0.9), ("b", 0.7), ("c", 1.0)):
         receipt = pipeline.call([{"role": "user", "content": question}], "answer")
@@ -311,7 +311,7 @@ def test_a_grouping_reads_the_settings_of_a_stage_without_a_constructor_of_its_o
     deployment = {"recipe": {"samples": {"group-size": 3}, "jobs": {"job-samples": 3}}}
     recipe = load_recipe(GroupedRecipe, {"pipeline": stage_config_in_pipeline(deployment)["pipeline"]}, {})
     pipeline = OfflinePipeline(recipe)
-    stage = pipeline.pipeline.record2sample
+    stage = pipeline.pipeline.samples
     assert isinstance(stage, GroupedRuns) and stage.settings == GroupedRunsSettings(group_size=3)
     assert isinstance(stage.grouping, RunGroups) and stage.grouping.group_size == 3
 
@@ -367,8 +367,8 @@ def test_a_deployment_file_can_name_a_built_in_stage_by_its_old_path(
 
 def test_a_recipe_without_declarations_makes_no_sample_and_names_no_algorithm() -> None:
     # The data of a job has a default, the samples as they come: a recipe names a jobs class only to arrange them.
-    assert WeightTrainingRecipe.pipeline_spec() == PipelineSpec(record2sample=NoSamples, sample2job=DistillJobData)
-    assert Recipe.pipeline_spec() == PipelineSpec(record2sample=NoSamples, sample2job=NoJobData)
+    assert WeightTrainingRecipe.pipeline_spec() == PipelineSpec(samples=NoSamples, sample2job=DistillJobData)
+    assert Recipe.pipeline_spec() == PipelineSpec(samples=NoSamples, sample2job=NoJobData)
     assert WeightTrainingRecipe.default_parameters() == {}
     assert WeightTrainingRecipe.objectives == {}
 
@@ -386,7 +386,7 @@ def test_a_hook_that_a_recipe_still_overrides_wins() -> None:
 
         @classmethod
         def pipeline_spec(cls) -> PipelineSpec:
-            return PipelineSpec(record2sample=ReportSamples, sample2job=DistillJobData)
+            return PipelineSpec(samples=ReportSamples, sample2job=DistillJobData)
 
         @classmethod
         def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:

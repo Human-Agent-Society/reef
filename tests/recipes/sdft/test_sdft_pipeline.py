@@ -91,7 +91,7 @@ def sdft_pipeline(**config: Any) -> TrainingPipeline:
     context = PipelineContext("science", TeacherContextReport)
     return TrainingPipeline(
         context,
-        record2sample=SDFTSamples(context, SDFTSettings(**config)),
+        samples=SDFTSamples(context, SDFTSettings(**config)),
         sample2job=DistillJobData(context, 1, None),
     )
 
@@ -205,12 +205,12 @@ def test_sdft_recipe_resolves_by_dotted_reference() -> None:
     assert SdftAlgorithm.loss_family == "sdft"
     assert SdftAlgorithm.rollout_unit == "sample"
     pipeline = recipe.stages().build(PipelineContext("science", TeacherContextReport))
-    assert isinstance(pipeline.record2sample, SDFTSamples)
-    assert pipeline.record2sample.exclusive_sources, "each report owns its inference records"
+    assert isinstance(pipeline.samples, SDFTSamples)
+    assert pipeline.samples.exclusive_sources, "each report owns its inference records"
     assert isinstance(pipeline.sample2job, DistillJobData)
     assert pipeline.sample2job.buffer_size is None, "without a trainer default the buffer holds every sample"
-    assert pipeline.record2sample.max_teacher_tokens == 0
-    assert pipeline.record2sample.settings.context_template == DEFAULT_CONTEXT_TEMPLATE
+    assert pipeline.samples.max_teacher_tokens == 0
+    assert pipeline.samples.settings.context_template == DEFAULT_CONTEXT_TEMPLATE
 
 
 @pytest.mark.unit
@@ -225,10 +225,10 @@ def test_sdft_recipe_hands_each_stage_its_pipeline_config() -> None:
     )
 
     pipeline = recipe.stages().build(PipelineContext("science", TeacherContextReport))
-    assert isinstance(pipeline.record2sample, SDFTSamples)
+    assert isinstance(pipeline.samples, SDFTSamples)
     assert (pipeline.sample2job.job_samples, pipeline.sample2job.buffer_size) == (4, 16)
-    assert pipeline.record2sample.max_teacher_tokens == 24000
-    assert pipeline.record2sample.settings.context_template == "Example: {context}"
+    assert pipeline.samples.max_teacher_tokens == 24000
+    assert pipeline.samples.settings.context_template == "Example: {context}"
 
 
 @pytest.mark.unit
