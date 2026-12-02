@@ -20,7 +20,6 @@ from reef.recipe.loading import load_recipe
 from reef.samples.context import PipelineContext
 from reef.train.slime_backend import loss_families as slime_loss_families
 from reef.train.slime_backend import objectives as slime_objectives
-from reef.train.tinker_backend import loss_families as tinker_loss_families
 from reef.train.tinker_backend import objectives as tinker_objectives
 
 
@@ -56,10 +55,9 @@ def test_the_recipe_declares_the_reused_tttd_algorithm_on_both_backends():
     # CORAL names TTTD's classes, as TTTD's own recipe does.
     assert objectives == TTTDRecipe.objectives
     slime, tinker = objectives["slime"], objectives["tinker"]
-    assert isinstance(slime_objectives.resolve_objective("tttd", slime).algorithm, TttdAlgorithm)
+    assert isinstance(slime_objectives.resolve_objective("tttd", slime), TttdAlgorithm)
     assert isinstance(slime_loss_families.resolve_loss_family("tttd", slime), TttdAlgorithm)
-    assert isinstance(tinker_objectives.resolve_objective("tttd", tinker).algorithm, TttdTinkerAlgorithm)
-    assert isinstance(tinker_loss_families.resolve_loss_family("tttd", tinker), TttdTinkerAlgorithm)
+    assert isinstance(tinker_objectives.resolve_objective("tttd", tinker), TttdTinkerAlgorithm)
 
 
 def test_example_pipeline_section_builds_the_coral_stages():

@@ -290,21 +290,21 @@ def test_sdpo_recipe_trains_samples_from_the_paper_grid() -> None:
 @pytest.mark.unit
 def test_algorithm_trains_every_step_once_and_refuses_a_job_without_samples() -> None:
     # A job's ``objective`` parameter ``sdpo`` resolves to the recipe's algorithm class.
-    objective = resolve_objective("sdpo", SDPO)
+    algorithm = resolve_objective("sdpo", SDPO)
     assert SDPO.objectives == SDPO.loss_families == {"sdpo": "recipes.sdpo.slime.algorithm:SdpoAlgorithm"}
     target = processor()
     push(target, 0, score=1.0)
     push(target, 1)
     batch = target.build_job_data(2)
 
-    signal = objective.prepare(batch, {"steps": 2})
+    signal = algorithm.prepare_job(batch, {"steps": 2})
 
     assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
     assert signal.metrics == {"steps": 3, "samples": 2}
     with pytest.raises(ValueError, match="SDPO requires a complete sampling step"):
-        objective.prepare(JobData("science:data:2"), {"steps": 3})
+        algorithm.prepare_job(JobData("science:data:2"), {"steps": 3})
     with pytest.raises(ValueError, match="epochs"):
-        objective.validate_scheduling(StepScheduling(epochs=2))
+        algorithm.validate_scheduling(StepScheduling(epochs=2))
 
 
 @pytest.mark.unit

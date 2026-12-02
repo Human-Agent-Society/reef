@@ -632,6 +632,9 @@ def write_module(monkeypatch, tmp_path):
     def write(name: str, source: str) -> None:
         (tmp_path / f"{name}.py").write_text(source, encoding="utf-8")
         names.append(name)
+        # The import system caches the files of each directory of sys.path: a finder made before the write does not
+        # see the new module.
+        importlib.invalidate_caches()
         forget()
 
     monkeypatch.syspath_prepend(tmp_path)

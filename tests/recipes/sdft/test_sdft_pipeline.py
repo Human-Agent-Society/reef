@@ -267,15 +267,15 @@ def test_sdft_recipe_refuses_stage_settings_in_the_recipe_config() -> None:
 @pytest.mark.unit
 def test_algorithm_trains_every_batch_and_refuses_multiple_epochs() -> None:
     # A job's ``objective`` parameter ``sdft`` resolves to the recipe's algorithm class.
-    objective = resolve_objective("sdft", SDFTRecipe.objectives["slime"])
+    algorithm = resolve_objective("sdft", SDFTRecipe.objectives["slime"])
     batch = one_job_data(sdft_pipeline(), inference_record("i1"), "100 degrees Celsius.")
 
-    signal = objective.prepare(batch, {"steps": 2})
+    signal = algorithm.prepare_job(batch, {"steps": 2})
 
     assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
     assert signal.metrics == {"steps": 3, "samples": 1}
     with pytest.raises(ValueError, match="epochs"):
-        objective.validate_scheduling(StepScheduling(epochs=2))
+        algorithm.validate_scheduling(StepScheduling(epochs=2))
 
 
 @pytest.mark.unit

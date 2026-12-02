@@ -1,17 +1,16 @@
-"""Loss families for the Tinker backend.
+"""The algorithms of the Tinker backend, each of which is its own loss.
 
 Tinker computes the loss on its side: ``forward_backward`` takes the name of a
 Tinker built-in loss function and, per sample, the ``loss_fn_inputs`` that
 function reads. A :class:`TinkerAlgorithm` therefore names the built-in ``loss_fn``
 it trains with and shapes those inputs from Reef's captured rows. The
-built-in families here are ``importance_sampling`` and ``sft`` (Tinker's
+algorithms here are ``importance_sampling`` and ``sft`` (Tinker's
 ``cross_entropy``); a method may select another built-in and shape its inputs
 the same way, or compute the loss on the Reef host through
-:class:`TinkerCustomLoss`. :class:`ScoreCenteredLoss` is no family: a
-component with score centering trains ``importance_sampling`` with it.
+:class:`TinkerCustomLoss`. :class:`ScoreCenteredLoss` is no algorithm: a
+component with score centering trains an ``importance_sampling`` algorithm with it.
 
-``reef.train.tinker_backend.loss_families`` holds the families by name, and a
-method registers its own there.
+``reef.train.tinker_backend.objectives`` resolves a job's algorithm by name.
 """
 
 from __future__ import annotations
@@ -25,7 +24,6 @@ from typing import Any, ClassVar, Literal
 from reef.core.job_data import TrajectorySample
 from reef.train.objectives import WeightAlgorithm
 from reef.train.tinker_backend.config import ScoreCentering
-from reef.train.tinker_backend.schedule import RolloutUnit, StepScheduling
 from reef.train.types.rows import policy_row_violation
 
 #: The sampler log probability of an untrained position's head; its probability is zero in float32.
@@ -145,8 +143,7 @@ class TinkerAlgorithm(WeightAlgorithm, ABC):
     nonzero, and is empty otherwise. ``loss_fn_config`` goes with every
     ``forward_backward`` call; rows carry ``sampler_topk`` sampler log
     probabilities per response token when it is positive. ``loss_family`` is
-    the name that an objective's ``loss_family`` gives (``resolve_loss_family``),
-    or is empty for a loss that is no family.
+    the name of the loss, or is empty for a loss that is no algorithm (``ScoreCenteredLoss``).
     """
 
     backend: ClassVar[str] = "tinker"
@@ -156,19 +153,6 @@ class TinkerAlgorithm(WeightAlgorithm, ABC):
     #: Whether the inputs read each row's rollout log probabilities and the trajectory advantage.
     uses_rollout_log_probs = True
     uses_advantages = True
-    supports_multiple_epochs: bool = False
-    rollout_unit: RolloutUnit = "sample"
-
-    def validate_scheduling(self, scheduling: StepScheduling) -> None:
-        """Raise ``ValueError`` for a job schedule whose passes this algorithm's loss cannot train correctly.
-
-        The default refuses ``epochs`` above 1 without ``supports_multiple_epochs``.
-        """
-        if scheduling.epochs > 1 and not self.supports_multiple_epochs:
-            raise ValueError(
-                f"objective {self.objective_name()!r} does not support {scheduling.epochs} epochs per job: "
-                "its loss is not clipped for off-policy passes"
-            )
 
     @property
     def loss_fn_config(self) -> Mapping[str, float]:

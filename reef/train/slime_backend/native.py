@@ -15,7 +15,11 @@ only the training driver and the workers import the Slime code.
 from __future__ import annotations
 
 from argparse import Namespace
+from collections.abc import Mapping
+from typing import Any
 
+from reef.core.job_data import JobData
+from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
 
 #: The data source that serves a dataset job's or a task job's prompts to Slime's rollout manager.
@@ -25,8 +29,12 @@ SLIME_DEFAULT_SOURCE_PATH = "slime.data.data_source.RolloutDataSourceWithBuffer"
 
 
 class SlimeNativeAlgorithm(SlimeAlgorithm):
-    """Slime's ``policy_loss`` on the advantages that Slime computes from its own rollouts' rewards."""
+    """Slime's ``policy_loss`` on the advantages that Slime computes from its own rollouts' rewards.
 
+    A job names it ``slime_dataset``; its loss family is ``slime``. Reef prepares no job of it (``prepare_job``).
+    """
+
+    name = "slime_dataset"
     loss_family = "slime"
     loss_type = "policy_loss"
     advantages = "forbidden"
@@ -36,6 +44,9 @@ class SlimeNativeAlgorithm(SlimeAlgorithm):
     allows_slime_advantage_computation = True
     # Slime's own engines roll the job out and record the log-probabilities of each sampled token.
     accepts_rollout_logprobs = True
+
+    def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+        raise RuntimeError("a dataset job trains on Slime's own rollouts; Reef prepares no training signal for it")
 
     def configure_backend_args(self, args: Namespace) -> None:
         # The serving session's rollout manager outlives the drivers, so the data source is the deployment's.

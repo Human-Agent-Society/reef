@@ -116,7 +116,6 @@ from reef.core.job_data import TrajectorySample
 from reef.core.trajectories import source_record_id, trajectory_reward
 from reef.train.objectives import WeightAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
-from reef.train.slime_backend.schedule import RolloutUnit, StepScheduling
 
 #: ``none`` is ``f(r) = 1``; ``truncated`` is ``min(r, upper)``; ``masked`` is
 #: ``r`` strictly inside ``(lower, upper)`` and 0 outside.
@@ -271,13 +270,8 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
     loss_family: str
     loss_type: str
 
-    # --- optional class attributes (defaults shown) ---
-    #: Whether the loss stays valid when a job trains its data more than once. Old-policy log-probs are computed
-    #: once before the first pass, so later passes are off-policy: a clipped PPO-style ratio tolerates that, an
-    #: unclipped one does not.
-    supports_multiple_epochs: bool = False
-    #: The rows that one optimizer step keeps together: ``"sample"`` or ``"comparison_set"``.
-    rollout_unit: RolloutUnit = "sample"
+    # --- optional class attributes (defaults shown; ``supports_multiple_epochs`` and ``rollout_unit`` are
+    # ``WeightAlgorithm``'s) ---
     #: Whether the family trains on rows whose rollout log-probabilities come from Slime's own engines, as dataset
     #: jobs do; every other family trains rows without them, so it refuses ``--use-rollout-logprobs``.
     accepts_rollout_logprobs: bool = False
@@ -435,18 +429,8 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
                 problems.append(f"{name}.{attribute} names {reference!r}: {module} defines no {function}")
         return problems
 
-    # --- stage 0: prepare job (once for each job, in the training component): ``WeightAlgorithm.prepare_job`` ---
-
-    def validate_scheduling(self, scheduling: StepScheduling) -> None:
-        """Raise ``ValueError`` for a job schedule whose passes this algorithm's loss cannot train correctly.
-
-        The default refuses ``epochs`` above 1 without ``supports_multiple_epochs``.
-        """
-        if scheduling.epochs > 1 and not self.supports_multiple_epochs:
-            raise ValueError(
-                f"objective {self.objective_name()!r} does not support {scheduling.epochs} epochs per job: "
-                "its loss is not clipped for off-policy passes"
-            )
+    # --- stage 0: prepare job (once for each job, in the training component): ``WeightAlgorithm.prepare_job`` and
+    # ``WeightAlgorithm.validate_scheduling`` ---
 
     # --- stage 1: configure (must implement) ---
 

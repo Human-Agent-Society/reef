@@ -32,7 +32,7 @@ def rollout_settings(parameters: Mapping[str, Any]) -> RolloutSettings:
 class TinkerJobParameters:
     """The parameters of one Tinker job, with the component's defaults for those the job leaves out.
 
-    Values: ``objective`` is a non-empty name or ``package.module:Objective`` reference; the component resolves it
+    Values: ``objective`` is a non-empty name or ``package.module:Name`` reference; the component resolves it
     (``TinkerJobComponent.job_parameters``). ``learning_rate_schedule`` is the schedule that the job selects, or None
     to keep the active one. ``scheduling`` is the cut of the job's data into optimizer steps. ``batch_size`` is a positive int,
     the rollouts of one optimizer step; ``learning_rate`` is finite and positive; ``kl_coef`` is finite and
@@ -72,7 +72,9 @@ class TinkerJobParameters:
             raise ValueError(f"Tinker jobs accept no parameters {sorted(unknown)}")
         objective = parameters.get("objective")
         if not isinstance(objective, str) or not objective.strip():
-            raise ValueError("a Tinker job needs the objective parameter: a name or a 'package.module:Objective' path")
+            raise ValueError(
+                "a Tinker job needs the objective parameter: a name or a 'package.module:WeightAlgorithm' path"
+            )
         schedule = parameters.get("learning_rate_schedule")
         scheduling = parameters.get("scheduling", {})
         if not isinstance(scheduling, Mapping) or set(scheduling) - set(StepScheduling.__dataclass_fields__):
@@ -118,7 +120,7 @@ def tinker_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
                 "type": "string",
                 "minLength": 1,
                 "description": (
-                    "An objective that the recipe provides, a built-in one, or a 'package.module:Objective' reference."
+                    "An algorithm of the recipe, a built-in one, or a 'package.module:WeightAlgorithm' reference."
                 ),
             },
             "learning_rate_schedule": {

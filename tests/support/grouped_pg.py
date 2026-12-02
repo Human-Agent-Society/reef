@@ -1,16 +1,16 @@
-"""Shared test-only grouped-pg processor and training objective.
+"""Shared test-only grouped-pg processor and training algorithm.
 
 Group-relative pg is the shape a cookbook grouped method would register: a
-processor that groups reports by ``metadata.comparison_set`` and an objective
+processor that groups reports by ``metadata.comparison_set`` and an algorithm
 that turns the resulting ``JobData`` into group-relative
 advantages. Both live here rather than in ``reef`` because no bundled recipe
 uses them — the grouping machinery they exercise (group keys, slots, the
 ``ReportGrouping.decide`` barrier, ``JobData`` through the trainer and the
 runtime) IS production code, and these suites are what keep it pinned.
 
-``GROUPED_PG_OBJECTIVE`` is the dotted ``module:Objective`` spelling the
+``GROUPED_PG_OBJECTIVE`` is the dotted ``module:Class`` spelling the
 resolver (``reef.train.slime_backend.objectives.resolve_objective``) accepts, so tests exercise
-the same custom-objective path a reader's package would.
+the same by-reference path a reader's package would.
 """
 
 from __future__ import annotations
@@ -28,7 +28,6 @@ from reef.samples.context import PipelineContext
 from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import Jobs, JobsSettings
 from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.objectives import SlimeObjective
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
 from reef.train.types import JobData, Sample, TrajectorySample, trajectory_groups
@@ -48,12 +47,13 @@ class PgAlgorithm(SlimeAlgorithm):
         pass
 
 
-class GroupedPolicyObjective(SlimeObjective):
+class GroupedPolicyObjective(PgAlgorithm):
+    """Group-relative advantages on the ``pg`` family: another name for the loss of its base."""
+
     name = "test-grouped-pg"
-    loss_family = "pg"
     rollout_unit = "comparison_set"
 
-    def prepare(self, batch: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+    def prepare_job(self, batch: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         advantages: list[float] = []
         for comparison_set in trajectory_groups(batch):
             rewards = [trajectory_reward(sample) for sample in comparison_set]

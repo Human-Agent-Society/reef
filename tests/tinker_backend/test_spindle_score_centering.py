@@ -12,6 +12,7 @@ from tests.support.job_data import job_data_ref
 from tests.support.objectives import TINKER_OBJECTIVES
 from tests.tinker_backend.test_spindle_full import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient
 
+from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.core.errors import DeployConfigError
 from reef.core.evaluation import RolloutScore, RolloutScores
 from reef.core.job_data import JobData, TaskSample, TrajectorySample
@@ -26,11 +27,11 @@ from reef.train.tinker_backend.launch import spindle_full_settings
 from reef.train.tinker_backend.losses import (
     UNTRAINED_LOGPROB,
     CrossEntropyLoss,
+    ImportanceSamplingLoss,
     MatrixInput,
     ScoreCenteredLoss,
     TokenRow,
 )
-from reef.train.tinker_backend.objectives import TinkerObjective
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.rollout import SamplerChat
 from reef.train.tinker_backend.schedule import StepScheduling
@@ -53,27 +54,26 @@ def trajectory(group: str = "g", reward: float = 1.0, **training: object) -> Tra
     )
 
 
-class Objective(TinkerObjective):
-    loss_family = "importance_sampling"
+class Objective(ImportanceSamplingLoss):
     name = "score-centering-test-objective"
 
-    def prepare(self, batch, state):
+    def prepare_job(self, batch, state):
         return TrainingSignal("train", {}, advantages=tuple(1.0 for _ in batch.samples))
 
 
-class SftObjective(TinkerObjective):
-    loss_family = "sft"
+class SftObjective(CrossEntropyLoss):
     name = "score-centering-test-sft"
 
-    def prepare(self, batch, state):
+    def prepare_job(self, batch, state):
         return TrainingSignal("train", {})
 
 
-class TttdObjective(TinkerObjective):
-    loss_family = "tttd"
+class TttdObjective(TttdTinkerAlgorithm):
+    """Another name for TTTD's loss, whose ``loss_fn`` is ``importance_sampling`` but whose family is ``tttd``."""
+
     name = "score-centering-test-tttd"
 
-    def prepare(self, batch, state):
+    def prepare_job(self, batch, state):
         return TrainingSignal("train", {}, advantages=tuple(1.0 for _ in batch.samples))
 
 
@@ -89,7 +89,7 @@ def objectives():
     return Objective(), SftObjective(), TttdObjective()
 
 
-def prepare(objective: TinkerObjective, *items: TrajectorySample):
+def prepare(objective: ImportanceSamplingLoss | CrossEntropyLoss | TttdTinkerAlgorithm, *items: TrajectorySample):
     return prepare_tinker_job(
         JobData("d", items),
         objective.name,

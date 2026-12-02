@@ -13,7 +13,7 @@ The served model's weights, on tasks that the served model writes. Each round of
 is one SPADE generation: the Designer writes `count` tasks through the
 [generator](../../../docs/reference/configuration-generated-tasks.rst), and Harbor's oracle and nop agents
 check each one. The recipe trains the policy on the rollouts of the train tasks, with their verifier rewards, and the
-objective that the deployment names. Then the generator plays each task with its hint and reports each proposal's
+algorithm that the deployment names. Then the generator plays each task with its hint and reports each proposal's
 regret, the hint reward minus the plain reward (0 for a refused proposal), against the Designer's call. The next
 generation's prompt lists the tasks of the last generation by regret: the frontier, the mastered and the out of reach.
 [`generator.py`](generator.py) and [`generation.py`](generation.py) give the details.
@@ -36,8 +36,9 @@ Known limitations:
 - A Tinker account with access to `Qwen/Qwen3-8B`, and its key in `TINKER_API_KEY`.
 - Docker and the `harbor` command line on the host of the generator and on the training host. The tasks root
   must be under a path that Docker shares with the host (on macOS, under the home directory).
-- A Tinker objective of your own for `recipe.config.job_parameters.objective`. The example names the placeholder
-  `my_methods.objectives:MyObjective`; replace it.
+- A `TinkerAlgorithm` of your own, with its `prepare_job`, for `recipe.config.job_parameters.objective`
+  ([Write an algorithm](../../../docs/developer-guide/write-an-algorithm.rst)). The example names the placeholder
+  `my_methods.tinker:MyAlgorithm`; replace it.
 
 ## Run the example
 
