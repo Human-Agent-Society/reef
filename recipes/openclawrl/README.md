@@ -73,7 +73,7 @@ openclawrl/
   jobs.py                samples, the data of a job: OpenClawRLJobData (the judged turns of a job, and the PRM record file)
   slime/
     algorithm.py         training service: the openclawrl algorithm and its --openclawrl-* flags
-    worker.py            GPU workers: the four hooks, and the loss as steps
+    worker.py            GPU workers: the four worker functions that the class names, the loss as steps
     teacher.py           the frozen Megatron teacher
     selection.py         the selection of the teacher's top-K tensors
     distillation.py      the distillation term: the top-K surrogate, ported from upstream

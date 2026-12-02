@@ -7,8 +7,8 @@ the service calls ``prepare_job`` with the job's complete data: one step of the 
 data-parallel parts, so each advantage comes from the whole comparison set.
 
 The class also says what the loss needs from Slime, and checks the backend's arguments for it. This module
-imports no torch. The KL penalty and the loss run on the GPU workers, in the module that ``worker_module``
-names (``worker.py``).
+imports no torch. The KL penalty and the loss run on the GPU workers, in the two functions of ``worker.py`` that
+the class names.
 """
 
 from __future__ import annotations
@@ -32,8 +32,8 @@ class TttdAlgorithm(SlimeAlgorithm):
     ``objective`` parameter that selects the algorithm. A job trains its data once. An optimizer step can hold a
     part of a comparison set (``rollout_unit`` is ``sample``).
     Purpose: ``TTTDRecipe.algorithm`` and ``CoralRecipe.algorithm`` name it. The training service calls
-    ``prepare_job`` once for each job. Each worker imports ``worker_module`` for the two hooks: the KL penalty on
-    the advantages, and the loss.
+    ``prepare_job`` once for each job. Each worker imports the two functions that the class names: the KL penalty
+    on the advantages (``token_advantages``), and the loss (``loss``).
 
     The algorithm needs a positive ``--kl-coef`` (the paper's value is 0.1). The KL penalty reads the
     log-probabilities of the frozen base model, and Slime makes that reference model only when ``--kl-coef`` is
@@ -49,10 +49,12 @@ class TttdAlgorithm(SlimeAlgorithm):
     # Slime's advantage pass stays on: it computes the frozen-base log-probabilities and then calls
     # ``tttd_advantages``, which adds the KL penalty.
     allows_slime_advantage_computation = True
-    required_objective_hooks = ("custom_loss_function_path", "custom_advantage_function_path")
     # The ratio of the loss is not clipped, so a second pass over the data, which is off-policy, is refused.
     supports_multiple_epochs = False
-    worker_module = "recipes.tttd.slime.worker"
+    # GPU workers, in Slime's advantage pass: the KL penalty to the frozen base model on each token's advantage.
+    token_advantages = "recipes.tttd.slime.worker:tttd_advantages"
+    # GPU workers, at each optimizer step: the importance-sampling loss, summed over tokens.
+    loss = "recipes.tttd.slime.worker:tttd_loss"
 
     def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         """Every job trains. Each rollout's advantage comes from the rewards of its whole comparison set.

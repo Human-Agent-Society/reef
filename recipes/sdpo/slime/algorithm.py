@@ -7,7 +7,7 @@ workers compute. For each optimizer step, the class parses the options of ``reci
 flags, into ``SdpoSettings``, checks the backend's arguments, and shapes each sample into the row that the
 workers get: the student's tokens, the teacher sequence, and the sample's weight. The base class
 ``DistillAlgorithm`` holds that part, which SDPO shares with SDFT and OPD. This module imports no torch. The loss
-runs on the GPU workers, in the module that ``worker_module`` names (``worker.py``).
+runs on the GPU workers, in the two functions of ``worker.py`` that the class names.
 """
 
 from __future__ import annotations
@@ -51,8 +51,8 @@ class SdpoAlgorithm(DistillAlgorithm):
     Values: the attributes of ``DistillAlgorithm``; ``name`` is ``sdpo``, the settings are
     ``SdpoSettings``, and a job trains its data once.
     Purpose: ``SDPORecipe.algorithm`` names it, and a job's ``objective`` parameter ``sdpo`` selects it. Each
-    worker imports ``worker_module`` for the two hooks of a step: the self-teacher's pass before the step, and the
-    loss of the step. A sample whose teacher read no demonstration and no feedback has the weight 0 in its row.
+    worker imports the two functions that the class names: the self-teacher's pass before the worker trains the
+    job's samples (``before_train``), and the loss of each optimizer step (``loss``). A sample whose teacher read no demonstration and no feedback has the weight 0 in its row.
     """
 
     name = "sdpo"
@@ -60,7 +60,10 @@ class SdpoAlgorithm(DistillAlgorithm):
     # the data would distil a teacher the first pass already moved away from.
     supports_multiple_epochs = False
     settings_type = SdpoSettings
-    worker_module = "recipes.sdpo.slime.worker"
+    # GPU workers, before they train the job's samples: the self-teacher's pass over each sample.
+    before_train = "recipes.sdpo.slime.worker:sdpo_actor_pre_train"
+    # GPU workers, at each optimizer step: the divergence on the student's top-K ids.
+    loss = "recipes.sdpo.slime.worker:sdpo_loss"
 
     def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         # Every job trains, as in the default; SDPO only refuses a job without samples, which is no sampling step.

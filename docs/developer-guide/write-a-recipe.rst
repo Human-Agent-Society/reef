@@ -363,15 +363,15 @@ the loss of a class that Reef has, and writes only ``prepare_job``
 
 **A loss of your own** on Slime is a function in ``slime/worker.py``, which runs on the GPU workers. The class
 names it in ``loss``, as a reference ``package.module:function``. SDFT's class names two functions: the loss, and
-the function that the workers call before each optimizer step
+the function that the workers call before they train the samples of a job
 (`slime/algorithm.py <../../recipes/sdft/slime/algorithm.py>`__):
 
 .. code:: python
 
    name = "sdft"
    settings_type = SdftSettings
-   # GPU workers, before each optimizer step: the self-teacher scores the student's reply of every sample.
-   before_step = "recipes.sdft.slime.worker:sdft_actor_pre_train"
+   # GPU workers, before they train the job's samples: the self-teacher scores the student's reply of each sample.
+   before_train = "recipes.sdft.slime.worker:sdft_actor_pre_train"
    # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
    loss = "recipes.sdft.slime.worker:sdft_loss"
 

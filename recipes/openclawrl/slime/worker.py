@@ -1,10 +1,10 @@
 # ruff: noqa: RUF019 — verbatim upstream loss, style kept as-is
-"""GPU workers: OpenClaw-RL's four hooks, the frozen teacher's passes and the loss of an optimizer step.
+"""GPU workers: OpenClaw-RL's four worker functions, the frozen teacher's passes and the loss.
 
-Each Megatron worker imports this module when it starts (``OpenclawrlAlgorithm.worker_module``) and calls:
+``OpenclawrlAlgorithm`` names the four functions, and each Megatron worker imports them when it starts. It calls:
 
 1. ``openclawrl_actor_init``, once: the worker keeps a copy of the base weights as the frozen teacher.
-2. ``openclawrl_actor_pre_train``, before each optimizer step, with the samples of the step. The student gives
+2. ``openclawrl_actor_pre_train``, before the worker trains the samples of a job, with those samples. The student gives
    its K most probable ids at each token of each reply. The frozen teacher then reads each teacher candidate and
    gives its log-probabilities at those ids.
 3. ``openclawrl_advantages``, in Slime's pass that computes the old-policy log-probabilities: the advantages of
@@ -47,13 +47,11 @@ from slime.backends.megatron_utils.loss import get_log_probs_and_entropy, get_re
 from slime.utils.ppo_utils import compute_approx_kl, compute_policy_loss
 
 from recipes.openclawrl.slime.distillation import PPO_KL_CLAMP, DistillationTerm, distillation_term
-from reef.train.slime_backend.algorithm import worker_hook
 from reef.train.slime_backend.distill.teacher import student_topk
 
 logger = logging.getLogger(__name__)
 
 
-@worker_hook("reef_actor_init_hook_path")
 def openclawrl_actor_init(actor: Any) -> None:
     """Back up the frozen base weights as the Megatron teacher.
 
@@ -104,12 +102,12 @@ def same_weights(backuper: Any, left: str, right: str) -> bool:
     return all(torch.equal(left_weights[name], right_weights[name]) for name in left_weights)
 
 
-@worker_hook("reef_actor_pre_train_hook_path")
 def openclawrl_actor_pre_train(actor: Any, rollout_data: dict) -> None:
-    """Before each optimizer step: the student's top-K at each token of each reply, then the frozen teacher's
-    log-probabilities at those ids for each teacher candidate.
+    """Before the worker trains the samples of a job: the student's top-K at each token of each reply, then the
+    frozen teacher's log-probabilities at those ids for each teacher candidate.
 
-    ``rollout_data`` holds the samples of the step. The hook adds ``topk_indices`` and ``topk_log_probs``, and
+    ``OpenclawrlAlgorithm.before_train`` names this function. ``rollout_data`` holds the worker's samples. The
+    function adds ``topk_indices`` and ``topk_log_probs``, and
     the teacher's pass replaces ``teacher_tokens_cand`` with the three ``prm_teacher_*_cand`` tensors.
     """
     if not rollout_data.get("teacher_tokens_cand"):
@@ -136,7 +134,6 @@ def openclawrl_actor_pre_train(actor: Any, rollout_data: dict) -> None:
         compute_openclaw_teacher_cands(actor, rollout_data)
 
 
-@worker_hook("custom_advantage_function_path")
 def openclawrl_advantages(args: Namespace, rollout_data: dict) -> None:
     """Keep Reef's advantages through Slime's old-policy preparation pass."""
     advantages = rollout_data.get("advantages")
@@ -148,7 +145,6 @@ def openclawrl_advantages(args: Namespace, rollout_data: dict) -> None:
     rollout_data.setdefault("returns", advantages)
 
 
-@worker_hook("custom_loss_function_path")
 def openclawrl_loss(
     args: Namespace,
     batch: dict,

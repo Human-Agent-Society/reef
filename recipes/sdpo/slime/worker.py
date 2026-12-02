@@ -1,8 +1,9 @@
-"""GPU workers: SDPO's two hooks of an optimizer step, the self-teacher's pass and the loss.
+"""GPU workers: SDPO's two worker functions, the self-teacher's pass and the loss.
 
-Each Megatron worker imports this module when it starts (``SdpoAlgorithm.worker_module``). For each optimizer
-step, which is one complete sampling step, it calls ``sdpo_actor_pre_train`` once, with the samples of the step.
-It then calls ``sdpo_loss`` for each micro-batch, with the logits of the training forward pass.
+``SdpoAlgorithm`` names the two functions, in ``before_train`` and ``loss``, and each Megatron worker imports them
+when it starts. Before a worker trains the samples of a job, which is one complete sampling step, it calls
+``sdpo_actor_pre_train`` once, with those samples. It then calls ``sdpo_loss`` for each micro-batch, with the
+logits of the training forward pass.
 
 A sample holds two token sequences. Control gives their requests (``jobs.py``), and the training service renders
 them:
@@ -30,7 +31,6 @@ from typing import Any
 
 import torch
 
-from reef.train.slime_backend.algorithm import worker_hook
 from reef.train.slime_backend.distill import DistillAlgorithmSettings, settings_from_args
 from reef.train.slime_backend.distill.objective import (
     batch_sample_weights,
@@ -62,12 +62,12 @@ def outside_sdpo_method(args: Namespace, settings: DistillAlgorithmSettings) -> 
     )
 
 
-@worker_hook("reef_actor_pre_train_hook_path")
 def sdpo_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
-    """Before each optimizer step: the student selects K ids at each token of every reply, and the self-teacher
-    scores them.
+    """Before the worker trains the samples of a job: the student selects K ids at each token of every reply, and
+    the self-teacher scores them.
 
-    ``rollout_data`` holds the samples of the step. The hook adds three keys to it. For each sample:
+    ``SdpoAlgorithm.before_train`` names this function. ``rollout_data`` holds the worker's samples. The function
+    adds three keys to it. For each sample:
     ``distill_teacher_topk_ids`` is the K ids at each token of the reply, ``distill_teacher_topk_log_probs`` the
     teacher's log-probabilities at those ids, and ``distill_teacher_sampled_log_probs`` its log-probability of
     each sampled token.
@@ -93,7 +93,6 @@ def sdpo_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
         compute_teacher_rows(actor, rollout_data, self_teacher, settings)
 
 
-@worker_hook("custom_loss_function_path")
 def sdpo_loss(
     args: Namespace,
     batch: dict[str, Any],

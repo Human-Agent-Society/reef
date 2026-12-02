@@ -19,7 +19,7 @@ process scores the batch:
   model and parallel layout. The GPU workers load them once and score the batch before each step
   (``worker.py``).
 
-The loss runs on the GPU workers, in the module that ``worker_module`` names (``worker.py``).
+The loss runs on the GPU workers, in the two functions of ``worker.py`` that the class names.
 """
 
 from __future__ import annotations
@@ -61,8 +61,8 @@ class OpdAlgorithm(DistillAlgorithm):
     Values: the attributes of ``DistillAlgorithm``; ``name`` is ``opd``, the settings are ``OpdSettings``,
     and a job trains its data once.
     Purpose: ``OPDRecipe.algorithm`` names it, and a job's ``objective`` parameter ``opd`` selects it. Each
-    worker imports ``worker_module`` for the two hooks of a step: the teacher's scores before the step, and the
-    loss of the step.
+    worker imports the two functions that the class names: the teacher's scores before the worker trains the
+    job's samples (``before_train``), and the loss of each optimizer step (``loss``).
     """
 
     name = "opd"
@@ -70,7 +70,10 @@ class OpdAlgorithm(DistillAlgorithm):
     # importance weight. A second pass over the data would train tokens that the moved weights did not sample.
     supports_multiple_epochs = False
     settings_type = OpdSettings
-    worker_module = "recipes.opd.slime.worker"
+    # GPU workers, before they train the job's samples: the teacher scores the tokens that the student sampled.
+    before_train = "recipes.opd.slime.worker:opd_actor_pre_train"
+    # GPU workers, at each optimizer step: the reverse KL at each sampled token.
+    loss = "recipes.opd.slime.worker:opd_loss"
 
     def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         # Every job trains, as in the default; OPD only refuses a job without samples.
