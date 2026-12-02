@@ -42,7 +42,7 @@ from reef.core.prompts import untrusted_text
 from reef.core.trajectories import atif_messages
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree.checks import directive_shaped, secret_shaped
-from reef.train.harness_backend import Method, MethodJob, Trace
+from reef.train.harness_backend import HarnessAlgorithm, HarnessJob, Trace
 
 PROMPTS = Path(__file__).parent / "prompts"
 #: The judge's prompt; ``$trace`` is the run.
@@ -99,7 +99,7 @@ class ReplyError(Exception):
     """
 
 
-class ReasoningBank(Method):
+class ReasoningBank(HarnessAlgorithm):
     """ReasoningBank as a harness evolution method: each job adds the memory items of its runs to the bank.
 
     Values: ``settings`` is the method's config.
@@ -114,7 +114,7 @@ class ReasoningBank(Method):
     def from_config(cls, config: Mapping[str, Any]) -> Self:
         return cls(ReasoningBankSettings.parse(config, plugin_class=cls))
 
-    def run(self, job: MethodJob) -> None:
+    def run(self, job: HarnessJob) -> None:
         """Label each run among the traces, add its memory items to the bank, and write the bank as the tree's
         ``rb-*`` skills.
 

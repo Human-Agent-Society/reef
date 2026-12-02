@@ -25,7 +25,7 @@ has a base class, and the base class says what you implement:
      - ``make_sample(context)``
    * - ``algorithm``
      - How does a job train?
-     - ``Algorithm``
+     - ``WeightAlgorithm``
      - ``prepare_job(data, state)`` and the loss
    * - ``evaluation``
      - Does Reef accept the new version?
@@ -247,7 +247,7 @@ The algorithm says how one job trains. It is one class with a name and two parts
    * - Part
      - Definition
    * - Base class
-     - ``Algorithm`` (`objectives.py <../../reef/train/objectives.py>`__). Your class subclasses
+     - ``WeightAlgorithm`` (`objectives.py <../../reef/train/objectives.py>`__). Your class subclasses
        ``SlimeAlgorithm`` to train on Slime, on your GPUs, or ``TinkerAlgorithm`` to train on Tinker
    * - Reef calls it
      - In the training service: ``prepare_job`` once for each job, then the loss at each optimizer step
@@ -264,15 +264,15 @@ The algorithm says how one job trains. It is one class with a name and two parts
      - ``prepare_job`` changes neither argument, and reads no model and no GPU. Two classes of one algorithm,
        one for each backend, have the same ``name``
 
-``Algorithm`` defines the name and ``prepare_job``, which are the same on every backend. The loss has another form
-on each backend, because each backend computes it in another place. So ``Algorithm`` has one subclass for each
+``WeightAlgorithm`` defines the name and ``prepare_job``, which are the same on every backend. The loss has another form
+on each backend, because each backend computes it in another place. So ``WeightAlgorithm`` has one subclass for each
 backend, which says how a class gives its loss:
 
 .. list-table::
    :header-rows: 1
 
    * - Backend
-     - Subclass of ``Algorithm``
+     - Subclass of ``WeightAlgorithm``
      - Where the loss runs
      - How the class gives the loss
    * - Slime
@@ -557,7 +557,7 @@ A recipe that evolves a harness
 -------------------------------
 
 A harness recipe has the same four classes, and it subclasses ``HarnessEvolutionRecipe``. A version is a tree
-of text files, not weights. So one of the four classes has another base class: the algorithm is a ``Method``,
+of text files, not weights. So one of the four classes has another base class: the algorithm is a ``HarnessAlgorithm``,
 which edits the tree. The evaluation is an ``Evaluation``, as for weights: it decides whether the edited tree is
 kept. The training service runs both in one job: first the method, then the evaluation of the method's tree.
 
@@ -581,13 +581,13 @@ kept. The training service runs both in one job: first the method, then the eval
      - ``ReportSamples``
      - ``TraceSamples``: one reported run is one trace. By default one trace starts one job
    * - ``algorithm``
-     - ``Method``
+     - ``HarnessAlgorithm``
      - None: the recipe names it
    * - ``evaluation``
      - ``Evaluation``
      - The class that the deployment's ``evolution.evaluation.policy`` names: ``compare``, ``floor`` or ``none``
 
-**The algorithm of a harness recipe** is a ``Method``:
+**The algorithm of a harness recipe** is a ``HarnessAlgorithm``:
 
 .. list-table::
    :header-rows: 1
@@ -595,7 +595,7 @@ kept. The training service runs both in one job: first the method, then the eval
    * - Part
      - Definition
    * - Base class
-     - ``Method`` (`contract.py <../../reef/train/harness_backend/contract.py>`__)
+     - ``HarnessAlgorithm`` (`contract.py <../../reef/train/harness_backend/contract.py>`__)
    * - Reef calls it
      - In the training service: ``run(job)`` once for each job, in a new workspace
    * - You implement

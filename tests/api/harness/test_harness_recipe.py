@@ -221,7 +221,7 @@ def test_the_sections_parse_into_their_settings_over_the_defaults() -> None:
 #: Settings that refuse boot, by what is wrong, each with the words of its refusal.
 INVALID_SETTINGS = {
     "unknown-field": ({"adaptor": "pi"}, "unknown config fields: adaptor"),
-    "no-method": ({"method": None}, r"evolution\.method must name the Method"),
+    "no-method": ({"method": None}, r"evolution\.method must name the HarnessAlgorithm"),
     # The jobs class's job_samples sets the size of a step; the evolution section has no batch_size.
     "batch-size": ({"batch_size": 2}, "evolution: unknown config fields: batch_size"),
     "run-budget": ({"max_runs_per_step": -1}, r"evolution\.max_runs_per_step must be at least 0"),
@@ -386,7 +386,7 @@ def test_a_deployment_that_names_another_policy_gets_the_built_in_policy_of_that
 
 
 def test_a_recipe_class_with_a_wrong_declaration_is_refused_when_it_is_defined() -> None:
-    with pytest.raises(TypeError, match="algorithm is a Method class"):
+    with pytest.raises(TypeError, match="algorithm is a HarnessAlgorithm class"):
 
         class WrongAlgorithm(HarnessEvolutionRecipe):
             algorithm = ComparePolicy  # type: ignore[assignment]  # the refused value

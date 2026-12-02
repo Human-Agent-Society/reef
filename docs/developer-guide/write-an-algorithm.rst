@@ -5,8 +5,8 @@ An algorithm is the class of a recipe that the training service runs. Once for e
 trains, and at each optimizer step it gives the loss. A recipe names it in its attribute ``algorithm``
 (`Write a recipe <write-a-recipe.rst#the-algorithm-training>`__).
 
-The base class is ``Algorithm`` (`objectives.py <../../reef/train/objectives.py>`__): it defines the name and
-``prepare_job``. The loss runs in the training backend, so ``Algorithm`` has one subclass for each backend, which
+The base class is ``WeightAlgorithm`` (`objectives.py <../../reef/train/objectives.py>`__): it defines the name and
+``prepare_job``. The loss runs in the training backend, so ``WeightAlgorithm`` has one subclass for each backend, which
 says how a class gives its loss: ``TinkerAlgorithm`` for Tinker and Spindle, and ``SlimeAlgorithm`` for Slime. An
 algorithm is one class for each backend that the method supports. This page gives every member of the three
 classes.
@@ -32,7 +32,7 @@ What the training service calls
    for step in steps:
        loss, metrics = loss(args, micro_batch, logits, ...)             # on the GPU workers: algorithm.loss
 
-The base class: ``Algorithm``
+The base class: ``WeightAlgorithm``
 -----------------------------
 
 .. list-table::

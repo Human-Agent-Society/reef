@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 
 from reef.core.job_data import TrajectorySample
-from reef.train.objectives import Algorithm
+from reef.train.objectives import WeightAlgorithm
 from reef.train.tinker_backend.config import ScoreCentering
 from reef.train.tinker_backend.schedule import RolloutUnit, StepScheduling
 from reef.train.types.rows import policy_row_violation
@@ -131,7 +131,7 @@ class MatrixInput:
             raise ValueError("a float32 Tinker matrix input holds finite numbers")
 
 
-class TinkerAlgorithm(Algorithm, ABC):
+class TinkerAlgorithm(WeightAlgorithm, ABC):
     """One algorithm on Tinker: what each job trains, a built-in ``loss_fn``, and the inputs it reads.
 
     Once for each job, ``prepare_job`` gets the job's complete data and returns what the job trains; the default

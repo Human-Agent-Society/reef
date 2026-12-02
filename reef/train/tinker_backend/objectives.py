@@ -121,7 +121,7 @@ def resolve_objective(objective: str, recipe: RecipeObjectives) -> TinkerObjecti
             raise ValueError(
                 f"unknown Tinker objective {objective!r}: "
                 f"{resolution_choices(recipe.objectives, BUILTIN_OBJECTIVES)}; "
-                "or name a 'package.module:Algorithm' class"
+                "or name a 'package.module:WeightAlgorithm' class"
             )
         reference = objective
     declared = import_plugin_class(

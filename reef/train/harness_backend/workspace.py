@@ -167,7 +167,7 @@ class Workspace:
     ``scratch/`` and ``output/``; ``history_dir`` is the scenario's history
     directory, which may be empty; ``step`` ≥ 1 is the job's number.
     Purpose: the backend makes one per job with ``create`` and passes it to
-    ``Method.run``; the method reads and edits the directories, directly or
+    ``HarnessAlgorithm.run``; the method reads and edits the directories, directly or
     through the readers below.
     """
 

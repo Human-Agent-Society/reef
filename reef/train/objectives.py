@@ -49,8 +49,8 @@ class TrainingSignal:
     advantages: tuple[float, ...] | None = None
 
 
-class Algorithm:
-    """The base class of a recipe's ``algorithm``: how one job trains.
+class WeightAlgorithm:
+    """The base class of a weight recipe's ``algorithm``: how one job trains the weights.
 
     An algorithm has a name and two parts. :meth:`prepare_job` runs once for each job, before the training, and
     says whether the job trains and what its loss reads. The loss runs at each optimizer step in the training
@@ -95,8 +95,9 @@ class Algorithm:
         return TrainingSignal("train", {"steps": steps}, {"steps": steps, "samples": len(trajectories(data))})
 
 
-#: The older name of ``Algorithm``.
-BackendAlgorithm = Algorithm
+#: The older names of ``WeightAlgorithm``.
+Algorithm = WeightAlgorithm
+BackendAlgorithm = WeightAlgorithm
 
 
 def next_steps(state: Mapping[str, Any]) -> int:

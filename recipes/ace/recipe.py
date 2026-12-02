@@ -24,7 +24,7 @@ from reef.harness.adapters import get_adapter
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.samples.traces import TraceSamples
-from reef.train.harness_backend import Method
+from reef.train.harness_backend import HarnessAlgorithm
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -66,7 +66,7 @@ class ACERecipe(HarnessEvolutionRecipe):
                 "set evolution.adapter to an adapter whose tree has rules"
             )
         try:
-            reference = Method.reference(self.evolution.method, setting="evolution.method")
+            reference = HarnessAlgorithm.reference(self.evolution.method, setting="evolution.method")
             settings = ACESettings.parse(reference.config, plugin_class=ACE)
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc

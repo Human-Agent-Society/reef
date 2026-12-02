@@ -114,7 +114,7 @@ from typing import Any, ClassVar, Literal
 
 from reef.core.job_data import TrajectorySample
 from reef.core.trajectories import source_record_id, trajectory_reward
-from reef.train.objectives import Algorithm
+from reef.train.objectives import WeightAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
 from reef.train.slime_backend.schedule import RolloutUnit, StepScheduling
 
@@ -230,7 +230,7 @@ def module_level_names(module: str) -> frozenset[str] | None:
     return frozenset(names)
 
 
-class SlimeAlgorithm(Algorithm, ABC):
+class SlimeAlgorithm(WeightAlgorithm, ABC):
     """Base class for Slime training algorithms.
 
     Required (subclass must set):
@@ -435,7 +435,7 @@ class SlimeAlgorithm(Algorithm, ABC):
                 problems.append(f"{name}.{attribute} names {reference!r}: {module} defines no {function}")
         return problems
 
-    # --- stage 0: prepare job (once for each job, in the training component): ``Algorithm.prepare_job`` ---
+    # --- stage 0: prepare job (once for each job, in the training component): ``WeightAlgorithm.prepare_job`` ---
 
     def validate_scheduling(self, scheduling: StepScheduling) -> None:
         """Raise ``ValueError`` for a job schedule whose passes this algorithm's loss cannot train correctly.

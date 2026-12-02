@@ -27,13 +27,13 @@ from recipes.beta.reefine.answer import EXTENSION_ADAPTER, answer_request, learn
 from recipes.beta.reefine.multimodal import MultimodalSettings
 from reef.core.plugins import PluginConfigError
 from reef.harness.adapters import get_adapter
-from reef.train.harness_backend import Method, MethodJob
+from reef.train.harness_backend import HarnessAlgorithm, HarnessJob
 
 #: How long one trial of the agent may take when the method's ``trial_timeout_s`` says nothing.
 DEFAULT_TRIAL_TIMEOUT_S = 300.0
 
 
-class ReefineMethod(Method):
+class ReefineMethod(HarnessAlgorithm):
     """Reefine's job: a request answered with a change, or one skill learned from the job's failing traces.
 
     Values: ``trial_timeout_s`` > 0 bounds each trial of the coding agent.
@@ -72,7 +72,7 @@ class ReefineMethod(Method):
         except ValueError as exc:
             raise PluginConfigError(f"ReefineMethod: {exc}") from exc
 
-    def run(self, job: MethodJob) -> None:
+    def run(self, job: HarnessJob) -> None:
         workspace, services = job.workspace, job.services
         # Step 1: read the job. The head tree, one trace for each report of the job (samples: TraceSamples),
         # the person's request when the job has one (control: TraceJobData), and the adapter of the tree.

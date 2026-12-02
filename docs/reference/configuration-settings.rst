@@ -633,7 +633,7 @@ The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvoluti
 .. container:: config
 
    ``recipe.config.evolution.method`` : plugin : unset
-       The Method that evolves the tree. Required: the training service refuses to start without it.
+       The HarnessAlgorithm that evolves the tree, a package.module:ClassName with its config. Required: the training service refuses to start without it.
 
    ``recipe.config.evolution.adapter`` : string : pi
        The harness adapter the tree renders for: pi, opencode, claude, codex, dsh, hermes, native, python, or an adapter of the reef.harness_adapters entry point.
