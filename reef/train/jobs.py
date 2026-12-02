@@ -26,6 +26,7 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.core.job_data import JobData, JobOutcome
+from reef.core.values import deep_merge
 from reef.storage.data.job_data import JobDataRef, job_data_key
 from reef.storage.data.store import DataStore, MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
@@ -207,7 +208,10 @@ class JobLoop:
     ) -> str:
         """The ID of the job that ``state``'s trainer submits next: a hash of the scenario, the job's ordinal
         (``state.finished_jobs``), the component, the start, the key of the data's rows, its request, and the
-        parameters.
+        parameters that the recipe and the request give.
+
+        The component's own defaults (``TrainingComponent.job_defaults``) are not in the hash, although ``submit``
+        sends them with the job: a change of the deployment's defaults must not make a resubmission a second job.
 
         Two jobs of one trainer never share an ID, even with the same data from the same start: their ordinals
         differ, or they run at the same time for two requests. A resubmission after the service restarts names the
@@ -254,7 +258,8 @@ class JobLoop:
         of it as ``start``. Any other job gives neither, and continues ``state.start``. The job runs under
         ``job_id``. ``parameters``
         is the mapping that the pipeline's jobs class gives for
-        ``data``, which encodes as JSON. The loop writes ``data`` as the job's data directory first, or takes
+        ``data``, which encodes as JSON; the job trains with the component's own defaults of the data's kind under
+        them (``TrainingComponent.job_defaults``), which ``job_id`` does not hash. The loop writes ``data`` as the job's data directory first, or takes
         ``directory``, the one that the pipeline wrote in batches for data that holds no sample. The directory
         holds no request: the job keeps only its ID (``TrainingJob.request_id``). ``train_from_artifact_id`` is the
         artifact of the training start, for the job listing of a job that continues it, or None. Raise ``ValueError``
@@ -269,6 +274,10 @@ class JobLoop:
         backend = self.component.name
         start = state.start if start is None else start
         job_id = self.job_id(state, start, data, parameters, directory)
+        kind = data.sample_kind
+        # The component's own defaults go under the job's parameters here, after the ID. Data with no sample, such
+        # as a harness step, has no kind and takes none.
+        job_parameters = parameters if kind is None else deep_merge(self.component.job_defaults(kind), parameters)
         job = self.waiting_job
         if job is None or job.job_id != job_id:
             job = TrainingJob(
@@ -276,7 +285,7 @@ class JobLoop:
                 backend,
                 start,
                 self.data_store.write_job_directory(data) if directory is None else directory,
-                parameters,
+                job_parameters,
                 scenario=self.scenario,
                 request_id=None if data.request is None else data.request.id,
                 component=self.scenario_component,

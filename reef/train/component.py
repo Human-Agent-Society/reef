@@ -427,9 +427,9 @@ class TrainingBackendFacts(ABC):
         The value is a function of the backend's settings, as ``parameters_schema`` is, so the facts state it and
         the component answers the same.
 
-        Purpose: control merges the result under the recipe's parameters of the kind
-        (``reef.control.scenario.factory.read_trainer_spec``), so the parameters of a job name every value that
-        trains it.
+        Purpose: the job loop merges the result under the parameters of each job that it submits
+        (``reef.train.jobs.JobLoop.submit``), so a job's parameters name every value that trains it. They stay out
+        of the job's ID (``JobLoop.job_id``).
         """
         return {}
 

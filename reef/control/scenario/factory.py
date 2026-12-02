@@ -43,7 +43,6 @@ from reef.core.errors import ReefError, ScenarioDeletedError
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import Report, shared_report_type
 from reef.core.snapshot import SELECTION_VIEW_PREFIX, ItemIdentity, RootSource
-from reef.core.values import deep_merge
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import CommitExperimentObserver, ExperimentReportQueue, training_starts
 from reef.recipe.base import Recipe, WeightTrainingRecipe
@@ -250,10 +249,8 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
     """The spec of the one trainer of ``recipe``, which is not a composite, on the objects of ``live``.
 
     - A ``HarnessEvolutionRecipe`` submits each step as a job of ``live.harness_component``.
-    - A ``WeightTrainingRecipe`` submits jobs to ``live.training_component``, with its ``parameters_by_kind``
-      over the component's ``job_defaults`` of each kind that the recipe trains, so a job's parameters name every
-      value that trains it. In a dispatcher's ``live``, both are the jobs queue's views
-      (``reef.train.job_queue.JobQueueComponent``).
+    - A ``WeightTrainingRecipe`` submits jobs to ``live.training_component``, with its ``parameters_by_kind``.
+      In a dispatcher's ``live``, both are the jobs queue's views (``reef.train.job_queue.JobQueueComponent``).
     - Any other recipe only reads records.
 
     The trainer writes the data of each job to ``live.data_store``.
@@ -280,12 +277,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
             raise RecipeConfigError(f"{type(recipe).__name__} requires a training component")
         # A weight trainer's job size has no default: the deployment sets recipe.jobs.job_samples.
         job_component = live.training_component
-        # The component's own defaults go under the recipe's parameters, of the kinds that the recipe trains: a
-        # kind that it leaves out still trains only with a request that gives the parameters.
-        job_parameters = {
-            kind: deep_merge(job_component.job_defaults(kind), parameters)
-            for kind, parameters in recipe.parameters_by_kind().items()
-        }
+        job_parameters = recipe.parameters_by_kind()
     return TrainerSpec(
         name=recipe.name,
         stages=recipe.stages(),

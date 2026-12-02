@@ -84,8 +84,8 @@ Reads the settings of a scenario.
 ``activation``, ``serving_config`` and ``samples_config`` (also under its older name ``record2sample_config``);
 ``effective_activation`` and
 ``effective_serving_config`` with the deployment's values filled in (default activation ``{"module": "always",
-"config": {}}``); ``served``, each component's served artifacts and weights; and ``job_parameters``, the
-parameters of a training job by sample kind: the recipe's parameters over the training backend's own defaults.
+"config": {}}``); ``served``, each component's served artifacts and weights; and ``job_parameters``, the recipe's
+parameters by sample kind.
 
 ``GET /reef/scenarios/{scenario}/contract``
 -------------------------------------------

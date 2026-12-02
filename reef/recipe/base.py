@@ -327,10 +327,9 @@ class WeightTrainingRecipe(Recipe):
         """This recipe's ``configured_parameters``.
 
         The pipeline's jobs class gives a job the parameters of its samples' kind, with its request's
-        parameters merged in (``Jobs.job_parameters``). Control puts the training component's own defaults, such
-        as its learning rate, under these parameters of each kind
-        (``reef.control.scenario.factory.read_trainer_spec``). The result must be the same at every call: it is
-        part of each job's identity.
+        parameters merged in (``Jobs.job_parameters``). The job loop puts the training component's own defaults,
+        such as its learning rate, under them when it submits the job (``reef.train.jobs.JobLoop.submit``). The
+        result must be the same at every call: it is part of each job's identity.
         """
         return type(self).configured_parameters(self.job_parameters)
 
