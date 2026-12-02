@@ -1,7 +1,7 @@
 """The control plane's side of training jobs: one trainer's job loop.
 
 A trainer does not drive training steps. When a job's data is ready, the
-pipeline's sample-to-job stage gives the job's data and parameters
+pipeline's jobs class gives the job's data and parameters
 (``Jobs.make_job_data`` and ``Jobs.job_parameters``), and the
 ``JobLoop`` submits the job to the trainer's ``TrainingComponent``. The trainer commits the
 submission, which consumes the records of the job's data. While the job runs, the
@@ -253,7 +253,7 @@ class JobLoop:
         A job whose request names a start gives the artifact's ID as ``train_from`` and what the component imported
         of it as ``start``. Any other job gives neither, and continues ``state.start``. The job runs under
         ``job_id``. ``parameters``
-        is the mapping that the pipeline's sample-to-job stage gives for
+        is the mapping that the pipeline's jobs class gives for
         ``data``, which encodes as JSON. The loop writes ``data`` as the job's data directory first, or takes
         ``directory``, the one that the pipeline wrote in batches for data that holds no sample. The directory
         holds no request: the job keeps only its ID (``TrainingJob.request_id``). ``train_from_artifact_id`` is the

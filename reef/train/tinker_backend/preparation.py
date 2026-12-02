@@ -55,7 +55,7 @@ def prepare_tinker_job(
     The job trains the objective that ``objective_reference`` names, with that objective's Tinker loss, which must
     accept ``kl_coef``. Both resolve through ``objectives``, the recipe's declaration, first. With ``score_centering``, a policy loss trains as ``ScoreCenteredLoss``, which
     only ``importance_sampling`` may; a loss without advantages, such as ``sft``, trains as it is. The
-    record-to-sample stage already dropped stale samples. ``ValueError``: the loss refuses ``kl_coef``, score
+    samples class already dropped stale samples. ``ValueError``: the loss refuses ``kl_coef``, score
     centering meets another policy loss, the objective gives no advantage for each trajectory of a policy loss,
     or a row is not trainable.
     """

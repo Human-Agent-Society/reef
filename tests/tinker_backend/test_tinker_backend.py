@@ -300,7 +300,7 @@ def empty_artifact(tmp_path):
 
 
 def test_a_job_saves_one_checkpoint_and_the_next_job_continues_from_it(component, client, objective):
-    # The record-to-sample stage decides which samples are too stale; the component trains what it receives.
+    # The samples class decides which samples are too stale; the component trains what it receives.
     first = train(component, JobData("older", (item("old:0"),)), objective.name)
     assert first.state == "finished" and first.metrics["optimizer_steps"] == 1
     (checkpoint,) = first.checkpoints

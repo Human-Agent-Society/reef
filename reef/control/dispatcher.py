@@ -664,8 +664,8 @@ class Dispatcher(
             schemas = {kind: None if component is None else component.parameters_schema(kind) for kind in SAMPLE_KINDS}
             return {
                 "scenario": scenario,
-                # The class name of the recipe's sample-to-job stage.
-                "sample2job": type(pipeline.sample2job).__name__,
+                # The class name of the recipe's jobs class.
+                "jobs": type(pipeline.sample2job).__name__,
                 "training_mode": current.trainer.pipeline.training_mode,
                 "status": dict(current.trainer.pipeline_status()),
                 "required_request_types": sorted(rt.value for rt in pipeline.required_request_types),
@@ -1168,13 +1168,14 @@ class Dispatcher(
             }
 
     def set_record2sample_config(self, scenario: str, config: object) -> dict[str, Any]:
-        """Store ``config`` as the scenario's ``record2sample_config`` and load the scenario again with it
-        (``ScenarioRegistry.set_record2sample_config``). Return the stored setting. Raise ``ValueError`` for a
+        """Store ``config`` as the scenario's ``samples_config`` and load the scenario again with it
+        (``ScenarioRegistry.set_record2sample_config``). Return the stored setting, under ``samples_config`` and its
+        older name ``record2sample_config``. Raise ``ValueError`` for a
         config that is not an object of objects by component, or that the registry refuses."""
         if not isinstance(config, Mapping):
-            raise ValueError("record2sample_config must map component names to objects")
+            raise ValueError("samples_config must map component names to objects")
         current = self.registry.set_record2sample_config(scenario, config)
-        return {"record2sample_config": current.record2sample_config}
+        return {"samples_config": current.record2sample_config, "record2sample_config": current.record2sample_config}
 
     def stored_settings(self, scenario: str) -> ScenarioSettings:
         """The settings stored for ``scenario``; defaults when none are stored."""
@@ -1191,7 +1192,8 @@ class Dispatcher(
         with (``Scenario.effective_serving_config``): those of the stored config, which control may have changed
         after this process loaded the scenario, or the deployment's when the runtime refuses the stored config, as
         a load does. ``served`` is what the scenario serves, by component (``served_mapping``).
-        ``record2sample_config`` is the stored ``ScenarioSettings.record2sample_config``. ``job_parameters`` are the
+        ``samples_config`` (and its older name ``record2sample_config``) is the stored
+        ``ScenarioSettings.record2sample_config``. ``job_parameters`` are the
         recipe's parameters of a training job by the kind of its samples (``PipelineContext.job_parameters``), which a
         request's ``parameters`` merge into; a kind that the recipe gives none is left out. Raise
         ``ScenarioNotFoundError`` for an unknown scenario.
@@ -1214,6 +1216,8 @@ class Dispatcher(
                 "serving_config": settings.serving_config.to_json(),
                 "effective_serving_config": effective_serving,
                 "served": self.served_mapping(current),
+                "samples_config": settings.record2sample_config,
+                # The older name of samples_config.
                 "record2sample_config": settings.record2sample_config,
                 "job_parameters": {kind: dict(parameters) for kind, parameters in job_parameters.items()},
             }

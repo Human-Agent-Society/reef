@@ -53,6 +53,8 @@ class TraceJobData(DistillJobData):
 
     reads_requests = True
     required_request_types = frozenset(RequestType)
+    settings_type = TraceJobDataSettings
+    settings: TraceJobDataSettings
 
     def __init__(
         self,
@@ -78,7 +80,9 @@ class TraceJobData(DistillJobData):
         environ: Mapping[str, str],
     ) -> Self:
         settings = TraceJobDataSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples, evaluation_split=settings.evaluation_split)
+        stage = cls(context, settings.buffer_size, settings.job_samples, evaluation_split=settings.evaluation_split)
+        stage.settings = settings
+        return stage
 
     def job_parameters(self, data: JobData) -> Mapping[str, Any]:
         parameters = {
@@ -104,7 +108,7 @@ class TrainTaskJobData(TraceJobData):
     step either reads traces or rolls out train tasks; ``job_samples`` and
     ``buffer_size`` set how many tasks one step rolls out. The scenario's training
     state counts how many jobs held each task, and ``auto`` trains a task once.
-    Purpose: a deployment names the class in ``pipeline.sample2job`` for an
+    Purpose: a deployment names the class in ``pipeline.jobs`` for an
     offline run. The harness backend rolls a job's tasks out on the head tree
     before the method runs, and the method reads the runs as traces.
     """

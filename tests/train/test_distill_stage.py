@@ -1,6 +1,6 @@
 """The shared distillation processor: the student's call plus the teacher's request, one sample per report.
 
-Torch/ray free. The record-to-sample stage renders nothing: a sample is the student's call as an ATIF trajectory
+Torch/ray free. The samples class renders nothing: a sample is the student's call as an ATIF trajectory
 with the teacher's request in its metadata. ``CharTemplate`` stands in for the training component's chat template
 to check the teacher sequence that the component renders; a test subclass stands in for a recipe's composition.
 """

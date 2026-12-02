@@ -172,7 +172,7 @@ component, train_count}``.
 ``GET /reef/scenarios/{scenario}/sample-processing``
 ----------------------------------------------------
 
-Lists the record-to-sample tasks of the samples service, newest first.
+Lists the tasks of the samples service, newest first: each one runs the recipe's samples class.
 
 **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 

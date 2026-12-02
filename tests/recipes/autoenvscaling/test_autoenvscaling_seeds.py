@@ -751,7 +751,7 @@ def test_the_seed_task_examples_build_claude_code_on_the_seeds_with_a_refusing_c
     resolved, _ = resolve_deployment_config(yaml.safe_load(example.read_text()), None, example)
     settings = service_config_from_mapping(resolved)
     assert settings.recipe == "reef.recipe.generated_tasks:GeneratedTaskRecipe"
-    section = settings.pipeline_settings["record2sample"]["config"]["generator"]
+    section = settings.pipeline_settings["samples"]["config"]["generator"]
     # reef serve publishes the generator's endpoint when it starts the services.
     config = {**section["config"], "generator_url": "http://127.0.0.1:8910"}
     generator = AutoEnvScalingGenerator.from_config(

@@ -25,6 +25,7 @@ from reef.recipe.config import RECIPE_STAGE_KEYS, stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import weight_training_selection
 from reef.recipe.registry import recipe_class_for
+from reef.train.pipeline import OLDER_PIPELINE_STAGES
 
 _MISSING = object()
 #: Appended to unknown-section and unknown-field errors.
@@ -164,11 +165,16 @@ def translate_layout(config: Mapping[str, Any]) -> dict[str, Any]:
 
 def translate_override_key(key: str) -> str:
     """The resolved spelling of the command-line override ``key``: ``recipe.samples.<path>`` and
-    ``recipe.jobs.<path>`` name the config of the recipe's stages, under ``pipeline``, and the older
-    ``recipe.objective.<path>`` is ``recipe.algorithm.<path>``; another key is unchanged."""
+    ``recipe.jobs.<path>`` name the config of the recipe's stages, under ``pipeline``; the older
+    ``recipe.objective.<path>`` is ``recipe.algorithm.<path>``, and the older stage keys
+    ``pipeline.record2sample.<path>`` and ``pipeline.sample2job.<path>`` are ``pipeline.samples.<path>`` and
+    ``pipeline.jobs.<path>``. Another key is unchanged."""
     older_prefix = f"recipe.{OLDER_ALGORITHM_KEY}."
     if key.startswith(older_prefix):
         return f"recipe.algorithm.{key.removeprefix(older_prefix)}"
+    for older, stage in OLDER_PIPELINE_STAGES.items():
+        if key == f"pipeline.{older}" or key.startswith(f"pipeline.{older}."):
+            return f"pipeline.{stage}{key.removeprefix(f'pipeline.{older}')}"
     for name, stage in RECIPE_STAGE_KEYS.items():
         prefix = f"recipe.{name}."
         if key.startswith(prefix):

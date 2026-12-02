@@ -1,7 +1,7 @@
 """The training pool of the generated-task recipe: each use of a train task, the reviews, and the retired tasks.
 
 With a ``pool_capacity`` above 0, the stage trains its tasks with a ``TrainingPool``: a train task trains again.
-When its task job ends, the record-to-sample stage makes the task's next sample, which waits after the samples that
+When its task job ends, the samples class makes the task's next sample, which waits after the samples that
 wait already. The pool keeps three more values in the task store's documents, besides those of
 :mod:`reef.recipe.generated_tasks.results`. Each document is written once:
 

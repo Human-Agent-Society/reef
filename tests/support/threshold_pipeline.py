@@ -71,7 +71,7 @@ def threshold_pipeline(
     """Every report by itself (or in ``grouping``'s groups), one sample each, batched by ``ThresholdJobData`` (or
     ``sample2job``). ``record2sample`` replaces the ``ThresholdSamples`` stage.
 
-    ``job_samples`` is the job size of the default sample-to-job stage, and
+    ``job_samples`` is the job size of the default jobs class, and
     ``max_artifact_lag`` is the lag bound of the default stage.
     """
     settings = ThresholdSettings(accept_multi_turn_policy_samples=accept_multi_turn, max_artifact_lag=max_artifact_lag)

@@ -71,7 +71,7 @@ The [settings reference](../../docs/reference/configuration-settings.rst#harness
 - `evolution.evaluation.policy`: `none` is the recipe's default. With `compare` or `floor`, the bank keeps every item
   that it learned, also from a rejected job, and each job proposes the whole bank again.
 - `recipe.jobs.job-samples`: the runs of one job. The default is 1.
-- `pipeline.record2sample.module`: unset, the recipe learns from the recorded model calls. Set it to
+- `pipeline.samples.module`: unset, the recipe learns from the recorded model calls. Set it to
   `reef.samples.traces:TraceSamples` when clients report a score for each run (`POST /reef/report`); the score then
   sets the outcome of the run.
 

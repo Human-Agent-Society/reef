@@ -8,10 +8,10 @@
 that the trainer gives records to and takes job data from. A recipe writes the
 stages; it does not subclass the pipeline:
 
-* the record-to-sample stage (:class:`~reef.samples.Samples`)
+* the samples class (:class:`~reef.samples.Samples`)
   decides which records train, in which record sets and units, and turns each
   record set into samples;
-* the sample-to-job stage (:class:`~reef.train.sample2job.Jobs`) bounds
+* the jobs class (:class:`~reef.train.sample2job.Jobs`) bounds
   the size of a job and shapes its samples into the job's data.
 
 The pipeline owns what is the same for every recipe: it routes records, saves the samples of each
@@ -27,11 +27,11 @@ for another count. Automatic job data holds at least that many samples. It
 takes whole groups, so it can hold more.
 
 A client can also upload an ATIF trajectory. It is not a record, so the
-record-to-sample stage never reads it as a record; the stage renders it into
+samples class never reads it as a record; the stage renders it into
 its training sample (``Samples.uploaded_sample``), which counts as one
 sample. It waits in the store with the other samples, in store order.
 
-A record-to-sample stage can also make samples from no record set, such as the
+A samples class can also make samples from no record set, such as the
 generated-task recipe's tasks (``Samples.made_samples``). The pipeline
 stores them like the samples of a unit, and they train like any other sample. The stage reads each job's end (``Samples.job_ended``).
 
@@ -96,8 +96,11 @@ class WrittenRequestJobData:
     samples: WrittenSamples
 
 
-#: The keys of the deployment's ``pipeline`` section, one for each stage.
-PIPELINE_STAGES = ("record2sample", "sample2job")
+#: The keys of the deployment's ``pipeline`` section, one for each stage: the recipe's samples class and its jobs
+#: class.
+PIPELINE_STAGES = ("samples", "jobs")
+#: The older key of each stage, which a deployment file may still write.
+OLDER_PIPELINE_STAGES: Mapping[str, str] = {"record2sample": "samples", "sample2job": "jobs"}
 
 logger = logging.getLogger(__name__)
 
@@ -119,7 +122,7 @@ class PipelineSettings:
 
     Values: ``record2sample`` names a ``Samples`` class and ``sample2job`` a ``Jobs`` class, each
     with the config that the class parses. ``environ`` is the environment that the stages read. The constructor
-    refuses a reference to another class, and a record-to-sample config that sets the removed
+    refuses a reference to another class, and a samples config that sets the removed
     ``max_staleness``, with ``PluginConfigError``.
 
     It comes from the deployment's ``pipeline`` section over the recipe's
@@ -140,33 +143,25 @@ class PipelineSettings:
         if {"max_staleness", "max-staleness"} & set(self.record2sample.config):
             raise PluginConfigError(
                 "recipe.samples.max_staleness was removed: the samples service asks the "
-                "record-to-sample stage which samples are stale. Remove the key from the deployment file, or from a "
-                "scenario's record2sample_config with POST /reef/scenarios/{scenario}/update. On-policy stages train "
+                "samples class which samples are stale. Remove the key from the deployment file, or from a "
+                "scenario's samples_config with POST /reef/scenarios/{scenario}/update. On-policy stages train "
                 "only data of the served artifact; an SAO stage takes its lag bound as max_artifact_lag."
             )
 
     @classmethod
     def from_setting(cls, value: object, *, spec: PipelineSpec, environ: Mapping[str, str]) -> PipelineSettings:
         """Read the ``pipeline`` section over ``spec``; ``None`` is the recipe's stages with no config."""
-        if value is not None and not isinstance(value, Mapping):
-            raise PluginConfigError(f"pipeline must be a mapping with {', '.join(PIPELINE_STAGES)}")
-        section: Mapping[str, Any] = {} if value is None else value
-        unknown = sorted(str(key) for key in section if key not in PIPELINE_STAGES)
-        if unknown:
-            raise PluginConfigError(
-                f"pipeline has unknown key(s) {', '.join(unknown)}; expected {', '.join(PIPELINE_STAGES)}"
-            )
-        record2sample, sample2job = (section.get(stage) for stage in PIPELINE_STAGES)
+        section = pipeline_section(value)
+        samples, jobs = section.get("samples"), section.get("jobs")
         return cls(
-            record2sample=stage_reference(spec.record2sample, record2sample, "record2sample")
-            or Samples.reference(record2sample, setting="pipeline.record2sample"),
-            sample2job=stage_reference(spec.sample2job, sample2job, "sample2job")
-            or Jobs.reference(sample2job, setting="pipeline.sample2job"),
+            record2sample=stage_reference(spec.record2sample, samples, "samples")
+            or Samples.reference(samples, setting="pipeline.samples"),
+            sample2job=stage_reference(spec.sample2job, jobs, "jobs") or Jobs.reference(jobs, setting="pipeline.jobs"),
             environ=dict(environ),
         )
 
     def with_record2sample_config(self, config: Mapping[str, Any]) -> PipelineSettings:
-        """The same stages, with each key of ``config`` in place of that key of the record-to-sample stage's config."""
+        """The same stages, with each key of ``config`` in place of that key of the samples class's config."""
         return replace(self, record2sample=replace(self.record2sample, config={**self.record2sample.config, **config}))
 
     def build(self, context: PipelineContext) -> TrainingPipeline:
@@ -185,8 +180,34 @@ class PipelineSettings:
         )
 
 
+def pipeline_section(value: object) -> dict[str, Any]:
+    """The ``pipeline`` section ``value`` with the older key of each stage in its new spelling: ``record2sample`` is
+    ``samples`` and ``sample2job`` is ``jobs``. ``None`` is an empty section.
+
+    ``PluginConfigError``: the section is not a mapping, it has a key that names no stage, or it sets one stage under
+    both spellings.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise PluginConfigError(f"pipeline must be a mapping with {', '.join(PIPELINE_STAGES)}")
+    unknown = sorted(str(key) for key in value if key not in PIPELINE_STAGES and key not in OLDER_PIPELINE_STAGES)
+    if unknown:
+        raise PluginConfigError(
+            f"pipeline has unknown key(s) {', '.join(unknown)}; expected {', '.join(PIPELINE_STAGES)}"
+        )
+    section: dict[str, Any] = {}
+    for key, stage_value in value.items():
+        stage = OLDER_PIPELINE_STAGES.get(key, key)
+        if stage in section:
+            older = next(name for name, new in OLDER_PIPELINE_STAGES.items() if new == stage)
+            raise PluginConfigError(f"pipeline sets the {stage} stage under {stage} and under {older}; keep {stage}")
+        section[stage] = stage_value
+    return section
+
+
 def staleness_rule(stage: PluginReference) -> str:
-    """The name of the staleness rule of a record-to-sample stage: a digest of its class and its config as
+    """The name of the staleness rule of a samples class: a digest of its class and its config as
     canonical JSON. Two stages with one name judge the same samples alike (``Samples.is_stale``)."""
     stage_class = stage.plugin_class
     text = json.dumps(
@@ -254,9 +275,9 @@ class TrainingPipeline:
     ) -> None:
         self.context = context
         self.scenario = context.scenario
-        #: The record-to-sample stage that turns the records into samples.
+        #: The samples class that turns the records into samples.
         self.record2sample = NoSamples() if record2sample is None else record2sample
-        #: The sample-to-job stage that shapes the samples of a job into its data.
+        #: The jobs class that shapes the samples of a job into its data.
         self.sample2job = NoJobData(context) if sample2job is None else sample2job
         stage_class = type(self.record2sample)
         #: The name of the stage's staleness rule (``staleness_rule``); without one, the stage's class. A judgment
@@ -305,7 +326,7 @@ class TrainingPipeline:
         self.read_by: OrderedDict[str, tuple[int, str]] = OrderedDict()
         self.reads = 0
         #: The stored samples that this trainer has not trained, in store order, each with the sample that job data
-        #: trains: an upload rendered by the record-to-sample stage, else the stored sample. Imported tasks do not train.
+        #: trains: an upload rendered by the samples class, else the stored sample. Imported tasks do not train.
         self.held: dict[str, tuple[StoredSample, Sample]] = {}
         #: The IDs of the stored samples in the handed out job data.
         self.reserved_sample_ids: tuple[str, ...] = ()
@@ -520,12 +541,12 @@ class TrainingPipeline:
         return stored
 
     def push(self, item: AgentRecord) -> None:
-        """Read one record through the record-to-sample stage."""
+        """Read one record through the samples class."""
         self.record2sample.push(item)
         self.store_samples()
 
     def job_ended(self, outcome: JobOutcome) -> None:
-        """Give the record-to-sample stage the outcome of a job whose end the trainer committed."""
+        """Give the samples class the outcome of a job whose end the trainer committed."""
         self.record2sample.job_ended(outcome)
 
     def mark_stale(self, served: ServedArtifacts) -> bool:
@@ -647,10 +668,10 @@ class TrainingPipeline:
         """The sample that job data trains for ``stored``, or None when this trainer cannot train it.
 
         A sample that this trainer's stages made trains as it is, and another trainer's does not. A task of no
-        component is an imported task: a ``train`` task trains as it is when the sample-to-job stage accepts
+        component is an imported task: a ``train`` task trains as it is when the jobs class accepts
         imported tasks, and an ``eval`` task never trains, since an evaluation runs it. A trajectory of no component
-        is an upload, which trains only when the sample-to-job stage accepts uploads, rendered by the
-        record-to-sample stage; one that it cannot render now, for example after ``max_tokens`` was lowered, is
+        is an upload, which trains only when the jobs class accepts uploads, rendered by the
+        samples class; one that it cannot render now, for example after ``max_tokens`` was lowered, is
         skipped with a warning.
         """
         if stored.component is not None:
@@ -788,7 +809,7 @@ class TrainingPipeline:
         self.read_store()
 
     def produce(self) -> bool:
-        """Advance the record-to-sample work: take in background work and store the samples that it made;
+        """Advance the work of the samples class: take in background work and store the samples that it made;
         return whether the trainer received new input since the last call: a sample stored here or by ``push`` when
         a record completed a set, or a training request that ``push`` read.
 
@@ -958,7 +979,7 @@ class TrainingPipeline:
         self.consumed_requests -= request_ids
 
     def background_jobs_running(self) -> bool:
-        """Return True while background work of the record-to-sample stage runs, such as a judgment.
+        """Return True while background work of the samples class runs, such as a judgment.
 
         A finished job can make the pipeline ready without a new record.
         While this is True, the scenario's worker polls at a fixed interval.
@@ -987,7 +1008,7 @@ class TrainingPipeline:
         external wait can fail explicitly.
         """
         state = {"ready_samples": len(self.auto_entries()), "buffer_size": self.buffer_size}
-        return {**state, **self.record2sample.status(), **self.sample2job.status()}
+        return {**state, **self.record2sample.status()}
 
     def close(self) -> None:
         """Close the stages; safe to call more than once.

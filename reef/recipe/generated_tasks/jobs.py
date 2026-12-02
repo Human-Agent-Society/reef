@@ -13,13 +13,12 @@ from reef.core.plugins import PluginConfigError
 from reef.recipe.generated_tasks.samples import GeneratedTaskSamples
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import Jobs
-from reef.train.types import JobData, Sample
+from reef.train.sample2job import DistillJobData
 
 DEFAULT_BUFFER_SIZE = 4
 
 
-class GeneratedTaskJobData(Jobs):
+class GeneratedTaskJobData(DistillJobData):
     """The tasks of the next job as one task job's data: the ``TaskSample`` values themselves.
 
     The generated tasks train like any other sample. A job takes at least ``job_samples``
@@ -58,9 +57,3 @@ class GeneratedTaskJobData(Jobs):
         job_samples = 1 if job_samples is None else job_samples
         buffer_size = max(DEFAULT_BUFFER_SIZE, job_samples) if buffer_size is None else buffer_size
         super().__init__(context, buffer_size, job_samples)
-
-    # The data of a job is its samples in order, so the data of a job is the data of its batches.
-    builds_job_data_in_batches = True
-
-    def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
-        return JobData(data_id, samples)

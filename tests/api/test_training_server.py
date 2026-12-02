@@ -470,7 +470,7 @@ def test_build_dispatcher_gives_a_stage_key_to_the_record_to_sample_stage_only(s
     pipeline = {"record2sample": {"config": {"prm_m": 2}}}
     dispatcher = build(tmp_path, recipe=OPENCLAWRL_RECIPE, pipeline_settings=pipeline)
 
-    # The key belongs to the record-to-sample stage; the training component never receives it.
+    # The key belongs to the samples class; the training component never receives it.
     assert "prm_m" not in dispatcher.job_components[0].config
     assert dispatcher.recipe.stages().record2sample.config == {"prm_m": 2}
     dispatcher.recipe.stages().build(PipelineContext("s")).close()

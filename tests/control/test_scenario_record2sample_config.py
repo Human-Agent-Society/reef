@@ -1,4 +1,4 @@
-"""A scenario's own record-to-sample config: set over HTTP, applied by loading the scenario again."""
+"""A scenario's own samples config: set over HTTP, applied by loading the scenario again."""
 
 from __future__ import annotations
 
@@ -82,15 +82,27 @@ def test_a_scenario_builds_its_stage_with_its_own_keys_over_the_deployment_confi
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher))) as client:
-            response = await client.post(url, json={"record2sample_config": {"records": {"window": 3}}})
+            response = await client.post(url, json={"samples_config": {"records": {"window": 3}}})
             assert response.status == 200
+            # The answer holds the setting under its name and under its older name.
             assert await response.json() == {
                 "scenario": "s",
+                "samples_config": {"records": {"window": 3}},
                 "record2sample_config": {"records": {"window": 3}},
             }
             assert window(dispatcher) == 3
             settings = await (await client.get("/reef/scenarios/s/settings")).json()
-            assert settings["record2sample_config"] == {"records": {"window": 3}}
+            assert settings["samples_config"] == settings["record2sample_config"] == {"records": {"window": 3}}
+
+            # A client of an older version sends the older name, and a request with both names is refused.
+            response = await client.post(url, json={"record2sample_config": {"records": {"window": 2}}})
+            assert response.status == 200 and window(dispatcher) == 2
+            both = {"samples_config": {"records": {"window": 3}}, "record2sample_config": {"records": {"window": 3}}}
+            response = await client.post(url, json=both)
+            assert response.status == 400 and "send samples_config" in await response.text()
+            assert window(dispatcher) == 2
+            response = await client.post(url, json={"samples_config": {"records": {"window": 3}}})
+            assert response.status == 200
 
             # A refused config stores nothing, and the loaded instance stays.
             loaded = dispatcher.registry.require("s")
@@ -138,6 +150,7 @@ def test_the_setter_repairs_a_stored_config_that_no_longer_loads(dispatcher):
     assert dispatcher.stored_settings("s").record2sample_config == {"records": {"max_staleness": 1}}
 
     assert dispatcher.set_record2sample_config("s", {"records": {"window": 2}}) == {
-        "record2sample_config": {"records": {"window": 2}}
+        "samples_config": {"records": {"window": 2}},
+        "record2sample_config": {"records": {"window": 2}},
     }
     assert window(dispatcher) == 2

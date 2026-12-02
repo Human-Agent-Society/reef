@@ -1,6 +1,6 @@
-"""The sample-to-job contract: the size of a job, and the samples of the next job become its data.
+"""The jobs contract: the size of a job, and the samples of the next job become its data.
 
-The record-to-sample stage makes the samples of each record set, and the
+The samples class makes the samples of each record set, and the
 pipeline saves the samples of each ready unit as data items that the scenario uses.
 In ``auto``, the next job takes the untrained samples: the first
 ``buffer_size`` of them in store order, and the rest of each group that those
@@ -36,7 +36,7 @@ def require_optional_positive(value: object, name: str) -> None:
 
 @dataclass(frozen=True)
 class JobsSettings(PluginSettings):
-    """The config of a sample-to-job stage: the most samples of one automatic job, and the fewest.
+    """The config of a jobs class: the most samples of one automatic job, and the fewest.
 
     Values: ``buffer_size`` and ``job_samples`` are each None or a positive
     int. The constructor refuses other values.
@@ -72,7 +72,7 @@ Sample2JobSettings = JobsSettings
 
 
 class Jobs(ABC, Plugin):
-    """The sample-to-job stage: the size of each job, and the job's data and parameters from its samples.
+    """The jobs class: the size of each job, and the job's data and parameters from its samples.
 
     Values: ``job_samples`` is None or a positive int: the configured value,
     or else the stage's own default. ``Trainer.build`` refuses None for a
@@ -91,7 +91,7 @@ class Jobs(ABC, Plugin):
     A recipe implements ``make_job_data``. It runs on the trainer thread
     without network or model calls. The class attributes declare what the
     pipeline and the trainer need to know about the recipe's job data.
-    A deployment names a stage class in ``pipeline.sample2job`` and gives its
+    A deployment names a stage class in ``pipeline.jobs`` and gives its
     config. The class parses the config into its settings dataclass and
     builds the stage in ``from_config``.
     """
@@ -169,11 +169,11 @@ class Jobs(ABC, Plugin):
     ) -> Self:
         """Build the stage of one scenario from its config.
 
-        ``record2sample`` is the scenario's record-to-sample stage, built first.
+        ``record2sample`` is the scenario's samples class, built first.
         ``environ`` holds the environment the deployment was read with.
         A setting that the stage reads is a key of ``config``, not a recipe
         field, and the stage reads no deployment file. A value that both stages
-        need is a setting of the record-to-sample stage: read it from
+        need is a setting of the samples class: read it from
         ``record2sample``. A stage that needs a specific ``Samples`` class
         checks it with ``isinstance`` and raises ``PluginConfigError`` otherwise.
 
@@ -230,10 +230,6 @@ class Jobs(ABC, Plugin):
     def experiment_config(self) -> Mapping[str, Any]:
         """A non-secret description of the jobs that the stage makes, which experiment runs record."""
         return {"job_parameters": {kind: dict(parameters) for kind, parameters in self.context.job_parameters.items()}}
-
-    def status(self) -> Mapping[str, Any]:
-        """Return JSON-safe state that the pipeline adds to its status."""
-        return {}
 
     def close(self) -> None:
         """Stop the stage's own work. Calling it more than one time is safe."""

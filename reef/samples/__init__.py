@@ -11,7 +11,7 @@ the samples into job data, and ``reef.train.pipeline.TrainingPipeline`` drives b
 Entry point: ``Samples`` in ``base.py``.
 
 * Each training pipeline has one stage: the class that the recipe names in its attribute ``samples``, or the one
-  the deployment's ``pipeline.record2sample`` names, built with ``from_config``. The pipeline pushes every record
+  the deployment's ``pipeline.samples`` names, built with ``from_config``. The pipeline pushes every record
   (``push``).
 * The stage collects the records that train together into ``RecordSet`` values and forms each one (``form``). No
   record is in two record sets. ``form`` makes the set's samples (``make_samples``) and holds them in a

@@ -196,7 +196,8 @@ def _exercise_reef_lifecycle(tmp_path, external, fail_inference):
         else:
             stack.start()
             assert all((tmp_path / process["name"]).exists() for process in config["processes"])
-            assert stack.config["pipeline"]["record2sample"]["config"]["prm_url"] == endpoint
+            # The file writes the older key record2sample; the resolved config has the key samples.
+            assert stack.config["pipeline"]["samples"]["config"]["prm_url"] == endpoint
     finally:
         stack.shutdown(grace=1)
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)

@@ -19,13 +19,18 @@ from tests.support.trainers import recipe_trainer
 from reef.api.training import training_recipe_config
 from reef.core.config import config_arguments
 from reef.core.plugins import PluginConfigError
+from reef.deploy.deployment_config import translate_override_key
 from reef.evaluation.activation import AlwaysActivate
 from reef.recipe import RecipeConfigError, config_field
 from reef.recipe.base import WeightTrainingRecipe
+from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.config_fields import resolve_config_field_values
 from reef.recipe.loading import load_recipe
-from reef.train.pipeline import PipelineSettings, PipelineSpec
+from reef.samples import NoSamples
+from reef.samples.context import PipelineContext
+from reef.train.pipeline import PipelineSettings, PipelineSpec, pipeline_section
 from reef.train.sample2job import NoJobData
+from reef.train.sample2job.traces import TraceJobData, TraceJobDataSettings
 
 
 @dataclass(frozen=True)
@@ -249,6 +254,37 @@ def test_default_build_uses_declared_stages_and_their_pipeline_config() -> None:
     assert trainer.pipeline.context.job_parameters["trajectory"]["objective"] == "sft"
     # The job size and the buffer size come from the stage config.
     assert (trainer.job_samples, trainer.pipeline.buffer_size) == (2, 8)
+
+
+@pytest.mark.unit
+def test_the_pipeline_section_names_its_stages_samples_and_jobs_and_reads_their_older_keys() -> None:
+    spec = PipelineSpec(record2sample=ThresholdSamples, sample2job=ThresholdJobData)
+    new = PipelineSettings.from_setting({"jobs": {"config": {"job_samples": 2}}}, spec=spec, environ={})
+    older = PipelineSettings.from_setting({"sample2job": {"config": {"job_samples": 2}}}, spec=spec, environ={})
+    assert new == older and new.sample2job.config == {"job_samples": 2}
+    assert pipeline_section({"record2sample": {}, "sample2job": {}}) == {"samples": {}, "jobs": {}}
+    with pytest.raises(PluginConfigError, match="sets the jobs stage under jobs and under sample2job; keep jobs"):
+        pipeline_section({"jobs": {}, "sample2job": {}})
+    with pytest.raises(PluginConfigError, match=r"unknown key\(s\) record2record; expected samples, jobs"):
+        pipeline_section({"record2record": {}})
+    # A file's section, and a command-line override, get the new keys.
+    resolved = stage_config_in_pipeline({"recipe": {"jobs": {"job-samples": 4}}, "pipeline": {"record2sample": {}}})
+    assert resolved["pipeline"] == {"samples": {}, "jobs": {"config": {"job-samples": 4}}}
+    assert translate_override_key("pipeline.sample2job.config.job_samples") == "pipeline.jobs.config.job_samples"
+    assert translate_override_key("pipeline.record2sample") == "pipeline.samples"
+    assert translate_override_key("pipeline.samples.config.window") == "pipeline.samples.config.window"
+
+
+@pytest.mark.unit
+def test_a_harness_jobs_class_holds_the_settings_that_it_parsed() -> None:
+    stage = TraceJobData.from_config(
+        {"job_samples": 3, "evaluation_split": True},
+        context=PipelineContext("s", job_parameters={"trajectory": {}}),
+        record2sample=NoSamples(),
+        environ={},
+    )
+    assert stage.settings == TraceJobDataSettings(job_samples=3, evaluation_split=True)
+    assert (stage.job_samples, stage.evaluation_split) == (3, True)
 
 
 @pytest.mark.unit

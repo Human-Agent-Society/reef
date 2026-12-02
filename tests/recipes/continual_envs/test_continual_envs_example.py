@@ -30,7 +30,7 @@ def test_the_example_waits_for_whole_windows_of_traffic_and_builds_its_generator
     for name, value in environ.items():
         monkeypatch.setenv(name, value)
     resolved, _ = resolve_deployment_config(yaml.safe_load(EXAMPLE.read_text()), None, EXAMPLE)
-    stage = service_config_from_mapping(resolved).pipeline_settings["record2sample"]["config"]
+    stage = service_config_from_mapping(resolved).pipeline_settings["samples"]["config"]
     settings = GeneratedTaskSettings.parse(
         {**stage, "generator-url": "http://127.0.0.1:8910"}, plugin_class=GeneratedTaskSamples
     )

@@ -9,7 +9,7 @@ optimizer step trains one complete step of the search: ``groups_per_step`` group
 rollouts, which the policy of one artifact sampled. ``TTTDGrouping`` holds the samples of a step until every slot
 of its grid has a report. It discards a complete step whose rollouts come from more than one artifact.
 
-The deployment writes the grid one time, under ``recipe.samples`` (``TTTDSettings``). The job-data stage reads
+The deployment writes the grid one time, under ``recipe.samples`` (``TTTDSettings``). The jobs class reads
 the grid from this stage's settings (``jobs.py``).
 """
 
@@ -143,7 +143,7 @@ class TTTDSamples(ReportSamples):
         # 2. The sample is the rollout: the model call that the report references, as a trajectory with the
         #    report's score as its reward. A report without a finite score is refused.
         sample = SampleAssembly(self.settings).build(context, context.require_score())
-        # 3. The sample keeps its place in the grid, from which the job-data stage lays the step out again, and
+        # 3. The sample keeps its place in the grid, from which the jobs class lays the step out again, and
         #    the artifact that sampled it.
         return sample.with_metadata(
             tttd={
