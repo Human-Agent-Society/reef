@@ -44,8 +44,9 @@ cd recipes/sdpo/examples/sciknoweval
 ./run.sh
 ```
 
-[SDPO on SciKnowEval Chemistry](examples/sciknoweval/README.md) samples 32 questions eight times per step and scores
-the test split every five steps. `SDPO_STEPS=2 ./run.sh` checks the stack.
+[SDPO on SciKnowEval and tool use](examples/sciknoweval/README.md) samples 32 questions eight times per step and
+scores the test split every five steps. `SDPO_TASK` chooses one of the five tasks of Table 3 of the paper; `chemistry`
+is the default. `SDPO_STEPS=2 ./run.sh` checks the stack.
 
 ## Configuration
 
@@ -69,9 +70,9 @@ The [settings reference](../../docs/reference/configuration-settings.rst) descri
 
 ## Results
 
-- [SciKnowEval Chemistry](examples/sciknoweval/README.md#results): one 100-step run on Qwen3-8B. Test avg@8 goes
-  from 41.2% to 74.4% at step 75 and ends at 71.7%. The run's teacher restarted from the policy's weights at each
-  step, and its importance weights used the actor's own log-probabilities.
+- [SciKnowEval and tool use](examples/sciknoweval/README.md#results): one 60-step run on Qwen3-8B for each of the
+  five tasks of Table 3. Within the steps that the reference reached in 1 h, the mean of the best test avg@16 is
+  66.0%. The reference code on H100 GPUs gives 67.1%, and the paper gives 66.1%.
 
 ## Files
 
@@ -88,7 +89,7 @@ sdpo/
     algorithm.py         training service: SDPO's settings; a sample's row holds its teacher sequence and weight
     worker.py            GPU workers: the self-teacher's pass before each step, and the loss of each step
   examples/
-    sciknoweval/         the Chemistry split of SciKnowEval on Qwen3-8B
+    sciknoweval/         the five tasks of Table 3 on Qwen3-8B: four SciKnowEval domains and tool use
 ```
 
 The tests are in [`tests/recipes/sdpo/`](../../tests/recipes/sdpo/).

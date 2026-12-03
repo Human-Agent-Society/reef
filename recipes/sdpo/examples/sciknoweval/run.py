@@ -1,8 +1,9 @@
-"""SDPO on SciKnowEval Chemistry, through reef-eval.
+"""SDPO on one task of Table 3 of the paper, through reef-eval.
 
-One rollout is one training run:
+``SDPO_TASK`` names the task (``chemistry`` by default). One rollout is one
+training run:
 
-    train  — reef-eval runs the ``harbor/chemistry`` task under our agent; the
+    train  — reef-eval runs the ``harbor`` task under our agent; the
              agent runs the stage in the task container, which samples each
              step's 32x8 grid through Reef, reports every rollout with its
              coordinates, waits for the step's training snapshot, and evaluates
@@ -27,8 +28,9 @@ from reef_eval import Lab
 HERE = Path(__file__).resolve().parent
 #: Reef serves the trained weights under this name; the stage asks for it.
 MODEL = "reef"
-SCENARIO = os.environ.get("REEF_SCENARIO", "sdpo-chemistry")
-#: The host settings the stage reads in the container; with the scenario they name the run's row.
+TASK = os.environ.get("SDPO_TASK", "chemistry")
+SCENARIO = os.environ.get("REEF_SCENARIO", f"sdpo-{TASK}")
+#: The host settings the stage reads in the container; with the task and the scenario they name the run's row.
 RUN_SETTINGS = (
     "SDPO_STEPS",
     "SDPO_TRAINING_HOURS",
@@ -41,8 +43,8 @@ RUN_SETTINGS = (
 )
 
 settings = {name: os.environ[name] for name in RUN_SETTINGS if name in os.environ}
-key = ":".join(["chemistry", SCENARIO, *(f"{name}={value}" for name, value in settings.items())])
-lab = Lab(Path(os.environ.get("SDPO_RUN_DIR", HERE / "work")) / "lab")
+key = ":".join([TASK, SCENARIO, *(f"{name}={value}" for name, value in settings.items())])
+lab = Lab(Path(os.environ.get("SDPO_RUN_DIR", HERE / "work" / TASK)) / "lab")
 agent = {"name": "harness:HarborAgent", "model_name": MODEL}
-row = asyncio.run(lab.run(str(HERE / "harbor" / "chemistry"), agent, tags={"scenario": SCENARIO, **settings}, key=key))
+row = asyncio.run(lab.run(str(HERE / "harbor"), agent, tags={"task": TASK, "scenario": SCENARIO, **settings}, key=key))
 print(f"rollout {key}: {row.rewards}")
