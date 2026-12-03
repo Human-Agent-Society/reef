@@ -28,8 +28,10 @@ from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
+from reef_client.provider_protocol import MODEL_CALL_ROUTES
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import InferenceUnavailableError, ReefError, UpstreamLimit, UpstreamStatusError
@@ -46,9 +48,6 @@ from reef.inference.interfaces import (
 )
 
 logger = logging.getLogger(__name__)
-
-#: The model call routes that the endpoint answers, as Reef's own inference routes do.
-MODEL_CALL_PATHS = ("/v1/chat/completions", "/v1/responses", "/v1/messages")
 
 #: The most tries of one call that a provider's rate limit refuses (``UpstreamLimit.RATE``), the first one included.
 RATE_LIMIT_TRIES = 5
@@ -96,7 +95,7 @@ RESPONSES_LOG_PROBS = "message.output_text.logprobs"
 
 
 def log_prob_request(path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-    """The call ``payload`` to ``path``, one of ``MODEL_CALL_PATHS``, that also asks for log probabilities and token
+    """The call ``payload`` to ``path``, one of ``MODEL_CALL_ROUTES``, that also asks for log probabilities and token
     IDs: the fields of ``LOG_PROB_FIELDS`` over the caller's, or for ``/v1/responses`` ``RESPONSES_LOG_PROBS`` added
     to its ``include``. The other fields keep the caller's values."""
     if path != "/v1/responses":
@@ -216,7 +215,7 @@ class ArtifactEndpoint:
 
     Values: ``runtime`` is an ``InferenceRuntime`` that serves artifacts on request, and ``artifact``
     the materialized artifact that every call samples. ``served`` is the value that reaches an engine that answers
-    for the artifact, or None for the runtime's own handler. A call to a path outside ``MODEL_CALL_PATHS`` gets 404, a
+    for the artifact, or None for the runtime's own handler. A call to a path outside ``MODEL_CALL_ROUTES`` gets 404, a
     body that is not a JSON object 400, a runtime that admits no call 503, a handler refusal its own status, and
     any other handler failure 502 with the reason. A call that a rate limit refused is sent again (``answer``). A call
     whose body asks for a stream (``"stream": true``) gets the engine's own stream as it comes, its bytes unchanged
@@ -505,7 +504,9 @@ class ArtifactEndpoint:
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
-                if self.path not in MODEL_CALL_PATHS:
+                # The Anthropic SDK posts /v1/messages?beta=true: a route is the path without its query.
+                route = urlsplit(self.path).path
+                if route not in MODEL_CALL_ROUTES:
                     self.reply(404, {"error": {"message": f"no route {self.path}"}})
                     return
                 try:
@@ -518,10 +519,10 @@ class ArtifactEndpoint:
                     return
                 # Each call runs on its own server thread, so it runs the handler in its own event loop, which also
                 # reads the chunks of a stream: they belong to that loop.
-                asyncio.run(self.answer(payload))
+                asyncio.run(self.answer(route, payload))
 
-            async def answer(self, payload: dict[str, Any]) -> None:
-                status, body = await endpoint.answer(self.path, payload)
+            async def answer(self, route: str, payload: dict[str, Any]) -> None:
+                status, body = await endpoint.answer(route, payload)
                 if not isinstance(body, OpenedStream):
                     self.reply(status, body)
                     return

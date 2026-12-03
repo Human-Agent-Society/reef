@@ -60,6 +60,7 @@ from typing import Any
 
 import aiohttp
 from aiohttp import web
+from reef_client.provider_protocol import MODEL_CALL_ROUTES, SSE_DONE, SSEFrameDecoder, frame_data
 from sqlalchemy.exc import SQLAlchemyError
 
 from reef.api.streaming import (
@@ -89,7 +90,6 @@ from reef.inference.interfaces import (
     RuntimeLoadMismatchError,
     StartupSteps,
 )
-from reef.inference.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 from reef.inference.startup import STARTUP_FAILED_PREFIX, reported_steps
 from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, ServedModels, is_recovery
 from reef.storage.scenario.store import ScenarioStorage
@@ -107,8 +107,8 @@ ARTIFACT_HEADER = "x-reef-artifact-id"
 #: Optional strict-call headers: the selected binding and the caller's attempt identifier.
 BINDING_HEADER = "x-reef-binding-id"
 ATTEMPT_HEADER = "x-reef-attempt-id"
-#: The model routes that an inference replica answers.
-INFERENCE_PATHS = ("/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens")
+#: The model routes that an inference replica answers: the model calls, and Anthropic's token count.
+INFERENCE_PATHS = (*MODEL_CALL_ROUTES, "/v1/messages/count_tokens")
 
 
 def startup_error(error: str | None) -> str:

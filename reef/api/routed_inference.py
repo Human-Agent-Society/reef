@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from aiohttp import ClientError
+from reef_client.provider_protocol import stream_events
 
 from reef.api.lifecycle import PendingWrites
 from reef.api.wire import RequestHeaders, parse_request_headers, with_request_tags
@@ -21,7 +22,6 @@ from reef.core.records_types import AgentRecord, RequestType
 from reef.core.values import JsonValue
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceStream
-from reef.inference.provider_protocol import stream_events
 from reef.observability.operations import OperationMeasurement, OperationMetrics
 from reef.routing.manifest import RoutingAdapter, RoutingDecision, RoutingScenario
 from reef.routing.preview import RoutingPreviewClient

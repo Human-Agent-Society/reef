@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from datetime import UTC
 from typing import Any
 
+from reef_client.provider_protocol import provider_headers
+
 from reef.artifact.artifact import Artifact
 from reef.core.config import config_option
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
@@ -30,7 +32,6 @@ from reef.inference.interfaces import (
     InferenceRuntime,
     InferenceStream,
 )
-from reef.inference.provider_protocol import provider_headers
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry, config_secret, config_string
 from reef.inference.residency import ADAPTER_NAME_PREFIX
 
@@ -177,7 +178,7 @@ class ProviderRequestHeaders(RequestHeadersFactory):
     Purpose: an :class:`HttpInferenceHandler` that calls a provider asks it
     for the headers of each call. ``headers(artifact, path)`` returns the
     identity headers of ``artifact`` followed by
-    :func:`~reef.inference.provider_protocol.provider_headers` for ``path``.
+    :func:`~reef_client.provider_protocol.provider_headers` for ``path``.
     """
 
     def __init__(self, api_key: str) -> None:
