@@ -41,7 +41,12 @@ from reef.storage.sql.evaluations import (
 )
 from reef.storage.sql.records import ScopedTable, SQLScenarioDatabase, batches
 from reef.storage.sql.samples import SQLTrainingState, stage_record_table
-from reef.storage.sql.setup import advisory_lock_key, postgres_url, resolve_advisory_lock_namespace, validate_postgres_schema
+from reef.storage.sql.setup import (
+    advisory_lock_key,
+    postgres_url,
+    resolve_advisory_lock_namespace,
+    validate_postgres_schema,
+)
 from reef.storage.sql.tasks import SQLTaskStorage, task_tables
 
 #: The most parameters that one PostgreSQL statement takes.
