@@ -245,6 +245,9 @@ def _fake_postgres_engine(monkeypatch, module_path: str):
         def scalars(self):
             return self
 
+        def mappings(self):
+            return self
+
         def all(self):
             return self._rows
 
@@ -261,7 +264,7 @@ def _fake_postgres_engine(monkeypatch, module_path: str):
             sql = str(stmt.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
             executed.append(sql)
             if "schema_version" in sql and sql.lstrip().upper().startswith("SELECT"):
-                from reef.storage.sql.postgres import POSTGRES_SCHEMA_VERSION
+                from reef.storage.sql.scenario.postgres import POSTGRES_SCHEMA_VERSION
 
                 return FakeResult(rows=[POSTGRES_SCHEMA_VERSION])
             if "data_schema_version" in sql and sql.lstrip().upper().startswith("SELECT"):
