@@ -76,7 +76,9 @@ serving engines. The run's state goes to `work/`.
 ![Test avg@8 against optimizer steps](results/2026-09-28-chemistry-qwen3-8b/learning_curve.png)
 
 One run of 100 steps with seed 42. The actor and the serving engines ran on
-separate GPUs.
+separate GPUs. The run is older than the EMA teacher across jobs and the
+sampler's importance weights: its teacher restarted from the policy's weights
+at each step, and its importance weights used the actor's own log-probabilities.
 
 Test accuracy goes from 41.2% to 66.2% in 15 steps and to 74.4% at step 75.
 It stays between 72% and 74% from step 40 on and ends at 71.7%.

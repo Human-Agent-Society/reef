@@ -29,10 +29,11 @@ inference:
   # Four single-GPU engines on their own four GPUs.
   num-gpus: "4"
   tensor-parallel-size: "1"
+  # SGLang's ServerArgs and RouterArgs receive these values as they are: write numbers, not strings.
   options:
-    router-port: "23002"
-    context-length: "18944"
-    mem-fraction-static: "0.55"
+    router-port: 23002
+    context-length: 18944
+    mem-fraction-static: 0.55
   handler-factory: reef.inference.sglang.chat:SGLangInferenceHandler
   handler-config:
     # The reference samples through vLLM with no nucleus, top-k or repetition
@@ -64,9 +65,9 @@ recipe:
     top-k: "100"
     top-k-source: student
     top-k-distribution: tail
-    # Each job's new driver seeds the EMA teacher from the weights that the job
-    # starts from, so the teacher moves only within a job: a job of one step
-    # trains against a teacher with the student's weights.
+    # The EMA teacher moves 5% toward the policy once per step, from the base
+    # model's weights through the whole run: each Megatron checkpoint holds its
+    # float32 copy, and the next job continues it (teacher-across-jobs, on for SDPO).
     teacher-update-rate: "0.05"
     importance-sampling-level: token
     importance-sampling-cap: "2.0"
@@ -78,9 +79,10 @@ training:
     checkpoint_dir: ${SDPO_RUN_DIR}/checkpoints
     checkpoint_retention:
       # A step saves the HF export and the Megatron checkpoint with its
-      # optimizer state (fp32 master weights and Adam moments), about 130 GB
-      # for Qwen3-8B; the cap keeps the newest one and room for the next.
-      max_storage: 300GB
+      # optimizer state (fp32 master weights and Adam moments) and the EMA
+      # teacher's float32 copy, about 170 GB for Qwen3-8B; the cap keeps the
+      # newest one and room for the next.
+      max_storage: 400GB
       max_storage_fraction: 0.80
       min_free_space_fraction: 0.10
       policy: latest
