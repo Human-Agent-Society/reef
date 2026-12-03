@@ -7,7 +7,13 @@ from typing import Any
 import pytest
 from tests.support.chat_templates import CharTemplate
 
-from reef.core.chat_rendering import RenderedTrajectory, TeacherRequest, render_trajectory, rendered_job_data
+from reef.core.chat_rendering import (
+    RenderedTrajectory,
+    TeacherRequest,
+    needs_rendering,
+    render_trajectory,
+    rendered_job_data,
+)
 from reef.core.job_data import JobData, TrajectorySample
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectories import make_trajectory
@@ -117,6 +123,22 @@ def test_a_teacher_reads_its_request_then_the_students_reply_tokens() -> None:
     assert with_request.training["teacher_tokens"] == [2, 213, 133, 197, 198]
     assert with_own.training["teacher_tokens"] == with_own.training["tokens"] == [2, 213, 9, 197, 198]
     assert "teacher_tokens" not in plain.training
+
+
+def test_a_sample_with_tokens_keeps_them_and_renders_only_its_teacher_request() -> None:
+    sampled = {"tokens": [5, 6, 70, 71], "loss_mask": [1, 1], "rollout_log_probs": [-0.1, -0.2]}
+    with_teacher = teacher_sample(TeacherRequest([{"role": "user", "content": "q!"}])).with_training(**sampled)
+    rollout = teacher_sample(None).with_training(**sampled)
+    data = JobData("d", (with_teacher, rollout))
+    assert needs_rendering(data)
+    rendered, left_out = rendered_job_data(data, CharTemplate())
+    assert left_out == ()
+    teacher, plain = rendered.samples
+    assert {key: teacher.training[key] for key in sampled} == sampled
+    # The request "q!" renders as [2, 213, 133, 9], then the sample's own reply tokens follow verbatim.
+    assert teacher.training["teacher_tokens"] == [2, 213, 133, 9, 70, 71]
+    assert plain is rollout
+    assert not needs_rendering(rendered)
 
 
 def test_a_teacher_sequence_over_its_limit_and_an_unrenderable_trajectory_are_left_out() -> None:

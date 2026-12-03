@@ -1,9 +1,11 @@
 """ATIF trajectories as the token IDs that a training component trains: the conversation in the model's chat template.
 
-The serving inference service returns no tokens and no log-probabilities. A training component that trains tokens
-renders each ATIF trajectory sample itself with its model's chat template (``render_trajectory``), and computes the
-log-probabilities that its objective needs with its own engine. A trajectory whose calls do not extend each other's
-tokens, as with a template that drops earlier turns' reasoning, trains as several segments, one sample each.
+A sample of a call that serving recorded holds the conversation as text. A training component that trains tokens
+renders each such ATIF trajectory sample itself with its model's chat template (``render_trajectory``), and computes
+the log-probabilities that its objective needs with its own engine. A trajectory whose calls do not extend each
+other's tokens, as with a template that drops earlier turns' reasoning, trains as several segments, one sample each.
+A sample whose stage wrote the tokens that serving sampled, as SDPO's does, trains them as they are: the component
+renders only the sample's teacher request (``rendered_job_data``).
 
 ``ChatTemplate`` is the interface of a chat template, and ``TokenizerChatTemplate`` the one of a Hugging Face
 tokenizer. The message helpers bring provider messages into the form that chat templates expect.
@@ -123,8 +125,10 @@ class RenderedTrajectory:
     Values: ``tokens`` is a non-empty list of token IDs. ``loss_mask`` holds one 0 or 1 for each token after the
     generation prompt of the first trained turn, so ``0 < len(loss_mask) < len(tokens)``: 1 on the tokens of each
     trained turn, 0 on the tokens between them. The constructor checks the lengths.
-    Purpose: ``render_trajectory`` makes one for each segment of a trajectory; a training component writes it into
-    the sample's ``extra.reef.training`` as ``tokens`` and ``loss_mask``.
+    Purpose: ``render_trajectory`` makes one for each segment of a trajectory, and ``rendered_samples`` one of the
+    ``tokens`` and ``loss_mask`` that a sample already has; a training component writes it into the sample's
+    ``extra.reef.training`` as ``tokens`` and ``loss_mask``, and renders a teacher sequence from it
+    (``TeacherRequest.teacher_tokens``).
     """
 
     tokens: list[int]
@@ -309,32 +313,45 @@ def recorded_template_arguments(sample: TrajectorySample) -> Mapping[str, Any]:
 
 
 def needs_rendering(data: JobData) -> bool:
-    """Whether ``data`` holds a trajectory sample without ``tokens``, which ``rendered_job_data`` renders."""
-    return any(isinstance(sample, TrajectorySample) and not sample.training.get("tokens") for sample in data.samples)
+    """Whether ``data`` holds a trajectory sample that ``rendered_job_data`` renders (``sample_needs_rendering``)."""
+    return any(isinstance(sample, TrajectorySample) and sample_needs_rendering(sample) for sample in data.samples)
+
+
+def sample_needs_rendering(sample: TrajectorySample) -> bool:
+    """Whether ``rendered_job_data`` renders ``sample``: it has no ``tokens``, or it has ``tokens`` and a teacher
+    request (``TeacherRequest``) but no ``teacher_tokens``."""
+    if not sample.training.get("tokens"):
+        return True
+    return TeacherRequest.of_sample(sample) is not None and not sample.training.get("teacher_tokens")
 
 
 def rendered_job_data(data: JobData, template: ChatTemplate) -> tuple[JobData, tuple[int, ...]]:
-    """``data`` with each trajectory sample that has no ``tokens`` rendered with ``template`` (``render_trajectory``),
-    and the positions in ``data.samples`` of the trajectories that cannot render, which the result leaves out.
+    """``data`` with each trajectory sample that needs rendering (``sample_needs_rendering``) rendered with
+    ``template``, and the positions in ``data.samples`` of the samples that cannot render, which the result leaves out.
 
-    A rendered sample gets ``tokens`` and ``loss_mask`` in its ``extra.reef.training`` and no log-probabilities: the
-    training component computes them with its own weights. A trajectory that renders as ``n > 1`` segments becomes
-    ``n`` consecutive samples, each with ``segment``: ``{"index": i, "count": n}`` with ``0 <= i < n``, and each with
-    the trajectory's group, reward and records. Each recipe decides how its objective counts the segments. A sample
-    with a teacher request (``TeacherRequest``) also gets its ``teacher_tokens``; one whose teacher sequence is longer
-    than the request allows is left out, as is one with a segment longer than its ``extra.reef.max_tokens``, when it
-    names a positive one. A sample with teacher candidates (``teacher_candidates``) gets ``teacher_candidates``: each
-    candidate's hint and teacher sequence; a candidate whose request fails to render drops, and a sample whose
-    candidates all drop is left out. A teacher reads one student reply, so a sample with a teacher request or teacher
-    candidates that renders as several segments is left out. A trajectory with tokens, such as a task rollout of the
-    component, and a task sample stay as they are. A sample renders with ``template`` and the ``chat_template_kwargs``
-    of its last recorded request over the template's own arguments (``recorded_template_arguments``), as the serving
-    engine rendered it.
+    A sample without ``tokens`` renders as its trajectory (``render_trajectory``). It gets ``tokens`` and
+    ``loss_mask`` in its ``extra.reef.training`` and no log-probabilities: the training component computes them with
+    its own weights. A trajectory that renders as ``n > 1`` segments becomes ``n`` consecutive samples, each with
+    ``segment``: ``{"index": i, "count": n}`` with ``0 <= i < n``, and each with the trajectory's group, reward and
+    records. Each recipe decides how its objective counts the segments. A sample with ``tokens`` and a teacher
+    request, such as an SDPO sample of the tokens that serving sampled, is one segment. Its ``tokens``,
+    ``loss_mask`` and ``rollout_log_probs`` stay as they are, and only its teacher request renders.
+
+    A sample with a teacher request (``TeacherRequest``) also gets its ``teacher_tokens``: the request rendered, then
+    the sample's reply tokens verbatim. One whose teacher sequence is longer than the request allows is left out, as
+    is one with a segment longer than its ``extra.reef.max_tokens``, when it names a positive one. A sample with
+    teacher candidates (``teacher_candidates``) gets ``teacher_candidates``: each candidate's hint and teacher
+    sequence; a candidate whose request fails to render drops, and a sample whose candidates all drop is left out. A
+    teacher reads one student reply, so a sample with a teacher request or teacher candidates that renders as several
+    segments is left out. A trajectory with tokens and no teacher request, such as a task rollout of the component,
+    and a task sample stay as they are. A sample renders with ``template`` and the ``chat_template_kwargs`` of its
+    last recorded request over the template's own arguments (``recorded_template_arguments``), as the serving engine
+    rendered it.
     """
     samples: list[Sample] = []
     left_out: list[int] = []
     for index, sample in enumerate(data.samples):
-        if not isinstance(sample, TrajectorySample) or sample.training.get("tokens"):
+        if not isinstance(sample, TrajectorySample) or not sample_needs_rendering(sample):
             samples.append(sample)
             continue
         rendered = rendered_samples(sample, template)
@@ -350,10 +367,17 @@ def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[T
     (``rendered_job_data``)."""
     arguments = recorded_template_arguments(sample)
     sample_template = template.with_arguments(arguments) if arguments else template
-    try:
-        segments = render_trajectory(sample_template, sample.trajectory)
-    except ValueError:
-        return None
+    tokens = sample.training.get("tokens")
+    if tokens:
+        # The tokens that the sample already has, such as the ones that serving sampled, train as they are.
+        segments: tuple[RenderedTrajectory, ...] = (
+            RenderedTrajectory(list(tokens), list(sample.training["loss_mask"])),
+        )
+    else:
+        try:
+            segments = render_trajectory(sample_template, sample.trajectory)
+        except ValueError:
+            return None
     max_tokens = sample.metadata.get("max_tokens")
     if isinstance(max_tokens, int) and max_tokens > 0 and any(len(part.tokens) > max_tokens for part in segments):
         return None
@@ -403,6 +427,7 @@ __all__ = [
     "recorded_template_arguments",
     "render_trajectory",
     "rendered_job_data",
+    "sample_needs_rendering",
     "teacher_candidates",
     "trained_turns",
     "trajectory_tools",

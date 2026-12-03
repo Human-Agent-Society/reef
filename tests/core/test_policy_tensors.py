@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from reef.api.inference_service import provider_response
 from reef.core import AgentRecord, RequestType
 from reef.core.trajectories import source_record_id, trajectory_reward
-from reef.samples.samples import make_multi_turn_policy_trajectory, make_policy_trajectory
+from reef.samples.samples import (
+    SampledTokens,
+    make_multi_turn_policy_trajectory,
+    make_policy_trajectory,
+    recorded_sampled_tokens,
+)
 
 
 def _inference(payload) -> AgentRecord:
@@ -103,6 +110,50 @@ def test_provider_response_drops_the_training_block() -> None:
 
     assert "training" not in answered
     assert response["training"]["rollout_log_probs"] == [-0.25]
+
+
+def sampled_response(**fields: Any) -> dict[str, Any]:
+    """A chat response with what serving returns for ``"logprobs": true`` and ``"return_token_ids": true``,
+    with ``fields`` over the choice's fields."""
+    choice = {
+        "message": {"role": "assistant", "content": "ab"},
+        "token_ids": [7, 8],
+        "logprobs": {"content": [{"token": "a", "logprob": -0.5}, {"token": "b", "logprob": -1.5}]},
+        **fields,
+    }
+    return {"choices": [choice], "prompt_token_ids": [3, 4, 5]}
+
+
+@pytest.mark.unit
+def test_the_sampled_tokens_of_a_call_are_its_responses_ids_and_log_probs() -> None:
+    sampled = recorded_sampled_tokens({"response": sampled_response()})
+
+    assert sampled == SampledTokens([3, 4, 5], [7, 8], [-0.5, -1.5])
+    assert sampled.training_fields() == {
+        "tokens": [3, 4, 5, 7, 8],
+        "loss_mask": [1, 1],
+        "rollout_log_probs": [-0.5, -1.5],
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("missing", ["token_ids", "logprobs", "prompt_token_ids"])
+def test_a_call_that_did_not_ask_for_its_tokens_has_none(missing: str) -> None:
+    response = sampled_response()
+    response.pop(missing, None)
+    response["choices"][0].pop(missing, None)
+
+    assert recorded_sampled_tokens({"response": response}) is None
+
+
+@pytest.mark.unit
+def test_sampled_tokens_need_one_log_probability_for_each_sampled_token() -> None:
+    with pytest.raises(ValueError, match="1 log-probabilities for 2 sampled tokens"):
+        recorded_sampled_tokens(
+            {"response": sampled_response(logprobs={"content": [{"token": "a", "logprob": -0.5}]})}
+        )
+    with pytest.raises(ValueError, match="finite"):
+        SampledTokens([3], [7], [float("-inf")])
 
 
 @pytest.mark.unit

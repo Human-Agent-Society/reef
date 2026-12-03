@@ -25,7 +25,12 @@ from slime.backends.megatron_utils.actor import MegatronTrainRayActor
 from slime.observability.timer import Timer
 from torch_memory_saver import torch_memory_saver
 
-from reef.train.slime_backend.distill.teacher import TEACHER_TAG
+from reef.train.slime_backend.distill.teacher import (
+    TEACHER_TAG,
+    continue_process_teacher,
+    process_teacher_saves,
+    save_process_teacher,
+)
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY
 from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
 from reef.train.slime_backend.reef_adapters.megatron.lora import (
@@ -39,6 +44,7 @@ from reef.train.slime_backend.reef_adapters.megatron.lora_checkpoint import (
 )
 from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import restore_scheduler_progress
 from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
+from reef.train.slime_backend.reef_adapters.training_job.storage import megatron_iteration_path
 from reef.train.slime_backend.reef_adapters.worker_hooks import (
     _loss_family_spec,
     drain_worker_metrics,
@@ -47,6 +53,27 @@ from reef.train.slime_backend.reef_adapters.worker_hooks import (
     resolve_tensor_dtype,
     switch_loss_family,
 )
+
+
+#: The directory of a rollout's Megatron checkpoint that holds its moving distillation teacher, one file per shard.
+TEACHER_CHECKPOINT_DIRECTORY = "distill_teacher"
+
+
+def teacher_shard_file(checkpoint_directory: Path) -> Path:
+    """This rank's file of the moving distillation teacher in ``checkpoint_directory``, a Megatron checkpoint.
+
+    The data-parallel replicas of a dense model hold the same shard and share one file. With expert parallelism
+    each data-parallel rank has a file of its own.
+    """
+    from megatron.core import mpu
+
+    model_shard_name = f"tp{mpu.get_tensor_model_parallel_rank():02d}_pp{mpu.get_pipeline_model_parallel_rank():03d}"
+    shard_name = (
+        f"{model_shard_name}_dp{mpu.get_data_parallel_rank(with_context_parallel=True):03d}"
+        if mpu.get_expert_model_parallel_world_size() > 1
+        else model_shard_name
+    )
+    return checkpoint_directory / TEACHER_CHECKPOINT_DIRECTORY / f"{shard_name}.pt"
 
 
 def _loss_family_hook(args: Any, arg_name: str) -> Any:
@@ -75,6 +102,11 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         result = super().init(args, role, with_ref=with_ref, with_opd_teacher=with_opd_teacher)
         if isinstance(result, int):
             restore_scheduler_progress(args, result, self.opt_param_scheduler)
+        # The moving distillation teacher continues from the copy that the loaded Megatron checkpoint holds
+        # (``MovingCopy.seed``). A first start from the Hugging Face weights loads no checkpoint.
+        if role == "actor" and isinstance(result, int) and args.load and not args.finetune:
+            loaded_rollout_id = result - 1
+            continue_process_teacher(teacher_shard_file(megatron_iteration_path(Path(args.load), loaded_rollout_id)))
         # A LoRA actor's save converts its adapter through Megatron Bridge; the critic saves no adapter.
         self.lora_weight_iterator: MegatronToHfWeightIterator | None = None
         if role == "actor" and megatron_lora_enabled(args):
@@ -164,6 +196,19 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         return drain_worker_metrics()
 
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
+        # The moving teacher goes into the rollout's checkpoint directory before Megatron's save, whose tracker
+        # names the iteration last: a checkpoint that a job resumes from always holds the teacher it saved.
+        # Retention deletes the file with the directory. One data-parallel replica of a dense model writes the
+        # shard, and every rank of an expert-parallel model writes its own.
+        if process_teacher_saves() and self.role == "actor":
+            from megatron.core import mpu
+
+            if (
+                mpu.get_expert_model_parallel_world_size() > 1
+                or mpu.get_data_parallel_rank(with_context_parallel=True) == 0
+            ):
+                checkpoint_directory = megatron_iteration_path(Path(self.args.save), rollout_id)
+                save_process_teacher(self, teacher_shard_file(checkpoint_directory))
         # Not ``@timer``: Slime's own ``save_model`` carries that decorator, and
         # its Timer is a singleton that refuses a second start under the same
         # name ("Timer save_model already started"). Delegating under the

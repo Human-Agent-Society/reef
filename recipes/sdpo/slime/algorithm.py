@@ -5,9 +5,9 @@ the service calls ``prepare_job`` with the job's data, which is one complete sam
 job trains, and no sample has an advantage: the signal of a sample is its teacher's distribution, which the
 workers compute. For each optimizer step, the class parses the options of ``recipe.algorithm``, the ``--sdpo-*``
 flags, into ``SdpoSettings``, checks the backend's arguments, and shapes each sample into the row that the
-workers get: the student's tokens, the teacher sequence, and the sample's weight. The base class
-``DistillAlgorithm`` holds that part, which SDPO shares with SDFT and OPD. This module imports no torch. The loss
-runs on the GPU workers, in the two functions of ``worker.py`` that the class names.
+workers get: the student's tokens with the sampler's log-probabilities, the teacher sequence, and the sample's
+weight. The base class ``DistillAlgorithm`` holds that part, which SDPO shares with SDFT and OPD. This module
+imports no torch. The loss runs on the GPU workers, in the two functions of ``worker.py`` that the class names.
 """
 
 from __future__ import annotations
@@ -28,10 +28,11 @@ class SdpoSettings(DistillAlgorithmSettings):
 
     Section 3 of the reference (lasgroup/SDPO at ``7c457fc1b1f6``,
     ``sdpo.yaml`` and ``actor.yaml``): the model as its own teacher, a copy
-    of the weights that moves toward the policy by 0.05 after every step, the
+    of the weights that moves toward the policy by 0.05 after every step from
+    the first job's weights through every job of the run, the
     generalized Jensen-Shannon divergence over the student's top 100 ids plus
     one bucket for the rest of the vocabulary, and detached per-token
-    importance weights capped at 2.
+    importance weights against the sampler's log-probabilities, capped at 2.
     """
 
     teacher: str = "self"
@@ -40,6 +41,8 @@ class SdpoSettings(DistillAlgorithmSettings):
     top_k_source: str = "student"
     top_k_distribution: str = "tail"
     teacher_update_rate: float = 0.05
+    # One SDPO job is one optimizer step, so the copy moves only when it continues across jobs.
+    teacher_across_jobs: bool = True
     importance_sampling_cap: float = 2.0
     importance_sampling_level: str = "token"
 

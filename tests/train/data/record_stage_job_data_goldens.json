@@ -591,7 +591,25 @@
      ],
      "training": {
       "distill_sample_weight": 0.0,
-      "artifact_id": "slime-v3"
+      "artifact_id": "slime-v3",
+      "tokens": [
+       5,
+       6,
+       7,
+       1,
+       2,
+       3
+      ],
+      "loss_mask": [
+       1,
+       1,
+       1
+      ],
+      "rollout_log_probs": [
+       -0.1,
+       -0.2,
+       -0.3
+      ]
      }
     },
     {
@@ -645,7 +663,25 @@
      ],
      "training": {
       "distill_sample_weight": 1.0,
-      "artifact_id": "slime-v3"
+      "artifact_id": "slime-v3",
+      "tokens": [
+       5,
+       6,
+       7,
+       1,
+       2,
+       3
+      ],
+      "loss_mask": [
+       1,
+       1,
+       1
+      ],
+      "rollout_log_probs": [
+       -0.1,
+       -0.2,
+       -0.3
+      ]
      }
     }
    ],
@@ -709,7 +745,25 @@
      ],
      "training": {
       "distill_sample_weight": 0.0,
-      "artifact_id": "slime-v3"
+      "artifact_id": "slime-v3",
+      "tokens": [
+       5,
+       6,
+       7,
+       1,
+       2,
+       3
+      ],
+      "loss_mask": [
+       1,
+       1,
+       1
+      ],
+      "rollout_log_probs": [
+       -0.1,
+       -0.2,
+       -0.3
+      ]
      }
     },
     {
@@ -763,7 +817,25 @@
      ],
      "training": {
       "distill_sample_weight": 1.0,
-      "artifact_id": "slime-v3"
+      "artifact_id": "slime-v3",
+      "tokens": [
+       5,
+       6,
+       7,
+       1,
+       2,
+       3
+      ],
+      "loss_mask": [
+       1,
+       1,
+       1
+      ],
+      "rollout_log_probs": [
+       -0.1,
+       -0.2,
+       -0.3
+      ]
      }
     }
    ],

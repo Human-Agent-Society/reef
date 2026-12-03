@@ -626,10 +626,17 @@ def sdpo_records(step: int, rollout: int, *, score: float, question: str = "What
         payload={
             "messages": [{"role": "user", "content": question}],
             "tools": [{"type": "function", "function": {"name": "lookup"}}],
-            "tokens": [5, 6, 7, 1, 2, 3],
-            "loss_mask": [1, 1, 1],
-            "rollout_log_probs": [-0.1, -0.2, -0.3],
-            "response": {"choices": [{"message": {"role": "assistant", "content": f"Answer from {name}"}}]},
+            # The response of a request with "logprobs": true and "return_token_ids": true.
+            "response": {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": f"Answer from {name}"},
+                        "token_ids": [1, 2, 3],
+                        "logprobs": {"content": [{"token": "t", "logprob": value} for value in (-0.1, -0.2, -0.3)]},
+                    }
+                ],
+                "prompt_token_ids": [5, 6, 7],
+            },
         },
         artifact_id="slime-v3",
     )
