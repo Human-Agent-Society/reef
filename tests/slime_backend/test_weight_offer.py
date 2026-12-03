@@ -12,7 +12,7 @@ import pytest
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
 from reef.train.slime_backend import weight_offer
-from reef.train.slime_backend.weight_offer import JobWeightOffer, serve_weight_offer
+from reef.train.slime_backend.weight_offer import JobWeightOffer, offer_held_weights, serve_weight_offer
 
 
 class LocalHandle:
@@ -81,7 +81,6 @@ def test_the_driver_pushes_the_first_asked_push_and_returns_a_failure_to_the_cal
     thread, errors = asked_push(offer, "inc:3")
     serve_weight_offer(runner(tmp_path, lambda *args: pushes.append(args)), LocalHandle(offer), 5)
     thread.join(5)
-    assert offer.export_directory() == str((tmp_path / "hf" / "rollout_0").resolve())
     assert pushes == [(["engine"], [2], "inc:3")] and errors == []
 
     def fail(*args):
@@ -97,12 +96,13 @@ def test_the_driver_pushes_the_first_asked_push_and_returns_a_failure_to_the_cal
 
 
 @pytest.mark.unit
-def test_a_driver_without_saved_weights_offers_nothing_and_one_that_is_not_asked_returns_after_its_wait(tmp_path):
+def test_a_driver_offers_only_saved_full_weights_and_returns_after_its_wait_when_no_one_asks(tmp_path):
     offer = JobWeightOffer()
-    serve_weight_offer(runner(tmp_path, None, held=False), LocalHandle(offer), 5)
+    assert not offer_held_weights(runner(tmp_path, None, held=False), LocalHandle(offer))
     assert offer.export_directory() == ""
+    assert offer_held_weights(runner(tmp_path, None), LocalHandle(offer))
+    assert offer.export_directory() == str((tmp_path / "hf" / "rollout_0").resolve())
     serve_weight_offer(runner(tmp_path, None), LocalHandle(offer), 0.05)
-    assert offer.export_directory() != ""
 
 
 @pytest.mark.unit

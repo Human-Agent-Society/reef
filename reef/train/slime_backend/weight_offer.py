@@ -1,10 +1,11 @@
 """A Slime job's offer of the weights that its workers hold, for the NCCL weight push (``reef.core.weight_push``).
 
 With ``inference.nccl-weight-push``, a job's driver runs a ``JobWeightOffer`` from the start of the job. After the
-job's last checkpoint, the driver names that checkpoint's export in the offer and waits up to
-``WEIGHT_OFFER_WAIT_S`` for an inference component to ask for it (``serve_weight_offer``). The driver itself runs
-the push, on its workers; the offer only passes the request and its result. The offer ends with the driver, after
-the first push or the wait.
+job's last checkpoint, the driver names that checkpoint's export in the offer (``offer_held_weights``) before it
+writes the job's result, which lets the component publish the checkpoint. It then waits up to ``WEIGHT_OFFER_WAIT_S``
+for an inference component to ask for it (``serve_weight_offer``). The driver itself runs the push, on its workers;
+the offer only passes the request and its result. The offer ends with the driver, after the first push or the
+wait.
 """
 
 from __future__ import annotations
@@ -113,19 +114,26 @@ def start_weight_offer(job_id: str) -> ActorHandle:
     return offer
 
 
-def serve_weight_offer(runner: SlimeJobRunner, offer: ActorHandle, wait_s: float) -> None:
-    """Offer the weights of the runner's last checkpoint for ``wait_s`` seconds, and run the first push asked for.
+def offer_held_weights(runner: SlimeJobRunner, offer: ActorHandle) -> bool:
+    """Name the runner's ``held_export`` in ``offer``, the driver's ``JobWeightOffer``, and return whether it did.
 
-    ``offer`` is the driver's ``JobWeightOffer``. The call names the runner's ``held_export`` in it, so an inference
-    component that activates that checkpoint asks for a push. It returns at once when the actor holds no saved
-    weights (``held_export`` is None), or adapter weights, or weights that it offloads from the GPUs. Otherwise it
-    returns after the first push, failed or not, or after ``wait_s``. It runs in the driver's main thread, which
-    handles SIGTERM.
+    An inference component that activates that checkpoint then asks for a push. False, and nothing named, when the
+    actor holds no saved weights (``held_export`` is None), or adapter weights, or weights that it offloads from
+    the GPUs.
     """
     export = runner.held_export
     if export is None or runner.lora or runner.args.offload_train:
-        return
+        return False
     ray.get(offer.hold.remote(str(export.resolve())))
+    return True
+
+
+def serve_weight_offer(runner: SlimeJobRunner, offer: ActorHandle, wait_s: float) -> None:
+    """Run the first push that an inference component asks ``offer`` for within ``wait_s`` seconds.
+
+    ``offer`` names the runner's export (``offer_held_weights``). The call returns after the first push, failed or
+    not, or after ``wait_s``. It runs in the driver's main thread, which handles SIGTERM.
+    """
     deadline = time.monotonic() + wait_s
     request = None
     while request is None and (remaining := deadline - time.monotonic()) > 0:

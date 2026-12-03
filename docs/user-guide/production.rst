@@ -446,7 +446,11 @@ NCCL when the version is activated, and the engines read no files:
 - A remote inference component needs ``--shared-filesystem --nccl-weight-push``, the job's Ray cluster, and an NCCL
   connection to the training GPUs.
 
-To check it, the inference component's log reports ``a training job pushed the weights of`` for each version.
+Each push first connects the job and the engines over NCCL, which takes a few seconds. Turn it on only where the
+engines take longer than that to read a version's files, as from a network filesystem.
+
+To check it, the inference component's log shows the engines' ``POST /update_weights_from_distributed`` requests for
+each new version.
 
 Run tasks in sandboxes
 ----------------------

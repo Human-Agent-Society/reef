@@ -414,18 +414,25 @@ def test_with_a_weight_push_a_job_ends_at_its_result_and_the_next_job_stops_the_
 
 
 @pytest.mark.unit
-def test_a_driver_with_a_weight_push_offers_its_weights_after_it_writes_its_result(tmp_path, monkeypatch):
+def test_a_driver_with_a_weight_push_offers_its_weights_before_its_result_and_waits_after_it(tmp_path, monkeypatch):
     calls: dict[str, Any] = {}
     monkeypatch.setattr(
         driver, "start_slime_runner", lambda settings, job, directory, *, serving: Runner(settings, calls, serving)
     )
     monkeypatch.setattr(driver, "start_weight_offer", lambda job_id: f"offer of {job_id}")
 
+    def hold(runner, offer):
+        # The offer names the export before the result lets the component publish the checkpoint.
+        calls["held"] = (offer, (directory / DRIVER_RESULT_FILE).exists())
+        return True
+
     def serve(runner, offer, wait_s):
         calls["served"] = (offer, wait_s, (directory / DRIVER_RESULT_FILE).exists(), "closed" in calls)
 
+    monkeypatch.setattr(driver, "offer_held_weights", hold)
     monkeypatch.setattr(driver, "serve_weight_offer", serve)
     directory = job_directory(tmp_path, batch_for(0), False)
     write_json(directory / DRIVER_FILE, settings_to_json(replace(SETTINGS, weight_push=True)))
     driver.main([str(directory)])
+    assert calls["held"] == ("offer of job-0", False)
     assert calls["served"] == ("offer of job-0", driver.WEIGHT_OFFER_WAIT_S, True, False) and calls["closed"]

@@ -8,10 +8,11 @@ GPUs across jobs; a driver of another job does so while a session runs, and
 otherwise places the job with Slime's own placement and starts no engines
 (``--rollout-num-gpus=0``). The driver trains the job with ``SlimeJobRunner``,
 which records its checkpoints in the directory, and writes the job's metrics to
-``driver-result.json``. With ``weight_push`` in the settings, it then offers the
-weights of the job's last checkpoint to the serving engines for up to
-``WEIGHT_OFFER_WAIT_S`` (``reef.train.slime_backend.weight_offer``), and pushes
-them when an inference component asks. When it exits, also on SIGTERM, it releases its workers
+``driver-result.json``. With ``weight_push`` in the settings, it offers the
+weights of the job's last checkpoint to the serving engines before it writes the
+result, waits up to ``WEIGHT_OFFER_WAIT_S`` after it
+(``reef.train.slime_backend.weight_offer``), and pushes them when an inference
+component asks. When it exits, also on SIGTERM, it releases its workers
 and detaches from the session, or releases the GPUs it placed. A failed job
 exits with a non-zero status and the error on its output.
 
@@ -38,7 +39,12 @@ from reef.train.slime_backend.component import (
     start_slime_runner,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
-from reef.train.slime_backend.weight_offer import WEIGHT_OFFER_WAIT_S, serve_weight_offer, start_weight_offer
+from reef.train.slime_backend.weight_offer import (
+    WEIGHT_OFFER_WAIT_S,
+    offer_held_weights,
+    serve_weight_offer,
+    start_weight_offer,
+)
 
 
 #: How long the disposal of the serving session may take, in seconds.
@@ -80,8 +86,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         offer = start_weight_offer(job.job_id) if settings.weight_push else None
         metrics = runner.run(job, directory)
+        # The result lets the component publish the checkpoint, so the offer names it first.
+        offered = offer is not None and offer_held_weights(runner, offer)
         write_json(directory / DRIVER_RESULT_FILE, {"metrics": dict(metrics)})
-        if offer is not None:
+        if offer is not None and offered:
             serve_weight_offer(runner, offer, WEIGHT_OFFER_WAIT_S)
     finally:
         runner.close()
