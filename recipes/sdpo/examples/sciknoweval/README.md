@@ -28,7 +28,7 @@ harbor/
     stage.py                    the runner: samples each grid, reports it, waits, evaluates
   tests/grade.py                the verifier: the last test score from the runner's curve
 serve.yaml                      the training stack: Qwen3-8B on four GPUs
-results/                        the learning curve of the recorded run
+results/                        the learning curves of the five recorded runs
 ```
 
 ## Choose a task
@@ -100,21 +100,37 @@ scenario is `sdpo-<task>`.
 
 ## Results
 
-RESULTS: added when the five 60-step runs finish.
+One run per task trained Qwen3-8B for 60 steps with seed 42 on eight H100
+GPUs: the actor on four, and four SGLang engines on the other four. The
+reference code ran on four H100 GPUs, once with SDPO and once with GRPO. Its
+GRPO runs use learning rate 1e-6 and mini-batch size 8.
 
-![Test avg@8 against optimizer steps](results/2026-09-28-chemistry-qwen3-8b/learning_curve.png)
+Table 3 of the paper gives the best test avg@16 within 1 h and within 5 h of
+training. This table gives the 1 h value for each run.
 
-One run of 100 steps on Chemistry with seed 42. The actor and the serving
-engines ran on separate GPUs. The run is older than the EMA teacher across
-jobs, the sampler's importance weights and the per-epoch question order: its
-teacher restarted from the policy's weights at each step, its importance
-weights used the actor's own log-probabilities, and its steps could cross
-epochs.
+| Run | Chemistry | Physics | Biology | Materials | Tool use | Mean |
+| --- | --- | --- | --- | --- | --- | --- |
+| This example (SDPO), within the reference's steps | 73.3 | 66.0 | 53.9 | 71.9 | 64.7 | 66.0 |
+| Reference SDPO on 4 x H100 | 72.8 | 67.4 | 54.9 | 71.7 | 68.9 | 67.1 |
+| SDPO in the paper | 73.2 | 66.6 | 50.6 | 72.1 | 68.0 | 66.1 |
+| Reference GRPO on 4 x H100 | 66.3 | 62.0 | 55.1 | 76.1 | 63.1 | 64.5 |
+| GRPO in the paper | 65.9 | 63.8 | 35.1 | 74.3 | 64.9 | 60.8 |
 
-Test accuracy goes from 41.2% to 66.2% in 15 steps and to 74.4% at step 75.
-It stays between 72% and 74% from step 40 on and ends at 71.7%.
+The reference updates the weights of its engines in memory, and it reached 48
+to 52 steps in 1 h. A step of this example takes about 12 minutes. So the
+first row takes the best value up to the step that the reference SDPO reached
+in 1 h on the same task: it compares steps, not hours.
 
-The rollouts stay diverse and the answer format holds through the run. A
-question seen a second time is answered as well as the rest of the grid, so
-the gain is not memorization. Responses shorten from 471 to 216 tokens on the
-test split, and the model answers A less often than the split does.
+![Test avg@16 against training steps on the five tasks, for this example, the reference SDPO and the reference GRPO](results/2026-12-03-table3-qwen3-8b/learning_curves.png)
+
+[`learning_curves.json`](results/2026-12-03-table3-qwen3-8b/learning_curves.json)
+holds the values of the figure.
+
+In the four SciKnowEval tasks, this example is within 1.4 points of the
+reference SDPO. In Tool use it is 4.2 points lower. There, both SDPO runs
+peak and then fall: this example from 64.7 at step 25 to 59.2 at step 60, and
+the reference from 68.9 at step 35 to 48.9 at step 60. So the best value in
+Tool use is a single peak on 68 test questions.
+
+The reference GRPO on H100 scores higher than the paper's GRPO in Biology
+(55.1 against 35.1) and Materials (76.1 against 74.3).
