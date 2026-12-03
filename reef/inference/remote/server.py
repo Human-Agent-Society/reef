@@ -48,6 +48,11 @@ class RemoteInferenceServer:
     from; the map is empty when no engines run. ``shared_filesystem`` is True
     when the component sees the control plane's files at the same paths: then
     a full-weight load may name a directory instead of uploading it.
+    ``nccl_weight_push`` is True only with ``shared_filesystem`` and SGLang
+    engines: then the engines take a named directory's weights from a training
+    job that offers them over NCCL (``reef.core.weight_push``), before they
+    read the directory. The component sets it in the engines' settings
+    (``weight_push``), which the control plane never sets.
     ``owner_sequence`` is the greatest positive serving-owner sequence accepted by this process, initially zero.
     Older owners cannot mutate its engines; the mark survives engine restarts but not a component restart.
     ``pins`` tracks acknowledged bindings and admitted requests on this event loop. ``session`` forwards requests
@@ -79,9 +84,12 @@ class RemoteInferenceServer:
         inference_token: str,
         work_dir: Path,
         shared_filesystem: bool = False,
+        nccl_weight_push: bool = False,
     ) -> None:
         if not engine:
             raise ValueError("the remote inference component needs the engine backend it may start")
+        if nccl_weight_push and (not shared_filesystem or engine != "sglang"):
+            raise ValueError("an NCCL weight push needs SGLang engines and a shared filesystem")
         if not control_token or not inference_token or control_token == inference_token:
             raise ValueError("the remote inference component needs two different non-empty tokens")
         self.engine = engine
@@ -89,6 +97,7 @@ class RemoteInferenceServer:
         self.inference_token = inference_token
         self.work_dir = work_dir
         self.shared_filesystem = shared_filesystem
+        self.nccl_weight_push = nccl_weight_push
         self.lock = asyncio.Lock()
         self.session: ClientSession | None = None
         self.pinned_session: ClientSession | None = None
@@ -275,6 +284,10 @@ class RemoteInferenceServer:
             raise web.HTTPBadRequest(text=f"this component starts only {self.engine!r} engines, not {backend_name!r}")
         if isinstance(num_gpus, bool) or not isinstance(num_gpus, int) or num_gpus <= 0:
             raise web.HTTPBadRequest(text="the engine request needs a positive num_gpus")
+        if "weight_push" in config:
+            raise web.HTTPBadRequest(text="weight_push is this component's own setting: --nccl-weight-push")
+        if self.nccl_weight_push:
+            config = {**config, "weight_push": True}
         pinning = body.get("request_pinning", False)
         if not isinstance(pinning, bool):
             raise web.HTTPBadRequest(text="request_pinning must be a bool")

@@ -636,3 +636,28 @@ def test_retract_flush_preserves_pending_grammar_and_gpu_guards(monkeypatch: pyt
     assert scheduler.is_fully_idle() is False
     future.set_result("compiled grammar")
     assert scheduler.grammar_manager.grammar_queue.pop().grammar.result() == "compiled grammar"
+
+
+def test_the_engine_sends_slime_s_distributed_weight_update_with_serializable_dtypes(monkeypatch):
+    from reef.inference.sglang.engine import ReefSGLangEngine
+
+    calls = []
+    engine = ReefSGLangEngine.__new__(ReefSGLangEngine)
+    monkeypatch.setattr(engine, "_make_request", lambda endpoint, payload: calls.append((endpoint, payload)))
+    torch = pytest.importorskip("torch")
+    engine.update_weights_from_distributed(
+        ["lm_head.weight"], [torch.bfloat16], [torch.Size([8, 4])], "slime-pp_0", weight_version="inc:3"
+    )
+    assert calls == [
+        (
+            "update_weights_from_distributed",
+            {
+                "names": ["lm_head.weight"],
+                "dtypes": ["bfloat16"],
+                "shapes": [[8, 4]],
+                "group_name": "slime-pp_0",
+                "flush_cache": False,
+                "weight_version": "inc:3",
+            },
+        )
+    ]

@@ -305,6 +305,7 @@ class SlimeDeployment(TrainingDeployment):
             "namespace": settings["ray_namespace"],
             "execution": dict(settings["execution_config"]),
             "train_timeout_s": settings["train_timeout_s"],
+            "weight_push": settings["nccl_weight_push"],
             "settings": {
                 **{key: settings[key] for key in ("model_path", "teacher_model_path", "teacher_timeout")},
                 "training_backend_options": options,
@@ -353,6 +354,7 @@ class SlimeComponentFactory(TrainingComponentFactory):
                 ray_address=ray_address,
                 namespace=config["namespace"],
                 train_timeout_s=DEFAULT_TRAIN_TIMEOUT_S if train_timeout_s is None else float(train_timeout_s),
+                weight_push=config["weight_push"],
             )
         )
 

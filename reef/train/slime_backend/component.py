@@ -337,7 +337,10 @@ class SlimeJobRunner(SlimeJobs):
     the paired checkpoints on disk, and has a critic root exactly when a
     critic group trains. ``rollout_group`` is Slime's rollout engines of a
     dataset job or a task job, or None. ``resources`` is the job's Ray session
-    and GPUs, which ``close`` releases.
+    and GPUs, which ``close`` releases. ``held_export`` is the Hugging Face
+    export of the checkpoint that the runner saved after the actor's last
+    training, whose weights the actor holds, or None: before the first save,
+    and from each training until its save.
     """
 
     def __init__(
@@ -359,6 +362,7 @@ class SlimeJobRunner(SlimeJobs):
     ) -> None:
         self.rollout_group = rollout_group
         self.train_timeout_s = train_timeout_s
+        self.held_export: Path | None = None
         #: The chat template of the trained model, made at the first job that renders a trajectory.
         self.template: ChatTemplate | None = None
         self.group = actor_group
@@ -554,6 +558,7 @@ class SlimeJobRunner(SlimeJobs):
         trained, else ``rollout.schedule_state``.
         """
         algorithm, payload = training
+        self.held_export = None
         rollout_data = to_slime_rollout_data(dict(payload), self.objectives)
         if self.score_centering is not None:
             # Torch, like the tensorization that follows; loaded only when the term is on.
@@ -621,6 +626,7 @@ class SlimeJobRunner(SlimeJobs):
             self.critic_group.save_model(rollout.rollout_id, force_sync=True)
         self.storage.complete(job.job_id, rollout.rollout_id, reward=reward)
         self.record_rollout(directory, rollout, schedule_state, metrics)
+        self.held_export = Path(self.args.save_hf.format(rollout_id=rollout.rollout_id))
 
     def run_dataset(
         self, job: TrainingJob, directory: Path, settings: DatasetSettings, save_interval: int | None
@@ -713,6 +719,7 @@ class SlimeJobRunner(SlimeJobs):
                 results = [r for r in read_task_rollout_results(directory) if r.token == tasks.token]
                 check_rollout_can_train(results[results_read:], group_size=2 if has_group_baseline(self.args) else 1)
                 results_read = len(results)
+            self.held_export = None
             self.resolve(self.group.async_train(rollout_id, data))
             rollout_metrics = merge_rank_metrics(self.resolve(self.group.async_pop_metrics()))
             metrics.update(rollout_metrics)
@@ -830,7 +837,9 @@ class SlimeSettings:
     ``execution`` holds the deployment's ``execution`` and ``executors``
     sections, which select the training workers' executor. ``ray_address``
     and ``namespace`` name the Ray cluster the workers run on.
-    ``train_timeout_s`` bounds one worker call, in seconds. The strings are
+    ``train_timeout_s`` bounds one worker call, in seconds. ``weight_push`` is
+    True when each job's driver offers the weights of its last checkpoint to
+    the serving engines (``reef.core.weight_push``). The strings are
     non-empty and the timeout is positive. ``SlimeComponentFactory`` makes the
     value; ``SlimeTrainingComponent`` reads it and hands it to each job's driver, whose
     ``start_slime_runner`` reads it.
@@ -844,6 +853,7 @@ class SlimeSettings:
     namespace: str
     train_timeout_s: float = DEFAULT_TRAIN_TIMEOUT_S
     objectives: RecipeObjectives = NO_RECIPE_OBJECTIVES
+    weight_push: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.objectives, RecipeObjectives):
@@ -862,6 +872,8 @@ class SlimeSettings:
             raise ValueError("SlimeSettings.train_timeout_s must be a number")
         if not self.train_timeout_s > 0:
             raise ValueError("SlimeSettings.train_timeout_s must be positive")
+        if not isinstance(self.weight_push, bool):
+            raise ValueError("SlimeSettings.weight_push must be a bool")
 
 
 class SlimeTrainingComponent(SlimeJobs):
@@ -879,6 +891,10 @@ class SlimeTrainingComponent(SlimeJobs):
     ``close`` stops the driver (SIGTERM, then SIGKILL after
     ``DRIVER_STOP_TIMEOUT_S``); a closed job resumes in a new driver after a
     restart. The next job continues the latest rollout that a driver saved.
+    With ``weight_push``, ``run`` returns when the driver writes its result,
+    and the driver keeps offering the weights of the job's last checkpoint
+    (``offering_driver``). The next job's ``run`` and ``close`` stop it first,
+    so it releases its GPUs; ``offering_driver`` is None otherwise.
     """
 
     def __init__(self, settings: SlimeSettings) -> None:
@@ -901,6 +917,7 @@ class SlimeTrainingComponent(SlimeJobs):
                 "the --megatron-lora-* options with their full names"
             )
         super().__init__(args, lora=lora, objectives=settings.objectives)
+        self.offering_driver: subprocess.Popen[bytes] | None = None
 
     def check_start(self, job: TrainingJob, parameters: SlimeJobParameters) -> None:
         """A job's driver loads the checkpoint that the job continues: any rollout whose Megatron checkpoint
@@ -927,14 +944,23 @@ class SlimeTrainingComponent(SlimeJobs):
             settings.namespace,
         ]
 
+    def stop_offering(self) -> None:
+        """Stop the driver that offers the last job's weights, if one runs, so that it releases its GPUs."""
+        if self.offering_driver is not None:
+            stop_driver(self.offering_driver)
+            self.offering_driver = None
+
     def close_resources(self) -> None:
-        """Dispose the serving session that a task job's driver left: its engines, router and GPUs."""
+        """Stop the offering driver, and dispose the serving session that a task job's driver left: its engines,
+        router and GPUs."""
+        self.stop_offering()
         if not (self.root / SERVING_FILE).exists():
             return
         with open(self.root / SERVING_LOG, "ab") as log:
             subprocess.run(self.dispose_command(), cwd=self.root, stdout=log, stderr=subprocess.STDOUT, check=True)
 
     def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
+        self.stop_offering()
         write_json(directory / DRIVER_FILE, settings_to_json(self.settings))
         (directory / DRIVER_RESULT_FILE).unlink(missing_ok=True)
         with open(directory / DRIVER_LOG, "ab") as log:
@@ -952,9 +978,14 @@ class SlimeTrainingComponent(SlimeJobs):
                 if self.stopping(directory):
                     # A cancelled job already has its result; a closed one resumes after a restart.
                     return {}
+                if self.settings.weight_push and (offered := read_json(directory / DRIVER_RESULT_FILE)) is not None:
+                    # The job ended; its driver now offers the weights of its last checkpoint.
+                    self.offering_driver = driver
+                    return offered["metrics"]
                 time.sleep(1)
         finally:
-            stop_driver(driver)
+            if driver is not self.offering_driver:
+                stop_driver(driver)
         if driver.returncode != 0:
             tail = (directory / DRIVER_LOG).read_text(errors="replace")[-2000:]
             raise RuntimeError(f"the Slime driver exited with {driver.returncode}; the end of {DRIVER_LOG}:\n{tail}")

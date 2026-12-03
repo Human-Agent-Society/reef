@@ -380,3 +380,52 @@ def test_a_failed_job_still_closes_the_driver(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="the workers died"):
         driver.main([str(directory)])
     assert calls["closed"] and not (directory / DRIVER_RESULT_FILE).exists()
+
+
+#: A driver that saves as ``SAVING_DRIVER`` and then offers its weights until it is stopped.
+OFFERING_DRIVER = SAVING_DRIVER + "import time\ntime.sleep(600)\n"
+
+
+@pytest.mark.unit
+def test_with_a_weight_push_a_job_ends_at_its_result_and_the_next_job_stops_the_offering_driver(tmp_path, parsed):
+    component = Component(replace(SETTINGS, weight_push=True))
+    component.script = OFFERING_DRIVER
+    component.start_jobs()
+    try:
+        component.submit(sft_job(component))
+        # The job has its result while its driver still offers the weights.
+        status = finished(component, "job-0")
+        assert status.state == "finished", status.error
+        first = component.offering_driver
+        assert first is not None and first.poll() is None
+        component.script = (
+            "import json, sys, time; from pathlib import Path; "
+            "(Path(sys.argv[1]) / 'driver-result.json').write_text(json.dumps({'metrics': {}})); time.sleep(600)"
+        )
+        component.submit(sft_job(component, "job-1", status.checkpoints[0].path))
+        assert finished(component, "job-1").state == "finished"
+        # The next job's driver started after the offering one stopped, so it had the GPUs.
+        assert first.poll() is not None
+        last = component.offering_driver
+        assert last is not None and last is not first
+    finally:
+        component.close()
+    assert last.poll() is not None and component.offering_driver is None
+
+
+@pytest.mark.unit
+def test_a_driver_with_a_weight_push_offers_its_weights_after_it_writes_its_result(tmp_path, monkeypatch):
+    calls: dict[str, Any] = {}
+    monkeypatch.setattr(
+        driver, "start_slime_runner", lambda settings, job, directory, *, serving: Runner(settings, calls, serving)
+    )
+    monkeypatch.setattr(driver, "start_weight_offer", lambda job_id: f"offer of {job_id}")
+
+    def serve(runner, offer, wait_s):
+        calls["served"] = (offer, wait_s, (directory / DRIVER_RESULT_FILE).exists(), "closed" in calls)
+
+    monkeypatch.setattr(driver, "serve_weight_offer", serve)
+    directory = job_directory(tmp_path, batch_for(0), False)
+    write_json(directory / DRIVER_FILE, settings_to_json(replace(SETTINGS, weight_push=True)))
+    driver.main([str(directory)])
+    assert calls["served"] == ("offer of job-0", driver.WEIGHT_OFFER_WAIT_S, True, False) and calls["closed"]

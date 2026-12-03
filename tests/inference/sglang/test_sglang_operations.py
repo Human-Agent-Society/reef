@@ -231,6 +231,7 @@ def test_worker_reloads_full_weights_into_every_engine(monkeypatch):
 
     monkeypatch.setattr(worker_module.ray, "get", lambda refs: list(refs))
     worker = worker_module.SGLangWorker.__new__(worker_module.SGLangWorker)
+    worker.config = SimpleNamespace(weight_push=False)
     worker.cluster = SimpleNamespace(group=SimpleNamespace(all_engines=[engine(), engine()]))
     backend = SGLangInferenceBackend(UniProcExecutor.from_workers([worker]))
     # A repeated load of the same files reaches every engine again.
@@ -287,3 +288,92 @@ def test_engine_control_reaches_live_engines_and_a_retracting_pause_flushes_thei
         ("live", "flush_cache"),
         ("live", "continue_generation"),
     ]
+
+
+def test_same_weight_files_holds_only_for_links_of_the_same_files(tmp_path):
+    from reef.inference.sglang.worker import same_weight_files
+
+    export, served, copied = tmp_path / "export", tmp_path / "served", tmp_path / "copied"
+    for directory in (export, served, copied):
+        directory.mkdir()
+    for name in ("model-1.safetensors", "model-2.safetensors"):
+        (export / name).write_bytes(b"weights")
+        (served / name).hardlink_to(export / name)
+        (copied / name).write_bytes(b"weights")
+    (served / "config.json").write_text("{}")
+    assert same_weight_files(served, export)
+    # A copy has the same bytes but other inodes.
+    assert not same_weight_files(copied, export)
+    (served / "model-3.safetensors").write_bytes(b"more")
+    assert not same_weight_files(served, export)
+    assert not same_weight_files(tmp_path / "empty", tmp_path / "empty")
+
+
+def test_a_matching_weight_offer_is_one_in_the_offer_namespace_whose_export_holds_the_files(tmp_path, monkeypatch):
+    from reef.core.weight_push import WEIGHT_OFFER_NAMESPACE
+    from reef.inference.sglang import worker as worker_module
+
+    export, other = tmp_path / "export", tmp_path / "other"
+    for directory in (export, other):
+        directory.mkdir()
+        (directory / "model.safetensors").write_bytes(b"weights")
+
+    class Offer:
+        def __init__(self, export):
+            self.export_directory = SimpleNamespace(remote=lambda: export)
+
+    offers = {"ended": None, "other": Offer(str(other)), "idle": Offer(""), "job": Offer(str(export))}
+
+    def get_actor(name, namespace):
+        assert namespace == WEIGHT_OFFER_NAMESPACE
+        if offers[name] is None:
+            raise ValueError(f"no actor {name}")
+        return offers[name]
+
+    named = [{"name": "engine", "namespace": "reef-remote-inference"}] + [
+        {"name": name, "namespace": WEIGHT_OFFER_NAMESPACE} for name in offers
+    ]
+    monkeypatch.setattr(worker_module.ray.util, "list_named_actors", lambda all_namespaces: named)
+    monkeypatch.setattr(worker_module.ray, "get_actor", get_actor)
+    monkeypatch.setattr(worker_module.ray, "get", lambda ref, timeout: ref)
+    assert worker_module.matching_weight_offer(export) is offers["job"]
+    assert worker_module.matching_weight_offer(tmp_path) is None
+
+
+def test_a_worker_with_weight_push_takes_the_offered_weights_and_reads_the_files_when_the_push_fails(monkeypatch):
+    from ray.exceptions import RayTaskError
+
+    from reef.inference.sglang import worker as worker_module
+
+    loads, pushes = [], []
+
+    class Offer:
+        def __init__(self, error):
+            self.push = SimpleNamespace(remote=lambda *args: pushes.append(args) or error)
+
+    def engine():
+        load = SimpleNamespace(remote=lambda **kwargs: loads.append(kwargs) or {"success": True})
+        return SimpleNamespace(update_weights_from_disk=load)
+
+    def get(value, timeout=None):
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    offer = Offer(None)
+    monkeypatch.setattr(worker_module.ray, "get", get)
+    monkeypatch.setattr(worker_module, "matching_weight_offer", lambda directory: offer)
+    worker = worker_module.SGLangWorker.__new__(worker_module.SGLangWorker)
+    worker.config = SimpleNamespace(weight_push=True, gpus_per_engine=2, request_timeout=60)
+    engines = [engine(), engine()]
+    worker.cluster = SimpleNamespace(group=SimpleNamespace(all_engines=engines))
+    worker.load_weights_from_disk("/ckpt/hf", "inc:3")
+    # The offer pushed the weights to both engines, which read no file.
+    assert pushes == [(engines, [2, 2], "inc:3")] and loads == []
+    offer = Offer(RayTaskError("push", "traceback", RuntimeError("NCCL timeout")))
+    worker.load_weights_from_disk("/ckpt/hf", "inc:4")
+    assert loads == [{"model_path": "/ckpt/hf", "runtime_load_id": "inc:4"}] * 2
+    # Without an offer of the same files the engines read them.
+    offer = None
+    worker.load_weights_from_disk("/ckpt/hf", "inc:5")
+    assert len(pushes) == 2 and len(loads) == 4

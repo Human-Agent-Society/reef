@@ -17,7 +17,9 @@ and reads their snapshot-chain records.
 request carried by a job's data. ``reasoning`` splits a sampled reply into its
 reasoning and its answer for ``reef.inference.chat`` and ``reef.tinker.sampling``;
 ``reef.inference`` imports ``reef.tinker``, but the split is here because training
-imports ``reef.tinker`` and never ``reef.inference``.
+imports ``reef.tinker`` and never ``reef.inference``. ``weight_push`` is the
+contract of a training job's weight offer, which training implements and
+inference calls.
 Anything with one consumer stays in that consumer — the ``x-reef-*`` header
 parsing and the HTTP report envelope live in ``reef/api/wire.py`` — while the
 typed report *body* is ``reports/`` here because four packages parse it.

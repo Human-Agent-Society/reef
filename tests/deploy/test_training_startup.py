@@ -648,3 +648,24 @@ def test_slime_serves_on_a_remote_inference_component(tmp_path):
     refused["training"] = {**raw["training"], "colocate": True}
     with pytest.raises(DeployConfigError, match=r"unknown config fields: training\.colocate"):
         resolve_deployment_config(refused, None, tmp_path / "serve.yaml")
+
+
+def test_an_nccl_weight_push_reaches_the_local_component_and_the_slime_drivers(tmp_path):
+    raw = training_config()
+    raw["inference"]["nccl-weight-push"] = True
+    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
+    component = next(service for service in config["processes"] if service["name"] == INFERENCE_COMPONENT_PROCESS)
+    assert component["command"][-1] == "--nccl-weight-push"
+    assert slime_runtime_config(config)["weight_push"] is True
+    raw["inference"]["nccl-weight-push"] = False
+    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
+    component = next(service for service in config["processes"] if service["name"] == INFERENCE_COMPONENT_PROCESS)
+    assert "--nccl-weight-push" not in component["command"]
+    assert slime_runtime_config(config)["weight_push"] is False
+
+
+def test_an_nccl_weight_push_needs_sglang_engines(tmp_path):
+    raw = training_config()
+    raw["inference"].update({"nccl-weight-push": True, "backend": "vllm"})
+    with pytest.raises(DeployConfigError, match="nccl-weight-push needs Reef's SGLang engines"):
+        resolve_deployment_config(raw, None, tmp_path / "serve.yaml")

@@ -198,6 +198,16 @@ class ServiceSettings:
             " snapshot load."
         ),
     )
+    nccl_weight_push: bool = config_option(
+        False,
+        public_path=("inference", "nccl_weight_push"),
+        help=(
+            "Send a new version's full weights from the Slime training job to the SGLang engines over NCCL when it"
+            " is activated, while the job still holds them; otherwise, and when the push fails, the engines read"
+            " the files. Needs one Ray cluster and a shared filesystem; start a remote inference component with"
+            " --nccl-weight-push."
+        ),
+    )
     teacher_model_path: str | None = config_option(
         None, public_path=("teacher", "model_path"), help="Teacher engine HF model or directory; frozen SGLang."
     )
@@ -701,6 +711,8 @@ class ServiceSettings:
             raise ValueError("inference.max-loaded-adapters must be a positive int")
         if not isinstance(self.inference_prefix_sharing, bool):
             raise ValueError("inference.prefix-sharing must be true or false")
+        if not isinstance(self.nccl_weight_push, bool):
+            raise ValueError("inference.nccl-weight-push must be true or false")
         if self.inference_serving is not None and (
             not isinstance(self.inference_serving, str) or not self.inference_serving.strip()
         ):

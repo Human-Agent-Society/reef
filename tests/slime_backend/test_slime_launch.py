@@ -175,6 +175,10 @@ def test_the_factory_builds_only_the_training_component(tmp_path, created_compon
     # Without a configured timeout the component keeps its default worker timeout.
     component_factory(runtime, MODEL, {})
     assert created_components["settings"][1].train_timeout_s == slime_component.DEFAULT_TRAIN_TIMEOUT_S
+    # The drivers offer their weights only with inference.nccl-weight-push.
+    assert settings.weight_push is False
+    component_factory({**runtime, "weight_push": True}, MODEL, {})
+    assert created_components["settings"][2].weight_push is True
 
 
 def test_the_factory_hands_the_drivers_the_reference_of_a_built_in_family(tmp_path, created_components) -> None:

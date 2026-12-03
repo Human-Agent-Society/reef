@@ -84,6 +84,14 @@ def assemble_training_processes(config: dict[str, Any]) -> None:
         validate_no_inference(settings)
     if settings.teacher_model_path and not backend.supports_teacher_engine:
         raise DeployConfigError("selected training backend does not support a teacher engine")
+    if settings.nccl_weight_push and (
+        mode != ENGINES
+        or (settings.inference_backend or "sglang") != "sglang"
+        or (settings.training_backend or "slime") != "slime"
+    ):
+        raise DeployConfigError(
+            "inference.nccl-weight-push needs Reef's SGLang engines and the slime training backend"
+        )
     if settings.algorithm_options and not backend.takes_algorithm_options:
         raise DeployConfigError(
             f"training.backend {settings.training_backend} takes no recipe.algorithm options; set the algorithm's "
