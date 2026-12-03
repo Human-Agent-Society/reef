@@ -1,8 +1,9 @@
-"""GPU workers: TTT-Discover's two hooks on Slime, the KL penalty on the advantages and the loss.
+"""GPU workers: TTT-Discover's two worker functions on Slime, the KL penalty on the advantages and the loss.
 
-Each Megatron worker imports this module when it starts (``TttdAlgorithm.worker_module``). The training service
+``TttdAlgorithm`` names the two functions, in ``token_advantages`` and ``loss``, and each Megatron worker imports
+them when it starts. The training service
 sends the rows of a job with one advantage for each rollout (``TttdAlgorithm.prepare_job``), expanded over the
-tokens of the rollout's response. On each worker, Slime then runs two hooks:
+tokens of the rollout's response. On each worker, Slime then calls the two functions:
 
 - ``tttd_advantages``, in Slime's advantage pass, before the worker trains its rows. Slime first computes the
   log-probability of each sampled token with the weights of the job's start (``log_probs``) and with the frozen
@@ -22,8 +23,6 @@ from numbers import Integral
 from typing import Any
 
 import torch
-
-from reef.train.slime_backend.algorithm import worker_hook
 
 
 def importance_sampling_surrogate(
@@ -47,7 +46,6 @@ def importance_sampling_surrogate(
     return -ratio * advantages.float()
 
 
-@worker_hook("custom_loss_function_path")
 def tttd_loss(
     args: Namespace,
     batch: dict[str, Any],
@@ -119,7 +117,6 @@ def tttd_loss(
     }
 
 
-@worker_hook("custom_advantage_function_path")
 def tttd_advantages(args: Namespace, rollout_data: dict[str, Any]) -> None:
     """Before a worker trains its rows: add the centered KL penalty to the frozen base model to each advantage.
 

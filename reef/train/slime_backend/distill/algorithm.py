@@ -22,13 +22,12 @@ workers the other two.
 
 from __future__ import annotations
 
-import argparse
 import math
 from argparse import Namespace
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from numbers import Integral, Real
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
 from reef.core.trajectories import source_record_id, trajectory_reward
@@ -72,20 +71,42 @@ class DistillAlgorithmSettings:
     token (``token``).
     """
 
+    #: Who scores the student's samples: 'self' is the student's own weights reading the privileged prefix,
+    #: 'separate' another model with the same tokenizer (see teacher_checkpoint).
     teacher: str = "self"
+    #: The per-token divergence: 'forward' is KL(teacher || student), 'reverse' is KL(student || teacher), 'jsd'
+    #: the generalized Jensen-Shannon divergence.
     divergence: str = "forward"
+    #: Keep the teacher's log-probs at K ids per position (see top_k_source) and at the sampled token instead of its
+    #: whole distribution; 0 keeps the whole distribution.
     top_k: int = 0
+    #: Select the top-K ids with the teacher or with the current student before the optimizer step.
     top_k_source: str = "teacher"
+    #: Renormalize the selected K entries, or keep the rest of the vocabulary's mass as a tail bucket.
     top_k_distribution: str = "renormalized"
+    #: For a 'self' teacher: the fraction of the current policy mixed into the teacher's weights after every step
+    #: (the SDFT reference's ref_model_mixup_alpha). 1 makes the current policy the teacher, 0 freezes the initial
+    #: weights.
     teacher_update_rate: float = 0.01
+    #: For a 'separate' teacher: its checkpoint, loaded into the actor's layout beside the student's weights.
     teacher_checkpoint: str = ""
+    #: The teacher engine's base URL.
     teacher_url: str = ""
+    #: The teacher engine's HF model directory, for the check of its tokenizer.
     teacher_model_path: str = ""
+    #: The deadline of one scoring request of the teacher engine, in seconds.
     teacher_timeout: float = 300.0
+    #: The cap of the truncated importance-sampling weight between the policy and the rollout engine's log-probs,
+    #: averaged over the response. 0 turns it off.
     importance_sampling_cap: float = 2.0
+    #: Average the correction weights over each sequence, or apply them at each token.
     importance_sampling_level: str = "sequence"
+    #: Symmetric bound on the sampled reverse-KL teacher/student log-prob difference in the gradient. 0 turns
+    #: clipping off.
     advantage_clip: float = 0.0
+    #: Response tokens at the start of every sample left out of the loss and its denominator.
     skip_response_tokens: int = 0
+    #: For 'jsd': the teacher's weight in the mixture.
     jsd_beta: float = 0.5
 
     def __post_init__(self) -> None:
@@ -247,7 +268,7 @@ TEACHER_BATCH_KEYS = (
 class DistillAlgorithm(SlimeAlgorithm):
     """A per-token divergence between the student and a teacher on the student's own samples.
 
-    Before each step the pre-train hook scores every sample's teacher sequence
+    Before the workers train the samples of a job, ``before_train`` scores every sample's teacher sequence
     with the teacher (the student's own weights reading a privileged prefix,
     or a separate model); the loss then puts the student's distribution at the
     same positions, from the training forward over the plain request, against
@@ -269,9 +290,12 @@ class DistillAlgorithm(SlimeAlgorithm):
     }
     external_batch_keys = ("distill_sample_weights", *TEACHER_BATCH_KEYS)
     rollout_log_skip_keys = ("teacher_tokens", "distill_sample_weights", *TEACHER_BATCH_KEYS)
-    required_objective_hooks = ("custom_loss_function_path", "reef_actor_pre_train_hook_path")
+    # A distillation recipe names both: the teacher's pass before training, and the loss that reads it.
+    required_worker_functions = ("loss", "before_train")
     #: The recipe's settings type, with its defaults.
-    settings_type: type[DistillAlgorithmSettings] = DistillAlgorithmSettings
+    settings_type: ClassVar[type[DistillAlgorithmSettings]] = DistillAlgorithmSettings
+    # Every distillation algorithm's workers read the options as ``args.distill_<name>``.
+    settings_attribute_prefix: ClassVar[str] = "distill"
 
     def __init__(self, teacher: TeacherEngine | None = None) -> None:
         #: The teacher engine a bound instance scores with; None leaves scoring to the actor.
@@ -310,140 +334,6 @@ class DistillAlgorithm(SlimeAlgorithm):
                 "--hidden-dropout 0: the ids come from a forward before the step"
             )
 
-    def parse_specific_options(self, arguments: Sequence[str]) -> tuple[DistillAlgorithmSettings, list[str]]:
-        prefix = f"--{self.loss_family}-"
-        # Field defaults for the help text: a family that requires an option, such as a separate
-        # teacher's checkpoint, has no valid default instance.
-        defaults = {field.name: field.default for field in fields(self.settings_type)}
-        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, argument_default=argparse.SUPPRESS)
-        parser.add_argument(
-            f"{prefix}teacher",
-            dest="teacher",
-            choices=list(TEACHER_SOURCES),
-            help=(
-                "Who scores the student's samples: 'self' is the student's own weights reading the privileged "
-                "prefix, 'separate' another model with the same tokenizer (see teacher-checkpoint). "
-                f"Default {defaults['teacher']}."
-            ),
-        )
-        parser.add_argument(
-            f"{prefix}divergence",
-            dest="divergence",
-            choices=list(DIVERGENCES),
-            help=(
-                "The per-token divergence: 'forward' is KL(teacher || student), 'reverse' is KL(student || "
-                f"teacher), 'jsd' the generalized Jensen-Shannon divergence. Default {defaults['divergence']}."
-            ),
-        )
-        parser.add_argument(
-            f"{prefix}top-k",
-            dest="top_k",
-            type=int,
-            help=(
-                "Keep the teacher's log-probs at K ids per position (see top-k-source) and at the sampled token "
-                f"instead of its whole distribution; 0 keeps the whole distribution. Default {defaults['top_k']}."
-            ),
-        )
-        parser.add_argument(
-            f"{prefix}teacher-update-rate",
-            dest="teacher_update_rate",
-            type=float,
-            help=(
-                "For a 'self' teacher: the fraction of the current policy mixed into the teacher's weights after "
-                "every step (the SDFT reference's ref_model_mixup_alpha). 1 makes the current policy the teacher, "
-                f"0 freezes the initial weights. Default {defaults['teacher_update_rate']}."
-            ),
-        )
-        parser.add_argument(
-            f"{prefix}teacher-checkpoint",
-            dest="teacher_checkpoint",
-            help="For a 'separate' teacher: its checkpoint, loaded into the actor's layout beside the student's weights.",
-        )
-        parser.add_argument(
-            f"{prefix}importance-sampling-cap",
-            dest="importance_sampling_cap",
-            type=float,
-            help=(
-                "Cap of the truncated importance-sampling weight between the policy and the rollout engine's "
-                f"log-probs, averaged over the response. 0 disables it. Default {defaults['importance_sampling_cap']}."
-            ),
-        )
-        parser.add_argument(
-            f"{prefix}advantage-clip",
-            dest="advantage_clip",
-            type=float,
-            help=(
-                "Symmetric bound on the sampled reverse-KL teacher/student log-prob difference used in the gradient. "
-                f"0 disables clipping. Default {defaults['advantage_clip']}."
-            ),
-        )
-        parser.add_argument(
-            f"{prefix}skip-response-tokens",
-            dest="skip_response_tokens",
-            type=int,
-            help=(
-                "Response tokens at the start of every sample left out of the loss and its denominator. "
-                f"Default {defaults['skip_response_tokens']}."
-            ),
-        )
-        parser.add_argument(
-            f"{prefix}jsd-beta",
-            dest="jsd_beta",
-            type=float,
-            help=f"For 'jsd': the teacher's weight in the mixture. Default {defaults['jsd_beta']}.",
-        )
-        parser.add_argument(
-            f"{prefix}top-k-source",
-            dest="top_k_source",
-            choices=("teacher", "student"),
-            help="Select top-K ids using the teacher or the current student before the optimizer step.",
-        )
-        parser.add_argument(
-            f"{prefix}top-k-distribution",
-            dest="top_k_distribution",
-            choices=("renormalized", "tail"),
-            help="Renormalize the selected K entries, or retain the remaining vocabulary mass as a tail bucket.",
-        )
-        parser.add_argument(
-            f"{prefix}importance-sampling-level",
-            dest="importance_sampling_level",
-            choices=("sequence", "token"),
-            help="Average correction weights per sequence, or apply them independently at each token.",
-        )
-        parser.add_argument(f"{prefix}teacher-url", dest="teacher_url", help="The teacher engine's base URL.")
-        parser.add_argument(
-            f"{prefix}teacher-model-path",
-            dest="teacher_model_path",
-            help="The teacher engine's HF model directory, for tokenizer validation.",
-        )
-        parser.add_argument(
-            f"{prefix}teacher-timeout",
-            dest="teacher_timeout",
-            type=float,
-            help="Deadline of one teacher engine scoring request in seconds.",
-        )
-        options, remaining = parser.parse_known_args(list(arguments))
-        return self.settings_type(**vars(options)), remaining
-
-    def apply_driver_options(self, args: Namespace, options: object | None) -> None:
-        super().apply_driver_options(args, options)
-        settings = options if isinstance(options, DistillAlgorithmSettings) else self.settings_type()
-        args.distill_teacher = settings.teacher
-        args.distill_divergence = settings.divergence
-        args.distill_top_k = settings.top_k
-        args.distill_top_k_source = settings.top_k_source
-        args.distill_top_k_distribution = settings.top_k_distribution
-        args.distill_teacher_update_rate = settings.teacher_update_rate
-        args.distill_teacher_checkpoint = settings.teacher_checkpoint
-        args.distill_teacher_url = settings.teacher_url
-        args.distill_teacher_model_path = settings.teacher_model_path
-        args.distill_teacher_timeout = settings.teacher_timeout
-        args.distill_importance_sampling_cap = settings.importance_sampling_cap
-        args.distill_importance_sampling_level = settings.importance_sampling_level
-        args.distill_advantage_clip = settings.advantage_clip
-        args.distill_skip_response_tokens = settings.skip_response_tokens
-        args.distill_jsd_beta = settings.jsd_beta
-
     def bind(
         self,
         config: object | None = None,
@@ -452,8 +342,7 @@ class DistillAlgorithm(SlimeAlgorithm):
         critic_only_steps: int = 0,
     ) -> DistillAlgorithm:
         # A checkpoint teacher travels on args; a teacher engine is scored by the bound instance.
-        if config is not None and not isinstance(config, DistillAlgorithmSettings):
-            raise TypeError(f"{self.loss_family} algorithm config must be {self.settings_type.__name__}")
+        self.check_settings(config)
         if isinstance(config, DistillAlgorithmSettings) and config.teacher_url:
             teacher = TeacherEngine(
                 url=config.teacher_url,
@@ -484,21 +373,7 @@ class DistillAlgorithm(SlimeAlgorithm):
 def settings_from_args(args: Namespace) -> DistillAlgorithmSettings:
     """The family's settings as the training component stamped them on ``args`` (worker side)."""
     return DistillAlgorithmSettings(
-        teacher=args.distill_teacher,
-        divergence=args.distill_divergence,
-        top_k=args.distill_top_k,
-        top_k_source=args.distill_top_k_source,
-        top_k_distribution=args.distill_top_k_distribution,
-        teacher_update_rate=args.distill_teacher_update_rate,
-        teacher_checkpoint=args.distill_teacher_checkpoint,
-        teacher_url=args.distill_teacher_url,
-        teacher_model_path=args.distill_teacher_model_path,
-        teacher_timeout=args.distill_teacher_timeout,
-        importance_sampling_cap=args.distill_importance_sampling_cap,
-        importance_sampling_level=args.distill_importance_sampling_level,
-        advantage_clip=args.distill_advantage_clip,
-        skip_response_tokens=args.distill_skip_response_tokens,
-        jsd_beta=args.distill_jsd_beta,
+        **{option.name: getattr(args, f"distill_{option.name}") for option in fields(DistillAlgorithmSettings)}
     )
 
 

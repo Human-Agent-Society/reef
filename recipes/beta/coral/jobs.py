@@ -27,7 +27,7 @@ def coral_group_id(sample: TrajectorySample) -> str:
 
 
 class CoralJobData(Jobs):
-    """CORAL's job-data stage: the samples of complete sibling groups become the data of one job.
+    """CORAL's jobs class: the samples of complete sibling groups become the data of one job.
 
     Values: the fields of ``Jobs``; ``settings`` is a ``JobsSettings`` (``buffer_size`` and
     ``job_samples``), which a deployment sets under ``recipe.jobs``.

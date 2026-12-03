@@ -46,9 +46,8 @@ from reef.train.tinker_backend.client import TinkerClient
 from reef.train.tinker_backend.component import TinkerJobParameters, TinkerTrainingComponent
 from reef.train.tinker_backend.config import TinkerSettings
 from reef.train.tinker_backend.launch import TinkerDeployment, component_factory
-from reef.train.tinker_backend.loss_families import resolve_loss_family
-from reef.train.tinker_backend.losses import ImportanceSamplingLoss, TokenRow
-from reef.train.tinker_backend.objectives import TinkerObjective
+from reef.train.tinker_backend.losses import CrossEntropyLoss, ImportanceSamplingLoss, TokenRow
+from reef.train.tinker_backend.objectives import resolve_objective
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.schedule import StepScheduling
 from reef.train.tinker_backend.signals import TrainingSignal
@@ -112,15 +111,13 @@ class RemoteClient(TinkerClient, TinkerSampler):
         self.closed = True
 
 
-class SampleObjective(TinkerObjective):
-    loss_family = "importance_sampling"
+class SampleObjective(ImportanceSamplingLoss):
+    """An algorithm on importance sampling whose advantage of the ``i``-th sample is ``i + 1``."""
+
     name = "tinker-test-objective"
+    action = "train"
 
-    def __init__(self):
-        self.loss_family = "importance_sampling"
-        self.action = "train"
-
-    def prepare(self, batch, state):
+    def prepare_job(self, batch, state):
         return TrainingSignal(
             self.action,
             {"steps": state.get("steps", 0) + 1},
@@ -128,38 +125,23 @@ class SampleObjective(TinkerObjective):
         )
 
 
-class TttdLossObjective(SampleObjective):
-    """The sample objective trained with TTTD's Tinker loss instead of importance sampling."""
+class TttdLossObjective(TttdTinkerAlgorithm):
+    """The sample algorithm's job preparation on TTTD's Tinker loss instead of importance sampling."""
 
     name = "tinker-test-tttd-objective"
-
-    def __init__(self):
-        super().__init__()
-        self.loss_family = "tttd"
+    action = "train"
+    prepare_job = SampleObjective.prepare_job
 
 
 class SkippingObjective(SampleObjective):
-    """The sample objective that skips every job's data."""
+    """The sample algorithm that skips every job's data."""
 
     name = "tinker-test-skipping-objective"
-
-    def __init__(self):
-        super().__init__()
-        self.action = "skip"
-
-
-class SaoLossObjective(SampleObjective):
-    """The sample objective on a loss family that Tinker does not have."""
-
-    name = "tinker-test-sao-objective"
-
-    def __init__(self):
-        super().__init__()
-        self.loss_family = "sao"
+    action = "skip"
 
 
 class GroupedEpochsObjective(SampleObjective):
-    """The sample objective that keeps comparison sets together and trains more than one epoch."""
+    """The sample algorithm that keeps comparison sets together and trains more than one epoch."""
 
     name = "tinker-test-grouped-epochs-objective"
     supports_multiple_epochs = True
@@ -176,7 +158,6 @@ OBJECTIVES = RecipeObjectives(
                 SampleObjective,
                 TttdLossObjective,
                 SkippingObjective,
-                SaoLossObjective,
                 GroupedEpochsObjective,
             )
         },
@@ -300,7 +281,7 @@ def empty_artifact(tmp_path):
 
 
 def test_a_job_saves_one_checkpoint_and_the_next_job_continues_from_it(component, client, objective):
-    # The record-to-sample stage decides which samples are too stale; the component trains what it receives.
+    # The samples class decides which samples are too stale; the component trains what it receives.
     first = train(component, JobData("older", (item("old:0"),)), objective.name)
     assert first.state == "finished" and first.metrics["optimizer_steps"] == 1
     (checkpoint,) = first.checkpoints
@@ -650,11 +631,11 @@ def test_exclusive_state_dir_and_model_validation(component, config, inference, 
         component.import_start(tmp_path / "other")
 
 
-def test_skip_and_unsupported_loss_do_not_mutate_remote(component, client):
+def test_skip_and_an_algorithm_of_another_backend_do_not_mutate_remote(component, client):
     skipped = train(component, batch(), SkippingObjective.name)
     assert skipped.state == "finished" and skipped.checkpoints == ()
-    refused = train(component, batch(2), SaoLossObjective.name)
-    assert refused.state == "failed" and "unsupported Tinker loss" in refused.error
+    with pytest.raises(ValueError, match="must name a class that inherits TinkerAlgorithm"):
+        train(component, batch(2), "recipes.sao.slime.algorithm:SaoAlgorithm")
     assert not client.calls
 
 
@@ -673,7 +654,8 @@ def test_a_method_whose_loss_has_no_kl_penalty_is_refused_before_training(
     assert client.calls == []
     # TTTD's loss trains the configured KL penalty.
     assert train(component, batch(), second_objective.name, kl_coef=0.1).state == "finished"
-    assert client.calls[-1][2] is resolve_loss_family("tttd", OBJECTIVES)
+    # The job's algorithm is its loss.
+    assert isinstance(client.calls[-1][2], TttdLossObjective)
 
 
 def test_a_schedule_counts_optimizer_steps_across_jobs_and_restarts(config, client, objective):
@@ -817,8 +799,8 @@ def test_loss_alignment_mask_and_ttdd_centered_kl():
     inputs = TttdTinkerAlgorithm().inputs(rows, [[-0.5, -0.8], [-0.7]], kl_coef=0.1)
     assert inputs[0]["advantages"] == pytest.approx([0, 1.99, 2.0])
     assert inputs[1]["advantages"] == pytest.approx([-0.99])
-    assert resolve_loss_family("tttd", OBJECTIVES).needs_base_logprobs
-    assert isinstance(resolve_loss_family("tttd", OBJECTIVES), TttdTinkerAlgorithm)
+    assert resolve_objective("tttd", OBJECTIVES).needs_base_logprobs
+    assert isinstance(resolve_objective("tttd", OBJECTIVES), TttdTinkerAlgorithm)
 
 
 @pytest.mark.parametrize(
@@ -1045,7 +1027,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
 
         @classmethod
         def pipeline_spec(cls):
-            return PipelineSpec(record2sample=ThresholdSamples, sample2job=ThresholdJobData)
+            return PipelineSpec(samples=ThresholdSamples, sample2job=ThresholdJobData)
 
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     settings = TinkerSettings(state_dir=str(tmp_path / "runtime"))
@@ -1227,7 +1209,8 @@ def test_sft_trains_tinker_cross_entropy_on_the_target_tokens_without_rollout_lo
         data, "sft", {}, StepScheduling(), batch_size=2, kl_coef=0.0, score_centering=None, objectives=OBJECTIVES
     )
 
-    loss = resolve_loss_family("sft")
+    loss = step.loss
+    assert isinstance(loss, CrossEntropyLoss)
     (rows,) = step.steps
     assert loss.loss_fn == "cross_entropy"
     # Position i predicts token i+1: the two prompt positions before the target weigh 0.

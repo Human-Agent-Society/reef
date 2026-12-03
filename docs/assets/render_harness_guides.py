@@ -99,7 +99,7 @@ def method_step(theme: str, fonts) -> str:
         o.append(card(p, left, row + 8, STEP_COL, "store", title, line))
     for row, (title, line) in zip(STEP_ROWS, outputs, strict=True):
         o.append(card(p, right, row + 8, STEP_COL, "store", title, line))
-    o.append(card(p, middle, STEP_ROWS[0] + 8, STEP_COL, "machine", "Method", "`run(job)", number=1))
+    o.append(card(p, middle, STEP_ROWS[0] + 8, STEP_COL, "machine", "Algorithm", "`run(job)", number=1))
     o.append(card(p, middle, STEP_ROWS[-1] + 8, STEP_COL, "reef", "Services", "`models · check · evaluate"))
 
     # The workspace goes into the method; what the method writes comes back out.

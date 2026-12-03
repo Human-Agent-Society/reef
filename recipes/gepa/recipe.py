@@ -24,7 +24,7 @@ from reef.core.reports import ScoredRolloutReport
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.samples.traces import TraceSamples
-from reef.train.harness_backend.contract import Method
+from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.pipeline import PipelineSettings
 from reef.train.sample2job.traces import TraceJobData, TraceJobDataSettings
 
@@ -88,7 +88,7 @@ class GEPARecipe(HarnessEvolutionRecipe):
         sample2job = stages.sample2job
         stage_class = sample2job.plugin_class
         try:
-            method = Method.reference(self.evolution.method, setting="evolution.method")
+            method = HarnessAlgorithm.reference(self.evolution.method, setting="evolution.method")
             if method.plugin_class is not GEPA or not issubclass(stage_class, TraceJobData):
                 # ``check_method`` refuses another method; a stage of another kind keeps its own job size.
                 return stages

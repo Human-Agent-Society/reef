@@ -21,7 +21,6 @@ from tests.support.distill_cpu import FakeActor, install_cpu_batch_adapters, stu
 
 from recipes.sdft.slime import worker
 from recipes.sdft.slime.algorithm import SdftAlgorithm, SdftSettings
-from reef.train.slime_backend.algorithm import WORKER_HOOKS
 from reef.train.slime_backend.distill import objective, teacher
 from reef.train.slime_backend.loss_families import resolve_objective_paths
 
@@ -236,5 +235,3 @@ def test_a_worker_resolves_the_two_functions_that_the_class_names() -> None:
 
     assert args.custom_loss_function_path == "recipes.sdft.slime.worker.sdft_loss"
     assert args.reef_actor_pre_train_hook_path == "recipes.sdft.slime.worker.sdft_actor_pre_train"
-    # The worker module registers nothing: it has no decorator.
-    assert "recipes.sdft.slime.worker" not in WORKER_HOOKS

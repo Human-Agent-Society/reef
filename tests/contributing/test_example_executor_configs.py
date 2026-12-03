@@ -128,7 +128,7 @@ def test_openclawrl_isolates_external_models_from_reef_training():
         assert int(command[command.index("--tp") + 1]) == len(pools[name])
         assert "RAY_ADDRESS" not in compose[name].get("environment", {})
     prm = compose["prm"]["command"]
-    judging = config["pipeline"]["record2sample"]["config"]
+    judging = config["pipeline"]["samples"]["config"]
     assert judging["prm-url"] == f"http://127.0.0.1:{prm[prm.index('--port') + 1]}"
     assert judging["prm-tokenizer-path"] == prm[prm.index("--model-path") + 1]
     assert compose["reef"]["depends_on"] == {"prm": {"condition": "service_healthy"}}

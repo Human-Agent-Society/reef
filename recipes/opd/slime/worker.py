@@ -1,8 +1,9 @@
-"""GPU workers: OPD's two hooks of an optimizer step, the teacher's scores and the loss.
+"""GPU workers: OPD's two worker functions, the teacher's scores and the loss.
 
-Each Megatron worker imports this module when it starts (``OpdAlgorithm.worker_module``). For each optimizer
-step it calls ``opd_actor_pre_train`` once, with the samples of the step. It then calls ``opd_loss`` for each
-micro-batch, with the logits of the training forward pass.
+``OpdAlgorithm`` names the two functions, in ``before_train`` and ``loss``, and each Megatron worker imports them
+when it starts. Before a worker trains the samples of a job, it calls ``opd_actor_pre_train`` once, with those
+samples. It then calls ``opd_loss`` for each micro-batch of each optimizer step, with the logits of the training
+forward pass.
 
 A sample holds one token sequence: the request, then the student's reply (``samples.py``). The teacher is a
 separate, frozen model with the student's token ids. It reads that same sequence, so the teacher and the student
@@ -24,7 +25,6 @@ from typing import Any
 
 import torch
 
-from reef.train.slime_backend.algorithm import worker_hook
 from reef.train.slime_backend.distill import DistillAlgorithmSettings, settings_from_args
 from reef.train.slime_backend.distill.objective import (
     batch_sample_weights,
@@ -57,11 +57,11 @@ def outside_opd_method(args: Namespace, settings: DistillAlgorithmSettings) -> b
     )
 
 
-@worker_hook("reef_actor_pre_train_hook_path")
 def opd_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
-    """Before each optimizer step: the batch gets the teacher's log-probability of each token of every reply.
+    """Before the worker trains the samples of a job: the teacher's log-probability of each token of every reply.
 
-    ``rollout_data`` holds the samples of the step. After the hook it holds
+    ``OpdAlgorithm.before_train`` names this function. ``rollout_data`` holds the worker's samples. After the
+    function it holds
     ``distill_teacher_sampled_log_probs``: for each sample, the teacher's log-probability of each token that the
     student sampled. It also holds the teacher's ``top_k`` ids and their log-probabilities, which OPD's loss
     does not read.
@@ -90,7 +90,6 @@ def opd_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
         compute_teacher_rows(actor, rollout_data, teacher_checkpoint, settings)
 
 
-@worker_hook("custom_loss_function_path")
 def opd_loss(
     args: Namespace,
     batch: dict[str, Any],

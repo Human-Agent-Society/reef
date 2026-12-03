@@ -1,8 +1,7 @@
 """The worker side of a distillation family: the divergences over the vocabulary shards, the loss and the teacher hook.
 
 A recipe's worker module holds the two worker functions of its algorithm: its
-class names them in ``loss`` and ``before_step``, or the module registers them
-with ``@worker_hook``, the older form. A function
+class names them in ``loss`` and ``before_train``. A function
 either forwards to :func:`distill_loss` and :func:`distill_actor_pre_train`,
 which cover every setting of a distillation family, or it writes the steps of
 its own method with the step functions that :func:`distill_loss` is made of:
@@ -675,7 +674,7 @@ def check_teacher_engine_columns(rollout_data: dict[str, Any]) -> None:
 
 
 def distill_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
-    """``--reef-actor-pre-train-hook-path`` entry point: score every teacher sequence before the step.
+    """The ``before_train`` function of a distillation family: score every teacher sequence before the workers train.
 
     A teacher engine scored the batch in the training component already: the hook only checks its columns
     (``check_teacher_engine_columns``). Else the teacher is the one of this worker process

@@ -22,9 +22,10 @@ from reef.storage.data.job_data import LocalJobData
 from reef.storage.durable_files import read_json
 from reef.train.component import TrainingJob
 from reef.train.slime_backend import rollout_group as rollout_group_module
+from reef.train.slime_backend.algorithm import SlimeAlgorithm
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.harbor_rollouts import TASK_ROLLOUTS_FILE, TaskJobSource
-from reef.train.slime_backend.objectives import SlimeObjective
+from reef.train.slime_backend.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
 
 OBJECTIVE = "slime_dataset"
@@ -263,23 +264,27 @@ def test_slimes_options_that_cannot_work_refuse_a_task_job_at_submit(tmp_path, t
     assert events == []
 
 
-class ImportanceSamplingObjective(SlimeObjective):
-    """A method that a deployment provides, on the importance_sampling family."""
+class ImportanceSamplingObjective(ImportanceSamplingAlgorithm):
+    """A method that a deployment provides, on the importance_sampling family of its base."""
 
     name = "test-importance-sampling"
-    loss_family = "importance_sampling"
 
-    def prepare(self, data, state):
+    def prepare_job(self, data, state):
         raise AssertionError("a checked job prepares nothing")
 
 
-class ElsewhereObjective(SlimeObjective):
-    """A method whose loss family only another backend trains."""
+class ElsewhereObjective(SlimeAlgorithm):
+    """A method by reference whose loss family neither the recipe nor Slime's built-ins name, so that the driver
+    cannot find it by its family."""
 
     name = "elsewhere"
     loss_family = "only-on-another-backend"
+    loss_type = "policy_loss"
 
-    def prepare(self, data, state):
+    def validate_specific_args(self, args, source):
+        pass
+
+    def prepare_job(self, data, state):
         raise AssertionError("a refused job prepares nothing")
 
 

@@ -28,11 +28,11 @@ class TrajectorySample:
     Values: ``trajectory`` is a mapping with an ``ATIF-v`` ``schema_version``,
     an ``agent`` object and a non-empty ``steps`` list. ``group_id`` is None or
     a string. ``source_agent_record_ids`` is a tuple of the non-empty IDs of
-    the agent records the trajectory came from. Purpose: the record-to-sample
+    the agent records the trajectory came from. Purpose: the samples
     stage makes the value, and the training component reads it.
 
     The document is the single source of trajectory data. Reef-specific feedback, captured provider records and
-    the training fields live in ``extra.reef``. A sample that a record-to-sample stage makes carries no tokens: the
+    the training fields live in ``extra.reef``. A sample that a samples class makes carries no tokens: the
     training component renders it (``reef.core.chat_rendering``) and writes the tokens into ``training``. A task
     rollout of a training component carries the exact tokens that its engine sampled. Full ATIF validation and
     algorithm-required fields belong to the consumer. A ``group_id`` names the comparison group of the trajectory
@@ -143,7 +143,7 @@ class TaskSample:
     the non-empty IDs of the agent records the task came from, and
     ``metadata`` a mapping. ``files`` names the directory in the task file store, or is None for a directory that
     the store does not keep; ``task_path`` is then the only place of the files, and the sample cannot go into a job
-    data directory. Purpose: the record-to-sample stage makes the value,
+    data directory. Purpose: the samples class makes the value,
     and a training component that runs task jobs reads it.
 
     The path is resolved in the consuming algorithm's execution environment;
@@ -167,7 +167,7 @@ class TaskSample:
 
 
 #: One sample of job data: a trajectory that trains as it is, or a Harbor task that the training component rolls
-#: out. The record-to-sample stage makes samples, ``job_samples`` and ``buffer_size`` count them, and
+#: out. The samples class makes samples, ``job_samples`` and ``buffer_size`` count them, and
 #: ``JobData.samples`` holds them.
 Sample = TrajectorySample | TaskSample
 SampleKind = Literal["trajectory", "task"]
@@ -239,7 +239,7 @@ class JobData:
     ``<scenario>:data:<number>`` for automatic data and
     ``<scenario>:request:<request id>`` for a request's data.
     ``samples`` is a tuple of ``TrajectorySample`` and ``TaskSample`` values in
-    the order of the sample-to-job stage; it can be empty, for a harness step
+    the order of the jobs class; it can be empty, for a harness step
     that runs a request with no held samples. ``request`` is the training request that
     the data carries, or None. The constructor refuses other sample types.
     ``written_samples`` is None for data that holds its samples. Otherwise the samples are in the job's data
@@ -404,7 +404,7 @@ class JobOutcome:
     encodes as JSON and that Reef records without reading, such as a task job's ``rollout_rewards``;
     ``error`` is a non-empty string exactly when ``event`` is ``failed``. Purpose: the weight trainer's job
     loop makes it when it commits a job's end and keeps the last one in its state; the samples service gives it to the
-    record-to-sample stage (``Samples.job_ended``).
+    samples class's stage (``SampleStage.job_ended``).
     """
 
     job_id: str

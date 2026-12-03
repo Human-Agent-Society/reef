@@ -36,12 +36,12 @@ others, such as a generator's own reports.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Self
 
-from reef.core import AgentRecord
+from reef.core import AgentRecord, RequestType
 from reef.core.config import config_option
 from reef.core.job_data import JobOutcome, TaskSample
 from reef.core.plugins import PluginConfigError, PluginSettings
@@ -72,10 +72,9 @@ from reef.recipe.generated_tasks.training import (
     task_item,
     task_items,
 )
-from reef.samples import ReportContext, ReportGrouping, ReportSamples
+from reef.samples import ReportContext, ReportGrouping, ReportSamples, ReportStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.generator.client import Generator, HttpGenerator
-from reef.samples.reports import report_score
 from reef.storage.data.tasks import TaskStore
 from reef.storage.scenario.samples import TrainerSamples
 
@@ -124,12 +123,16 @@ class SourceSessionGrouping(ReportGrouping):
     def is_training_report(self, report: AgentRecord) -> bool:
         return False
 
-    def is_source_report(self, context: ReportContext) -> bool:
-        """Whether a report that does not train is a recorded session to generate tasks from."""
-        if self.source_tag is None or not context.inferences:
+    def is_source_call(self, inference: AgentRecord) -> bool:
+        """Whether an inference record carries ``source_tag``, as each call of a source session does."""
+        if self.source_tag is None:
             return False
         name, value = self.source_tag
-        return all(inference_tags(inference).get(name) == value for inference in context.inferences)
+        return inference_tags(inference).get(name) == value
+
+    def is_source_report(self, context: ReportContext) -> bool:
+        """Whether a report that does not train is a recorded session to generate tasks from."""
+        return bool(context.inferences) and all(self.is_source_call(inference) for inference in context.inferences)
 
 
 @dataclass(frozen=True)
@@ -369,22 +372,45 @@ def session_records(sessions: tuple[ReportContext, ...]) -> tuple[AgentRecord, .
 
 
 @dataclass(frozen=True)
+class SourceSession:
+    """A source session that the stage holds for a round, without the bodies of its calls.
+
+    Values: ``report`` is a report record. ``calls`` is the non-empty tuple of the IDs of the calls of its
+    trajectories, in the order of ``ReportContext.references``, each once; each call carries the source tag
+    (``SourceSessionGrouping.is_source_call``). The constructor checks the report's type and the form of ``calls``.
+    Purpose: ``GeneratedTaskStage.handle_other_report`` makes it. The stage holds its records while it waits for a
+    round and while the round runs. The round reads the calls again when it starts (``start_round``).
+    """
+
+    report: AgentRecord
+    calls: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if self.report.request_type is not RequestType.REPORT:
+            raise ValueError("a source session holds a report record")
+        if not self.calls or len(set(self.calls)) != len(self.calls):
+            raise ValueError("a source session holds one or more calls, each once")
+
+    def record_ids(self) -> tuple[str, ...]:
+        """The IDs of the session's records: its calls, then its report."""
+        return (*self.calls, self.report.agent_record_id)
+
+
+@dataclass(frozen=True)
 class TaskGenerationRound:
     """One task-generation round.
 
     Values: ``sources`` holds at most ``source_records_per_round`` source
     sessions, in arrival order.
-    Purpose: ``GeneratedTaskSamples`` makes it when a round is due.
-    ``GeneratedTaskSamples`` runs it.
+    Purpose: ``GeneratedTaskStage`` makes it when a round is due.
+    ``GeneratedTaskStage`` runs it.
     """
 
-    sources: tuple[ReportContext, ...]
+    sources: tuple[SourceSession, ...]
 
     def record_ids(self) -> frozenset[str]:
         """Return the IDs of the records of the sources, which the stage holds while the round runs."""
-        return frozenset(
-            record_id for source in self.sources for record_id in (*source.references, source.report.agent_record_id)
-        )
+        return frozenset(record_id for source in self.sources for record_id in source.record_ids())
 
 
 @dataclass(frozen=True)
@@ -394,11 +420,12 @@ class RoundResult:
     Values: ``made_train_tasks`` says whether the round's generation published
     a train task. ``counts`` is False for a
     round that made nothing new, because a complete generation already used
-    its sessions; such a round does not count toward the round limit.
+    its sessions or they are no longer stored; such a round does not count
+    toward the round limit.
     ``retry`` is True when the generation is incomplete, so the next round
     takes the same sessions again and finishes it.
-    Purpose: ``GeneratedTaskSamples.finished_rounds`` makes it when a round ends.
-    ``GeneratedTaskSamples.advance`` reads it.
+    Purpose: ``GeneratedTaskStage.finished_rounds`` makes it when a round ends.
+    ``GeneratedTaskStage.advance`` reads it.
     """
 
     made_train_tasks: bool = False
@@ -406,59 +433,17 @@ class RoundResult:
     retry: bool = False
 
 
-class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
-    """The generated-task stage: the source sessions, the pace of the rounds, and the source of their tasks.
+class GeneratedTaskSamples(ReportSamples):
+    """The generated-task samples class: the config of the rounds, the task generator and the source sessions.
 
-    GenerationRunner owns generation execution, publication and result delivery.
+    Its stage (``GeneratedTaskStage``) holds the source sessions, paces the rounds and hands back their tasks.
 
-    Config: ``GeneratedTaskSettings``. No report trains: the training component trains on the rollouts of the task
-    jobs, which are not records, so the stage makes no sample from records. A terminal report owns its sources.
-
-    **Rounds.** The round limit is ``rounds``. It counts the rounds that finished a generation and the rounds whose
-    generation ran out of attempts; a round of sessions that a complete generation already used does not count. A
-    start reads the next round number and the complete generations from the task store. A restart counts complete
-    generations only, so a generation that ran out of attempts gets new attempts after a restart. A round is due
-    when no round is running, the limit is not reached, the stage's ``TaskTraining`` has room for more train tasks
-    (``has_room``), and one of these is true:
-
-    * it is the first round after a start;
-    * the last round made no train task, or the last task job failed, so no job data comes;
-    * ``jobs_per_round`` task jobs finished since the last round started (always, with ``jobs_per_round`` 0);
-    * no train task waits for a job or trains in one (``is_idle``), so no job end can come.
-
-    A round also needs ``min_source_records_per_round`` source sessions that wait, except a round that takes the
-    sessions of an incomplete generation again, and a collection round: ``collect_interval_seconds`` passed since the
-    last round ended. A collection round takes the sessions that wait, or none, so the tasks that the generator made
-    since the last round train without new sessions.
-
-    At the limit, the stage stops the rounds and holds no more source sessions.
-
-    **Source sessions.** A source session is a report that ``SourceSessionGrouping.is_source_report`` accepts, with
-    its inference records. The stage holds source sessions in arrival order, and each round takes at most
-    ``source_records_per_round`` of them. A round whose generation is incomplete gives its sessions to the next
-    round. The stage holds the records of a round's sources until the round ends.
-
-    **Generations.** The stage runs a due round's generation on its worker (``start_round``): it generates tasks
-    from the round's description and source sessions, validates them and saves them in the task store
-    ``generated-tasks`` of the scenario session; it runs no rollouts. A generator or check that fails to run is
-    retried up to ``generation_attempts`` times within ``generation_deadline_seconds``. ``finished_rounds`` hands
-    back each round with its published train tasks.
-
-    **Tasks.** The stage hands each published train task of a complete generation to the pipeline
-    (``made_samples``), which saves it as a task item; a start hands back each one that the scenario's items do
-    not hold. A train task is unfinished until it has a result. When a job's end commits (``job_ended``), the stage
-    asks its ``TaskTraining`` for the task uses that the end ends, and saves ``rollout(n)`` of
-    :mod:`reef.recipe.generated_tasks.results` for each of their tasks that has no result. When every train task of
-    a generation has a result, the next job sends the generation's results to the generator. A restart sends the
-    results that the generator did not receive. A task never goes stale: the algorithm rolls it out with the weights
-    that it trains.
-
-    **Task training.** ``GeneratedTaskSettings.task_training`` gives the stage its ``TaskTraining``.
-    ``SingleUseTraining`` (``pool_capacity`` 0) trains each train task once: a round has room while fewer than
-    ``refill_tasks`` unfinished tasks wait for a job. ``TrainingPool`` (``pool_capacity`` above 0) trains each task
-    again until a review retires it, and a round has room while fewer tasks than its capacity are active. After the
-    stage saved the results of a job's end, the ``TaskTraining`` gives the samples that come next, and the tasks that
-    no longer train (``reuse_tasks``).
+    Values: ``settings`` is the class's ``GeneratedTaskSettings``, and ``source_grouping`` its
+    ``SourceSessionGrouping``, which is also its ``grouping``. ``task_generator`` is the deployment's
+    ``TaskGenerator`` or None, ``generator_client`` the generator process that it calls or None, and ``worker`` the
+    worker of the generations or None; the stage makes the worker when it is None and rounds run. The constructor
+    refuses rounds without a task generator, without the generator's address, or without the task storage and the
+    samples of a scenario session (``ValueError``).
     """
 
     goes_stale = False
@@ -467,7 +452,7 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
     # A terminal report owns its sources.
     exclusive_sources = True
 
-    # The stage has a constructor and a ``from_config`` of its own, because it needs more than its settings: the
+    # The class has a constructor and a ``from_config`` of its own, because it needs more than its settings: the
     # deployment's task generator, the scenario's task store, and a worker for the generations.
     def __init__(
         self,
@@ -480,23 +465,7 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
     ) -> None:
         self.source_grouping = SourceSessionGrouping(source_tag_of(settings.source_tag))
         super().__init__(context, settings, grouping=self.source_grouping)
-        self.jobs_per_round = settings.jobs_per_round
-        self.sources_per_round = settings.source_records_per_round
-        self.min_sources_per_round = settings.min_source_records_per_round
-        self.collect_interval_seconds = settings.collect_interval_seconds
-        # The monotonic time of the last round's end, or of the first advance; a collection round counts from it.
-        self.last_round_ended_at: float | None = None
-        self.running_round: TaskGenerationRound | None = None
-        # The first round after a start is due at once.
-        self.follow_at_once = True
-        self.rounds_stopped = False
-        # Task jobs that finished since the last round started; the next round is due at jobs_per_round.
-        self.trained_jobs = 0
-        self.waiting_sources: list[ReportContext] = []
-        #: The sessions of a round whose generation is incomplete; the next round takes exactly these.
-        self.retry_sources: tuple[ReportContext, ...] = ()
-        self.rounds = settings.rounds
-        if self.rounds > 0:
+        if settings.rounds > 0:
             if task_generator is None:
                 raise ValueError("rounds need a task generator: set recipe.samples.generator")
             if generator_client is None:
@@ -512,55 +481,6 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         self.task_generator = task_generator
         self.generator_client = generator_client
         self.worker = worker
-        if self.task_generator is not None:
-            logger.info("scenario %r generates tasks with %s", self.scenario, type(self.task_generator).__name__)
-        # With no rounds, the stage still trains the train tasks that earlier generations saved.
-        self.task_store = None if context.task_storage is None else context.task_storage.open(TASK_STORE_NAME)
-        self.generation_runner = GenerationRunner(
-            self.scenario,
-            self.task_store,
-            task_generator,
-            description=settings.description,
-            generation_attempts=settings.generation_attempts,
-            generation_deadline_seconds=settings.generation_deadline_seconds,
-            eval_fraction=settings.eval_fraction,
-            split_seed=settings.split_seed,
-            validation_concurrency=settings.validation_concurrency,
-        )
-        if self.worker is None and self.rounds > 0:
-            self.worker = BackgroundJobWorker(
-                self.generation_runner, thread_name="generated-task-rounds", concurrency=1
-            )
-        #: Rounds that ended without a job, such as a round of sessions that a complete generation already used.
-        self.ended_rounds: list[RoundResult] = []
-        #: The scenario's samples as this trainer reads them, where the published train tasks train from.
-        self.samples: TrainerSamples | None = context.samples
-        #: The published train tasks that the pipeline has not stored yet (``made_samples``).
-        self.made: list[TaskSample] = []
-        #: The names of the published train tasks without a result.
-        self.unfinished: set[str] = set()
-        #: The generation that runs on the worker. One generation runs at a time.
-        self.generation_in_flight: int | None = None
-        #: How often each train task trains, and when a round has room (``GeneratedTaskSettings.task_training``).
-        self.task_training = settings.task_training(self.scenario, self.task_store)
-        self.last_error = ""
-        store = self.task_store
-        self.next_round = next_generation(store) if store is not None else 0
-        self.completed_rounds = complete_generation_count(store) if store is not None else 0
-        if store is not None:
-            saved = rollout_results(store)
-            stored = {} if self.samples is None else task_items(self.samples)
-            for generation, published in published_train_tasks(store):
-                if published.name not in saved:
-                    self.unfinished.add(published.name)
-                # A stop can fall between the generation's end and the pipeline storing its tasks.
-                if published.name not in stored:
-                    self.made.append(task_item(store, generation, published))
-            self.made.extend(self.task_training.start_samples(stored, frozenset(saved)))
-        # A trained task without a result waits for the end of its task job (job_ended).
-        # Results that a stop kept from the generator go out now, even when no other job is due.
-        if store is not None and self.worker is not None and deliverable_generations(store):
-            self.worker.submit(DeliveryJob(receipt=DELIVERY_RECEIPT))
 
     @classmethod
     def from_config(
@@ -593,6 +513,162 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
             )
         return cls(context, settings, task_generator=task_generator)
 
+    def make_stage(self, context: PipelineContext) -> SampleStage:
+        return GeneratedTaskStage(self, context)
+
+
+class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
+    """The stage of ``GeneratedTaskSamples``: the source sessions, the pace of the rounds, and the source of their tasks.
+
+    GenerationRunner owns generation execution, publication and result delivery.
+
+    Config: ``GeneratedTaskSettings``. No report trains: the training component trains on the rollouts of the task
+    jobs, which are not records, so the stage makes no sample from records. A terminal report owns its sources.
+
+    **Rounds.** The round limit is ``rounds``. It counts the rounds that finished a generation and the rounds whose
+    generation ran out of attempts; a round of sessions that a complete generation already used does not count. A
+    start reads the next round number and the complete generations from the task store. A restart counts complete
+    generations only, so a generation that ran out of attempts gets new attempts after a restart. A round is due
+    when no round is running, the limit is not reached, the stage's ``TaskTraining`` has room for more train tasks
+    (``has_room``), and one of these is true:
+
+    * it is the first round after a start;
+    * the last round made no train task, or the last task job failed, so no job data comes;
+    * ``jobs_per_round`` task jobs finished since the last round started (always, with ``jobs_per_round`` 0);
+    * no train task waits for a job or trains in one (``is_idle``), so no job end can come.
+
+    A round also needs ``min_source_records_per_round`` source sessions that wait, except a round that takes the
+    sessions of an incomplete generation again, and a collection round: ``collect_interval_seconds`` passed since the
+    last round ended. A collection round takes the sessions that wait, or none, so the tasks that the generator made
+    since the last round train without new sessions.
+
+    At the limit, the stage stops the rounds and holds no more source sessions.
+
+    **Source sessions.** A source session is a report that ``SourceSessionGrouping.is_source_report`` accepts, with
+    its inference records. The stage holds source sessions in arrival order, and each round takes at most
+    ``source_records_per_round`` of them. A round whose generation is incomplete gives its sessions to the next
+    round. The stage holds the records of a round's sources until the round ends. The stage notes which calls carry
+    the source tag when it reads them, and a session keeps only the IDs of its calls (``SourceSession``). The stage
+    keeps no body of a call that the trainer gives from its stores (``RecordReader.gives``): the round reads it again
+    when it starts (``session_calls``), and only when no complete generation used it.
+
+    **Generations.** The stage runs a due round's generation on its worker (``start_round``): it generates tasks
+    from the round's description and source sessions, validates them and saves them in the task store
+    ``generated-tasks`` of the scenario session; it runs no rollouts. A generator or check that fails to run is
+    retried up to ``generation_attempts`` times within ``generation_deadline_seconds``. ``finished_rounds`` hands
+    back each round with its published train tasks.
+
+    **Tasks.** The stage hands each published train task of a complete generation to the pipeline
+    (``made_samples``), which saves it as a task item; a start hands back each one that the scenario's items do
+    not hold. A train task is unfinished until it has a result. When a job's end commits (``job_ended``), the stage
+    asks its ``TaskTraining`` for the task uses that the end ends, and saves ``rollout(n)`` of
+    :mod:`reef.recipe.generated_tasks.results` for each of their tasks that has no result. When every train task of
+    a generation has a result, the next job sends the generation's results to the generator. A restart sends the
+    results that the generator did not receive. A task never goes stale: the algorithm rolls it out with the weights
+    that it trains.
+
+    **Task training.** ``GeneratedTaskSettings.task_training`` gives the stage its ``TaskTraining``.
+    ``SingleUseTraining`` (``pool_capacity`` 0) trains each train task once: a round has room while fewer than
+    ``refill_tasks`` unfinished tasks wait for a job. ``TrainingPool`` (``pool_capacity`` above 0) trains each task
+    again until a review retires it, and a round has room while fewer tasks than its capacity are active. After the
+    stage saved the results of a job's end, the ``TaskTraining`` gives the samples that come next, and the tasks that
+    no longer train (``reuse_tasks``).
+    """
+
+    samples: GeneratedTaskSamples
+
+    def __init__(self, samples: GeneratedTaskSamples, context: PipelineContext) -> None:
+        super().__init__(samples, context)
+        settings = samples.settings
+        self.source_grouping = samples.source_grouping
+        self.jobs_per_round = settings.jobs_per_round
+        self.sources_per_round = settings.source_records_per_round
+        self.min_sources_per_round = settings.min_source_records_per_round
+        self.collect_interval_seconds = settings.collect_interval_seconds
+        # The monotonic time of the last round's end, or of the first advance; a collection round counts from it.
+        self.last_round_ended_at: float | None = None
+        self.running_round: TaskGenerationRound | None = None
+        # The first round after a start is due at once.
+        self.follow_at_once = True
+        self.rounds_stopped = False
+        # Task jobs that finished since the last round started; the next round is due at jobs_per_round.
+        self.trained_jobs = 0
+        #: Reads again the records that the trainer gives from its stores (``PipelineContext.records``), or None.
+        self.trainer_records = context.records
+        #: The inference records that carry the source tag (``SourceSessionGrouping.is_source_call``), until their
+        #: release, each with whether ``trainer_records`` reads it again. A report reads these IDs, not the calls'
+        #: bodies, to tell whether it is a source session.
+        self.source_calls: dict[str, bool] = {}
+        self.waiting_sources: list[SourceSession] = []
+        #: The sessions of a round whose generation is incomplete; the next round takes exactly these.
+        self.retry_sources: tuple[SourceSession, ...] = ()
+        self.rounds = settings.rounds
+        task_generator = samples.task_generator
+        self.task_generator = task_generator
+        self.generator_client = samples.generator_client
+        self.worker = samples.worker
+        if self.task_generator is not None:
+            logger.info("scenario %r generates tasks with %s", self.scenario, type(self.task_generator).__name__)
+        # With no rounds, the stage still trains the train tasks that earlier generations saved.
+        self.task_store = None if context.task_storage is None else context.task_storage.open(TASK_STORE_NAME)
+        self.generation_runner = GenerationRunner(
+            self.scenario,
+            self.task_store,
+            task_generator,
+            description=settings.description,
+            generation_attempts=settings.generation_attempts,
+            generation_deadline_seconds=settings.generation_deadline_seconds,
+            eval_fraction=settings.eval_fraction,
+            split_seed=settings.split_seed,
+            validation_concurrency=settings.validation_concurrency,
+        )
+        if self.worker is None and self.rounds > 0:
+            self.worker = BackgroundJobWorker(
+                self.generation_runner, thread_name="generated-task-rounds", concurrency=1
+            )
+        #: Rounds that ended without a job, such as a round of sessions that a complete generation already used.
+        self.ended_rounds: list[RoundResult] = []
+        #: The scenario's samples as this trainer reads them, where the published train tasks train from.
+        self.trainer_samples: TrainerSamples | None = context.samples
+        #: The published train tasks that the pipeline has not stored yet (``made_samples``).
+        self.made: list[TaskSample] = []
+        #: The names of the published train tasks without a result.
+        self.unfinished: set[str] = set()
+        #: The generation that runs on the worker. One generation runs at a time.
+        self.generation_in_flight: int | None = None
+        #: How often each train task trains, and when a round has room (``GeneratedTaskSettings.task_training``).
+        self.task_training = settings.task_training(self.scenario, self.task_store)
+        self.last_error = ""
+        store = self.task_store
+        self.next_round = next_generation(store) if store is not None else 0
+        self.completed_rounds = complete_generation_count(store) if store is not None else 0
+        if store is not None:
+            saved = rollout_results(store)
+            stored = {} if self.trainer_samples is None else task_items(self.trainer_samples)
+            for generation, published in published_train_tasks(store):
+                if published.name not in saved:
+                    self.unfinished.add(published.name)
+                # A stop can fall between the generation's end and the pipeline storing its tasks.
+                if published.name not in stored:
+                    self.made.append(task_item(store, generation, published))
+            self.made.extend(self.task_training.start_samples(stored, frozenset(saved)))
+        # A trained task without a result waits for the end of its task job (job_ended).
+        # Results that a stop kept from the generator go out now, even when no other job is due.
+        if store is not None and self.worker is not None and deliverable_generations(store):
+            self.worker.submit(DeliveryJob(receipt=DELIVERY_RECEIPT))
+
+    def push(self, record: AgentRecord) -> None:
+        super().push(record)
+        if record.request_type is not RequestType.INFERENCE:
+            return
+        # No report of this stage trains: it reads only a call's ID until a round takes the call's session. A call
+        # that the trainer gives from its stores stays in ``inferences`` without its payload.
+        stored = self.trainer_records is not None and self.trainer_records.gives(record)
+        if stored:
+            self.inferences[record.agent_record_id] = replace(record, payload={})
+        if self.source_grouping.is_source_call(record):
+            self.source_calls[record.agent_record_id] = stored
+
     def handle_other_report(self, report: AgentRecord) -> None:
         # The report ends here. releasable_record_ids holds back a session's records until its round ends.
         super().handle_other_report(report)
@@ -601,11 +677,33 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         if any(reference not in self.inferences for reference in report.references):
             return
         calls = self.report_calls(report)
-        if calls is None:
-            return
-        context = ReportContext(report, report_score(report), tuple(self.inferences[call] for call in calls))
-        if self.source_grouping.is_source_report(context):
-            self.waiting_sources.append(context)
+        # A session is a source when each of its calls carries the source tag (is_source_report). It waits with the
+        # IDs of its calls only; its round reads the calls that it needs (start_round).
+        if calls is not None and all(call in self.source_calls for call in calls):
+            self.waiting_sources.append(SourceSession(report, calls))
+
+    def release_records(self, agent_record_ids: frozenset[str]) -> None:
+        super().release_records(agent_record_ids)
+        for record_id in agent_record_ids:
+            self.source_calls.pop(record_id, None)
+
+    def session_calls(self, calls: Sequence[str]) -> dict[str, AgentRecord] | None:
+        """The source calls ``calls`` by ID, in order: the body that the stage kept, or the one that
+        ``trainer_records`` reads in batches. None, with a warning, when the trainer's stores no longer hold one."""
+        stored = [call for call in calls if self.source_calls[call]]
+        read = {} if self.trainer_records is None or not stored else self.trainer_records.read_many(stored)
+        bodies = {call: read.get(call) if self.source_calls[call] else self.inferences[call] for call in calls}
+        missing = [call for call, body in bodies.items() if body is None]
+        if missing:
+            logger.warning(
+                "scenario %r leaves a source session out of its round: %d of its calls, such as %r, are no longer "
+                "stored",
+                self.scenario,
+                len(missing),
+                missing[0],
+            )
+            return None
+        return {call: body for call, body in bodies.items() if body is not None}
 
     def round_due(self, now: float) -> bool:
         """Whether the next round should start at the monotonic time ``now``."""
@@ -624,7 +722,7 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         # With no task that waits or trains, no job end comes to count toward the next round.
         if not (self.follow_at_once or self.trained_jobs >= self.jobs_per_round or training.is_idle(self.unfinished)):
             return False
-        return training.has_room(self.unfinished, self.samples)
+        return training.has_room(self.unfinished, self.trainer_samples)
 
     def advance(self, now: float) -> None:
         """End the rounds that finished, then start the next round when it is due, or stop the rounds at the limit."""
@@ -676,9 +774,7 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
 
     def releasable_record_ids(self) -> frozenset[str]:
         held = {
-            record_id
-            for context in (*self.retry_sources, *self.waiting_sources)
-            for record_id in (*context.references, context.report.agent_record_id)
+            record_id for source in (*self.retry_sources, *self.waiting_sources) for record_id in source.record_ids()
         }
         if self.running_round is not None:
             held |= self.running_round.record_ids()
@@ -702,16 +798,27 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
     def start_round(self, generation_round: TaskGenerationRound) -> bool:
         """Submit the round's generation to the worker.
 
-        A round of sessions that a complete generation already used ends at once and makes nothing new. A
-        worker that refuses the round is closed or broken, so no round runs again: the result is False.
+        The generator gets the records of the round's sessions that no complete generation used, in the order of
+        ``session_records``. The round reads only those calls (``session_calls``), and leaves out a session whose
+        calls are no longer stored. A round with none of them, such as a round of sessions that a complete generation
+        already used, ends at once and makes nothing new. A worker that refuses the round is closed or broken, so no
+        round runs again: the result is False.
         """
         if self.task_store is None:
             raise RuntimeError("a round needs the task storage of a scenario session")
-        records = session_records(generation_round.sources)
         completed = completed_source_record_ids(self.task_store)
-        remaining = tuple(record for record in records if record.agent_record_id not in completed)
-        # A restart replays sessions that a complete generation already used; their tasks are saved.
-        if records and not remaining:
+        found: dict[str, AgentRecord] = {}
+        for source in generation_round.sources:
+            calls = self.session_calls([call for call in source.calls if call not in completed and call not in found])
+            if calls is None:
+                continue
+            found.update(calls)
+            if source.report.agent_record_id not in completed:
+                found.setdefault(source.report.agent_record_id, source.report)
+        remaining = tuple(found.values())
+        # A restart replays sessions that a complete generation already used: their tasks are saved, and the round
+        # reads none of their calls. Sessions whose calls retention deleted give the generator nothing either.
+        if generation_round.sources and not remaining:
             self.ended_rounds.append(RoundResult(counts=False))
             return True
         existing = find_generation(self.task_store, tuple(record.agent_record_id for record in remaining))
@@ -769,8 +876,8 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
 
     def status(self) -> Mapping[str, Any]:
         store = self.task_store
-        trainer = "" if self.samples is None else self.samples.trainer
-        items = {} if self.samples is None else task_items(self.samples)
+        trainer = "" if self.trainer_samples is None else self.trainer_samples.trainer
+        items = {} if self.trainer_samples is None else task_items(self.trainer_samples)
         trained = frozenset(
             name for name, samples in items.items() if any(sample.train_count(trainer) > 0 for sample in samples)
         )
@@ -812,7 +919,7 @@ class GeneratedTaskSamples(ReportSamples, BackgroundJobRunner):
         if not isinstance(rewards, Mapping):
             raise TypeError("a task job's rollout_rewards metric must map task names to rewards")
         error = outcome.error or "no rollout of the task ran"
-        store, samples = self.task_store, self.samples
+        store, samples = self.task_store, self.trainer_samples
         if store is not None and samples is not None:
             items = task_items(samples)
             uses = self.task_training.ended_uses(outcome.job_id, rewards, items, samples.trainer)

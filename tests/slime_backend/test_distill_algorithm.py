@@ -41,9 +41,19 @@ class ToySettings(DistillAlgorithmSettings):
     importance_sampling_cap: float = 0.0
 
 
+def toy_actor_pre_train(actor, rollout_data):
+    """The toy family's teacher pass; no test calls it on a worker."""
+
+
+def toy_loss(args, batch, logits, sum_of_sample_mean):
+    """The toy family's loss; no test calls it on a worker."""
+
+
 class ToyAlgorithm(DistillAlgorithm):
     loss_family = "toydistill"
     settings_type = ToySettings
+    before_train = f"{__name__}:toy_actor_pre_train"
+    loss = f"{__name__}:toy_loss"
 
 
 #: The recipe declaration that provides the toy family.

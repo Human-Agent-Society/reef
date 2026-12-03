@@ -28,7 +28,7 @@ from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree import HarnessTree, TreePatch, validate_tree
 from reef.recipe.config import recipe_config_from_file_layout
 from reef.recipe.loading import load_recipe
-from reef.train.harness_backend import MethodJob, Workspace
+from reef.train.harness_backend import HarnessJob, Workspace
 from reef.train.harness_backend.workspace import JobOutput
 
 PI = get_adapter("pi")
@@ -81,7 +81,7 @@ def run_step(
     )
     services = job_services(workspace, ModelBindings(served=MODEL, named={"judge": judge, "extract": extractor}))
     method = ReasoningBank.from_config({"judge_model": "judge", "extract_model": "extract", **config})
-    method.run(MethodJob(workspace, services))
+    method.run(HarnessJob(workspace, services))
     return workspace, workspace.read_output()
 
 
@@ -201,6 +201,6 @@ def test_the_example_deploys_the_method_without_runs_and_a_bad_setting_is_refuse
     component = configured_component(recipe)
     assert isinstance(component.method, ReasoningBank) and component.method.settings.max_items == 50
     assert (recipe.evaluation_settings.policy, component.scorer) == ("none", None)
-    assert recipe.stages().record2sample.plugin_class is RunSamples
+    assert recipe.stages().samples.plugin_class is RunSamples
     with pytest.raises(PluginConfigError, match="max_items_per_trace must be at least 1"):
         ReasoningBank.from_config({"max_items_per_trace": 0})

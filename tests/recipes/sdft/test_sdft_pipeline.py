@@ -2,7 +2,7 @@
 
 Everything here is torch/ray free so it runs in the minimal CI gate; the
 shared processor is covered in ``test_distill_stage.py`` and the tensor
-kernels in ``test_distill_parity.py``. The record-to-sample stage renders
+kernels in ``test_distill_parity.py``. The samples class renders
 nothing; ``CharTemplate`` stands in for the training component's chat template
 to check the teacher sequence the component renders from a sample.
 """
@@ -91,7 +91,7 @@ def sdft_pipeline(**config: Any) -> TrainingPipeline:
     context = PipelineContext("science", TeacherContextReport)
     return TrainingPipeline(
         context,
-        record2sample=SDFTSamples(context, SDFTSettings(**config)),
+        samples=SDFTSamples(context, SDFTSettings(**config)),
         sample2job=DistillJobData(context, 1, None),
     )
 
@@ -205,12 +205,12 @@ def test_sdft_recipe_resolves_by_dotted_reference() -> None:
     assert SdftAlgorithm.loss_family == "sdft"
     assert SdftAlgorithm.rollout_unit == "sample"
     pipeline = recipe.stages().build(PipelineContext("science", TeacherContextReport))
-    assert isinstance(pipeline.record2sample, SDFTSamples)
-    assert pipeline.record2sample.exclusive_sources, "each report owns its inference records"
+    assert isinstance(pipeline.samples, SDFTSamples)
+    assert pipeline.samples.exclusive_sources, "each report owns its inference records"
     assert isinstance(pipeline.sample2job, DistillJobData)
     assert pipeline.sample2job.buffer_size is None, "without a trainer default the buffer holds every sample"
-    assert pipeline.record2sample.max_teacher_tokens == 0
-    assert pipeline.record2sample.settings.context_template == DEFAULT_CONTEXT_TEMPLATE
+    assert pipeline.samples.max_teacher_tokens == 0
+    assert pipeline.samples.settings.context_template == DEFAULT_CONTEXT_TEMPLATE
 
 
 @pytest.mark.unit
@@ -225,10 +225,10 @@ def test_sdft_recipe_hands_each_stage_its_pipeline_config() -> None:
     )
 
     pipeline = recipe.stages().build(PipelineContext("science", TeacherContextReport))
-    assert isinstance(pipeline.record2sample, SDFTSamples)
+    assert isinstance(pipeline.samples, SDFTSamples)
     assert (pipeline.sample2job.job_samples, pipeline.sample2job.buffer_size) == (4, 16)
-    assert pipeline.record2sample.max_teacher_tokens == 24000
-    assert pipeline.record2sample.settings.context_template == "Example: {context}"
+    assert pipeline.samples.max_teacher_tokens == 24000
+    assert pipeline.samples.settings.context_template == "Example: {context}"
 
 
 @pytest.mark.unit
@@ -267,26 +267,26 @@ def test_sdft_recipe_refuses_stage_settings_in_the_recipe_config() -> None:
 @pytest.mark.unit
 def test_algorithm_trains_every_batch_and_refuses_multiple_epochs() -> None:
     # A job's ``objective`` parameter ``sdft`` resolves to the recipe's algorithm class.
-    objective = resolve_objective("sdft", SDFTRecipe.objectives["slime"])
+    algorithm = resolve_objective("sdft", SDFTRecipe.objectives["slime"])
     batch = one_job_data(sdft_pipeline(), inference_record("i1"), "100 degrees Celsius.")
 
-    signal = objective.prepare(batch, {"steps": 2})
+    signal = algorithm.prepare_job(batch, {"steps": 2})
 
     assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
     assert signal.metrics == {"steps": 3, "samples": 1}
     with pytest.raises(ValueError, match="epochs"):
-        objective.validate_scheduling(StepScheduling(epochs=2))
+        algorithm.validate_scheduling(StepScheduling(epochs=2))
 
 
 @pytest.mark.unit
 def test_the_algorithm_names_its_two_worker_functions() -> None:
     # The class names the functions of the GPU workers by reference, so the training service imports no torch.
     assert SdftAlgorithm.worker_functions() == {
-        "before_step": "recipes.sdft.slime.worker:sdft_actor_pre_train",
+        "before_train": "recipes.sdft.slime.worker:sdft_actor_pre_train",
         "loss": "recipes.sdft.slime.worker:sdft_loss",
     }
-    # The class is not of the older form: it names no worker module for decorators.
-    assert SdftAlgorithm.worker_module is None
+    # The training service finds both functions in the source of the worker module, without importing it.
+    assert SdftAlgorithm().worker_function_problems() == []
 
 
 @pytest.mark.unit

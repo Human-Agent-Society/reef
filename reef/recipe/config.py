@@ -8,7 +8,9 @@ from typing import Any
 
 import yaml
 
+from reef.core.plugins import PluginConfigError
 from reef.recipe.errors import RecipeConfigError
+from reef.train.pipeline import pipeline_section
 
 
 def load_recipe_config(path: str | Path) -> dict[str, Any]:
@@ -36,27 +38,35 @@ def recipe_config_from_mapping(loaded: Any) -> dict[str, Any]:
     return config
 
 
-#: The keys of a file's ``recipe`` section that hold the config of a recipe's stage, and the stage of each key.
-RECIPE_STAGE_KEYS: Mapping[str, str] = {"samples": "record2sample", "jobs": "sample2job"}
+#: The keys of a file's ``recipe`` section that hold the config of a recipe's stage, and the key of that stage in
+#: the ``pipeline`` section.
+RECIPE_STAGE_KEYS: Mapping[str, str] = {"samples": "samples", "jobs": "jobs"}
 
 
 def stage_config_in_pipeline(config: Mapping[str, Any]) -> dict[str, Any]:
     """A copy of ``config``, a file's sections, with ``recipe.samples`` and ``recipe.jobs`` moved into ``pipeline``.
 
-    ``recipe.samples`` becomes ``pipeline.record2sample.config``, the config of the recipe's sample stage, and
-    ``recipe.jobs`` becomes ``pipeline.sample2job.config``, the config of its job-data stage. The rest of the file
-    is copied as it is. ``RecipeConfigError``: ``recipe``, ``pipeline`` or a stage section is not an object, or the
-    file sets the config of one stage in both places.
+    ``recipe.samples`` becomes ``pipeline.samples.config``, the config of the recipe's samples class, and
+    ``recipe.jobs`` becomes ``pipeline.jobs.config``, the config of its jobs class. A ``pipeline`` section that
+    writes the older key of a stage (``record2sample``, ``sample2job``) gets the new one. The rest of the file is
+    copied as it is. ``RecipeConfigError``: ``recipe``, ``pipeline`` or a stage section is not an object, the
+    ``pipeline`` section sets one stage under both spellings, or the file sets the config of one stage in both
+    places.
     """
     resolved = dict(config)
+    if isinstance(resolved.get("pipeline"), Mapping):
+        try:
+            resolved["pipeline"] = pipeline_section(resolved["pipeline"])
+        except PluginConfigError as exc:
+            raise RecipeConfigError(str(exc)) from exc
     recipe = resolved.get("recipe")
     if not isinstance(recipe, Mapping) or not any(key in recipe for key in RECIPE_STAGE_KEYS):
         return resolved
     recipe = dict(recipe)
-    pipeline_section = resolved.get("pipeline") or {}
-    if not isinstance(pipeline_section, Mapping):
+    stages = resolved.get("pipeline") or {}
+    if not isinstance(stages, Mapping):
         raise RecipeConfigError("pipeline must be an object")
-    pipeline = dict(pipeline_section)
+    pipeline = dict(stages)
     for key, stage in RECIPE_STAGE_KEYS.items():
         if key not in recipe:
             continue

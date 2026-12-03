@@ -130,7 +130,7 @@ class OpaqueStorage(ScenarioStorage):
 
 
 class FailingSamples(NoSamples):
-    """A record-to-sample stage that fails when a scenario builds it."""
+    """A samples class that fails when a scenario builds it."""
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
@@ -139,11 +139,11 @@ class FailingSamples(NoSamples):
 
 @dataclass(frozen=True)
 class FailingStageRecipe(Recipe):
-    """A recipe whose trainer cannot be built: its record-to-sample stage is ``FailingSamples``."""
+    """A recipe whose trainer cannot be built: its samples class is ``FailingSamples``."""
 
     @classmethod
     def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(record2sample=FailingSamples)
+        return PipelineSpec(samples=FailingSamples)
 
 
 class IncompleteRecords(RecordStore):

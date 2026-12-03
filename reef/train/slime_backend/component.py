@@ -825,7 +825,7 @@ class SlimeSettings:
     ``arguments`` are the native Slime arguments, with Reef's retention
     options. ``loss_family`` is the startup loss family, by name or
     dotted reference. ``recipe`` names the recipe in error messages.
-    ``objectives`` are the objectives and loss families that the recipe
+    ``objectives`` are the algorithm names and loss families that the recipe
     provides on Slime.
     ``execution`` holds the deployment's ``execution`` and ``executors``
     sections, which select the training workers' executor. ``ray_address``

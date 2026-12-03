@@ -42,7 +42,7 @@ class ReasoningBankRecipe(HarnessEvolutionRecipe):
 
     # control: what a report holds. The method needs no report: it learns from the recorded model calls. A
     # deployment whose clients report a score for each run names reef.samples.traces:TraceSamples in
-    # pipeline.record2sample; a report then holds the score of the run that its references name.
+    # pipeline.samples; a report then holds the score of the run that its references name.
     report = ScoredRolloutReport
     # samples: what the traffic becomes. RunSamples.make_samples makes one unscored trace sample of each model
     # call that ends a run, and none of a call in the middle of a run. It gives the run no label: see algorithm.

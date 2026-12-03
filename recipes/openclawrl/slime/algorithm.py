@@ -6,22 +6,21 @@ sample is the judge's score of its turn. For each optimizer step, the class pars
 ``recipe.algorithm``, the ``--openclawrl-*`` flags, into ``OpenclawrlSettings``, checks the backend's arguments,
 and shapes each sample into the row that the workers get: the student's tokens and reward, with the token sequence
 of each teacher candidate beside them. This module imports no torch. The frozen teacher's passes and the loss run
-on the GPU workers, in the module that ``worker_module`` names (``worker.py``).
+on the GPU workers, in the four functions of ``worker.py`` that the class names.
 """
 
 from __future__ import annotations
 
-import argparse
 import math
 from argparse import Namespace
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from numbers import Real
 from typing import Any
 
 from reef.core.job_data import JobData, TrajectorySample, trajectories
 from reef.core.trajectories import source_record_id, trajectory_reward
-from reef.train.slime_backend.algorithm import SlimeAlgorithm
+from reef.train.slime_backend.algorithm import OLDER_FLAGS, SlimeAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
@@ -41,18 +40,21 @@ class OpenclawrlSettings:
     (``selection.py``). ``subset_mode`` is one of ``SUBSET_MODES``: the ids that the distillation term compares.
     ``topk`` is a positive int: K of the student's top-K ids at each token (``S^q``), which the worker computes
     from the weights that the step starts from. The constructor refuses other values.
-    Purpose: ``OpenclawrlAlgorithm.parse_specific_options`` makes it from the training service's arguments, and
-    ``apply_driver_options`` writes each value onto ``args`` as ``args.openclawrl_*``, where the worker hooks read
+    Purpose: ``OpenclawrlAlgorithm.settings_type``: the base class parses the flags into it, and writes each value
+    onto ``args`` as ``args.openclawrl_*``, where the worker hooks read
     it. Upstream ships these through ray's runtime-env; carrying them on the driver's argv and stamping them onto
     ``args`` means a Megatron actor can never silently run a different value than the one configured. The defaults
     match the paper launcher.
     """
 
-    w_rl: float = 1.0
-    w_opd: float = 1.0
-    adv_diff_clip: float = 1.0
-    hint_selection: str = "sequence_optimal"
-    subset_mode: str = "student"
+    # The flags of the first five options were spelled --openclaw-topk-* before.
+    w_rl: float = field(default=1.0, metadata={OLDER_FLAGS: ("--openclaw-topk-w-rl",)})
+    w_opd: float = field(default=1.0, metadata={OLDER_FLAGS: ("--openclaw-topk-w-opd",)})
+    adv_diff_clip: float = field(default=1.0, metadata={OLDER_FLAGS: ("--openclaw-topk-adv-diff-clip",)})
+    hint_selection: str = field(
+        default="sequence_optimal", metadata={OLDER_FLAGS: ("--openclaw-topk-hint-selection",)}
+    )
+    subset_mode: str = field(default="student", metadata={OLDER_FLAGS: ("--openclaw-topk-subset-mode",)})
     topk: int = 4
 
     def __post_init__(self) -> None:
@@ -73,12 +75,15 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
     Values: the attributes of ``SlimeAlgorithm``; ``name`` is ``openclawrl``, the loss is a custom loss,
     each sample has an advantage, and a job trains its data once. The settings are ``OpenclawrlSettings``.
     Purpose: ``OpenClawRLRecipe.algorithm`` names it, and a job's ``objective`` parameter ``openclawrl`` selects
-    it. Each worker imports ``worker_module`` for the four hooks: the frozen teacher at the worker's start, the
-    student's top-K and the teacher's passes before each step, the advantages, and the loss of the step.
+    it. Each worker imports the four functions that the class names: the frozen teacher at the worker's start
+    (``at_worker_start``), the student's top-K and the teacher's passes before the worker trains the job's samples
+    (``before_train``), the advantages (``token_advantages``), and the loss of each optimizer step (``loss``).
     """
 
     name = "openclawrl"
     loss_type = "custom_loss"
+    # The options of the ``--openclawrl-*`` flags, which the workers read as ``args.openclawrl_<name>``.
+    settings_type = OpenclawrlSettings
     advantages = "required"
     # The OPD branch takes its old-policy log-probs from the same actor forward
     # that produces the current ones, so a second pass would train against the
@@ -88,13 +93,14 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
     # the GRPO branch. The objective's custom-advantage hook preserves the
     # externally supplied advantages while allowing that recomputation to run.
     allows_slime_advantage_computation = True
-    required_objective_hooks = (
-        "custom_loss_function_path",
-        "custom_advantage_function_path",
-        "reef_actor_init_hook_path",
-        "reef_actor_pre_train_hook_path",
-    )
-    worker_module = "recipes.openclawrl.slime.worker"
+    # GPU workers, once when a worker starts: the frozen teacher.
+    at_worker_start = "recipes.openclawrl.slime.worker:openclawrl_actor_init"
+    # GPU workers, before they train the job's samples: the student's top-K and the teacher's passes.
+    before_train = "recipes.openclawrl.slime.worker:openclawrl_actor_pre_train"
+    # GPU workers, in Slime's advantage pass: keep the advantages of the payload.
+    token_advantages = "recipes.openclawrl.slime.worker:openclawrl_advantages"
+    # GPU workers, at each optimizer step: the reward term plus the distillation term toward the teacher.
+    loss = "recipes.openclawrl.slime.worker:openclawrl_loss"
 
     # Wire surface the adapter layer serves generically: per-sample payload
     # keys, their tensor dtypes, the keys Megatron's get_batch forwards, and
@@ -140,58 +146,6 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
         )
 
     # --- the options of the loss, and the backend's arguments ---
-
-    def parse_specific_options(self, arguments: Sequence[str]) -> tuple[OpenclawrlSettings, list[str]]:
-        # Canonical flags carry the package-name prefix (--openclawrl-*); the
-        # historical --openclaw-topk-* spellings remain as deprecated aliases.
-        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, argument_default=argparse.SUPPRESS)
-        parser.add_argument("--openclawrl-w-rl", "--openclaw-topk-w-rl", dest="w_rl", type=float)
-        parser.add_argument("--openclawrl-w-opd", "--openclaw-topk-w-opd", dest="w_opd", type=float)
-        parser.add_argument(
-            "--openclawrl-adv-diff-clip",
-            "--openclaw-topk-adv-diff-clip",
-            dest="adv_diff_clip",
-            type=float,
-        )
-        parser.add_argument(
-            "--openclawrl-hint-selection",
-            "--openclaw-topk-hint-selection",
-            dest="hint_selection",
-            choices=list(HINT_SELECTIONS),
-        )
-        parser.add_argument(
-            "--openclawrl-subset-mode",
-            "--openclaw-topk-subset-mode",
-            dest="subset_mode",
-            choices=list(SUBSET_MODES),
-        )
-        parser.add_argument("--openclawrl-topk", dest="topk", type=int)
-        options, remaining = parser.parse_known_args(list(arguments))
-        return OpenclawrlSettings(**vars(options)), remaining
-
-    def apply_driver_options(self, args: Namespace, options: object | None) -> None:
-        super().apply_driver_options(args, options)
-        settings = options if isinstance(options, OpenclawrlSettings) else OpenclawrlSettings()
-        args.openclawrl_w_rl = settings.w_rl
-        args.openclawrl_w_opd = settings.w_opd
-        args.openclawrl_adv_diff_clip = settings.adv_diff_clip
-        args.openclawrl_hint_selection = settings.hint_selection
-        args.openclawrl_subset_mode = settings.subset_mode
-        args.openclawrl_topk = settings.topk
-
-    def bind(
-        self,
-        config: object | None = None,
-        *,
-        critic_steps_per_actor: int | None = None,
-        critic_only_steps: int = 0,
-    ) -> OpenclawrlAlgorithm:
-        # The component forwards whatever parse_specific_options returned; the
-        # knobs themselves travel on args, so the bound instance stays
-        # stateless (same pattern as sao).
-        if config is not None and not isinstance(config, OpenclawrlSettings):
-            raise TypeError("openclawrl algorithm config must be OpenclawrlSettings")
-        return self
 
     def validate_specific_args(self, args: Namespace, source: str) -> None:
         # The OPD branch gathers ell_old on S^q from the actor forward that
@@ -253,7 +207,7 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
           the ``prm_teacher_*_cand`` tensors from these before the loss runs;
           nothing numeric about the teacher rides the wire.
 
-        Every sample carries at least one candidate — the record-to-sample stage retires
+        Every sample carries at least one candidate — the samples class retires
         candidate-less turns, matching upstream, so the builder treats an empty
         candidate list as a contract violation rather than something to repair.
         """
@@ -273,7 +227,7 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
         for index, (cands, response_length) in enumerate(zip(cand_rows, response_lengths, strict=True)):
             if not cands:
                 raise ValueError(
-                    f"sample {index} carries no teacher candidate; the record-to-sample stage must retire such turns"
+                    f"sample {index} carries no teacher candidate; the samples class must retire such turns"
                 )
             sample_tokens: list[list[int]] = []
             for cand in cands:

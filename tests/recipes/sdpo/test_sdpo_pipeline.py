@@ -60,7 +60,7 @@ def processor(**config: Any) -> TrainingPipeline:
     record2sample = SDPOSamples(context, _settings(SDPOSettings))
     return TrainingPipeline(
         context,
-        record2sample=record2sample,
+        samples=record2sample,
         sample2job=SDPOJobData(context, _settings(SDPODemonstrationSettings), record2sample),
     )
 
@@ -272,7 +272,7 @@ def test_sdpo_recipe_trains_samples_from_the_paper_grid() -> None:
     assert recipe.report_type is SDPOReport
     assert resolve_objective(recipe.default_parameters()["trajectory"]["objective"], SDPO).rollout_unit == "sample"
     pipeline = recipe.stages().build(PipelineContext("science", SDPOReport))
-    record2sample, sample2job = pipeline.record2sample, pipeline.sample2job
+    record2sample, sample2job = pipeline.samples, pipeline.sample2job
     assert isinstance(record2sample, SDPOSamples)
     assert isinstance(sample2job, SDPOJobData)
     grouping = record2sample.grouping
@@ -290,21 +290,21 @@ def test_sdpo_recipe_trains_samples_from_the_paper_grid() -> None:
 @pytest.mark.unit
 def test_algorithm_trains_every_step_once_and_refuses_a_job_without_samples() -> None:
     # A job's ``objective`` parameter ``sdpo`` resolves to the recipe's algorithm class.
-    objective = resolve_objective("sdpo", SDPO)
+    algorithm = resolve_objective("sdpo", SDPO)
     assert SDPO.objectives == SDPO.loss_families == {"sdpo": "recipes.sdpo.slime.algorithm:SdpoAlgorithm"}
     target = processor()
     push(target, 0, score=1.0)
     push(target, 1)
     batch = target.build_job_data(2)
 
-    signal = objective.prepare(batch, {"steps": 2})
+    signal = algorithm.prepare_job(batch, {"steps": 2})
 
     assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
     assert signal.metrics == {"steps": 3, "samples": 2}
     with pytest.raises(ValueError, match="SDPO requires a complete sampling step"):
-        objective.prepare(JobData("science:data:2"), {"steps": 3})
+        algorithm.prepare_job(JobData("science:data:2"), {"steps": 3})
     with pytest.raises(ValueError, match="epochs"):
-        objective.validate_scheduling(StepScheduling(epochs=2))
+        algorithm.validate_scheduling(StepScheduling(epochs=2))
 
 
 @pytest.mark.unit
@@ -325,7 +325,7 @@ def test_the_pipeline_section_configures_each_stage_and_the_job_stage_reads_the_
         }
     )
     pipeline = recipe.stages().build(PipelineContext("science", SDPOReport))
-    record2sample, sample2job = pipeline.record2sample, pipeline.sample2job
+    record2sample, sample2job = pipeline.samples, pipeline.sample2job
     assert isinstance(record2sample, SDPOSamples) and isinstance(sample2job, SDPOJobData)
     # The job stage reads the grid and the teacher's windows from the sample stage.
     assert (record2sample.settings.groups_per_step, record2sample.settings.rollouts_per_group) == (4, 2)

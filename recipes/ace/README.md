@@ -70,7 +70,7 @@ class of each service, so a deployment sets no method class and no evaluation po
   `compare` publishes only a playbook that scores better on fixed tasks. Both need `tasks` and a `scorer`. A
   rejected job keeps its playbook in `state/`.
 - `recipe.jobs.job-samples`: the reported runs of one job (1).
-- `pipeline.record2sample.module: reef.samples.traces:InferenceSamples`: learn from recorded traffic without reports.
+- `pipeline.samples.module: reef.samples.traces:InferenceSamples`: learn from recorded traffic without reports.
 
 ## Results
 

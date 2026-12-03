@@ -8,8 +8,6 @@ from typing import Any
 
 import torch
 
-from reef.train.slime_backend.algorithm import worker_hook
-
 
 def truncated_importance_sampling(
     log_probs: torch.Tensor,
@@ -32,7 +30,6 @@ def truncated_importance_sampling(
     return -advantages * ratio.clamp(max=cap) * log_probs, ratio
 
 
-@worker_hook("custom_loss_function_path")
 def importance_sampling_loss(
     args: Namespace,
     batch: dict[str, Any],

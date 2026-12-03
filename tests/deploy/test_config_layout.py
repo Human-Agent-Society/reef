@@ -247,20 +247,21 @@ def test_the_recipe_section_holds_the_settings_of_the_recipe_s_stages_and_algori
     }
     config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
     settings = service_config_from_mapping(config)
+    # The file names the samples class under the older key record2sample; the resolved section has the new keys.
     assert settings.pipeline_settings == {
-        "record2sample": {"module": "recipes.sao.samples:SAOSamples", "config": {"max-artifact-lag": 2}},
-        "sample2job": {"config": {"job-samples": 4}},
+        "samples": {"module": "recipes.sao.samples:SAOSamples", "config": {"max-artifact-lag": 2}},
+        "jobs": {"config": {"job-samples": 4}},
     }
     assert settings.algorithm_options == {"lambda-alpha": 0.5}
 
     overrides = {"recipe.jobs.job-samples": "8", "recipe.algorithm.lambda-alpha": "0.25"}
     config, _ = orchestrator.resolve_deployment_config(raw, overrides, tmp_path / "config.yaml")
     settings = service_config_from_mapping(config)
-    assert settings.pipeline_settings["sample2job"] == {"config": {"job-samples": 8}}
+    assert settings.pipeline_settings["jobs"] == {"config": {"job-samples": 8}}
     assert settings.algorithm_options == {"lambda-alpha": 0.25}
 
     raw["pipeline"] = {"sample2job": {"config": {"job-samples": 2}}}
-    with pytest.raises(DeployConfigError, match=r"recipe\.jobs and pipeline\.sample2job\.config both set"):
+    with pytest.raises(DeployConfigError, match=r"recipe\.jobs and pipeline\.jobs\.config both set"):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
@@ -278,7 +279,7 @@ def test_the_older_key_recipe_objective_still_sets_the_algorithm_s_options(tmp_p
     settings = service_config_from_mapping(config)
     assert settings.algorithm_options == {"lambda-alpha": 0.5, "batch": 4}
     # A reference to the older key resolves too.
-    assert settings.pipeline_settings["sample2job"] == {"config": {"job-samples": "4"}}
+    assert settings.pipeline_settings["jobs"] == {"config": {"job-samples": "4"}}
 
     overrides = {"recipe.objective.lambda-alpha": "0.25"}
     config, _ = orchestrator.resolve_deployment_config(raw, overrides, tmp_path / "config.yaml")

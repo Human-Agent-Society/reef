@@ -14,14 +14,14 @@ from reef.core.records_types import AgentRecord
 
 @dataclass(frozen=True, kw_only=True)
 class RecordSet(ABC):
-    """The records that a record-to-sample stage makes samples from, together.
+    """The records that a samples class makes samples from, together.
 
     Values: ``X`` is a record set if and only if ``records(X)`` is not empty and
     ``refs(r) ⊆ records(X)`` for each record ``r`` in ``records(X)``. ``set_id``
     identifies ``X`` among the sets of its stage. No record is in two
-    record sets of one stage (``Samples.form``).
+    record sets of one stage (``SampleStage.form``).
 
-    Purpose: a record-to-sample stage forms it and makes its samples. Its one result settles all records of the set
+    Purpose: a samples class forms it and makes its samples. Its one result settles all records of the set
     together.
     """
 
@@ -64,7 +64,7 @@ class RecordSetUnit(ABC):
     the ready units of its stage; a ready unit replaces the one with its ID.
 
     Purpose: the stage makes it ready when the samples of its record sets
-    are ready (``Samples.take_ready_units``). The pipeline stores those
+    are ready (``SampleStage.take_ready_units``). The pipeline stores those
     samples as one group in one transaction, which consumes ``consumed_ids(U)``,
     the IDs of the records of its record sets. Then the stage ends it (``consume``).
     """

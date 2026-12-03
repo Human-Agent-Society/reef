@@ -6,7 +6,7 @@ of the loop it calls a class of the recipe. So a recipe is four classes, one for
 has a base class, and the base class says what you implement:
 
 .. figure:: ../assets/recipe-by-service-light.svg
-   :alt: The four classes that a recipe names, at their steps of the loop. Inference stores the call: nothing to write. Control checks each report with the class report. The samples service calls make_sample of the class samples. Control makes a job from the samples that wait: nothing to write. The training service calls prepare_job of the class algorithm, and then its loss. Control commits a version: nothing to write. Reef calls accepts of the class evaluation, which decides whether the version serves. Inference serves it: nothing to write.
+   :alt: The four classes that a recipe names, at their steps of the loop. Inference stores the call: nothing to write. Control checks each report with the class report. The samples service calls make_sample of the class samples. Control makes a job from the samples that wait with the jobs class of the samples: by default the samples as they come. The training service calls the class algorithm: prepare_job and then its loss for a weight recipe, run for a harness recipe. Control commits a version: nothing to write. Reef calls accepts of the class evaluation, which decides whether the version serves. Inference serves it: nothing to write.
 
 .. list-table::
    :header-rows: 1
@@ -25,19 +25,19 @@ has a base class, and the base class says what you implement:
      - ``make_sample(context)``
    * - ``algorithm``
      - How does a job train?
-     - ``Algorithm``
-     - ``prepare_job(data, state)`` and the loss
+     - ``WeightAlgorithm``, or ``HarnessAlgorithm`` for a harness
+     - ``prepare_job(data, state)`` and the loss, or ``run(job)`` for a harness
    * - ``evaluation``
      - Does Reef accept the new version?
      - ``Evaluation``
      - ``accepts(scores)``
 
-The recipe itself is a subclass of ``WeightTrainingRecipe``, and ``reef.recipe`` exports it with the four base
-classes. For each class you either write a subclass of the base class, or name a class that Reef has. This page
-defines the four classes one by one. Each section has the same parts: the definition of the class, the example, and the
-classes that Reef has. The example is the recipe with the name ``minimal``
-(`recipes/minimal/ <../../recipes/minimal/recipe.py>`__): it fine-tunes the model on the agent runs that pass a
-check. The page shows the core code, and each section names the file that holds the complete code.
+The recipe itself is a subclass of ``WeightTrainingRecipe``, or of ``HarnessEvolutionRecipe`` for a recipe that
+evolves a harness, and ``reef.recipe`` exports it with the base classes. For each class you either write a subclass of
+the base class, or name a class that Reef has. This page defines the four classes one by one. Each section has the
+same parts: the definition of the class, the example, and the classes that Reef has. The example is the recipe with
+the name ``minimal`` (`recipes/minimal/ <../../recipes/minimal/recipe.py>`__): it fine-tunes the model on the agent
+runs that pass a check. The page shows the core code, and each section names the file that holds the complete code.
 `Use Reef <../user-guide/use-reef.rst>`__ runs this recipe.
 
 The recipe class
@@ -192,8 +192,10 @@ trajectory, in which each reply of the model is a step that trains.
 deployment sets it as ``recipe.samples.min-score``.
 
 **Classes that Reef has.** ``ReportSamples`` itself makes one trajectory sample of each report. A recipe that names
-no ``samples`` makes no sample of a report. The base class of every samples class is ``Samples``; a class that
-makes samples without reports subclasses it (`Less common parts <#less-common-parts-of-a-recipe>`__).
+no ``samples`` makes no sample of a report. A class that makes samples without reports subclasses another base of
+Reef (`Less common parts <#less-common-parts-of-a-recipe>`__). Each base names its stage, the part that Reef runs
+around the class: which records form a set, which sets are ready, and which records are released. A recipe writes
+only the samples class, not a stage.
 
 The data of a job
 ~~~~~~~~~~~~~~~~~
@@ -234,7 +236,28 @@ minibatch (`jobs.py <../../recipes/gepa/jobs.py>`__).
 3. The algorithm (training)
 ---------------------------
 
-The algorithm says how one job trains. It is one class with a name and two parts:
+The algorithm says how one job trains. Its base class depends on what a version of the recipe is:
+
+.. list-table::
+   :header-rows: 1
+
+   * - A version is
+     - Base class
+     - Reef calls it, in the training service
+     - You implement
+   * - Model weights
+     - ``WeightAlgorithm`` (`objectives.py <../../reef/train/objectives.py>`__)
+     - ``prepare_job`` once for each job, then the loss at each optimizer step
+     - ``name``, ``prepare_job(data, state)`` and the loss
+   * - A harness tree
+     - ``HarnessAlgorithm`` (`contract.py <../../reef/train/harness_backend/contract.py>`__)
+     - ``run(job)`` once for each job
+     - ``run(job)``, which edits the tree
+
+This section defines ``WeightAlgorithm``. `A recipe that evolves a harness <#a-recipe-that-evolves-a-harness>`__
+defines ``HarnessAlgorithm``.
+
+A ``WeightAlgorithm`` has a name and two parts:
 
 - ``prepare_job`` runs once for each job, before the training. It reads all the samples of the job and decides
   three things: whether the job trains, the advantage of each sample when the loss reads one, and the state that
@@ -247,8 +270,7 @@ The algorithm says how one job trains. It is one class with a name and two parts
    * - Part
      - Definition
    * - Base class
-     - ``Algorithm`` (`objectives.py <../../reef/train/objectives.py>`__). Your class subclasses
-       ``SlimeAlgorithm`` to train on Slime, on your GPUs, or ``TinkerAlgorithm`` to train on Tinker
+     - ``WeightAlgorithm``
    * - Reef calls it
      - In the training service: ``prepare_job`` once for each job, then the loss at each optimizer step
    * - You implement
@@ -261,28 +283,41 @@ The algorithm says how one job trains. It is one class with a name and two parts
      - A ``TrainingSignal``: the action ``train`` or ``skip``, the next state, metrics, and optionally one
        advantage for each trajectory, in the order of the job's data
    * - Rules
-     - ``prepare_job`` changes neither argument, and reads no model and no GPU. Two classes of one algorithm,
-       one for each backend, have the same ``name``
+     - ``prepare_job`` changes neither argument, and reads no model and no GPU
 
-``Algorithm`` defines the name and ``prepare_job``, which are the same on every backend. The loss has another form
-on each backend, because each backend computes it in another place. So ``Algorithm`` has one subclass for each
-backend, which says how a class gives its loss:
+**The example.** ``minimal`` names the algorithm ``sft``, supervised fine-tuning, which Reef has: every job
+trains, and the loss is the cross-entropy on each reply of the model in the sample.
+
+SDFT writes its own algorithm, ``SdftAlgorithm``. It keeps the default ``prepare_job``, and names two functions that
+run on the GPU workers: the loss, and the function that runs before the workers train the samples of a job
+(`slime/algorithm.py <../../recipes/sdft/slime/algorithm.py>`__):
+
+.. code:: python
+
+   name = "sdft"
+   settings_type = SdftSettings
+   # GPU workers, before they train the job's samples: the self-teacher scores the student's reply of each sample.
+   before_train = "recipes.sdft.slime.worker:sdft_actor_pre_train"
+   # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
+   loss = "recipes.sdft.slime.worker:sdft_loss"
+
+`Evolve a model <../user-guide/evolve-your-model.rst>`__ writes both functions in full.
+
+**The loss on each backend.** The loss runs where the model is, so its form depends on the training backend.
+``WeightAlgorithm`` has one subclass for each backend, and an algorithm subclasses the one of its backend:
+``SdftAlgorithm`` is a ``SlimeAlgorithm``.
 
 .. list-table::
    :header-rows: 1
 
    * - Backend
-     - Subclass of ``Algorithm``
-     - Where the loss runs
+     - Subclass of ``WeightAlgorithm``
      - How the class gives the loss
-   * - Slime
+   * - Slime, on your GPUs
      - ``SlimeAlgorithm``
-     - On your GPUs, in the worker processes of Slime
-     - ``loss_type`` names a loss of Slime, or ``loss`` names your own loss function, which the GPU workers
-       import (``slime/worker.py``)
+     - ``loss`` names your loss function in ``slime/worker.py``, or ``loss_type`` names a loss of Slime
    * - Tinker
      - ``TinkerAlgorithm``
-     - On Tinker's side
      - ``loss_fn`` names a loss of Tinker, and ``inputs(rows, ...)`` gives the values of each token that the
        loss reads
 
@@ -301,82 +336,12 @@ A recipe names its algorithm in one of three ways:
      - Your algorithm, for the one backend that the recipe supports
      - ``algorithm = SdftAlgorithm`` in SDFT
    * - One class for each backend
-     - Your algorithm, for both backends. The deployment's ``training.backend`` selects the class that runs
+     - Your algorithm, for both backends. The classes have the same ``name``, and the deployment's
+       ``training.backend`` selects the class that runs
      - ``algorithm = (TttdAlgorithm, TttdTinkerAlgorithm)`` in TTT-Discover
 
-**The example.** ``minimal`` names the algorithm ``sft``, supervised fine-tuning, which Reef has: every job
-trains, and the loss is the cross-entropy on each reply of the model in the sample. What ``minimal`` adds to plain
-fine-tuning is its samples class: only the runs that passed train.
-
-The class of ``sft`` on Tinker shows the whole form of an algorithm: the name, the loss of Tinker, and the values
-that the loss reads (`losses.py <../../reef/train/tinker_backend/losses.py>`__). It keeps the default
-``prepare_job``:
-
-.. code:: python
-
-   class CrossEntropyLoss(TinkerAlgorithm):
-       """Supervised fine-tuning: Tinker's ``cross_entropy`` on every response token the loss mask selects."""
-
-       name = "sft"
-       loss_fn = "cross_entropy"
-       uses_rollout_log_probs = False
-       uses_advantages = False
-       # The target is fixed and the loss reads no old-policy log probs. Thus each pass trains the same loss.
-       supports_multiple_epochs = True
-
-       def check_kl_coef(self, kl_coef: float) -> None:
-           if kl_coef:
-               raise ValueError("sft trains no KL penalty; set kl-coef to 0")
-
-       def inputs(
-           self, rows: Sequence[TokenRow], base_logprobs: Sequence[Sequence[float]], *, kl_coef: float
-       ) -> list[dict[str, list[Any] | MatrixInput]]:
-           # Position i predicts token i+1; prompt positions weigh 0.
-           return [
-               {
-                   "target_tokens": list(row.tokens[1:]),
-                   "weights": [0.0] * (len(row.tokens) - len(row.mask) - 1) + [float(mask) for mask in row.mask],
-               }
-               for row in rows
-           ]
-
-The class of ``sft`` on Slime has the same name and names Slime's loss: ``loss_type = "sft_loss"``
-(`sft.py <../../reef/train/slime_backend/sft.py>`__).
-
-**A** ``prepare_job`` **of your own.** This algorithm trains each run with its score as the advantage. It keeps
-the loss of a class that Reef has, and writes only ``prepare_job``
-(`test_offline_pipeline.py <../../tests/recipe/test_offline_pipeline.py>`__):
-
-.. code:: python
-
-   class ScoredRuns(ImportanceSamplingLoss):
-       """Train each run with its score as the advantage, on Tinker's importance-sampling loss."""
-
-       name = "scored"
-
-       def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
-           # The state is what the job before returned: here the count of the jobs.
-           jobs = int(state.get("jobs", 0)) + 1
-           # One advantage for each trajectory of the job, in the order of the job's data.
-           advantages = tuple(trajectory_reward(sample) for sample in trajectories(data))
-           return TrainingSignal("train", {"jobs": jobs}, {"jobs": jobs}, advantages)
-
-**A loss of your own** on Slime is a function in ``slime/worker.py``, which runs on the GPU workers. The class
-names it in ``loss``, as a reference ``package.module:function``. SDFT's class names two functions: the loss, and
-the function that the workers call before each optimizer step
-(`slime/algorithm.py <../../recipes/sdft/slime/algorithm.py>`__):
-
-.. code:: python
-
-   name = "sdft"
-   settings_type = SdftSettings
-   # GPU workers, before each optimizer step: the self-teacher scores the student's reply of every sample.
-   before_step = "recipes.sdft.slime.worker:sdft_actor_pre_train"
-   # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
-   loss = "recipes.sdft.slime.worker:sdft_loss"
-
-`Evolve a model <../user-guide/evolve-your-model.rst>`__ writes both functions in full, and
-`Write an algorithm <write-an-algorithm.rst>`__ lists every member of both base classes.
+`Write an algorithm <write-an-algorithm.rst>`__ lists every member of ``WeightAlgorithm`` and of its classes for
+Slime and Tinker.
 
 **Classes that Reef has.** ``sft`` on both backends, and ``slime_dataset`` on Slime: Slime's own rollouts and loss
 on a prompt dataset or on tasks. A deployment sets the options of an algorithm under ``recipe.algorithm``.
@@ -557,7 +522,7 @@ A recipe that evolves a harness
 -------------------------------
 
 A harness recipe has the same four classes, and it subclasses ``HarnessEvolutionRecipe``. A version is a tree
-of text files, not weights. So one of the four classes has another base class: the algorithm is a ``Method``,
+of text files, not weights. So one of the four classes has another base class: the algorithm is a ``HarnessAlgorithm``,
 which edits the tree. The evaluation is an ``Evaluation``, as for weights: it decides whether the edited tree is
 kept. The training service runs both in one job: first the method, then the evaluation of the method's tree.
 
@@ -581,13 +546,13 @@ kept. The training service runs both in one job: first the method, then the eval
      - ``ReportSamples``
      - ``TraceSamples``: one reported run is one trace. By default one trace starts one job
    * - ``algorithm``
-     - ``Method``
+     - ``HarnessAlgorithm``
      - None: the recipe names it
    * - ``evaluation``
      - ``Evaluation``
      - The class that the deployment's ``evolution.evaluation.policy`` names: ``compare``, ``floor`` or ``none``
 
-**The algorithm of a harness recipe** is a ``Method``:
+**The algorithm of a harness recipe** is a ``HarnessAlgorithm``:
 
 .. list-table::
    :header-rows: 1
@@ -595,7 +560,7 @@ kept. The training service runs both in one job: first the method, then the eval
    * - Part
      - Definition
    * - Base class
-     - ``Method`` (`contract.py <../../reef/train/harness_backend/contract.py>`__)
+     - ``HarnessAlgorithm`` (`contract.py <../../reef/train/harness_backend/contract.py>`__)
    * - Reef calls it
      - In the training service: ``run(job)`` once for each job, in a new workspace
    * - You implement
@@ -637,7 +602,8 @@ Less common parts of a recipe
   model judge: subclass ``JudgedSamples`` (`judging.py <../../reef/samples/judging.py>`__). Samples without a
   report, such as one sample for each run that ends: subclass ``InferenceSamples``
   (`traces.py <../../reef/samples/traces.py>`__), as
-  `ReasoningBank <../user-guide/evolve-your-harness-memory.rst>`__ does.
+  `ReasoningBank <../user-guide/evolve-your-harness-memory.rst>`__ does, or ``TrajectorySamples``
+  (`trajectories.py <../../reef/samples/trajectories.py>`__) for one sample of each trajectory.
 - **Components.** A recipe whose versions hold more than weights or a harness tree overrides
   ``Recipe.build_components(scenario)``. It returns a ``ComponentSpec`` for each named part of a version
   (`components.py <../../reef/artifact/components.py>`__).
@@ -687,7 +653,8 @@ Next steps
 - Three complete recipes, each with its four classes: `SDFT <../user-guide/evolve-your-model.rst>`__ trains
   weights, `GEPA <../user-guide/evolve-your-harness.rst>`__ evolves the rules and skills of a harness, and
   `ReasoningBank <../user-guide/evolve-your-harness-memory.rst>`__ builds a memory.
-- `Write an algorithm <write-an-algorithm.rst>`__: every member of the two algorithm base classes.
+- `Write an algorithm <write-an-algorithm.rst>`__: every member of ``WeightAlgorithm`` and of its classes for Slime
+  and Tinker.
 - `Production interfaces <production-interfaces.rst>`__: the contract of the training backend, the serving runtime,
   the sandbox, the stores and the harness adapter.
 - `Recipe configuration <../reference/configuration-recipe.rst>`__: the keys of the ``recipe`` section.

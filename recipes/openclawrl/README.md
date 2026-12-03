@@ -6,7 +6,7 @@ user's next message as feedback on the agent's last reply.
 ## What it trains
 
 The served model's weights, while the model serves. The agent uses Reef as its inference endpoint and sends no
-report. The record-to-sample stage rebuilds sessions from the recorded traffic. A judge model (the PRM) scores each
+report. The samples class rebuilds sessions from the recorded traffic. A judge model (the PRM) scores each
 turn by its next state: a follow-up that moves on is acceptance, a complaint is rejection. The judge also writes
 hindsight hints. The `openclawrl` objective combines the rewards with distillation toward the frozen base model
 that reads an accepted hint.
@@ -73,7 +73,7 @@ openclawrl/
   jobs.py                samples, the data of a job: OpenClawRLJobData (the judged turns of a job, and the PRM record file)
   slime/
     algorithm.py         training service: the openclawrl algorithm and its --openclawrl-* flags
-    worker.py            GPU workers: the four hooks, and the loss as steps
+    worker.py            GPU workers: the four worker functions that the class names, the loss as steps
     teacher.py           the frozen Megatron teacher
     selection.py         the selection of the teacher's top-K tensors
     distillation.py      the distillation term: the top-K surrogate, ported from upstream

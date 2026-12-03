@@ -305,8 +305,8 @@ def scenario_report_type(recipe: Recipe) -> type[Report] | None:
 def with_record2sample_configs(
     recipe: Recipe, components: ScenarioComponents, configs: Mapping[str, Mapping[str, Any]]
 ) -> Recipe:
-    """``recipe`` with a scenario's own record-to-sample keys ``configs``, by component name
-    (``ScenarioSettings.record2sample_config``), over the record-to-sample config of each component's recipe
+    """``recipe`` with a scenario's own samples keys ``configs``, by component name
+    (``ScenarioSettings.record2sample_config``), over the samples config of each component's recipe
     (``Recipe.with_record2sample_config``). ``build_trainers`` builds the scenario's trainers from the result.
 
     ``components`` is what the scenario serves. Empty ``configs`` return ``recipe``. A composite gives each child
@@ -606,7 +606,7 @@ class ScenarioFactory:
                 source_artifacts=training_artifacts,
                 run_segment=store.training_run_position()[0] if store.durable else 0,
             )
-            # The scenario's own record-to-sample keys (RFC #1362). The instance keeps them, so that a process that
+            # The scenario's own samples keys (RFC #1362). The instance keeps them, so that a process that
             # loaded the scenario can see that control changed them (``Scenario.record2sample_config``).
             record2sample_config = self._storage.read_settings(name).record2sample_config
             recipe = with_record2sample_configs(self._recipe, components, record2sample_config)

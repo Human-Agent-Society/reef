@@ -34,7 +34,7 @@ def opd_pipeline(max_teacher_tokens: int = 0) -> TrainingPipeline:
     context = PipelineContext("math", TeacherContextReport)
     return TrainingPipeline(
         context,
-        record2sample=OPDSamples(context, DistillSamplesSettings(max_teacher_tokens=max_teacher_tokens)),
+        samples=OPDSamples(context, DistillSamplesSettings(max_teacher_tokens=max_teacher_tokens)),
         sample2job=DistillJobData(context, 1, None),
     )
 
@@ -116,30 +116,30 @@ def test_recipe_resolves_and_rejects_multiple_epochs() -> None:
     assert recipe.default_parameters()["trajectory"] == {"objective": "opd"}
     assert OpdAlgorithm.loss_family == "opd"
     pipeline = recipe.stages().build(PipelineContext("math", TeacherContextReport))
-    assert isinstance(pipeline.record2sample, OPDSamples)
-    assert pipeline.record2sample.exclusive_sources, "each report owns its inference records"
+    assert isinstance(pipeline.samples, OPDSamples)
+    assert pipeline.samples.exclusive_sources, "each report owns its inference records"
     assert isinstance(pipeline.sample2job, DistillJobData)
     assert OpdAlgorithm.rollout_unit == "sample"
     # A job's ``objective`` parameter ``opd`` resolves to the recipe's algorithm class.
-    objective = resolve_objective("opd", OPD)
+    algorithm = resolve_objective("opd", OPD)
     assert OPD.objectives == OPD.loss_families == {"opd": "recipes.opd.slime.algorithm:OpdAlgorithm"}
     with pytest.raises(ValueError, match="epochs"):
-        objective.validate_scheduling(StepScheduling(epochs=2))
+        algorithm.validate_scheduling(StepScheduling(epochs=2))
 
 
 @pytest.mark.unit
 def test_algorithm_trains_every_job_and_refuses_a_job_without_samples(processor: TrainingPipeline) -> None:
-    objective = resolve_objective("opd", OPD)
+    algorithm = resolve_objective("opd", OPD)
     processor.push(inference())
     processor.push(report())
     batch = processor.build_job_data(1)
 
-    signal = objective.prepare(batch, {"steps": 2})
+    signal = algorithm.prepare_job(batch, {"steps": 2})
 
     assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
     assert signal.metrics == {"steps": 3, "samples": 1}
     with pytest.raises(ValueError, match="OPD requires student rollouts"):
-        objective.prepare(JobData("math:data:2"), {"steps": 3})
+        algorithm.prepare_job(JobData("math:data:2"), {"steps": 3})
 
 
 @pytest.mark.unit

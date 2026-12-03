@@ -2,7 +2,7 @@
 
 - ``algorithm`` — the training service and each worker's start: ``OpenclawrlSettings`` and
   ``OpenclawrlAlgorithm``, no torch. Every job trains, with the judge's score as the advantage of each sample.
-- ``worker`` — the GPU workers: the four hooks of the method, and the loss of each step as steps.
+- ``worker`` — the GPU workers: the four worker functions that the class names, and the loss of each step as steps.
 - ``teacher`` — the frozen teacher's forward passes over the teacher candidates of each sample.
 - ``selection`` — the teacher candidate that each token of a reply learns from.
 - ``distillation`` — the distillation term of the loss: a surrogate on the student's top-K ids.

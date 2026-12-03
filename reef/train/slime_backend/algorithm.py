@@ -37,8 +37,8 @@ implementations — override only what your algorithm needs):
        callsite onto the function). ``token_advantages`` computes the
        advantages that need the model. Two further functions run on the
        actor: ``at_worker_start`` once when a worker starts and
-       ``before_step`` before the worker trains, for families that keep
-       state on the actor (a frozen teacher, for one).
+       ``before_train`` before the worker trains the samples of a call, for
+       families that keep state on the actor (a frozen teacher, for one).
     6. **train step**  — ``train``: critic→actor orchestration in the training
        component; ``rollout_metrics`` for telemetry.
 
@@ -72,15 +72,18 @@ a ``package.module:function`` reference::
     class MyMethodAlgorithm(SlimeAlgorithm):
         name = "my_method"
         loss_type = "custom_loss"
-        before_step = "my_method.slime.worker:my_method_actor_pre_train"
+        before_train = "my_method.slime.worker:my_method_actor_pre_train"
         loss = "my_method.slime.worker:my_method_loss"
 
 :class:`SlimeAlgorithm` documents the five attributes: ``loss``,
-``token_loss``, ``token_advantages``, ``before_step`` and ``at_worker_start``.
+``token_loss``, ``token_advantages``, ``before_train`` and ``at_worker_start``.
 A reference is a string because the training service never imports the worker
-module, which imports torch: the class checks only the form of each reference
-when Python defines it. Each worker imports the functions when it starts, and
-fails there when a module does not import or holds no such function.
+module, which imports torch. The class checks the form of each reference when
+Python defines it. The training service checks, without importing it, that the
+module's source file defines each function, when it resolves the algorithm
+(:meth:`SlimeAlgorithm.worker_function_problems`), so a misspelt reference
+fails at ``reef serve`` and not on a GPU. Each worker imports the functions
+when it starts.
 
 The recipe names the class in ``WeightTrainingRecipe.algorithm``. The recipe's
 module therefore imports the algorithm's module, which imports no torch, Ray or
@@ -91,36 +94,30 @@ Naming conventions, enforced by
 spec's module; the worker functions are ``<pkg>_loss``,
 ``<pkg>_advantages``, ``<pkg>_actor_init`` / ``<pkg>_actor_pre_train``; family
 CLI flags are ``--<pkg>-*``.
-
-The older form
---------------
-
-A class of the older form names no function. Its worker module registers each
-function with the decorator ``@worker_hook("<argument>")``, where the argument
-is the one of ``WORKER_FUNCTION_ARGUMENTS``. The class names that module in
-``worker_module``; a class that names none has the module ``objective`` beside
-its own. A worker imports the module and takes the functions that it
-registered. A function that the class names replaces a registered one of the
-same kind.
 """
 
 from __future__ import annotations
 
+import argparse
+import ast
+import dataclasses
+import importlib.util
 import math
 import re
 from abc import ABC, abstractmethod
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import cache
 from numbers import Real
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal
 
 from reef.core.job_data import TrajectorySample
 from reef.core.trajectories import source_record_id, trajectory_reward
-from reef.train.objectives import Algorithm
+from reef.train.objectives import WeightAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
-from reef.train.slime_backend.schedule import RolloutUnit, StepScheduling
 
 #: ``none`` is ``f(r) = 1``; ``truncated`` is ``min(r, upper)``; ``masked`` is
 #: ``r`` strictly inside ``(lower, upper)`` and 0 outside.
@@ -183,40 +180,62 @@ WORKER_FUNCTION_ARGUMENTS: Mapping[str, str] = MappingProxyType(
         "loss": "custom_loss_function_path",
         "token_loss": "custom_pg_loss_function_path",
         "token_advantages": "custom_advantage_function_path",
-        "before_step": "reef_actor_pre_train_hook_path",
+        "before_train": "reef_actor_pre_train_hook_path",
         "at_worker_start": "reef_actor_init_hook_path",
     }
 )
+#: The key of a field's metadata in an algorithm's ``settings_type`` that lists the older spellings of its flag.
+OLDER_FLAGS = "older_flags"
+#: The type of the value of an option's flag, by the field's annotation.
+OPTION_TYPES: Mapping[str, type] = MappingProxyType({"bool": bool, "int": int, "float": float, "str": str})
 #: The form of a reference to a worker function: ``package.module:function``, a function at module level.
 WORKER_FUNCTION_REFERENCE = re.compile(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)*:[A-Za-z_]\w*")
 
-# --- the older form: worker hook registration (worker-side) ---
-
-WORKER_HOOKS: dict[str, dict[str, str]] = {}
-"""Maps the path of a worker module to its ``{arg_name: fn_name}`` dict.
-
-Populated at import time by the :func:`worker_hook` decorator.  The worker
-calls ``loss_families.resolve_objective_paths`` to project these onto ``args``.
-"""
-
-
-def worker_hook(arg_name: str) -> Callable[[Callable], Callable]:
-    """Mark a function as the hook that a Slime worker calls through the argument ``arg_name``.
-
-    The older form of a worker function: a class names its functions in its attributes instead
-    (``SlimeAlgorithm.worker_functions``). Records the function's dotted path so the worker can resolve it via
-    ``loss_families.resolve_objective_paths`` without the driver ever importing the
-    (torch-dependent) worker module.
-    """
-
-    def decorator(fn: Callable) -> Callable:
-        WORKER_HOOKS.setdefault(fn.__module__, {})[arg_name] = fn.__name__
-        return fn
-
-    return decorator
+#: The attributes that the older form of a class set, with what a class sets in their place. A class that sets one
+#: of them is refused when Python defines it, so that the attribute is not ignored without a word.
+REMOVED_ATTRIBUTES: Mapping[str, str] = MappingProxyType(
+    {
+        "worker_module": (
+            "name each worker function in its attribute (loss, token_loss, token_advantages, before_train, "
+            "at_worker_start) as a 'package.module:function' reference, and remove the @worker_hook decorators"
+        ),
+        "required_objective_hooks": (
+            "a class names its worker functions in their attributes; a base class that its subclasses must "
+            "complete lists the attributes in required_worker_functions"
+        ),
+        "before_step": (
+            "the attribute is before_train: the worker calls it once at the start of each call that trains it"
+        ),
+    }
+)
 
 
-class SlimeAlgorithm(Algorithm, ABC):
+@cache
+def module_level_names(module: str) -> frozenset[str] | None:
+    """The names that the source file of ``module`` defines at module level, read without importing the module, or
+    None when no source file of that name exists. Importing the module's parent packages is allowed: they hold no
+    torch."""
+    try:
+        found = importlib.util.find_spec(module)
+    except (ImportError, ValueError):
+        return None
+    if found is None or found.origin is None or not found.origin.endswith(".py"):
+        return None
+    tree = ast.parse(Path(found.origin).read_text(encoding="utf-8"), filename=found.origin)
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.Assign):
+            names.update(target.id for target in node.targets if isinstance(target, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return frozenset(names)
+
+
+class SlimeAlgorithm(WeightAlgorithm, ABC):
     """Base class for Slime training algorithms.
 
     Required (subclass must set):
@@ -233,8 +252,8 @@ class SlimeAlgorithm(Algorithm, ABC):
         ``validate_scheduling``       — refuse a job schedule that the loss cannot train.
         ``build_rollout_data``        — custom payload builder.
         ``shape_sample_row``          — custom wire-row shaper.
-        ``parse_specific_options``    — parse family-specific CLI flags.
-        ``apply_driver_options``      — apply parsed options to Slime's Namespace.
+        ``settings_type``             — the algorithm's options, a frozen dataclass: the base class parses its
+                                        flags, checks ``bind``'s config, and writes each value on ``args``.
         ``configure_backend_args``    — project family settings onto backend args.
         ``bind``                      — return a runtime-bound instance.
         ``prepare_rollout``           — pre-training work in the training component.
@@ -246,11 +265,10 @@ class SlimeAlgorithm(Algorithm, ABC):
         ``loss``                      — the loss of a micro-batch, for ``loss_type = "custom_loss"``.
         ``token_loss``                — the loss of each token inside Slime's ``policy_loss``.
         ``token_advantages``          — the advantage of each token, when it needs the model.
-        ``before_step``               — work on the actor before it trains, such as a teacher's pass.
+        ``before_train``              — work on the actor before it trains the samples of a call, such as a
+                                        teacher's pass.
         ``at_worker_start``           — work on the actor once, when a worker starts.
-
-    The older form of the worker functions:
-        ``worker_module``             — the module whose ``@worker_hook`` decorators register the functions.
+        ``required_worker_functions`` — the attributes above that a subclass must set, for a base class.
     """
 
     # --- required class attributes (set in subclass) ---
@@ -258,21 +276,27 @@ class SlimeAlgorithm(Algorithm, ABC):
     loss_family: str
     loss_type: str
 
-    # --- optional class attributes (defaults shown) ---
-    #: Whether the loss stays valid when a job trains its data more than once. Old-policy log-probs are computed
-    #: once before the first pass, so later passes are off-policy: a clipped PPO-style ratio tolerates that, an
-    #: unclipped one does not.
-    supports_multiple_epochs: bool = False
-    #: The rows that one optimizer step keeps together: ``"sample"`` or ``"comparison_set"``.
-    rollout_unit: RolloutUnit = "sample"
+    # --- optional class attributes (defaults shown; ``supports_multiple_epochs`` and ``rollout_unit`` are
+    # ``WeightAlgorithm``'s) ---
     #: Whether the family trains on rows whose rollout log-probabilities come from Slime's own engines, as dataset
     #: jobs do; every other family trains rows without them, so it refuses ``--use-rollout-logprobs``.
     accepts_rollout_logprobs: bool = False
     advantages: Literal["required", "forbidden", "optional"] = "optional"
     forbidden_advantages_message: str | None = None
     allows_slime_advantage_computation: bool = False
-    requires_driver_options: bool = False
-    missing_driver_options_message: str | None = None
+
+    # --- the algorithm's options ---
+    settings_type: ClassVar[type | None] = None
+    """The algorithm's options: a frozen dataclass, or None for an algorithm without options. A deployment sets them
+    under ``recipe.algorithm``. Each field ``name`` is the Slime flag ``--<loss_family>-<name>`` (hyphens for
+    underscores): a ``bool`` field is a switch, a field of another type takes one value of its type (``int``,
+    ``float`` or ``str``). A field's metadata ``OLDER_FLAGS`` lists older spellings of its flag. The dataclass checks
+    the values in ``__post_init__``. ``parse_specific_options``, ``apply_driver_options`` and ``bind`` read it, so an
+    algorithm with options writes none of them."""
+    settings_attribute_prefix: ClassVar[str | None] = None
+    """The prefix of the attribute of each option on Slime's arguments, where the GPU workers read it:
+    ``args.<prefix>_<name>``. None is ``loss_family``; the distillation base shares ``distill`` across its
+    algorithms."""
 
     # --- optional wire-surface declarations (consumed generically by the
     # reef_adapters layer via ``configure_reef_loss_args``) ---
@@ -293,15 +317,11 @@ class SlimeAlgorithm(Algorithm, ABC):
     """
     critic_value_mask_key: str | None = None
     """Microbatch key selecting the tokens the critic's explained-variance metric covers."""
-    required_objective_hooks: tuple[str, ...] = ()
-    """The arguments of the worker functions that the family needs (``WORKER_FUNCTION_ARGUMENTS``).
-
-    A worker fails at its start when the class gives no function for one of them.
-    """
-    worker_module: ClassVar[str | None] = None
-    """The older form: the dotted path of the module that holds the family's ``@worker_hook`` functions, which
-    each worker imports at its start. None is the module ``objective`` beside the module of the family's class
-    (:meth:`worker_module_path`)."""
+    required_worker_functions: ClassVar[tuple[str, ...]] = ()
+    """The worker functions, by attribute, that the algorithm needs besides the one of its ``loss_type``: a base
+    class lists the ones that its subclasses must name, as ``DistillAlgorithm`` does. ``loss`` is needed for
+    ``loss_type = "custom_loss"`` and ``token_loss`` for ``uses_pg_loss_primitive`` without a word here
+    (:meth:`needed_worker_functions`)."""
     critic_value_head_zero_init: bool = False
     """Leave the critic value head's bias at its worker-local zero initialization.
 
@@ -312,9 +332,8 @@ class SlimeAlgorithm(Algorithm, ABC):
     uses_pg_loss_primitive: bool = False
     """Lane B loss injection: keep Slime's ``policy_loss``, swap the pg primitive.
 
-    Declared with ``token_loss``. The adapter layer owns the routing (it
-    points Slime's CISPO callsite at the function); families only declare the
-    lane.
+    True for a class that names ``token_loss`` (``__init_subclass__``). The adapter layer owns the routing (it
+    points Slime's CISPO callsite at the function).
     """
 
     # --- the worker functions (stage 5) ---
@@ -355,13 +374,14 @@ class SlimeAlgorithm(Algorithm, ABC):
     ``rollout_data`` holds the worker's samples of the call. The function sets ``rollout_data["advantages"]`` and
     ``rollout_data["returns"]``: one tensor for each sample.
     """
-    before_step: ClassVar[str | None] = None
-    """Work on an actor worker before it trains, such as a teacher's pass over the samples.
+    before_train: ClassVar[str | None] = None
+    """Work on an actor worker before it trains the samples of a call, such as a teacher's pass over them.
 
     The worker calls it once at the start of each call that trains it, before ``token_advantages``:
-    ``before_step(actor, rollout_data) -> None``. ``actor`` is the worker's actor, with its ``args`` and its
+    ``before_train(actor, rollout_data) -> None``. ``actor`` is the worker's actor, with its ``args`` and its
     model. ``rollout_data`` holds the worker's samples of the call, and the function adds to it what the loss
-    reads. A job of one optimizer step is one call, so the function runs before each step.
+    reads. A call trains all the optimizer steps of a job, or the steps up to the job's next checkpoint, so the
+    function does not run before each optimizer step of a call.
     """
     at_worker_start: ClassVar[str | None] = None
     """Work on an actor worker once, such as a frozen copy of the weights that the worker starts with.
@@ -372,36 +392,68 @@ class SlimeAlgorithm(Algorithm, ABC):
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
+        for removed, instead in REMOVED_ATTRIBUTES.items():
+            if removed in vars(cls):
+                raise TypeError(f"{cls.__name__} sets {removed}, which was removed: {instead}")
         for attribute, reference in cls.worker_functions().items():
             if not isinstance(reference, str) or WORKER_FUNCTION_REFERENCE.fullmatch(reference) is None:
                 raise TypeError(
                     f"{cls.__name__}.{attribute} must be a 'package.module:function' reference, not {reference!r}"
                 )
+        if cls.token_loss is not None:
+            cls.uses_pg_loss_primitive = True
+        settings_type = cls.settings_type
+        if settings_type is not None and not (
+            isinstance(settings_type, type) and dataclasses.is_dataclass(settings_type)
+        ):
+            raise TypeError(f"{cls.__name__}.settings_type is a dataclass, not {settings_type!r}")
+        unknown = sorted(set(cls.required_worker_functions) - set(WORKER_FUNCTION_ARGUMENTS))
+        if unknown:
+            raise TypeError(
+                f"{cls.__name__}.required_worker_functions names {', '.join(unknown)}; "
+                f"the worker functions are {', '.join(WORKER_FUNCTION_ARGUMENTS)}"
+            )
 
     @classmethod
     def worker_functions(cls) -> dict[str, str]:
         """The reference of each worker function that the class names, by the attribute that names it."""
-        references = {
-            "loss": cls.loss,
-            "token_loss": cls.token_loss,
-            "token_advantages": cls.token_advantages,
-            "before_step": cls.before_step,
-            "at_worker_start": cls.at_worker_start,
-        }
+        references = {attribute: getattr(cls, attribute) for attribute in WORKER_FUNCTION_ARGUMENTS}
         return {attribute: reference for attribute, reference in references.items() if reference is not None}
 
-    # --- stage 0: prepare job (once for each job, in the training component): ``Algorithm.prepare_job`` ---
+    def needed_worker_functions(self) -> frozenset[str]:
+        """The worker functions, by attribute, that the algorithm needs: ``required_worker_functions``, ``loss`` for
+        ``loss_type = "custom_loss"`` and ``token_loss`` for ``uses_pg_loss_primitive``."""
+        needed = set(self.required_worker_functions)
+        if self.loss_type == "custom_loss":
+            needed.add("loss")
+        if self.uses_pg_loss_primitive:
+            needed.add("token_loss")
+        return frozenset(needed)
 
-    def validate_scheduling(self, scheduling: StepScheduling) -> None:
-        """Raise ``ValueError`` for a job schedule whose passes this algorithm's loss cannot train correctly.
+    def worker_function_problems(self) -> list[str]:
+        """What is wrong with the worker functions of the class, found without importing a worker module: a
+        function that the algorithm needs and that the class does not name, a module that has no source file, or a
+        function that the source file does not define at module level. Empty when nothing is wrong.
 
-        The default refuses ``epochs`` above 1 without ``supports_multiple_epochs``.
+        The training service calls it when it resolves the algorithm, so that a wrong reference fails at the
+        service's start; a worker imports each function when it starts (``loss_families.resolve_objective_paths``).
         """
-        if scheduling.epochs > 1 and not self.supports_multiple_epochs:
-            raise ValueError(
-                f"objective {self.objective_name()!r} does not support {scheduling.epochs} epochs per job: "
-                "its loss is not clipped for off-policy passes"
-            )
+        name = type(self).__name__
+        problems = [
+            f"{name} needs a worker function in {attribute}, and names none"
+            for attribute in sorted(self.needed_worker_functions() - set(self.worker_functions()))
+        ]
+        for attribute, reference in self.worker_functions().items():
+            module, _, function = reference.partition(":")
+            names = module_level_names(module)
+            if names is None:
+                problems.append(f"{name}.{attribute} names {reference!r}: no source file of {module}")
+            elif function not in names:
+                problems.append(f"{name}.{attribute} names {reference!r}: {module} defines no {function}")
+        return problems
+
+    # --- stage 0: prepare job (once for each job, in the training component): ``WeightAlgorithm.prepare_job`` and
+    # ``WeightAlgorithm.validate_scheduling`` ---
 
     # --- stage 1: configure (must implement) ---
 
@@ -415,8 +467,31 @@ class SlimeAlgorithm(Algorithm, ABC):
         """
 
     def parse_specific_options(self, arguments: Sequence[str]) -> tuple[Any | None, list[str]]:
-        """Parse family-specific CLI flags. Default: no-op."""
-        return None, list(arguments)
+        """The algorithm's options, from its flags in ``arguments``, and the arguments that are not its flags.
+
+        The flags are the fields of ``settings_type`` (see there); an option without a flag keeps the dataclass's
+        default. None and every argument for an algorithm without options.
+        """
+        if self.settings_type is None:
+            return None, list(arguments)
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, argument_default=argparse.SUPPRESS)
+        for option in dataclasses.fields(self.settings_type):
+            flags = [f"--{self.loss_family}-{option.name.replace('_', '-')}", *option.metadata.get(OLDER_FLAGS, ())]
+            kind = OPTION_TYPES[option.type if isinstance(option.type, str) else option.type.__name__]
+            if kind is bool:
+                parser.add_argument(*flags, dest=option.name, action="store_true")
+            else:
+                parser.add_argument(*flags, dest=option.name, type=kind)
+        options, remaining = parser.parse_known_args(list(arguments))
+        return self.settings_type(**vars(options)), remaining
+
+    def settings_attributes(self) -> dict[str, str]:
+        """The attribute on Slime's arguments of each option, by the option's name."""
+        prefix = self.settings_attribute_prefix or self.loss_family
+        names = (
+            [] if self.settings_type is None else [option.name for option in dataclasses.fields(self.settings_type)]
+        )
+        return {name: f"{prefix}_{name}" for name in names}
 
     def policy_gradient_weight(self, args: Namespace) -> PolicyGradientWeight | None:
         """The weight ``f(p / q)`` this family's loss puts on the sampled token's score.
@@ -442,12 +517,16 @@ class SlimeAlgorithm(Algorithm, ABC):
     def apply_driver_options(self, args: Namespace, options: Any) -> None:
         """Apply parsed options to Slime's Namespace.
 
-        Default: stamp ``loss_family`` so the worker can resolve the
-        algorithm spec and register objective paths.  Subclasses that
-        strip family-specific flags should call ``super()`` to preserve
-        this behavior.
+        Stamp ``loss_family``, so that a worker resolves the algorithm, and write each option of ``settings_type``
+        on ``args`` (``settings_attributes``), where the workers read it: the values of ``options``, or the
+        defaults of the dataclass when ``options`` is None. A subclass that writes more calls ``super()``.
         """
         args.loss_family = self.loss_family
+        if self.settings_type is None:
+            return
+        settings = options if isinstance(options, self.settings_type) else self.settings_type()
+        for name, attribute in self.settings_attributes().items():
+            setattr(args, attribute, getattr(settings, name))
 
     # --- stage 2: shape row ---
 
@@ -493,14 +572,6 @@ class SlimeAlgorithm(Algorithm, ABC):
 
     # --- stage 5: compute loss (worker-side): the worker functions above, and the older form ---
 
-    @classmethod
-    def worker_module_path(cls) -> str:
-        """The older form: the dotted path of the module that a worker imports for the family's ``@worker_hook``
-        functions: ``worker_module``, or ``<module of the class>.objective`` for a class that names none."""
-        if cls.worker_module is None:
-            return f"{cls.__module__}.objective"
-        return cls.worker_module
-
     # --- stage 6: train step ---
 
     def train(
@@ -543,9 +614,17 @@ class SlimeAlgorithm(Algorithm, ABC):
         operator left the flag unset; a critic family substitutes its own
         default.
         """
-        if config is not None:
-            raise TypeError(f"loss family {self.loss_family!r} does not accept an algorithm config")
+        self.check_settings(config)
         return self
+
+    def check_settings(self, config: object | None) -> None:
+        """Raise ``TypeError`` unless ``config`` is None or an instance of ``settings_type``."""
+        if config is None:
+            return
+        if self.settings_type is None:
+            raise TypeError(f"loss family {self.loss_family!r} does not accept an algorithm config")
+        if not isinstance(config, self.settings_type):
+            raise TypeError(f"{self.loss_family} algorithm config must be {self.settings_type.__name__}")
 
     # --- template methods (do not override) ---
 
@@ -564,10 +643,4 @@ class SlimeAlgorithm(Algorithm, ABC):
         self.validate_specific_args(args, source)
 
     def parse_driver_options(self, arguments: Sequence[str]) -> tuple[Any | None, list[str]]:
-        options, remaining = self.parse_specific_options(arguments)
-        if self.requires_driver_options and options is None:
-            message = self.missing_driver_options_message or (
-                f"Slime loss family {self.loss_family!r} requires algorithm-specific driver options"
-            )
-            raise RuntimeError(message)
-        return options, remaining
+        return self.parse_specific_options(arguments)

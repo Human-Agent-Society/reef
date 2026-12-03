@@ -1,4 +1,4 @@
-"""A scenario's own record-to-sample config: set over HTTP, applied by loading the scenario again."""
+"""A scenario's own samples config: set over HTTP, applied by loading the scenario again."""
 
 from __future__ import annotations
 
@@ -14,11 +14,10 @@ from tests.support.harness_service import harness_dispatcher
 from reef.api.app import create_app
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.samples import LocalSampleProducers
-from reef.core import AgentRecord
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.recipe import Recipe
-from reef.samples import SampleResult, Samples
+from reef.samples import NoStage, SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.service import Selection
 from reef.samples.sets import RecordSet
@@ -39,18 +38,17 @@ class StateSettings(PluginSettings):
 
 
 class WindowSamples(Samples):
-    """A stage that keeps its ``window``. It makes no sample."""
+    """A samples class that keeps its ``window``. It makes no sample."""
 
     def __init__(self, window: int) -> None:
-        super().__init__()
         self.window = window
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
         return cls(StateSettings.parse(config, plugin_class=cls).window)
 
-    def push(self, record: AgentRecord) -> None:
-        return
+    def make_stage(self, context: PipelineContext) -> SampleStage:
+        return NoStage(self)
 
     def make_samples(self, record_set: RecordSet) -> SampleResult:
         raise TypeError("WindowSamples forms no record set")
@@ -72,7 +70,7 @@ def dispatcher(tmp_path):
 
 
 def window(dispatcher) -> int:
-    stage = dispatcher.registry.require("s").trainer.pipeline.record2sample
+    stage = dispatcher.registry.require("s").trainer.pipeline.samples
     assert isinstance(stage, WindowSamples)
     return stage.window
 
@@ -82,15 +80,27 @@ def test_a_scenario_builds_its_stage_with_its_own_keys_over_the_deployment_confi
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher))) as client:
-            response = await client.post(url, json={"record2sample_config": {"records": {"window": 3}}})
+            response = await client.post(url, json={"samples_config": {"records": {"window": 3}}})
             assert response.status == 200
+            # The answer holds the setting under its name and under its older name.
             assert await response.json() == {
                 "scenario": "s",
+                "samples_config": {"records": {"window": 3}},
                 "record2sample_config": {"records": {"window": 3}},
             }
             assert window(dispatcher) == 3
             settings = await (await client.get("/reef/scenarios/s/settings")).json()
-            assert settings["record2sample_config"] == {"records": {"window": 3}}
+            assert settings["samples_config"] == settings["record2sample_config"] == {"records": {"window": 3}}
+
+            # A client of an older version sends the older name, and a request with both names is refused.
+            response = await client.post(url, json={"record2sample_config": {"records": {"window": 2}}})
+            assert response.status == 200 and window(dispatcher) == 2
+            both = {"samples_config": {"records": {"window": 3}}, "record2sample_config": {"records": {"window": 3}}}
+            response = await client.post(url, json=both)
+            assert response.status == 400 and "send samples_config" in await response.text()
+            assert window(dispatcher) == 2
+            response = await client.post(url, json={"samples_config": {"records": {"window": 3}}})
+            assert response.status == 200
 
             # A refused config stores nothing, and the loaded instance stays.
             loaded = dispatcher.registry.require("s")
@@ -138,6 +148,7 @@ def test_the_setter_repairs_a_stored_config_that_no_longer_loads(dispatcher):
     assert dispatcher.stored_settings("s").record2sample_config == {"records": {"max_staleness": 1}}
 
     assert dispatcher.set_record2sample_config("s", {"records": {"window": 2}}) == {
-        "record2sample_config": {"records": {"window": 2}}
+        "samples_config": {"records": {"window": 2}},
+        "record2sample_config": {"records": {"window": 2}},
     }
     assert window(dispatcher) == 2

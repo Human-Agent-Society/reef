@@ -11,9 +11,9 @@ dataset's prompts out, rewards them and trains them with its own options in
 - ``jobs``: control. ``DatasetJobData`` makes the job of one request, with no samples.
 - ``stages``: the old path of ``DatasetJobData``, which stays importable.
 
-The ``slime_dataset`` objective belongs to Slime
-(``reef.train.slime_backend.objectives``). Its ``slime`` loss family is in
-``reef.train.slime_backend.native``; it leaves the training signal to Slime.
+The ``slime_dataset`` algorithm belongs to Slime
+(``reef.train.slime_backend.objectives``): ``SlimeNativeAlgorithm`` of
+``reef.train.slime_backend.native``, whose loss family is ``slime``. It leaves the training signal to Slime.
 """
 
 from reef.recipe.dataset.jobs import DatasetJobData

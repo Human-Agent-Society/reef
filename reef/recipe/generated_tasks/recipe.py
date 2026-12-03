@@ -32,7 +32,7 @@ class GeneratedTaskRecipe(WeightTrainingRecipe):
     ``GeneratedTaskSamples`` and ``GeneratedTaskJobData``; the deployment's
     ``pipeline`` section gives their config: the rounds, their pace, the source
     sessions, the task generator, and the generator in
-    ``record2sample``, and the tasks of one job in ``sample2job``. Without
+    ``samples``, and the tasks of one job in ``jobs``. Without
     ``rounds``, no round runs, and the recipe trains only the train tasks that
     earlier generations saved. Each job is a task job: the
     training component rolls its tasks out, as ``recipe.config.job_parameters``

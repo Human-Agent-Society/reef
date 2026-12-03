@@ -112,7 +112,7 @@ class _ToyProcessor(TrainingPipeline):
     def __init__(self, context: PipelineContext, *, worker: Any) -> None:
         super().__init__(
             context,
-            record2sample=_ToySamples(_ToyJudging(), worker),
+            samples=_ToySamples(_ToyJudging(), worker),
             sample2job=ToyJobData(context, None, None),
         )
 
@@ -143,7 +143,7 @@ def test_track_complete_judge_batch_acknowledge() -> None:
     batch = processor.build_job_data(1)
     assert source_record_id(batch.samples[0]) == "r1"
     processor.acknowledge(batch.data_id)
-    decision = processor.record2sample.releasable_record_ids()
+    decision = processor.stage.releasable_record_ids()
     assert "r1" in decision
     assert "r2" not in decision  # still tracked
 
@@ -151,7 +151,7 @@ def test_track_complete_judge_batch_acknowledge() -> None:
 def test_untracked_records_are_terminal_on_sight() -> None:
     processor, worker = _engine()
     processor.push(_record("noise"))
-    assert "noise" in processor.record2sample.releasable_record_ids()
+    assert "noise" in processor.stage.releasable_record_ids()
     assert not worker.jobs
 
 
@@ -165,7 +165,7 @@ def test_failed_and_declined_judgments_retire_the_record() -> None:
     worker.push(_Judgment("b", good=False))
     processor.produce()
     assert not processor.ready(1)
-    releasable = processor.record2sample.releasable_record_ids()
+    releasable = processor.stage.releasable_record_ids()
     assert {"a", "b"} <= set(releasable)
 
 
@@ -177,7 +177,7 @@ def test_refused_submission_retires_immediately() -> None:
     processor, _ = _engine(worker=_Refusing())
     processor.push(_record("r1", track=True))
     processor.push(_record("r2", completes="r1"))
-    assert "r1" in processor.record2sample.releasable_record_ids()
+    assert "r1" in processor.stage.releasable_record_ids()
 
 
 def test_judged_samples_behind_the_serving_version_leave_the_buffer_before_a_batch() -> None:
@@ -192,7 +192,7 @@ def test_judged_samples_behind_the_serving_version_leave_the_buffer_before_a_bat
     # A judging stage is on-policy: the samples service marks the sample of v1 stale once v2 serves.
     processor.mark_stale(ServedArtifacts(("v1", "v2")))
     assert not processor.ready(2)  # the stale sample is not in the buffer
-    assert {"old", "new"} <= processor.record2sample.releasable_record_ids()
+    assert {"old", "new"} <= processor.stage.releasable_record_ids()
     assert [source_record_id(sample) for sample in processor.build_job_data(1).samples] == ["new"]
 
 
@@ -200,7 +200,7 @@ def test_correlate_only_mode_without_a_worker() -> None:
     processor = _ToyProcessor(PipelineContext("s"), worker=None)
     processor.push(_record("r1", track=True))
     processor.push(_record("r2", completes="r1"))
-    assert "r1" in processor.record2sample.releasable_record_ids()
+    assert "r1" in processor.stage.releasable_record_ids()
     processor.close()
 
 
@@ -343,11 +343,13 @@ def test_worker_reaps_executor_process_before_publishing_cancellation(
     worker = BackgroundJobWorker(ProcessJobRunner(tmp_path), thread_name="process-close")
     worker.submit(SupportsReceipt("job"))
     deadline = time.monotonic() + 5
-    while not (tmp_path / "pid").exists() and time.monotonic() < deadline:
+    pid_file = tmp_path / "pid"
+    # write_text makes the file before it writes the pid: wait for the pid, not for the file.
+    while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < deadline:
         time.sleep(0.01)
     try:
-        assert (tmp_path / "pid").exists()
-        pid = int((tmp_path / "pid").read_text())
+        assert pid_file.exists() and pid_file.read_text()
+        pid = int(pid_file.read_text())
     finally:
         worker.close()
     assert worker.poll() == [Failed("job")]

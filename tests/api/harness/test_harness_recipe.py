@@ -221,8 +221,8 @@ def test_the_sections_parse_into_their_settings_over_the_defaults() -> None:
 #: Settings that refuse boot, by what is wrong, each with the words of its refusal.
 INVALID_SETTINGS = {
     "unknown-field": ({"adaptor": "pi"}, "unknown config fields: adaptor"),
-    "no-method": ({"method": None}, r"evolution\.method must name the Method"),
-    # The sample-to-job stage's job_samples sets the size of a step; the evolution section has no batch_size.
+    "no-method": ({"method": None}, r"evolution\.method must name the HarnessAlgorithm"),
+    # The jobs class's job_samples sets the size of a step; the evolution section has no batch_size.
     "batch-size": ({"batch_size": 2}, "evolution: unknown config fields: batch_size"),
     "run-budget": ({"max_runs_per_step": -1}, r"evolution\.max_runs_per_step must be at least 0"),
     "state-dir": ({"state_dir": " "}, r"evolution\.state_dir must be a non-empty path"),
@@ -344,7 +344,7 @@ def test_a_recipe_class_names_one_class_for_each_service(tmp_path: Path) -> None
     # control and samples: the report, the samples and the jobs of every harness recipe.
     assert built.report_type is ScoredRolloutReport
     stages = built.stages()
-    assert (stages.record2sample.plugin_class, stages.sample2job.plugin_class) == (TraceSamples, TraceJobData)
+    assert (stages.samples.plugin_class, stages.sample2job.plugin_class) == (TraceSamples, TraceJobData)
     # training: the recipe's method, without evolution.method in the deployment.
     assert type(harness_component(live).method) is IdleMethod
     # evaluation: the recipe's policy class, with its own default over the section's and the deployment's setting.
@@ -386,7 +386,7 @@ def test_a_deployment_that_names_another_policy_gets_the_built_in_policy_of_that
 
 
 def test_a_recipe_class_with_a_wrong_declaration_is_refused_when_it_is_defined() -> None:
-    with pytest.raises(TypeError, match="algorithm is a Method class"):
+    with pytest.raises(TypeError, match="algorithm is a HarnessAlgorithm class"):
 
         class WrongAlgorithm(HarnessEvolutionRecipe):
             algorithm = ComparePolicy  # type: ignore[assignment]  # the refused value
@@ -619,13 +619,13 @@ def test_recipe_builds_the_stages_its_pipeline_section_names(tmp_path: Path) -> 
             runtime=proxy,
         )
     )
-    stages = (records.pipeline.record2sample, records.pipeline.sample2job)
+    stages = (records.pipeline.samples, records.pipeline.sample2job)
     assert [type(stage).__name__ for stage in stages] == ["InferenceSamples", "TraceJobData"]
     # The stage config sets job_samples and the buffer.
     assert (records.job_samples, records.pipeline.buffer_size) == (2, 6)
 
     reported = trainer_of(*from_config(settings(), runtime=proxy))
-    stages = (reported.pipeline.record2sample, reported.pipeline.sample2job)
+    stages = (reported.pipeline.samples, reported.pipeline.sample2job)
     assert [type(stage).__name__ for stage in stages] == ["TraceSamples", "TraceJobData"]
     # A job takes one sample by default, and the default buffer holds the data of one job.
     assert (reported.job_samples, reported.pipeline.buffer_size) == (1, 1)

@@ -5,8 +5,8 @@ An algorithm is the class of a recipe that the training service runs. Once for e
 trains, and at each optimizer step it gives the loss. A recipe names it in its attribute ``algorithm``
 (`Write a recipe <write-a-recipe.rst#the-algorithm-training>`__).
 
-The base class is ``Algorithm`` (`objectives.py <../../reef/train/objectives.py>`__): it defines the name and
-``prepare_job``. The loss runs in the training backend, so ``Algorithm`` has one subclass for each backend, which
+The base class is ``WeightAlgorithm`` (`objectives.py <../../reef/train/objectives.py>`__): it defines the name and
+``prepare_job``. The loss runs in the training backend, so ``WeightAlgorithm`` has one subclass for each backend, which
 says how a class gives its loss: ``TinkerAlgorithm`` for Tinker and Spindle, and ``SlimeAlgorithm`` for Slime. An
 algorithm is one class for each backend that the method supports. This page gives every member of the three
 classes.
@@ -25,13 +25,14 @@ What the training service calls
    inputs = algorithm.inputs(rows, base_logprobs, kl_coef=...)
    tinker.forward_backward(algorithm.loss_fn, inputs)
 
-   # Slime: for each optimizer step of the job
-   rows = [algorithm.shape_sample_row(sample) for sample in step]       # in the training service
+   # Slime: once for each job, then for each optimizer step of the job
+   rows = [algorithm.shape_sample_row(sample) for sample in data]       # in the training service
    batch = algorithm.build_rollout_data(payload, rows)                  # in the training service
-   before_step(actor, batch)                                            # on the GPU workers: algorithm.before_step
-   loss, metrics = loss(args, micro_batch, logits, ...)                 # on the GPU workers: algorithm.loss
+   before_train(actor, batch)                                           # on the GPU workers: algorithm.before_train
+   for step in steps:
+       loss, metrics = loss(args, micro_batch, logits, ...)             # on the GPU workers: algorithm.loss
 
-The base class: ``Algorithm``
+The base class: ``WeightAlgorithm``
 -----------------------------
 
 .. list-table::
@@ -147,39 +148,47 @@ algorithm has two files, and the class names each function of the second one:
      algorithm.py    the algorithm class and its settings; runs in the training service; imports no torch
      worker.py       the functions that the GPU workers call; imports torch
 
-**The class** (`algorithm.py <../../reef/train/slime_backend/algorithm.py>`__ is the base class):
+**The class** (`algorithm.py <../../reef/train/slime_backend/algorithm.py>`__ is the base class). Its members
+are in three layers. Most algorithms write only the first:
 
 .. list-table::
    :header-rows: 1
 
-   * - Member
-     - Required
+   * - Layer
+     - Member
      - What it is
-   * - ``loss_type``
-     - Yes
+   * - The contract
+     - ``name``, ``prepare_job``
+     - As on every backend (see above).
+   * - The contract
+     - ``loss_type``
      - The ``--loss-type`` of Slime: ``custom_loss`` for a loss of your own, ``policy_loss`` or ``sft_loss`` for
-       one of Slime's. Reef sets the option for the deployment.
-   * - ``validate_specific_args(args, source)``
-     - Yes
-     - Checks the backend's arguments for this algorithm, and raises for a deployment that the loss cannot train.
-   * - ``loss``, ``token_loss``, ``token_advantages``, ``before_step``, ``at_worker_start``
-     - ``loss`` for a loss of your own
+       one of Slime's. Reef sets the option for the deployment. Required.
+   * - The contract
+     - ``loss``, ``token_loss``, ``token_advantages``, ``before_train``, ``at_worker_start``
      - The worker functions. Each attribute names one function as a reference ``package.module:function``, such
-       as ``recipes.sdft.slime.worker:sdft_loss``.
-   * - ``parse_specific_options``, ``apply_driver_options``
-     - No
-     - Parse the algorithm's own flags, ``--<name>-<option>``, which a deployment sets under ``recipe.algorithm``.
-   * - ``shape_sample_row``, ``build_rollout_data``
-     - No
-     - The row of one sample, and the batch of one step. The default row is the tokens, the loss mask, the rollout
-       log-probabilities and the reward.
-   * - ``advantages``
-     - No
-     - ``"required"``, ``"forbidden"`` or ``"optional"``: whether ``prepare_job`` gives advantages.
-   * - ``train``
-     - No
-     - Runs one optimizer step on the worker groups. Override it for an algorithm with a second model, such as
-       a critic.
+       as ``recipes.sdft.slime.worker:sdft_loss``. ``loss`` is required for ``custom_loss``.
+   * - The contract
+     - ``settings_type``
+     - The algorithm's options: a frozen dataclass. Each field ``name`` is the flag ``--<algorithm>-<name>``,
+       which a deployment sets under ``recipe.algorithm``: a ``bool`` field is a switch, another field takes one
+       value of its type. The base class parses the flags, checks the type of ``bind``'s config, and writes each
+       value on Slime's arguments as ``<algorithm>_<name>``, where the worker functions read it.
+   * - The contract
+     - ``validate_specific_args(args, source)``
+     - Checks the backend's arguments for this algorithm, and raises for a deployment that the loss cannot train.
+       Required.
+   * - Data shaping
+     - ``advantages``, ``shape_sample_row``, ``build_rollout_data``, ``rollout_data_keys``,
+       ``rollout_tensor_dtypes``, ``external_batch_keys``
+     - Whether ``prepare_job`` gives advantages (``"required"``, ``"forbidden"`` or ``"optional"``); the row of one
+       sample and the batch of one step, for an algorithm whose loss reads more than the tokens, the loss mask,
+       the rollout log-probabilities and the reward.
+   * - Backend plumbing
+     - ``train``, ``bind``, ``prepare_rollout``, ``configure_backend_args``, ``configure_critic_args``,
+       ``rollout_metrics`` and the ``critic_*`` attributes
+     - For an algorithm with a second model, such as a critic (SAO), or a teacher engine (the distillation
+       base): how one job runs on the worker groups.
 
 SDFT's class sets only the names, because its base class ``DistillAlgorithm`` holds the rest
 (`recipes/sdft/slime/algorithm.py <../../recipes/sdft/slime/algorithm.py>`__):
@@ -188,8 +197,8 @@ SDFT's class sets only the names, because its base class ``DistillAlgorithm`` ho
 
    name = "sdft"
    settings_type = SdftSettings
-   # GPU workers, before each optimizer step: the self-teacher scores the student's reply of every sample.
-   before_step = "recipes.sdft.slime.worker:sdft_actor_pre_train"
+   # GPU workers, before they train the job's samples: the self-teacher scores the student's reply of each sample.
+   before_train = "recipes.sdft.slime.worker:sdft_actor_pre_train"
    # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
    loss = "recipes.sdft.slime.worker:sdft_loss"
 
@@ -207,25 +216,28 @@ saves only its last checkpoint is one call, and a call holds one or more optimiz
      - For each micro-batch, for the loss. The algorithm's ``loss_type`` is ``custom_loss``.
      - ``loss(args, batch, logits, sum_of_sample_mean)`` returns the loss and its metrics.
    * - ``token_loss``
-     - For each micro-batch, for the per-token term of Slime's ``policy_loss``. The class sets
-       ``uses_pg_loss_primitive``.
+     - For each micro-batch, for the per-token term of Slime's ``policy_loss``, which Reef keeps for an algorithm
+       that names ``token_loss``.
      - ``token_loss(args, ppo_kl, log_probs, advantages)`` returns the loss of each token and the clipped
        fraction.
    * - ``token_advantages``
      - Once in each call, before the first optimizer step, for advantages that need the model, such as a critic's
        values. The class sets ``allows_slime_advantage_computation``.
      - ``token_advantages(args, rollout_data)`` sets ``advantages`` and ``returns`` in ``rollout_data``.
-   * - ``before_step``
-     - Once at the start of each call, with the samples of the call. With jobs of one step, that is before each
-       optimizer step.
-     - ``before_step(actor, rollout_data)`` adds to ``rollout_data`` what the loss reads.
+   * - ``before_train``
+     - Once at the start of each call, with the samples of the call: before the first optimizer step of the call,
+       not before each step.
+     - ``before_train(actor, rollout_data)`` adds to ``rollout_data`` what the loss reads.
    * - ``at_worker_start``
      - Once when the worker starts.
      - ``at_worker_start(actor)``
 
-The training service checks only the form of a reference: it never imports the module of the functions, which
-imports torch. Each worker imports the functions when it starts. A module that does not import, or that holds no
-such function, fails there, and the error names the class, the attribute and the reference.
+The training service never imports the module of the functions, which imports torch. When it resolves the
+algorithm, it reads the module's source file and checks that the file defines each function, and that the class
+names each function that the algorithm needs: ``loss`` for ``loss_type = "custom_loss"``, ``token_loss`` for
+``uses_pg_loss_primitive``, and the attributes of ``required_worker_functions``. A misspelt reference thus fails
+when Reef starts, with an error that names the class, the attribute and the reference. Each worker imports the
+functions when it starts.
 
 SDFT's loss function (`recipes/sdft/slime/worker.py <../../recipes/sdft/slime/worker.py>`__):
 
@@ -240,9 +252,9 @@ SDFT's loss function (`recipes/sdft/slime/worker.py <../../recipes/sdft/slime/wo
 
 `Example: SDFT <../user-guide/evolve-your-model.rst>`__ goes through both files.
 
-Reef also reads an older form, which SAO and OPD use: the class names the module of its functions in
-``worker_module``, and each function there has the decorator ``@worker_hook``. A function that the class names
-replaces a decorated one.
+An older form named a module in ``worker_module``, whose functions had the decorator ``@worker_hook``. It is
+removed: a class that sets ``worker_module``, ``required_objective_hooks`` or ``before_step`` is refused when
+Python defines it, with the attribute to set instead.
 
 An algorithm with a second model
 --------------------------------

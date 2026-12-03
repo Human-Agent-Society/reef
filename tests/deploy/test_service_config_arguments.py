@@ -11,9 +11,9 @@ import yaml
 
 from reef.api.settings import ServiceSettings, service_config_arguments
 from reef.cli import main as cli_main
-from reef.deploy import orchestrator
+from reef.deploy import inference, load_service_settings, orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_parser
-from reef.deploy.config_utils import interpolate_environment, load_config
+from reef.deploy.config_utils import DeployConfigError, interpolate_environment, load_config
 from reef.deploy.service_config import normalize_service_config, parse_service_arguments, service_config_from_mapping
 
 
@@ -301,3 +301,51 @@ def test_a_routing_manifest_is_none_or_a_non_empty_path() -> None:
     assert (
         service_config_from_mapping({"reef": {"recipe": "recipe", "routing_manifest": " "}}).routing_manifest is None
     )
+
+
+def write_config(path: Path, config: dict) -> Path:
+    path.write_text(yaml.safe_dump(config))
+    return path
+
+
+def test_load_service_settings_reads_the_file_as_reef_serve(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DEMO_UPSTREAM_URL", "http://localhost:8000")
+    config_path = write_config(
+        tmp_path / "stack.yaml",
+        {
+            "recipe": {"implementation": "recipe"},
+            "reef": {"port": 9123},
+            "inference": {"upstream-url": "${DEMO_UPSTREAM_URL}", "upstream-model": "demo"},
+        },
+    )
+    overrides = {"reef.port": "9234"}
+    settings = load_service_settings(config_path, overrides=overrides)
+    assert (settings.port, settings.upstream_url) == (9234, "http://localhost:8000")
+    # A provider deployment's processes change no setting, so reef serve reads the same settings.
+    assert settings == service_config_from_mapping(orchestrator.load_deployment(str(config_path), overrides).resolved)
+    with pytest.raises(DeployConfigError, match="unknown configuration flag"):
+        load_service_settings(config_path, overrides={"reef.no-such-setting": "1"})
+
+
+def test_load_service_settings_adds_no_process_and_downloads_no_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args: object) -> None:
+        raise AssertionError("load_service_settings must not assemble processes or download a model")
+
+    monkeypatch.setattr(inference, "resolve_hf_snapshot", refuse)
+    monkeypatch.setattr(orchestrator, "assemble_training_processes", refuse)
+    config_path = write_config(
+        tmp_path / "training.yaml",
+        {"recipe": {"implementation": "recipes.sao.recipe:SAORecipe"}, "inference": {"model-path": "Qwen/Qwen3-8B"}},
+    )
+    assert load_service_settings(config_path).model_path == "Qwen/Qwen3-8B"
+    # reef serve reads the same file and then assembles its training processes.
+    with pytest.raises(AssertionError, match="must not assemble"):
+        orchestrator.load_deployment(str(config_path), None)
+
+
+@pytest.mark.parametrize("config_path", ["", "  "])
+def test_load_service_settings_refuses_an_empty_path(config_path: str) -> None:
+    with pytest.raises(DeployConfigError, match="non-empty"):
+        load_service_settings(config_path)

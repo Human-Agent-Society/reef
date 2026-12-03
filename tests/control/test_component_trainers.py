@@ -1180,8 +1180,8 @@ def test_the_samples_service_of_another_process_follows_the_commits_of_control(d
         pipeline = samples_process.trainer_for(WEIGHTS).pipeline
         original = pipeline.job_ended
         pipeline.job_ended = lambda outcome: (ended.append(outcome.event), original(outcome))[1]
-        stage = pipeline.record2sample
-        control_stage = control.trainer_for(WEIGHTS).pipeline.record2sample
+        stage = pipeline.stage
+        control_stage = control.trainer_for(WEIGHTS).pipeline.stage
         _append_records(control, 1)
         samples_process.produce_samples(WEIGHTS)
         assert {"i1", "r1"} <= stage.releasable_record_ids()
@@ -1325,7 +1325,7 @@ def test_a_new_pipeline_judges_the_stored_samples_once_under_the_same_config(
     assert became_true(lambda: scenario.served_artifact_id() == scenario.serving_artifact_id())
     make_samples(scenario)
     row_two = stage_item_id("agent", f"{WEIGHTS}:r2:0")
-    stage_class = type(scenario.trainer_for(WEIGHTS).pipeline.record2sample)
+    stage_class = type(scenario.trainer_for(WEIGHTS).pipeline.samples)
     assert [stored.stale for stored in scenario.trainer_for(WEIGHTS).pipeline.store.read([row_two])] == [False]
 
     monkeypatch.setattr(stage_class, "is_stale", lambda self, samples, served: True)

@@ -142,11 +142,11 @@ def test_the_spade_example_selects_the_generated_task_recipe_and_the_spade_gener
     assert settings.recipe == "reef.recipe.generated_tasks:GeneratedTaskRecipe"
     pipeline = settings.pipeline_settings
     assert pipeline is not None
-    assert pipeline["sample2job"]["config"]["buffer-size"] == 2
+    assert pipeline["jobs"]["config"]["buffer-size"] == 2
     # Tinker rolls each task job out itself, with the recipe's rollout job parameter.
     assert settings.recipe_settings["job_parameters"]["rollout"]["rollouts_per_task"] == 4
-    assert pipeline["record2sample"]["config"]["rounds"] == 20
-    generator = pipeline["record2sample"]["config"]["generator"]
+    assert pipeline["samples"]["config"]["rounds"] == 20
+    generator = pipeline["samples"]["config"]["generator"]
     assert generator["module"] == "recipes.beta.spade:SpadeTaskGenerator"
     assert "state_dir" not in generator["config"], "the generator keeps its state in the task store"
 

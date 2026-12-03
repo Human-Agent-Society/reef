@@ -69,8 +69,8 @@ RECIPE_CARDS = [
     (1, 0, 1, "Stores the call", ["nothing to write"]),
     (2, 1, 2, "report", ["`Report", "a report's fields"]),
     (3, 2, 3, "samples", ["`make_sample", "a report's sample"]),
-    (2, 3, 4, "Makes a job", ["the samples as", "they come"]),
-    (4, 4, 5, "algorithm", ["`prepare_job", "and the loss"]),
+    (2, 3, 4, "jobs, of samples", ["`Jobs", "a job's samples"]),
+    (4, 4, 5, "algorithm", ["`prepare_job", "or run (harness)"]),
     (2, 5, 6, "Commits it", ["as a new version:", "nothing to write"]),
     (5, 6, 7, "evaluation", ["`accepts", "whether it serves"]),
     (1, 7, 8, "Serves it", ["nothing to write"]),
@@ -323,12 +323,13 @@ def recipe_by_service(theme: str, fonts) -> str:
         "The four classes that a recipe names, at their steps of the loop, from top to bottom. Inference stores "
         "the call: nothing to write. Control checks each report with the class report, a Report: what a "
         "report holds. The samples service calls make_sample of the class samples: the sample of a report. "
-        "Control makes a job from the samples that wait, as they come: nothing to write. The training service "
-        "calls prepare_job of the class algorithm, and then its loss. Control commits a version: nothing to "
+        "Control makes a job from the samples that wait with the jobs class of the samples, Jobs: by default the "
+        "samples as they come. The training service calls the class algorithm: prepare_job and then its loss for "
+        "a weight recipe, run for a harness recipe. Control commits a version: nothing to "
         "write. Reef calls accepts of the class evaluation, which decides whether the version serves. Inference "
         "serves it: nothing to write.",
         "The four classes of a recipe",
-        "A recipe names one class at each of the steps 2, 3, 5 and 7. Reef does the other steps.",
+        "A recipe names one class at each of the steps 2, 3, 5 and 7; at step 4 its samples class may arrange the job.",
         RECIPE_LAYOUT,
     )
 

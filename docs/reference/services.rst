@@ -3,6 +3,9 @@ Services
 
 A Reef deployment runs seven services. ``reef serve`` runs all of them in one process, and ``reef serve --service NAME`` runs one (`Split the services <../user-guide/production.rst#split-the-services>`__). The services never call each other. They share one store, and a service asks another for work by adding an item to a work queue in that store. The other service runs the item and stores a result.
 
+.. figure:: ../assets/services-light.svg
+   :alt: The seven services around the shared store and the queues between them. Clients call inference, which forwards each call to the engine and appends its record. Control runs the trainers, commits versions and adds the work of the other services to their queues. Samples, training and evaluation take work from their queues; data and harness answer their routes and ask control to commit. No service calls another.
+
 ``reef serve`` also starts processes that are not services: a local inference engine, the processes of a training backend, and the generator of a ``generator`` section. They have no contract here.
 
 This page is generated from ``reef/api/contracts.py`` (``python .github/scripts/check_service_reference.py --write``). Each queue's messages are typed in the code (``reef.core.messages``), so a producer and a reader of a queue use the same fields.
@@ -24,7 +27,7 @@ This page is generated from ``reef/api/contracts.py`` (``python .github/scripts/
      - `serving`_, `inference-owner`_
      - `serving`_, `inference-owner`_
    * - `samples`_
-     - Reads new records and turns them into training samples with the recipe's record-to-sample stage.
+     - Reads new records and turns them into training samples with the recipe's samples class.
      - `samples`_
      - `samples`_
    * - `training`_
@@ -87,7 +90,7 @@ Starts the engines for the versions that each scenario serves, answers model req
 samples
 ~~~~~~~
 
-Reads new records and turns them into training samples with the recipe's record-to-sample stage.
+Reads new records and turns them into training samples with the recipe's samples class.
 
 - **HTTP:** None besides ``GET /healthz``.
 - **Takes work from:** `samples`_

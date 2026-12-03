@@ -13,20 +13,19 @@ from reef.core.plugins import PluginConfigError
 from reef.recipe.generated_tasks.samples import GeneratedTaskSamples
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import Jobs
-from reef.train.types import JobData, Sample
+from reef.train.sample2job import DistillJobData
 
 DEFAULT_BUFFER_SIZE = 4
 
 
-class GeneratedTaskJobData(Jobs):
+class GeneratedTaskJobData(DistillJobData):
     """The tasks of the next job as one task job's data: the ``TaskSample`` values themselves.
 
     The generated tasks train like any other sample. A job takes at least ``job_samples``
     tasks, 1 by default, and at most ``buffer_size``, 4 by default or ``job_samples`` when that is more. The
     training component rolls the tasks out on its own sampler and trains on their rollouts (a task job; see the
     training component's job parameters). The commit that submits the job counts the tasks trained;
-    ``GeneratedTaskSamples.job_ended`` saves their results when the job ends. Imported train tasks train the same
+    ``GeneratedTaskStage.job_ended`` saves their results when the job ends. Imported train tasks train the same
     way; only generated tasks get results. With a training pool (``GeneratedTaskSettings.pool_capacity``), the
     generated tasks train again, and imported tasks still train once.
     """
@@ -58,9 +57,3 @@ class GeneratedTaskJobData(Jobs):
         job_samples = 1 if job_samples is None else job_samples
         buffer_size = max(DEFAULT_BUFFER_SIZE, job_samples) if buffer_size is None else buffer_size
         super().__init__(context, buffer_size, job_samples)
-
-    # The data of a job is its samples in order, so the data of a job is the data of its batches.
-    builds_job_data_in_batches = True
-
-    def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
-        return JobData(data_id, samples)

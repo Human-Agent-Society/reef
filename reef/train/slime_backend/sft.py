@@ -1,7 +1,8 @@
 """The ``sft`` loss family: Slime's ``sft_loss`` on the default policy row.
 
-``reef.train.slime_backend.loss_families`` knows this family by reference.
-Thus only the training driver and the workers import this module.
+``reef.train.slime_backend.loss_families`` knows this family by reference, and
+a job names it ``sft``. The module imports no torch, so the training service
+imports it too.
 """
 
 from __future__ import annotations

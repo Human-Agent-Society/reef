@@ -23,6 +23,7 @@ import pytest
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
 from tests.support.chat_templates import CharTemplate
+from tests.support.grouped_pg import PgAlgorithm
 from tests.support.job_data import job_data_ref
 from tests.support.objectives import SLIME_OBJECTIVES
 from tests.support.slime_component import FakeTrainGroup, RecordingBatchProcessor, checkpoint_storage, finished
@@ -55,7 +56,6 @@ from reef.train.slime_backend.component import (
     start_slime_runner,
 )
 from reef.train.slime_backend.loss_families import resolve_loss_family
-from reef.train.slime_backend.objectives import SlimeObjective
 from reef.train.slime_backend.reef_adapters import startup
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, TrainingBatchProcessor
@@ -73,52 +73,41 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     retention_options,
 )
 from reef.train.slime_backend.schedule import next_steps
+from reef.train.slime_backend.sft import SftAlgorithm
 from reef.train.slime_backend.signals import TrainingSignal
 from reef.train.types import JobData, trajectories
 
-#: A policy objective over the suite's ``pg`` family, named by dotted reference like a cookbook method's.
+#: A policy algorithm over the suite's ``pg`` family, named by dotted reference like a cookbook method's.
 REWARD_OBJECTIVE = "tests.slime_backend.test_slime_component:RewardObjective"
-#: The objective of the critic-only family below, by dotted reference.
+#: The algorithm of the critic-only family below, by dotted reference.
 CRITIC_WARMUP_OBJECTIVE = "tests.slime_backend.test_slime_component:CriticWarmupObjective"
 WARMUP = LearningRateSchedule("warmup", 1e-4, warmup_steps=4)
 
 
-class RewardObjective(SlimeObjective):
+class RewardObjective(PgAlgorithm):
     """Every sample's reward as its advantage, over Slime's policy loss."""
 
     name = "test-reward-pg"
-    loss_family = "pg"
 
-    def prepare(self, batch: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+    def prepare_job(self, batch: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         advantages = tuple(trajectory_reward(item) for item in trajectories(batch))
         return TrainingSignal("train", {"steps": next_steps(state)}, {}, advantages)
 
 
-class SkipObjective(SlimeObjective):
-    """Skips every job's data; the data of a job whose ID starts with ``count`` adds one to ``skips``."""
+class SkipObjective(SftAlgorithm):
+    """Skips every job's data; the data of a job whose ID starts with ``count`` adds one to ``skips``. Its loss family
+    is its base's, ``sft``."""
 
     name = "test-skip"
-    loss_family = "sft"
 
-    def prepare(self, batch: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+    def prepare_job(self, batch: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         if batch.data_id.startswith("count"):
             return TrainingSignal("skip", {"skips": int(state.get("skips", 0)) + 1}, {"skipped": 1})
         return TrainingSignal("skip", dict(state), {"skipped": 1})
 
 
-#: The skipping objective, by dotted reference.
+#: The skipping algorithm, by dotted reference.
 SKIP_OBJECTIVE = "tests.slime_backend.test_slime_component:SkipObjective"
-
-
-class OptionsFamily(SlimeAlgorithm):
-    """A family whose flags only a startup family could have parsed."""
-
-    loss_family = "test-needs-options"
-    loss_type = "custom_loss"
-    requires_driver_options = True
-
-    def validate_specific_args(self, args, source):
-        pass
 
 
 class CriticWarmupFamily(SlimeAlgorithm):
@@ -135,22 +124,20 @@ class CriticWarmupFamily(SlimeAlgorithm):
         return TrainResult([], actor_trained=False)
 
 
-class CriticWarmupObjective(SlimeObjective):
-    """The objective that trains ``CriticWarmupFamily``."""
+class CriticWarmupObjective(CriticWarmupFamily):
+    """``CriticWarmupFamily`` under its family's name, with a state that counts the jobs and no metrics."""
 
     name = "test-critic-warmup"
-    loss_family = "test-critic-warmup"
 
-    def prepare(self, batch: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+    def prepare_job(self, batch: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         return TrainingSignal("train", {"steps": next_steps(state)}, {})
 
 
-#: The suite's families and this module's two test families, as one recipe declaration.
+#: The suite's families and this module's test family, as one recipe declaration.
 OBJECTIVES = RecipeObjectives(
     SLIME_OBJECTIVES.objectives,
     {
         **SLIME_OBJECTIVES.loss_families,
-        "test-needs-options": "tests.slime_backend.test_slime_component:OptionsFamily",
         "test-critic-warmup": "tests.slime_backend.test_slime_component:CriticWarmupFamily",
     },
 )
@@ -891,8 +878,6 @@ def test_a_jobs_objective_resolves_through_the_recipe_and_accepts_the_jobs_sched
 @pytest.mark.unit
 def test_a_family_the_workers_cannot_train_is_refused(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
-    with pytest.raises(RuntimeError, match="requires driver options"):
-        stack.component.algorithm_for_loss_family("test-needs-options")
     # A family that configures the critic started with the workers or not at all.
     with pytest.raises(RuntimeError, match="configures the critic"):
         stack.component.algorithm_for_loss_family("sao")

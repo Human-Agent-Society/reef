@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict, replace
+from itertools import batched
 from typing import Any, cast
 
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
@@ -53,7 +54,7 @@ from reef.storage.data.store import (
 )
 from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore, StoredRecord
 
-#: The most record items that one ``used_records`` call reads.
+#: The most record items that one ``used_records`` call reads, and that a read by ID reads at once.
 RECORD_PAGE_SIZE = 256
 
 
@@ -234,10 +235,20 @@ def used_records(
 
 def used_record(data: DataStore, owner: str, scenario: str, record_id: str) -> AgentRecord | None:
     """The record ``record_id`` when it names a record item of another scenario that ``scenario`` uses, else None."""
-    item = data.read(owner, record_id)
-    if item is None or item.kind != "record" or scenario not in item.scenarios or origin_of(item) == scenario:
-        return None
-    return read_as(item, scenario)
+    return used_records_named(data, owner, scenario, [record_id]).get(record_id)
+
+
+def used_records_named(
+    data: DataStore, owner: str, scenario: str, record_ids: Sequence[str]
+) -> dict[str, AgentRecord]:
+    """The records of ``record_ids`` that name record items of other scenarios that ``scenario`` uses, by ID, read as
+    records of ``scenario`` (``read_as``). It reads ``RECORD_PAGE_SIZE`` items at a time."""
+    return {
+        item.item_id: read_as(item, scenario)
+        for batch in batched(dict.fromkeys(record_ids), RECORD_PAGE_SIZE)
+        for item in data.read_many(owner, batch)
+        if item.kind == "record" and scenario in item.scenarios and origin_of(item) != scenario
+    }
 
 
 def read_as(item: StoredItem, scenario: str) -> AgentRecord:
@@ -353,6 +364,19 @@ class ItemRecordStore(RecordStore):
         stored = self.stored(scenario, agent_record_id)
         return None if stored is None else self.record(stored)
 
+    def read_many(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, AgentRecord]:
+        """The records of ``agent_record_ids`` that ``read`` gives, by ID, ``RECORD_PAGE_SIZE`` items at a time."""
+        if scenario != self.scenario:
+            return {}
+        item_ids = (f"{scenario}/{record_id}" for record_id in dict.fromkeys(agent_record_ids))
+        records = (
+            self.record(item)
+            for batch in batched(item_ids, RECORD_PAGE_SIZE)
+            for item in self.data.read_many(self.owner, batch)
+            if item.kind == "record" and scenario in item.scenarios
+        )
+        return {record.agent_record_id: record for record in records}
+
     def replay(self, scenario: str, *, offset: int = 0, limit: int | None = None) -> tuple[AgentRecord, ...]:
         if offset < 0 or (limit is not None and limit < 0):
             raise ValueError("offset and limit must be non-negative")
@@ -441,4 +465,5 @@ __all__ = [
     "stored_evaluation_call",
     "used_record",
     "used_records",
+    "used_records_named",
 ]

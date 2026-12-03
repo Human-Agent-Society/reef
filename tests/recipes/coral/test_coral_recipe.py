@@ -20,7 +20,6 @@ from reef.recipe.loading import load_recipe
 from reef.samples.context import PipelineContext
 from reef.train.slime_backend import loss_families as slime_loss_families
 from reef.train.slime_backend import objectives as slime_objectives
-from reef.train.tinker_backend import loss_families as tinker_loss_families
 from reef.train.tinker_backend import objectives as tinker_objectives
 
 
@@ -43,7 +42,7 @@ def test_the_recipe_binds_processor_and_grouped_machinery():
     from recipes.beta.coral.jobs import CoralJobData
     from recipes.beta.coral.samples import CoralSamples
 
-    assert (stages.record2sample, stages.sample2job) == (CoralSamples, CoralJobData)
+    assert (stages.samples, stages.sample2job) == (CoralSamples, CoralJobData)
     assert recipe_cls.default_parameters()["trajectory"] == {"objective": "tttd"}
 
 
@@ -56,10 +55,9 @@ def test_the_recipe_declares_the_reused_tttd_algorithm_on_both_backends():
     # CORAL names TTTD's classes, as TTTD's own recipe does.
     assert objectives == TTTDRecipe.objectives
     slime, tinker = objectives["slime"], objectives["tinker"]
-    assert isinstance(slime_objectives.resolve_objective("tttd", slime).algorithm, TttdAlgorithm)
+    assert isinstance(slime_objectives.resolve_objective("tttd", slime), TttdAlgorithm)
     assert isinstance(slime_loss_families.resolve_loss_family("tttd", slime), TttdAlgorithm)
-    assert isinstance(tinker_objectives.resolve_objective("tttd", tinker).algorithm, TttdTinkerAlgorithm)
-    assert isinstance(tinker_loss_families.resolve_loss_family("tttd", tinker), TttdTinkerAlgorithm)
+    assert isinstance(tinker_objectives.resolve_objective("tttd", tinker), TttdTinkerAlgorithm)
 
 
 def test_example_pipeline_section_builds_the_coral_stages():
@@ -70,21 +68,21 @@ def test_example_pipeline_section_builds_the_coral_stages():
     stages = stage_config_in_pipeline(deployment)["pipeline"]
     pipeline = coral_recipe({"pipeline": stages}).stages().build(PipelineContext("coral-demo"))
 
-    assert isinstance(pipeline.record2sample, CoralSamples)
-    assert isinstance(pipeline.record2sample.grouping, CoralGrouping)
-    assert pipeline.record2sample.grouping.group_size == 2
-    assert pipeline.record2sample.exclusive_sources, "each attempt owns its inference records"
-    assert pipeline.record2sample.settings.accept_multi_turn_policy_samples
+    assert isinstance(pipeline.samples, CoralSamples)
+    assert isinstance(pipeline.samples.grouping, CoralGrouping)
+    assert pipeline.samples.grouping.group_size == 2
+    assert pipeline.samples.exclusive_sources, "each attempt owns its inference records"
+    assert pipeline.samples.settings.accept_multi_turn_policy_samples
     assert isinstance(pipeline.sample2job, CoralJobData)
     # Each stage keeps its parsed settings.
-    assert pipeline.record2sample.settings.group_size == 2
+    assert pipeline.samples.settings.group_size == 2
     assert pipeline.sample2job.settings.job_samples == pipeline.sample2job.job_samples == 4
 
 
 def test_default_group_size_is_four():
     pipeline = coral_recipe({}).stages().build(PipelineContext("coral-demo"))
 
-    assert pipeline.record2sample.grouping.group_size == 4
+    assert pipeline.samples.grouping.group_size == 4
 
 
 @pytest.mark.parametrize("key", ["group_size", "group-size"])

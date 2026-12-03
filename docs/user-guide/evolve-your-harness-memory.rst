@@ -48,7 +48,7 @@ The recipe class names the four classes
 
    # control: what a report holds. The method needs no report: it learns from the recorded model calls. A
    # deployment whose clients report a score for each run names reef.samples.traces:TraceSamples in
-   # pipeline.record2sample; a report then holds the score of the run that its references name.
+   # pipeline.samples; a report then holds the score of the run that its references name.
    report = ScoredRolloutReport
    # samples: what the traffic becomes. RunSamples.make_samples makes one unscored trace sample of each model
    # call that ends a run, and none of a call in the middle of a run. It gives the run no label: see algorithm.
@@ -63,7 +63,7 @@ The recipe class names the four classes
    # memory with "a simple addition operation", without a check of an item before it is kept.
    evaluation = NoEvaluationPolicy
 
-The class subclasses ``HarnessEvolutionRecipe``. So the algorithm is a ``Method``, which edits the tree, and the
+The class subclasses ``HarnessEvolutionRecipe``. So the algorithm is a ``HarnessAlgorithm``, which edits the tree, and the
 evaluation, an ``Evaluation`` as for weights, decides whether the job keeps the edited tree
 (`A recipe that evolves a harness <../developer-guide/write-a-recipe.rst#a-recipe-that-evolves-a-harness>`__).
 

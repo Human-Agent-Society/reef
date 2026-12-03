@@ -33,7 +33,7 @@ class EvolutionSettings(Settings):
 
     Values: ``adapter`` names an adapter ``reef.harness.adapters.get_adapter``
     resolves. ``seed`` is the directory of the first tree, ``None`` for the
-    empty tree. ``method`` is a plugin setting that names a ``Method``.
+    empty tree. ``method`` is a plugin setting that names a ``HarnessAlgorithm``.
     ``models`` maps a name other than ``served`` to a model section (``url``,
     ``model``, ``api_key_env``); ``model_metadata`` maps a model name to its
     metadata. ``state_dir`` is the directory of every scenario's history
@@ -51,7 +51,11 @@ class EvolutionSettings(Settings):
     """
 
     method: str | Mapping[str, Any] | None = config_option(
-        None, help="The Method that evolves the tree. Required: the training service refuses to start without it."
+        None,
+        help=(
+            "The HarnessAlgorithm that evolves the tree, a package.module:ClassName with its config. Required: the "
+            "training service refuses to start without it."
+        ),
     )
     adapter: str = config_option(
         "pi",

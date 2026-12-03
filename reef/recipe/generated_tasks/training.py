@@ -162,7 +162,7 @@ class NextSamples:
     them out. ``withdrawn`` is a frozenset of the names of the tasks that do not train again: the stage drops each of
     their samples that the pipeline has not stored. No sample of ``samples`` is of a task in ``withdrawn``. The
     constructor refuses other values.
-    Purpose: ``TaskTraining.reuse_tasks`` makes it, and ``GeneratedTaskSamples.job_ended`` reads it.
+    Purpose: ``TaskTraining.reuse_tasks`` makes it, and ``GeneratedTaskStage.job_ended`` reads it.
     """
 
     samples: tuple[TaskSample, ...] = ()

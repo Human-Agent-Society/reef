@@ -4,7 +4,7 @@ An agent sends its whole conversation again in each model call, with the same to
 starts with the request of the calls before it, followed by their replies. Each call links to the earlier call of the
 same trajectory whose request is the longest prefix of its own; the links form a tree, and the path from the root to
 a call is the trajectory that the call ends. A record store keeps this tree in SQL; ``TrajectoryIndex`` keeps it in
-memory for a record-to-sample stage. Both use ``call_key`` and ``best_parent``, so they link the same calls.
+memory for a samples class. Both use ``call_key`` and ``best_parent``, so they link the same calls.
 
 Let ``P`` be a payload with a message list (``payload_provider``), and ``canonical(v)`` the JSON of ``v`` with sorted
 keys and compact separators. The request values of ``P`` are its ``system`` or ``instructions`` value, when it has
@@ -280,7 +280,7 @@ class TrajectoryIndex:
     later call with more entries names it as parent, and ``retried`` once a later call with as many does. A call stays after ``forget`` drops its record, as a record
     store keeps a node that later calls need; ``forget`` only drops what it knows nothing more about.
 
-    Purpose: a record-to-sample stage adds each inference record that it reads (``add``) and asks for the trajectory that a
+    Purpose: a samples class adds each inference record that it reads (``add``) and asks for the trajectory that a
     record ends (``trajectory``), and whether it ends a trajectory now (``is_end``). A replay of the retained
     records rebuilds it. A reader of a stored rollout adds each record and drops its body, then reads the
     ``conversations`` of the record IDs, so it holds one body at a time. It gives ``add`` one ``RequestValues`` for

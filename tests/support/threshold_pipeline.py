@@ -64,21 +64,19 @@ def threshold_pipeline(
     job_samples: int | None = None,
     accept_multi_turn: bool = False,
     grouping: ReportGrouping | None = None,
-    record2sample: Samples | None = None,
+    samples: Samples | None = None,
     sample2job: Jobs | None = None,
     max_artifact_lag: int = 0,
 ) -> TrainingPipeline:
     """Every report by itself (or in ``grouping``'s groups), one sample each, batched by ``ThresholdJobData`` (or
-    ``sample2job``). ``record2sample`` replaces the ``ThresholdSamples`` stage.
+    ``sample2job``). ``samples`` replaces the ``ThresholdSamples`` class.
 
-    ``job_samples`` is the job size of the default sample-to-job stage, and
+    ``job_samples`` is the job size of the default jobs class, and
     ``max_artifact_lag`` is the lag bound of the default stage.
     """
     settings = ThresholdSettings(accept_multi_turn_policy_samples=accept_multi_turn, max_artifact_lag=max_artifact_lag)
     return TrainingPipeline(
         context,
-        record2sample=(
-            ThresholdSamples(context, settings, grouping=grouping) if record2sample is None else record2sample
-        ),
+        samples=(ThresholdSamples(context, settings, grouping=grouping) if samples is None else samples),
         sample2job=ThresholdJobData(context, buffer_size, job_samples) if sample2job is None else sample2job,
     )

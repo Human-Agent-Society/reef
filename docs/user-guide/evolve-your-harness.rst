@@ -447,14 +447,14 @@ Other sources of runs
 
 Every harness recipe can also take its runs from these two sources.
 
-**Unscored traffic.** Set ``pipeline.record2sample.module: reef.samples.traces:InferenceSamples``: each model call
+**Unscored traffic.** Set ``pipeline.samples.module: reef.samples.traces:InferenceSamples``: each model call
 becomes one trace without a score. To give explicit instructions, send a
 `manual training request <../reference/http-api-training.rst#post-reef-train>`__.
 
 **Uploaded tasks.** To train and evaluate on Harbor task directories, set
 ``recipe.config.evolution.evaluation.imported_tasks: true`` with the scorer
 ``reef.evaluation.harness:VerifierRewardScorer``, and name the jobs class
-``reef.train.sample2job.traces:TrainTaskJobData`` in ``pipeline.sample2job.module``.
+``reef.train.sample2job.traces:TrainTaskJobData`` in ``pipeline.jobs.module``.
 `Upload the task directories <../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__
 with a ``train`` or ``eval`` assignment, evaluation tasks first. Reef runs each train task once, in upload order.
 Task directories need Docker and ``evolution.executor: local``.

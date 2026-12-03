@@ -91,6 +91,12 @@ class RecordStore(ABC):
     def read(self, scenario: str, agent_record_id: str) -> AgentRecord | None:
         """Read one training-visible record in the supplied scenario."""
 
+    def read_many(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, AgentRecord]:
+        """The records that ``read`` gives for ``agent_record_ids``, by ID, without the IDs that it gives None for. A
+        store reads them together; the default reads each one."""
+        found = {record_id: self.read(scenario, record_id) for record_id in dict.fromkeys(agent_record_ids)}
+        return {record_id: record for record_id, record in found.items() if record is not None}
+
     @abstractmethod
     def replay(
         self,

@@ -119,7 +119,7 @@ def comparison_set_advantages(data: JobData) -> tuple[tuple[float, ...], dict[st
         advantages.extend(group_advantages)
         betas.append(beta)
     normalized = tuple(advantages)
-    # The job-data stage leaves out constant-reward groups but keeps one when every group is constant; flag
+    # The jobs class leaves out constant-reward groups but keeps one when every group is constant; flag
     # that job's data (its advantages carry no signal).
     constant_groups = all(len({trajectory_reward(sample) for sample in group}) == 1 for group in comparison_sets)
     return normalized, {

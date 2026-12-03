@@ -85,7 +85,8 @@ def test_cli_and_yaml_share_selected_recipe_and_native_option_parsing(tmp_path):
     cli_config, _ = resolve_deployment_config(command_line_config({}), overrides, tmp_path / "cli")
     for config in (file_config, cli_config):
         reef = config["reef"]
-        assert config["pipeline"] == {"sample2job": {"config": {"buffer_size": 8}}}
+        # The file and the override write the older key sample2job; the resolved section has the key jobs.
+        assert config["pipeline"] == {"jobs": {"config": {"buffer_size": 8}}}
         assert reef["training_backend_options"] == {
             "lr": "0.000002",
             "use-critic": True,
@@ -257,7 +258,7 @@ def test_cli_only_training_downloads_once_and_transports_the_resolved_config(tmp
     assert downloads == ["org/model"]
     reef = configs[0]["reef"]
     assert reef["model_path"] == "/downloaded/snapshot"
-    assert configs[0]["pipeline"] == {"sample2job": {"config": {"buffer_size": 8}}}
+    assert configs[0]["pipeline"] == {"jobs": {"config": {"buffer_size": 8}}}
     assert interpolate_config(configs[0], reef["training_backend_options"]["hf-checkpoint"]) == reef["model_path"]
     assert not paths[0].exists()
     assert not (tmp_path / "reef.yaml").exists()
@@ -398,9 +399,12 @@ def test_local_inference_component_listens_on_loopback_and_records_its_address(t
         str(port),
         "--work-dir",
         str(tmp_path / "run" / INFERENCE_COMPONENT_PROCESS),
+        "--shared-filesystem",
         "--ray-address",
         "10.0.0.1:6379",
     ]
+    # The component runs on this host, so it reads full weights at the control plane's paths.
+    assert config["reef"]["inference_remote"]["shared_filesystem"] is True
     assert service["ready"][-1] == str(port)
     assert service["ready_timeout"] == 77
     assert config["reef"]["inference_remote"]["control_token_env"] == CONTROL_TOKEN_ENV
