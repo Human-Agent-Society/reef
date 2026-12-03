@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import shutil
 import stat
@@ -43,6 +44,7 @@ from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 
 _MANIFEST = "reef-artifact.json"
+logger = logging.getLogger(__name__)
 #: The directory of a content commit that holds the content's files, beside the backend's own LFS attributes.
 CONTENT_DIRECTORY = "content"
 #: How many commits one ``git fetch`` names: 40 hexadecimal digits each stay far below the limit of a command line.
@@ -351,14 +353,23 @@ class _GitWorkspace:
     def write_lfs_attributes(self) -> None:
         write_fresh(self.clone_dir / ".gitattributes", _LFS_ATTRIBUTES)
 
+    def _prepare_index(self, name: str) -> tuple[Path, dict[str, str]]:
+        """Clear a temporary Git index and any stale ``.lock`` left by an interrupted publisher."""
+        index = self.work_dir / name
+        index.unlink(missing_ok=True)
+        lock = index.with_name(f"{index.name}.lock")
+        if lock.exists() or lock.is_symlink():
+            logger.warning("removing stale git index lock %s", lock)
+            lock.unlink(missing_ok=True)
+        return index, {"GIT_INDEX_FILE": str(index)}
+
     def source_files(self, source: Path) -> tuple[str, ...]:
         """The files ``git add -A`` would take from ``source``, relative to it; nothing is hashed."""
-        index = self.work_dir / "source-index"
-        index.unlink(missing_ok=True)
+        _, environment = self._prepare_index("source-index")
         output = self._run(
             ("git", f"--work-tree={source.resolve()}", "ls-files", "-z", "--others", "--exclude-standard"),
             cwd=self.clone_dir,
-            environment={"GIT_INDEX_FILE": str(index)},
+            environment=environment,
         )
         return tuple(path for path in output.split("\0") if path)
 
@@ -381,9 +392,7 @@ class _GitWorkspace:
         the other paths go through the LFS clean filter. The work tree is left
         untouched.
         """
-        index = self.work_dir / "publish-index"
-        index.unlink(missing_ok=True)
-        environment = {"GIT_INDEX_FILE": str(index)}
+        index, environment = self._prepare_index("publish-index")
         try:
             if parent is None:
                 self._run(("git", "read-tree", "--empty"), cwd=self.clone_dir, environment=environment)
@@ -457,9 +466,7 @@ class _GitWorkspace:
         file. The one key None puts its tree at the root, where ``files`` replace the paths of their names.
         ``removed`` are paths that the commit drops after it read the trees.
         """
-        index = self.work_dir / "publish-index"
-        index.unlink(missing_ok=True)
-        environment = {"GIT_INDEX_FILE": str(index)}
+        index, environment = self._prepare_index("publish-index")
         try:
             if parent is not None:
                 self.fetch_version(parent)
@@ -485,9 +492,7 @@ class _GitWorkspace:
         filter copies every other LFS file, such as a file that an import linked from a person's own directory, so
         an object never shares its bytes with a file that someone else may change. Both ways give the same tree.
         """
-        index = self.work_dir / "content-index"
-        index.unlink(missing_ok=True)
-        environment = {"GIT_INDEX_FILE": str(index)}
+        index, environment = self._prepare_index("content-index")
         root = source.resolve()
         objects = self.clone_dir / ".git" / "lfs" / "objects"
         objects.mkdir(parents=True, exist_ok=True)
