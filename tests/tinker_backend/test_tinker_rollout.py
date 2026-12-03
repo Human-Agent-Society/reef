@@ -24,7 +24,7 @@ from reef.train.tinker_backend.checkpoint import TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerClient
 from reef.train.tinker_backend.component import ROLLOUTS_FILE, TinkerTrainingComponent
 from reef.train.tinker_backend.config import TinkerSettings
-from reef.train.tinker_backend.objectives import TinkerObjective
+from reef.train.tinker_backend.losses import ImportanceSamplingLoss
 from reef.train.tinker_backend.parameters import rollout_settings
 from reef.train.tinker_backend.rollout import SamplerChat
 from reef.train.tinker_backend.signals import TrainingSignal
@@ -409,13 +409,12 @@ def grouped(tmp_path: Path) -> TaskJobRollouts:
     return TaskJobRollouts((sample("add", 1.0), sample("add", 0.0)), scores, tokens)
 
 
-class RewardObjective(TinkerObjective):
+class RewardObjective(ImportanceSamplingLoss):
     """A method that a deployment provides: each rollout's reward is its advantage."""
 
     name = "test-reward-objective"
-    loss_family = "importance_sampling"
 
-    def prepare(self, data, state):
+    def prepare_job(self, data, state):
         return TrainingSignal("train", {}, {}, tuple(trajectory_reward(item) for item in trajectories(data)))
 
 

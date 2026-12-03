@@ -125,7 +125,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         objectives: RecipeObjectives = NO_RECIPE_OBJECTIVES,
     ) -> None:
         self.facts = facts
-        #: The objectives and loss families that the recipe provides on Tinker (``resolve_objective``).
+        #: The algorithms that the recipe provides on Tinker, by name (``resolve_objective``).
         self.objectives = objectives
         self._model = base_model
         #: The score centering of this component's policy-gradient jobs, or None for none.

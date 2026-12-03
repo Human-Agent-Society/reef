@@ -84,7 +84,7 @@ their slots to Claude Code's variants, 6 to 20 minutes each.
 
 **Train from saved tasks.** Run the generations with no trainer, as
 [`test_autoenvscaling_generator.py`](../../../tests/recipes/autoenvscaling/test_autoenvscaling_generator.py) does:
-`GeneratedTaskSamples.run(GenerationJob(...))` for each generation, on the scenario's storage, with the generator
+`run(GenerationJob(...))` of the stage of `GeneratedTaskSamples` for each generation, on the scenario's storage, with the generator
 service of a deployment that trains nothing. Then start the example with `--recipe.samples.rounds <n>`;
 it trains the saved tasks and generates no more.
 
@@ -171,7 +171,7 @@ autoenvscaling/
   sources.py               the sources file and the session text
   tmax.py                  converts TMax tasks into seed tasks
   tmax_verifier.sh         a converted TMax task's verifier
-  tinker.py                the Tinker objective
+  tinker.py                the Tinker algorithm of a task job
   examples/
     recorded_sessions/serve-tinker.yaml  pi rebuilds recorded sessions, on Tinker
     tmax_seeds/serve-tinker.yaml         TMax seeds and Claude Code's variants, on Tinker

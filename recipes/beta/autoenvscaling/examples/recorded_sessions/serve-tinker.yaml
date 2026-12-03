@@ -49,8 +49,8 @@ recipe:
   implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe
   config:
     job_parameters:
-      # AutoEnvScaling's Tinker objective (tinker.py): each rollout's reward minus its task's mean reward.
-      objective: recipes.beta.autoenvscaling.tinker:AutoEnvScalingTinkerObjective
+      # AutoEnvScaling's Tinker algorithm (tinker.py): each rollout's reward minus its task's mean reward.
+      objective: recipes.beta.autoenvscaling.tinker:AutoEnvScalingAlgorithm
       # Tinker's own rollout of each task job: the rollouts run on Tinker's sampler at the job's start weights.
       rollout:
         # The training rollouts of each task form one group.

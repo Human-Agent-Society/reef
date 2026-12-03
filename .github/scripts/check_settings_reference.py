@@ -38,8 +38,8 @@ from reef.inference.tinker import TinkerInferenceSettings
 from reef.observability.tracing import TracingSettings
 from reef.observability.wandb import WandbSettings
 from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.generated_tasks.stages import GeneratedTaskSettings
-from reef.recipe.sft.stages import SFTSettings
+from reef.recipe.generated_tasks.samples import GeneratedTaskSettings
+from reef.recipe.sft.samples import SFTSettings
 from reef.routing.settings import RoutingDeploymentSettings
 from reef.samples.distill import DistillSamplesSettings
 from reef.samples.trajectories import TrajectorySettings
@@ -47,7 +47,7 @@ from reef.storage.sql.data import PostgresDataStoreSettings
 from reef.storage.sql.postgres import PostgresStorageSettings
 from reef.train.harness_backend.agent.method import AgentMethodSettings
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.sample2job.base import Sample2JobSettings
+from reef.train.sample2job.base import JobsSettings
 from reef.train.sample2job.traces import TraceJobDataSettings
 from reef.train.tinker_backend.config import SpindleFullSettings, TinkerServiceSettings, TinkerSettings
 
@@ -176,20 +176,20 @@ SECTIONS = (
             Table("recipe.runtime", InferenceProxySettings, "With ``recipe.runtime.type: inference_proxy``."),
             Table("recipe.runtime", TinkerInferenceSettings, "With ``recipe.runtime.type: tinker``."),
             Table(
-                "pipeline.sample2job.config",
-                Sample2JobSettings,
-                "Every built-in sample-to-job stage that trains on records.",
+                "recipe.jobs",
+                JobsSettings,
+                "Every built-in jobs class that trains on records.",
             ),
             Table(
-                "pipeline.sample2job.config",
+                "recipe.jobs",
                 TraceJobDataSettings,
-                "The stages ``TraceJobData`` and ``TrainTaskJobData`` of harness evolution.",
+                "The jobs classes ``TraceJobData`` and ``TrainTaskJobData`` of harness evolution.",
                 own_fields_only=True,
             ),
-            Table("pipeline.record2sample.config", TrajectorySettings, "The stage ``TrajectorySamples``."),
-            Table("pipeline.record2sample.config", DistillSamplesSettings, "The stage ``DistillSamples``."),
-            Table("pipeline.record2sample.config", SFTSettings, "The stage ``SFTSamples``."),
-            Table("pipeline.record2sample.config", GeneratedTaskSettings, "The stage ``GeneratedTaskSamples``."),
+            Table("recipe.samples", TrajectorySettings, "The samples class ``TrajectorySamples``."),
+            Table("recipe.samples", DistillSamplesSettings, "The samples class ``DistillSamples``."),
+            Table("recipe.samples", SFTSettings, "The samples class ``SFTSamples``."),
+            Table("recipe.samples", GeneratedTaskSettings, "The samples class ``GeneratedTaskSamples``."),
         ),
     ),
     Section(
@@ -416,12 +416,13 @@ def declared_settings_classes() -> set[str]:
             module = importlib.import_module(info.name)
         except ImportError:
             continue
-        for name, value in vars(module).items():
+        for value in vars(module).values():
             if not isinstance(value, type) or not dataclasses.is_dataclass(value) or value.__module__ != info.name:
                 continue
             own = vars(value).get("__annotations__", {})
             if any("config_help" in field.metadata and field.name in own for field in dataclasses.fields(value)):
-                found.add(f"{info.name}.{name}")
+                # The class's own name: an older name of the class in the same module is the same class.
+                found.add(f"{info.name}.{value.__name__}")
     return found
 
 

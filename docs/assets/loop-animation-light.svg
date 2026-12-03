@@ -85,19 +85,19 @@
     </marker>
   </defs>
 
-  <g class="g1"><circle cx="195" cy="65" r="5" fill="#0E7490"/><text x="195" y="45" text-anchor="middle" class="lab" font-weight="600">serve</text></g>
+  <g class="g1"><circle cx="195" cy="65" r="5" fill="#0E7490"/><text x="195" y="45" text-anchor="middle" class="lab" font-weight="600">inference</text></g>
   <g class="g2"><path d="M195 65 A95 95 0 0 1 290 160" class="draw-a arc"/></g>
   <g class="g3"><text x="294" y="64" text-anchor="middle" class="xs f">agent trajectories</text><text x="294" y="78" text-anchor="middle" class="xs f">+ feedback</text></g>
   <g class="g4"><path d="M249.5 82.2 A95 95 0 0 1 262.2 92.8" class="draw-a" marker-end="url(#l-acc)"/></g>
-  <g class="g5"><circle cx="290" cy="160" r="5" fill="#0E7490"/><text x="304" y="166" text-anchor="start" class="lab" font-weight="600">observe</text></g>
+  <g class="g5"><circle cx="290" cy="160" r="5" fill="#0E7490"/><text x="304" y="166" text-anchor="start" class="lab" font-weight="600">sample</text></g>
   <g class="g6"><path d="M290 160 A95 95 0 0 1 195 255" class="draw-a arc"/></g>
-  <g class="g7"><text x="296" y="248" text-anchor="middle" class="xs f">filter and process</text><text x="296" y="262" text-anchor="middle" class="xs f">what to learn from</text></g>
+  <g class="g7"><text x="296" y="248" text-anchor="middle" class="xs f">turn reports into</text><text x="296" y="262" text-anchor="middle" class="xs f">training samples</text></g>
   <g class="g8"><path d="M272.8 214.5 A95 95 0 0 1 262.2 227.2" class="draw-a" marker-end="url(#l-acc)"/></g>
-  <g class="g9"><circle cx="195" cy="255" r="5" fill="#0E7490"/><text x="195" y="282" text-anchor="middle" class="lab" font-weight="600">grow</text></g>
+  <g class="g9"><circle cx="195" cy="255" r="5" fill="#0E7490"/><text x="195" y="282" text-anchor="middle" class="lab" font-weight="600">train</text></g>
   <g class="g10"><path d="M195 255 A95 95 0 0 1 100 160" class="draw-a arc"/></g>
   <g class="g11"><text x="100" y="248" text-anchor="middle" class="xs f">new weights</text><text x="100" y="262" text-anchor="middle" class="xs f">or a new harness</text></g>
   <g class="g12"><path d="M140.5 237.8 A95 95 0 0 1 127.8 227.2" class="draw-a" marker-end="url(#l-acc)"/></g>
-  <g class="g13"><circle cx="100" cy="160" r="5" fill="#0E7490"/><text x="86" y="166" text-anchor="end" class="lab" font-weight="600">commit</text></g>
+  <g class="g13"><circle cx="100" cy="160" r="5" fill="#0E7490"/><text x="86" y="166" text-anchor="end" class="lab" font-weight="600">evaluate</text></g>
   <g class="g14"><path d="M100 160 A95 95 0 0 1 195 65" class="draw-a arc"/></g>
   <g class="g15"><text x="92" y="64" text-anchor="middle" class="xs f">publish a new version</text><text x="92" y="78" text-anchor="middle" class="xs f">if it passes eval</text></g>
   <g class="g16"><path d="M117.2 105.5 A95 95 0 0 1 127.8 92.8" class="draw-a" marker-end="url(#l-acc)"/></g>

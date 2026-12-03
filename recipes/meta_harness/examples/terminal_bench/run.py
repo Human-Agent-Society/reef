@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from harness import benchmark
-from recipes.meta_harness import MetaHarness
-from recipes.meta_harness.method import search_population
+from recipes.meta_harness.population import search_population
+from recipes.meta_harness.recipe import MetaHarnessRecipe
 from reef.artifact import GitLFSRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects, harness_models
@@ -64,7 +64,7 @@ def campaign_id(sections: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
-def load_recipe(sections: Mapping[str, Any], directory: Path) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
+def load_recipe(sections: Mapping[str, Any], directory: Path) -> tuple[MetaHarnessRecipe, LiveObjects]:
     """Load the recipe, and build the runtime and the harness training component that run it, with deployment
     credentials, never candidate credentials; the history lives in ``directory``."""
     config = json.loads(json.dumps(sections))
@@ -75,15 +75,14 @@ def load_recipe(sections: Mapping[str, Any], directory: Path) -> tuple[HarnessEv
         api_key=os.environ.get("REEF_UPSTREAM_API_KEY") or None,
         inference_timeout_s=config["evolution"]["evaluation"]["task_timeout_s"],
     )
+    # The recipe class fixes the method, the request-started jobs and the selection on mean scores.
     recipe = build_recipe(config["implementation"], config=config)
-    if not isinstance(recipe, HarnessEvolutionRecipe):
-        raise TypeError("the example runs the Meta-Harness method")
+    if not isinstance(recipe, MetaHarnessRecipe):
+        raise TypeError("the example runs the Meta-Harness recipe")
     # The recipe is configuration; the harness training component builds the method and the scorer from it.
     component = HarnessTrainingComponent.from_settings(
         recipe.harness_settings(), harness_models(recipe, LiveObjects(runtime=runtime)), environ=os.environ
     )
-    if not isinstance(component.method, MetaHarness):
-        raise TypeError("the example runs the Meta-Harness method")
     return recipe, LiveObjects(runtime=runtime, harness_component=component, harness_facts=component.facts)
 
 

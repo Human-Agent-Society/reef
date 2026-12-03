@@ -1,17 +1,16 @@
-"""Loss families for the Tinker backend.
+"""The algorithms of the Tinker backend, each of which is its own loss.
 
 Tinker computes the loss on its side: ``forward_backward`` takes the name of a
 Tinker built-in loss function and, per sample, the ``loss_fn_inputs`` that
-function reads. A :class:`TinkerLoss` therefore names the built-in ``loss_fn``
+function reads. A :class:`TinkerAlgorithm` therefore names the built-in ``loss_fn``
 it trains with and shapes those inputs from Reef's captured rows. The
-built-in families here are ``importance_sampling`` and ``sft`` (Tinker's
+algorithms here are ``importance_sampling`` and ``sft`` (Tinker's
 ``cross_entropy``); a method may select another built-in and shape its inputs
 the same way, or compute the loss on the Reef host through
-:class:`TinkerCustomLoss`. :class:`ScoreCenteredLoss` is no family: a
-component with score centering trains ``importance_sampling`` with it.
+:class:`TinkerCustomLoss`. :class:`ScoreCenteredLoss` is no algorithm: a
+component with score centering trains an ``importance_sampling`` algorithm with it.
 
-``reef.train.tinker_backend.loss_families`` holds the families by name, and a
-method registers its own there.
+``reef.train.tinker_backend.objectives`` resolves a job's algorithm by name.
 """
 
 from __future__ import annotations
@@ -20,9 +19,10 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from reef.core.job_data import TrajectorySample
+from reef.train.objectives import WeightAlgorithm
 from reef.train.tinker_backend.config import ScoreCentering
 from reef.train.types.rows import policy_row_violation
 
@@ -36,12 +36,12 @@ class TokenRow:
 
     ``tokens`` is the prompt and the response, ``mask`` has one 0/1 entry per
     response token, and ``logprobs`` one rollout log probability per response
-    token, or is empty: for a loss that reads none (``TinkerLoss.uses_rollout_log_probs``), and for a
+    token, or is empty: for a loss that reads none (``TinkerAlgorithm.uses_rollout_log_probs``), and for a
     rendered trajectory, whose log probabilities the client computes with the weights of the job's start before
     it trains the row (``TinkerSDKClient.train``).
     ``advantage`` is finite; a loss without advantages ignores it.
     ``topk_indices`` and ``topk_log_probs`` are both empty, for a loss that
-    reads no sampler head (``TinkerLoss.sampler_topk`` 0), or hold one row per
+    reads no sampler head (``TinkerAlgorithm.sampler_topk`` 0), or hold one row per
     response token: the sampler's most likely token IDs and their log
     probabilities, rows of equal length at each token (empty at an untrained one).
     """
@@ -113,7 +113,7 @@ class MatrixInput:
     """A two-dimensional ``loss_fn_inputs`` value, which the SDK client sends as a ``[len(rows), width]`` tensor.
 
     Values: ``rows`` is non-empty, of one width of at least 1, with ints for ``dtype`` ``int64`` and finite
-    numbers for ``float32``. Purpose: a ``TinkerLoss`` returns it among its inputs; ``TinkerSDKClient.train``
+    numbers for ``float32``. Purpose: a ``TinkerAlgorithm`` returns it among its inputs; ``TinkerSDKClient.train``
     converts it.
     """
 
@@ -129,18 +129,24 @@ class MatrixInput:
             raise ValueError("a float32 Tinker matrix input holds finite numbers")
 
 
-class TinkerLoss(ABC):
-    """One loss family on Tinker: a built-in ``loss_fn`` and the inputs it reads.
+class TinkerAlgorithm(WeightAlgorithm, ABC):
+    """One algorithm on Tinker: what each job trains, a built-in ``loss_fn``, and the inputs it reads.
+
+    Once for each job, ``prepare_job`` gets the job's complete data and returns what the job trains; the default
+    trains every job. ``name`` is the algorithm's name: the value of a job's ``objective`` that selects it.
+    ``supports_multiple_epochs`` is whether the loss stays valid when a job trains its data more
+    than once, and ``rollout_unit`` is the rows that one optimizer step keeps together: ``"sample"`` or
+    ``"comparison_set"``.
 
     ``base_logprobs`` holds one frozen-base log probability per response token
     of each row when ``needs_base_logprobs`` is set and the KL coefficient is
     nonzero, and is empty otherwise. ``loss_fn_config`` goes with every
     ``forward_backward`` call; rows carry ``sampler_topk`` sampler log
     probabilities per response token when it is positive. ``loss_family`` is
-    the name that an objective's ``loss_family`` gives (``resolve_loss_family``),
-    or is empty for a loss that is no family.
+    the name of the loss, or is empty for a loss that is no algorithm (``ScoreCenteredLoss``).
     """
 
+    backend: ClassVar[str] = "tinker"
     loss_family = ""
     loss_fn = "importance_sampling"
     needs_base_logprobs = False
@@ -173,10 +179,14 @@ class TinkerLoss(ABC):
         """
 
 
-class ImportanceSamplingLoss(TinkerLoss):
+#: The older name of ``TinkerAlgorithm``, for a recipe that still imports it.
+TinkerLoss = TinkerAlgorithm
+
+
+class ImportanceSamplingLoss(TinkerAlgorithm):
     """The trajectory advantage on every response token the loss mask selects."""
 
-    loss_family = "importance_sampling"
+    name = "importance_sampling"
 
     def check_kl_coef(self, kl_coef: float) -> None:
         if kl_coef:
@@ -188,7 +198,7 @@ class ImportanceSamplingLoss(TinkerLoss):
         return [row.inputs([row.advantage * mask for mask in row.mask]) for row in rows]
 
 
-class ScoreCenteredLoss(TinkerLoss):
+class ScoreCenteredLoss(TinkerAlgorithm):
     """``importance_sampling``'s advantages on Spindle's ``cispo`` loss with score centering (arXiv:2609.20807).
 
     ``cispo`` weights each sampled token's score by ``clamp(p / q, weight_low, weight_high)`` instead of the full
@@ -253,13 +263,15 @@ class ScoreCenteredLoss(TinkerLoss):
         return result
 
 
-class CrossEntropyLoss(TinkerLoss):
+class CrossEntropyLoss(TinkerAlgorithm):
     """Supervised fine-tuning: Tinker's ``cross_entropy`` on every response token the loss mask selects."""
 
-    loss_family = "sft"
+    name = "sft"
     loss_fn = "cross_entropy"
     uses_rollout_log_probs = False
     uses_advantages = False
+    # The target is fixed and the loss reads no old-policy log probs. Thus each pass trains the same loss.
+    supports_multiple_epochs = True
 
     def check_kl_coef(self, kl_coef: float) -> None:
         if kl_coef:
@@ -278,7 +290,7 @@ class CrossEntropyLoss(TinkerLoss):
         ]
 
 
-class TinkerCustomLoss(TinkerLoss):
+class TinkerCustomLoss(TinkerAlgorithm):
     """A loss family computed on the Reef host through ``forward_backward_custom``.
 
     Tinker runs the forward pass and hands back each sample's token log

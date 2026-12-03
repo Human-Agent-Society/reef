@@ -11,13 +11,17 @@ generator's method:
   ``RejectedTask``, ``HeldOutTask``, ``RolledOutTask`` and ``FailedTask``. The request,
   ``TaskGenerationRequest``, is the generator's
   (``reef.samples.generator.inputs``).
-- ``stages``: the two stages. ``GeneratedTaskSamples`` holds the source
+- ``samples``: the samples service. ``GeneratedTaskSamples`` is the samples class and
+  ``GeneratedTaskSettings`` its config; its stage ``GeneratedTaskStage`` holds the source
   sessions, starts each task-generation round when it is due, and hands the saved train tasks
-  to the sample store; and
-  ``GeneratedTaskJobData`` makes task jobs of the generated tasks, which the
-  training component rolls out on its own sampler. ``GenerationRunner`` owns
-  generation, validation, task publication and result delivery on the stage's worker.
+  to the sample store.
   ``StoredGeneratorState`` is the generator's state in the scenario's task store.
+- ``generation``: the samples service, on the stage's worker. ``GenerationRunner`` owns
+  generation, validation, task publication and result delivery. The module also holds the generation jobs and
+  the lookups of the generations in the task store.
+- ``jobs``: control. ``GeneratedTaskJobData`` makes task jobs of the generated tasks, which the
+  training component rolls out on its own sampler.
+- ``stages``: the old path of these classes, which stays importable.
 - ``results``: each train task's first rollout result and the generations
   delivered to the generator, kept in the task store's documents.
 - ``training``: how the stage trains its train tasks (``TaskTraining``): once
@@ -26,7 +30,7 @@ generator's method:
 - ``pool``: the training pool (``TrainingPool``), with ``pool_capacity``: each
   use of a train task, the pool reviews, and the tasks that a review retired,
   kept in the same documents.
-- ``recipe``: the report contract. The deployment names the objective in the
+- ``recipe``: ``GeneratedTaskRecipe``, the class of each step of the loop. The deployment names the objective in the
   recipe's ``job_parameters``, as a dotted reference to a method that it provides.
 
 The generator (``reef.samples.generator``) writes and checks the tasks; the training component
@@ -43,11 +47,12 @@ from reef.recipe.generated_tasks.generator import (
     TaskGenerator,
     TaskValidationResult,
 )
+from reef.recipe.generated_tasks.jobs import GeneratedTaskJobData
 from reef.recipe.generated_tasks.recipe import GeneratedTaskRecipe
-from reef.recipe.generated_tasks.stages import (
-    GeneratedTaskJobData,
+from reef.recipe.generated_tasks.samples import (
     GeneratedTaskSamples,
     GeneratedTaskSettings,
+    GeneratedTaskStage,
     StoredGeneratorState,
 )
 
@@ -58,6 +63,7 @@ __all__ = [
     "GeneratedTaskResult",
     "GeneratedTaskSamples",
     "GeneratedTaskSettings",
+    "GeneratedTaskStage",
     "GeneratorState",
     "HeldOutTask",
     "RejectedTask",

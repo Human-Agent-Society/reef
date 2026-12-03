@@ -97,8 +97,8 @@ SERVICES: tuple[ServiceContract, ...] = (
             "coordination store: served models, the control lease and the work queues",
         ),
         recipe=(
-            "The report type (``Recipe.report_type``), the sample-to-job stage (``Sample2Job``) and the activation rule "
-            "that decides whether a new version serves."
+            "The report type (``Recipe.report``) and the class that makes the data of a job (``Recipe.jobs``). The "
+            "deployment's activation rule decides whether a new version serves."
         ),
         lease="Needs the control lease. Standbys wait for it; an instance that loses it stops.",
         scaling=(
@@ -130,10 +130,10 @@ SERVICES: tuple[ServiceContract, ...] = (
     ),
     ServiceContract(
         name="samples",
-        summary="Reads new records and turns them into training samples with the recipe's record-to-sample stage.",
+        summary="Reads new records and turns them into training samples with the recipe's samples class.",
         http="None besides ``GET /healthz``.",
         stores=("scenario storage: reads records", "data store: writes samples"),
-        recipe="The record-to-sample stage (``Record2Sample``), and the task generator of a generated-task recipe.",
+        recipe="The class that makes the samples (``Recipe.samples``), and the task generator of a generated-task recipe.",
         lease="No control lease.",
         scaling="Any number of replicas. Each trainer of a scenario has one selection at a time.",
     ),
@@ -147,9 +147,9 @@ SERVICES: tuple[ServiceContract, ...] = (
             "artifact repository: reads the start snapshot and writes checkpoint files",
         ),
         recipe=(
-            "The job parameters (``WeightTrainingRecipe.default_parameters``) and the objectives and loss families "
-            "that the recipe provides (``WeightTrainingRecipe.objectives``), or, for harness evolution, the method "
-            "(``Method``), the task scorer and the task collector."
+            "The algorithm that trains each job (``WeightTrainingRecipe.algorithm``), or, for harness evolution, the "
+            "method (``HarnessEvolutionRecipe.algorithm``), the publication policy "
+            "(``HarnessEvolutionRecipe.evaluation``), the task scorer and the task collector."
         ),
         lease="No control lease.",
         scaling=(

@@ -1,6 +1,7 @@
-"""The minimal recipe: its example deployment loads as ``reef serve`` loads it, and the runs that pass become a job.
+"""The minimal recipe: its example deployments load as ``reef serve`` loads them, and the runs that pass become a job.
 
-The tests need no GPU and no Tinker account. They also keep the recipe guide's code blocks identical to the files.
+The tests need no GPU and no Tinker account. They also keep the code blocks of the guides identical to the files:
+"Use Reef" and "Write a recipe", which show the minimal recipe, and the three recipe examples.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ import re
 from pathlib import Path
 
 import pytest
+from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
 
 from recipes.minimal import MinimalRecipe, PassedRuns, RunReport
 from reef.cli import main as cli_main
@@ -19,24 +21,26 @@ from reef.testing import OfflinePipeline
 from reef.train.sample2job import DistillJobData
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-RECIPE = REPO_ROOT / "recipes" / "minimal" / "recipe.py"
-EXAMPLE = REPO_ROOT / "recipes" / "minimal" / "examples" / "tinker" / "serve.yaml"
-GUIDE = REPO_ROOT / "docs" / "developer-guide" / "write-a-recipe.rst"
+EXAMPLES = REPO_ROOT / "recipes" / "minimal" / "examples"
+EXAMPLE = EXAMPLES / "tinker" / "serve.yaml"
+SLIME_EXAMPLE = EXAMPLES / "slime" / "serve.yaml"
+CLIENT = EXAMPLES / "client.py"
+GUIDES = (
+    REPO_ROOT / "docs" / "user-guide" / "use-reef.rst",
+    REPO_ROOT / "docs" / "developer-guide" / "write-a-recipe.rst",
+    REPO_ROOT / "docs" / "user-guide" / "evolve-your-model.rst",
+    REPO_ROOT / "docs" / "user-guide" / "evolve-your-harness.rst",
+    REPO_ROOT / "docs" / "user-guide" / "evolve-your-harness-memory.rst",
+)
+# The deployment files whose lines the YAML blocks of the guides show.
+DEPLOYMENT_FILES = (
+    EXAMPLE,
+    SLIME_EXAMPLE,
+    REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "serve.yaml",
+    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "gepa.yaml",
+    REPO_ROOT / "recipes" / "reasoning_bank" / "examples" / "serve.yaml",
+)
 ENVIRONMENT = {"REEF_TOKEN": "test-token", "TINKER_API_KEY": "test-key", "REEF_MINIMAL_STATE_DIR": "/tmp/reef-minimal"}
-
-
-def code_blocks(source: str, language: str) -> list[str]:
-    """The text of each ``.. code:: <language>`` block of an RST page, at any indent, without the block's indent."""
-    blocks = []
-    for match in re.finditer(rf"^( *)\.\. code:: {language}\n\n", source, re.MULTILINE):
-        indent = match.group(1) + "   "
-        lines = []
-        for line in source[match.end() :].split("\n"):
-            if line and not line.startswith(indent):
-                break
-            lines.append(line.removeprefix(indent))
-        blocks.append("\n".join(lines).strip("\n") + "\n")
-    return blocks
 
 
 @pytest.fixture
@@ -45,34 +49,36 @@ def environment(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(name, value)
 
 
-def stripped_lines(text: str) -> list[str]:
-    """The lines of ``text`` without their indent, leaving out empty lines."""
-    return [line.strip() for line in text.splitlines() if line.strip()]
-
-
-def holds(lines: list[str], excerpt: list[str]) -> bool:
-    """Whether ``excerpt`` is a run of consecutive lines of ``lines``."""
-    return any(lines[start : start + len(excerpt)] == excerpt for start in range(len(lines) - len(excerpt) + 1))
-
-
 @pytest.mark.unit
-def test_the_recipe_guide_shows_the_recipe_and_its_example_as_they_are() -> None:
-    guide = GUIDE.read_text(encoding="utf-8")
-    assert RECIPE.read_text(encoding="utf-8") in code_blocks(guide, "python")
-    assert EXAMPLE.read_text(encoding="utf-8") in code_blocks(guide, "yaml")
-
-
-@pytest.mark.unit
-def test_each_code_excerpt_of_the_recipe_guide_is_code_of_the_repository() -> None:
-    sources = [
-        stripped_lines(path.read_text(encoding="utf-8"))
-        for path in [*(REPO_ROOT / "recipes").rglob("*.py"), *(REPO_ROOT / "tests" / "recipes").rglob("*.py")]
+def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
+    """A Python block is a run of lines of a module, and a YAML block a run of lines of a deployment file."""
+    modules = [
+        path
+        for directory in ("recipes", "tests/recipes", "tests/recipe", "reef")
+        for path in (REPO_ROOT / directory).rglob("*.py")
     ]
-    for block in code_blocks(GUIDE.read_text(encoding="utf-8"), "python"):
-        # The client example is not a file: its calls are reef_client's, which its own tests cover.
-        if block.startswith("from reef_client import"):
-            continue
-        assert any(holds(lines, stripped_lines(block)) for lines in sources), block
+    sources = {
+        "python": [stripped_lines(path.read_text(encoding="utf-8")) for path in modules],
+        "yaml": [stripped_lines(path.read_text(encoding="utf-8")) for path in DEPLOYMENT_FILES],
+    }
+    for guide in GUIDES:
+        text = guide.read_text(encoding="utf-8")
+        for language, files in sources.items():
+            blocks = code_blocks(text, language)
+            assert blocks, f"{guide.name} shows no {language} block"
+            for block in blocks:
+                assert any(holds(lines, stripped_lines(block)) for lines in files), f"{guide.name}:\n{block}"
+
+
+@pytest.mark.unit
+def test_the_clients_call_only_what_the_pinned_reef_client_has() -> None:
+    """The example's scripts run with the reef-client that Reef pins: each method that they call exists."""
+    from reef_client import ReefClient
+
+    for client in (CLIENT, EXAMPLES / "agent.py", EXAMPLES / "versions.py"):
+        called = set(re.findall(r"\bclient\.(\w+)\(", client.read_text(encoding="utf-8")))
+        assert {"post", "get"} <= called <= {"post", "get", "inference_with_record", "report"}
+        assert all(callable(getattr(ReefClient, name)) for name in called)
 
 
 @pytest.mark.unit
@@ -91,12 +97,13 @@ def test_reef_serve_print_config_reads_the_example(monkeypatch, tmp_path, capsys
 
 
 @pytest.mark.unit
-def test_the_example_loads_the_recipe_s_stages_and_the_sft_objective(environment) -> None:
-    pipeline = OfflinePipeline.from_deployment(EXAMPLE)
+@pytest.mark.parametrize("example", [EXAMPLE, SLIME_EXAMPLE], ids=["tinker", "slime"])
+def test_the_example_loads_the_recipe_s_stages_and_the_sft_objective(environment, example) -> None:
+    pipeline = OfflinePipeline.from_deployment(example)
     assert isinstance(pipeline.recipe, MinimalRecipe)
     assert pipeline.recipe.report_type is RunReport
-    assert isinstance(pipeline.pipeline.record2sample, PassedRuns)
-    assert pipeline.pipeline.record2sample.min_score == 1.0
+    assert isinstance(pipeline.pipeline.samples, PassedRuns)
+    assert pipeline.pipeline.samples.settings.min_score == 1.0
     assert isinstance(pipeline.pipeline.sample2job, DistillJobData)
     assert pipeline.pipeline.sample2job.job_samples == 4
 
@@ -123,7 +130,7 @@ def test_a_run_trains_only_when_its_check_passes(environment) -> None:
     replies = [step["message"] for step in samples[0].trajectory["steps"] if step["source"] == "agent"]
     assert replies == ["Let me add them.", "2"]
 
-    # Four samples make one job, which trains the built-in sft objective.
+    # Four samples make one job, which trains the built-in sft algorithm.
     job = pipeline.next_job()
     assert job is not None and len(job.data.samples) == 4
     assert job.parameters == {"objective": "sft"}

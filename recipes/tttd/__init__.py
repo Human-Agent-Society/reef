@@ -1,27 +1,24 @@
-"""TTT-Discover (arXiv:2601.16175): one method, one package.
+"""TTT-Discover (arXiv:2601.16175): one method, one package, one file for each service.
 
-Everything Reef-side that decides what TTT-Discover trains lives here:
-
-- ``recipe`` — the TTT-Discover recipe class, its default job parameters, and
-  its default pipeline stages.
-- ``stages`` — the pipeline stages: ``TTTDSamples`` owns the step grid and
-  its barrier and makes the grouped policy samples, and
-  ``TTTDJobData`` makes one batch from one complete step.
-- ``report`` — the method-specific grouped rollout wire contract.
-- ``objective`` — the adaptive-entropic grouped advantages that both backends'
-  objectives train. It names no backend.
-- ``slime`` — the Slime objective, loss family and torch objective hooks. It is
-  imported by the Slime training component and workers only; this package's
-  public surface never loads it, so a service without Slime training stays
-  free of the Slime stack.
-- ``tinker`` — the Tinker objective and loss family, on Tinker's built-in
-  importance-sampling loss. It is imported only when that backend resolves the
-  objective.
+- ``recipe`` — ``TTTDRecipe``: the class of each step of the loop.
+- ``report`` — control: ``TTTDGroupedRolloutReport``, one rollout's score and its place in the step's grid.
+- ``samples`` — the samples service: ``TTTDSamples`` makes each rollout one sample and holds a step until its
+  grid is complete (``TTTDGrouping``); ``TTTDSettings`` is the grid.
+- ``jobs`` — control: ``TTTDJobData`` makes the data of one job from one complete step, without its
+  constant-reward groups.
+- ``advantages`` — the training service: the adaptive-entropic advantages of each comparison set, which both
+  backends' algorithms compute in ``prepare_job``. It names no backend.
+- ``slime`` — the training service and its GPU workers: ``TttdAlgorithm``, and the worker module with the KL
+  penalty to the frozen base model and the importance-sampling loss. Only the workers import the worker module,
+  which needs torch.
+- ``tinker`` — the training service on Tinker: ``TttdTinkerAlgorithm``, the same advantages and KL penalty on Tinker's
+  built-in importance-sampling loss. It imports no Tinker SDK.
 """
 
+from recipes.tttd.jobs import TTTDJobData
 from recipes.tttd.recipe import TTTDRecipe
 from recipes.tttd.report import TTTDGroupedRolloutReport
-from recipes.tttd.stages import TTTDJobData, TTTDSamples, TTTDSettings
+from recipes.tttd.samples import TTTDSamples, TTTDSettings
 
 __all__ = [
     "TTTDGroupedRolloutReport",

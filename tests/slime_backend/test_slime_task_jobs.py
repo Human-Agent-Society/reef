@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -17,12 +18,14 @@ from tests.support.slime_component import finished
 
 from reef.core.job_data import JobData, TaskSample
 from reef.execution.executor.placement import GpuBundles
+from reef.storage.data.job_data import LocalJobData
 from reef.storage.durable_files import read_json
 from reef.train.component import TrainingJob
 from reef.train.slime_backend import rollout_group as rollout_group_module
+from reef.train.slime_backend.algorithm import SlimeAlgorithm
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.harbor_rollouts import TASK_ROLLOUTS_FILE, TaskJobSource
-from reef.train.slime_backend.objectives import SlimeObjective
+from reef.train.slime_backend.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
 
 OBJECTIVE = "slime_dataset"
@@ -144,6 +147,24 @@ def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tm
 
 
 @pytest.mark.unit
+def test_a_task_reached_through_a_link_keeps_the_path_of_its_link(tmp_path, task_stack) -> None:
+    # A launcher links copied task files into the directory of the job's mounts, and gives the job that path
+    # (LocalJobData). Prepared task images name each task by it (TaskImages.for_task), not by the copy's real path.
+    stack, _, group = task_stack
+    copied = task(tmp_path / "copied", "task-0")
+    (tmp_path / "mounts").mkdir()
+    (tmp_path / "mounts" / "partition").symlink_to(tmp_path / "copied")
+    linked = tmp_path / "mounts" / "partition" / "task-0"
+    data = job_data_ref(JobData("tasks", (copied,)))
+    data = replace(data, reader=LocalJobData(data.path, (linked,)))
+    job = TrainingJob("job-0", "slime", stack.start, data, {"objective": OBJECTIVE, "harbor": HARBOR}, scenario="s")
+    stack.component.submit(job)
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    assert group.records[0]["tasks"] == [["task-0", str(linked)]]
+
+
+@pytest.mark.unit
 def test_a_group_left_with_two_samples_trains_with_the_others_removed(tmp_path, task_stack) -> None:
     stack, _, group = task_stack
     group.outcomes = [[(0, True), (0, True), (1, False), (1, True)]]
@@ -243,23 +264,27 @@ def test_slimes_options_that_cannot_work_refuse_a_task_job_at_submit(tmp_path, t
     assert events == []
 
 
-class ImportanceSamplingObjective(SlimeObjective):
-    """A method that a deployment provides, on the importance_sampling family."""
+class ImportanceSamplingObjective(ImportanceSamplingAlgorithm):
+    """A method that a deployment provides, on the importance_sampling family of its base."""
 
     name = "test-importance-sampling"
-    loss_family = "importance_sampling"
 
-    def prepare(self, data, state):
+    def prepare_job(self, data, state):
         raise AssertionError("a checked job prepares nothing")
 
 
-class ElsewhereObjective(SlimeObjective):
-    """A method whose loss family only another backend trains."""
+class ElsewhereObjective(SlimeAlgorithm):
+    """A method by reference whose loss family neither the recipe nor Slime's built-ins name, so that the driver
+    cannot find it by its family."""
 
     name = "elsewhere"
     loss_family = "only-on-another-backend"
+    loss_type = "policy_loss"
 
-    def prepare(self, data, state):
+    def validate_specific_args(self, args, source):
+        pass
+
+    def prepare_job(self, data, state):
         raise AssertionError("a refused job prepares nothing")
 
 

@@ -311,8 +311,8 @@ def test_backend_agnostic_core_never_imports_slime_backend_at_module_scope() -> 
     # registry / named Ray actors — it never imports reef.train.slime or
     # reef.train.slime_backend at module scope. A lazy import inside a
     # function (an adapter reaching for the backend it was configured with)
-    # is the allowed escape hatch. A method package's public half imports
-    # none of the backend: its recipe names its objective by reference.
+    # is the allowed escape hatch. A method package imports the backend only
+    # in its ``slime/`` directory, where its algorithm class is.
     core_packages = (
         "reef/core",
         "reef/control",

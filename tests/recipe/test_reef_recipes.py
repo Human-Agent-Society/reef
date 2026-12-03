@@ -57,10 +57,10 @@ def test_sao_takes_its_lag_bound_in_its_own_settings() -> None:
         recipe = SAORecipe(pipeline_stages=pipeline_stages(SAORecipe, {"record2sample": {"config": config}}))
         return recipe_trainer(
             recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT
-        ).pipeline.record2sample
+        ).pipeline.samples
 
-    assert stage({}).max_artifact_lag == 0
-    assert stage({"max_artifact_lag": 18}).max_artifact_lag == 18
+    assert stage({}).settings.max_artifact_lag == 0
+    assert stage({"max_artifact_lag": 18}).settings.max_artifact_lag == 18
     with pytest.raises(PluginConfigError, match="max_artifact_lag must be a non-negative int"):
         stage({"max_artifact_lag": -1})
 
@@ -240,7 +240,7 @@ def test_cookbook_recipes_reject_multi_turn_policy_samples(recipe, metadata) -> 
         )
 
     assert not pipeline.ready(1)
-    assert "r1" not in pipeline.record2sample.releasable_record_ids()
+    assert "r1" not in pipeline.stage.releasable_record_ids()
 
 
 def test_openclawrl_recipe_never_trains_on_reports() -> None:
@@ -264,7 +264,7 @@ def test_openclawrl_recipe_never_trains_on_reports() -> None:
         )
     )
     assert not pipeline.ready(1)
-    decision = pipeline.record2sample.releasable_record_ids()
+    decision = pipeline.stage.releasable_record_ids()
     assert "r1" in decision
     assert "r1" in decision
     trainer.close()
@@ -278,8 +278,8 @@ def test_recipe_factory_keeps_method_configuration_inside_recipe() -> None:
     )
 
     assert isinstance(recipe, TTTDRecipe)
-    record2sample = recipe.stages().build(PipelineContext("math")).record2sample
-    assert (record2sample.groups_per_step, record2sample.rollouts_per_group) == (2, 3)
+    record2sample = recipe.stages().build(PipelineContext("math")).samples
+    assert (record2sample.settings.groups_per_step, record2sample.settings.rollouts_per_group) == (2, 3)
 
 
 def test_recipe_factory_refuses_a_stage_setting_in_the_recipe_config() -> None:
@@ -445,11 +445,11 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
                     second,
                 ),
             )
-        objective = resolve_objective(recipe_type.default_parameters()["trajectory"]["objective"], declared)
-        signal = objective.prepare(batch, {})
+        algorithm = resolve_objective(recipe_type.default_parameters()["trajectory"]["objective"], declared)
+        signal = algorithm.prepare_job(batch, {})
         assert signal.action == "train"
-        assert objective.loss_family == expected_family, recipe_type.__name__
-        assert resolve_loss_family(objective.loss_family, declared).loss_family == expected_family
+        assert algorithm.loss_family == expected_family, recipe_type.__name__
+        assert resolve_loss_family(algorithm.loss_family, declared).loss_family == expected_family
         checked.add(recipe_type.__name__)
     assert checked == {"OpenClawRLRecipe", "SAORecipe", "TTTDRecipe"}
 

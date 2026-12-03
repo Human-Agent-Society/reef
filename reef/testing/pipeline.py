@@ -32,8 +32,8 @@ from reef.train.tinker_backend.signals import TrainingSignal as TinkerTrainingSi
 class OfflineJob:
     """The data and the parameters of one training job, as control submits the job to the training service.
 
-    Values: ``data`` is the job data that the recipe's sample-to-job stage made from the waiting samples.
-    ``parameters`` are the job's parameters (``Sample2Job.job_parameters(data)``), such as its ``objective``.
+    Values: ``data`` is the job data that the recipe's jobs class made from the waiting samples.
+    ``parameters`` are the job's parameters (``Jobs.job_parameters(data)``), such as its ``objective``.
     Purpose: ``OfflinePipeline.next_job`` makes it, and ``OfflinePipeline.prepare`` reads it.
     """
 
@@ -205,13 +205,13 @@ class OfflinePipeline:
         backend: Literal["slime", "tinker"],
         state: Mapping[str, Any] | None = None,
     ) -> SlimeTrainingSignal | TinkerTrainingSignal:
-        """The result of the job's objective for the job's data on ``backend``, as the training service computes it
-        before it trains: ``prepare(job.data, state)`` of the objective that ``job.parameters["objective"]`` names.
+        """The result of the job's algorithm for the job's data on ``backend``, as the training service computes it
+        before it trains: ``prepare_job(job.data, state)`` of the algorithm that ``job.parameters["objective"]`` names.
 
-        ``backend`` is ``slime``, or ``tinker`` for the Tinker and Spindle backends. The objective is resolved as
+        ``backend`` is ``slime``, or ``tinker`` for the Tinker and Spindle backends. The algorithm is resolved as
         that backend resolves it: the recipe's ``objectives`` first, then the built-in ones, then a
-        ``package.module:Name`` reference. ``state`` is the objective's state after the jobs before; empty for the
-        first job. Neither the loss nor a model runs. ``ValueError``: the backend does not resolve the objective.
+        ``package.module:Name`` reference. ``state`` is the algorithm's state after the jobs before; empty for the
+        first job. Neither the loss nor a model runs. ``ValueError``: the backend does not resolve the algorithm.
         """
         objective_name = job.parameters.get("objective")
         if not isinstance(objective_name, str) or not objective_name:
@@ -221,9 +221,8 @@ class OfflinePipeline:
             if isinstance(self.recipe, WeightTrainingRecipe)
             else NO_RECIPE_OBJECTIVES
         )
-        if backend == "slime":
-            return slime_objectives.resolve_objective(objective_name, recipe_objectives).prepare(job.data, state or {})
-        return tinker_objectives.resolve_objective(objective_name, recipe_objectives).prepare(job.data, state or {})
+        resolve = slime_objectives.resolve_objective if backend == "slime" else tinker_objectives.resolve_objective
+        return resolve(objective_name, recipe_objectives).prepare_job(job.data, state or {})
 
     def close(self) -> None:
         """Stop the stages' workers, if any. Calling it more than one time is safe."""

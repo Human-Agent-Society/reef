@@ -373,7 +373,7 @@ keep unrelated working-tree changes intact.
 - For recipes and examples, read [recipes/AGENTS.md](recipes/AGENTS.md) and the
   method's README. Keep examples self-contained.
 - For harness adapters, read
-  [harness-adapters.rst](docs/developer-guide/harness-adapters.rst).
+  [Connect an agent](docs/user-guide/connect-an-agent.rst#write-an-adapter).
   Golden harness trees under `tests/harness/data/harness_goldens/` are
   test fixtures, including their instruction files; preserve exact output.
 - For documentation site changes, read [docs/site/AGENTS.md](docs/site/AGENTS.md).

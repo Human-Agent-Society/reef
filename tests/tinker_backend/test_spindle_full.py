@@ -37,7 +37,6 @@ from reef.train.tinker_backend.config import SpindleFullSettings
 from reef.train.tinker_backend.full import SpindleFullTrainingComponent
 from reef.train.tinker_backend.launch import SpindleFullDeployment, spindle_full_settings
 from reef.train.tinker_backend.losses import ImportanceSamplingLoss, TokenRow
-from reef.train.tinker_backend.objectives import TinkerObjective
 from reef.train.tinker_backend.signals import TrainingSignal
 from reef.train.tinker_backend.spindle_export import CheckpointExporter, checkpoint_directory, checkpoint_upload
 
@@ -105,11 +104,10 @@ class SpindleClient(TinkerClient, TinkerSampler):
         return
 
 
-class Objective(TinkerObjective):
-    loss_family = "importance_sampling"
+class Objective(ImportanceSamplingLoss):
     name = "spindle-full-test-objective"
 
-    def prepare(self, batch, state):
+    def prepare_job(self, batch, state):
         return TrainingSignal("train", {}, advantages=tuple(1.0 for _ in batch.samples))
 
 

@@ -1,6 +1,6 @@
 """The ``importance_sampling`` loss family on Slime: truncated importance sampling on Reef's advantages.
 
-Tinker has a built-in loss of this name. No built-in objective selects this
+Tinker has a built-in loss of this name. No built-in job name selects this
 family: a method that a deployment provides can, with the advantages it computes.
 
 The loss of one response token ``t`` is ``-A_t * sg[min(p_t / q_t, c)] * log p_t``,
@@ -28,10 +28,10 @@ from reef.train.slime_backend.algorithm import PolicyGradientWeight, SlimeAlgori
 class ImportanceSamplingAlgorithm(SlimeAlgorithm):
     """The ``importance_sampling`` family's spec: a custom loss on Reef's advantages, truncated at ``--tis-clip``."""
 
-    loss_family = "importance_sampling"
+    name = "importance_sampling"
     loss_type = "custom_loss"
     advantages = "required"
-    required_objective_hooks = ("custom_loss_function_path",)
+    loss = "reef.train.slime_backend.importance_sampling.objective:importance_sampling_loss"
 
     def validate_specific_args(self, args: Namespace, source: str) -> None:
         cap = args.tis_clip

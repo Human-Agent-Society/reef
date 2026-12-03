@@ -210,16 +210,16 @@ def test_groups_preserve_row_and_advantage_order():
     batch = JobData("groups", items)
     assert trajectories(batch) == items
     assert trajectory_groups(batch) == (items[:2], items[2:])
-    from recipes.tttd.objective import adaptive_entropic_advantages
-    from recipes.tttd.slime import TttdObjective
+    from recipes.tttd.advantages import adaptive_entropic_advantages
+    from recipes.tttd.slime.algorithm import TttdAlgorithm
 
-    objective = TttdObjective()
+    algorithm = TttdAlgorithm()
     expected = tuple(
         value
         for group in (items[:2], items[2:])
         for value in adaptive_entropic_advantages([trajectory_reward(item) for item in group])[0]
     )
-    assert objective.prepare(batch, {}).advantages == expected
+    assert algorithm.prepare_job(batch, {}).advantages == expected
 
 
 def test_noncontiguous_groups_fail_before_misaligned_training():
@@ -249,9 +249,11 @@ def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job(
     from reef.samples import ReportSamples
     from reef.samples.context import PipelineContext
     from reef.train.pipeline import TrainingPipeline
-    from reef.train.sample2job import Sample2Job
+    from reef.train.sample2job import Jobs
 
     class MixedTasks(ReportSamples):
+        exclusive_sources = True
+
         def make_sample(self, context):
             source = context.inferences[0]
             return (
@@ -260,14 +262,14 @@ def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job(
                 else make_trajectory(context.inferences)
             )
 
-    class MixedJobData(Sample2Job):
+    class MixedJobData(Jobs):
         def make_job_data(self, samples, data_id):
             return JobData(data_id, samples)
 
     context = PipelineContext("mixed")
     processor = TrainingPipeline(
         context,
-        record2sample=MixedTasks(context, exclusive_sources=True),
+        samples=MixedTasks(context),
         sample2job=MixedJobData(context, None, None),
     )
     for index, payload in enumerate(
@@ -290,7 +292,7 @@ def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job(
             )
         )
     ids = frozenset({"inference-0", "report-0", "inference-1", "report-1"})
-    assert ids <= processor.record2sample.releasable_record_ids()
+    assert ids <= processor.stage.releasable_record_ids()
     # One job's data holds samples of one kind, in store order: the trajectory first, then the task.
     assert not processor.ready(2)
     batch = processor.build_job_data(1)

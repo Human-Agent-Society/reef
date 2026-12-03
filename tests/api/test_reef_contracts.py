@@ -59,7 +59,7 @@ class WeightRecipe(Recipe):
 
 
 class ServedRecipeSamples(NoSamples):
-    """A record-to-sample stage that only the recipe of one test names, so the test can tell whose stages a trainer
+    """A samples class that only the recipe of one test names, so the test can tell whose stages a trainer
     runs."""
 
 
@@ -211,7 +211,7 @@ def test_a_release_header_on_a_report_neither_selects_nor_binds_the_scenarios_st
 
 @pytest.mark.unit
 def test_the_dispatcher_builds_a_scenarios_trainers_from_the_served_recipe(tmp_path) -> None:
-    stages = PipelineSettings.from_setting(None, spec=PipelineSpec(record2sample=ServedRecipeSamples), environ={})
+    stages = PipelineSettings.from_setting(None, spec=PipelineSpec(samples=ServedRecipeSamples), environ={})
     dispatcher = Dispatcher(
         Recipe(name="tttd", pipeline_stages=stages),
         InMemoryRepositoryBackend.factory(),
@@ -223,7 +223,7 @@ def test_the_dispatcher_builds_a_scenarios_trainers_from_the_served_recipe(tmp_p
 
     # The scenario's one trainer runs the stages that the served recipe names.
     [component_trainer] = scenario.trainers
-    assert type(component_trainer.trainer.pipeline.record2sample) is ServedRecipeSamples
+    assert type(component_trainer.trainer.pipeline.samples) is ServedRecipeSamples
 
 
 @pytest.mark.unit

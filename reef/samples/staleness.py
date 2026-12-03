@@ -21,7 +21,7 @@ class ServedArtifacts:
     any. A commit number never recurs, so it names one point of the served history. All are empty or 0 for a scenario
     that serves no artifact of its own. The constructor refuses equal neighbors and a negative or non-int
     ``commit_number``.
-    Purpose: ``Scenario.served_artifacts`` makes it. The samples service gives it to ``Record2Sample.is_stale`` and
+    Purpose: ``Scenario.served_artifacts`` makes it. The samples service gives it to ``Samples.is_stale`` and
     stores ``commit_number`` when its judgment is done; control waits for that before an automatic job.
     """
 

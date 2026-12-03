@@ -14,13 +14,14 @@ from __future__ import annotations
 import bisect
 import random
 import zlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import Any, Literal
+from typing import Literal
 
 from reef.core.job_data import JobData, trajectories
 from reef.core.trajectories import source_record_id
+from reef.train import objectives
 
 #: The rows one optimizer step keeps together: each sample alone, or the samples of one comparison set.
 RolloutUnit = Literal["sample", "comparison_set"]
@@ -279,9 +280,5 @@ def schedule_job_data(
     )
 
 
-def next_steps(state: Mapping[str, Any]) -> int:
-    """The step counter of an objective's ``state`` plus one. ``ValueError``: it is not a non-negative int."""
-    steps = state.get("steps", 0)
-    if not isinstance(steps, int) or isinstance(steps, bool) or steps < 0:
-        raise ValueError("algorithm state 'steps' must be a non-negative integer")
-    return steps + 1
+#: The step counter of an algorithm's ``state`` plus one: the function of ``reef.train.objectives``.
+next_steps = objectives.next_steps

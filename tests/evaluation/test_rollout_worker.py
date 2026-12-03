@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import math
 import re
@@ -12,7 +13,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,6 +25,7 @@ from reef_client.serve import CapturedTurn
 from tests.support.polling import wait_until
 
 from reef.artifact.artifact import Artifact
+from reef.control.dispatcher import Dispatcher
 from reef.core.errors import ReefError, UpstreamLimit
 from reef.core.evaluation import FAILED, EvaluationCall, EvaluationTrajectory, PolicyModel, RolloutScore
 from reef.core.messages import MessageError
@@ -34,6 +36,7 @@ from reef.evaluation.artifact_endpoint import CandidateArtifacts
 from reef.evaluation.rollout_worker import (
     AGENT_CALLS_METADATA,
     AGENT_TIMEOUT_ENV,
+    AGENT_TIMEOUT_MULTIPLIER_ENV,
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_CONTRACT,
     EVALUATIONS_QUEUE,
@@ -55,6 +58,7 @@ from reef.evaluation.rollout_worker import (
     TaskTemplateWorker,
     TreeHarness,
     agent_calls_kept,
+    agent_timeout_multiplier,
     agent_timeout_seconds,
     check_finish_timeout,
     evaluation_call,
@@ -70,13 +74,21 @@ from reef.evaluation.task_templates import DockerfileTemplateBuilder, TaskTempla
 from reef.evaluation.trials import EvaluationTrial, TrialObserver
 from reef.execution.sandbox.agentenv.build import AgentEnvBuildError
 from reef.execution.sandbox.task_environment import environment_config
-from reef.execution.workers import ItemFailedError, ServiceWorkers, WorkerStoppedError
+from reef.execution.workers import ItemDeferredError, ItemFailedError, ServiceWorkers, WorkerStoppedError
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkLeaseLostError, WorkQueue
+from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.sql.coordination import SQLiteCoordinationDatabase, SQLWorkQueue, memory_coordination
+
+
+def candidate_artifacts() -> Mock:
+    """A mock candidate provider whose ``hold_task`` holds nothing, as the default of ``CandidateArtifacts``."""
+    artifacts = Mock(spec=CandidateArtifacts)
+    artifacts.hold_task.side_effect = lambda path: nullcontext()
+    return artifacts
 
 
 def rollout(repeat: int = 0) -> EvaluationRollout:
@@ -112,7 +124,7 @@ def test_each_rollout_opens_its_candidate_with_its_own_session_key(monkeypatch) 
             return None
 
     monkeypatch.setattr(rollout_worker, "ArtifactEndpoint", RecordedEndpoint)
-    artifacts = Mock(spec=CandidateArtifacts)
+    artifacts = candidate_artifacts()
     artifacts.candidate.return_value = (Mock(), Mock())
     endpoints = LocalCandidateEndpoints(artifacts)
     for value in (rollout(0), rollout(1), rollout(0)):
@@ -120,6 +132,43 @@ def test_each_rollout_opens_its_candidate_with_its_own_session_key(monkeypatch) 
             pass
     # The repeats of one task are other conversations; an attempt again of one rollout is the same one.
     assert opened == ["evaluation:e1:2:0", "evaluation:e1:2:1", "evaluation:e1:2:0"]
+
+
+def test_the_default_endpoints_hold_the_task_directory_in_its_task_file_store(tmp_path) -> None:
+    artifacts = candidate_artifacts()
+    task = tmp_path / "add"
+    artifacts.candidate_task_version.return_value = (task, None)
+    events = []
+
+    @contextmanager
+    def hold(path):
+        events.append(("hold", path))
+        yield
+        events.append(("release", path))
+
+    artifacts.hold_task.side_effect = hold
+    endpoints = LocalCandidateEndpoints(artifacts)
+    with endpoints.held_task_version(rollout()) as (path, digest):
+        events.append(("trial", path))
+    assert (digest, events) == (None, [("hold", task), ("trial", task), ("release", task)])
+    # A task file store that has no room for the files makes the rollout wait, not fail.
+    artifacts.candidate_task_version.side_effect = OSError(errno.ENOSPC, "the task cache needs 10 more bytes")
+    with pytest.raises(ItemDeferredError, match="waiting for task file space"), endpoints.held_task_version(rollout()):
+        pass
+    artifacts.candidate_task_version.side_effect = OSError(errno.EIO, "the disk failed")
+    with pytest.raises(OSError, match="the disk failed"), endpoints.held_task_version(rollout()):
+        pass
+
+
+def test_the_dispatcher_holds_a_task_directory_in_the_deployments_task_file_store(tmp_path) -> None:
+    store = Mock()
+    dispatcher = Mock(data_store=Mock(task_files=store))
+    assert Dispatcher.hold_task(dispatcher, tmp_path) is store.hold.return_value
+    store.hold.assert_called_once_with(tmp_path)
+    with Dispatcher.hold_task(Mock(data_store=None), tmp_path):
+        pass
+    with LocalTaskFileStore(tmp_path / "files").hold(tmp_path):
+        pass
 
 
 class ServedWorker(EvaluationRolloutWorker):
@@ -226,6 +275,47 @@ def test_the_trial_observer_reads_a_failed_trial_and_its_failure_changes_nothing
     assert exception == "SandboxError: the image did not build"
     failed = "the trial observer failed on rollout evaluation_rollout:e1:00002:00000"
     assert (failed in caplog.text) == failing
+
+
+class HeldTaskEndpoints(OpenEndpoints):
+    """``OpenEndpoints`` whose ``held_task_version`` records whether its block is open (``holding``)."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.holding = False
+
+    @contextmanager
+    def held_task_version(self, rollout: EvaluationRollout) -> Iterator[tuple[Path, str | None]]:
+        self.holding = True
+        try:
+            yield self.task_version(rollout)
+        finally:
+            self.holding = False
+
+
+class HoldCheckingLab(NoSandboxLab):
+    """A ``NoSandboxLab`` that records, at the end of each trial, whether ``endpoints`` hold the task directory."""
+
+    def __init__(self, root: Path, endpoints: HeldTaskEndpoints) -> None:
+        super().__init__(root)
+        self.endpoints = endpoints
+        self.held_at_end: list[bool] = []
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        row = await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+        self.held_at_end.append(self.endpoints.holding)
+        return row
+
+
+def test_the_endpoints_hold_the_task_directory_until_the_trial_ends(tmp_path):
+    endpoints = HeldTaskEndpoints(tmp_path / "tasks")
+    lab = HoldCheckingLab(tmp_path / "trials", endpoints)
+    worker = ServedWorker(memory_coordination().work_queue, endpoints, worker_id="w", lab=lab)
+    with pytest.raises(ReefError, match="the rollout reached no model"):
+        worker.score(rollout(), threading.Event(), 1)
+    # The verifier is the last step of a trial, so the hold covers it; the hold ends with the rollout.
+    assert lab.held_at_end == [True]
+    assert not endpoints.holding
 
 
 class SandboxErrorLab(NoSandboxLab):
@@ -869,7 +959,7 @@ def provider_rollouts(
     task = tmp_path / "tasks" / "add"
     task.mkdir(parents=True)
     (task / "task.toml").write_text("")
-    artifacts = Mock(spec=CandidateArtifacts)
+    artifacts = candidate_artifacts()
     artifacts.candidate.return_value = (
         ProviderRuntime(provider_url),
         Artifact(SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact-1"),
@@ -1563,7 +1653,7 @@ def test_template_and_trial_resolve_the_same_local_task(tmp_path, pinned, resolv
             assert Path(task_path) == expected[0]
             return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
-    artifacts = Mock(spec=CandidateArtifacts)
+    artifacts = candidate_artifacts()
     artifacts.task_owner.return_value = None
     artifacts.candidate_task.return_value = current
     current_digest, admitted_digest, custom_digest = "0" * 64, "1" * 64, "2" * 64
@@ -2249,6 +2339,59 @@ def test_tree_harness_refuses_invalid_agent_timeout_env(raw: str) -> None:
         agent_timeout_seconds({AGENT_TIMEOUT_ENV: raw})
     with pytest.raises(ValueError, match=AGENT_TIMEOUT_ENV):
         TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_ENV: raw})
+
+
+@pytest.mark.unit
+def test_tree_harness_agent_timeout_multiplier_scales_task_timeout(tmp_path: Path) -> None:
+    """``REEF_AGENT_TIMEOUT_MULTIPLIER`` multiplies the task's ``[agent].timeout_sec`` into ``override_timeout_sec``,
+    the command timeout and a longer E2B sandbox lifetime; it leaves a task without a limit unbounded, and
+    ``REEF_AGENT_TIMEOUT_SECONDS`` caps the scaled limit."""
+    unbounded_task = tmp_path / "unbounded"
+    unbounded_task.mkdir()
+    (unbounded_task / "task.toml").write_text("", encoding="utf-8")
+    task = tmp_path / "task"
+    task.mkdir()
+    (task / "task.toml").write_text("[agent]\ntimeout_sec = 1200\n", encoding="utf-8")
+
+    scaled_tree = TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: "2.5"})
+    scaled = scaled_tree.agent(tmp_path / "scaled", task_directory=task)
+    assert scaled["override_timeout_sec"] == 3000.0
+    assert cast(Mapping[str, object], scaled["kwargs"])["timeout_s"] == 3000.0
+    scaled_lifetime = environment_config("e2b", task, scaled)["kwargs"]["sandbox_timeout_secs"]
+    task_lifetime = environment_config("e2b", task, {})["kwargs"]["sandbox_timeout_secs"]
+    assert isinstance(scaled_lifetime, int) and isinstance(task_lifetime, int)
+    assert scaled_lifetime == task_lifetime + 1800
+
+    unbounded = scaled_tree.agent(tmp_path / "scaled-unbounded", task_directory=unbounded_task)
+    assert "override_timeout_sec" not in unbounded
+    assert cast(Mapping[str, object], unbounded["kwargs"])["timeout_s"] == TREE_AGENT_TIMEOUT_S
+
+    shorter = TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: "0.5"})
+    assert shorter.agent(tmp_path / "shorter", task_directory=task)["override_timeout_sec"] == 600.0
+
+    capped_tree = TreeHarness(
+        "opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: "2.5", AGENT_TIMEOUT_ENV: "2000"}
+    )
+    assert capped_tree.agent(tmp_path / "capped", task_directory=task)["override_timeout_sec"] == 2000.0
+    assert (
+        capped_tree.agent(tmp_path / "capped-unbounded", task_directory=unbounded_task)["override_timeout_sec"]
+        == 2000.0
+    )
+    loose_cap = TreeHarness(
+        "opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: "2.5", AGENT_TIMEOUT_ENV: "7200"}
+    )
+    assert loose_cap.agent(tmp_path / "loose", task_directory=task)["override_timeout_sec"] == 3000.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("raw", ["", " ", "0", "-2", "abc", "nan", "inf"])
+def test_tree_harness_refuses_invalid_agent_timeout_multiplier(raw: str) -> None:
+    """``agent_timeout_multiplier`` and ``TreeHarness`` reject a ``REEF_AGENT_TIMEOUT_MULTIPLIER`` that is not a
+    positive finite number."""
+    with pytest.raises(ValueError, match=AGENT_TIMEOUT_MULTIPLIER_ENV):
+        agent_timeout_multiplier({AGENT_TIMEOUT_MULTIPLIER_ENV: raw})
+    with pytest.raises(ValueError, match=AGENT_TIMEOUT_MULTIPLIER_ENV):
+        TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_MULTIPLIER_ENV: raw})
 
 
 class RecordingAgentLab(TaskLab):

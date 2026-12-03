@@ -42,7 +42,7 @@ def reported_task(metadata: object) -> dict[str, Any] | None:
 
 @dataclass(frozen=True)
 class SampleAssemblySettings(PluginSettings):
-    """The sample-assembly keys of a record-to-sample stage's config. A stage's settings extend this class.
+    """The sample-assembly keys of a samples class's config. A stage's settings extend this class.
 
     Values: ``realign_threshold`` and ``scaffold_tolerance`` are non-negative; the constructor refuses other values.
     Purpose: a stage that builds policy samples parses it and gives it to ``SampleAssembly``.

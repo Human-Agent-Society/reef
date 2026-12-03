@@ -12,7 +12,7 @@
 # is the same as a critic-free run: one actor GPU and one serving GPU.
 #
 # Reduced-model smoke: 2 GPUs, Qwen2.5-1.5B-Instruct. Scale seq-length,
-# model, and GPU counts up for a real run; the objective settings below are the
+# model, and GPU counts up for a real run; the algorithm settings below are the
 # paper's reasoning-domain values and do not change with model size. Changing
 # the model family means updating the model-specific flags in training.options
 # (--padded-vocab-size, --add-qkv-bias, --normalization, ...) to match: Reef
@@ -42,7 +42,7 @@ recipe:
   jobs:
     # The fewest samples of one job: one optimizer step of Slime's global batch.
     job-samples: ${training.config.global_batch_size}
-  objective:
+  algorithm:
     length-adaptive-lambda: true
     lambda-alpha: "1.5"
 training:
@@ -58,7 +58,7 @@ training:
     # filesystem before the stack boots (the critic doubles the training state).
     checkpoint_dir: work/checkpoints
     global_batch_size: 1               # smoke only; the paper trains 128 rollouts per optimizer step
-  # SAO objective as slime flags: --use-critic creates the value-model group;
+  # SAO algorithm as slime flags: --use-critic creates the value-model group;
   # the algorithm spec sets --custom-advantage-function-path (skip-observation
   # GAE) and --custom-pg-loss-function-path (hard-masked DIS calibration)
   # automatically. --eps-clip / --eps-clip-high are the mask's bounds.

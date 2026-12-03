@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Any
@@ -23,18 +23,19 @@ from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 from reef.core.training_request import TrainingRequest
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
-from reef.samples.context import PipelineContext
+from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service import ProducedSamples, Selection
 from reef.samples.staleness import ServedArtifacts
+from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.record_items import used_record, used_records
+from reef.storage.scenario.record_items import used_record, used_records, used_records_named
 from reef.storage.scenario.records import RecordStore
-from reef.storage.scenario.samples import TrainerSamples, memory_samples
+from reef.storage.scenario.samples import SampleStore, TrainerSamples, memory_samples
 from reef.train.component import JobCheckPendingError, ScenarioRoot
 from reef.train.jobs import JobLoop, JobLoopState
 from reef.train.pipeline import TrainingPipeline
@@ -134,6 +135,33 @@ class ComponentTrainer:
 logger = logging.getLogger(__name__)
 
 
+class TrainerRecords(RecordReader):
+    """The records that a trainer gives its pipeline from its stores, read again by ID.
+
+    Values: as ``RecordReader``. ``records`` is the record store of the scenario ``samples.scenario``. ``samples`` is
+    the scenario's sample store, whose data store holds the record items of other scenarios that the scenario uses.
+    Purpose: ``Trainer.build`` makes it for a trainer that has a sample store and gives it to the pipeline
+    (``PipelineContext.records``). ``Trainer.push_retained`` marks each record that it gives (``giving``), and
+    ``read_many`` gives records as the trainer read them.
+    """
+
+    def __init__(self, records: RecordStore, samples: SampleStore) -> None:
+        super().__init__()
+        self.records = records
+        self.samples = samples
+
+    def read_many(self, record_ids: Sequence[str]) -> dict[str, AgentRecord]:
+        """Each record of ``record_ids`` that the scenario holds now, by ID: a record of the scenario
+        (``RecordStore.read_many``), else a record item of another scenario that the scenario uses
+        (``used_records_named``)."""
+        scenario = self.samples.scenario
+        found = self.records.read_many(scenario, record_ids)
+        others = [record_id for record_id in record_ids if record_id not in found]
+        if not others:
+            return found
+        return {**found, **used_records_named(self.samples.data, self.samples.owner, scenario, others)}
+
+
 class Trainer:
     """Turn a scenario's records into job data, and each training job's progress into commits.
 
@@ -153,7 +181,7 @@ class Trainer:
         job_loop: JobLoop | None = None,
         root: ScenarioRoot | None = None,
         algorithm_state: Mapping[str, Any] | None = None,
-        report_type: type[ReportBase] | None = None,
+        report_type: type[Report] | None = None,
         experiment_logger: ExperimentLogger | None = None,
         training_mode: str = "auto",
         task_storage: TaskStorage | None = None,
@@ -164,7 +192,7 @@ class Trainer:
 
         A trainer trains through ``job_loop`` (weight jobs, or harness steps as jobs of the harness training
         component), or without one, when it only consumes records.
-        The trainer's ``job_samples`` is the sample-to-job stage's
+        The trainer's ``job_samples`` is the jobs class's
         ``job_samples``: the stage config's value, or the stage's own default,
         and the stage checks its own size rules. A trainer that trains with no
         ``job_samples`` is a ``PluginConfigError``.
@@ -194,6 +222,9 @@ class Trainer:
                 samples=samples,
                 # None gives every kind empty parameters: the training component's own defaults.
                 job_parameters={kind: {} for kind in SAMPLE_KINDS} if job_parameters is None else job_parameters,
+                # A stage can read again a record that the trainer gives from these stores (push_retained), instead of
+                # keeping every body of a long replay.
+                records=None if samples is None else TrainerRecords(records, samples.store),
             )
         )
         if pipeline.training_mode != training_mode:
@@ -359,7 +390,7 @@ class Trainer:
         """
         return self._pipeline.accepts_imported_tasks
 
-    def admit_reports_of(self, report_type: type[ReportBase] | None) -> None:
+    def admit_reports_of(self, report_type: type[Report] | None) -> None:
         """Name the contract the scenario's ingress admits, when several trainers share one scenario."""
         with self._lock:
             self._pipeline.admit_reports_of(report_type)
@@ -436,6 +467,15 @@ class Trainer:
     def pending_job_data(self) -> JobData | None:
         with self._lock:
             return None if self.pending_commit is None else self.pending_commit.data
+
+    @property
+    def pending_job_directory(self) -> JobDataRef | None:
+        """The job data directory that the pipeline wrote for the reserved data, or None when that data holds its
+        own samples. The job loop submits the job with it and writes no directory again."""
+        data = self.pending_job_data
+        if data is None or data.written_samples is None:
+            return None
+        return self._pipeline.pending_directory
 
     def job_data_ready(self) -> bool:
         """Whether reserved or buildable job data is waiting; a pending job commit holds no job data."""
@@ -519,8 +559,15 @@ class Trainer:
                 )
                 self.skipped_record_ids.add(item.agent_record_id)
                 return
-        if item.request_type in self.pipeline.required_request_types:
+        if item.request_type not in self.pipeline.required_request_types:
+            return
+        reader = self._pipeline.context.records
+        if reader is None:
             self._pipeline.push(item)
+        else:
+            # The record comes from the trainer's stores, so a stage can read it again (``RecordReader.gives``).
+            with reader.giving(item):
+                self._pipeline.push(item)
 
     def produce_samples(
         self, selection: Selection | None = None, served: ServedArtifacts | None = None
@@ -718,6 +765,7 @@ class Trainer:
                             start=start,
                             train_from=None if start is None or data.request is None else data.request.train_from,
                             train_from_artifact_id=train_from_artifact_id,
+                            directory=self.pending_job_directory,
                         )
                         .result
                     )

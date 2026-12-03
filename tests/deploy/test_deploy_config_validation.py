@@ -155,7 +155,7 @@ def test_required_environment_values_resolve_and_optional_values_can_be_empty(tm
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("example", ["tutorials/evolve-your-harness", "recipes/beta/reefine/examples"])
+@pytest.mark.parametrize("example", ["recipes/beta/reefine/examples"])
 def test_example_missing_environment_fails_before_launch_without_traceback(example, monkeypatch, capsys) -> None:
     for name in ("REEF_UPSTREAM_URL", "REEF_UPSTREAM_MODEL", "REEF_UPSTREAM_API_KEY"):
         monkeypatch.delenv(name, raising=False)

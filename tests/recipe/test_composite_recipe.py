@@ -164,7 +164,7 @@ def _trained_composite(tmp_path: Path, *, config_first: bool = False) -> tuple[C
     report. ``config_first`` lists the config component first."""
     harness = HarnessEvolutionRecipe(
         evolution=EvolutionSettings(),
-        evaluation=EvaluationSettings(policy="none"),
+        evaluation_settings=EvaluationSettings(policy="none"),
         seed=HarnessTree({"rules.md": "seed"}),
         pipeline_stages=job_sized_stages(PipelineSpec(ThresholdSamples, ThresholdJobData)),
     )
@@ -255,9 +255,9 @@ def test_each_component_trainer_takes_only_its_own_record2sample_keys(tmp_path: 
         algorithm_states={},
         root=_root_of(recipe, tmp_path / "root"),
     )
-    assert trainers[1].trainer.pipeline.record2sample.trajectory_idle_seconds == 7
+    assert trainers[1].trainer.pipeline.samples.trajectory_idle_seconds == 7
     # The other component's stage is its recipe's own.
-    assert not isinstance(trainers[0].trainer.pipeline.record2sample, type(trainers[1].trainer.pipeline.record2sample))
+    assert not isinstance(trainers[0].trainer.pipeline.samples, type(trainers[1].trainer.pipeline.samples))
 
 
 @pytest.mark.unit
@@ -271,7 +271,9 @@ def test_composite_recipe_rejects_incoherent_components(tmp_path: Path) -> None:
     with pytest.raises(RecipeConfigError, match="reserves"):
         CompositeRecipe(components={"step": _TreeRecipe(), "config": _ConfigRecipe()})
     # A process has one harness training component, so the mapping holds at most one harness recipe.
-    harness = HarnessEvolutionRecipe(evolution=EvolutionSettings(), evaluation=EvaluationSettings(policy="none"))
+    harness = HarnessEvolutionRecipe(
+        evolution=EvolutionSettings(), evaluation_settings=EvaluationSettings(policy="none")
+    )
     with pytest.raises(RecipeConfigError, match=r"\['first', 'second'\] each evolve a harness"):
         CompositeRecipe(components={"first": harness, "second": harness})
     two_trees = CompositeRecipe(components={"a": _TreeRecipe(), "b": _TreeRecipe()})
@@ -308,7 +310,7 @@ def test_each_component_of_an_item_root_is_checked_by_its_own_backend(tmp_path: 
         components={
             "weights": SAORecipe(),
             "harness": HarnessEvolutionRecipe(
-                evolution=EvolutionSettings(), evaluation=EvaluationSettings(policy="none")
+                evolution=EvolutionSettings(), evaluation_settings=EvaluationSettings(policy="none")
             ),
         }
     )
@@ -806,7 +808,7 @@ def test_the_evaluation_route_names_the_scenario_in_its_path(tmp_path: Path) -> 
 
 
 class _ClosingJobData(ThresholdJobData):
-    """A sample-to-job stage whose close waits for the rollout call in flight, as a worker pool's close waits for its
+    """A jobs class whose close waits for the rollout call in flight, as a worker pool's close waits for its
     batch: the trainer closes its pipeline when the scenario is deleted."""
 
     def __init__(self, context: PipelineContext, closing: threading.Event, rollout_done: threading.Event) -> None:
@@ -835,9 +837,7 @@ class _RolloutTreeRecipe(_TreeRecipe):
             def from_config(cls, config, *, context, record2sample, environ):
                 return cls(context, closing, rollout_done)
 
-        return PipelineSettings(
-            record2sample=PluginReference(ThresholdSamples, {}), sample2job=PluginReference(JobData, {})
-        )
+        return PipelineSettings(samples=PluginReference(ThresholdSamples, {}), sample2job=PluginReference(JobData, {}))
 
 
 @pytest.mark.unit
@@ -1124,7 +1124,7 @@ def test_status_and_contract_speak_of_the_trainer_that_steps(tmp_path: Path) -> 
         }
         contract = dispatcher.scenario_contract("agent")
         assert contract["training_mode"] == "manual"
-        assert contract["sample2job"] == type(harness.pipeline.sample2job).__name__
+        assert contract["jobs"] == type(harness.pipeline.sample2job).__name__
 
 
 @pytest.mark.unit

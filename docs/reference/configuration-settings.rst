@@ -315,6 +315,9 @@ Request providers and engines that serve trained weights.
    ``inference.remote.slot-urls`` : list : []
        Base URLs of further components, each different from inference.remote.url and from each other. Each one serves one more full-weight checkpoint; adapter artifacts refuse it.
 
+   ``inference.remote.shared-filesystem`` : boolean : false
+       Whether the components see the control plane's files at the same paths. A full-weight load then sends the path instead of uploading the files; each component must run with --shared-filesystem. reef serve sets it for the component that it starts on its own host.
+
 Training
 --------
 
@@ -446,14 +449,14 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.implementation`` : string : recipe
        Recipe of the deployment: recipe (records only), a package.module:ClassName, or the name of a YAML preset under REEF_RECIPE_CONFIG_DIR.
 
-   ``recipe.objective`` : object : {}
-       Options of the recipe's objective, by name. On Slime, each option is the flag <loss family>-<name> of the objective's loss family, and Reef also sets loss-type to the family's. Other backends take no objective options.
+   ``recipe.algorithm`` : object : {}
+       Options of the recipe's algorithm, by name. On Slime, each option is the flag <algorithm>-<name>, and Reef also sets loss-type to the algorithm's. Other backends take no algorithm options. The older key recipe.objective still loads.
 
    ``activation`` : object : unset
        Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated or a package.module:ClassName) and config (review_kinds for always, min_mean_score for evaluated). Omitted is always.
 
    ``pipeline`` : object : unset
-       Pipeline stages as a JSON/YAML object: record2sample and sample2job, each with an optional module, a package.module:ClassName. Without module, the stage is the recipe's own class. A file sets each stage's config in recipe.samples and recipe.jobs.
+       The recipe's samples class and jobs class as a JSON/YAML object: samples and jobs (older keys record2sample and sample2job), each with an optional module, a package.module:ClassName. Without module, the class is the recipe's own. A file sets their config in recipe.samples and recipe.jobs.
 
 **recipe.config.** Every recipe has ``training-mode``.
 
@@ -506,118 +509,121 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.runtime.parameterization`` : string : lora
        lora: each snapshot is a LoRA's manifest; full: Spindle's full-parameter snapshots.
 
-**pipeline.sample2job.config.** Every built-in sample-to-job stage that trains on records.
+**recipe.jobs.** Every built-in jobs class that trains on records.
 
 .. container:: config
 
-   ``pipeline.sample2job.config.buffer-size`` : integer : unset
+   ``recipe.jobs.buffer-size`` : integer : unset
        The most samples that one automatic job takes, beside the rest of a group; a positive integer, at least job-samples. Omitted takes job-samples; on the generated-task stage it takes 4 when that is more.
 
-   ``pipeline.sample2job.config.job-samples`` : integer : unset
+   ``recipe.jobs.job-samples`` : integer : unset
        The fewest samples one job trains, a positive integer. Required for weight training; the generated-task stage and a harness evolution stage default it to 1.
 
-**pipeline.sample2job.config.** The stages ``TraceJobData`` and ``TrainTaskJobData`` of harness evolution.
+**recipe.jobs.** The jobs classes ``TraceJobData`` and ``TrainTaskJobData`` of harness evolution.
 
 .. container:: config
 
-   ``pipeline.sample2job.config.evaluation-split`` : boolean : false
+   ``recipe.jobs.evaluation-split`` : boolean : false
        Whether each job names the task paths of the scenario's eval split, which a harness step evaluates on. A harness recipe sets it from evolution.evaluation.imported_tasks.
 
-**pipeline.record2sample.config.** The stage ``TrajectorySamples``.
+**recipe.samples.** The samples class ``TrajectorySamples``.
 
 .. container:: config
 
-   ``pipeline.record2sample.config.trajectory-idle-seconds`` : number : 300
+   ``recipe.samples.trajectory-idle-seconds`` : number : 300
        The seconds without a continuing call after which a trajectory ends and trains.
 
-**pipeline.record2sample.config.** The stage ``DistillSamples``.
+**recipe.samples.** The samples class ``DistillSamples``.
 
 .. container:: config
 
-   ``pipeline.record2sample.config.accept-multi-turn-policy-samples`` : boolean : false
+   ``recipe.samples.accept-multi-turn-policy-samples`` : boolean : false
        Train a report's trajectory of several model calls as one multi-turn sample; otherwise the report trains only the last call of its trajectory.
 
-   ``pipeline.record2sample.config.realign-threshold`` : integer : 1024
+   ``recipe.samples.realign-threshold`` : integer : 1024
        Tokens a multi-turn sample may realign where a later prompt rewrote an earlier response.
 
-   ``pipeline.record2sample.config.scaffold-tolerance`` : integer : 0
+   ``recipe.samples.scaffold-tolerance`` : integer : 0
        Tokens at the end of a prompt that the next prompt's history may drop, such as a thinking template's scaffold; the sample keeps them, and the response after them trains.
 
-   ``pipeline.record2sample.config.max-teacher-tokens`` : integer : 0
+   ``recipe.samples.max-teacher-tokens`` : integer : 0
        The longest teacher sequence the trainer scores; a longer sample does not train. 0 is no limit.
 
-**pipeline.record2sample.config.** The stage ``SFTSamples``.
+**recipe.samples.** The samples class ``SFTSamples``.
 
 .. container:: config
 
-   ``pipeline.record2sample.config.target`` : string : demonstration
+   ``recipe.samples.target`` : string : demonstration
        The response to train: demonstration (the report's teacher_context) or response (the recorded response).
 
-   ``pipeline.record2sample.config.max-tokens`` : integer : 0
+   ``recipe.samples.max-tokens`` : integer : 0
        The maximum tokens in a sample; a longer sample does not train. 0 disables the limit.
 
-**pipeline.record2sample.config.** The stage ``GeneratedTaskSamples``.
+**recipe.samples.** The samples class ``GeneratedTaskSamples``.
 
 .. container:: config
 
-   ``pipeline.record2sample.config.rounds`` : integer : 0
+   ``recipe.samples.rounds`` : integer : 0
        The rounds of task generation; 0 generates nothing. A round counts when its generation finishes or runs out of attempts.
 
-   ``pipeline.record2sample.config.jobs-per-round`` : integer : 1
+   ``recipe.samples.jobs-per-round`` : integer : 1
        The finished task jobs after which the next round starts; 0 starts it when the last round ends.
 
-   ``pipeline.record2sample.config.source-records-per-round`` : integer : 0
+   ``recipe.samples.source-records-per-round`` : integer : 0
        The source sessions that each round takes, at most; 0 generates from the description only.
 
-   ``pipeline.record2sample.config.min-source-records-per-round`` : integer : 0
+   ``recipe.samples.min-source-records-per-round`` : integer : 0
        A round starts only when at least this many source sessions wait; 0 starts it with the sessions that wait, or with none. At most source-records-per-round.
 
-   ``pipeline.record2sample.config.source-tag`` : string : empty
+   ``recipe.samples.collect-interval-seconds`` : number : 0
+       Above 0, a round also starts this many seconds after the last round ended, with the source sessions that wait, also fewer than min-source-records-per-round or none. So the tasks that the generator made since then train without new source sessions. 0 turns this off.
+
+   ``recipe.samples.source-tag`` : string : empty
        The name=value tag that marks a source session: each of its model calls carries the header x-reef-tag-<name>: <value>. Required when source-records-per-round is above 0.
 
-   ``pipeline.record2sample.config.refill-tasks`` : integer : unset
+   ``recipe.samples.refill-tasks`` : integer : unset
        Without a training pool, the next round starts only while fewer saved tasks than this wait to train; default 1. Startup refuses it when pool-capacity is above 0.
 
-   ``pipeline.record2sample.config.generator`` : object : unset
+   ``recipe.samples.generator`` : object : unset
        The TaskGenerator class (module) and its config. Required with rounds.
 
-   ``pipeline.record2sample.config.description`` : string : empty
+   ``recipe.samples.description`` : string : empty
        What the tasks are about; every generation request carries it. Required when rounds is above 0.
 
-   ``pipeline.record2sample.config.generator-url`` : string : empty
+   ``recipe.samples.generator-url`` : string : empty
        The URL of the generator process, ${endpoints.generator}. Required when rounds is above 0.
 
-   ``pipeline.record2sample.config.eval-fraction`` : number : 0
+   ``recipe.samples.eval-fraction`` : number : 0
        The fraction of new source groups that go to the eval split, from 0 to 1.
 
-   ``pipeline.record2sample.config.split-seed`` : integer : 0
+   ``recipe.samples.split-seed`` : integer : 0
        The fixed seed of the task store's train/eval split.
 
-   ``pipeline.record2sample.config.generation-attempts`` : integer : 3
+   ``recipe.samples.generation-attempts`` : integer : 3
        The attempts of a generation whose generator or checks fail to run.
 
-   ``pipeline.record2sample.config.generation-deadline-seconds`` : number : 1800
+   ``recipe.samples.generation-deadline-seconds`` : number : 1800
        The seconds that all attempts of one generation may take.
 
-   ``pipeline.record2sample.config.validation-concurrency`` : integer : 1
+   ``recipe.samples.validation-concurrency`` : integer : 1
        The candidates that one generation checks at once.
 
-   ``pipeline.record2sample.config.pool-capacity`` : integer : 0
+   ``recipe.samples.pool-capacity`` : integer : 0
        Above 0, tasks train again, and rounds start only while fewer tasks than this are active.
 
-   ``pipeline.record2sample.config.review-interval`` : integer : unset
+   ``recipe.samples.review-interval`` : integer : unset
        The task jobs between two pool reviews; 0 reviews nothing; default 0. Every review key needs pool-capacity above 0.
 
-   ``pipeline.record2sample.config.review-window`` : integer : unset
+   ``recipe.samples.review-window`` : integer : unset
        The most recent rewards of a task that a review reads, at least 2; default 2.
 
-   ``pipeline.record2sample.config.review-band-low`` : number : unset
+   ``recipe.samples.review-band-low`` : number : unset
        A review retires a task whose pass rate is below this; from 0 to review-band-high; default 0.
 
-   ``pipeline.record2sample.config.review-band-high`` : number : unset
+   ``recipe.samples.review-band-high`` : number : unset
        A review retires a task whose pass rate is above this; from review-band-low to 1; default 1.
 
-   ``pipeline.record2sample.config.review-min-reward-std`` : number : unset
+   ``recipe.samples.review-min-reward-std`` : number : unset
        A review retires a task whose rewards have a smaller population standard deviation; 0 turns this off; default 0.
 
 Harness evolution
@@ -630,7 +636,7 @@ The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvoluti
 .. container:: config
 
    ``recipe.config.evolution.method`` : plugin : unset
-       The Method that evolves the tree. Required: the training service refuses to start without it.
+       The HarnessAlgorithm that evolves the tree, a package.module:ClassName with its config. Required: the training service refuses to start without it.
 
    ``recipe.config.evolution.adapter`` : string : pi
        The harness adapter the tree renders for: pi, opencode, claude, codex, dsh, hermes, native, python, or an adapter of the reef.harness_adapters entry point.

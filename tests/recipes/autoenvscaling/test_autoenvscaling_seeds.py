@@ -75,8 +75,8 @@ from reef.core.tasks.split import TaskSplit, extend_split_by_source
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.service_config import service_config_from_mapping
 from reef.execution.sandbox.process import ProcessOutcome
+from reef.recipe.generated_tasks.generation import split_source_ids
 from reef.recipe.generated_tasks.generator import HeldOutTask, RejectedTask, RolledOutTask
-from reef.recipe.generated_tasks.stages import split_source_ids
 from reef.samples.generator import OracleResult, WrittenTask
 
 # The session rules and prompts, rendered before seed tasks existed: a seeded run must not change them.
@@ -751,7 +751,7 @@ def test_the_seed_task_examples_build_claude_code_on_the_seeds_with_a_refusing_c
     resolved, _ = resolve_deployment_config(yaml.safe_load(example.read_text()), None, example)
     settings = service_config_from_mapping(resolved)
     assert settings.recipe == "reef.recipe.generated_tasks:GeneratedTaskRecipe"
-    section = settings.pipeline_settings["record2sample"]["config"]["generator"]
+    section = settings.pipeline_settings["samples"]["config"]["generator"]
     # reef serve publishes the generator's endpoint when it starts the services.
     config = {**section["config"], "generator_url": "http://127.0.0.1:8910"}
     generator = AutoEnvScalingGenerator.from_config(

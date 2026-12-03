@@ -2,16 +2,16 @@
 
 ::
 
-    record ─► record2sample ─► sample ─► sample2job ─► job data ─► trainer
+    record ─► samples ─► sample ─► sample2job ─► job data ─► trainer
 
 ``TrainingPipeline`` holds a recipe's two stages and is the only object
 that the trainer gives records to and takes job data from. A recipe writes the
 stages; it does not subclass the pipeline:
 
-* the record-to-sample stage (:class:`~reef.samples.Record2Sample`)
-  decides which records train, in which record sets and units, and turns each
-  record set into samples;
-* the sample-to-job stage (:class:`~reef.train.sample2job.Sample2Job`) bounds
+* the samples class (:class:`~reef.samples.Samples`)
+  turns each record set into samples, and names the stage (:class:`~reef.samples.SampleStage`)
+  that decides which records train, in which record sets and units;
+* the jobs class (:class:`~reef.train.sample2job.Jobs`) bounds
   the size of a job and shapes its samples into the job's data.
 
 The pipeline owns what is the same for every recipe: it routes records, saves the samples of each
@@ -27,16 +27,16 @@ for another count. Automatic job data holds at least that many samples. It
 takes whole groups, so it can hold more.
 
 A client can also upload an ATIF trajectory. It is not a record, so the
-record-to-sample stage never reads it as a record; the stage renders it into
-its training sample (``Record2Sample.uploaded_sample``), which counts as one
+samples class never reads it as a record; the samples class renders it into
+its training sample (``Samples.uploaded_sample``), which counts as one
 sample. It waits in the store with the other samples, in store order.
 
-A record-to-sample stage can also make samples from no record set, such as the
-generated-task recipe's tasks (``Record2Sample.made_samples``). The pipeline
-stores them like the samples of a unit, and they train like any other sample. The stage reads each job's end (``Record2Sample.job_ended``).
+A samples class can also make samples from no record set, such as the
+generated-task recipe's tasks (``SampleStage.made_samples``). The pipeline
+stores them like the samples of a unit, and they train like any other sample. The stage reads each job's end (``SampleStage.job_ended``).
 
 The samples service decides which stored samples are stale (``mark_stale``, with the
-stage's ``Record2Sample.is_stale``) and marks them in the store. The automatic
+stage's ``Samples.is_stale``) and marks them in the store. The automatic
 jobs leave a marked sample out; the pipeline runs no staleness check of its own.
 """
 
@@ -47,28 +47,60 @@ import json
 import logging
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence, Set
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from itertools import batched
 from typing import Any
 
-from reef.core.job_data import SAMPLE_KINDS, JobOutcome, SampleKind
+from reef.core.job_data import SAMPLE_KINDS, JobOutcome, SampleKind, WrittenSamples
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 from reef.core.training_request import TrainingRequest
 from reef.observability import ExperimentLogger
-from reef.samples import NoSamples, Record2Sample, RecordSetUnit
+from reef.samples import NoSamples, ReadyUnit, Samples
 from reef.samples.context import PipelineContext
 from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts
+from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.store import MAX_QUERY_LIMIT
 from reef.storage.scenario.samples import StoredSample, consumed_sample_id, memory_samples
-from reef.train.sample2job import NoJobData, Sample2Job
+from reef.train.sample2job import Jobs, NoJobData
 from reef.train.types import JobData, Sample, TrajectorySample
 
-#: The keys of the deployment's ``pipeline`` section, one for each stage.
-PIPELINE_STAGES = ("record2sample", "sample2job")
+#: The samples of a training request that the pipeline reads at a time, both to check the request and to write its
+#: job data. It holds the content of one batch, so this bounds the memory of both. It is much smaller than
+#: ``MAX_QUERY_LIMIT``, which bounds a query and not the bytes that a read holds: one trajectory of an agent
+#: session can be megabytes, so a batch of ``MAX_QUERY_LIMIT`` of them is gigabytes.
+REQUEST_BATCH_SAMPLES = 128
+
+
+@dataclass(frozen=True)
+class WrittenRequestJobData:
+    """The job data directory that the pipeline last wrote for a training request.
+
+    Values: ``request_id`` is that request. ``identity`` is ``SampleStore.identity_digest`` of the samples that it
+    names, as they were when the directory was written. ``directory`` is the reference of the directory.
+    ``reserved_sample_ids`` are the samples that its commit consumes, in job order, and ``samples`` describes its
+    rows.
+
+    Purpose: ``TrainingPipeline.write_request_job_data`` makes it and reads it. A later call for the same request
+    whose samples give the same ``identity`` returns these values again, and reads no sample content. It holds no
+    sample, so it does not reserve the job's data and the scenario's other operations run.
+    """
+
+    request_id: str
+    identity: str
+    directory: JobDataRef
+    reserved_sample_ids: tuple[str, ...]
+    samples: WrittenSamples
+
+
+#: The keys of the deployment's ``pipeline`` section, one for each stage: the recipe's samples class and its jobs
+#: class.
+PIPELINE_STAGES = ("samples", "jobs")
+#: The older key of each stage, which a deployment file may still write.
+OLDER_PIPELINE_STAGES: Mapping[str, str] = {"record2sample": "samples", "sample2job": "jobs"}
 
 logger = logging.getLogger(__name__)
 
@@ -80,17 +112,17 @@ MAX_READ_RECORDS = 100_000
 class PipelineSpec:
     """A recipe's default stage classes. A deployment's ``pipeline`` section can name others."""
 
-    record2sample: type[Record2Sample] = NoSamples
-    sample2job: type[Sample2Job] = NoJobData
+    samples: type[Samples] = NoSamples
+    sample2job: type[Jobs] = NoJobData
 
 
 @dataclass(frozen=True)
 class PipelineSettings:
     """The two stages of a recipe's pipeline: each stage's class and its config.
 
-    Values: ``record2sample`` names a ``Record2Sample`` class and ``sample2job`` a ``Sample2Job`` class, each
+    Values: ``samples`` names a ``Samples`` class and ``sample2job`` a ``Jobs`` class, each
     with the config that the class parses. ``environ`` is the environment that the stages read. The constructor
-    refuses a reference to another class, and a record-to-sample config that sets the removed
+    refuses a reference to another class, and a samples config that sets the removed
     ``max_staleness``, with ``PluginConfigError``.
 
     It comes from the deployment's ``pipeline`` section over the recipe's
@@ -101,64 +133,82 @@ class PipelineSettings:
     order.
     """
 
-    record2sample: PluginReference
+    samples: PluginReference
     sample2job: PluginReference
     environ: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        Record2Sample.referenced_class(self.record2sample)
-        Sample2Job.referenced_class(self.sample2job)
-        if {"max_staleness", "max-staleness"} & set(self.record2sample.config):
+        Samples.referenced_class(self.samples)
+        Jobs.referenced_class(self.sample2job)
+        if {"max_staleness", "max-staleness"} & set(self.samples.config):
             raise PluginConfigError(
                 "recipe.samples.max_staleness was removed: the samples service asks the "
-                "record-to-sample stage which samples are stale. Remove the key from the deployment file, or from a "
-                "scenario's record2sample_config with POST /reef/scenarios/{scenario}/update. On-policy stages train "
+                "samples class which samples are stale. Remove the key from the deployment file, or from a "
+                "scenario's samples_config with POST /reef/scenarios/{scenario}/update. On-policy stages train "
                 "only data of the served artifact; an SAO stage takes its lag bound as max_artifact_lag."
             )
 
     @classmethod
     def from_setting(cls, value: object, *, spec: PipelineSpec, environ: Mapping[str, str]) -> PipelineSettings:
         """Read the ``pipeline`` section over ``spec``; ``None`` is the recipe's stages with no config."""
-        if value is not None and not isinstance(value, Mapping):
-            raise PluginConfigError(f"pipeline must be a mapping with {', '.join(PIPELINE_STAGES)}")
-        section: Mapping[str, Any] = {} if value is None else value
-        unknown = sorted(str(key) for key in section if key not in PIPELINE_STAGES)
-        if unknown:
-            raise PluginConfigError(
-                f"pipeline has unknown key(s) {', '.join(unknown)}; expected {', '.join(PIPELINE_STAGES)}"
-            )
-        record2sample, sample2job = (section.get(stage) for stage in PIPELINE_STAGES)
+        section = pipeline_section(value)
+        samples, jobs = section.get("samples"), section.get("jobs")
         return cls(
-            record2sample=stage_reference(spec.record2sample, record2sample, "record2sample")
-            or Record2Sample.reference(record2sample, setting="pipeline.record2sample"),
-            sample2job=stage_reference(spec.sample2job, sample2job, "sample2job")
-            or Sample2Job.reference(sample2job, setting="pipeline.sample2job"),
+            samples=stage_reference(spec.samples, samples, "samples")
+            or Samples.reference(samples, setting="pipeline.samples"),
+            sample2job=stage_reference(spec.sample2job, jobs, "jobs") or Jobs.reference(jobs, setting="pipeline.jobs"),
             environ=dict(environ),
         )
 
     def with_record2sample_config(self, config: Mapping[str, Any]) -> PipelineSettings:
-        """The same stages, with each key of ``config`` in place of that key of the record-to-sample stage's config."""
-        return replace(self, record2sample=replace(self.record2sample, config={**self.record2sample.config, **config}))
+        """The same stages, with each key of ``config`` in place of that key of the samples class's config."""
+        return replace(self, samples=replace(self.samples, config={**self.samples.config, **config}))
 
     def build(self, context: PipelineContext) -> TrainingPipeline:
-        """Build the pipeline of one scenario: each stage from its config, the job stage with the sample stage."""
-        record2sample = Record2Sample.referenced_class(self.record2sample).from_config(
-            self.record2sample.config, context=context, environ=self.environ
+        """Build the pipeline of one scenario: each class from its config, the jobs class with the samples class."""
+        samples = Samples.referenced_class(self.samples).from_config(
+            self.samples.config, context=context, environ=self.environ
         )
-        sample2job = Sample2Job.referenced_class(self.sample2job).from_config(
-            self.sample2job.config, context=context, record2sample=record2sample, environ=self.environ
+        sample2job = Jobs.referenced_class(self.sample2job).from_config(
+            self.sample2job.config, context=context, record2sample=samples, environ=self.environ
         )
         return TrainingPipeline(
             context,
-            record2sample=record2sample,
+            samples=samples,
             sample2job=sample2job,
-            staleness_rule=staleness_rule(self.record2sample),
+            staleness_rule=staleness_rule(self.samples),
         )
 
 
+def pipeline_section(value: object) -> dict[str, Any]:
+    """The ``pipeline`` section ``value`` with the older key of each stage in its new spelling: ``record2sample`` is
+    ``samples`` and ``sample2job`` is ``jobs``. ``None`` is an empty section.
+
+    ``PluginConfigError``: the section is not a mapping, it has a key that names no stage, or it sets one stage under
+    both spellings.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise PluginConfigError(f"pipeline must be a mapping with {', '.join(PIPELINE_STAGES)}")
+    unknown = sorted(str(key) for key in value if key not in PIPELINE_STAGES and key not in OLDER_PIPELINE_STAGES)
+    if unknown:
+        raise PluginConfigError(
+            f"pipeline has unknown key(s) {', '.join(unknown)}; expected {', '.join(PIPELINE_STAGES)}"
+        )
+    section: dict[str, Any] = {}
+    for key, stage_value in value.items():
+        stage = OLDER_PIPELINE_STAGES.get(key, key)
+        if stage in section:
+            older = next(name for name, new in OLDER_PIPELINE_STAGES.items() if new == stage)
+            raise PluginConfigError(f"pipeline sets the {stage} stage under {stage} and under {older}; keep {stage}")
+        section[stage] = stage_value
+    return section
+
+
 def staleness_rule(stage: PluginReference) -> str:
-    """The name of the staleness rule of a record-to-sample stage: a digest of its class and its config as
-    canonical JSON. Two stages with one name judge the same samples alike (``Record2Sample.is_stale``)."""
+    """The name of the staleness rule of a samples class: a digest of its class and its config as
+    canonical JSON. Two stages with one name judge the same samples alike (``Samples.is_stale``)."""
     stage_class = stage.plugin_class
     text = json.dumps(
         {"class": f"{stage_class.__module__}:{stage_class.__qualname__}", "config": stage.config},
@@ -219,17 +269,19 @@ class TrainingPipeline:
         self,
         context: PipelineContext,
         *,
-        record2sample: Record2Sample | None = None,
-        sample2job: Sample2Job | None = None,
+        samples: Samples | None = None,
+        sample2job: Jobs | None = None,
         staleness_rule: str | None = None,
     ) -> None:
         self.context = context
         self.scenario = context.scenario
-        #: The record-to-sample stage that turns the records into samples.
-        self.record2sample = NoSamples() if record2sample is None else record2sample
-        #: The sample-to-job stage that shapes the samples of a job into its data.
+        #: The samples class that turns the records into samples.
+        self.samples = NoSamples() if samples is None else samples
+        #: The samples class's stage, which the pipeline feeds and reads (``Samples.make_stage``).
+        self.stage = self.samples.make_stage(context)
+        #: The jobs class that shapes the samples of a job into its data.
         self.sample2job = NoJobData(context) if sample2job is None else sample2job
-        stage_class = type(self.record2sample)
+        stage_class = type(self.samples)
         #: The name of the stage's staleness rule (``staleness_rule``); without one, the stage's class. A judgment
         #: holds for one served commit under one rule.
         self.staleness_rule = (
@@ -254,6 +306,12 @@ class TrainingPipeline:
         #: pipeline is ready, hands out the same object, and must not
         #: reshuffle what it references.
         self.pending: JobData | None = None
+        #: The job data directory that ``write_request_job_data`` wrote for ``pending``, or None when the pending
+        #: data holds its samples. The job loop submits the job with it and writes no directory again.
+        self.pending_directory: JobDataRef | None = None
+        #: What ``write_request_job_data`` last wrote, so that a poll of a job that waits for its check reads no
+        #: sample again; None before it wrote any, and after the request it names was consumed or discarded.
+        self.written_request: WrittenRequestJobData | None = None
         self.data_number = 0
         #: The scenario's samples as this trainer reads them; in memory for a trainer without a scenario session.
         self.store = memory_samples(context.scenario).for_trainer("") if context.samples is None else context.samples
@@ -270,7 +328,7 @@ class TrainingPipeline:
         self.read_by: OrderedDict[str, tuple[int, str]] = OrderedDict()
         self.reads = 0
         #: The stored samples that this trainer has not trained, in store order, each with the sample that job data
-        #: trains: an upload rendered by the record-to-sample stage, else the stored sample. Imported tasks do not train.
+        #: trains: an upload rendered by the samples class, else the stored sample. Imported tasks do not train.
         self.held: dict[str, tuple[StoredSample, Sample]] = {}
         #: The IDs of the stored samples in the handed out job data.
         self.reserved_sample_ids: tuple[str, ...] = ()
@@ -295,7 +353,7 @@ class TrainingPipeline:
 
     @property
     def accepts_imported_tasks(self) -> bool:
-        """Whether the recipe trains the scenario's imported ``train`` tasks (``Sample2Job.accepts_imported_tasks``)."""
+        """Whether the recipe trains the scenario's imported ``train`` tasks (``Jobs.accepts_imported_tasks``)."""
         return self.sample2job.accepts_imported_tasks
 
     @property
@@ -326,12 +384,12 @@ class TrainingPipeline:
             # A later switch to auto reads the store again: the train counts skip the samples that trained.
             self.held.clear()
             self.store_sequence = 0
-        self.record2sample.context_changed(self.context)
+        self.stage.context_changed(self.context)
 
-    def admit_reports_of(self, report_type: type[ReportBase] | None) -> None:
+    def admit_reports_of(self, report_type: type[Report] | None) -> None:
         """Name the contract the scenario's ingress admits when it is wider than this recipe's own."""
         self.context = replace(self.context, admitted_report_type=report_type)
-        self.record2sample.context_changed(self.context)
+        self.stage.context_changed(self.context)
 
     # ------------------------------------------------------------ requests
 
@@ -355,7 +413,7 @@ class TrainingPipeline:
         request, when this trainer runs it. None without a queued request, and for a request of another trainer.
 
         This trainer runs a request whose samples it trains (``request_entries``), one or more. A stage that reads
-        requests (``Sample2Job.reads_requests``) runs a request with no sample too. A failed request
+        requests (``Jobs.reads_requests``) runs a request with no sample too. A failed request
         (``request_failure``) counts: its data is a skip row.
         """
         request = next(iter(self.training_requests.values()), None)
@@ -394,6 +452,9 @@ class TrainingPipeline:
         self.takes_request.pop(request_id, None)
         self.failed_requests.pop(request_id, None)
         self.consumed_requests.add(request_id)
+        if self.written_request is not None and self.written_request.request_id == request_id:
+            # The request trains no more job, so what was written for it is of no use.
+            self.written_request = None
 
     # ------------------------------------------------------------- records
 
@@ -425,9 +486,7 @@ class TrainingPipeline:
         """Save samples (``TrainerSamples.write_record_samples``) with their tasks (``lineage``), count the new ones,
         and return whether one is new. Samples that the stage finds stale against ``served`` are stored with the
         stale mark, so no reader sees them unmarked."""
-        stale = self.record2sample.goes_stale and self.record2sample.is_stale(
-            tuple(sample for _, sample in samples), self.served
-        )
+        stale = self.samples.goes_stale and self.samples.is_stale(tuple(sample for _, sample in samples), self.served)
         self.check_lease()
         added = self.store.write_record_samples(
             group, record_ids, samples, lineage=self.lineage(record_ids), stale=stale
@@ -442,11 +501,11 @@ class TrainingPipeline:
         (``TrainerSamples.write_record_samples``), which then consumes its records, and the stage ends
         the unit. Return whether one or more stored sample is new.
         """
-        ready_units = self.record2sample.take_ready_units()
+        ready_units = self.stage.take_ready_units()
         stored = False
-        for unit in ready_units:
-            stored = self.store_unit(unit) or stored
-        made = self.record2sample.made_samples()
+        for ready in ready_units:
+            stored = self.store_unit(ready) or stored
+        made = self.stage.made_samples()
         for name, sample in made:
             # Each made sample trains by itself, so the stage judges each one alone.
             stored = self.write_record_samples(None, (), ((f"{self.sample_id_prefix}{name}", sample),)) or stored
@@ -461,8 +520,8 @@ class TrainingPipeline:
         trainer of a scenario (key ``""``)."""
         return f"{self.store.trainer}:" if self.store.trainer else ""
 
-    def store_unit(self, unit: RecordSetUnit) -> bool:
-        """Save the samples of the ready ``unit`` as items, and end the unit in the stage; return
+    def store_unit(self, ready: ReadyUnit) -> bool:
+        """Save the samples of the ready unit ``ready`` as items, and end the unit in the stage; return
         whether one or more of them is new.
 
         Sample ``i`` of record set ``s`` has the ID ``<trainer>:<s>:<i>``, or ``<s>:<i>`` for the only trainer of a
@@ -473,22 +532,23 @@ class TrainingPipeline:
         prefix = self.sample_id_prefix
         samples = tuple(
             (f"{prefix}{set_id}:{index}", sample)
-            for set_id, set_samples in self.record2sample.unit_samples(unit)
+            for set_id, set_samples in ready.samples
             for index, sample in enumerate(set_samples)
         )
+        unit = ready.unit
         group = f"{prefix}{unit.set_ids()[0]}" if len(samples) > 1 else None
         stored = self.write_record_samples(group, tuple(unit.consumed_ids()), samples)
-        self.record2sample.consume(unit)
+        self.stage.consume(unit)
         return stored
 
     def push(self, item: AgentRecord) -> None:
-        """Read one record through the record-to-sample stage."""
-        self.record2sample.push(item)
+        """Read one record through the samples class's stage."""
+        self.stage.push(item)
         self.store_samples()
 
     def job_ended(self, outcome: JobOutcome) -> None:
-        """Give the record-to-sample stage the outcome of a job whose end the trainer committed."""
-        self.record2sample.job_ended(outcome)
+        """Give the stage the outcome of a job whose end the trainer committed."""
+        self.stage.job_ended(outcome)
 
     def mark_stale(self, served: ServedArtifacts) -> bool:
         """The samples service's staleness check against ``served``; return whether it judged anew.
@@ -498,7 +558,7 @@ class TrainingPipeline:
         that commit, or a later one, under this rule (``TrainerSamples.judged_commit``). A new pipeline judges once
         in any case (``judged_once``). Else, for a stage that ``goes_stale``, it asks the stage
         about each group of this trainer's stored samples that no job trained and that carry no stale mark
-        (``Record2Sample.is_stale``) and marks every sample of a stale group (``TrainerSamples.mark_stale``). Then it
+        (``Samples.is_stale``) and marks every sample of a stale group (``TrainerSamples.mark_stale``). Then it
         stores the judgment (``TrainerSamples.write_judged``). The samples that the pipeline stores later are judged
         against ``served`` when they are stored (``write_record_samples``), so a sample is judged once when it is
         written, and again only when the served history or the rule changes.
@@ -515,7 +575,7 @@ class TrainingPipeline:
             return False
         if self.judged_once and self.store.judged_commit(self.staleness_rule) >= served.commit_number:
             return False
-        if self.record2sample.goes_stale:
+        if self.samples.goes_stale:
             trainer = self.store.trainer
             groups: dict[str, list[str]] = {}
             after_sequence = 0
@@ -546,7 +606,7 @@ class TrainingPipeline:
         stale = [
             sample_id
             for members in groups
-            if self.record2sample.is_stale(tuple(samples[member] for member in members if member in samples), served)
+            if self.samples.is_stale(tuple(samples[member] for member in members if member in samples), served)
             for sample_id in members
         ]
         if stale:
@@ -609,10 +669,10 @@ class TrainingPipeline:
         """The sample that job data trains for ``stored``, or None when this trainer cannot train it.
 
         A sample that this trainer's stages made trains as it is, and another trainer's does not. A task of no
-        component is an imported task: a ``train`` task trains as it is when the sample-to-job stage accepts
+        component is an imported task: a ``train`` task trains as it is when the jobs class accepts
         imported tasks, and an ``eval`` task never trains, since an evaluation runs it. A trajectory of no component
-        is an upload, which trains only when the sample-to-job stage accepts uploads, rendered by the
-        record-to-sample stage; one that it cannot render now, for example after ``max_tokens`` was lowered, is
+        is an upload, which trains only when the jobs class accepts uploads, rendered by the
+        samples class; one that it cannot render now, for example after ``max_tokens`` was lowered, is
         skipped with a warning.
         """
         if stored.component is not None:
@@ -623,7 +683,7 @@ class TrainingPipeline:
         if not self.accepts_trajectories:
             return None
         try:
-            return self.record2sample.uploaded_sample(stored.sample)
+            return self.samples.uploaded_sample(stored.sample)
         except ValueError:
             logger.warning(
                 "uploaded trajectory %s of scenario %s cannot train and is skipped",
@@ -698,13 +758,13 @@ class TrainingPipeline:
         """The number of samples that ``request_entries`` gives for ``request``; raise ``ValueError`` as it does.
         With ``all_stored``, raise ``ValueError`` first when the store lacks a sample that ``request`` names.
 
-        It reads ``MAX_QUERY_LIMIT`` samples at a time and keeps none: a request can name tens of thousands of
-        trajectories, whose content is gigabytes.
+        It reads ``REQUEST_BATCH_SAMPLES`` samples at a time and keeps none: a request can name tens of thousands
+        of trajectories, whose content is gigabytes.
         """
         stored_ids: set[str] = set()
         untrainable: list[str] = []
         kinds: set[SampleKind] = set()
-        for sample_ids in batched(dict.fromkeys(request.samples), MAX_QUERY_LIMIT):
+        for sample_ids in batched(dict.fromkeys(request.samples), REQUEST_BATCH_SAMPLES):
             for stored in self.store.read(sample_ids):
                 stored_ids.add(stored.sample_id)
                 if self.trainable(stored) is None:
@@ -750,14 +810,14 @@ class TrainingPipeline:
         self.read_store()
 
     def produce(self) -> bool:
-        """Advance the record-to-sample work: take in background work and store the samples that it made;
+        """Advance the work of the samples class: take in background work and store the samples that it made;
         return whether the trainer received new input since the last call: a sample stored here or by ``push`` when
         a record completed a set, or a training request that ``push`` read.
 
         The samples service calls it (``Trainer.produce_samples``); ``advance`` only reads the sample store.
         """
         # Background work, such as judgments or finished rounds, forms sets or makes samples without a new record.
-        self.record2sample.advance(time.monotonic())
+        self.stage.advance(time.monotonic())
         self.store_samples()
         stored, self.received_input = self.received_input, False
         return stored
@@ -768,10 +828,10 @@ class TrainingPipeline:
 
         ``committed_record_ids`` holds the record IDs that the trainer's commits named, in whichever process they ran.
         """
-        ended = self.record2sample.releasable_record_ids()
+        ended = self.stage.releasable_record_ids()
         committed = ended & committed_record_ids
         if committed:
-            self.record2sample.release_records(committed)
+            self.stage.release_records(committed)
         uncommitted = ended - committed - self.stored_ended_record_ids
         if uncommitted:
             self.check_lease()
@@ -827,6 +887,9 @@ class TrainingPipeline:
                 self.reserved_sample_ids = ()
                 self.pending = JobData(f"{self.scenario}:request:{request.id}", (), request=request)
                 return self.pending
+            if request is not None and self.sample2job.builds_job_data_in_batches:
+                self.pending = self.write_request_job_data(request)
+                return self.pending
             entries = self.auto_entries() if request is None else self.request_entries(request)
             self.reserved_sample_ids = tuple(stored.sample_id for stored, _ in entries)
             samples = tuple(grouped(stored, sample) for stored, sample in entries)
@@ -836,6 +899,53 @@ class TrainingPipeline:
                 data = self.sample2job.make_job_data(samples, f"{self.scenario}:request:{request.id}")
                 self.pending = replace(data, request=request)
         return self.pending
+
+    def write_request_job_data(self, request: TrainingRequest) -> JobData:
+        """Write the job data directory of ``request`` in batches, and return data that names its written samples.
+
+        The pipeline reads the samples that ``request`` names ``REQUEST_BATCH_SAMPLES`` at a time. It gives each
+        batch to the stage, and the store writes that batch's rows before the pipeline reads the next one. So the
+        call holds one batch, and its memory does not grow with the number of samples that the request names. Only
+        a stage that ``builds_job_data_in_batches`` takes this path, because it reads each sample on its own.
+
+        The call keeps what it wrote (``written_request``) and writes the directory again only when the request
+        names other samples, or one of them changed. A job that waits for the check of its training component
+        releases its data, and the worker polls every two seconds, so the pipeline would otherwise read every
+        named sample again every two seconds, which is gigabytes for a request of many trajectories.
+
+        It raises what ``request_entries`` raises, and names the samples of the batch that failed. The checks of
+        one kind and of ``max_job_samples`` count every sample read so far, as they count every sample of the job.
+        The store writes no directory when a batch raises.
+        """
+        data_id = f"{self.scenario}:request:{request.id}"
+        # The digest reads no content, so an unchanged request costs one query for each batch and no sample.
+        identity = self.store.identity_digest(request.samples)
+        written = self.written_request
+        if written is not None and written.request_id == request.id and written.identity == identity:
+            self.reserved_sample_ids = written.reserved_sample_ids
+            self.pending_directory = written.directory
+            return JobData(data_id, (), request=request, written_samples=written.samples)
+        reserved: list[str] = []
+        kinds: set[SampleKind] = set()
+
+        def rows() -> Iterator[Sample]:
+            for sample_ids in batched(dict.fromkeys(request.samples), REQUEST_BATCH_SAMPLES):
+                entries = self.sample_entries(self.store.read(sample_ids))
+                kinds.update(stored.kind for stored, _ in entries)
+                self.check_entries((), kinds, len(reserved) + len(entries))
+                batch = tuple(grouped(stored, sample) for stored, sample in entries)
+                # The commit consumes every selected sample, including one that the stage leaves out of the data.
+                reserved.extend(stored.sample_id for stored, _ in entries)
+                yield from self.sample2job.make_job_data(batch, data_id).samples
+
+        directory = self.store.data.write_job_directory_rows(data_id, rows())
+        self.reserved_sample_ids = tuple(reserved)
+        self.pending_directory = directory
+        samples = WrittenSamples(directory.kind, directory.sample_count)
+        self.written_request = WrittenRequestJobData(
+            request.id, identity, directory, self.reserved_sample_ids, samples
+        )
+        return JobData(data_id, (), request=request, written_samples=samples)
 
     def acknowledge(self, data_id: str) -> frozenset[str]:
         """The commit that submits the job data's job consumed it: return the consumed IDs, ``sample:<id>`` for each
@@ -852,6 +962,7 @@ class TrainingPipeline:
             self.consume_request(self.pending.request.id)
             consumed = consumed | {self.pending.request.id}
         self.pending = None
+        self.pending_directory = None
         return consumed
 
     def release_job_data(self, data_id: str) -> None:
@@ -859,6 +970,7 @@ class TrainingPipeline:
         if self.pending is None or self.pending.data_id != data_id:
             raise ValueError(f"unknown data_id {data_id!r}")
         self.pending = None
+        self.pending_directory = None
         self.reserved_sample_ids = ()
 
     # ------------------------------------------------------------- lifecycle
@@ -868,21 +980,26 @@ class TrainingPipeline:
         self.consumed_requests -= request_ids
 
     def background_jobs_running(self) -> bool:
-        """Return True while background work of the record-to-sample stage runs, such as a judgment.
+        """Return True while background work of the samples class runs, such as a judgment.
 
         A finished job can make the pipeline ready without a new record.
         While this is True, the scenario's worker polls at a fixed interval.
         Otherwise it sleeps until the next accepted record. It must not block.
         """
-        return self.record2sample.background_jobs_running()
+        return self.stage.background_jobs_running()
 
     def next_due(self) -> float | None:
-        """The monotonic time at which ``produce`` can make samples without a new record (``Record2Sample.next_due``)."""
-        return self.record2sample.next_due()
+        """The monotonic time at which ``produce`` can make samples without a new record (``SampleStage.next_due``)."""
+        return self.stage.next_due()
 
     def operational_metrics(self) -> Mapping[str, float | int]:
         """Numeric queue state, sampled under the trainer lock without advancing work."""
-        return dict(self.record2sample.operational_metrics())
+        return dict(self.stage.operational_metrics())
+
+    @property
+    def record2sample(self) -> Samples:
+        """The older name of ``samples``, which an external caller may still read."""
+        return self.samples
 
     def status(self) -> Mapping[str, Any]:
         """Return JSON-safe state that callers need while waiting.
@@ -897,7 +1014,7 @@ class TrainingPipeline:
         external wait can fail explicitly.
         """
         state = {"ready_samples": len(self.auto_entries()), "buffer_size": self.buffer_size}
-        return {**state, **self.record2sample.status(), **self.sample2job.status()}
+        return {**state, **self.stage.status()}
 
     def close(self) -> None:
         """Close the stages; safe to call more than once.
@@ -908,4 +1025,4 @@ class TrainingPipeline:
         try:
             self.sample2job.close()
         finally:
-            self.record2sample.close()
+            self.stage.close()

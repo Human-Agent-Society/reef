@@ -13,8 +13,8 @@ least ``job_samples`` samples, the pipeline gives its samples to this stage. In
 one training job for it. The training framework cuts the job's data into its
 own optimizer batches.
 
-Entry point: ``Sample2Job`` in ``base.py``. A recipe writes ``make_job_data``
-and names the class in its ``pipeline_spec()``.
+Entry point: ``Jobs`` in ``base.py``. A recipe that arranges the samples of a job writes ``make_job_data``
+and names the class in its attribute ``jobs``; every other recipe keeps the default of its base class.
 
 * ``NoJobData`` (``base.py``): the no-update default; it never makes job data.
 * ``DistillJobData`` (``distill.py``): samples as they come; the distilling
@@ -27,14 +27,16 @@ Everything numeric about a method, such as advantages and the loss family,
 lives in its backend training objective, not here. The package depends only
 on ``reef.core``, ``reef.observability``, ``reef.samples.context``,
 ``reef.storage.scenario.samples``, and the two earlier stage
-packages, whose classes ``Sample2Job.from_config`` receives.
+packages, whose classes ``Jobs.from_config`` receives.
 """
 
-from reef.train.sample2job.base import NoJobData, Sample2Job, Sample2JobSettings
+from reef.train.sample2job.base import Jobs, JobsSettings, NoJobData, Sample2Job, Sample2JobSettings
 from reef.train.sample2job.distill import DistillJobData
 
 __all__ = [
     "DistillJobData",
+    "Jobs",
+    "JobsSettings",
     "NoJobData",
     "Sample2Job",
     "Sample2JobSettings",

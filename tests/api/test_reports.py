@@ -19,7 +19,7 @@ from reef.api.request_handling import normalize_request_payload
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.core import AgentRecord, RequestType
-from reef.core.reports import ReportBase, ReportValidationError, ScoredRolloutReport, TeacherContextReport
+from reef.core.reports import Report, ReportValidationError, ScoredRolloutReport, TeacherContextReport
 from reef.core.reports.any_component import AnyComponentReport, any_component_report
 from reef.core.reports.base import JSON_SCHEMA_DIALECT
 from reef.recipe.base import Recipe
@@ -30,7 +30,7 @@ from reef.train.pipeline import TrainingPipeline
 
 
 @dataclass(frozen=True)
-class TaskOutcome(ReportBase):
+class TaskOutcome(Report):
     """A benchmark-style outcome with typed method metadata."""
 
     score: float
@@ -49,10 +49,10 @@ def test_fields_need_no_wire_location_by_default() -> None:
     # metadata.<name>.
     from dataclasses import dataclass
 
-    from reef.core.reports import ReportBase
+    from reef.core.reports import Report
 
     @dataclass(frozen=True)
-    class _Outcome(ReportBase):
+    class _Outcome(Report):
         score: float
         passed: bool = False
 
@@ -139,7 +139,7 @@ def test_minimal_score_only_report_is_a_valid_task_outcome() -> None:
         (TeacherContextReport, {"metadata": {"teacher_context": 3}}, "metadata.teacher_context must be a string"),
     ],
 )
-def test_violations_name_the_broken_field(report_type: type[ReportBase], payload: dict, fragment: str) -> None:
+def test_violations_name_the_broken_field(report_type: type[Report], payload: dict, fragment: str) -> None:
     with pytest.raises(ReportValidationError) as excinfo:
         report_type.from_dict(payload)
     assert fragment in str(excinfo.value)
@@ -184,7 +184,7 @@ def test_extra_keys_pass_through_untouched() -> None:
     [list[str], int | str, Mapping[str, int]],
 )
 def test_report_declarations_reject_unsupported_annotations(annotation: Any) -> None:
-    UnsupportedReport = make_dataclass("UnsupportedReport", [("value", annotation)], bases=(ReportBase,), frozen=True)
+    UnsupportedReport = make_dataclass("UnsupportedReport", [("value", annotation)], bases=(Report,), frozen=True)
 
     with pytest.raises(TypeError, match=r"UnsupportedReport\.value has unsupported report annotation"):
         UnsupportedReport.from_dict({"metadata": {"value": "anything"}})
@@ -216,7 +216,7 @@ def test_report_type_is_not_recipe_configuration() -> None:
     ],
 )
 def test_json_schema_gives_each_annotation_its_json_type(annotation: Any, expected: dict) -> None:
-    Declared = make_dataclass("Declared", [("value", annotation)], bases=(ReportBase,), frozen=True)
+    Declared = make_dataclass("Declared", [("value", annotation)], bases=(Report,), frozen=True)
     schema = Declared.json_schema()
     assert schema["properties"]["metadata"]["properties"] == {"value": expected}
     assert schema["properties"]["metadata"]["required"] == ["value"]
@@ -237,18 +237,18 @@ def test_json_schema_marks_defaults_and_required_fields() -> None:
         "teacher_context": {"type": "string", "default": ""}
     }
     Labeled = make_dataclass(
-        "Labeled", [("labels", Mapping[str, str], field(default_factory=dict))], bases=(ReportBase,), frozen=True
+        "Labeled", [("labels", Mapping[str, str], field(default_factory=dict))], bases=(Report,), frozen=True
     )
     assert Labeled.json_schema()["properties"]["metadata"]["properties"]["labels"]["default"] == {}
 
 
 def test_json_schema_score_is_optional_with_a_default_and_null_means_the_default() -> None:
     @dataclass(frozen=True)
-    class Defaulted(ReportBase):
+    class Defaulted(Report):
         score: float = 0.0
 
     @dataclass(frozen=True)
-    class Unscored(ReportBase):
+    class Unscored(Report):
         label: str = ""
 
     assert Defaulted.json_schema()["properties"]["score"] == {"type": ["number", "null"], "default": 0.0}
@@ -290,15 +290,15 @@ SHIPPED_REPORT_BODIES: dict[str, dict[str, Any]] = {
 }
 
 
-def shipped_report_types() -> list[type[ReportBase]]:
+def shipped_report_types() -> list[type[Report]]:
     """Each concrete report type that a module of ``reef/core/reports`` or ``recipes/`` declares."""
     root = Path(__file__).resolve().parents[2]
-    declaration = re.compile(r"^class \w+\((ReportBase|\w+Report)\)", re.MULTILINE)
+    declaration = re.compile(r"^class \w+\((Report|\w+Report)\)", re.MULTILINE)
     for path in [*(root / "reef/core/reports").glob("*.py"), *(root / "recipes").rglob("*.py")]:
         if declaration.search(path.read_text(encoding="utf-8")):
             importlib.import_module(".".join(path.relative_to(root).with_suffix("").parts))
-    found: list[type[ReportBase]] = []
-    pending = list(ReportBase.__subclasses__())
+    found: list[type[Report]] = []
+    pending = list(Report.__subclasses__())
     while pending:
         report_type = pending.pop()
         pending.extend(report_type.__subclasses__())
@@ -309,7 +309,7 @@ def shipped_report_types() -> list[type[ReportBase]]:
     return sorted(set(found), key=lambda report_type: report_type.__name__)
 
 
-def control_accepts(report_type: type[ReportBase], body: dict[str, Any]) -> bool:
+def control_accepts(report_type: type[Report], body: dict[str, Any]) -> bool:
     """Whether control takes ``body`` for ``report_type``, by the rules that the schema can express."""
     try:
         normalized, _ = normalize_request_payload(RequestType.REPORT, body)
@@ -384,7 +384,7 @@ def _report_record(agent_record_id: str, payload: dict) -> AgentRecord:
 def test_declared_schema_is_enforced_at_ingress() -> None:
     class _ScoredRecipe(Recipe):
         @property
-        def report_type(self) -> type[ReportBase]:
+        def report_type(self) -> type[Report]:
             return ScoredRolloutReport
 
     dispatcher = _dispatcher(_ScoredRecipe(name="scored"), "scored")
@@ -417,7 +417,7 @@ def test_tttd_raises_for_grid_mismatch_and_schema_violations() -> None:
     record2sample = TTTDSamples(context, TTTDSettings(groups_per_step=2, rollouts_per_group=3))
     processor = TrainingPipeline(
         context,
-        record2sample=record2sample,
+        samples=record2sample,
         sample2job=TTTDJobData(context, record2sample, None, None),
     )
     processor.push(

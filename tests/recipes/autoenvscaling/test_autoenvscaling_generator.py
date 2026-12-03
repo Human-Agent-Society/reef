@@ -56,20 +56,17 @@ from recipes.beta.autoenvscaling import workspace_reply
 from recipes.beta.autoenvscaling.checks import CheckResult, PassRateBand
 from recipes.beta.autoenvscaling.designer import AgentTools, TaskVariant
 from recipes.beta.autoenvscaling.designer_credentials import CredentialHeldError
-from recipes.beta.autoenvscaling.tinker import AutoEnvScalingTinkerObjective
+from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import HarborTask, read_harbor_task
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.service_config import service_config_from_mapping
 from reef.recipe.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
+from reef.recipe.generated_tasks.generation import GenerationJob, complete_generation_count
 from reef.recipe.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
 from reef.recipe.generated_tasks.results import TaskRolloutResult, rollout_results
-from reef.recipe.generated_tasks.stages import (
-    DEFAULT_GENERATION_DEADLINE_SECONDS,
-    GenerationJob,
-    complete_generation_count,
-)
+from reef.recipe.generated_tasks.samples import DEFAULT_GENERATION_DEADLINE_SECONDS
 from reef.samples.context import PipelineContext
 from reef.samples.generator import DuplicateTaskError, GeneratorError, WrittenTask
 from reef.samples.generator.harbor import ORACLE_TIMEOUT_S
@@ -874,7 +871,7 @@ def test_a_round_of_the_generated_task_recipe_runs_autoenvscaling_end_to_end(tmp
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    )
+    ).make_stage(context)
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
         # The end of the task job saves each task's training rewards, from the training component's rollout.
@@ -901,7 +898,7 @@ def test_an_outage_that_makes_no_task_leaves_the_round_incomplete_so_a_restart_g
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION, generation_attempts=2),
         task_generator=generator,
         generator_client=service,
-    )
+    ).make_stage(context)
     outcome = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     generation.close()
     assert not outcome.is_complete and "the sandbox did not start" in outcome.error
@@ -930,7 +927,7 @@ def test_a_task_whose_calibration_rollouts_cannot_run_leaves_the_generation_comp
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    )
+    ).make_stage(context)
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
         generation.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.5, 0.5)))
@@ -959,7 +956,7 @@ def test_the_example_selects_the_generated_task_recipe_and_builds_the_generator(
     resolved, _ = resolve_deployment_config(yaml.safe_load(example.read_text()), None, example)
     settings = service_config_from_mapping(resolved)
     assert settings.recipe == "reef.recipe.generated_tasks:GeneratedTaskRecipe"
-    section = settings.pipeline_settings["record2sample"]["config"]["generator"]
+    section = settings.pipeline_settings["samples"]["config"]["generator"]
     assert section["module"] == "recipes.beta.autoenvscaling:AutoEnvScalingGenerator"
     # reef serve publishes the generator's endpoint when it starts the services.
     config = {**section["config"], "generator_url": "http://127.0.0.1:8910"}
@@ -981,8 +978,8 @@ def test_an_examples_calibration_and_training_agents_match_and_cap_each_reply(na
     # A training rollout that fills the context ends and is scored.
     assert rollout_agent["import_path"] == "reef.samples.generator.terminus:VerifiedTerminus2"
     # Each rollout's advantage is its reward minus its task's mean reward.
-    objective = resolve_objective(config["recipe"]["config"]["job_parameters"]["objective"], NO_RECIPE_OBJECTIVES)
-    assert isinstance(objective, AutoEnvScalingTinkerObjective)
+    algorithm = resolve_objective(config["recipe"]["config"]["job_parameters"]["objective"], NO_RECIPE_OBJECTIVES)
+    assert isinstance(algorithm, AutoEnvScalingAlgorithm)
     # The official solver's cap of one reply; on chat completions, model_info caps nothing.
     assert kwargs["llm_kwargs"]["max_tokens"] == 16384
     assert kwargs["enable_summarize"] is False and kwargs["record_terminal_session"] is False

@@ -31,7 +31,7 @@ from reef.harness.adapters import get_adapter
 from reef.harness.gateway import reply_tool_calls, tool_summary
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.tree import TreePatch
-from reef.train.harness_backend import AgentExecution, MethodJob, Services, Workspace
+from reef.train.harness_backend import AgentExecution, HarnessJob, Services, Workspace
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.calls import JobCalls
 from reef.train.types import JobData
@@ -282,7 +282,7 @@ def test_off_pi_the_agent_stays_idle_and_the_served_model_answers(tmp_path) -> N
     served = Served(designed({"rules.md": "Run the tests first.\n"}), json.dumps(REVIEW))
     execution = agent_of(tmp_path / "no-such-pi").execution
     services = job_services(workspace, ModelBindings(served=served), agent=execution)
-    ReefineMethod().run(MethodJob(workspace, services))
+    ReefineMethod().run(HarnessJob(workspace, services))
     assert workspace.tree() == TREE.apply(TreePatch({"rules.md": "Run the tests first.\n"}))
     assert workspace.read_output().notes["review"] == REVIEW and "This harness is" in served.prompts[1]
 

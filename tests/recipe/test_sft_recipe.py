@@ -30,7 +30,7 @@ from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import DistillJobData
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.loss_families import resolve_loss_family
-from reef.train.slime_backend.objectives import SftObjective, resolve_objective
+from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.slime_backend.sft import SftAlgorithm
@@ -142,7 +142,7 @@ def _samples(**config: Any) -> SFTSamples:
 
 def _pipeline(**config: Any) -> TrainingPipeline:
     context = PipelineContext("science", TeacherContextReport)
-    return TrainingPipeline(context, record2sample=_samples(**config), sample2job=DistillJobData(context, 1, None))
+    return TrainingPipeline(context, samples=_samples(**config), sample2job=DistillJobData(context, 1, None))
 
 
 def _pipeline_with_report() -> TrainingPipeline:
@@ -344,10 +344,11 @@ def test_sft_recipe_resolves_by_dotted_reference_and_builds_its_stages() -> None
     assert recipe.report_type is TeacherContextReport
     assert SFTRecipe.default_parameters() == {"trajectory": {"objective": "sft"}}
     assert resolve_objective("sft", NO_RECIPE_OBJECTIVES).loss_family == "sft"
-    assert SftObjective.rollout_unit == "sample"
+    assert SftAlgorithm.rollout_unit == "sample"
     pipeline = recipe.stages().build(PipelineContext("science", TeacherContextReport))
-    assert isinstance(pipeline.record2sample, SFTSamples)
-    assert (pipeline.record2sample.target, pipeline.record2sample.max_tokens) == ("response", 8)
+    assert isinstance(pipeline.samples, SFTSamples)
+    assert pipeline.samples.settings == SFTSettings(target="response", max_tokens=8)
+    assert (pipeline.samples.target, pipeline.samples.max_tokens) == ("response", 8)
     assert isinstance(pipeline.sample2job, DistillJobData)
     assert pipeline.sample2job.buffer_size == 256
 
@@ -360,7 +361,7 @@ def test_sft_recipe_builds_without_stage_config_and_rejects_removed_keys_and_obj
         return recipe
 
     context = PipelineContext("science", TeacherContextReport)
-    assert sft_recipe({}).stages().build(context).record2sample.target == "demonstration"
+    assert sft_recipe({}).stages().build(context).samples.target == "demonstration"
     removed = {"pipeline": {"record2sample": {"config": {"tokenizer_path": "/models/served"}}}}
     with pytest.raises(PluginConfigError, match="unknown config fields: tokenizer_path"):
         sft_recipe(removed).stages().build(context)
@@ -368,18 +369,18 @@ def test_sft_recipe_builds_without_stage_config_and_rejects_removed_keys_and_obj
         sft_recipe({"optimization": {"label_smoothing": 0.1}})
 
 
-# --- objective and Slime wire payload ----------------------------------------
+# --- algorithm and Slime wire payload ----------------------------------------
 
 
 @pytest.mark.unit
-def test_objective_trains_every_batch_without_advantages_and_allows_several_epochs(tokenizer: TurnTokenizer) -> None:
-    signal = SftObjective().prepare(_rendered(_pipeline_with_report().build_job_data(1), tokenizer), {"steps": 2})
+def test_algorithm_trains_every_batch_without_advantages_and_allows_several_epochs(tokenizer: TurnTokenizer) -> None:
+    signal = SftAlgorithm().prepare_job(_rendered(_pipeline_with_report().build_job_data(1), tokenizer), {"steps": 2})
 
     assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
     assert signal.metrics == {"steps": 3, "samples": 1}
-    SftObjective().validate_scheduling(StepScheduling(epochs=3))
-    # Another recipe selects the objective for a job by its name.
-    assert isinstance(resolve_objective("sft", NO_RECIPE_OBJECTIVES), SftObjective)
+    SftAlgorithm().validate_scheduling(StepScheduling(epochs=3))
+    # Another recipe selects the algorithm for a job by its name.
+    assert type(resolve_objective("sft", NO_RECIPE_OBJECTIVES)) is SftAlgorithm
 
 
 @pytest.mark.unit
@@ -533,7 +534,7 @@ def test_the_sft_recipe_takes_uploaded_trajectories_as_rendered_samples(tokenize
     context = PipelineContext("science", TeacherContextReport)
     pipeline = TrainingPipeline(
         context,
-        record2sample=_samples(),
+        samples=_samples(),
         sample2job=SFTJobData(context, None, 1),
     )
     samples = pipeline.store.store

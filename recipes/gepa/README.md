@@ -5,11 +5,16 @@ after upstream GEPA v0.1.2. It does not depend on the `gepa` package.
 
 ## What it trains
 
-The harness text: rules, skills and commands. Each job is one GEPA iteration. The method samples a parent from the
-archive's Pareto front and reads the parent's traces on a minibatch with their feedback. A reflection model rewrites
-one file. A child that beats its parent on the minibatch goes to the job's evaluation, and Reef publishes it when
-its mean validation score is above the served tree's. [`method.py`](method.py) describes the iteration and the
-metric-call budget, and [`archive.py`](archive.py) the Pareto fronts and parent sampling.
+The text files of the harness tree: the rules, the skills and the commands. GEPA on Reef does not change tool
+code, config or any other file of the tree. GEPA's merge of two candidates is not implemented: each child comes
+from one parent.
+
+One GEPA iteration starts in each job. The method samples a parent from the archive's Pareto front and reads the
+parent's runs on a minibatch with their feedback. A reflection model rewrites one file. A child that beats its
+parent on the minibatch goes to the job's evaluation, GEPA's validation pass, and Reef keeps it when its mean
+validation score is above the served tree's. The next job adds the validation scores to the archive.
+[`recipe.py`](recipe.py) names the class that runs each of these parts. [`algorithm.py`](algorithm.py) describes
+the iteration and the metric-call budget, and [`archive.py`](archive.py) the Pareto fronts and parent sampling.
 
 ## When to use it
 
@@ -45,12 +50,17 @@ run and its output.
 The [settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
 `recipe.config.evolution` keys. Start from the example's [`gepa.yaml`](examples/aime/gepa.yaml). A deployment sets:
 
-- `evolution.method`: `recipes.gepa:GEPA`. Its `config` keys are the fields of `GEPASettings` in
-  [`method.py`](method.py), such as `minibatch_size` (3), `max_metric_calls` and `components` (`[rules, skill]`).
+- `recipe.implementation`: `recipes.gepa.recipe:GEPARecipe`. The class names the method, the size of a job and the
+  publication policy, so a deployment sets none of them.
+- `evolution.method.config`: the fields of `GEPASettings` in [`algorithm.py`](algorithm.py), such as
+  `minibatch_size` (3), `max_metric_calls` and `components` (`[rules, skill]`). A job starts when `minibatch_size`
+  reported runs wait; the recipe refuses a `recipe.jobs.job-samples` of another size.
 - `evolution.models.reflection`: the reflection model. Without it, the served model reflects.
-- `evolution.evaluation`: the validation `tasks`, a `scorer`, `policy: compare` and `statistic: mean`
-  (the default statistic is `wins`).
-- `recipe.jobs.job-samples`: equal to `minibatch_size`, so that a job reads one minibatch.
+- `evolution.evaluation`: the validation `tasks` and a `scorer`. The policy is `compare` on the `mean`; the recipe
+  refuses another policy or statistic.
+
+A deployment of `reef.recipe.harness:HarnessEvolutionRecipe` with `evolution.method: recipes.gepa:GEPA` still runs
+the method. It must set `statistic: mean` and `recipe.jobs.job-samples` itself.
 
 ## Results
 
@@ -62,8 +72,12 @@ held-out gain of 16.00 points against 12.67 for upstream; the order changes betw
 
 ```text
 gepa/
-  __init__.py           exports GEPA, GEPASettings, Feedback and ScoreFeedback
-  method.py             GEPA: its settings, the Feedback hook and one iteration per job
+  __init__.py           exports GEPARecipe, GEPA, GEPASettings, Feedback and ScoreFeedback
+  recipe.py             GEPARecipe: the class of each part of an iteration, by the service that runs it
+  jobs.py               samples, the data of a job: MinibatchJobData, one job is one minibatch
+  algorithm.py          training: GEPA, its settings, one proposal per job, and the archive update of the next job
+  evaluation.py         evaluation: ValidationMeanPolicy, the validation pass that keeps a child by its mean score
+  feedback.py           the minibatch examples and the Feedback hook that reflection reads
   archive.py            the candidates, Pareto fronts, parent sampling and budget, in state/archive.json
   components.py         the tree's evolvable files as named texts
   reflection.py         the upstream reflection prompt's rendering and its reply extractor

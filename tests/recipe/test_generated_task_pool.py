@@ -23,7 +23,7 @@ from reef.core.plugins import PluginConfigError
 from reef.recipe.generated_tasks.generator import RolledOutTask
 from reef.recipe.generated_tasks.pool import PoolReview, RetiredTask, pool_reviews, retired_tasks, task_uses
 from reef.recipe.generated_tasks.results import rollout_results
-from reef.recipe.generated_tasks.stages import GeneratedTaskSamples, GeneratedTaskSettings
+from reef.recipe.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings, GeneratedTaskStage
 from reef.recipe.generated_tasks.training import TaskUse, task_items
 from reef.storage.data.tasks import TaskStore
 from reef.storage.scenario.samples import TrainerSamples, stage_item_id
@@ -39,21 +39,21 @@ def pool_pipeline(
     tmp_path: Path, task_generator: ScriptedGenerator, *, job_samples: int = 2, **config: object
 ) -> TrainingPipeline:
     """A generated-task pipeline (``rounds``) of one round unless ``config`` sets ``rounds``, whose jobs take
-    ``job_samples`` tasks each. ``config`` adds to ``pipeline.record2sample.config``, such as the pool's keys."""
+    ``job_samples`` tasks each. ``config`` adds to ``pipeline.samples.config``, such as the pool's keys."""
     built, _ = rounds(
         tmp_path, task_generator, **{"rounds": 1, "job_samples": job_samples, "buffer_size": job_samples, **config}
     )
     return built
 
 
-def task_stage(stages: TrainingPipeline) -> GeneratedTaskSamples:
-    stage = stages.record2sample
-    assert isinstance(stage, GeneratedTaskSamples)
+def task_stage(stages: TrainingPipeline) -> GeneratedTaskStage:
+    stage = stages.stage
+    assert isinstance(stage, GeneratedTaskStage)
     return stage
 
 
 def trainer_samples(stages: TrainingPipeline) -> TrainerSamples:
-    samples = task_stage(stages).samples
+    samples = task_stage(stages).trainer_samples
     assert samples is not None
     return samples
 

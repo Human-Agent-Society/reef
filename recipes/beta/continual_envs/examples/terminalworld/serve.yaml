@@ -78,6 +78,8 @@ recipe:
     # The next round starts when the last one ends, so the generation of a window runs while the tasks of the
     # earlier windows train.
     jobs-per-round: 0
+    # Without a new window, a round still starts every 30 minutes: it takes the tasks that the runs made since.
+    collect-interval-seconds: 1800
     rounds: 1000
     # One generation waits for one task job's tasks of the runs that work (the generator's min_tasks).
     generation-deadline-seconds: 28800

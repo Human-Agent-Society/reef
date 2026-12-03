@@ -11,8 +11,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from typing import ClassVar
 
-from reef.core.evaluation import PolicyEvaluation
+from reef.core.evaluation import Evaluation, PolicyEvaluation, VersionScores
 from reef.core.plugins import ConfiguredPlugin
 
 
@@ -38,8 +39,9 @@ class MadeArtifact:
             raise ValueError("a made artifact's changed_kinds is a frozenset of non-empty kind names")
 
 
-class ActivationRule(ConfiguredPlugin, ABC):
-    """Decides whether Reef activates an artifact that training made.
+class ActivationRule(ConfiguredPlugin, Evaluation, ABC):
+    """Decides whether Reef activates an artifact that training made. It is the ``Evaluation`` that Reef asks for a
+    weight recipe, and the rule that a deployment names in its ``activation`` section.
 
     Operations: ``activates(made)`` is true when Reef activates ``made`` as soon as a training step publishes it.
     ``activates_evaluated(artifact_id, evaluation)`` is true when Reef activates the artifact ``artifact_id``
@@ -47,7 +49,12 @@ class ActivationRule(ConfiguredPlugin, ABC):
     alone. Purpose: the scenario's committer and the artifact evaluation service ask the rule of the scenario's
     recipe, and activate the artifact when it says so. Reef builds the rule from the config of the ``activation``
     section with the class method ``from_config(config)``; the inherited one takes no config.
+    ``reads_scores()`` is true for a rule that activates an artifact only after its evaluation.
+    ``accepts(scores)``, the method of ``Evaluation``, answers as ``activates`` does for a version without scores,
+    and false for a version with scores; a rule that reads scores overrides it.
     """
+
+    sides: ClassVar[tuple[str, ...]] = ()
 
     @abstractmethod
     def activates(self, made: MadeArtifact) -> bool:
@@ -56,6 +63,13 @@ class ActivationRule(ConfiguredPlugin, ABC):
     def activates_evaluated(self, artifact_id: str, evaluation: PolicyEvaluation) -> bool:
         """Whether Reef activates ``artifact_id`` once ``evaluation`` of it finished."""
         return False
+
+    def reads_scores(self) -> bool:
+        """Whether the rule activates an artifact only after an evaluation of it: it names a side in ``sides``."""
+        return bool(self.sides)
+
+    def accepts(self, scores: VersionScores) -> bool:
+        return scores.candidate is None and self.activates(MadeArtifact(None))
 
 
 __all__ = ["ActivationRule", "MadeArtifact"]

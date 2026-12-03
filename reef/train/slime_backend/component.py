@@ -648,7 +648,8 @@ class SlimeJobRunner(SlimeJobs):
         """
         done = self.resume_slime_loop(job, directory)
         tasks = tuple(
-            (task_name(item), str(item.task_path.resolve()))
+            # The task's path keeps its links: prepared task images name each task by its os.path.abspath.
+            (task_name(item), os.path.abspath(item.task_path))
             for item in job.read_data().samples
             if isinstance(item, TaskSample)
         )
@@ -824,7 +825,7 @@ class SlimeSettings:
     ``arguments`` are the native Slime arguments, with Reef's retention
     options. ``loss_family`` is the startup loss family, by name or
     dotted reference. ``recipe`` names the recipe in error messages.
-    ``objectives`` are the objectives and loss families that the recipe
+    ``objectives`` are the algorithm names and loss families that the recipe
     provides on Slime.
     ``execution`` holds the deployment's ``execution`` and ``executors``
     sections, which select the training workers' executor. ``ray_address``

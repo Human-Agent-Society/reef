@@ -79,7 +79,7 @@ def test_slime_without_serving_builds_the_component_and_a_null_runtime(created):
         )
         # The recipe declares sao by name; each job's driver, a new process, gets its reference.
         assert (settings.loss_family, settings.recipe) == (
-            "recipes.sao.slime:SaoAlgorithm",
+            "recipes.sao.slime.algorithm:SaoAlgorithm",
             "recipes.sao.recipe:SAORecipe",
         )
         assert (settings.ray_address, settings.namespace) == ("ray://head:10001", "training-cluster")
@@ -91,10 +91,10 @@ def test_slime_without_serving_builds_the_component_and_a_null_runtime(created):
         component.close()
 
 
-def test_the_objective_s_options_are_the_flags_of_its_loss_family(created):
+def test_the_algorithm_s_options_are_its_flags(created):
     options = {"global-batch-size": 8, "hf-checkpoint": "model", "loss-type": "policy_loss"}
     component, runtime = connect_training_objects(
-        training_settings(training_backend_options=options, objective_options={"lambda_alpha": 0.5}),
+        training_settings(training_backend_options=options, algorithm_options={"lambda_alpha": 0.5}),
         model_path="model",
         default_parameters=SAO_PARAMETERS,
         objectives=SAORecipe.objectives,
@@ -110,7 +110,7 @@ def test_the_objective_s_options_are_the_flags_of_its_loss_family(created):
     both = {"global-batch-size": 8, "hf-checkpoint": "model", "sao-lambda-alpha": 0.1}
     with pytest.raises(DeployConfigError, match="both set sao-lambda-alpha"):
         connect_training_objects(
-            training_settings(training_backend_options=both, objective_options={"lambda-alpha": 0.5}),
+            training_settings(training_backend_options=both, algorithm_options={"lambda-alpha": 0.5}),
             model_path="model",
             default_parameters=SAO_PARAMETERS,
             objectives=SAORecipe.objectives,

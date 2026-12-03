@@ -40,7 +40,7 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.recipe import Recipe
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.train.backend import ArtifactTextFiles, CommittedArtifacts
-from reef.train.harness_backend import AgentExecution, Method, MethodJob, Workspace
+from reef.train.harness_backend import AgentExecution, HarnessAlgorithm, HarnessJob, Workspace
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.calls import JobCalls
@@ -151,7 +151,7 @@ def harness_recipe(
         evolution=EvolutionSettings(
             **{"binary": str(make_pi_binary(tmp_path)), "state_dir": str(tmp_path / "harness"), **evolution}
         ),
-        evaluation=EvaluationSettings(tasks=tasks, **dict(evaluation or {})),
+        evaluation_settings=EvaluationSettings(tasks=tasks, **dict(evaluation or {})),
         seed=seed,
         worker_executor=ExecutorSettings() if worker_executor is None else worker_executor,
         models=dict(models or {}),
@@ -296,13 +296,13 @@ def traced(*prompts: str, clients: tuple[str | None, ...] = ()) -> tuple[Traject
     )
 
 
-class IdleMethod(Method):
+class IdleMethod(HarnessAlgorithm):
     """A method that leaves the tree unchanged, so each of its jobs skips.
 
     Purpose: ``evolution_config`` names it, for a test that builds a recipe from its config and never runs a job.
     """
 
-    def run(self, job: MethodJob) -> None:
+    def run(self, job: HarnessJob) -> None:
         return None
 
 

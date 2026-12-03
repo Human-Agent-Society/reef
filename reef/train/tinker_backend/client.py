@@ -16,7 +16,7 @@ from reef.core.chat_rendering import ChatTemplate, TokenizerChatTemplate
 from reef.tinker.service import close_service, served_context_windows, tinker_sdk
 from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.config import TinkerServiceSettings
-from reef.train.tinker_backend.losses import MatrixInput, TinkerCustomLoss, TinkerLoss, TokenRow
+from reef.train.tinker_backend.losses import MatrixInput, TinkerAlgorithm, TinkerCustomLoss, TokenRow
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +64,7 @@ class TinkerClient(ABC):
         self,
         start: TinkerCheckpoint | FreshStart,
         steps: Sequence[Sequence[TokenRow]],
-        loss: TinkerLoss,
+        loss: TinkerAlgorithm,
         learning_rates: Sequence[float],
         *,
         kl_coef: float,
@@ -235,7 +235,7 @@ class TinkerSDKClient(TinkerClient):
         self,
         start: TinkerCheckpoint | FreshStart,
         steps: Sequence[Sequence[TokenRow]],
-        loss: TinkerLoss,
+        loss: TinkerAlgorithm,
         learning_rates: Sequence[float],
         *,
         kl_coef: float,

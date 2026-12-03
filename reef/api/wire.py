@@ -16,7 +16,7 @@ from reef.core.errors import ReefError
 from reef.core.records_types import SCENARIO_HEADER, RequestType, parse_references
 
 #: Harness-stamped side-channel context. The
-#: service carries each pair through to the INFERENCE record so a record-to-sample stage
+#: service carries each pair through to the INFERENCE record so a samples class
 #: can correlate on it, and reads no value itself. Header-free correlation stays the
 #: fallback; a tag is what a harness offers when its agent does not resend
 #: the transcript it is continuing.
@@ -71,7 +71,7 @@ class ReportPayload:
     multi-dimensional scores, or whatever a given recipe cares about) when a recipe
     wants richer content. Reef's core only validates that it is a string or a JSON
     object — never a specific internal shape. Interpretation is left to whichever
-    recipe's record-to-sample stage reads ``report.payload["feedback"]``, the same way ``metadata``,
+    recipe's samples class reads ``report.payload["feedback"]``, the same way ``metadata``,
     ``TrainingSignal.metrics`` are opaque payloads
     interpreted by consumers rather than validated centrally.
     """
@@ -155,9 +155,9 @@ def status_with_older_keys(status: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def contract_with_older_keys(contract: Mapping[str, Any]) -> dict[str, Any]:
-    """``contract`` as ``GET /reef/scenarios/{scenario}/contract`` answers it: ``sample2job`` also under
-    ``processor``, the older name of that key."""
+    """``contract`` as ``GET /reef/scenarios/{scenario}/contract`` answers it: ``jobs`` also under ``sample2job``
+    and ``processor``, the older names of that key."""
     answer = dict(contract)
-    if "sample2job" in answer:
-        answer["processor"] = answer["sample2job"]
+    if "jobs" in answer:
+        answer["sample2job"] = answer["processor"] = answer["jobs"]
     return answer

@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import stat
 import sys
 from collections.abc import Sequence
@@ -756,6 +757,29 @@ def test_with_aenv_builds_reefs_class_builds_the_tasks_dockerfile_with_aenv(
     monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", "kaniko")
     with pytest.raises(ValueError, match="REEF_E2B_DOCKERFILE_BUILD must be one of e2b, aenv"):
         harbor_e2b_environments(tmp_path / "other", dockerfile=dockerfile)
+
+
+@pytest.mark.unit
+def test_an_environment_name_outside_the_alias_grammar_still_gets_an_alias_that_agentenv_accepts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AgentENV answers every call of an alias with another character with HTTP 400, so the name loses it."""
+    pytest.importorskip("e2b")
+    from reef.execution.sandbox import e2b as reef_e2b
+
+    monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", "aenv")
+    monkeypatch.setenv("E2B_API_URL", "https://api.agentenv.example")
+    monkeypatch.setenv("E2B_API_KEY", "key")
+    # A training pool names the sample of use 11 of a generated task "<task name>@11".
+    alias = harbor_e2b_environments(tmp_path, task_name="generated-tasks-fail-abcd__svn-propdel@11")[
+        "reef"
+    ]._template_name
+    suffix = re.escape(reef_e2b.AENV_TEMPLATE_SUFFIX)
+    assert re.fullmatch(rf"generated-tasks-fail-abcd__svn-propdel-11__[0-9a-f]+-[0-9a-f]{{8}}{suffix}", alias), alias
+    # A task of that name without the use index keeps its own alias: the digest of the name tells the two apart.
+    other = harbor_e2b_environments(tmp_path / "other", task_name="generated-tasks-fail-abcd__svn-propdel-11")
+    assert other["reef"]._template_name != alias
+    assert reef_e2b.task_template_alias("a_plain-Name1") == "a_plain-Name1"
 
 
 @pytest.mark.unit

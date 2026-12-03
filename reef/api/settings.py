@@ -243,15 +243,15 @@ class ServiceSettings:
             public_path=("training", "options"),
         ),
     )
-    objective_options: Mapping[str, Any] = field(
+    algorithm_options: Mapping[str, Any] = field(
         default_factory=dict,
         metadata=config_metadata(
             (
-                "Options of the recipe's objective, by name. On Slime, each option is the flag "
-                "<loss family>-<name> of the objective's loss family, and Reef also sets loss-type to the "
-                "family's. Other backends take no objective options."
+                "Options of the recipe's algorithm, by name. On Slime, each option is the flag "
+                "<algorithm>-<name>, and Reef also sets loss-type to the algorithm's. Other backends take no "
+                "algorithm options. The older key recipe.objective still loads."
             ),
-            public_path=("recipe", "objective"),
+            public_path=("recipe", "algorithm"),
         ),
     )
     #: The OpenAI-compatible provider no-update recipes proxy to (no ``/v1``
@@ -649,14 +649,14 @@ class ServiceSettings:
             path=("activation",),
         ),
     )
-    #: The stage classes that replace a weight-training recipe's own: ``record2sample`` and ``sample2job``.
+    #: The classes that replace a weight-training recipe's own samples class and jobs class: ``samples`` and ``jobs``.
     pipeline_settings: Mapping[str, Any] | None = field(
         default=None,
         metadata=config_metadata(
             (
-                "Pipeline stages as a JSON/YAML object: record2sample and sample2job, each with "
-                "an optional module, a package.module:ClassName. Without module, the stage is the recipe's"
-                " own class. A file sets each stage's config in recipe.samples and recipe.jobs."
+                "The recipe's samples class and jobs class as a JSON/YAML object: samples and jobs (older keys "
+                "record2sample and sample2job), each with an optional module, a package.module:ClassName. Without "
+                "module, the class is the recipe's own. A file sets their config in recipe.samples and recipe.jobs."
             ),
             path=("pipeline",),
         ),
