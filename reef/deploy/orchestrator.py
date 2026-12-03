@@ -26,7 +26,7 @@ from typing import Any
 
 import yaml
 
-from reef.api.settings import service_config_arguments
+from reef.api.settings import ServiceSettings, service_config_arguments
 from reef.core.errors import InternalError, RuntimeConfigError
 from reef.deploy.cli import (
     InvalidOverrideError,
@@ -422,10 +422,30 @@ def _component_selection(
     return selected, source_root
 
 
-def resolve_deployment_config(
-    config: Mapping[str, Any], overrides: dict[str, str] | None, source: str | Path
-) -> tuple[dict[str, Any], Path | None]:
-    """Resolve a public layout and its selected schemas without starting processes or downloading models."""
+@dataclass(frozen=True)
+class ResolvedConfig:
+    """A configuration as every reader of a configuration file resolves it, before ``reef serve`` adds processes.
+
+    Values: ``config`` is the configuration in the resolved layout, with the overrides, the references and the
+    environment applied and the settings normalized; ``service_config_from_mapping`` accepts it. ``source_root`` is
+    the directory that the recipe package resolves from, or None. ``weight_training`` is True exactly when the
+    selected recipe trains weights.
+
+    Purpose: ``resolve_config`` makes it. ``resolve_deployment_config`` adds the processes of ``reef serve`` to
+    ``config`` (training processes when ``weight_training``), and ``load_service_settings`` reads only the settings.
+    """
+
+    config: dict[str, Any]
+    source_root: Path | None
+    weight_training: bool
+
+
+def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, source: str | Path) -> ResolvedConfig:
+    """Resolve a public layout, its selected schemas, ``overrides`` and the environment of the file ``source``.
+
+    It adds no process, starts nothing and downloads no model. Raise ``DeployConfigError`` for an invalid
+    configuration or an unknown override.
+    """
     resolved_config_path = Path(source).resolve()
     config = translate_layout(config)
     overrides = {translate_override_key(key): value for key, value in (overrides or {}).items()}
@@ -455,16 +475,51 @@ def resolve_deployment_config(
             if isinstance(value, str) and not value.strip():
                 raise DeployConfigError(f"--{flag} must be non-empty")
         normalized_config = normalize_component_config(normalize_service_config(config), arguments)
-        if training:
-            assemble_training_processes(normalized_config)
-        else:
-            assemble_provider_processes(normalized_config)
-        attach_generator_process(normalized_config)
     except DeployConfigError:
         raise
     except ValueError as exc:
         raise DeployConfigError(f"config {resolved_config_path}: {exc}") from exc
-    return normalized_config, source_root
+    return ResolvedConfig(normalized_config, source_root, training)
+
+
+def resolve_deployment_config(
+    config: Mapping[str, Any], overrides: dict[str, str] | None, source: str | Path
+) -> tuple[dict[str, Any], Path | None]:
+    """Resolve the configuration (``resolve_config``) and add the processes that ``reef serve`` starts.
+
+    It starts no process and downloads no model. Raise ``DeployConfigError`` as ``resolve_config`` does, or when
+    the processes cannot be assembled.
+    """
+    resolved = resolve_config(config, overrides, source)
+    try:
+        if resolved.weight_training:
+            assemble_training_processes(resolved.config)
+        else:
+            assemble_provider_processes(resolved.config)
+        attach_generator_process(resolved.config)
+    except DeployConfigError:
+        raise
+    except ValueError as exc:
+        raise DeployConfigError(f"config {Path(source).resolve()}: {exc}") from exc
+    return resolved.config, resolved.source_root
+
+
+def load_service_settings(
+    config_path: str | os.PathLike[str], *, overrides: Mapping[str, str] | None = None
+) -> ServiceSettings:
+    """The ``ServiceSettings`` of the configuration file at ``config_path``, read as ``reef serve -c`` reads it.
+
+    ``reef serve`` and this function resolve the file in the same steps (``resolve_config``): its layout, the
+    selected components, ``overrides`` (the ``--key value`` flags of ``reef serve``, by key), the environment and
+    the normalization. ``reef serve`` then adds the processes that it starts and downloads the model that its host
+    loads. This function does neither, so a process that embeds Reef's services reads the file and starts nothing.
+    Raise ``DeployConfigError`` when ``config_path`` is empty or the configuration is invalid.
+    """
+    if not os.fspath(config_path).strip():
+        raise DeployConfigError("the config path must be non-empty")
+    path = Path(config_path).expanduser().resolve()
+    resolved = resolve_config(load_config(path, interpolate_env=False), dict(overrides or {}), path)
+    return service_config_from_mapping(resolved.config)
 
 
 def _config_source(config_path: Path | None) -> str:
