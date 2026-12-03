@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Self
 
 from reef.storage.data.job_data import JobDataKind
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
@@ -26,6 +26,43 @@ def rollout_settings(parameters: Mapping[str, Any]) -> RolloutSettings:
         return RolloutSettings(**value)
     except TypeError as exc:
         raise ValueError(f"the rollout parameter is incomplete: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class TinkerJobDefaults:
+    """The defaults that a job on a Tinker-compatible service takes for the parameters that it does not name.
+
+    Values: ``batch_size`` is a positive int, ``learning_rate`` a finite positive number and ``kl_coef`` a finite
+    non-negative number, as ``TinkerJobParameters`` requires each of them.
+
+    Purpose: ``of`` reads them from a deployment's ``TinkerServiceSettings``, and ``parameters`` is the mapping
+    with which the Tinker and the Spindle facts answer ``job_defaults``
+    (``reef.train.component.TrainingBackendFacts``). Control merges that mapping under the recipe's parameters,
+    and ``TinkerJobParameters.from_parameters`` applies the same values to a job whose parameters still name none.
+    """
+
+    batch_size: int
+    learning_rate: float
+    kl_coef: float
+
+    def __post_init__(self) -> None:
+        if isinstance(self.batch_size, bool) or not isinstance(self.batch_size, int) or self.batch_size <= 0:
+            raise ValueError("batch_size must be a positive int")
+        for name, rate in (("learning_rate", self.learning_rate), ("kl_coef", self.kl_coef)):
+            if isinstance(rate, bool) or not isinstance(rate, int | float) or not math.isfinite(rate):
+                raise ValueError(f"{name} must be a finite number")
+        if self.learning_rate <= 0 or self.kl_coef < 0:
+            raise ValueError("learning_rate must be positive and kl_coef non-negative")
+
+    @classmethod
+    def of(cls, settings: TinkerServiceSettings) -> Self:
+        """The defaults of a deployment whose ``training.options`` are ``settings``."""
+        return cls(settings.batch_size, settings.learning_rate, settings.kl_coef)
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        """The defaults as job parameters, one key for each: ``tinker_parameters_schema`` admits every one."""
+        return {"batch_size": self.batch_size, "learning_rate": self.learning_rate, "kl_coef": self.kl_coef}
 
 
 @dataclass(frozen=True)

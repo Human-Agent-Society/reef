@@ -61,11 +61,13 @@ class StubTrainingComponent(TrainingComponent):
         name: str = "stub",
         shares_scenarios: bool = False,
         artifact_format: ArtifactFormat | None = FULL_WEIGHTS,
+        job_defaults: Mapping[str, Any] | None = None,
     ) -> None:
         self.checkpoint_root = checkpoint_root
         self.backend_name = name
         self.scenarios_shared = shares_scenarios
         self.snapshot_format = artifact_format
+        self.job_parameter_defaults = dict(job_defaults or {})
         self.submitted: list[TrainingJob] = []
         self.imported: list[Path] = []
         self.statuses: dict[str, JobStatus] = {}
@@ -82,6 +84,9 @@ class StubTrainingComponent(TrainingComponent):
     @property
     def artifact_format(self) -> ArtifactFormat | None:
         return self.snapshot_format
+
+    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
+        return self.job_parameter_defaults
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         if not isinstance(parameters.get("rollout"), Mapping):
@@ -284,6 +289,7 @@ class StubInferenceRuntime(InferenceRuntime):
 class StubFacts(TrainingBackendFacts):
     """The facts of the test component ``component``: each member answers from the component itself.
 
+    ``job_defaults`` is the component's, as a backend's facts and its component state the same defaults.
     ``default_start`` is ``component.stub_default_start()``, ``check_root_start`` raises exactly when
     ``component.root_start`` raises, and ``check_import_start`` exactly when ``component.import_start`` raises.
     A test gives the value to ``LiveObjects.training_facts`` beside the component, as a deployment's assembly
@@ -320,6 +326,9 @@ class StubFacts(TrainingBackendFacts):
 
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
         return self.component.parameters_schema(kind)
+
+    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
+        return self.component.job_defaults(kind)
 
     @property
     def start_files(self) -> tuple[str, ...] | None:

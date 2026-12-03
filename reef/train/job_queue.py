@@ -507,8 +507,8 @@ class JobQueueComponent(TrainingComponent):
 
     Each member, with ``component`` the backend's component of the same settings:
 
-    - ``name``, ``artifact_format``, ``shares_scenarios``, ``concurrent_jobs`` and ``parameters_schema`` are the
-      facts' members, which equal the component's.
+    - ``name``, ``artifact_format``, ``shares_scenarios``, ``concurrent_jobs``, ``parameters_schema`` and
+      ``job_defaults`` are the facts' members, which equal the component's.
     - ``start_files`` is ``facts.start_files``. ``root_start(root)`` raises as ``component.root_start(root)`` does
       (``facts.check_root_start`` of ``root`` with ``files`` set to ``start_files``, so only those files are made
       local). Otherwise it returns the name of the root snapshot, ``SnapshotStart(revision, root.source).to_text()``.
@@ -564,6 +564,9 @@ class JobQueueComponent(TrainingComponent):
 
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
         return self.facts.parameters_schema(kind)
+
+    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
+        return self.facts.job_defaults(kind)
 
     @property
     def start_files(self) -> tuple[str, ...] | None:
