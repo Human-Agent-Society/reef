@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 
 VERIFIER_DIR = Path("/logs/verifier")
-RESULT_PATH = Path(os.environ.get("SDPO_RESULT_PATH", "/workspace/chemistry.json"))
+RESULT_PATH = Path(os.environ.get("SDPO_RESULT_PATH", "/workspace/learning_curve.json"))
 
 if __name__ == "__main__":
     VERIFIER_DIR.mkdir(parents=True, exist_ok=True)

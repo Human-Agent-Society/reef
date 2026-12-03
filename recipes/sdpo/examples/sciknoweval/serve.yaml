@@ -1,5 +1,6 @@
-# SciKnowEval Chemistry through Reef with the sdpo recipe, for run.py
-# (recipes/sdpo/examples/sciknoweval).
+# One task of SDPO's Table 3 through Reef with the sdpo recipe, for run.py
+# (recipes/sdpo/examples/sciknoweval). The stage's SDPO_TASK chooses the
+# task; the stack is the same for all five tasks.
 #
 # Qwen3-8B fully fine-tuned with the settings of the reference implementation's
 # generalization sweep (lasgroup/SDPO at 7c457fc1b1f6: sdpo.yaml and user.yaml):

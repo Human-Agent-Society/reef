@@ -1,7 +1,9 @@
-"""SDPO on SciKnowEval Chemistry, run inside the task's container: train the served model through Reef.
+"""SDPO on one task of Table 3, run inside the task's container: train the served model through Reef.
 
-For each step, over the question order ``chemistry.question_schedule`` fixes
-from the seed:
+``SDPO_TASK`` names the task: ``chemistry``, ``physics``, ``biology`` or
+``material`` of SciKnowEval, or ``tooluse``. ``tasks.py`` holds each task's
+split, prompts and scorer, and ``sampling.py`` the Reef calls. For each step,
+over the question order ``sampling.question_schedule`` fixes from the seed:
 
     sample  — ``GROUPS_PER_STEP`` questions, each answered
               ``ROLLOUTS_PER_GROUP`` times through Reef at temperature 1, all
@@ -16,7 +18,7 @@ from the seed:
               grid is on-policy
 
 Every ``EVAL_EVERY`` steps, and before the first, the stage evaluates avg@16 on
-the 210 test questions and appends it to ``RESULT_PATH``: that series is the
+the task's test split and appends it to ``RESULT_PATH``: that series is the
 learning curve. The evaluation samples are never reported, so they never become
 training data.
 
@@ -32,7 +34,8 @@ import os
 import time
 from pathlib import Path
 
-import chemistry
+import sampling
+import tasks
 
 # The grid MUST equal serve.yaml's recipe.samples: groups_per_step and rollouts_per_group.
 GROUPS_PER_STEP = int(os.environ.get("SDPO_GROUPS_PER_STEP", "32"))
@@ -48,7 +51,7 @@ STEPS = int(os.environ.get("SDPO_STEPS", "0"))
 #: Stop after the first evaluation past this much pure training time (0 disables the budget).
 TRAINING_HOURS = float(os.environ.get("SDPO_TRAINING_HOURS", "0"))
 TRAIN_TIMEOUT_S = float(os.environ.get("SDPO_TRAIN_TIMEOUT_S", "7200"))
-RESULT_PATH = Path(os.environ.get("SDPO_RESULT_PATH", "/workspace/chemistry.json"))
+RESULT_PATH = Path(os.environ.get("SDPO_RESULT_PATH", "/workspace/learning_curve.json"))
 
 
 def write_record(record: dict) -> None:
@@ -57,47 +60,48 @@ def write_record(record: dict) -> None:
 
 
 def main() -> None:
-    train = chemistry.load_split("train")
-    test = chemistry.load_split("test")
-    schedule = chemistry.question_schedule(len(train), EPOCHS, GROUPS_PER_STEP, SEED)
+    directory = tasks.split_directory(tasks.TASK)
+    train = tasks.load_split(directory, "train")
+    test = tasks.load_split(directory, "test")
+    schedule = sampling.question_schedule(len(train), EPOCHS, GROUPS_PER_STEP, SEED)
     if STEPS:
         schedule = schedule[:STEPS]
-    client = chemistry.make_client(timeout_s=TRAIN_TIMEOUT_S)
+    client = sampling.make_client(timeout_s=TRAIN_TIMEOUT_S)
     # The inference routes serve only a scenario that exists: create it before the first model call.
-    client.post("/reef/scenarios", chemistry.SCENARIO, {"name": chemistry.SCENARIO})
+    client.post("/reef/scenarios", sampling.SCENARIO, {"name": sampling.SCENARIO})
     print(
-        f"[chemistry] {len(train)} training and {len(test)} test questions; {len(schedule)} steps of "
-        f"{GROUPS_PER_STEP}x{ROLLOUTS_PER_GROUP} (seed {SEED}); service {chemistry.SERVICE_URL}, "
-        f"scenario {chemistry.SCENARIO}",
+        f"[{tasks.TASK}] {len(train)} training and {len(test)} test questions; {len(schedule)} steps of "
+        f"{GROUPS_PER_STEP}x{ROLLOUTS_PER_GROUP} (seed {SEED}); service {sampling.SERVICE_URL}, "
+        f"scenario {sampling.SCENARIO}",
         flush=True,
     )
-    steps_before = chemistry.wait_for_training(0, TRAIN_TIMEOUT_S)
+    steps_before = sampling.wait_for_training(0, TRAIN_TIMEOUT_S)
 
     record: dict = {
-        "task": "sciknoweval/chemistry",
+        "task": tasks.TASK,
         "grid": {"groups_per_step": GROUPS_PER_STEP, "rollouts_per_group": ROLLOUTS_PER_GROUP},
         "seed": SEED,
         "planned_steps": len(schedule),
         "evaluations": [],
         "steps": [],
     }
-    initial = chemistry.evaluate(client, test, n=EVAL_SAMPLES, concurrency=EVAL_CONCURRENCY)
+    initial = sampling.evaluate(client, test, n=EVAL_SAMPLES, concurrency=EVAL_CONCURRENCY)
     record["evaluations"].append({"step": 0, "training_seconds": 0.0, **initial})
     write_record(record)
-    print(f"[chemistry step 0] {json.dumps(initial)}", flush=True)
+    print(f"[{tasks.TASK} step 0] {json.dumps(initial)}", flush=True)
 
     training_seconds = 0.0
     for step, question_indices in enumerate(schedule, start=1):
         started = time.time()
-        solved = 0
-        rows = [train[question_index] for question_index in question_indices]
-        grid = chemistry.sample_grid(client, rows, ROLLOUTS_PER_GROUP, concurrency=SAMPLE_CONCURRENCY)
-        for group, (row, rollouts) in enumerate(zip(rows, grid, strict=True)):
+        solved = 0.0
+        questions = [train[question_index] for question_index in question_indices]
+        grid = sampling.sample_grid(client, questions, ROLLOUTS_PER_GROUP, concurrency=SAMPLE_CONCURRENCY)
+        for group, (question, rollouts) in enumerate(zip(questions, grid, strict=True)):
             for rollout, (text, receipt) in enumerate(rollouts):
-                score = float(chemistry.is_correct(text, row["answer"]))
+                score = question.score(text)
                 solved += score
                 client.report(
-                    chemistry.SCENARIO,
+                    sampling.SCENARIO,
                     {
                         "references": [receipt],
                         "score": score,
@@ -106,7 +110,7 @@ def main() -> None:
                         "metadata": {"step": step, "group": group, "rollout": rollout, "teacher_context": ""},
                     },
                 )
-        trained = chemistry.wait_for_training(steps_before + step, TRAIN_TIMEOUT_S)
+        trained = sampling.wait_for_training(steps_before + step, TRAIN_TIMEOUT_S)
         elapsed = time.time() - started
         training_seconds += elapsed
         record["steps"].append(
@@ -120,9 +124,9 @@ def main() -> None:
         )
         print(json.dumps(record["steps"][-1]), flush=True)
         if step == len(schedule) or (EVAL_EVERY and step % EVAL_EVERY == 0):
-            scores = chemistry.evaluate(client, test, n=EVAL_SAMPLES, concurrency=EVAL_CONCURRENCY)
+            scores = sampling.evaluate(client, test, n=EVAL_SAMPLES, concurrency=EVAL_CONCURRENCY)
             record["evaluations"].append({"step": step, "training_seconds": round(training_seconds, 1), **scores})
-            print(f"[chemistry step {step}] {json.dumps(scores)}", flush=True)
+            print(f"[{tasks.TASK} step {step}] {json.dumps(scores)}", flush=True)
             write_record(record)
             # The paper reports the best score within a pure-training budget;
             # the evaluation that crosses it is the run's last.

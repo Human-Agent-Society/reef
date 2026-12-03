@@ -44,8 +44,9 @@ cd recipes/sdpo/examples/sciknoweval
 ./run.sh
 ```
 
-[SDPO on SciKnowEval Chemistry](examples/sciknoweval/README.md) samples 32 questions eight times per step and scores
-the test split every five steps. `SDPO_STEPS=2 ./run.sh` checks the stack.
+[SDPO on SciKnowEval and tool use](examples/sciknoweval/README.md) samples 32 questions eight times per step and
+scores the test split every five steps. `SDPO_TASK` chooses one of the five tasks of Table 3 of the paper; `chemistry`
+is the default. `SDPO_STEPS=2 ./run.sh` checks the stack.
 
 ## Configuration
 
@@ -88,7 +89,7 @@ sdpo/
     algorithm.py         training service: SDPO's settings; a sample's row holds its teacher sequence and weight
     worker.py            GPU workers: the self-teacher's pass before each step, and the loss of each step
   examples/
-    sciknoweval/         the Chemistry split of SciKnowEval on Qwen3-8B
+    sciknoweval/         the five tasks of Table 3 on Qwen3-8B: four SciKnowEval domains and tool use
 ```
 
 The tests are in [`tests/recipes/sdpo/`](../../tests/recipes/sdpo/).
