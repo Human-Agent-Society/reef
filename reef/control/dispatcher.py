@@ -43,6 +43,7 @@ from reef.core.served_models import CACHE_SECONDS
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity
 from reef.core.trajectories import has_image_content
+from reef.core.values import deep_merge
 from reef.evaluation.artifact_endpoint import CandidateArtifacts
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.inference.interfaces import InferenceRuntime
@@ -1193,9 +1194,10 @@ class Dispatcher(
         after this process loaded the scenario, or the deployment's when the runtime refuses the stored config, as
         a load does. ``served`` is what the scenario serves, by component (``served_mapping``).
         ``samples_config`` (and its older name ``record2sample_config``) is the stored
-        ``ScenarioSettings.record2sample_config``. ``job_parameters`` are the
-        recipe's parameters of a training job by the kind of its samples (``PipelineContext.job_parameters``), which a
-        request's ``parameters`` merge into; a kind that the recipe gives none is left out. Raise
+        ``ScenarioSettings.record2sample_config``. ``job_parameters`` are the parameters of a training job by the
+        kind of its samples: the recipe's (``PipelineContext.job_parameters``) over the training component's own
+        defaults (``TrainingComponent.job_defaults``), which is what a job of the kind trains with and what a
+        request's ``parameters`` merge into. A kind that the recipe gives none is left out. Raise
         ``ScenarioNotFoundError`` for an unknown scenario.
         """
         with self.locked_scenario(scenario) as current:
@@ -1204,7 +1206,11 @@ class Dispatcher(
                 effective_serving = current.effective_serving_config(settings.serving_config)
             except ValueError:
                 effective_serving = current.effective_serving_config(ServingConfig())
-            job_parameters = current.stepping_trainers()[0].trainer.pipeline.sample2job.context.job_parameters
+            stepping = current.stepping_trainers()[0].trainer
+            job_parameters = stepping.pipeline.sample2job.context.job_parameters
+            # The job loop reads the component's defaults again when it submits a job, and they are not part of a
+            # job's ID (``reef.train.jobs.JobLoop.submit``). Here they tell a client what a job would train with.
+            component = None if stepping.job_loop is None else stepping.job_loop.component
             return {
                 "scenario": scenario,
                 "training_mode": (
@@ -1219,7 +1225,12 @@ class Dispatcher(
                 "samples_config": settings.record2sample_config,
                 # The older name of samples_config.
                 "record2sample_config": settings.record2sample_config,
-                "job_parameters": {kind: dict(parameters) for kind, parameters in job_parameters.items()},
+                "job_parameters": {
+                    kind: (
+                        dict(parameters) if component is None else deep_merge(component.job_defaults(kind), parameters)
+                    )
+                    for kind, parameters in job_parameters.items()
+                },
             }
 
     def listed_imported_tasks(self, scenario: str) -> tuple[ListedSample, ...]:

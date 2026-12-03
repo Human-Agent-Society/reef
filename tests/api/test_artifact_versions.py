@@ -72,6 +72,27 @@ def restart(tmp_path: Path, backend_factory) -> tuple[Dispatcher, ImportingCompo
 
 
 @pytest.mark.unit
+def test_the_settings_report_the_components_defaults_under_the_recipes_job_parameters(tmp_path) -> None:
+    value, _, _ = dispatcher(tmp_path, job_defaults={"batch_size": 4})
+    value.get_or_create_scenario("math")
+    # What a job of each kind trains with: the recipe names the objective, and the component the batch size.
+    assert value.scenario_settings("math")["job_parameters"] == {
+        kind: {"objective": "sft", "batch_size": 4} for kind in ("trajectory", "task")
+    }
+    value.close()
+
+
+@pytest.mark.unit
+def test_the_settings_report_the_recipes_job_parameters_of_a_component_without_defaults(tmp_path) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    value.get_or_create_scenario("math")
+    assert value.scenario_settings("math")["job_parameters"] == {
+        kind: {"objective": "sft"} for kind in ("trajectory", "task")
+    }
+    value.close()
+
+
+@pytest.mark.unit
 def test_the_status_names_each_components_active_artifact_and_training_start(tmp_path) -> None:
     """Both start at the root snapshot; training moves both, activation moves only the active one, and train-from
     moves only the training start."""
