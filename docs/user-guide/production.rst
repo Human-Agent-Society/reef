@@ -376,7 +376,9 @@ On a GPU host with Reef and SGLang, run ``python -m reef.inference.remote --port
 ``REEF_REMOTE_CONTROL_TOKEN`` and ``REEF_REMOTE_INFERENCE_TOKEN`` set to two different values. Set the same variables on the Reef host, and
 ``inference.remote.url`` (prefer HTTPS). The control token can start model code and replace weights. One runtime
 controls the component, and stopping it stops the engines. Reef checks the component every 30 seconds and reloads
-adapters after a restart.
+adapters after a restart. When the GPU host sees Reef's files at the same paths, as on one host or on a shared
+filesystem, add ``--shared-filesystem`` to the command and set ``inference.remote.shared-filesystem: true``. A new
+full-weight version then loads from Reef's files in place, without an upload.
 
 **Train all parameters on Spindle.**
 

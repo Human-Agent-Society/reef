@@ -399,9 +399,12 @@ def test_local_inference_component_listens_on_loopback_and_records_its_address(t
         str(port),
         "--work-dir",
         str(tmp_path / "run" / INFERENCE_COMPONENT_PROCESS),
+        "--shared-filesystem",
         "--ray-address",
         "10.0.0.1:6379",
     ]
+    # The component runs on this host, so it reads full weights at the control plane's paths.
+    assert config["reef"]["inference_remote"]["shared_filesystem"] is True
     assert service["ready"][-1] == str(port)
     assert service["ready_timeout"] == 77
     assert config["reef"]["inference_remote"]["control_token_env"] == CONTROL_TOKEN_ENV
