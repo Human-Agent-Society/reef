@@ -50,10 +50,13 @@ class FakeBackuper:
 
 
 class FakeActor:
-    """An actor whose model is a dict of tensors: a bfloat16 weight and an integer buffer."""
+    """An actor whose model is a dict of tensors: a bfloat16 weight and an integer buffer.
 
-    def __init__(self) -> None:
-        self.model = {"w": torch.full((3,), 1.0, dtype=torch.bfloat16), "steps": torch.tensor([0])}
+    ``weight`` is the value of every element of the weight.
+    """
+
+    def __init__(self, weight: float = 1.0) -> None:
+        self.model = {"w": torch.full((3,), weight, dtype=torch.bfloat16), "steps": torch.tensor([0])}
         self.weights_backuper = FakeBackuper(self.model)
         self.active = ACTOR_TAG
         self.loaded: list[tuple[str, str]] = []

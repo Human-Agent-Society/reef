@@ -136,7 +136,7 @@ def test_the_written_out_teacher_pass_is_the_library_pass(
     assert set(run.first["distill_teacher_topk_ids"][1][0].tolist()) == set(
         student_logits[1].topk(top_k).indices.tolist()
     )
-    # The copy starts from the weights that the job starts with: in the first step of a job the teacher has the
+    # The copy starts from the weights that the run starts with: in the first step of a run the teacher has the
     # student's weights, at every rate. The first sample's teacher sequence is 6, 5, then the reply 2, 3.
     teacher_logits = torch.outer(torch.tensor([5.0, 2.0]), torch.arange(1, PASS_VOCAB_SIZE + 1).float()).sin()
     torch.testing.assert_close(

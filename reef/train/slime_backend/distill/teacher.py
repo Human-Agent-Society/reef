@@ -12,7 +12,10 @@ the actor up, switches the teacher in, runs, and switches the actor back,
 so the trained weights are what the step starts from. Loading and seeding
 happen lazily in the first pre-train hook rather than at actor init: a
 colocated actor sleeps between the two with its process groups retired,
-and the backup walks the model through them.
+and the backup walks the model through them. Each job runs new workers, so
+a moving copy that continues across jobs (``teacher_across_jobs``) is saved
+with every rollout's Megatron checkpoint, and the job that continues from
+that rollout continues the copy (``MovingCopy.save``).
 
 The pass is Slime's own ``forward_only`` over the teacher sequences the
 samples class built (the teacher's prompt ids followed by the student's response
@@ -41,6 +44,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -82,6 +86,14 @@ class TeacherWeights(ABC):
     def switch_out(self, actor: Any) -> None:
         """Put the actor's weights back."""
 
+    def save(self, actor: Any, path: Path) -> None:
+        """Write to ``path`` the state that the teacher of a job continuing from this rollout starts from.
+
+        A teacher whose weights a later job finds again on its own (the current weights, another model's
+        checkpoint) writes nothing.
+        """
+        return
+
 
 class CurrentWeights(TeacherWeights):
     """The student's current weights: the pass runs on the model as it is."""
@@ -96,28 +108,70 @@ class CurrentWeights(TeacherWeights):
 class MovingCopy(TeacherWeights):
     """A copy of the weights that moves toward the policy by ``update_rate`` before every pass.
 
-    The copy is seeded from the actor's weights before its first pass: on a
-    fresh start the base model's, the reference's starting teacher; on a
-    restart from a Megatron checkpoint the resumed weights, since the copy
-    an interrupted run had moved is not checkpointed. It lives in the backups
-    under ``TEACHER_TAG`` with a float32 accumulator beside it, so the small
-    updates the reference applies do not vanish in bfloat16 rounding; a rate
-    of 0 keeps the seed as it is.
+    Values: ``update_rate`` is in [0, 1); a rate of 0 keeps the seed as it is. ``across_jobs`` is a bool: whether
+    the copy continues from the copy that the loaded checkpoint holds, and whether :meth:`save` writes the copy.
+    ``loaded_teacher_file`` is the file of the copy in the checkpoint that the worker loaded, or None when the worker
+    loaded no checkpoint. The copy reads the file only with ``across_jobs``. The constructor checks the three
+    domains. The copy lives in the backups under ``TEACHER_TAG`` with a float32 accumulator beside it, so the small
+    updates the reference applies do not vanish in bfloat16 rounding.
+    Purpose: the SDFT and SDPO references' regularized teacher, ``teacher = (1 - rate) * teacher + rate * policy``
+    once per optimizer step. :func:`teacher_weights` makes it from the settings. :func:`compute_teacher_rows` reads
+    it through :meth:`switch_in` and :meth:`switch_out` for each teacher pass, and :func:`save_process_teacher`
+    writes it with each checkpoint. The update before the pass of step ``t`` uses the weights that step ``t`` starts
+    with, which are the weights after step ``t - 1``: the references' update after each optimizer step.
+
+    Before its first pass in a worker the copy is seeded (:meth:`seed`) from the actor's weights, the weights that
+    the job starts with. Each job runs new workers, so without ``across_jobs`` the copy moves only between the steps
+    of one job. With ``across_jobs`` the seed is the copy in ``loaded_teacher_file``, which the job that saved the
+    loaded checkpoint wrote with :meth:`save`. So the copy moves once per optimizer step from the first job's weights
+    through every job. A checkpoint saved without a copy starts one from its own weights.
     """
 
-    def __init__(self, update_rate: float) -> None:
+    def __init__(
+        self, update_rate: float, *, across_jobs: bool = False, loaded_teacher_file: Path | None = None
+    ) -> None:
         if not 0 <= update_rate < 1:
             raise ValueError(f"a moving copy needs an update rate in [0, 1), got {update_rate}")
+        if not isinstance(across_jobs, bool):
+            raise ValueError(f"a moving copy's across_jobs must be a bool, got {across_jobs!r}")
+        if loaded_teacher_file is not None and not isinstance(loaded_teacher_file, Path):
+            raise ValueError(
+                f"a moving copy's loaded_teacher_file must be a Path or None, got {loaded_teacher_file!r}"
+            )
         self._update_rate = update_rate
+        self.across_jobs = across_jobs
+        self.loaded_teacher_file = loaded_teacher_file
         self._accumulator: dict[str, torch.Tensor] = {}
+
+    def seed(self, actor: Any) -> None:
+        """Back the teacher up under ``TEACHER_TAG``: with ``across_jobs`` the copy in ``loaded_teacher_file`` when
+        that file exists, else the actor's weights.
+
+        Raises ``ValueError`` when the saved copy names other tensors than the actor's model holds.
+        """
+        backuper = actor.weights_backuper
+        backuper.backup(TEACHER_TAG)
+        teacher_backup = backuper.get(TEACHER_TAG)
+        saved_file = self.loaded_teacher_file if self.across_jobs else None
+        if saved_file is not None and saved_file.is_file():
+            seed_tensors = torch.load(saved_file, map_location="cpu", weights_only=True)
+            if set(seed_tensors) != set(teacher_backup):
+                raise ValueError(
+                    f"the moving teacher in {saved_file} has other tensors than the model: "
+                    f"{sorted(set(seed_tensors) ^ set(teacher_backup))[:5]}"
+                )
+            for name, tensor in teacher_backup.items():
+                tensor.copy_(seed_tensors[name])
+        else:
+            seed_tensors = teacher_backup
+        if self._update_rate > 0.0:
+            for name, tensor in seed_tensors.items():
+                self._accumulator[name] = tensor.float() if tensor.is_floating_point() else tensor.clone()
 
     def switch_in(self, actor: Any) -> None:
         backuper = actor.weights_backuper
         if TEACHER_TAG not in backuper.backup_tags:
-            backuper.backup(TEACHER_TAG)
-            if self._update_rate > 0.0:
-                for name, tensor in backuper.get(TEACHER_TAG).items():
-                    self._accumulator[name] = tensor.float() if tensor.is_floating_point() else tensor.clone()
+            self.seed(actor)
         backuper.backup(ACTOR_TAG)
         if self._update_rate > 0.0:
             mix_teacher_weights(self._accumulator, backuper.get(ACTOR_TAG), self._update_rate)
@@ -128,6 +182,21 @@ class MovingCopy(TeacherWeights):
 
     def switch_out(self, actor: Any) -> None:
         actor._switch_model(ACTOR_TAG)
+
+    def save(self, actor: Any, path: Path) -> None:
+        """With ``across_jobs``, write the copy to ``path``: the float32 accumulator, or at a rate of 0 the seed.
+        Without it, write nothing: the next job starts its own copy.
+
+        A worker saves a rollout after it trained it, so the copy is seeded: the step's pass ran before the
+        training. The file is complete or absent: it is written under another name and then renamed.
+        """
+        if not self.across_jobs:
+            return
+        state = self._accumulator if self._update_rate > 0.0 else actor.weights_backuper.get(TEACHER_TAG)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial_file = path.with_name(f"{path.name}.partial")
+        torch.save(dict(state), partial_file)
+        partial_file.replace(path)
 
 
 class SeparateCheckpoint(TeacherWeights):
@@ -157,13 +226,15 @@ class SeparateCheckpoint(TeacherWeights):
         actor._switch_model(ACTOR_TAG)
 
 
-def teacher_weights(settings: DistillAlgorithmSettings) -> TeacherWeights:
-    """The weights the settings' teacher runs on."""
+def teacher_weights(settings: DistillAlgorithmSettings, loaded_teacher_file: Path | None = None) -> TeacherWeights:
+    """The weights the settings' teacher runs on. A moving copy gets ``loaded_teacher_file`` (:class:`MovingCopy`)."""
     if settings.teacher == "separate":
         return SeparateCheckpoint(settings.teacher_checkpoint)
     if settings.teacher_update_rate >= 1.0:
         return CurrentWeights()
-    return MovingCopy(settings.teacher_update_rate)
+    return MovingCopy(
+        settings.teacher_update_rate, across_jobs=settings.teacher_across_jobs, loaded_teacher_file=loaded_teacher_file
+    )
 
 
 #: Log-probs are stored in float16; the floor keeps every stored value inside
@@ -171,18 +242,51 @@ def teacher_weights(settings: DistillAlgorithmSettings) -> TeacherWeights:
 TEACHER_LOG_PROB_FLOOR = -1.0e4
 #: The teacher of this process: ``process_teacher_weights`` builds it at its first call.
 _TEACHER: TeacherWeights | None = None
+#: The file of the moving teacher in the Megatron checkpoint that this process loaded, or None when it loaded none.
+#: ``continue_process_teacher`` sets it, and ``process_teacher_weights`` gives it to the teacher that it builds.
+process_loaded_teacher_file: Path | None = None
+
+
+def continue_process_teacher(loaded_teacher_file: Path) -> None:
+    """Make the moving copy of this worker process continue from ``loaded_teacher_file`` (:class:`MovingCopy`).
+
+    The actor calls it when it loads a Megatron checkpoint, before its first teacher pass. ``loaded_teacher_file``
+    is the file of the copy in that checkpoint, which :func:`save_process_teacher` wrote.
+    """
+    global process_loaded_teacher_file
+    process_loaded_teacher_file = loaded_teacher_file
 
 
 def process_teacher_weights(settings: DistillAlgorithmSettings) -> TeacherWeights:
     """The teacher's weights of this worker process.
 
-    The first call builds them from ``settings`` (:func:`teacher_weights`). Each later call returns the same
-    object, so a copy that moves toward the policy keeps its state from one step to the next.
+    The first call builds them from ``settings`` and ``process_loaded_teacher_file`` (:func:`teacher_weights`).
+    Each later call returns the same object, so a copy that moves toward the policy keeps its state from one step
+    to the next.
     """
     global _TEACHER
     if _TEACHER is None:
-        _TEACHER = teacher_weights(settings)
+        _TEACHER = teacher_weights(settings, process_loaded_teacher_file)
     return _TEACHER
+
+
+def process_teacher_saves() -> bool:
+    """Whether the teacher of this worker process writes a copy with each checkpoint (:meth:`MovingCopy.save`).
+
+    True only for a moving copy that continues across jobs. The actor's checkpoint save reads it, so that a process
+    without such a teacher computes no file name.
+    """
+    return isinstance(_TEACHER, MovingCopy) and _TEACHER.across_jobs
+
+
+def save_process_teacher(actor: Any, path: Path) -> None:
+    """Save the teacher of this worker process to ``path`` (:meth:`TeacherWeights.save`).
+
+    The actor's checkpoint save calls it. A process whose steps ran no teacher pass has no teacher and writes
+    nothing.
+    """
+    if _TEACHER is not None:
+        _TEACHER.save(actor, path)
 
 
 def pack_forward_schedule(lengths: list[int], budget: int) -> list[list[int]]:
@@ -479,11 +583,14 @@ __all__ = [
     "TeacherTopKAtSelectedIds",
     "TeacherWeights",
     "compute_teacher_rows",
+    "continue_process_teacher",
     "gather_teacher_log_probs",
     "gather_teacher_topk",
     "mix_teacher_weights",
     "pack_forward_schedule",
+    "process_teacher_saves",
     "process_teacher_weights",
+    "save_process_teacher",
     "student_topk_ids",
     "teacher_weights",
 ]

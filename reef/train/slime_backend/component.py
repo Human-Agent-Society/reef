@@ -471,7 +471,8 @@ class SlimeJobRunner(SlimeJobs):
         data = job.read_data()
         rollout_metrics: dict[str, Any] = {}
         # A trajectory that serving recorded carries no tokens: the component renders it with the trained model's
-        # chat template, and the actor computes its log-probabilities with the weights of this job's start.
+        # chat template, and the actor computes its log-probabilities with the weights of this job's start. A
+        # sample whose stage wrote the tokens that serving sampled keeps them; only its teacher request renders.
         if needs_rendering(data):
             data, left_out = rendered_job_data(data, self.chat_template())
             if left_out:

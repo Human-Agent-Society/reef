@@ -16,8 +16,11 @@ divergence (1 for an ordinary sample; SDPO gives a rollout whose teacher
 read no privileged information 0, so it stays in the step's mean without
 a target). Alignment is exact by construction and checked here: a sequence
 whose tail is not the student's response would make the teacher pass score
-the wrong positions. Torch-free: the driver imports this module, the
-workers the other two.
+the wrong positions. The policy row's ``rollout_log_probs`` are the
+sampler's log-probabilities of a sample that recorded them, as SDPO's
+samples do. The batch carries them only when every row has them. The
+loss's importance weight then reads them. Torch-free: the driver imports
+this module, the workers the other two.
 """
 
 from __future__ import annotations
@@ -88,6 +91,10 @@ class DistillAlgorithmSettings:
     #: (the SDFT reference's ref_model_mixup_alpha). 1 makes the current policy the teacher, 0 freezes the initial
     #: weights.
     teacher_update_rate: float = 0.01
+    #: For a 'self' teacher below update rate 1: true continues the moving teacher that the loaded checkpoint holds.
+    #: The teacher then moves once per optimizer step, from the first job's weights through every job of the run.
+    #: False starts it from the weights of each job's start. With another teacher the value has no effect.
+    teacher_across_jobs: bool = False
     #: For a 'separate' teacher: its checkpoint, loaded into the actor's layout beside the student's weights.
     teacher_checkpoint: str = ""
     #: The teacher engine's base URL.
@@ -96,8 +103,8 @@ class DistillAlgorithmSettings:
     teacher_model_path: str = ""
     #: The deadline of one scoring request of the teacher engine, in seconds.
     teacher_timeout: float = 300.0
-    #: The cap of the truncated importance-sampling weight between the policy and the rollout engine's log-probs,
-    #: averaged over the response. 0 turns it off.
+    #: The cap of the truncated importance-sampling weight between the policy and the sampler's log-probabilities
+    #: when the samples carry them, else the log-probabilities of the weights of the job's start. 0 turns it off.
     importance_sampling_cap: float = 2.0
     #: Average the correction weights over each sequence, or apply them at each token.
     importance_sampling_level: str = "sequence"
@@ -132,6 +139,8 @@ class DistillAlgorithmSettings:
             )
         if not _is_finite(self.teacher_update_rate) or not 0 <= self.teacher_update_rate <= 1:
             raise ValueError("distill teacher_update_rate must be a number in [0, 1]")
+        if not isinstance(self.teacher_across_jobs, bool):
+            raise ValueError("distill teacher_across_jobs must be a boolean")
         if not isinstance(self.teacher_checkpoint, str):
             raise ValueError("distill teacher_checkpoint must be a path string")
         if not isinstance(self.teacher_url, str) or not isinstance(self.teacher_model_path, str):

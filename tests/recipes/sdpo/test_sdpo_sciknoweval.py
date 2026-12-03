@@ -93,9 +93,10 @@ def test_the_question_schedule_shuffles_each_epoch_and_drops_only_the_tail(chemi
 
 @pytest.mark.unit
 def test_the_grid_is_sampled_in_one_pool_and_kept_in_group_and_rollout_order(chemistry) -> None:
-    served = []
+    served, payloads = [], []
 
     def inference_with_record(scenario, path, payload):
+        payloads.append(payload)
         served.append(payload["messages"][1]["content"])
         receipt = f"receipt-{len(served)}"
         return {"choices": [{"message": {"content": f"<answer>\nA\n</answer> {receipt}"}}]}, receipt
@@ -108,6 +109,8 @@ def test_the_grid_is_sampled_in_one_pool_and_kept_in_group_and_rollout_order(che
     assert sorted(served) == sorted([ROW["prompt"]] * 3 + ["Another question?"] * 3)
     assert [len(rollouts) for rollouts in grid] == [3, 3]
     assert all(text.endswith(receipt) for rollouts in grid for text, receipt in rollouts)
+    # The samples stage trains the sampled token IDs: every training call asks for them and their log-probs.
+    assert all(payload["logprobs"] is True and payload["return_token_ids"] is True for payload in payloads)
 
 
 @pytest.mark.unit

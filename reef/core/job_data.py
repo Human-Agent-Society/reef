@@ -81,6 +81,8 @@ class TrajectorySample:
         """The training fields: the tokens and the loss mask once the sample is rendered or rolled out, and the
         fields that a recipe adds. A task rollout of a training component also carries ``rollout_log_probs`` and
         ``artifact_id``, and the sampler's ``topk_indices`` and ``topk_log_probs`` when the component records them.
+        A stage that writes the tokens that serving sampled also writes their ``rollout_log_probs``
+        (``reef.samples.samples.SampledTokens``).
         Arrays are JSON lists."""
         training = self.metadata.get("training", {})
         if not isinstance(training, Mapping):

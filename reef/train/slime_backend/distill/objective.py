@@ -14,7 +14,8 @@ loss follows ``distil_trainer.py`` of the SDFT reference
 position of the student's on-policy sample, the divergence between the
 teacher's next-token distribution and the student's; the per-sample mean
 over the trained response tokens, weighted by the truncated
-importance-sampling ratio against the rollout engine's log-probs (averaged
+importance-sampling ratio against the sampler's log-probabilities when the
+samples carry them, else against the weights of the job's start (averaged
 over the response, or applied per token as the SDPO reference does) and by
 the sample's own weight from the wire row.
 
@@ -472,15 +473,21 @@ def truncated_importance_weights(
 ) -> tuple[list[torch.Tensor] | None, dict[str, torch.Tensor]]:
     """Per sample, the truncated importance weight ``min(p / q, cap)`` of its response, and the weights' metrics.
 
-    ``p`` is the probability that the current weights give a sampled token. ``q`` is its probability under the
-    weights of the job's start: ``batch["log_probs"]`` when the actor computed it, else this step's own values.
-    At the ``token`` level a sample's weight is ``[R]``, one value for each token
-    (:func:`token_importance_weights`). At the ``sequence`` level it is one number, the mean over the tokens
+    ``p`` is the probability that the current weights give a sampled token. ``q`` is the sampler's probability of
+    the token when the rows carry the sampler's log-probabilities, ``batch["rollout_log_probs"]``. The samples then
+    recorded what serving sampled, as SDPO's do. Else ``q`` is its probability under the weights of the job's
+    start: ``batch["log_probs"]`` when the actor computed it, else this step's own values. A distillation family
+    trains one optimizer step for each rollout, so ``p`` is also the probability under the weights of the job's
+    start. With the sampler's ``q`` the token weight is SDPO's rollout correction, ``min(exp(old - rollout), cap)``;
+    without it the weight is 1 up to numerics. At the ``token`` level a sample's weight is ``[R]``, one value for
+    each token (:func:`token_importance_weights`). At the ``sequence`` level it is one number, the mean over the tokens
     that ``loss_masks`` keeps (:func:`sequence_importance_weight`). The weights carry no gradient.
 
     Returns ``(weights, metrics)``. A ``cap`` of 0 turns the correction off: the value is ``(None, {})``.
-    Each metric is a sum of per-sample means, as ``sum_of_sample_mean`` gives it: the weight, the log-probability
-    of the sampled tokens now and at the job's start, and the absolute difference of the two.
+    Each metric is a sum of per-sample means, as ``sum_of_sample_mean`` gives it: the weight
+    (``distill_is_weight``), the log-probability of the sampled tokens under ``p`` (``distill_student_log_prob``)
+    and under ``q`` (``distill_rollout_log_prob``), and the absolute difference of the two
+    (``distill_log_prob_abs_diff``).
     """
     from slime.backends.megatron_utils.loss import get_log_probs_and_entropy
 
@@ -495,9 +502,14 @@ def truncated_importance_weights(
             response_lengths=batch["response_lengths"],
             with_entropy=False,
         )
-        # The old-policy log-probabilities of the weights of the job's start: the actor's when it computed them,
-        # else this step's own, which are the same, as a distill family trains one optimizer step per rollout.
-        rollout_log_probs = batch.get("log_probs") or [values.detach() for values in outputs["log_probs"]]
+        # q: the sampler's log-probabilities when the rows carry them. Else the old-policy log-probabilities of the
+        # weights of the job's start: the actor's when it computed them, else this step's own, which are the same,
+        # as a distill family trains one optimizer step per rollout.
+        rollout_log_probs = (
+            batch.get("rollout_log_probs")
+            or batch.get("log_probs")
+            or [values.detach() for values in outputs["log_probs"]]
+        )
         if level == "token":
             # This is the correction's own f(p / q) = min(p / q, cap); the clamp on the log ratio only
             # moves ratios below about 2e-9, where the weight is negligible and exp would underflow.
@@ -520,7 +532,7 @@ def truncated_importance_weights(
         metrics["distill_is_weight"] = sum_of_sample_mean(torch.cat(weights))
     else:
         metrics["distill_is_weight"] = torch.stack(weights).sum()
-    # How far the policy moved from the job's start on the trained tokens.
+    # How far the trained weights are from q on the trained tokens: from the sampler, or from the job's start.
     metrics["distill_student_log_prob"] = sum_of_sample_mean(student_log_probs)
     metrics["distill_rollout_log_prob"] = sum_of_sample_mean(engine_log_probs)
     metrics["distill_log_prob_abs_diff"] = sum_of_sample_mean((student_log_probs - engine_log_probs).abs())

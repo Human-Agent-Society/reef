@@ -2,17 +2,20 @@
 
 The report reader ``report_score`` lives in ``reef.samples.reports``.
 ``recorded_request`` and ``recorded_response`` read the messages, tools and
-answer text of a recorded inference; the sample builders turn one inference
-record — or an ordered multi-call rollout — into a ``TrajectorySample`` with the
-tensors the training component requires.
+answer text of a recorded inference, and ``recorded_sampled_tokens`` the token
+IDs and log-probabilities that its response returned; the sample builders turn
+one inference record — or an ordered multi-call rollout — into a
+``TrajectorySample`` with the tensors the training component requires.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
+from reef.core.atif_payloads import response_metrics
 from reef.core.chat_rendering import flatten_content
 from reef.core.job_data import TrajectorySample
 from reef.core.records_types import AgentRecord
@@ -74,6 +77,63 @@ def recorded_response(payload: Mapping[str, Any]) -> str:
     """The text of a recorded inference's response: the final assistant message, or empty when it has none."""
     message = recorded_response_message(payload)
     return "" if message is None else flatten_content(message.get("content"))
+
+
+@dataclass(frozen=True)
+class SampledTokens:
+    """The tokens of one recorded call as the serving engine read and sampled them, with its log-probabilities.
+
+    Values: ``prompt_ids`` is a non-empty list of the token IDs of the prompt that the engine read. ``response_ids``
+    is a non-empty list of the token IDs that the engine sampled, in order. Each ID is an int of at least 0.
+    ``log_probs`` holds one finite float for each entry of ``response_ids``: the engine's log-probability of that
+    token when it sampled it. The constructor checks these conditions.
+    Purpose: ``recorded_sampled_tokens`` reads it from the response of a recorded call. A samples stage writes it
+    into the training fields of a sample of that call (``training_fields``), so that the training component trains
+    the sampled tokens as they are.
+    """
+
+    prompt_ids: list[int]
+    response_ids: list[int]
+    log_probs: list[float]
+
+    def __post_init__(self) -> None:
+        if not self.prompt_ids or not self.response_ids:
+            raise ValueError("sampled tokens need one or more prompt tokens and one or more sampled tokens")
+        if any(isinstance(token, bool) or not isinstance(token, int) or token < 0 for token in self.prompt_ids):
+            raise ValueError("prompt token IDs must be non-negative ints")
+        if any(isinstance(token, bool) or not isinstance(token, int) or token < 0 for token in self.response_ids):
+            raise ValueError("sampled token IDs must be non-negative ints")
+        if len(self.log_probs) != len(self.response_ids):
+            raise ValueError(
+                f"the response has {len(self.log_probs)} log-probabilities for {len(self.response_ids)} sampled tokens"
+            )
+        if any(not isinstance(value, float) or not math.isfinite(value) for value in self.log_probs):
+            raise ValueError("sampled log-probabilities must be finite floats")
+
+    def training_fields(self) -> dict[str, list[int] | list[float]]:
+        """The training fields of a sample of the call: ``tokens`` is ``prompt_ids`` then ``response_ids``,
+        ``loss_mask`` a 1 for each sampled token, and ``rollout_log_probs`` is ``log_probs``."""
+        return {
+            "tokens": [*self.prompt_ids, *self.response_ids],
+            "loss_mask": [1] * len(self.response_ids),
+            "rollout_log_probs": list(self.log_probs),
+        }
+
+
+def recorded_sampled_tokens(payload: Mapping[str, Any]) -> SampledTokens | None:
+    """The sampled tokens of a recorded inference, as its response returned them, or None when it lacks them.
+
+    A response holds them when its request asked: ``"return_token_ids": true`` returns the token IDs of the prompt
+    and of the reply, and ``"logprobs": true`` the log-probability of each sampled token. ``response_metrics``
+    reads them from where each protocol keeps them. The result is None when the response has no prompt token IDs,
+    no sampled token IDs or no log-probabilities. ``ValueError``: the three do not form a ``SampledTokens``, such as
+    a different count of log-probabilities and sampled tokens.
+    """
+    response = payload.get("response")
+    metrics = response_metrics(response) if isinstance(response, Mapping) else None
+    if metrics is None or not {"prompt_token_ids", "completion_token_ids", "logprobs"} <= metrics.keys():
+        return None
+    return SampledTokens(metrics["prompt_token_ids"], metrics["completion_token_ids"], metrics["logprobs"])
 
 
 def common_prefix_length(left: list[int], right: list[int]) -> int:

@@ -278,8 +278,10 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
 
     # --- optional class attributes (defaults shown; ``supports_multiple_epochs`` and ``rollout_unit`` are
     # ``WeightAlgorithm``'s) ---
-    #: Whether the family trains on rows whose rollout log-probabilities come from Slime's own engines, as dataset
-    #: jobs do; every other family trains rows without them, so it refuses ``--use-rollout-logprobs``.
+    #: Whether Slime takes the family's old-policy log-probabilities from the sampler's log-probabilities that the
+    #: rows carry (``rollout_log_probs``), as for dataset jobs, which Slime's own engines sample. Every other family
+    #: refuses ``--use-rollout-logprobs``: the actor computes them. A loss that reads the sampler's log-probabilities
+    #: itself, as the distillation families' importance weight does, needs no flag.
     accepts_rollout_logprobs: bool = False
     advantages: Literal["required", "forbidden", "optional"] = "optional"
     forbidden_advantages_message: str | None = None
@@ -634,11 +636,10 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
         if actual_loss != self.loss_type:
             raise RuntimeError(f"{source} requires --loss-type {self.loss_type}, got {actual_loss!r}")
         if getattr(args, "use_rollout_logprobs", False) and not self.accepts_rollout_logprobs:
-            # Serving returns no log-probabilities: the actor computes the old-policy log-probabilities of each row
-            # with the weights of the job's start.
+            # The actor computes the old-policy log-probabilities of each row with the weights of the job's start.
             raise RuntimeError(
-                f"{source} trains rows without rollout log-probabilities: remove --use-rollout-logprobs, so that "
-                "the actor computes the old-policy log-probabilities"
+                f"{source} does not take the old-policy log-probabilities from its rows: remove "
+                "--use-rollout-logprobs, so that the actor computes them"
             )
         self.validate_specific_args(args, source)
 

@@ -5,12 +5,12 @@ when it starts. Before a worker trains the samples of a job, which is one comple
 ``sdpo_actor_pre_train`` once, with those samples. It then calls ``sdpo_loss`` for each micro-batch, with the
 logits of the training forward pass.
 
-A sample holds two token sequences. Control gives their requests (``jobs.py``), and the training service renders
-them:
+A sample holds two token sequences:
 
-- the student's sequence: the question, then the student's reply;
-- the teacher sequence: the question with a correct sibling's reply or the environment's feedback, then the same
-  reply tokens.
+- The student's sequence is the tokens of the question and of the student's reply, as serving read and sampled
+  them (``samples.py``).
+- The teacher sequence is the question with a correct sibling's reply or the environment's feedback, then the same
+  reply tokens. Control writes its request (``jobs.py``), and the training service renders it.
 
 So the teacher and the student each give a next-token distribution at each token of one reply. The teacher read
 the demonstration and the student did not. The loss moves the student's distribution toward the teacher's. SDPO
@@ -81,8 +81,8 @@ def sdpo_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
 
     # 1. The self-teacher is a copy of the model's weights. Before each pass it moves toward the trained weights
     #    by ``teacher_update_rate``, 0.05 by default: 0 keeps the weights of the start, and 1 is the trained
-    #    model itself. The copy lives in the worker and starts from the weights that the job starts with. An
-    #    SDPO job is one optimizer step, so the teacher of a step has the weights that the step starts with.
+    #    model itself. An SDPO job is one optimizer step, so the copy continues across jobs: each rollout's
+    #    checkpoint holds it, and the next job's worker loads it. It starts from the first job's weights.
     self_teacher = process_teacher_weights(settings)
 
     # 2. Two forward passes without gradients. The first runs on the trained weights over each student's
@@ -132,8 +132,10 @@ def sdpo_loss(
     sample_weights = batch_sample_weights(batch)
 
     # 5. Truncated importance weights: min(p / q, ``importance_sampling_cap``) for each sampled token, where p is
-    #    its probability under the trained weights and q under the weights that the job started with. At SDPO's
-    #    ``token`` level each token has its own weight. A cap of 0 gives no weights.
+    #    its probability under the trained weights and q its probability when serving sampled it, which the
+    #    sample recorded. The job is one optimizer step from the weights that sampled the step, so this is the
+    #    reference's rollout correction. At SDPO's ``token`` level each token has its own weight. A cap of 0 gives
+    #    no weights.
     importance_weights, metrics = truncated_importance_weights(
         args,
         batch,

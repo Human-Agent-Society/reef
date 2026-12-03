@@ -70,6 +70,21 @@ def reply_text(name: str) -> str:
     return f"<think>hmm</think>Answer from {name}"
 
 
+#: The token IDs of the prompt that serving read for each call of the tests.
+PROMPT_IDS = [21, 22, 23]
+
+
+def sampled_ids(name: str) -> list[int]:
+    """The token IDs that serving sampled for the call ``name``: one for each character of its reply. ``CharTemplate``
+    renders none of them, so a test sees that the trainer's reply tokens are the sampled ones."""
+    return [1000 + ord(char) for char in reply_text(name)]
+
+
+def sampled_log_probs(name: str) -> list[float]:
+    """The sampler's log-probability of each token of ``sampled_ids(name)``."""
+    return [-0.01 * (index + 1) for index in range(len(reply_text(name)))]
+
+
 def push(
     target: TrainingPipeline,
     rollout: int,
@@ -81,19 +96,23 @@ def push(
     artifact_id: str | None = "slime-v3",
     question: list[dict[str, Any]] | None = None,
     suffix: str = "",
+    sampled: bool = True,
 ) -> None:
     name = f"s{step}g{group}r{rollout}{suffix}"
+    choice: dict[str, Any] = {"message": {"role": "assistant", "content": reply_text(name)}}
+    response: dict[str, Any] = {"choices": [choice]}
+    if sampled:
+        # What serving returns for a request with "logprobs": true and "return_token_ids": true.
+        choice["token_ids"] = sampled_ids(name)
+        choice["logprobs"] = {"content": [{"token": "t", "logprob": value} for value in sampled_log_probs(name)]}
+        response["prompt_token_ids"] = PROMPT_IDS
     target.push(
         AgentRecord.create(
             scenario="science",
             request_type=RequestType.INFERENCE,
             agent_record_id=name,
             artifact_id=artifact_id,
-            payload={
-                "messages": question or QUESTION,
-                "tools": TOOLS,
-                "response": {"choices": [{"message": {"role": "assistant", "content": reply_text(name)}}]},
-            },
+            payload={"messages": question or QUESTION, "tools": TOOLS, "response": response},
         )
     )
     body = SDPOReport(step=step, group=group, rollout=rollout, score=score, teacher_context=feedback).to_dict(
@@ -227,14 +246,48 @@ def test_solution_can_take_priority_over_feedback_and_prompt_truncates_right() -
     push(target, 1, feedback="Do not include this feedback when a solution exists.")
     batch = target.build_job_data(2)
     assert "Do not include" not in teacher_prompt(1, batch)
-    # The component cuts the rendered teacher prompt to two tokens on the right and keeps the reply whole.
+    # The component cuts the rendered teacher prompt to two tokens on the right and keeps the sampled reply whole.
     template = CharTemplate()
     teacher = batch.samples[1].metadata["teacher"]
     prompt = template.render(teacher["messages"], TOOLS, prompt=True)
     rendered, _ = rendered_job_data(batch, template)
-    reply_ids = rendered.samples[1].training["tokens"][-len(reply_text("s0g0r1")) :]
     assert len(prompt) > 2
-    assert rendered.samples[1].training["teacher_tokens"] == [*prompt[:2], *reply_ids]
+    assert rendered.samples[1].training["teacher_tokens"] == [*prompt[:2], *sampled_ids("s0g0r1")]
+
+
+@pytest.mark.unit
+def test_a_sample_trains_the_ids_and_log_probs_that_serving_sampled() -> None:
+    target = processor()
+    push(target, 0, score=1.0)
+    push(target, 1)
+    batch = target.build_job_data(2)
+    names = ("s0g0r0", "s0g0r1")
+    for sample, name in zip(batch.samples, names, strict=True):
+        assert sample.training["tokens"] == [*PROMPT_IDS, *sampled_ids(name)]
+        assert sample.training["loss_mask"] == [1] * len(sampled_ids(name))
+        assert sample.training["rollout_log_probs"] == sampled_log_probs(name)
+    # The component renders only the teacher's request; the student's sequence stays the sampled one.
+    template = CharTemplate()
+    rendered, left_out = rendered_job_data(batch, template)
+    assert left_out == ()
+    for sample, name in zip(rendered.samples, names, strict=True):
+        prompt = template.render(sample.metadata["teacher"]["messages"], TOOLS, prompt=True)
+        assert sample.training["tokens"] == [*PROMPT_IDS, *sampled_ids(name)]
+        assert sample.training["teacher_tokens"] == [*prompt, *sampled_ids(name)]
+    # The wire row takes the sampler's log-probabilities to the loss.
+    rows = [SdpoAlgorithm().shape_sample_row(sample) for sample in rendered.samples]
+    data = to_slime_rollout_data(
+        {"loss": "sdpo", "samples": rows, "rollout_ids": [0, 1], "external_step_sizes": [2]}, SDPO
+    )
+    assert data["rollout_log_probs"] == [sampled_log_probs(name) for name in names]
+    assert data["teacher_tokens"] == [sample.training["teacher_tokens"] for sample in rendered.samples]
+
+
+@pytest.mark.unit
+def test_a_call_without_the_sampled_tokens_does_not_train() -> None:
+    target = processor()
+    with pytest.raises(ValueError, match='"return_token_ids": true'):
+        push(target, 0, sampled=False)
 
 
 @pytest.mark.unit

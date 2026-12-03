@@ -6,11 +6,14 @@ of this module run there:
 - ``SDPOGrouping`` holds the reports of one sampling step together until the step's grid is complete. SDPO needs
   the whole step at once: the demonstration for an attempt is another attempt at the same question.
 - ``SDPOSamples.make_sample`` turns one report into one sample: the student's call as it ran, with the attempt's
-  score, its coordinates, and the texts that the teacher's request is made of.
+  score, its coordinates, the texts that the teacher's request is made of, and the tokens that serving sampled.
 
-The stage does not write the teacher's request, because one report does not know the other attempts of its step.
-Control writes it when it builds the data of the job (``jobs.py``). The stage renders no tokens: the training
-service renders the requests with the model's chat template (``reef.core.chat_rendering``).
+The sample trains the token IDs that the serving engine read and sampled. It keeps the sampler's log-probability of
+each sampled token for the loss's importance weight (``reef.samples.samples.SampledTokens``). The training request
+asks serving for them with ``"logprobs": true`` and ``"return_token_ids": true``. The stage does not write the
+teacher's request, because one report does not know the other attempts of its step. Control writes it when it
+builds the data of the job (``jobs.py``), and the training service renders it with the model's chat template
+(``reef.core.chat_rendering``).
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from reef.core.trajectories import make_trajectory
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.distill import student_call, student_sample
+from reef.samples.samples import recorded_sampled_tokens
 
 
 @dataclass(frozen=True)
@@ -120,10 +124,12 @@ class SDPOSamples(ReportSamples):
 
     Values: the fields of ``ReportSamples``; ``settings`` is an ``SDPOSettings``, ``grouping`` an
     ``SDPOGrouping`` of the settings' grid, and each report owns its inference record.
-    Purpose: ``SDPORecipe.samples`` names it. ``make_sample`` returns the student's call as a trajectory sample
-    whose metadata holds, under ``sdpo``, what ``SDPOJobData`` reads to write the teacher's request. It raises
-    ``ValueError`` for a report that is no ``SDPOReport``, for coordinates outside the grid, for a report without
-    a finite score, and for a request that does not end with a user message.
+    Purpose: ``SDPORecipe.samples`` names it. ``make_sample`` returns the student's call as a trajectory sample.
+    Its training fields are the call's sampled tokens (``SampledTokens.training_fields``), and its metadata holds,
+    under ``sdpo``, what ``SDPOJobData`` reads to write the teacher's request. It raises ``ValueError`` for a
+    report that is no ``SDPOReport``, for coordinates outside the grid, and for a report without a finite score. It
+    also raises it for a request that does not end with a user message, and for a call whose response has no
+    sampled tokens.
     """
 
     settings_type = SDPOSettings
@@ -153,11 +159,22 @@ class SDPOSamples(ReportSamples):
         if not messages or messages[-1].get("role") != "user":
             raise ValueError("SDPO's reprompt template needs a request that ends with the user's question")
 
-        # 3. The sample keeps what the teacher's request is made of: the attempt's place in the grid, the
+        # 3. The sample trains the tokens that serving sampled, as the reference trains its rollout's token IDs: the
+        #    prompt's IDs, the reply's IDs, and the sampler's log-probability of each reply token, which the loss's
+        #    importance weight reads. Reef never makes token IDs from the reply's text, so a call without them does
+        #    not train.
+        sampled = recorded_sampled_tokens(context.ends[0].payload)
+        if sampled is None:
+            raise ValueError(
+                'SDPO trains the tokens that serving sampled: send "logprobs": true and "return_token_ids": true '
+                "in each training request"
+            )
+
+        # 4. The sample keeps what the teacher's request is made of: the attempt's place in the grid, the
         #    question, the reply, which is the demonstration for the other attempts when the attempt is correct,
         #    and the environment's feedback from the report.
         artifact_id = context.ends[0].artifact_id
-        return sample.with_metadata(
+        return sample.with_training(**sampled.training_fields()).with_metadata(
             sdpo={
                 "step": parsed.step,
                 "group": parsed.group,

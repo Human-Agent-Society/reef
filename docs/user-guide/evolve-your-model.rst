@@ -350,9 +350,13 @@ Limits
 
 - **Slime only.** The loss reads the teacher's whole distribution at each token, which Tinker's built-in losses do
   not take.
-- **The teacher of a one-step job is the model as the step starts.** Each job starts its own training workers,
-  and the self-teacher is a copy of the weights that the job starts with. ``teacher-update-rate`` moves the copy
-  between the steps of one job, so it has an effect only when a job holds several steps.
+- **By default, the self-teacher starts again with each job.** Each job starts its own training workers, and the
+  self-teacher is a copy of the weights that the job starts with. So ``teacher-update-rate`` moves the copy only
+  between the steps of one job. With ``teacher-across-jobs: true``, each rollout's checkpoint also holds the copy,
+  and the next job continues it. The copy then moves once per optimizer step through the whole run. The
+  checkpoint holds the copy in float32, which adds four bytes per model parameter. At ``teacher-update-rate: 0``
+  the copy does not move, and the checkpoint holds it in the model's dtype. SDPO, whose job is one step, sets
+  ``teacher-across-jobs``; SDFT does not.
 - **Options outside the method.** A separate teacher (``teacher: separate``), the teacher's values at K tokens
   (``top-k`` above 0) and score centering are options of the shared distillation library. With one of them, the
   two functions call the library's own.
