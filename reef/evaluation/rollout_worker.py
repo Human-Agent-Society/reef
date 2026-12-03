@@ -41,7 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Self, TypeVar, cast
+from typing import Any, Literal, Self, TypeVar, cast
 
 from reef_client.serve import CapturedTurn, has_tools
 
@@ -151,6 +151,28 @@ MAX_VERIFIER_BYTES = 32 * 1024 * 1024
 #: The share of a rollout's model-call time that failed calls of the inference service may take before the rollout
 #: has no score: below it, the agent lost little time to the failures, and its score still judges the model.
 SERVICE_FAILURE_SHARE = 0.05
+#: Provider error codes that indicate a fatal payment, quota, or auth refusal on any turn.
+FATAL_PROVIDER_CODES = frozenset(
+    {
+        "budget_exceeded",
+        "expired_key",
+        "insufficient_quota",
+        "openrouter_credits",
+        "openrouter_key_limit",
+        "openrouter_guardrail_budget",
+        "openrouter_workspace_budget",
+    }
+)
+#: Provider error codes that indicate a transient/retryable refusal rather than a fatal quota/auth stop.
+RETRY_PROVIDER_CODES = frozenset(
+    {
+        "openrouter_in_flight_budget",
+        "auth_provider_unavailable",
+        "no_db_connection",
+    }
+)
+#: HTTP statuses classified as fatal provider payment/auth refusals.
+FATAL_AUTH_OR_PAYMENT_STATUSES = frozenset({401, 402, 403})
 
 
 def harbor_agent(harness: Mapping[str, Any] | None) -> Mapping[str, object]:
@@ -1028,6 +1050,52 @@ class ModelCallRefusal:
         return text
 
 
+@dataclass
+class RolloutCallMetrics:
+    """Structured per-rollout call outcome counters across all turns."""
+
+    total_calls: int = 0
+    succeeded_calls: int = 0
+    fatal_auth_or_payment_calls: int = 0
+    throttled_calls: int = 0
+    server_or_transport_errors: int = 0
+    failed_call_seconds: float = 0.0
+    total_call_seconds: float = 0.0
+
+    def record(self, outcome: Literal["ok", "fatal", "throttled", "service_failure"], duration_s: float) -> None:
+        self.total_calls += 1
+        self.total_call_seconds += duration_s
+        if outcome == "ok":
+            self.succeeded_calls += 1
+            return
+        self.failed_call_seconds += duration_s
+        if outcome == "fatal":
+            self.fatal_auth_or_payment_calls += 1
+        elif outcome == "throttled":
+            self.throttled_calls += 1
+        else:
+            self.server_or_transport_errors += 1
+
+
+def classify_call_outcome(
+    status: int | None, error_code: str | None, limit: UpstreamLimit | None = None
+) -> Literal["ok", "fatal", "throttled", "service_failure"]:
+    """Classify a model call outcome strictly from structured HTTP status, error code, and ``UpstreamLimit``."""
+    if error_code in FATAL_PROVIDER_CODES:
+        return "fatal"
+    if error_code in RETRY_PROVIDER_CODES:
+        return "throttled" if status == 429 else "service_failure"
+    if limit is UpstreamLimit.PAYMENT:
+        return "fatal"
+    if limit is UpstreamLimit.RATE or status == 429:
+        return "throttled"
+    if status is None or status >= 500 or status in {408, 425}:
+        return "service_failure"
+    if status in FATAL_AUTH_OR_PAYMENT_STATUSES:
+        return "fatal"
+    return "ok"
+
+
 class PendingCalls:
     """The captured calls of one evaluation worker that the data store has not kept yet.
 
@@ -1094,12 +1162,21 @@ class RolloutCalls(CaptureObserver):
         self.submitted = 0
         self.all_answered = 0
         self.all_last_refusal: ModelCallRefusal | None = None
+        self.all_fatal_refusal: ModelCallRefusal | None = None
+        self.all_fatal_status: int | None = None
+        self.all_metrics = RolloutCallMetrics()
         self.tool_calls_seen = False
         self.tool_answered = 0
         self.tool_last_refusal: ModelCallRefusal | None = None
+        self.tool_fatal_refusal: ModelCallRefusal | None = None
+        self.tool_fatal_status: int | None = None
+        self.tool_metrics = RolloutCallMetrics()
         self.service_failures = 0
         self.service_failure_seconds = 0.0
         self.last_failed = False
+        self.throttled_calls = 0
+        self.throttled_seconds = 0.0
+        self.last_throttled = False
         self.first_started_at: float | None = None
         self.last_ended_at: float | None = None
         self.lock = threading.Lock()
@@ -1115,25 +1192,63 @@ class RolloutCalls(CaptureObserver):
         with self.lock:
             return self.tool_last_refusal if self.tool_calls_seen else self.all_last_refusal
 
+    @property
+    def fatal_refusal(self) -> ModelCallRefusal | None:
+        with self.lock:
+            return self.tool_fatal_refusal if self.tool_calls_seen else self.all_fatal_refusal
+
+    @property
+    def fatal_status(self) -> int | None:
+        with self.lock:
+            return self.tool_fatal_status if self.tool_calls_seen else self.all_fatal_status
+
+    @property
+    def metrics(self) -> RolloutCallMetrics:
+        with self.lock:
+            return self.tool_metrics if self.tool_calls_seen else self.all_metrics
+
     def call_captured(self, turn: CapturedTurn) -> None:
         # The proxy keeps whatever JSON the endpoint answered; only an object can name a refusal.
         response = turn.response if isinstance(turn.response, Mapping) else None
         limit = refusal_limit(turn.status, response)
         error = response.get("error") if response is not None else None
+        error_code = error.get("code") if isinstance(error, Mapping) else None
+        code_str = error_code if isinstance(error_code, str) else None
         wait = error.get("retry_after_seconds") if isinstance(error, Mapping) else None
         if isinstance(wait, bool) or not isinstance(wait, int) or wait < 0:
             wait = None
         refusal = None if limit is None else ModelCallRefusal(limit, turn.status, wait)
+        outcome = classify_call_outcome(turn.status, code_str, limit)
+        fatal = (
+            refusal
+            if outcome == "fatal" and refusal is not None
+            else (
+                ModelCallRefusal(UpstreamLimit.PAYMENT, turn.status if 400 <= turn.status < 600 else 402, wait)
+                if outcome == "fatal" and code_str in FATAL_PROVIDER_CODES
+                else None
+            )
+        )
+        fatal_http = turn.status if outcome == "fatal" and fatal is None else None
         is_tool_call = isinstance(turn.request, dict) and has_tools(turn.request) and bool(turn.request["tools"])
         with self.lock:
             index = self.next_index
             self.next_index += 1
             self.all_answered += turn.status == 200
             self.all_last_refusal = refusal
+            if fatal is not None and self.all_fatal_refusal is None:
+                self.all_fatal_refusal = fatal
+            if fatal_http is not None and self.all_fatal_status is None:
+                self.all_fatal_status = fatal_http
+            self.all_metrics.record(outcome, turn.duration_s)
             if is_tool_call:
                 self.tool_calls_seen = True
                 self.tool_answered += turn.status == 200
                 self.tool_last_refusal = refusal
+                if fatal is not None and self.tool_fatal_refusal is None:
+                    self.tool_fatal_refusal = fatal
+                if fatal_http is not None and self.tool_fatal_status is None:
+                    self.tool_fatal_status = fatal_http
+                self.tool_metrics.record(outcome, turn.duration_s)
             started = turn.at - turn.duration_s
             self.first_started_at = started if self.first_started_at is None else min(self.first_started_at, started)
             self.last_ended_at = turn.at if self.last_ended_at is None else max(self.last_ended_at, turn.at)
@@ -1141,6 +1256,10 @@ class RolloutCalls(CaptureObserver):
             if self.last_failed:
                 self.service_failures += 1
                 self.service_failure_seconds += turn.duration_s
+            self.last_throttled = outcome == "throttled"
+            if self.last_throttled:
+                self.throttled_calls += 1
+                self.throttled_seconds += turn.duration_s
             self.pending.add()
             try:
                 self.writer.submit(self.keep, evaluation_call(turn, self.rollout, self.attempt, index))
@@ -1167,6 +1286,21 @@ class RolloutCalls(CaptureObserver):
             return (
                 f"the inference service failed {self.service_failures} of {self.next_index} model calls{last}, which "
                 f"took {self.service_failure_seconds:.0f} s of {span:.0f} s of model calls; the rollout has no score"
+            )
+
+    def throttle_failure(self) -> str | None:
+        """The error of a rollout whose sustained rate-limit throttling took at least ``SERVICE_FAILURE_SHARE`` of
+        model-call time (or ended on a throttle), or None."""
+        with self.lock:
+            if not self.throttled_calls or self.first_started_at is None or self.last_ended_at is None:
+                return None
+            span = max(self.last_ended_at - self.first_started_at, 0.0)
+            if not self.last_throttled and self.throttled_seconds < SERVICE_FAILURE_SHARE * span:
+                return None
+            last = ", the last one among them" if self.last_throttled else ""
+            return (
+                f"the model provider rate-limited {self.throttled_calls} of {self.next_index} model calls{last}, "
+                f"which took {self.throttled_seconds:.0f} s of {span:.0f} s of model calls; the rollout has no score"
             )
 
     def keep(self, call: EvaluationCall) -> None:
@@ -1512,6 +1646,16 @@ class EvaluationRolloutWorker(QueueWorker):
                     raise ItemDeferredError(f"waiting for sandbox capacity: {result.error}")
                 if exception_type in SANDBOX_REQUEST_ERRORS:
                     raise ItemFailedError(f"the sandbox service refused the sandbox: {result.error}")
+                fatal_refusal = calls.fatal_refusal
+                if fatal_refusal is None and result.error:
+                    fatal_refusal = calls.all_fatal_refusal
+                if fatal_refusal is not None:
+                    raise ItemFailedError(fatal_refusal.reason())
+                fatal_status = calls.fatal_status
+                if fatal_status is None and result.error:
+                    fatal_status = calls.all_fatal_status
+                if fatal_status is not None and calls.answered:
+                    raise ReefError(f"the model provider refused a model call with HTTP {fatal_status}")
                 last_refusal = calls.last_refusal
                 if last_refusal is None and result.error:
                     # A required tool-less agent step (such as a native sub-agent with ``tools: []``) still fails the
@@ -1526,6 +1670,9 @@ class EvaluationRolloutWorker(QueueWorker):
                     # The agent stopped on a failed call or lost much of its time to them, so a score, 0 above all, would
                     # judge the service. Another attempt can find the service well again.
                     raise ReefError(service_failure)
+                throttle_failure = calls.throttle_failure()
+                if throttle_failure is not None:
+                    raise ReefError(throttle_failure)
                 if not calls.answered:
                     # A verifier can write a reward with no call, so that reward says nothing of the candidate's model. A
                     # trial whose sandbox did not start makes no call either, so the attempt fails with the reason, and
@@ -1712,6 +1859,7 @@ __all__ = [
     "LocalCandidateEndpoints",
     "ModelCallRefusal",
     "PendingCalls",
+    "RolloutCallMetrics",
     "RolloutCalls",
     "RolloutResult",
     "TaskTemplateResult",
