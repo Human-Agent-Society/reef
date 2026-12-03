@@ -41,8 +41,8 @@ class ImportingComponent(StubTrainingComponent):
     ``trained`` counts the submitted jobs.
     """
 
-    def __init__(self, checkpoint_dir) -> None:
-        super().__init__(checkpoint_dir)
+    def __init__(self, checkpoint_dir, *, job_defaults=None) -> None:
+        super().__init__(checkpoint_dir, job_defaults=job_defaults)
         self.restore_order: list[str] = []
         self.inference = ImportingInference(self.restore_order)
 
@@ -92,11 +92,11 @@ def report(index: int) -> AgentRecord:
     return records.report(f"r{index}", f"i{index}")
 
 
-def dispatcher(tmp_path, *, experiment_tracker=None):
+def dispatcher(tmp_path, *, experiment_tracker=None, job_defaults=None):
     initial = tmp_path / "initial"
     initial.mkdir(exist_ok=True)
     (initial / "model.txt").write_text("w0")
-    runtime = ImportingComponent(tmp_path / "exported")
+    runtime = ImportingComponent(tmp_path / "exported", job_defaults=job_defaults)
     backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     value = Dispatcher(
         TestPolicyRecipe(),
