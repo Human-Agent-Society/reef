@@ -121,19 +121,36 @@ def artifacts() -> list[dict] | None:
         return None
 
 
-def training_step_count() -> int | None:
-    """The scenario's training steps so far, or None while the service cannot answer.
+def trained_steps(scenario: dict | None) -> int:
+    """The training steps whose weights the engines serve.
 
-    The stream activates nothing and sets no training start, so each commit of the scenario is a training step.
+    A job writes its submission, its checkpoint and its end as three commits, so ``commit_number``
+    counts three per step and cannot be a step count. A step is trained once its job ended
+    (``finished_jobs``) and the engines serve its weights: until ``served_artifact_id`` is the active
+    weights artifact, the engines still answer from the step before, and a sample taken there
+    measures weights that are being replaced.
     """
+    if scenario is None:
+        return 0
+    finished = scenario.get("finished_jobs")
+    if finished is None:
+        # No job loop: the scenario commits once per step, as it did before jobs existed.
+        return int(scenario["commit_number"])
+    finished = int(finished)
+    weights = (scenario.get("artifacts") or {}).get("weights") or {}
+    served = scenario.get("served_artifact_id")
+    return finished if served is not None and served == weights.get("active") else max(finished - 1, 0)
+
+
+def training_step_count() -> int | None:
+    """The scenario's training steps so far, or None while the service cannot answer."""
     request = urllib.request.Request(f"{SERVICE_URL}/reef/status", headers={"Authorization": f"Bearer {TOKEN}"})
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             payload = json.loads(response.read())
     except (urllib.error.URLError, TimeoutError):
         return None
-    scenario = payload["scenarios"].get(SCENARIO)
-    return 0 if scenario is None else int(scenario["commit_number"])
+    return trained_steps(payload["scenarios"].get(SCENARIO))
 
 
 def serving_artifact() -> str | None:

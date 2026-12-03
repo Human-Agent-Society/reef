@@ -48,6 +48,27 @@ TRAIN_DRAIN_TIMEOUT_S = 7200.0
 SERVICE_GONE = -1
 
 
+def trained_steps(scenario: dict | None) -> int:
+    """The training steps whose weights the engines serve.
+
+    A job writes its submission, its checkpoint and its end as three commits, so ``commit_number``
+    counts three per step and cannot be a step count. A step is trained once its job ended
+    (``finished_jobs``) and the engines serve its weights: until ``served_artifact_id`` is the active
+    weights artifact, the engines still answer from the step before, and a sampled week would measure
+    weights that are being replaced. ``harness.report.trained_steps`` applies the same rule.
+    """
+    if scenario is None:
+        return 0
+    finished = scenario.get("finished_jobs")
+    if finished is None:
+        # No job loop: the scenario commits once per step, as it did before jobs existed.
+        return int(scenario["commit_number"])
+    finished = int(finished)
+    weights = (scenario.get("artifacts") or {}).get("weights") or {}
+    served = scenario.get("served_artifact_id")
+    return finished if served is not None and served == weights.get("active") else max(finished - 1, 0)
+
+
 def training_step_count() -> int | None:
     """Training steps committed so far; ``None`` while the service is busy.
 
@@ -68,9 +89,7 @@ def training_step_count() -> int | None:
         return None
     except TimeoutError:
         return None
-    # This run activates nothing and sets no training start, so each commit of the scenario is a training step.
-    scenario = payload["scenarios"].get(SCENARIO)
-    return 0 if scenario is None else int(scenario["commit_number"])
+    return trained_steps(payload["scenarios"].get(SCENARIO))
 
 
 def wait_for_training() -> int:

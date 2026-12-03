@@ -49,7 +49,7 @@ import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from reef_client import ReefClient
 
@@ -462,10 +462,33 @@ class TrainingStepCount(ABC):
         """The count so far, or ``None`` when the service could not answer just now."""
 
 
+def trained_steps(scenario: dict[str, Any] | None) -> int:
+    """The training steps whose weights the engines serve.
+
+    A job writes its submission, its checkpoint and its end as three commits, so ``commit_number``
+    counts three per step and cannot be a step count. A step is trained once its job ended
+    (``finished_jobs``) and the engines serve its weights: until ``served_artifact_id`` is the active
+    weights artifact, the engines still answer from the step before, and a game week that waits on
+    this count must not play on weights that are being replaced.
+    """
+    if scenario is None:
+        return 0
+    finished = scenario.get("finished_jobs")
+    if finished is None:
+        # No job loop: the scenario commits once per step, as it did before jobs existed.
+        return int(scenario["commit_number"])
+    finished = int(finished)
+    weights = (scenario.get("artifacts") or {}).get("weights") or {}
+    served = scenario.get("served_artifact_id")
+    return finished if served is not None and served == weights.get("active") else max(finished - 1, 0)
+
+
 class ScenarioStatus(TrainingStepCount):
     """The scenario's step on the Reef server status.
 
-    The run activates nothing and sets no training start, so each commit of the scenario is a training step.
+    The count is the steps whose weights the engines serve: a job writes three commits (submission,
+    checkpoint, end), so the commit number counts three per step, and a step counts only once its job
+    ended and ``served_artifact_id`` names the active weights artifact.
     """
 
     def __init__(self, service_url: str, scenario: str, token: str) -> None:
@@ -480,8 +503,7 @@ class ScenarioStatus(TrainingStepCount):
                 payload = json.loads(response.read())
         except (urllib.error.URLError, TimeoutError, ValueError):
             return None
-        scenario = payload["scenarios"].get(self.scenario)
-        return 0 if scenario is None else int(scenario["commit_number"])
+        return trained_steps(payload["scenarios"].get(self.scenario))
 
 
 class TrainingPacer:
