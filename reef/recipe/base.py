@@ -125,7 +125,7 @@ class Recipe:
     @classmethod
     def pipeline_spec(cls) -> PipelineSpec:
         """The recipe's stage classes: :attr:`samples` and :attr:`jobs`."""
-        return PipelineSpec(record2sample=cls.samples, sample2job=cls.jobs)
+        return PipelineSpec(samples=cls.samples, sample2job=cls.jobs)
 
     def activation_rule(self, reference: PluginReference | None = None) -> ActivationRule:
         """The rule that decides whether an artifact that the recipe's trainers make serves: the one ``reference``

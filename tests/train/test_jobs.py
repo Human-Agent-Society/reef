@@ -24,6 +24,7 @@ from reef.core.job_data import JobOutcome
 from reef.core.tasks import write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
+from reef.samples import ReportStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.storage.data.store import NewItem
 from reef.storage.scenario.record_items import ItemRecordStore
@@ -512,14 +513,21 @@ def test_a_running_job_the_component_does_not_know_ends_failed_and_keeps_the_sta
 
 
 class EndedJobs(ThresholdSamples):
-    """Threshold samples that keep each job outcome the pipeline gives them, in order."""
+    """Threshold samples whose stage keeps each job outcome the pipeline gives it, in order (``outcomes``)."""
 
     def __init__(self, context: PipelineContext) -> None:
         super().__init__(context)
         self.outcomes: list[JobOutcome] = []
 
+    def make_stage(self, context: PipelineContext) -> SampleStage:
+        return EndedJobsStage(self, context)
+
+
+class EndedJobsStage(ReportStage):
+    samples: EndedJobs
+
     def job_ended(self, outcome: JobOutcome) -> None:
-        self.outcomes.append(outcome)
+        self.samples.outcomes.append(outcome)
 
 
 @pytest.mark.unit
@@ -530,7 +538,7 @@ def test_the_pipeline_learns_a_jobs_outcome_exactly_when_the_commit_of_its_end_s
         stages.append(EndedJobs(context))
         return TrainingPipeline(
             context,
-            record2sample=stages[-1],
+            samples=stages[-1],
             sample2job=ThresholdJobData(context, None, 1),
         )
 

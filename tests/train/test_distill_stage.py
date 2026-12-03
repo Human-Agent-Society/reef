@@ -77,7 +77,7 @@ def distill_pipeline(record2sample_type: type[DistillSamples] = DistillSamples, 
     context = PipelineContext("science", TeacherContextReport)
     return TrainingPipeline(
         context,
-        record2sample=record2sample_type(context, DistillSamplesSettings(**config)),
+        samples=record2sample_type(context, DistillSamplesSettings(**config)),
         sample2job=DistillJobData(context, None, None),
     )
 

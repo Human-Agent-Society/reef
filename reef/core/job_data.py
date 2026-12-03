@@ -404,7 +404,7 @@ class JobOutcome:
     encodes as JSON and that Reef records without reading, such as a task job's ``rollout_rewards``;
     ``error`` is a non-empty string exactly when ``event`` is ``failed``. Purpose: the weight trainer's job
     loop makes it when it commits a job's end and keeps the last one in its state; the samples service gives it to the
-    samples class (``Samples.job_ended``).
+    samples class's stage (``SampleStage.job_ended``).
     """
 
     job_id: str

@@ -60,6 +60,8 @@ logger = logging.getLogger(__name__)
 TASK_ROLLOUTS_FILE = "task-rollouts.jsonl"
 #: How often a rollout that waits for a lock of another loop looks again.
 LOCK_POLL_SECONDS = 0.2
+#: How long the end of a rollout's own loop waits for the logging callbacks that the rollout's model calls queued.
+LOGGING_FLUSH_SECONDS = 10.0
 #: The Slime generate function of a task job's prompts.
 GENERATE_FUNCTION_PATH = "reef.train.slime_backend.harbor_rollouts.generate_task_rollout"
 #: The only rollout function that runs a prompt's generate function with these failure and abort rules.
@@ -455,6 +457,38 @@ class ThreadLoggingWorker(LoggingWorker):
             worker = self.workers[thread]
         worker.ensure_initialized_and_enqueue(async_coroutine)
 
+    def thread_worker(self) -> LoggingWorker | None:
+        """The ``LoggingWorker`` of the calling thread, or None when the thread queued no callback."""
+        with self.guard:
+            return self.workers.get(threading.get_ident())
+
+
+def end_rollout_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """End ``loop``, the loop of one rollout, on the thread that ran it.
+
+    First the logging callbacks that the rollout's model calls queued on this thread's worker run, for up to
+    ``LOGGING_FLUSH_SECONDS``: the worker's task belongs to the loop, so a callback that is still queued when the loop
+    closes never runs. Then the tasks that the rollout left (an agent or an SDK can leave some) are cancelled, and the
+    loop closes.
+    """
+    worker = logging_worker.GLOBAL_LOGGING_WORKER
+    thread_worker = worker.thread_worker() if isinstance(worker, ThreadLoggingWorker) else None
+    if thread_worker is not None:
+        try:
+            loop.run_until_complete(asyncio.wait_for(thread_worker.flush(), LOGGING_FLUSH_SECONDS))
+        except TimeoutError:
+            logger.warning(
+                "the logging callbacks of a rollout did not end within %s seconds; the rest are dropped",
+                LOGGING_FLUSH_SECONDS,
+            )
+    left = asyncio.all_tasks(loop)
+    for leftover in left:
+        leftover.cancel()
+    if left:
+        loop.run_until_complete(asyncio.gather(*left, return_exceptions=True))
+    loop.run_until_complete(loop.shutdown_asyncgens())
+    loop.close()
+
 
 def use_thread_logging_workers() -> None:
     """Give litellm a ``ThreadLoggingWorker`` as its logging worker of the process, once in the process.
@@ -585,14 +619,7 @@ class HarborRolloutSession:
             try:
                 return loop.run_until_complete(task)
             finally:
-                # An agent or an SDK can leave tasks behind; they end with this rollout's loop.
-                left = asyncio.all_tasks(loop)
-                for leftover in left:
-                    leftover.cancel()
-                if left:
-                    loop.run_until_complete(asyncio.gather(*left, return_exceptions=True))
-                loop.run_until_complete(loop.shutdown_asyncgens())
-                loop.close()
+                end_rollout_loop(loop)
 
         finished = asyncio.get_running_loop().run_in_executor(self.threads, run)
         try:

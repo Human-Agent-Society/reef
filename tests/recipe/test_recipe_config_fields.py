@@ -62,7 +62,7 @@ class StagedRecipe(WeightTrainingRecipe):
 
     @classmethod
     def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(record2sample=ThresholdSamples, sample2job=ThresholdJobData)
+        return PipelineSpec(samples=ThresholdSamples, sample2job=ThresholdJobData)
 
 
 @pytest.mark.unit
@@ -246,7 +246,7 @@ def test_default_build_uses_declared_stages_and_their_pipeline_config() -> None:
     recipe = StagedRecipe(pipeline_stages=stages)
     trainer = recipe_trainer(recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
 
-    assert isinstance(trainer.pipeline.record2sample, ThresholdSamples)
+    assert isinstance(trainer.pipeline.samples, ThresholdSamples)
     assert isinstance(trainer.pipeline.sample2job, ThresholdJobData)
     assert trainer.job_loop is not None
     # With no activation section, every artifact that training makes serves.
@@ -258,7 +258,7 @@ def test_default_build_uses_declared_stages_and_their_pipeline_config() -> None:
 
 @pytest.mark.unit
 def test_the_pipeline_section_names_its_stages_samples_and_jobs_and_reads_their_older_keys() -> None:
-    spec = PipelineSpec(record2sample=ThresholdSamples, sample2job=ThresholdJobData)
+    spec = PipelineSpec(samples=ThresholdSamples, sample2job=ThresholdJobData)
     new = PipelineSettings.from_setting({"jobs": {"config": {"job_samples": 2}}}, spec=spec, environ={})
     older = PipelineSettings.from_setting({"sample2job": {"config": {"job_samples": 2}}}, spec=spec, environ={})
     assert new == older and new.sample2job.config == {"job_samples": 2}

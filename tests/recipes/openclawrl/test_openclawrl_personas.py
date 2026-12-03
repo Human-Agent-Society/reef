@@ -140,7 +140,7 @@ def test_openclawrl_processor_drops_unfillable_stale_artifact_candidates() -> No
     stage = OpenClawRLSamples(OpenClawRLJudgingSettings(), worker=worker)
     processor = TrainingPipeline(
         context,
-        record2sample=stage,
+        samples=stage,
         sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
     )
     # Two stale leftovers from before a weight swap, then a fresh generation.
@@ -164,7 +164,7 @@ def test_openclawrl_processor_keeps_single_artifact_queue_intact() -> None:
     stage = OpenClawRLSamples(OpenClawRLJudgingSettings(), worker=worker)
     processor = TrainingPipeline(
         context,
-        record2sample=stage,
+        samples=stage,
         sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
     )
     _judged_turns(processor, worker, ["v1", "v1"])

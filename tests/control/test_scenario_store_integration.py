@@ -143,7 +143,7 @@ class FailingStageRecipe(Recipe):
 
     @classmethod
     def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(record2sample=FailingSamples)
+        return PipelineSpec(samples=FailingSamples)
 
 
 class IncompleteRecords(RecordStore):

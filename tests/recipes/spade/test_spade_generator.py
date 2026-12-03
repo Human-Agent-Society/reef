@@ -295,7 +295,7 @@ def test_a_round_of_the_generated_task_recipe_runs_spade_end_to_end(tmp_path: Pa
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    )
+    ).make_stage(context)
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     saved_tasks = generation.task_store.tasks(split="train")
     for task in generated.tasks:

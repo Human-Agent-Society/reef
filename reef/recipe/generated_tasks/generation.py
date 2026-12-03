@@ -169,7 +169,7 @@ class GenerationJob(SupportsReceipt):
     Values: ``receipt`` is ``generation-<generation>``. ``generation`` is a non-negative generation number of
     the task store. ``source_records`` holds the records of the round's source sessions that no complete
     generation used, each record once; it is empty for a description-only generation.
-    Purpose: ``GeneratedTaskSamples.start_round`` makes it; its worker runs it in ``run_generation``.
+    Purpose: ``GeneratedTaskStage.start_round`` makes it; its worker runs it in ``run_generation``.
     """
 
     generation: int
@@ -188,7 +188,7 @@ class GenerationOutcome(SupportsReceipt):
     is complete in the task store. A complete generation holds in ``tasks`` its published train tasks, and its
     ``error`` is empty or names a delivery to the generator that failed. An
     incomplete generation ran out of attempts: it holds no task, and ``error`` names the last failure.
-    Purpose: the worker hands it back from ``run``; ``GeneratedTaskSamples.finished_rounds`` turns it into a
+    Purpose: the worker hands it back from ``run``; ``GeneratedTaskStage.finished_rounds`` turns it into a
     ``RoundResult``.
     """
 
@@ -217,7 +217,7 @@ class DeliveryOutcome(SupportsReceipt):
 
     Values: ``receipt`` is ``DELIVERY_RECEIPT``. ``error`` is the error of the last generation whose delivery
     failed, or empty when every deliverable generation reached the generator.
-    Purpose: the worker hands it back; ``GeneratedTaskSamples.finished_rounds`` reads ``error`` into its status.
+    Purpose: the worker hands it back; ``GeneratedTaskStage.finished_rounds`` reads ``error`` into its status.
     """
 
     error: str

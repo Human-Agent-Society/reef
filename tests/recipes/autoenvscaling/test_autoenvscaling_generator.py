@@ -871,7 +871,7 @@ def test_a_round_of_the_generated_task_recipe_runs_autoenvscaling_end_to_end(tmp
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    )
+    ).make_stage(context)
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
         # The end of the task job saves each task's training rewards, from the training component's rollout.
@@ -898,7 +898,7 @@ def test_an_outage_that_makes_no_task_leaves_the_round_incomplete_so_a_restart_g
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION, generation_attempts=2),
         task_generator=generator,
         generator_client=service,
-    )
+    ).make_stage(context)
     outcome = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     generation.close()
     assert not outcome.is_complete and "the sandbox did not start" in outcome.error
@@ -927,7 +927,7 @@ def test_a_task_whose_calibration_rollouts_cannot_run_leaves_the_generation_comp
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    )
+    ).make_stage(context)
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
         generation.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.5, 0.5)))

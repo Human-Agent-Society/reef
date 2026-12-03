@@ -391,8 +391,8 @@ def test_build_dispatcher_hands_the_pipeline_section_to_the_recipe(stub_reposito
     # A stage the section leaves out is the recipe's own, with no config.
     assert stages is not None and stages.sample2job.plugin_class.__name__ == "GeneratedTaskJobData"
     assert stages.sample2job.config == {}
-    assert stages.record2sample is not None and stages.record2sample.plugin_class.__name__ == "GeneratedTaskSamples"
-    assert stages.record2sample.config == {"generator": generator}
+    assert stages.samples is not None and stages.samples.plugin_class.__name__ == "GeneratedTaskSamples"
+    assert stages.samples.config == {"generator": generator}
 
 
 @pytest.mark.unit
@@ -472,7 +472,7 @@ def test_build_dispatcher_gives_a_stage_key_to_the_record_to_sample_stage_only(s
 
     # The key belongs to the samples class; the training component never receives it.
     assert "prm_m" not in dispatcher.job_components[0].config
-    assert dispatcher.recipe.stages().record2sample.config == {"prm_m": 2}
+    assert dispatcher.recipe.stages().samples.config == {"prm_m": 2}
     dispatcher.recipe.stages().build(PipelineContext("s")).close()
 
 

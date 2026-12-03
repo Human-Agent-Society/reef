@@ -44,7 +44,8 @@ The features: training methods, training, evaluation, serving and agents.
   - `dataset/`: built-in recipe that trains with Slime on a prompt dataset.
   - `generated_tasks/`: built-in recipe that trains on generated tasks.
   - `sft/`: built-in recipe for supervised fine-tuning.
-- **`samples/`**: picks the records to train on and turns them into samples.
+- **`samples/`**: picks the records to train on and turns them into samples: the samples class that a recipe
+  writes, and the stage that Reef runs around it.
   - `service/`: the samples service.
   - `generator/`: the generator, a process that `reef serve` starts beside the services. It writes Harbor tasks, checks them and runs them.
 - **`train/`**: runs training. It builds the data of each job and sends it to a backend.

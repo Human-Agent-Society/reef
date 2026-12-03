@@ -439,7 +439,7 @@ def test_a_weight_stage_in_manual_trains_the_samples_that_a_request_names():
     context = PipelineContext("s", training_mode="manual")
     pipeline = TrainingPipeline(
         context,
-        record2sample=InferenceSamples(),
+        samples=InferenceSamples(),
         sample2job=WeightJobData(context, None, None),
     )
     pipeline.push(inference("a"))
@@ -483,7 +483,7 @@ def test_status_shows_how_far_a_partly_filled_batch_still_has_to_go():
     context = PipelineContext("s", training_mode="auto")
     pipeline = TrainingPipeline(
         context,
-        record2sample=InferenceSamples(),
+        samples=InferenceSamples(),
         sample2job=CountedJobData(context, 6, None),
     )
     assert pipeline.status() == {"ready_samples": 0, "buffer_size": 6}
@@ -510,7 +510,7 @@ def test_processor_uses_shared_data_and_one_batch_assembly_hook(records, build, 
     def trajectory_pipeline(context, job_samples=None):
         return TrainingPipeline(
             context,
-            record2sample=InferenceSamples(),
+            samples=InferenceSamples(),
             sample2job=TrajectoryJobData(context, None, job_samples),
         )
 
@@ -1539,8 +1539,8 @@ def test_every_mode_keeps_the_samples_beyond_the_next_job_for_later_jobs(caplog,
             for index in range(20):
                 fail(index)
         # Every ready unit is saved as items, which consumes its records; nothing is released untrained.
-        assert processor.record2sample.ready_units == {}
-        retention = processor.record2sample.releasable_record_ids()
+        assert processor.stage.ready_units == {}
+        retention = processor.stage.releasable_record_ids()
         assert {f"inf-{i}" for i in range(20)} | {f"rep-{i}" for i in range(20)} <= retention
         assert not [record for record in caplog.records if record.name == "reef.train.pipeline"]
         if mode == "manual":

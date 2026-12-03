@@ -233,7 +233,7 @@ def component_stages(
     default the threshold stage with the lag bound ``MAX_ARTIFACT_LAG``, and ``sample2job`` with jobs of one
     sample."""
     config = {"max_artifact_lag": MAX_ARTIFACT_LAG} if record2sample_config is None else dict(record2sample_config)
-    return job_sized_stages(PipelineSpec(record2sample, sample2job), {"record2sample": {"config": config}})
+    return job_sized_stages(PipelineSpec(record2sample, sample2job), {"samples": {"config": config}})
 
 
 @dataclass(frozen=True, kw_only=True)

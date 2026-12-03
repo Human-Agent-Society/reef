@@ -672,7 +672,7 @@ def test_a_stage_that_refuses_its_config_fails_the_scenario_with_a_recipe_config
     """The scenario factory builds the trainers from the recipe's stages, and reports a stage's refusal as an error
     of the recipe's config."""
     stages = PipelineSettings(
-        record2sample=PluginReference(NoSamples, {"typo": 1}), sample2job=PluginReference(NoJobData, {})
+        samples=PluginReference(NoSamples, {"typo": 1}), sample2job=PluginReference(NoJobData, {})
     )
     dispatcher = Dispatcher(
         Recipe(pipeline_stages=stages),

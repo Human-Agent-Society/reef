@@ -22,6 +22,7 @@ without loading an inference backend.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
@@ -71,6 +72,8 @@ class SSEFrameDecoder:
 
     CR = ord("\r")
     LF = ord("\n")
+    #: A line-end byte. The bytes between two of them change the state in one step (``feed_run``).
+    LINE_END = re.compile(rb"[\r\n]")
 
     def __init__(self) -> None:
         self.buffer = bytearray()
@@ -79,36 +82,59 @@ class SSEFrameDecoder:
         self.pending_frame = False
 
     def feed(self, chunk: bytes) -> tuple[bytes, ...]:
-        """Append ``chunk`` and return the frames that it completed, in order."""
+        """Append ``chunk`` and return the frames that it completed, in order.
+
+        Only a line-end byte can end a frame, so the decoder steps byte by byte through the CR and LF bytes alone, and
+        appends each run of other bytes at once: a stream of large events costs one step per line, not per byte.
+        """
         frames: list[bytes] = []
-        for value in chunk:
-            # A CR that ends an empty line may still be the first byte of CRLF.
-            # Delay that frame until the following byte makes the choice clear.
-            if self.pending_frame:
-                if value == self.LF:
-                    self.buffer.append(value)
-                    frames.append(self.take_frame())
-                    continue
-                frames.append(self.take_frame())
-
-            self.buffer.append(value)
-            if self.pending_cr:
-                self.pending_cr = False
-                if value == self.LF:
-                    continue
-
-            if value == self.CR:
-                self.pending_frame = self.after_line_end
-                self.after_line_end = True
-                self.pending_cr = True
-            elif value == self.LF:
-                if self.after_line_end:
-                    frames.append(self.take_frame())
-                else:
-                    self.after_line_end = True
-            else:
-                self.after_line_end = False
+        position = 0
+        for line_end in self.LINE_END.finditer(chunk):
+            if line_end.start() > position:
+                self.feed_run(chunk[position : line_end.start()], frames)
+            self.feed_line_end(chunk[line_end.start()], frames)
+            position = line_end.end()
+        if position < len(chunk):
+            self.feed_run(chunk[position:], frames)
         return tuple(frames)
+
+    def feed_run(self, run: bytes, frames: list[bytes]) -> None:
+        """Append ``run``, one or more bytes that are neither CR nor LF, adding to ``frames`` a frame that it ends.
+
+        The first byte of the run ends a frame held back by a trailing CR, because it is not the LF of a CRLF. After
+        the run, the last line has text, and no CR waits for an LF.
+        """
+        if self.pending_frame:
+            frames.append(self.take_frame())
+        self.buffer += run
+        self.pending_cr = False
+        self.after_line_end = False
+
+    def feed_line_end(self, value: int, frames: list[bytes]) -> None:
+        """Append ``value``, a CR or an LF byte, adding to ``frames`` the frame that it ends, if any."""
+        # A CR that ends an empty line may still be the first byte of CRLF.
+        # Delay that frame until the following byte makes the choice clear.
+        if self.pending_frame:
+            if value == self.LF:
+                self.buffer.append(value)
+                frames.append(self.take_frame())
+                return
+            frames.append(self.take_frame())
+
+        self.buffer.append(value)
+        if self.pending_cr:
+            self.pending_cr = False
+            if value == self.LF:
+                return
+
+        if value == self.CR:
+            self.pending_frame = self.after_line_end
+            self.after_line_end = True
+            self.pending_cr = True
+        elif self.after_line_end:
+            frames.append(self.take_frame())
+        else:
+            self.after_line_end = True
 
     def finalize(self) -> tuple[tuple[bytes, ...], bytes]:
         """End the stream: the frame held back by a trailing CR, if any, and the bytes of an unfinished event.

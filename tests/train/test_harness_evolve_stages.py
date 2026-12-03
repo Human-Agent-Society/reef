@@ -78,7 +78,7 @@ def reports_pipeline(
     """Harness traces from reported scores: the default stages, built directly."""
     return TrainingPipeline(
         context,
-        record2sample=TraceSamples(context),
+        samples=TraceSamples(context),
         sample2job=TraceJobData(context, buffer_size, job_samples),
     )
 
@@ -89,7 +89,7 @@ def records_pipeline(
     """Harness traces from recorded inference traffic, unscored: the inference stages, built directly."""
     return TrainingPipeline(
         context,
-        record2sample=InferenceSamples(),
+        samples=InferenceSamples(),
         sample2job=TraceJobData(context, buffer_size, job_samples),
     )
 
@@ -100,10 +100,10 @@ def _processor() -> TrainingPipeline:
 
 def test_the_default_stages_train_reports_and_the_inference_stages_train_records() -> None:
     reported = harness_stages(buffer_size=6, job_samples=2).build(PipelineContext("s"))
-    assert (type(reported.record2sample), type(reported.sample2job)) == (TraceSamples, TraceJobData)
+    assert (type(reported.samples), type(reported.sample2job)) == (TraceSamples, TraceJobData)
     assert reported.buffer_size == 6
     recorded = harness_stages(inference=True, job_samples=2).build(PipelineContext("s"))
-    assert (type(recorded.record2sample), type(recorded.sample2job)) == (InferenceSamples, TraceJobData)
+    assert (type(recorded.samples), type(recorded.sample2job)) == (InferenceSamples, TraceJobData)
     assert recorded.buffer_size == 2, "the buffer takes one job's data"
 
 
@@ -129,7 +129,7 @@ def test_trace_processor_batches_a_failed_trace() -> None:
     assert sample.metadata.get("reward") == 0.0
     assert recorded_payload(sample)["messages"][0]["content"] == "skill"
     processor.acknowledge(batch.data_id)
-    retention = processor.record2sample.releasable_record_ids()
+    retention = processor.stage.releasable_record_ids()
     assert "rep-1" in retention
 
 
@@ -239,7 +239,7 @@ def test_record_driven_processor_batches_every_n_inferences_unscored() -> None:
     assert {s.metadata.get("reward") for s in batch.samples} == {None}
 
     # The stored samples consume their records; the job data consumes the samples.
-    retention = processor.record2sample.releasable_record_ids()
+    retention = processor.stage.releasable_record_ids()
     assert retention == frozenset({"inf-1", "inf-2"})
 
     consumed = processor.acknowledge(batch.data_id)
@@ -251,7 +251,7 @@ def test_record_driven_processor_releases_reports_untouched() -> None:
     processor = _record_processor()
     processor.push(_report("rep-1", 0.0, ["inf-0"], feedback="ignored"))
     assert not processor.ready(1)
-    retention = processor.record2sample.releasable_record_ids()
+    retention = processor.stage.releasable_record_ids()
     assert retention == frozenset({"rep-1"})
 
     processor.push(_inference("inf-1", {"messages": []}))
@@ -325,7 +325,7 @@ def test_one_job_holds_traces_or_train_tasks_never_both(tmp_path: Path) -> None:
     context = PipelineContext("s", samples=samples.for_trainer(""))
     pipeline = TrainingPipeline(
         context,
-        record2sample=TraceSamples(context),
+        samples=TraceSamples(context),
         sample2job=TrainTaskJobData(context, 4, 1),
     )
     pipeline.push(_inference("inf-1", {"messages": []}))

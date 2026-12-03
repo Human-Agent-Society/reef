@@ -315,6 +315,9 @@ Request providers and engines that serve trained weights.
    ``inference.remote.slot-urls`` : list : []
        Base URLs of further components, each different from inference.remote.url and from each other. Each one serves one more full-weight checkpoint; adapter artifacts refuse it.
 
+   ``inference.remote.shared-filesystem`` : boolean : false
+       Whether the components see the control plane's files at the same paths. A full-weight load then sends the path instead of uploading the files; each component must run with --shared-filesystem. reef serve sets it for the component that it starts on its own host.
+
 Training
 --------
 
