@@ -273,3 +273,22 @@ def test_open_kills_sandbox_and_skips_forwarding_when_check_sandbox_refuses(monk
         CheckingE2BExecutor(api_key="test-key", template="custom", forward_ports=(8000,)).open()
     sandbox.kill.assert_called_once()
     assert forward_calls == []
+
+
+def test_open_refuses_sandbox_options_that_it_sets_itself(monkeypatch):
+    created = []
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            created.append(kwargs)
+            return Mock()
+
+    class OverridingE2BExecutor(E2BExecutor):
+        def sandbox_options(self):
+            return {"metadata": {}, "timeout": 5, "lifecycle": {"on_timeout": "kill"}}
+
+    monkeypatch.setitem(sys.modules, "e2b", SimpleNamespace(Sandbox=FakeSandbox))
+    with pytest.raises(ProgramLaunchError, match="must not set metadata, timeout"):
+        OverridingE2BExecutor(api_key="test-key", template="custom").open()
+    assert created == []

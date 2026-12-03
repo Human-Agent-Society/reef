@@ -27,8 +27,8 @@ from reef.api.settings import ServiceSettings
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.deploy.cli import build_parser
 from reef.deploy.config_utils import PROJECT_ROOT, DeployConfigError, load_config
-from reef.deploy.orchestrator import DeployStartupError, main, run_service
-from reef.deploy.service_config import load_service_settings, service_config_from_mapping
+from reef.deploy.orchestrator import DeployStartupError, load_service_settings, main, run_service
+from reef.deploy.service_config import service_config_from_mapping
 
 
 def build_app(settings, **kwargs):
