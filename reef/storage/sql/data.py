@@ -1300,6 +1300,22 @@ class SQLDataStore(DataStore):
             raise ReefError("the transaction of this create stopped before it wrote the items")
         return pending.outcome
 
+    @contextmanager
+    def create_transaction(
+        self, owner: str, items: Sequence[NewItem], *, generation: str | None = None
+    ) -> Iterator[tuple[Connection, tuple[StoredItem, ...]]]:
+        """Prepare the items, then yield their open write transaction and provisional results.
+
+        Write related rows on the given connection. Leave commit and rollback to the store.
+        An exception in the block rolls back both writes. Prepared files can remain unreferenced.
+        """
+        pending = self.prepare_create(owner, items, generation)
+        with self.transaction() as connection:
+            stored: tuple[StoredItem, ...] = ()
+            if pending.prepared:
+                (stored,) = self.write_creates(owner, [pending], nullcontext(connection))
+            yield connection, stored
+
     def replace_trajectories(self, owner: str, items: Iterable[NewItem], previous_ids: Sequence[str]) -> None:
         """Prepare each trajectory without locking readers or retaining the other documents. Write the prepared
         rows and remove the previous items in one transaction. Segment files from an interrupted preparation are

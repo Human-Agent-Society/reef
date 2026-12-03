@@ -8,7 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
 
 import pytest
@@ -135,6 +135,52 @@ def test_only_the_create_that_stores_an_item_marks_it_inserted(store):
     assert (again.inserted, second.inserted) == (False, True)
     assert again == first
     assert not store.read("acme", "t1").inserted
+
+
+@pytest.mark.parametrize("accept", [False, True])
+def test_a_sql_create_commits_the_items_and_receipt_together(open_durable_store, tmp_path, accept):
+    folder = tmp_path / "example"
+    folder.mkdir()
+    (folder / "instruction.md").write_text("Count the blue squares.")
+    task = NewItem("example", folder, {"kind": "task"})
+    existing = trajectory("earlier")
+    with closing(open_durable_store()) as writer, closing(open_durable_store()) as reader:
+        (original,) = writer.create("acme", [existing])
+        receipts = sqlalchemy.Table(
+            "example_receipt",
+            sqlalchemy.MetaData(schema=writer.items_table.schema),
+            sqlalchemy.Column("sequence", sqlalchemy.BigInteger, primary_key=True),
+        )
+        with writer.transaction() as connection:
+            receipts.create(connection)
+
+        def visible():
+            with reader.engine.connect() as connection:
+                ids = list(
+                    connection.scalars(select(reader.items_table.c.item_id).order_by(reader.items_table.c.sequence))
+                )
+                return ids, list(connection.scalars(select(receipts.c.sequence)))
+
+        decision = nullcontext() if accept else pytest.raises(ValueError, match="job cancelled")
+        with decision, writer.create_transaction("acme", [existing, task]) as (connection, items):
+            prior, added = items
+            assert prior.sequence == original.sequence and not prior.inserted
+            connection.execute(receipts.insert().values(sequence=added.sequence))
+            assert visible() == (["earlier"], [])
+            if not accept:
+                raise ValueError("job cancelled")
+        assert visible() == ((["earlier", "example"], [added.sequence]) if accept else (["earlier"], []))
+        if accept:
+            with writer.create_transaction("acme", [task]) as (_, replay):
+                assert replay[0].sequence == added.sequence and not replay[0].inserted
+        with (
+            pytest.raises(ItemConflictError),
+            writer.create_transaction("acme", [trajectory("discard"), trajectory("earlier", "changed")]),
+        ):
+            pytest.fail("The caller received a conflicting batch")
+        assert reader.read("acme", "discard") is None
+        with writer.create_transaction("acme", []) as (_, empty):
+            assert empty == ()
 
 
 def test_the_same_content_again_changes_nothing_and_other_content_is_a_conflict_that_stores_nothing(store):
