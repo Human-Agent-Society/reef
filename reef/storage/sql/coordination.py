@@ -16,7 +16,6 @@ it never waits behind the writes of a counter.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import time
@@ -103,7 +102,14 @@ from reef.storage.coordination.work_queue import (
     is_finite_time,
 )
 from reef.storage.sql.records import batches
-from reef.storage.sql.setup import enable_wal, postgres_url, prefix_range, validate_postgres_schema
+from reef.storage.sql.setup import (
+    advisory_lock_key,
+    enable_wal,
+    postgres_url,
+    prefix_range,
+    resolve_advisory_lock_namespace,
+    validate_postgres_schema,
+)
 
 
 @dataclass(frozen=True)
@@ -396,8 +402,11 @@ class SQLiteCoordinationDatabase(CoordinationDatabase):
 class PostgresCoordinationDatabase(CoordinationDatabase):
     """The coordination tables in a PostgreSQL schema. All services of a deployment name the same schema."""
 
-    def __init__(self, database_url: str, *, schema: str = "reef_coordination") -> None:
+    def __init__(
+        self, database_url: str, *, schema: str = "reef_coordination", advisory_lock_namespace: str | None = None
+    ) -> None:
         validate_postgres_schema(schema)
+        self.advisory_lock_namespace = resolve_advisory_lock_namespace(schema, advisory_lock_namespace)
         metadata = MetaData(schema=schema)
         super().__init__(coordination_tables(metadata, sqlite=False))
         try:
@@ -406,9 +415,7 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
             )
         except ModuleNotFoundError:
             raise ReefError("the PostgreSQL coordination database requires the reef-infra[postgres] extra") from None
-        key = int.from_bytes(
-            hashlib.sha256(f"reef-coordination-schema:{schema}".encode()).digest()[:8], "big", signed=True
-        )
+        key = advisory_lock_key("reef-coordination-schema", namespace=self.advisory_lock_namespace)
         try:
             with self.engine.begin() as connection:
                 # Serialize the check-then-create of the schema across services that start together.
@@ -1614,7 +1621,12 @@ class SQLWorkQueue(WorkQueue):
 
 
 def open_coordination_database(
-    backend: str, *, directory: Path | None, database_url: str | None = None, schema: str | None = None
+    backend: str,
+    *,
+    directory: Path | None,
+    database_url: str | None = None,
+    schema: str | None = None,
+    advisory_lock_namespace: str | None = None,
 ) -> CoordinationDatabase:
     """The coordination database of a deployment: ``sqlite`` in ``directory`` (in memory when it is None), or
     ``postgres`` at ``database_url`` in ``schema``."""
@@ -1623,7 +1635,11 @@ def open_coordination_database(
     if backend == "postgres":
         if not database_url:
             raise ValueError("the postgres coordination database needs a database URL")
-        return PostgresCoordinationDatabase(database_url, schema=schema or "reef_coordination")
+        return PostgresCoordinationDatabase(
+            database_url,
+            schema=schema or "reef_coordination",
+            advisory_lock_namespace=advisory_lock_namespace,
+        )
     raise ValueError(f"coordination backend must be sqlite or postgres, not {backend!r}")
 
 
@@ -1635,6 +1651,7 @@ def open_coordination(
     record_database_schema: str = "reef_records",
     lease_seconds: float = 60.0,
     default_attempts: int = 3,
+    advisory_lock_namespace: str | None = None,
 ) -> Coordination:
     """The coordination store of a deployment on ``backend``: ``postgres`` uses ``record_database_url`` with the
     schema ``<record_database_schema>_coordination``, so that deployments with their own record schemas keep their
@@ -1643,11 +1660,17 @@ def open_coordination(
     if backend not in ("sqlite", "postgres"):
         raise ValueError(f"the coordination backend is sqlite or postgres, not {backend!r}")
     if backend == "postgres":
+        coord_namespace = (
+            None
+            if advisory_lock_namespace is None
+            else f"{resolve_advisory_lock_namespace(record_database_schema, advisory_lock_namespace)}_coordination"
+        )
         database = open_coordination_database(
             "postgres",
             directory=None,
             database_url=record_database_url,
             schema=f"{record_database_schema}_coordination",
+            advisory_lock_namespace=coord_namespace,
         )
     else:
         database = open_coordination_database("sqlite", directory=Path(agent_record_dir) / "coordination")

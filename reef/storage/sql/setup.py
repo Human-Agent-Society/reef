@@ -3,6 +3,7 @@ the strings that start with a prefix."""
 
 from __future__ import annotations
 
+import hashlib
 import re
 import time
 
@@ -107,3 +108,18 @@ def validate_postgres_schema(schema: str) -> None:
         raise ValueError("record_database_schema must be a lowercase SQL identifier of at most 63 characters")
     if schema == "public" or schema == "information_schema" or schema.startswith("pg_"):
         raise ValueError("record_database_schema must be a dedicated Reef schema")
+
+
+def resolve_advisory_lock_namespace(schema: str, advisory_lock_namespace: str | None) -> str:
+    """Resolve the PostgreSQL advisory-lock namespace, defaulting to ``schema``."""
+    if advisory_lock_namespace is None:
+        return schema
+    if not isinstance(advisory_lock_namespace, str) or not advisory_lock_namespace.strip():
+        raise ValueError("advisory_lock_namespace must be a non-empty string")
+    return advisory_lock_namespace
+
+
+def advisory_lock_key(prefix: str, *parts: str, namespace: str) -> int:
+    """Derive a signed 64-bit PostgreSQL advisory lock key scoped to ``namespace``."""
+    label = ":".join((prefix, namespace, *parts))
+    return int.from_bytes(hashlib.sha256(label.encode()).digest()[:8], "big", signed=True)
