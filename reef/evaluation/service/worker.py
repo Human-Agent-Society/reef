@@ -555,6 +555,11 @@ class EvaluationRolloutWorker(QueueWorker):
                     raise ItemDeferredError(f"waiting for sandbox capacity: {result.error}")
                 if exception_type in SANDBOX_REQUEST_ERRORS:
                     raise ItemFailedError(f"the sandbox service refused the sandbox: {result.error}")
+                fatal_status = calls.fatal_status
+                if fatal_status is None and result.error:
+                    fatal_status = calls.all_fatal_status
+                if fatal_status is not None and calls.answered:
+                    raise ReefError(f"the model provider refused a model call with HTTP {fatal_status}")
                 # A required tool-less agent step (such as a native sub-agent with ``tools: []``) fails the trial
                 # with ``result.error``, so a refusal of the last call counts then.
                 refusal = calls.refusal(trial_failed=bool(result.error))
@@ -567,6 +572,9 @@ class EvaluationRolloutWorker(QueueWorker):
                     # The agent stopped on a failed call or lost much of its time to them, so a score, 0 above all, would
                     # judge the service. Another attempt can find the service well again.
                     raise ReefError(service_failure)
+                throttle_failure = calls.throttle_failure()
+                if throttle_failure is not None:
+                    raise ReefError(throttle_failure)
                 if not calls.answered:
                     # A verifier can write a reward with no call, so that reward says nothing of the candidate's model. A
                     # trial whose sandbox did not start makes no call either, so the attempt fails with the reason, and

@@ -2810,3 +2810,98 @@ def test_rollout_worker_applies_agent_timeout_cap_with_task_directory(tmp_path: 
     assert env_kwargs["sandbox_timeout_secs"] == expected_timeout
     assert isinstance(expected_timeout, int) and isinstance(uncapped_timeout, int)
     assert expected_timeout < uncapped_timeout
+
+
+@pytest.mark.unit
+def test_mid_trial_402_unscores_rollout_even_after_subsequent_200(tmp_path: Path) -> None:
+    """A mid-trial 402/payment refusal followed by a 200 OK main-loop call still unscores the rollout."""
+    lab = CallingLab(2, reward=0.0, fails_after_refusal=False, tool_calls=[True, True])
+    with scripted_provider([WRAPPED_402, ANSWER]) as (url, bodies):
+        queue, (value,), worker, artifacts = provider_rollouts(tmp_path, url, lab)
+        assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert len(bodies) == 2
+    assert item.state == "failed"
+    assert item.result is None
+    assert "402 (payment_required)" in (item.error or "")
+    assert kept_codes(worker, artifacts) == [(402, "payment_required"), (200, None)]
+
+
+@pytest.mark.unit
+def test_mid_trial_sustained_429_unscores_rollout(tmp_path: Path, monkeypatch) -> None:
+    """Sustained mid-trial 429s taking at least SERVICE_FAILURE_SHARE of call time unscore the rollout."""
+    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
+    # 10s of 429 out of 100s total span (10% >= 5% SERVICE_FAILURE_SHARE), ending with 200 OK.
+    calls.call_captured(timed_turn(200, 1000.0, 45.0))
+    calls.call_captured(timed_turn(429, 1045.0, 10.0))
+    calls.call_captured(timed_turn(200, 1055.0, 45.0))
+    calls.close()
+    assert calls.metrics.throttled_calls == 1
+    assert calls.throttle_failure() is not None
+
+
+@pytest.mark.unit
+def test_property_mid_trial_refusal_invariants() -> None:
+    """Property test over arbitrary (status, error_code, duration) sequences across 1..50 turns."""
+    import random
+
+    from reef.evaluation.service.calls import FATAL_PROVIDER_CODES, SERVICE_FAILURE_SHARE
+
+    rng = random.Random(1809)
+    fatal_codes = sorted(FATAL_PROVIDER_CODES)
+    statuses = [200, 401, 402, 403, 429, 500, 502, 503]
+
+    for _ in range(100):
+        n_turns = rng.randint(1, 50)
+        calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
+        now = 1000.0
+        has_fatal = False
+        throttled_s = 0.0
+        total_span = 0.0
+        all_ok = True
+
+        for _ in range(n_turns):
+            status = rng.choice(statuses)
+            duration = rng.uniform(0.5, 20.0)
+            code = rng.choice(fatal_codes) if status in (401, 402, 403) and rng.random() < 0.4 else None
+            if status in (401, 402, 403) or code in FATAL_PROVIDER_CODES:
+                has_fatal = True
+            if status == 429 and code not in FATAL_PROVIDER_CODES:
+                throttled_s += duration
+            if status != 200:
+                all_ok = False
+            resp = (
+                {"error": {"code": code}}
+                if code
+                else (
+                    {"error": {"message": "err"}}
+                    if status >= 400
+                    else {"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}
+                )
+            )
+            turn = CapturedTurn(
+                session_id="",
+                path="/v1/chat/completions",
+                status=status,
+                request={"model": "m", "tools": [{"type": "function"}]},
+                response=resp,
+                receipt=None,
+                client_stream=False,
+                duration_s=duration,
+                at=now + duration,
+            )
+            calls.call_captured(turn)
+            now += duration
+            total_span += duration
+
+        calls.close()
+        if has_fatal:
+            assert calls.metrics.fatal_auth_or_payment_calls > 0
+            assert calls.fatal_refusal is not None or calls.fatal_status is not None
+        if throttled_s >= SERVICE_FAILURE_SHARE * total_span and calls.metrics.throttled_calls > 0:
+            assert calls.throttle_failure() is not None
+        if all_ok:
+            assert calls.fatal_refusal is None
+            assert calls.fatal_status is None
+            assert calls.service_failure() is None
+            assert calls.throttle_failure() is None
