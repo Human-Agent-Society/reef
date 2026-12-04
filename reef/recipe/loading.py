@@ -31,7 +31,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from reef.core.errors import ConfigError
 from reef.core.plugins import PluginConfigError
+from reef.core.reports import report_class_for
 from reef.core.values import deep_merge
 from reef.evaluation.activation import activation_reference
 from reef.recipe.base import Recipe, WeightTrainingRecipe
@@ -101,7 +103,9 @@ def load_recipe(
                 )
             if config.get("activation") is not None:
                 arguments["activation"] = activation_reference(config["activation"])
-        except PluginConfigError as exc:
+            if config.get("report") is not None:
+                arguments["configured_report"] = report_class_for(config["report"])
+        except ConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
         recipe = recipe_class(**arguments, **field_values)
         recipe.build_components(LOADED_RECIPE_SCENARIO)
@@ -127,6 +131,8 @@ def load_composite_recipe(
     raw = config.get("components")
     if not isinstance(raw, Mapping) or not raw:
         raise RecipeConfigError("a composite recipe config requires a non-empty 'components' object")
+    if config.get("report") is not None:
+        raise RecipeConfigError("a composite recipe has no report type of its own: set components.<name>.report")
     for component in raw:
         if component in RESERVED_COMPONENT_NAMES:
             raise RecipeConfigError(

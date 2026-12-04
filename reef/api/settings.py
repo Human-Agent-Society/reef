@@ -661,6 +661,18 @@ class ServiceSettings:
             path=("pipeline",),
         ),
     )
+    #: The report type that replaces the recipe's own ``report``: a ``package.module:ClassName``.
+    report_setting: str | None = field(
+        default=None,
+        metadata=config_metadata(
+            (
+                "The report type of the recipe, a package.module:ClassName of a Report class. Omitted is the "
+                "recipe's own report type. A composite recipe sets it on each component."
+            ),
+            path=("report",),
+            public_path=("recipe", "report"),
+        ),
+    )
     #: The generator ``reef serve`` starts beside the Reef server; ``reef.deploy.generator`` parses it.
     generator_settings: Mapping[str, Any] | None = field(
         default=None,

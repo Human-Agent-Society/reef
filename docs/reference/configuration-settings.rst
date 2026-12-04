@@ -452,6 +452,9 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.algorithm`` : object : {}
        Options of the recipe's algorithm, by name. On Slime, each option is the flag <algorithm>-<name>, and Reef also sets loss-type to the algorithm's. Other backends take no algorithm options. The older key recipe.objective still loads.
 
+   ``recipe.report`` : string : unset
+       The report type of the recipe, a package.module:ClassName of a Report class. Omitted is the recipe's own report type. A composite recipe sets it on each component.
+
    ``activation`` : object : unset
        Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated or a package.module:ClassName) and config (review_kinds for always, min_mean_score for evaluated). Omitted is always.
 

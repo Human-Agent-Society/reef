@@ -114,6 +114,8 @@ class Recipe:
     pipeline_stages: PipelineSettings | None = field(default=None, repr=False, compare=False)
     #: The deployment's ``activation`` section: the rule that activates new artifacts; None is ``always``.
     activation: PluginReference | None = field(default=None, repr=False, compare=False)
+    #: The deployment's ``report`` setting: the report type that replaces :attr:`report`; None keeps :attr:`report`.
+    configured_report: type[Report] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Check ``training_mode`` and the stage classes. A subclass that defines ``__post_init__`` calls this one."""
@@ -153,15 +155,15 @@ class Recipe:
 
     @property
     def report_type(self) -> type[Report] | None:
-        """The typed external-report contract this recipe accepts: the recipe's :attr:`report`.
+        """The typed external-report contract this recipe accepts: the deployment's ``report`` setting
+        (:attr:`configured_report`), else the recipe's :attr:`report`.
 
-        ``None`` keeps ingress open for record-only and computed-feedback recipes. This is a
-        runtime capability, not a dataclass field or recipe configuration.
+        ``None`` keeps ingress open for record-only and computed-feedback recipes.
 
         A ``CompositeRecipe`` declares none of its own: the contract of a deployment is
         ``reef.control.scenario.factory.scenario_report_type``, which reads each component's.
         """
-        return type(self).report
+        return type(self).report if self.configured_report is None else self.configured_report
 
     def build_components(self, scenario: str) -> ScenarioComponents:
         """The components that every snapshot of the named scenario binds, as the recipe's configuration declares
