@@ -200,7 +200,9 @@ class ItemSelection(Selection):
             return
         self.last_write = now
         progress = SelectionProgress(self.item.attempt_count, records_read, samples_created, time.time())
-        self.queue.write_metadata(SAMPLES_QUEUE, self.item.id, PROGRESS_METADATA_KEY, progress.to_json())
+        self.queue.write_metadata(
+            SAMPLES_QUEUE, self.item.id, PROGRESS_METADATA_KEY, progress.to_json(), lease=self.item
+        )
 
 
 def selection_key(scenario: str, component: str) -> str:

@@ -530,6 +530,12 @@ factory builds (`reef/train/component.py <../../reef/train/component.py>`__).
      - Yes
      - The training service runs a job, polls it, and stops it
      - ``status`` returns a ``JobStatus`` with the state and the saved checkpoints
+   * - ``TrainingComponent.run_scope``
+     - No
+     - Another worker takes a job that this worker lost, and this worker decides whether to cancel its local run
+     - The same string for each worker that reaches the same runs, across hosts and restarts; a different string
+       only for independent runs. The default, ``None``, keeps a run whose owner the component cannot tell.
+       ``LocalJobComponent`` gives one ID for each jobs directory.
    * - ``TrainingComponent.import_start(artifact_dir)``
      - Yes
      - A trainer starts training from a version (``train-from``)
