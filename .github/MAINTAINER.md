@@ -215,7 +215,10 @@ comments and may respectfully challenge a request with technical reasoning.
 
 Draft pull requests run lint, type checks, and static Dockerfile checks. Ready
 pull requests automatically run the Python 3.12 source, sandbox, package,
-and combined coverage checks at the same time as lint. Documentation and real-harness
+and combined coverage checks at the same time as lint. The package check runs the
+installed-wheel contracts only when a change can make the wheel differ from the
+source tree, such as a new, removed or renamed file under `reef/`, a new
+third-party import, or a packaging input; pushes to `main` always run them. Documentation and real-harness
 smoke workflows select their jobs from changed paths, including renamed files.
 No maintainer action is needed for this routine feedback.
 
