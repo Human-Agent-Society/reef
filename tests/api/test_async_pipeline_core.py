@@ -15,15 +15,15 @@ from tests.support.serving import wait_for_serving
 from reef.api.app import create_app
 from reef.artifact import Artifact, ArtifactPublicationError, InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, ReefError, RequestType
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
 from reef.inference.interfaces import InferenceHandler
 from reef.observability import ExperimentLogger, ExperimentTracker
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SavedCheckpoint, TrainingJob
-from reef.train.job_queue import JobQueueComponent
-from reef.train.trainer import Trainer
+from reef.train.service.worker import JobQueueComponent
 
 _ASYNC_WAIT_TIMEOUT_S = 10.0
 _ASYNC_WAIT_POLL_S = 0.01
@@ -450,13 +450,13 @@ def test_periodic_metrics_report_backlog_during_training_without_status_reads(st
     started, release = _hold_job_submission(monkeypatch)
     _submit_pair(dispatcher)
     assert started.wait(_ASYNC_WAIT_TIMEOUT_S)
-    # The samples service has not read the second pair yet: hold it, so that the pair's two records are the backlog.
+    # The samples worker has not read the second pair yet: hold it, so that the pair's two records are the backlog.
     samples_release = Event()
     produce_samples = Trainer.produce_samples
 
     def held_samples(self: Trainer, selection=None, served=None) -> bool:
         if not samples_release.wait(_ASYNC_WAIT_TIMEOUT_S):
-            raise TimeoutError("test did not release the held samples service")
+            raise TimeoutError("test did not release the held samples worker")
         return produce_samples(self, selection, served)
 
     monkeypatch.setattr(Trainer, "produce_samples", held_samples)
@@ -467,10 +467,10 @@ def test_periodic_metrics_report_backlog_during_training_without_status_reads(st
     assert sample["records/oldest_unread_age_seconds"] >= 0
     assert sample["training/reserved_job_data"] == 1
     # A ready report leaves the record stage when its sample is stored, so the reserved job data holds none.
-    assert sample["processor/waiting_reports"] == 0
+    assert sample["pipeline/waiting_reports"] == 0
     # The pipeline status is exported too; the default buffer holds the data of one job.
-    assert "processor/ready_samples" in sample
-    assert (sample["processor/job_samples"], sample["processor/buffer_size"]) == (1, 1)
+    assert "pipeline/ready_samples" in sample
+    assert (sample["pipeline/job_samples"], sample["pipeline/buffer_size"]) == (1, 1)
     assert not tracker.events
     samples_release.set()
     release.set()

@@ -5,7 +5,7 @@ from tests.support.harness_jobs import configured_component, evolution_config
 from tests.support.strategies import resolve_task_scorer
 
 from reef.control.scenario.live_objects import LiveObjects
-from reef.deploy.execution import service_executor_config
+from reef.deploy.execution import process_executor_config
 from reef.evaluation.harness import evaluation_selection
 from reef.evaluation.harness.runner import evaluation_executor_config
 from reef.execution.executor import WorkerSpec
@@ -131,8 +131,8 @@ def test_slime_does_not_silently_ignore_generic_topology(role, selection):
 
 def test_services_map_resource_requests_but_do_not_create_replicas(tmp_path):
     execution = {"services": {"workers": 1, "resources": {"cpus_per_worker": 2, "gpus_per_worker": 1}}}
-    config = service_executor_config({"execution": execution}, {}, tmp_path, 30, tmp_path / "config.yaml")
+    config = process_executor_config({"execution": execution}, {}, tmp_path, 30, tmp_path / "config.yaml")
     assert config.workers[0].options == {"num_cpus": 2, "num_gpus": 1}
     execution["services"]["workers"] = 2
     with pytest.raises(ValueError, match="replication"):
-        service_executor_config({"execution": execution}, {}, tmp_path, 30, tmp_path / "config.yaml")
+        process_executor_config({"execution": execution}, {}, tmp_path, 30, tmp_path / "config.yaml")

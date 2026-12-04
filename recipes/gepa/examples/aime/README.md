@@ -5,10 +5,11 @@ archive of candidate prompts, Pareto-sample a parent from it, evaluate that
 parent on a small training minibatch, ask a stronger model to rewrite one
 component in light of what went wrong, keep the child only if it beats its
 parent on that minibatch, then score it on the whole validation set and serve
-the best. `recipes/gepa/` is that algorithm written as a Reef harness evolution
-method - `recipes.gepa:GEPA` under the `evolution:` contract, with the archive
-in the method's `state/archive.json`, which Reef commits with each step - and
-this example is what validates it. The benchmark is the upstream AIME
+the best. `recipes/gepa/` is that algorithm written as a Reef harness recipe -
+`recipes.gepa.recipe:GEPARecipe`, whose method is `recipes.gepa:GEPA` under the
+`evolution:` contract, with the archive in the method's `state/archive.json`,
+which Reef commits with each step - and this example is what validates it. The
+benchmark is the upstream AIME
 quickstart: 45 training problems, 45 validation problems, a sealed 150-problem
 AIME-2025 test split, a 150-call search budget, seed 0. Nothing here imports `gepa`; the two places the example
 reproduces upstream text (the scorer's feedback wording and the epoch-shuffled
@@ -24,7 +25,7 @@ minibatch order) say so in `harness/aime.py`.
 | Reflect on one component and propose a rewrite | `models["reflection"]` (gpt-5) with GEPA's own prompt, over `Inputs` / `Generated Outputs` / `Feedback` records |
 | Accept the child iff it beats the parent on the minibatch | the method runs the child through `services.evaluate` and leaves `harness/` unchanged on a reject, so the step publishes nothing and commits the archive |
 | Full validation pass, then Pareto update | `evolution.evaluation.tasks` is the validation set: the step's evaluation scores the child on it, and the next step reads the per-task scores from the history into the archive |
-| Serve the argmax-mean candidate | the `compare` policy with `statistic: mean` publishes a strict mean improvement over the served tree's validation scores, which the score cache keeps, so the served tree stays the archive's best; it publishes the tree for `GET /reef/harness` |
+| Serve the argmax-mean candidate | the recipe's policy, `compare` with `statistic: mean`, publishes a strict mean improvement over the served tree's validation scores, which the score cache keeps, so the served tree stays the archive's best; it publishes the tree for `GET /reef/harness` |
 
 The request envelope is reproduced by seed files rather than by a custom Pi
 command line: `seed/config/primary.json` sets `defaultTools: []`, which Reef's own
@@ -119,9 +120,9 @@ the iteration's plan as the method will (its parent choice and its three
 training problems), render the tree with a model binding pointed back at the
 embedded service, run each problem as a Pi run, score it, find its
 recorded request by problem text, and report the score against it. The third
-report fills the step's job data (`pipeline.sample2job.config.job_samples: 3`) and schedules the
-training step, which is where the method proposes, the evaluation validates,
-and a win publishes. Rounds stop when the archive reaches the metric-call
+report fills the step's job data (the method's `minibatch_size: 3`, which the
+recipe gives to the job stage) and schedules the training step, which is where
+the method proposes, the evaluation validates, and a win publishes. Rounds stop when the archive reaches the metric-call
 budget.
 
 ## What a run retains

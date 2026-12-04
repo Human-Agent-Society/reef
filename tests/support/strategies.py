@@ -1,4 +1,4 @@
-"""Test-only adapters that wrap a plain function as a Method or a TaskScorer.
+"""Test-only adapters that wrap a plain function as a HarnessAlgorithm or a TaskScorer.
 
 Reef takes harness evolution plugins as classes only. Tests keep their short
 functions through these adapters. A method function takes the job's
@@ -11,7 +11,7 @@ left it). It says what the job did with ``workspace.write_output``. A scorer fun
 import inspect
 
 from reef.evaluation.harness import TaskScorer
-from reef.train.harness_backend import Method
+from reef.train.harness_backend import HarnessAlgorithm
 
 
 def accepts(fn, name):
@@ -19,7 +19,7 @@ def accepts(fn, name):
     return any(parameter.name == name or parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters)
 
 
-class FunctionMethod(Method):
+class FunctionMethod(HarnessAlgorithm):
     """A method made of ``fn(workspace, services)``, the two parts of the method's job; a returned ``TreePatch``
     applies to the head tree."""
 
@@ -47,7 +47,7 @@ class FunctionScorer(TaskScorer):
 
 
 def resolve_method(value):
-    return value if isinstance(value, Method) else FunctionMethod(value)
+    return value if isinstance(value, HarnessAlgorithm) else FunctionMethod(value)
 
 
 def resolve_task_scorer(value):

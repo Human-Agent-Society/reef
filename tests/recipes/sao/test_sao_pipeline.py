@@ -31,31 +31,38 @@ from tests.support.stored_checkpoints import store_checkpoints
 from tests.support.trajectories import policy_trajectory
 
 from recipes.sao import SAORecipe
-from recipes.sao.processor import SAOJobData, SAOSamples, SAOSettings
+from recipes.sao.jobs import SAOJobData
+from recipes.sao.samples import SAOSamples
 from reef.artifact import CachedRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.artifact.artifact import SnapshotRef
+from reef.config.loading import interpolate_config_values
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
-from reef.core.chat_rendering import rendered_job_data
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ReportValidationError
-from reef.core.trajectories import source_record_id, trajectory_reward
-from reef.deploy.config_utils import interpolate_config_values
+from reef.core.trajectory.atif import source_record_id, trajectory_reward
+from reef.core.trajectory.rendering import rendered_job_data
+from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
+from reef.recipe.stages import PipelineSettings
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
-from reef.train import PipelineContext, Trainer
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.train import PipelineContext
 from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.jobs import JobLoop, JobLoopState
-from reef.train.pipeline import PipelineSettings, TrainingPipeline
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
+
+#: The objectives and loss families that the SAO recipe provides on Slime.
+SAO = SAORecipe.objectives["slime"]
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "recipes" / "sao" / "examples"
 
@@ -63,7 +70,7 @@ EXAMPLES = Path(__file__).resolve().parents[3] / "recipes" / "sao" / "examples"
 def sao_processor(context: PipelineContext, job_samples: int | None = None) -> TrainingPipeline:
     return TrainingPipeline(
         context,
-        record2sample=SAOSamples(context, SAOSettings()),
+        samples=SAOSamples.from_config({}, context=context, environ={}),
         sample2job=SAOJobData(context, None, job_samples),
     )
 
@@ -128,10 +135,10 @@ def test_sao_recipe_defaults_are_reef_side_only() -> None:
     # Objective defaults live with the Slime implementation. The Reef recipe
     # owns only its stages.
     stages = recipe.stages()
-    assert (stages.record2sample.plugin_class, stages.sample2job.plugin_class) == (SAOSamples, SAOJobData)
+    assert (stages.samples.plugin_class, stages.sample2job.plugin_class) == (SAOSamples, SAOJobData)
     # Without a configured buffer_size the buffer holds the data of one job.
     sized = SAORecipe(pipeline_stages=job_sized_stages(SAORecipe.pipeline_spec(), job_samples=128))
-    assert sized.stages().build(PipelineContext("math")).buffer_size == 128
+    assert TrainingPipeline.of(sized.stages(), PipelineContext("math")).buffer_size == 128
 
 
 @pytest.mark.unit
@@ -144,7 +151,7 @@ def test_sao_recipe_reads_reef_side_config() -> None:
         {},
     )
 
-    sample2job = recipe.stages().build(PipelineContext("math")).sample2job
+    sample2job = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).sample2job
     assert (sample2job.job_samples, sample2job.buffer_size) == (2, 16)
 
 
@@ -152,18 +159,18 @@ def test_sao_recipe_reads_reef_side_config() -> None:
 @pytest.mark.parametrize("example", ["imo_answerbench/serve.yaml", "ceobench/serve.yaml"])
 def test_example_pipeline_section_builds_the_sao_stages(example: str) -> None:
     deployment = yaml.safe_load((EXAMPLES / example).read_text(encoding="utf-8"))
-    pipeline_section = interpolate_config_values(deployment, deployment["pipeline"])
+    pipeline_section = interpolate_config_values(deployment, stage_config_in_pipeline(deployment)["pipeline"])
     recipe = load_recipe(SAORecipe, {"pipeline": pipeline_section}, {})
-    # One job is one optimizer step: job_samples names Slime's global batch size.
+    # One job is one optimizer step: job-samples names Slime's global batch size.
     global_batch_size = deployment["training"]["config"]["global_batch_size"]
     assert deployment["training"]["options"]["global-batch-size"] == "${training.config.global_batch_size}"
-    assert deployment["pipeline"]["sample2job"]["config"]["job_samples"] == "${training.config.global_batch_size}"
+    assert deployment["recipe"]["jobs"]["job-samples"] == "${training.config.global_batch_size}"
 
-    pipeline = recipe.stages().build(PipelineContext("math"))
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
     assert pipeline.sample2job.job_samples == global_batch_size
 
-    assert isinstance(pipeline.record2sample, SAOSamples)
-    assert pipeline.record2sample.exclusive_sources, "every rollout owns its inference records"
+    assert isinstance(pipeline.samples, SAOSamples)
+    assert pipeline.samples.exclusive_sources, "every rollout owns its inference records"
     assert isinstance(pipeline.sample2job, SAOJobData)
     assert pipeline.buffer_size is not None and pipeline.buffer_size >= global_batch_size
 
@@ -191,14 +198,14 @@ def test_sao_recipe_refuses_a_bad_stage_config_when_the_pipeline_builds(
 ) -> None:
     recipe = load_recipe(SAORecipe, {"pipeline": pipeline}, {})
     with pytest.raises(PluginConfigError, match=message):
-        recipe.stages().build(PipelineContext("math"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
 
 
 @pytest.mark.unit
 def test_sao_recipe_rejects_backend_objective_config() -> None:
     from reef.recipe.errors import RecipeConfigError
 
-    with pytest.raises(RecipeConfigError, match=r"training\.options"):
+    with pytest.raises(RecipeConfigError, match=r"recipe\.algorithm"):
         load_recipe(SAORecipe, {"optimization": {"eps_low": 0.8}}, {})
 
 
@@ -250,19 +257,19 @@ def test_processor_reads_the_producing_artifact_from_the_payload_of_a_record_wit
 def test_backend_keeps_an_explicit_observation_boundary_and_defaults_the_action_mask_to_the_loss_mask() -> None:
     # Response tokens: action, observation, action. loss_mask trains only the action tokens.
     explicit = prepare_slime_job(
-        _sao_job(loss_mask=[1, 0, 1], action_mask=[1, 0, 1]), "sao", {}, StepScheduling(), step_size=1
+        _sao_job(loss_mask=[1, 0, 1], action_mask=[1, 0, 1]), "sao", {}, StepScheduling(), step_size=1, objectives=SAO
     )
     assert explicit.payload is not None
     (row,) = explicit.payload["samples"]
     assert (row[2], row[5]) == ([1, 0, 1], [1, 0, 1])
     # A rendered sample has no action mask: its actions are the tokens that it trains.
     rendered = prepare_slime_job(
-        _sao_job(loss_mask=[1, 0, 1], action_mask=[]), "sao", {}, StepScheduling(), step_size=1
+        _sao_job(loss_mask=[1, 0, 1], action_mask=[]), "sao", {}, StepScheduling(), step_size=1, objectives=SAO
     )
     assert rendered.payload is not None
     (row,) = rendered.payload["samples"]
     assert row[5] == [1, 0, 1]
-    to_slime_rollout_data(rendered.payload)
+    to_slime_rollout_data(rendered.payload, SAO)
 
 
 @pytest.mark.unit
@@ -277,9 +284,9 @@ def test_backend_keeps_an_explicit_observation_boundary_and_defaults_the_action_
     ],
 )
 def test_backend_rejects_malformed_rollout_tensors(training: dict[str, Any]) -> None:
-    prepared = prepare_slime_job(_sao_job(**training), "sao", {}, StepScheduling(), step_size=1)
+    prepared = prepare_slime_job(_sao_job(**training), "sao", {}, StepScheduling(), step_size=1, objectives=SAO)
     with pytest.raises(ValueError):
-        to_slime_rollout_data(prepared.payload)
+        to_slime_rollout_data(prepared.payload, SAO)
 
 
 @pytest.mark.unit
@@ -289,7 +296,7 @@ def test_processor_rejects_non_finite_report_scores() -> None:
     with pytest.raises(ReportValidationError, match="finite"):
         processor.push(_sao_report("r1", "i1", float("nan")))
     assert not processor.ready(1)
-    assert processor.record2sample.releasable_record_ids().isdisjoint({"i1"})
+    assert processor.stage.releasable_record_ids().isdisjoint({"i1"})
 
 
 @pytest.mark.unit
@@ -313,12 +320,12 @@ def test_invalid_eligibility_report_does_not_block_valid_feedback(dead_report_fi
                 processor.push(item)
         else:
             processor.push(item)
-        processor.record2sample.releasable_record_ids()  # a read between arrivals must not latch the release
+        processor.stage.releasable_record_ids()  # a read between arrivals must not latch the release
 
     batch = processor.build_job_data(1)
     assert [source_record_id(sample) for sample in batch.samples] == ["i1"]
     processor.acknowledge(batch.data_id)
-    assert processor.record2sample.releasable_record_ids() == frozenset({"retry", "i1"})
+    assert processor.stage.releasable_record_ids() == frozenset({"retry", "i1"})
 
 
 # --- backend preparation ---------------------------------------------------
@@ -331,7 +338,7 @@ def test_backend_declares_sao_and_defers_model_dependent_advantages() -> None:
         (policy_trajectory("i1", (5, 1), (1,), (-0.1,), 0.5, action_mask=(1,)),),
     )
 
-    result = prepare_slime_job(batch, "sao", {}, StepScheduling(), step_size=1)
+    result = prepare_slime_job(batch, "sao", {}, StepScheduling(), step_size=1, objectives=SAO)
 
     assert result.payload is not None and result.payload["loss"] == "sao"
     assert "advantages" not in result.payload
@@ -345,8 +352,8 @@ def test_backend_preparation_advances_step_state() -> None:
         (policy_trajectory("i1", (5, 1), (1,), (-0.1,), 0.5, action_mask=(1,)),),
     )
 
-    first = prepare_slime_job(batch, "sao", {}, StepScheduling(), step_size=1)
-    second = prepare_slime_job(batch, "sao", first.next_algorithm_state, StepScheduling(), step_size=1)
+    first = prepare_slime_job(batch, "sao", {}, StepScheduling(), step_size=1, objectives=SAO)
+    second = prepare_slime_job(batch, "sao", first.next_algorithm_state, StepScheduling(), step_size=1, objectives=SAO)
 
     assert first.next_algorithm_state == {"steps": 1}
     assert second.next_algorithm_state == {"steps": 2}
@@ -377,6 +384,7 @@ class _SAOComponent(StubTrainingComponent):
             {},
             StepScheduling(**job.parameters.get("scheduling", {})),
             step_size=1,
+            objectives=SAO,
         )
         assert prepared.payload is not None
         self.payloads.append(dict(prepared.payload))
@@ -586,7 +594,7 @@ def test_sao_recovers_its_job_state_from_the_commit_log_after_restart(tmp_path) 
 def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     # Restore the job state and record progress as scenario recovery does;
     # retained records from the first rollout must not train again. The
-    # samples service stores the samples of both rollouts before the first
+    # samples worker stores the samples of both rollouts before the first
     # job, as items of the scenario, so the second one survives the
     # restart.
     component = _SAOComponent(tmp_path / "checkpoints")

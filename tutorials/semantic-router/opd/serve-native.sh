@@ -30,7 +30,7 @@ inference = config["inference"]
 inference["options"].update({"context-length": 2048, "attention-backend": "triton"})
 inference["handler-config"]["sampling_defaults"]["max_new_tokens"] = 256
 config["teacher"]["options"].update({"context-length": 2048, "attention-backend": "flashinfer", "max-running-requests": 4})
-config["pipeline"]["record2sample"]["config"]["max_teacher_tokens"] = 2048
+config["recipe"]["samples"]["max-teacher-tokens"] = 2048
 training = config["training"]
 training["ray-address"] = os.environ.get("OPD_RAY_ADDRESS", training["ray-address"])
 training["config"]["global_batch_size"] = 4

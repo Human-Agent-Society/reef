@@ -14,8 +14,8 @@ def test_reef_never_wires_the_internal_rollout_stack() -> None:
         for path in (ROOT / "reef").rglob("*.py")
         if "slime.rollout" in path.read_text(encoding="utf-8")
     ]
-    assert offenders in ([], ["reef/train/slime_backend/harbor_rollouts.py"]), offenders
-    source = (ROOT / "reef/train/slime_backend/harbor_rollouts.py").read_text(encoding="utf-8")
+    assert offenders in ([], ["reef/train/slime_backend/rollouts.py"]), offenders
+    source = (ROOT / "reef/train/slime_backend/rollouts.py").read_text(encoding="utf-8")
     assert source.count("slime.rollout") == 1 and "import slime" not in source and "from slime" not in source
 
 

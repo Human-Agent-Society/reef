@@ -1,7 +1,7 @@
 Harness evolution keys
 ======================
 
-Use the `tutorial configuration <../../tutorials/evolve-your-harness/configs/deployment.yaml>`__ to configure ``recipe.config.evolution``.
+Use `GEPA's example file <../../recipes/gepa/examples/aime/gepa.yaml>`__ as a model to configure ``recipe.config.evolution``.
 Select a seed directory, method, adapter and evaluation task source. A seed change applies only to new scenarios.
 
 Choose one task source: ``tasks``, ``task-manifest`` with ``tasks-root``, or ``imported-tasks``.
@@ -24,4 +24,4 @@ The separate ``evolution.sandbox`` object configures the run when ``evolution.ex
 
 Use ``env_from`` to pass specific nonempty host variables. On the local sandbox executor, any ``egress_hosts`` entry opens the entire network.
 E2B and Modal allow outbound internet and reject nonempty ``egress_hosts`` or ``limits``.
-See `Sandboxes <../developer-guide/sandboxes.rst>`__ for setup.
+See `Sandboxes <../developer-guide/production-interfaces.rst#sandbox>`__ for setup.

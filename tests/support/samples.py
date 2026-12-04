@@ -11,7 +11,7 @@ from reef.core.job_data import TaskSample
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStore
 from reef.storage.scenario.task_import import DataScenarioStorage
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 #: The directories of ``made_task``; they last as long as the test process.
 TASKS = tempfile.TemporaryDirectory(prefix="reef-test-tasks-")
