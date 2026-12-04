@@ -214,8 +214,8 @@ comments and may respectfully challenge a request with technical reasoning.
 ### 5. Continuous integration
 
 Draft pull requests run lint, type checks, and static Dockerfile checks. Ready
-pull requests automatically run the Python 3.12 source, sandbox, installed-wheel,
-and combined coverage checks after lint succeeds. Documentation and real-harness
+pull requests automatically run the Python 3.12 source, sandbox, package,
+and combined coverage checks at the same time as lint. Documentation and real-harness
 smoke workflows select their jobs from changed paths, including renamed files.
 No maintainer action is needed for this routine feedback.
 

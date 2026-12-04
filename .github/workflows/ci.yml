@@ -76,8 +76,9 @@ jobs:
       - run: uv pip install --system --python python mypy aiohttp pyyaml huggingface_hub "harbor>=0.25,<0.26" "sqlalchemy>=2.0,<3" tomli-w
       - run: python -m mypy
 
+  # The suites start beside lint, not after it: lint takes about 1.5 minutes and fails rarely, so waiting for it
+  # delays every result more than it saves on the runs it fails. lint stays a required check of its own.
   select-tests:
-    needs: [lint]
     if: '!github.event.pull_request.draft'
     runs-on: ubuntu-latest
     timeout-minutes: 2
