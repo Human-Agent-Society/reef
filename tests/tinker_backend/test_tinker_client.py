@@ -6,7 +6,13 @@ from types import SimpleNamespace
 import pytest
 
 from reef.core.errors import UpstreamStatusError
-from reef.tinker.sampling import DEFAULT_MAX_TOKENS, SampleResult, TinkerSampler, TinkerSDKSampler, sample_chat
+from reef.integration.tinker.sampling import (
+    DEFAULT_MAX_TOKENS,
+    SampleResult,
+    TinkerSampler,
+    TinkerSDKSampler,
+    sample_chat,
+)
 from reef.train.tinker_backend.checkpoint import TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerSDKClient
 from reef.train.tinker_backend.config import TinkerSettings

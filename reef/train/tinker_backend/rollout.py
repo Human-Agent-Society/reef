@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from reef.core.errors import UpstreamStatusError
-from reef.tinker.sampling import TinkerSampler, sample_chat
+from reef.integration.tinker.sampling import TinkerSampler, sample_chat
 from reef.train.task_rollouts import CHAT_COMPLETIONS_PATH, RolloutChat
 
 

@@ -19,8 +19,8 @@ from reef.artifact.repository import DefaultStart
 from reef.artifact.sources import REFERENCE_FILE, HuggingFaceRevision, read_reference
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
+from reef.integration.tinker.checkpoint import MANIFEST
 from reef.storage.data.job_data import JobDataKind
-from reef.tinker.checkpoint import MANIFEST
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
 from reef.train.tinker_backend.checkpoint import TinkerCheckpoint
 from reef.train.tinker_backend.config import SpindleFullSettings, TinkerSettings

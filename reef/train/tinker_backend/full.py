@@ -15,8 +15,8 @@ from pathlib import Path
 
 from reef.artifact.sources import REFERENCE_FILE, HuggingFaceRevision, HuggingFaceRevisionFiles, read_reference
 from reef.core.values import JsonValue
-from reef.tinker.checkpoint import MANIFEST
-from reef.tinker.sampling import TinkerSampler
+from reef.integration.tinker.checkpoint import MANIFEST
+from reef.integration.tinker.sampling import TinkerSampler
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerClient

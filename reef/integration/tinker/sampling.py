@@ -24,7 +24,7 @@ from typing import Any
 
 from reef.core.errors import UpstreamStatusError
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, is_reasoning_pre_opened, split_reasoning
-from reef.tinker.service import close_service, served_context_windows, tinker_sdk
+from reef.integration.tinker.service import close_service, served_context_windows, tinker_sdk
 
 #: The reply length of a request that names none, when the sampler does not know the model's context window.
 DEFAULT_MAX_TOKENS = 1024

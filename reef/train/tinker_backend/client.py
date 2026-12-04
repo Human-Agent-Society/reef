@@ -13,7 +13,7 @@ from dataclasses import replace
 from typing import Any
 
 from reef.core.chat_rendering import ChatTemplate, TokenizerChatTemplate
-from reef.tinker.service import close_service, served_context_windows, tinker_sdk
+from reef.integration.tinker.service import close_service, served_context_windows, tinker_sdk
 from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.config import TinkerServiceSettings
 from reef.train.tinker_backend.losses import MatrixInput, TinkerAlgorithm, TinkerCustomLoss, TokenRow
@@ -50,7 +50,10 @@ def combined_step_metrics(steps: Sequence[Mapping[str, float]]) -> dict[str, flo
 
 
 class TinkerClient(ABC):
-    """Remote training operations, also implementable by offline tests; sampling lives in ``reef.tinker.sampling``."""
+    """Remote training operations, also implementable by offline tests.
+
+    Sampling lives in ``reef.integration.tinker.sampling``.
+    """
 
     @abstractmethod
     def initialize(self) -> TinkerCheckpoint:

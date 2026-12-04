@@ -5,7 +5,7 @@ each job. Serving is the deployment's ``inference`` section
 (``reef.api.serving``). By default Tinker samples too
 (``inference.serving: trainer``, ``reef.inference.tinker``). Reef's engines can
 serve the checkpoints instead: they load each snapshot's adapter, which
-``reef.tinker.weights.TinkerSamplerWeights`` downloads from the manifest's
+``reef.integration.tinker.weights.TinkerSamplerWeights`` downloads from the manifest's
 sampler path.
 
 ``spindle_full`` trains all the parameters on a Spindle deployment the same way
@@ -118,7 +118,7 @@ class TinkerDeployment(TinkerObjectivesDeployment):
         return EngineWeights(
             ArtifactFormat("adapter", tinker.lora_rank, ("all",)),
             {
-                "module": "reef.tinker.weights:TinkerSamplerWeights",
+                "module": "reef.integration.tinker.weights:TinkerSamplerWeights",
                 "config": {
                     "cache_dir": str(Path(tinker.state_dir).expanduser() / "sampler-weights"),
                     "api_key_env": tinker.api_key_env,
@@ -143,7 +143,7 @@ class TinkerComponentFactory(TinkerObjectivesFactory):
         return TinkerFacts.of(model_path, TinkerSettings(**self.settings_values(config)))
 
     def __call__(self, config: Mapping[str, Any], model_path: str, environ: Mapping[str, str]) -> TrainingComponent:
-        from reef.tinker.sampling import TinkerSDKSampler
+        from reef.integration.tinker.sampling import TinkerSDKSampler
         from reef.train.tinker_backend.client import TinkerSDKClient
         from reef.train.tinker_backend.component import TinkerTrainingComponent
 
@@ -223,7 +223,7 @@ class SpindleFullComponentFactory(TinkerObjectivesFactory):
         return SpindleFullFacts.of(model_path, SpindleFullSettings(**self.settings_values(config)))
 
     def __call__(self, config: Mapping[str, Any], model_path: str, environ: Mapping[str, str]) -> TrainingComponent:
-        from reef.tinker.sampling import TinkerSDKSampler
+        from reef.integration.tinker.sampling import TinkerSDKSampler
         from reef.train.tinker_backend.client import TinkerSDKClient
         from reef.train.tinker_backend.full import SpindleFullTrainingComponent
         from reef.train.tinker_backend.spindle_export import ModalCheckpointExporter

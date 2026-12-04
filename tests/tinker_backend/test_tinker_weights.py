@@ -16,8 +16,8 @@ import pytest
 from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError
 from reef.inference.serving import ArtifactWeightFiles
-from reef.tinker.checkpoint import TinkerArtifact
-from reef.tinker.weights import TinkerSamplerWeights
+from reef.integration.tinker.checkpoint import TinkerArtifact
+from reef.integration.tinker.weights import TinkerSamplerWeights
 from reef.train.tinker_backend.checkpoint import TinkerCheckpoint
 
 MODEL = "Qwen/Qwen3-8B"
@@ -75,7 +75,7 @@ class SDK:
 def sdk(tmp_path, monkeypatch) -> SDK:
     value = SDK(tmp_path)
     value.archives[CHECKPOINT.sampler_path] = {"adapter_config.json": b"{}", "adapter_model.safetensors": b"tinker"}
-    monkeypatch.setattr("reef.tinker.weights.tinker_sdk", lambda: value)
+    monkeypatch.setattr("reef.integration.tinker.weights.tinker_sdk", lambda: value)
 
     def build_lora_adapter(*, base_model, adapter_path, output_path):
         value.conversions.append((base_model, (Path(adapter_path) / "adapter_model.safetensors").read_bytes()))

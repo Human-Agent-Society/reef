@@ -33,9 +33,9 @@ from reef.deploy import orchestrator
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.training import local_model_required
 from reef.inference.tinker import TINKER_URL, TinkerInferenceRuntime
+from reef.integration.tinker.checkpoint import MANIFEST
+from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.storage.sql.coordination import memory_coordination
-from reef.tinker.checkpoint import MANIFEST
-from reef.tinker.sampling import SampleResult, TinkerSampler
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingArtifactLayout, TrainingJob, job_id_for
 from reef.train.jobs import JobLoopState
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState

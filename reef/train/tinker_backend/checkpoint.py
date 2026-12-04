@@ -1,6 +1,6 @@
 """The whole manifest of a Tinker checkpoint, which the Tinker training component writes and reads.
 
-The serving side reads only its sampler (``reef.tinker.checkpoint.TinkerArtifact``).
+The serving side reads only its sampler (``reef.integration.tinker.checkpoint.TinkerArtifact``).
 A manifest also records the learning-rate schedule its weights were trained
 under and the optimizer steps that schedule has completed, and the objective's
 state: the optimizer state lives in the remote checkpoint, and the schedule's
@@ -16,8 +16,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from reef.integration.tinker.checkpoint import MANIFEST, TinkerArtifact
 from reef.storage.durable_files import write_json
-from reef.tinker.checkpoint import MANIFEST, TinkerArtifact
 from reef.train.learning_rate import LearningRateScheduleState
 
 

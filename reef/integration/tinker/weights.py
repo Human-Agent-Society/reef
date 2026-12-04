@@ -1,8 +1,8 @@
 """The weight files of a Tinker artifact for Reef's own serving engines.
 
-A Tinker artifact holds only its manifest (``reef.tinker.checkpoint``); the weights stay on the Tinker-compatible
-service. ``TinkerSamplerWeights`` downloads the LoRA adapter that the manifest's ``sampler_path`` names and converts
-it into a PEFT adapter in the base model's parameter names, which SGLang and vLLM load. This is tinker-cookbook's
+A Tinker artifact holds only its manifest (``reef.integration.tinker.checkpoint``); the weights stay on the
+Tinker-compatible service. ``TinkerSamplerWeights`` downloads the LoRA adapter that the manifest's ``sampler_path``
+names and converts it into a PEFT adapter in the base model's parameter names, which SGLang and vLLM load. This is tinker-cookbook's
 own flow: ``weights.download`` of a ``sampler_weights`` path, then ``weights.build_lora_adapter``.
 """
 
@@ -24,8 +24,8 @@ from reef.core.config import config_option
 from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.weight_layout import ArtifactWeights, WeightFiles, WeightLayout
-from reef.tinker.checkpoint import TinkerArtifact
-from reef.tinker.service import close_service, tinker_sdk
+from reef.integration.tinker.checkpoint import TinkerArtifact
+from reef.integration.tinker.service import close_service, tinker_sdk
 
 
 @dataclass(frozen=True)
