@@ -16,7 +16,7 @@ from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.core.errors import DeployConfigError
 from reef.core.evaluation import RolloutScore, RolloutScores
 from reef.core.job_data import JobData, TaskSample, TrajectorySample
-from reef.tinker.sampling import SampleResult, TinkerSampler
+from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.train.component import TrainingJob
 from reef.train.objectives import RecipeObjectives
 from reef.train.task_rollouts import ChatEndpoint, RolloutTokens, TaskJobRollouts

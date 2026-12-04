@@ -6,7 +6,7 @@ immutable remote sampler; this module serves whatever sampler a frozen
 artifact names, through Tinker's SDK, as an OpenAI text chat endpoint. The
 service returns and records no training tensors (``provider_response`` of
 ``reef.api.inference_service``). The sampling itself is
-``reef.tinker.sampling``, which the trainer's rollouts use too, with their
+``reef.integration.tinker.sampling``, which the trainer's rollouts use too, with their
 training tensors;
 the manifest in the artifact is the whole contract about which sampler
 serves.
@@ -39,8 +39,8 @@ from reef.inference.interfaces import (
     new_runtime_load_id_incarnation,
 )
 from reef.inference.registry import RuntimeFactory, config_secret
-from reef.tinker.checkpoint import MANIFEST, TinkerArtifact
-from reef.tinker.sampling import TinkerSampler, TinkerSDKSampler, sample_chat
+from reef.integration.tinker.checkpoint import MANIFEST, TinkerArtifact
+from reef.integration.tinker.sampling import TinkerSampler, TinkerSDKSampler, sample_chat
 
 #: The hosted Tinker service, which ``service=None`` names.
 TINKER_URL = "https://tinker.thinkingmachines.ai"

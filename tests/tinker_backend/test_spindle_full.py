@@ -26,8 +26,8 @@ from reef.core.evaluation import PolicyModel
 from reef.core.job_data import JobData, TrajectorySample
 from reef.core.weight_layout import ArtifactFormat
 from reef.inference.tinker import TinkerInferenceRuntime
-from reef.tinker.checkpoint import MANIFEST
-from reef.tinker.sampling import SampleResult, TinkerSampler
+from reef.integration.tinker.checkpoint import MANIFEST
+from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.train.component import TrainingArtifactLayout, TrainingJob, job_id_for
 from reef.train.objectives import RecipeObjectives
 from reef.train.tinker_backend import client as client_module

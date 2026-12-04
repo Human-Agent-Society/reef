@@ -256,7 +256,7 @@ EXCLUDED = {
     "reef.recipe.base.Recipe": "listed with WeightTrainingRecipe, which inherits its fields",
     "reef.samples.assembly.SampleAssemblySettings": "the base of DistillSamplesSettings",
     "reef.inference.remote.runtime.RemoteServingRuntimeSettings": "Reef builds this config from the inference section",
-    "reef.tinker.weights.TinkerSamplerWeightsSettings": "the Tinker backend builds this config",
+    "reef.integration.tinker.weights.TinkerSamplerWeightsSettings": "the Tinker backend builds this config",
 }
 
 

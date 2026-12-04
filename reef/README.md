@@ -85,7 +85,8 @@ Shared building blocks that the layers above use.
   - `executor/`: starts the training and inference workers.
   - `sandbox/`: runs harnesses and Harbor tasks in isolation.
 - **`observability/`**: sends experiment metrics to W&B and traces to OpenTelemetry.
-- **`tinker/`**: Tinker code that Tinker training and Tinker serving share.
+- **`integration/`**: code for an outside service that more than one package uses.
+  - `tinker/`: Tinker code that Tinker training and Tinker serving share.
 
 ## Other files and folders
 

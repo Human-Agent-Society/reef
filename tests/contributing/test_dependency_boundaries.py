@@ -684,9 +684,9 @@ def test_training_backends_never_import_inference_implementations() -> None:
 
 
 def test_the_tinker_pieces_that_training_shares_never_import_inference_or_training() -> None:
-    # Training imports reef.tinker, so what Tinker's sampler and the inference handlers share, such as the reasoning
-    # split, is in reef.core.
-    for path in sorted((REPO_ROOT / "reef/tinker").rglob("*.py")):
+    # Training imports reef.integration.tinker, so what Tinker's sampler and the inference handlers share, such as the
+    # reasoning split, is in reef.core.
+    for path in sorted((REPO_ROOT / "reef/integration/tinker").rglob("*.py")):
         package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
         imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
         for dependency in ("reef.inference", "reef.train"):

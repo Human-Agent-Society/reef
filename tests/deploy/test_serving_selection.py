@@ -130,7 +130,7 @@ def test_engines_load_tinker_snapshots_from_their_sampler_paths():
     # A Tinker artifact holds only its manifest: the engines load the adapter that TinkerSamplerWeights downloads.
     assert config["artifact_format"] == ArtifactFormat("adapter", 32, ("all",)).to_dict()
     assert config["weights"] == {
-        "module": "reef.tinker.weights:TinkerSamplerWeights",
+        "module": "reef.integration.tinker.weights:TinkerSamplerWeights",
         "config": {
             "cache_dir": "state/sampler-weights",
             "api_key_env": "TINKER_API_KEY",

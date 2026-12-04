@@ -1,9 +1,9 @@
 """SDK sessions on a Tinker-compatible service: the SDK module, the context windows of the models that a
 ``ServiceClient`` serves, and closing a ``ServiceClient``.
 
-This module and the SDK classes that use it (``reef.tinker.sampling.TinkerSDKSampler``,
-``reef.tinker.weights.TinkerSamplerWeights`` and ``reef.train.tinker_backend.client.TinkerSDKClient``) are the only
-code that imports Tinker's SDK.
+This module and the SDK classes that use it (``reef.integration.tinker.sampling.TinkerSDKSampler``,
+``reef.integration.tinker.weights.TinkerSamplerWeights`` and ``reef.train.tinker_backend.client.TinkerSDKClient``) are
+the only code that imports Tinker's SDK.
 """
 
 from __future__ import annotations

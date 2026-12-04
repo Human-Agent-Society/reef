@@ -16,7 +16,7 @@ from reef.core.evaluation import RolloutScore, RolloutScores
 from reef.core.job_data import JobData, TaskSample, TrajectorySample, trajectories
 from reef.core.trajectories import trajectory_reward
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
-from reef.tinker.sampling import SampleResult, TinkerSampler
+from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.train.component import TrainingJob
 from reef.train.task_rollouts import ChatEndpoint, RolloutTokens, TaskJobRollouts, run_train_tasks
 from reef.train.tinker_backend import component as component_module
