@@ -4,14 +4,16 @@
 <rect width="736" height="962" rx="10" fill="#ffffff"/>
 <rect x="20" y="20" width="696" height="108" rx="8" fill="none" stroke="#0969da" stroke-width="1.5"/>
 <text x="36" y="44" font-size="13"><tspan font-size="15" font-weight="600" fill="#0969da">Entry</tspan><tspan dx="10" fill="#59636e">Starts Reef and receives its requests</tspan></text>
-<rect x="120" y="56" width="157" height="56" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
-<text x="134" y="78" font-size="14" font-weight="600" fill="#1f2328">deploy</text>
-<text x="134" y="100" font-size="13" fill="#59636e">routing/</text>
-<rect x="289" y="56" width="157" height="56" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
-<text x="303" y="78" font-size="14" font-weight="600" fill="#1f2328">api</text>
-<text x="303" y="100" font-size="13" fill="#59636e">routes/</text>
-<rect x="458" y="56" width="157" height="56" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
-<text x="472" y="78" font-size="14" font-weight="600" fill="#1f2328">testing</text>
+<rect x="36" y="56" width="157" height="56" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="50" y="78" font-size="14" font-weight="600" fill="#1f2328">config</text>
+<rect x="205" y="56" width="157" height="56" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="219" y="78" font-size="14" font-weight="600" fill="#1f2328">deploy</text>
+<text x="219" y="100" font-size="13" fill="#59636e">routing/</text>
+<rect x="374" y="56" width="157" height="56" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="388" y="78" font-size="14" font-weight="600" fill="#1f2328">api</text>
+<text x="388" y="100" font-size="13" fill="#59636e">routes/</text>
+<rect x="543" y="56" width="157" height="56" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="557" y="78" font-size="14" font-weight="600" fill="#1f2328">testing</text>
 <path d="M368 134 V154 M363 149 L368 155 L373 149" fill="none" stroke="#818b98" stroke-width="1.5"/>
 <text x="380" y="149" font-size="12" fill="#818b98">imports</text>
 <rect x="20" y="162" width="696" height="144" rx="8" fill="none" stroke="#1a7f37" stroke-width="1.5"/>

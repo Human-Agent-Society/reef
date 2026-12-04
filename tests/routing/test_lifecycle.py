@@ -55,7 +55,7 @@ from reef.api.lifecycle import (
 )
 from reef.api.request_handling import RequestHandling
 from reef.api.routes.payload import read_object
-from reef.api.settings import ServiceSettings
+from reef.config.settings import ServiceSettings
 from reef.core import AgentRecord
 from reef.routing.deployment_controller import RoutingDeploymentController
 from reef.routing.manifest import RoutingAdapter, RoutingDecision, RoutingSnapshot

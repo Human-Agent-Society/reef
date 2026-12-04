@@ -12,7 +12,7 @@ from typing import Any, Self
 import pytest
 
 from reef.api.assembly import build_dispatcher
-from reef.api.settings import ServiceSettings
+from reef.config.settings import ServiceSettings
 from reef.core.config import config_option
 from reef.core.errors import ScenarioDeletedError
 from reef.core.plugins import PluginSettings

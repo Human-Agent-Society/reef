@@ -9,7 +9,7 @@ import pytest
 
 import reef.deploy.orchestrator as orchestrator
 from reef.cli import main as cli_main
-from reef.deploy.config_utils import DeployConfigError, load_config
+from reef.config.loading import DeployConfigError, load_config
 from reef.deploy.execution import validate_processes
 from reef.deploy.process import _command_argv
 
@@ -26,7 +26,7 @@ def test_relative_config_uses_working_directory_not_installation(tmp_path: Path,
     installed.mkdir()
     _write(installed, "reef: {recipe: wrong}\n")
     _write(tmp_path, "reef: {recipe: selected}\n")
-    monkeypatch.setattr("reef.deploy.config_utils.PROJECT_ROOT", installed)
+    monkeypatch.setattr("reef.config.loading.PROJECT_ROOT", installed)
     monkeypatch.chdir(tmp_path)
 
     assert load_config("stack.yaml")["reef"]["recipe"] == "selected"

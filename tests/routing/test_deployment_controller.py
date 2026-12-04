@@ -31,7 +31,7 @@ from tests.routing.routing_fakes import (
     routing_manifest,
 )
 
-from reef.api.settings import ServiceSettings
+from reef.config.settings import ServiceSettings
 from reef.routing.containers import ContainerCommandError, ContainerEvent, ContainerInventory, ContainerState
 from reef.routing.deployment_controller import (
     IMAGE_BUILD_LOG,

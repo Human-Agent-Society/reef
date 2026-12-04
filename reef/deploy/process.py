@@ -20,7 +20,7 @@ from typing import Any, TextIO
 
 import yaml
 
-from reef.deploy.config_utils import interpolate_config
+from reef.config.loading import interpolate_config
 
 DEFAULT_GRACE_TIMEOUT_SECONDS = 30
 _PROCESS_REAP_TIMEOUT = 5

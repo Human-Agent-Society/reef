@@ -21,8 +21,8 @@ from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingCompon
 
 from reef import deploy
 from reef.api.app import create_app
-from reef.api.settings import ServiceSettings
 from reef.artifact import Artifact, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend, RepositoryBackendContext
+from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import NeverActivate
@@ -429,7 +429,7 @@ def test_build_dispatcher_rejects_recipe_settings_nothing_consumes(stub_reposito
 @pytest.mark.unit
 def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured_inference_handler() -> None:
     from reef.api.serving import serving_runtime_config
-    from reef.api.training import training_deployment_for
+    from reef.config.training import training_deployment_for
     from reef.core.weight_layout import ArtifactFormat
     from reef.inference.sglang.chat import SGLangInferenceHandler
 

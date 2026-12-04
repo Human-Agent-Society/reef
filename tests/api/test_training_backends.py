@@ -21,14 +21,14 @@ from tests.support.training_deployment import LocalDeployment
 
 from reef.api import assembly
 from reef.api.assembly import _training_recipe
-from reef.api.settings import ServiceSettings
+from reef.config.loading import DeployConfigError
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.core import plugins
 from reef.core.errors import RuntimeConfigError
 from reef.deploy import training
-from reef.deploy.config_utils import DeployConfigError
 from reef.deploy.inference import command_line_config
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
 from reef.train.objectives import RecipeObjectives
 
 BACKEND = "tests.support.training_deployment:LocalDeployment"
@@ -258,7 +258,7 @@ class NoTrainingStack:
 sys.meta_path.insert(0, NoTrainingStack())
 from reef.api.services import build_service_app
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
+from reef.config.parsing import service_config_from_mapping
 directory = Path(sys.argv[1])
 raw = {
     'recipe': {'implementation': 'recipes.sao.recipe:SAORecipe'},

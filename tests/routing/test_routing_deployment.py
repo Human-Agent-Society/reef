@@ -14,8 +14,8 @@ import pytest
 import yaml
 from tests.routing.routing_fakes import DOMAIN_LABELS, FakeRuntime, write_domain_classifier
 
-from reef.api.settings import ServiceSettings
-from reef.deploy.service_config import normalize_service_config, service_config_from_mapping
+from reef.config.parsing import normalize_service_config, service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.routing.deployment_controller import RoutingDeploymentController
 from reef.routing.manifest import RoutingSnapshot
 from reef.routing.renderer import ManagedRoutingRender, generate, render_external

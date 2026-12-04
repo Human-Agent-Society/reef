@@ -15,8 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from reef.config.loading import recipe_source_root
 from reef.deploy import orchestrator
-from reef.deploy.config_utils import recipe_source_root
 from reef.deploy.execution import process_executor_config
 from reef.deploy.orchestrator import _run_orchestrator
 from reef.deploy.process import ProcessWorker

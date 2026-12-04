@@ -138,7 +138,7 @@ and what the quickstart serves:
 
 Each is complete and runnable: a `reef:` section (translated into the
 frozen `ServiceSettings` by
-[`reef/deploy/service_config.py`](../reef/deploy/service_config.py)) plus
+[`reef/config/parsing.py`](../reef/config/parsing.py)) plus
 component sections such as `inference:`, with `${VAR}` environment
 interpolation. `reef serve` derives the processes from the components and
 starts them in dependency order. Copy one and adapt it;

@@ -54,10 +54,10 @@ from recipes.gepa.components import texts_of
 from recipes.gepa.recipe import GEPARecipe
 from reef.api.app import create_app
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.config.loading import load_config
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.records_types import SCENARIO_HEADER, RequestType
-from reef.deploy.config_utils import load_config
 from reef.evaluation.harness import History, evaluation_selection
 from reef.harness import run_task
 from reef.harness.adapters import get_adapter

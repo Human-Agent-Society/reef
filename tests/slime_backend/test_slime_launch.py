@@ -9,10 +9,10 @@ from tests.support.runtime_stubs import StubTrainingComponent
 
 from recipes.sao.recipe import SAORecipe
 from reef.api.serving import serving_runtime_config
+from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend.launch import SlimeDeployment, component_factory, slime_arguments
 

@@ -21,6 +21,8 @@ checks this page, the diagram and the imports against the code. To see how the s
 
 Starts Reef and receives its requests.
 
+- **`config/`**: the deployment configuration: its settings, and reading and resolving the file. It is fixed once `reef serve`
+  starts.
 - **`deploy/`**: runs `reef serve`, which reads the config and starts the processes.
   - `routing/`: commands for a deployment that uses Semantic Router.
 - **`api/`**: runs the HTTP server of each service.

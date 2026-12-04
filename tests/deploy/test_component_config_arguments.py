@@ -14,14 +14,14 @@ import yaml
 from tests.support.runtime_stubs import StubInferenceRuntime
 from tests.support.training_deployment import LocalFacts
 
+from reef.config.layout import component_config_arguments, normalize_component_config
+from reef.config.loading import DeployConfigError, interpolate_environment
+from reef.config.parsing import normalize_service_config, service_config_from_mapping
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.config import config_arguments, config_option, parse_config_values
 from reef.core.errors import RuntimeConfigError
 from reef.deploy import orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_parser
-from reef.deploy.config_utils import DeployConfigError, interpolate_environment
-from reef.deploy.deployment_config import component_config_arguments, normalize_component_config
-from reef.deploy.service_config import normalize_service_config, service_config_from_mapping
 from reef.execution.executor.config import executor_settings
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
@@ -273,7 +273,7 @@ def test_selected_recipe_help_works_without_optional_gpu_modules(tmp_path):
 
 def test_training_recipe_resolves_fields_once_before_connecting(extension, monkeypatch):
     from reef.api import assembly
-    from reef.api.settings import ServiceSettings
+    from reef.config.settings import ServiceSettings
 
     resolved = []
     original = assembly.resolve_config_field_values
@@ -383,7 +383,7 @@ def test_references_expand_inside_declared_recipe_containers(extension):
 
 
 def test_recipe_layout_uses_selected_schema(extension):
-    from reef.deploy.deployment_config import normalize_component_layout, translate_layout, translate_references
+    from reef.config.layout import normalize_component_layout, translate_layout, translate_references
 
     config = translate_layout(
         {

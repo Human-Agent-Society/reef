@@ -25,10 +25,10 @@ from pathlib import Path
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 import reef
-from reef.api.settings import service_config_arguments
 from reef.artifact.git_lfs import GitLFSSettings
 from reef.artifact.sources import S3ReaderSettings
-from reef.deploy.deployment_config import deployment_config_arguments, public_name, translate_layout
+from reef.config.layout import deployment_config_arguments, public_name, translate_layout
+from reef.config.settings import service_config_arguments
 from reef.deploy.generator import GeneratorSettings
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.executor.config import ExecutorSettings, WorkerResources
@@ -251,8 +251,8 @@ DERIVED_DEFAULTS = {"inference.retry-timeout-s": "``inference.timeout-s``"}
 
 #: Settings classes that the page does not list, each with the reason.
 EXCLUDED = {
-    "reef.api.settings.ServiceSettings": "its fields are the top-level keys, listed by their public paths",
-    "reef.deploy.deployment_config.DeploymentSettings": "its fields are top-level keys of the reef section",
+    "reef.config.settings.ServiceSettings": "its fields are the top-level keys, listed by their public paths",
+    "reef.config.layout.DeploymentSettings": "its fields are top-level keys of the reef section",
     "reef.recipe.base.Recipe": "listed with WeightTrainingRecipe, which inherits its fields",
     "reef.samples.assembly.SampleAssemblySettings": "the base of DistillSamplesSettings",
     "reef.inference.remote.runtime.RemoteServingRuntimeSettings": "Reef builds this config from the inference section",

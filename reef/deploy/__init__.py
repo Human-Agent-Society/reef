@@ -7,10 +7,7 @@ reaches a server that Reef does not start through its endpoint. All processes sh
 executor lifecycle, readiness and cleanup machinery. The Reef server's app is assembled in
 :mod:`reef.api.assembly`.
 
-Module responsibilities:
-    config_utils: YAML loading, environment interpolation and recipe source paths.
-    service_config: A deployment configuration becomes the typed settings of ``reef.api.settings``.
-    deployment_config: Selected component schemas, public layout and validation.
+Module responsibilities (the configuration itself, its settings, loading and layout, lives in ``reef.config``):
     cli: CLI help, dotted override syntax and precedence.
     inference / training: Component-specific process and runtime assembly.
     generator: The generator process a ``generator`` section adds before the Reef server.
@@ -23,12 +20,12 @@ Shared type conversion lives in ``reef.core.config``; native argument encoding
 lives in ``reef.execution.executor.arguments``. Import those owners directly.
 """
 
-from reef.api.settings import ServiceSettings
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
+from reef.config.loading import PROJECT_ROOT, DeployConfigError, load_config
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.deploy.cli import build_parser
-from reef.deploy.config_utils import PROJECT_ROOT, DeployConfigError, load_config
 from reef.deploy.orchestrator import DeployStartupError, load_service_settings, main, run_service
-from reef.deploy.service_config import service_config_from_mapping
 
 
 def build_app(settings, **kwargs):

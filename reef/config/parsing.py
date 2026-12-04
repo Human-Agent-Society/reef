@@ -1,7 +1,7 @@
 """A deployment configuration becomes the typed settings of the HTTP process.
 
 CLI and YAML values use the shared parser in ``reef.core.config``. This module
-converts effective deployment configuration into ``reef.api.settings.ServiceSettings`` for app assembly.
+converts effective deployment configuration into ``reef.config.settings.ServiceSettings`` for app assembly.
 """
 
 from __future__ import annotations
@@ -9,14 +9,42 @@ from __future__ import annotations
 import copy
 import dataclasses
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
-from reef.api.cors import console_origins
-from reef.api.settings import ServiceSettings, service_config_arguments
+from reef.config.loading import interpolate_config, interpolate_config_values
+from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.core.config import ConfigArgument, parse_config_values
-from reef.deploy.config_utils import interpolate_config, interpolate_config_values
 from reef.routing.settings import routing_deployment_settings
+
+
+def console_origins(values: Iterable[str]) -> tuple[str, ...]:
+    """Validate exact HTTP(S) origins; wildcards and URL paths are not origins."""
+    if isinstance(values, str):
+        raise ValueError("reef.console_origins must be a list of origins")
+    origins: list[str] = []
+    for value in values:
+        if not isinstance(value, str):
+            raise ValueError("reef.console_origins must contain only origins")
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+            or "*" in value
+            or any(character.isspace() for character in value)
+            or value != f"{parsed.scheme}://{parsed.netloc}"
+        ):
+            raise ValueError("reef.console_origins must contain exact HTTP(S) origins without paths or wildcards")
+        # Force validation of an explicitly supplied port.
+        _ = parsed.port
+        origins.append(value)
+    return tuple(dict.fromkeys(origins))
 
 
 def _reef_section(config: Mapping[str, Any]) -> dict[str, Any]:

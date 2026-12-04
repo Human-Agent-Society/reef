@@ -20,11 +20,11 @@ import pytest
 
 import reef
 from reef.cli import main
+from reef.config.loading import DeployConfigError, load_config
+from reef.config.parsing import service_config_from_mapping
 from reef.deploy import orchestrator
-from reef.deploy.config_utils import DeployConfigError, load_config
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import assemble_provider_processes
-from reef.deploy.service_config import service_config_from_mapping
 
 
 @pytest.fixture

@@ -34,10 +34,11 @@ from reef.api import assembly
 from reef.api import services as service_apps
 from reef.api.app import create_data_app, get_dispatcher
 from reef.api.services import build_service_app
-from reef.api.settings import ServiceSettings
 from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.artifact.files import DirectoryFiles
 from reef.artifact.sources import ArtifactSources, DirectorySource
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.data_service import DataJob, DataWorker
@@ -55,7 +56,6 @@ from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
 from reef.deploy.cli import build_serve_parser
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
 from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
 from reef.inference.serving import AdapterServingRuntime

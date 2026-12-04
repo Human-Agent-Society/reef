@@ -25,10 +25,10 @@ from reef.api.auth import evaluation_token_for
 from reef.api.lifecycle import LifecycleSettings
 from reef.api.routed_inference import InferenceRetryPolicy
 from reef.api.serving import serving_runtime_config
-from reef.api.settings import ServiceSettings, service_owned_keys
-from reef.api.training import training_deployment_for, training_recipe_config
 from reef.artifact.repository import ConfigurableRepositoryBackendFactory, RepositoryBackendContext
 from reef.artifact.sources import ArtifactSources
+from reef.config.settings import ServiceSettings, service_owned_keys
+from reef.config.training import training_deployment_for, training_recipe_config
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations, NewArtifacts
 from reef.control.operations.artifact_imports import ArtifactImports

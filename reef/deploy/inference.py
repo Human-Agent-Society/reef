@@ -13,10 +13,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from reef.api.settings import ServiceSettings
-from reef.deploy.config_utils import DeployConfigError
+from reef.config.loading import DeployConfigError
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.deploy.process import log_status
-from reef.deploy.service_config import service_config_from_mapping
 from reef.execution.executor.arguments import native_arguments
 from reef.execution.processes import http_readiness_command
 from reef.inference.http import PROVIDER_APIS

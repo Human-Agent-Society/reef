@@ -9,12 +9,12 @@ from pathlib import Path
 import pytest
 import yaml
 
-from reef.api.settings import ServiceSettings, service_config_arguments
 from reef.cli import main as cli_main
+from reef.config.loading import DeployConfigError, interpolate_environment, load_config
+from reef.config.parsing import normalize_service_config, parse_service_arguments, service_config_from_mapping
+from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.deploy import inference, load_service_settings, orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_parser
-from reef.deploy.config_utils import DeployConfigError, interpolate_environment, load_config
-from reef.deploy.service_config import normalize_service_config, parse_service_arguments, service_config_from_mapping
 
 
 @pytest.mark.parametrize(

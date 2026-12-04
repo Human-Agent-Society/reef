@@ -13,12 +13,13 @@ import pytest
 import yaml
 
 from reef.api.serving import serving_runtime_config
-from reef.api.settings import ServiceSettings
 from reef.cli import main
+from reef.config.loading import DeployConfigError, interpolate_config
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.core.weight_layout import ArtifactFormat
 from reef.deploy import inference as inference_deploy
 from reef.deploy import orchestrator
-from reef.deploy.config_utils import DeployConfigError, interpolate_config
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import (
     INFERENCE_COMPONENT_PROCESS,
@@ -27,7 +28,6 @@ from reef.deploy.inference import (
     local_inference_component,
 )
 from reef.deploy.orchestrator import _Stack, resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
 from reef.train.slime_backend.launch import SlimeDeployment, global_batch_size, slime_arguments
 
 RECIPE = "recipes.sao.recipe:SAORecipe"
@@ -217,7 +217,7 @@ def test_cli_only_training_resolves_public_config_references(tmp_path):
 def test_cli_only_training_downloads_once_and_transports_the_resolved_config(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     downloads, configs, paths = [], [], []
-    from reef.deploy import config_utils as config_module
+    from reef.config import loading as config_module
     from reef.deploy import inference
 
     def download(model):

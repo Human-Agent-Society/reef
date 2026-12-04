@@ -13,10 +13,10 @@ from tests.support.inference import wait_for_inference
 
 from reef.api import assembly
 from reef.api.app import get_dispatcher
-from reef.api.settings import ServiceSettings
 from reef.artifact import GitLFSRepositoryBackendFactory, RepositoryBackendContext, git_lfs
-from reef.deploy.deployment_config import translate_layout
-from reef.deploy.service_config import service_config_from_mapping
+from reef.config.layout import translate_layout
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.inference.interfaces import InferenceHandler
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

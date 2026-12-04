@@ -14,11 +14,11 @@ from typing import Any
 
 import yaml
 
-from reef.api.settings import service_config_arguments
+from reef.config.layout import RECIPE_SECTION_PATHS, component_config_arguments, deployment_config_arguments
+from reef.config.parsing import service_override
+from reef.config.settings import service_config_arguments
 from reef.core.config import ConfigArgument
 from reef.core.errors import DeployConfigError, ReefError
-from reef.deploy.deployment_config import RECIPE_SECTION_PATHS, component_config_arguments, deployment_config_arguments
-from reef.deploy.service_config import service_override
 from reef.execution.executor.arguments import normalize_native_options
 from reef.execution.workers import SERVICE_NAMES
 

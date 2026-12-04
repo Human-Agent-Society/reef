@@ -16,11 +16,11 @@ from tests.support.runtime_stubs import RunningEngines
 
 from reef.api.serving import serving_runtime_config
 from reef.artifact.artifact import Artifact
+from reef.config.loading import DeployConfigError
+from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
-from reef.deploy.config_utils import DeployConfigError
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
 from reef.deploy.training import local_model_required
 from reef.inference.interfaces import InferenceBackend, InferenceHandler
 from reef.inference.remote.runtime import RemoteServingRuntimeFactory

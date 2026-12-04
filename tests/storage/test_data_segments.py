@@ -10,7 +10,7 @@ from sqlalchemy import event, func, select
 from tests.support.conversations import conversation
 
 from reef.api.assembly import build_dispatcher
-from reef.api.settings import ServiceSettings
+from reef.config.settings import ServiceSettings
 from reef.storage.data.segments import (
     LocalSegmentStore,
     SegmentLine,

@@ -8,12 +8,12 @@ from pathlib import Path
 import pytest
 import yaml
 
+from reef.config.loading import DeployConfigError
+from reef.config.parsing import service_config_from_mapping
 from reef.deploy import generator_process as generator_main
-from reef.deploy.config_utils import DeployConfigError
 from reef.deploy.execution import process_executor_selection, validate_processes
 from reef.deploy.generator import GeneratorSettings, attach_generator_process, generator_process_definition
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
 from reef.execution.executor.config import ExecutorSettings, role_executor_settings, select_executor
 from reef.samples.generator import HarborChecks, ReefGeneratorRollouts
 

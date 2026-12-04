@@ -19,7 +19,7 @@ from tests.support.conversations import conversation
 from tests.support.trajectories import policy_trajectory
 
 from reef.api.assembly import build_dispatcher
-from reef.api.settings import ServiceSettings
+from reef.config.settings import ServiceSettings
 from reef.core.atif_payloads import canonical_json
 from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationCallTotals, EvaluationTrajectory

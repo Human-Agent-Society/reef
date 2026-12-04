@@ -48,8 +48,8 @@ from reef.api.assembly import (
 from reef.api.auth import evaluation_token_for
 from reef.api.inference_service import ServedModelsCache, add_inference_routes, deployment_replica
 from reef.api.routed_replica import ReplicaRecords, add_replica_routing
-from reef.api.settings import ServiceSettings
 from reef.api.web import service_application
+from reef.config.settings import ServiceSettings
 from reef.control.scenario.live_objects import RecipeChecks, ServedEndpoint, close_runtimes
 from reef.control.workers.serving import ServingWorker
 from reef.execution.workers import SERVICE_NAMES

@@ -18,7 +18,7 @@ from tests.routing.routing_fakes import ControllerCase, FakeControl, FakeRuntime
 
 from reef.api.app import create_app
 from reef.api.lifecycle import REQUEST_ACCEPTANCE
-from reef.api.settings import ServiceSettings
+from reef.config.settings import ServiceSettings
 from reef.deploy import orchestrator
 from reef.routing.containers import ContainerEvent
 from reef.routing.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
