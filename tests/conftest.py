@@ -23,6 +23,17 @@ def quick_server_shutdown():
         yield
 
 
+@pytest.fixture(scope="session", autouse=True)
+def quick_training_job_poll():
+    """Make a trainer's worker look at its running job every 50 ms instead of every 2 s.
+
+    A test that trains in process waits for each job to end, so with the default each job costs it up to 2 s.
+    Child processes keep the default."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("reef.control.workers.training.POLL_SECONDS", 0.05)
+        yield
+
+
 #: The dispatchers that the running test built, in the order it built them.
 BUILT_DISPATCHERS: list[Dispatcher] = []
 

@@ -28,7 +28,8 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.training_errors import TrainingErrors, local_error_source
-from reef.control.workers.training import POLL_SECONDS, LocalBackendWorker, LocalTrainingWorkers
+from reef.control.workers import training as training_workers
+from reef.control.workers.training import LocalBackendWorker, LocalTrainingWorkers
 from reef.core.job_data import JobOutcome
 from reef.recipe import CompositeRecipe, Recipe
 from reef.recipe.stages import PipelineSpec
@@ -302,7 +303,7 @@ def test_an_idle_worker_sleeps_until_the_next_record() -> None:
 
 
 def test_a_worker_with_a_running_job_polls_for_its_checkpoints() -> None:
-    assert worker_wait_timeout(scenario_double(job_running=True)) == POLL_SECONDS
+    assert worker_wait_timeout(scenario_double(job_running=True)) == training_workers.POLL_SECONDS
 
 
 def test_a_worker_with_running_background_jobs_polls_on_a_bounded_interval() -> None:
