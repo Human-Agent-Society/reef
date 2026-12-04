@@ -1,7 +1,7 @@
 """The task_check command of Claude Code as the AutoEnvScaling Designer: its task through the oracle and nop check.
 
 Claude Code runs it with its Bash tool as ``python3 "$REEF_DESIGNER_CHECK"``. It needs only the Python standard
-library and holds no credential: the gateway at ``REEF_DESIGNER_URL`` runs the check through Reef's generator service.
+library and holds no credential: the gateway at ``REEF_DESIGNER_URL`` runs the check through Reef's generator.
 A check outlasts one Bash call (a build alone may take 20 minutes), so the command starts a check, or finds the one
 that runs, and polls it. It stops waiting before the Bash call's own limit and prints ``state: running``;
 ``--wait CHECK_ID`` then waits for that check again, also after it ended.

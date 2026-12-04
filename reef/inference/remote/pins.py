@@ -8,10 +8,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from aiohttp import web
+from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.weight_layout import WeightLayout
 from reef.inference.interfaces import parse_full_weight_name
-from reef.inference.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 
 def generation_stopped(body: bytes, content_type: str, engine: str) -> bool:

@@ -1,4 +1,6 @@
-"""The reports of an artifact's startup, in the three fixed phases of ``reef.inference.interfaces.PHASES`` (RFC #1283).
+"""The reports of an artifact's startup, in the three fixed phases of ``PHASES`` (RFC #1283).
+
+A report is a ``StartupReport``, a progress entry of a ``serve`` item (``reef.storage.coordination.served_models``).
 
 A runtime reports the phases while it serves an artifact (``report_startup``). The serving worker binds each report to
 a ``StartupReporter`` of its serving work item and to the artifact that it serves (``reporting_startup``); its reporter
@@ -17,16 +19,14 @@ from __future__ import annotations
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 from reef.core.errors import InternalError
-from reef.core.values import JsonValue
-from reef.inference.interfaces import PHASES, StartupPhase, StartupStep, StartupSteps
+from reef.inference.interfaces import StartupStep, StartupSteps
+from reef.storage.coordination.served_models import PHASES, StartupPhase, StartupReport
 
-#: The key of a startup report in a serving work item's progress.
-PROGRESS_KEY = "startup"
 #: The start of the error of a serving work item that failed with ``StartupFailedError``: the status gives the rest.
 STARTUP_FAILED_PREFIX = "startup failed: "
 
@@ -70,15 +70,15 @@ def redeploying() -> bool:
 
 
 class StartupReporter(ABC):
-    """Keeps the startup reports of one serving work, each a JSON object under ``PROGRESS_KEY``.
+    """Keeps the startup reports of one serving work (``StartupReport``).
 
     Purpose: the serving worker gives one to ``reporting_startup``, and ``report_startup`` writes to it. A report only
     informs people, so ``add`` must not raise for a failed write.
     """
 
     @abstractmethod
-    def add(self, entry: Mapping[str, JsonValue]) -> None:
-        """Keep ``entry``, one report."""
+    def add(self, report: StartupReport) -> None:
+        """Keep ``report``."""
 
 
 #: The report and the artifact of the serving work that runs in this context, or None.
@@ -97,51 +97,39 @@ def reporting_startup(report: StartupReporter, artifact_id: str) -> Iterator[Non
 
 def report_startup(phase: StartupPhase, detail: str | None = None, *, estimate_seconds: float | None = None) -> None:
     """Report that the artifact being served is in ``phase`` from now, doing ``detail``. A runtime calls it when the
-    phase or its detail changes. Outside a serving work, it does nothing. ``ValueError`` for another phase."""
+    phase or its detail changes. Outside a serving work, it does nothing. ``ValueError`` for another phase, and for an
+    estimate that is no finite number."""
     if phase not in PHASES:
         raise ValueError(f"a startup phase is one of {PHASES}, not {phase!r}")
     current = CURRENT.get()
     if current is None:
         return
-    report, artifact_id = current
-    report.add(
-        {
-            "artifact_id": artifact_id,
-            "phase": phase,
-            "detail": detail,
-            "estimate_seconds": estimate_seconds,
-            "at": time.time(),
-        }
-    )
+    reporter, artifact_id = current
+    reporter.add(StartupReport(artifact_id, phase, detail, estimate_seconds, time.time()))
 
 
 def reported_steps(
-    progress: Sequence[Mapping[str, JsonValue]], artifact_id: str, created_at: float, ended_at: float | None
+    reports: Sequence[StartupReport], artifact_id: str, created_at: float, ended_at: float | None
 ) -> StartupSteps:
-    """The startup of ``artifact_id`` that a serving work reported in its ``progress``: ``prepare`` from the work's
-    creation at ``created_at``, then each phase from its first report, each with the detail and the estimate of its last
-    report. A step ends where the next one begins, and the last one at ``ended_at``, when the work ended. A report of an
-    earlier phase than the current one is kept in the current phase."""
+    """The startup of ``artifact_id`` that a serving work reported in ``reports``, its progress: ``prepare`` from the
+    work's creation at ``created_at``, then each phase from its first report, each with the detail and the estimate of
+    its last report. A negative estimate counts as none. A step ends where the next one begins, and the last one at
+    ``ended_at``, when the work ended. A report of an earlier phase than the current one is kept in the current
+    phase."""
     steps: list[StartupStep] = [StartupStep("prepare", created_at)]
     estimate: float | None = None
-    for entries in progress:
-        entry = entries.get(PROGRESS_KEY)
-        if not isinstance(entry, Mapping) or entry.get("artifact_id") != artifact_id:
+    for report in reports:
+        if report.artifact_id != artifact_id:
             continue
-        phase, at = entry.get("phase"), entry.get("at")
-        if phase not in PHASES or not isinstance(at, (int, float)):
-            continue
-        written = entry.get("detail")
-        detail = written if isinstance(written, str) else None
-        value = entry.get("estimate_seconds")
-        estimate = float(value) if isinstance(value, (int, float)) and value >= 0 else None
+        value = report.estimate_seconds
+        estimate = float(value) if value is not None and value >= 0 else None
         last = steps[-1]
-        if PHASES.index(phase) > PHASES.index(last.phase):
-            at = max(float(at), last.started_at)
+        if PHASES.index(report.phase) > PHASES.index(last.phase):
+            at = max(float(report.at), last.started_at)
             steps[-1] = StartupStep(last.phase, last.started_at, at, last.detail)
-            steps.append(StartupStep(phase, at, None, detail))
+            steps.append(StartupStep(report.phase, at, None, report.detail))
         else:
-            steps[-1] = StartupStep(last.phase, last.started_at, None, detail)
+            steps[-1] = StartupStep(last.phase, last.started_at, None, report.detail)
     if ended_at is not None:
         last = steps[-1]
         steps[-1] = StartupStep(last.phase, last.started_at, max(ended_at, last.started_at), last.detail)
@@ -149,7 +137,6 @@ def reported_steps(
 
 
 __all__ = [
-    "PROGRESS_KEY",
     "STARTUP_FAILED_PREFIX",
     "StartupFailedError",
     "StartupReporter",

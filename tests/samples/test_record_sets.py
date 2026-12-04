@@ -19,6 +19,7 @@ from reef.samples import (
     RecordSetUnit,
     ReportSamples,
     SampleResult,
+    SampleStage,
     SampleStatus,
     SingleRecordSet,
     SingleSetUnit,
@@ -58,8 +59,13 @@ class EachInference(InferenceRecordSamples):
         return SampleResult.ready((TaskSample(Path(str(record_set.set_id))),))
 
 
+def each_inference() -> SampleStage:
+    """The stage of ``EachInference``."""
+    return EachInference().make_stage(PipelineContext("s"))
+
+
 def ready_set_ids(stage) -> list[object]:
-    return [set_id for unit in stage.take_ready_units() for set_id in unit.set_ids()]
+    return [set_id for ready in stage.take_ready_units() for set_id in ready.unit.set_ids()]
 
 
 def single(record_id: str) -> SingleRecordSet:
@@ -85,7 +91,7 @@ def test_a_record_set_unit_holds_one_or_more_record_sets_and_consumes_all_their_
 
 
 def test_a_stage_puts_a_record_in_one_record_set_only() -> None:
-    stage = EachInference()
+    stage = each_inference()
     stage.form(RecordsSet(set_id="first", held=(inference("i"), report("r1", "i"))))
     # A retry of a set takes its records again.
     stage.form(RecordsSet(set_id="first", held=(inference("i"), report("r1", "i"))))
@@ -104,12 +110,12 @@ def test_a_ready_result_holds_one_or_more_samples_and_a_skipped_result_none() ->
 
 
 def test_a_stage_hands_out_each_ready_unit_once_in_the_order_it_first_became_ready() -> None:
-    stage = EachInference()
+    stage = each_inference()
     for name in ("a", "b", "a"):
-        stage.settle(single(name), SampleResult.ready((TaskSample(Path(name)),)))
+        stage.form(single(name))
     units = stage.take_ready_units()
-    assert [unit.unit_id for unit in units] == ["a", "b"]
-    assert stage.unit_samples(units[0]) == (("a", (TaskSample(Path("a")),)),)
+    assert [ready.unit.unit_id for ready in units] == ["a", "b"]
+    assert units[0].samples == (("a", (TaskSample(Path("a")),)),)
     assert stage.take_ready_units() == ()
 
 
@@ -185,7 +191,7 @@ def test_a_stage_takes_no_staleness_key() -> None:
     ids=["native", "sglang", "openai", "tool-call", "anthropic", "legacy-stripped-anthropic", "capture", "raw"],
 )
 def test_incomplete_inference_ends_before_sample_creation(response: dict[str, object]) -> None:
-    stage = EachInference()
+    stage = each_inference()
     aborted = AgentRecord.create(
         scenario="s", request_type=RequestType.INFERENCE, payload={"response": response}, agent_record_id="aborted"
     )
@@ -207,13 +213,12 @@ def test_a_rejected_set_formed_twice_frees_its_records_on_release_for_a_retry(re
         payload={"response": {"choices": [{"finish_reason": "abort"}]}},
         agent_record_id="aborted",
     )
-    stage: EachInference | ReportSamples
     if report_stage:
-        stage = ReportSamples(PipelineContext("s"))
+        stage = ReportSamples(PipelineContext("s")).make_stage(PipelineContext("s"))
         stage.push(aborted)
         rejected, retry = report("set", "aborted"), report("set", "clean")
     else:
-        stage = EachInference()
+        stage = each_inference()
         rejected, retry = aborted, inference("aborted")
     set_id = rejected.agent_record_id
     record_ids = {"aborted", set_id}

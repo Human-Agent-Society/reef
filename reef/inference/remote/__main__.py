@@ -34,6 +34,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--work-dir", type=Path, default=Path("reef-remote"), help="directory for uploaded weight files"
     )
     parser.add_argument(
+        "--shared-filesystem",
+        action="store_true",
+        help=(
+            "load full weights from the paths that the control plane names, without an upload; only for a "
+            "component that sees the control plane's files at the same paths (inference.remote.shared-filesystem)"
+        ),
+    )
+    parser.add_argument(
         "--control-token-env",
         default=DEFAULT_CONTROL_TOKEN_ENV,
         help=f"environment variable with the control token (default: {DEFAULT_CONTROL_TOKEN_ENV})",
@@ -79,6 +87,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             control_token=tokens[0],
             inference_token=tokens[1],
             work_dir=arguments.work_dir.resolve(),
+            shared_filesystem=arguments.shared_filesystem,
         )
         web.run_app(server.application(), host=arguments.host, port=arguments.port, print=None)
     finally:
