@@ -19,6 +19,7 @@ from tests.support.trajectories import recorded_trajectory
 
 from recipes.reasoning_bank import ReasoningBank
 from recipes.reasoning_bank.algorithm import FOCUS
+from recipes.reasoning_bank.memory import slug_of
 from recipes.reasoning_bank.recipe import ReasoningBankRecipe
 from recipes.reasoning_bank.samples import RunSamples
 from reef.core.job_data import TrajectorySample
@@ -169,6 +170,42 @@ def test_the_bank_carries_over_a_reused_title_replaces_its_item_and_the_oldest_l
     assert sorted(path for path in second.tree().files if path.startswith("skills/rb-")) == [
         "skills/rb-beta/SKILL.md",
         "skills/rb-gamma/SKILL.md",
+    ]
+
+
+def test_titles_with_other_words_keep_their_own_items_when_the_ascii_slug_would_drop_words(tmp_path: Path) -> None:
+    long_title = "When pip cannot reach the package index behind the office proxy, use the mirror"
+    titles = (
+        "pytest 失败时先读日志",  # "When pytest fails, read the log first"
+        "运行 pytest 前先装依赖",  # "Install the dependencies before you run pytest"
+        long_title,
+        long_title.replace("use the mirror", "set the trusted host"),
+    )
+    workspace, result = run_step(
+        tmp_path, QueueChat(), QueueChat(extracted(*titles)), [recorded_call("i1", "t", 1.0)], max_items_per_trace=4
+    )
+    slugs = [item["slug"] for item in bank_of(workspace)]
+    assert [item["title"] for item in bank_of(workspace)] == list(titles)
+    assert len(set(slugs)) == 4 and result.notes["replaced"] == []
+    assert slugs[0].startswith("pytest-") and slugs[2].startswith("when-pip-cannot-reach-the-package-index-")
+    assert validate_tree(workspace.tree(), PI).passed
+    # A title that differs only in case, accents or punctuation still names the same item.
+    assert slug_of("Écrire le test d'abord") == slug_of("ecrire le test, d'abord!") == "ecrire-le-test-d-abord"
+    assert slug_of("PYTEST 失败时先读日志。") == slugs[0]
+
+
+def test_a_reused_title_replaces_an_item_that_an_older_slug_rule_named(tmp_path: Path) -> None:
+    # The older rule cut the Chinese words, so the bank keeps this item under the slug "pytest".
+    title = "pytest 失败时先读日志"
+    legacy = {"slug": "pytest", "title": title, "description": "Use when pytest fails.", "content": "- Read the log."}
+    state = {"memory.json": json.dumps([{**legacy, "outcome": "failure", "step": 1}])}
+    workspace, result = run_step(
+        tmp_path, QueueChat(), QueueChat(extracted(title)), [recorded_call("i1", "t", 1.0)], state=state
+    )
+    assert [(item["slug"], item["title"], item["step"]) for item in bank_of(workspace)] == [(slug_of(title), title, 1)]
+    assert (result.notes["added"], result.notes["replaced"]) == ([], [slug_of(title)])
+    assert [path for path in workspace.tree().files if path.startswith("skills/rb-")] == [
+        f"skills/rb-{slug_of(title)}/SKILL.md"
     ]
 
 

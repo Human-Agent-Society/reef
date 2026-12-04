@@ -129,7 +129,8 @@ class ReasoningBank(HarnessAlgorithm):
         judge, extractor = services.models[settings.judge_model], services.models[settings.extract_model]
         bank_path = workspace.state / MEMORY_FILE
         bank = read_bank(bank_path)
-        known = {item.slug for item in bank}
+        # A bank item written before the current slug rule keeps its old slug, so it is known by both slugs.
+        known = {slug for item in bank for slug in (item.slug, slug_of(item.title))}
         traces = workspace.traces()
         # 1. Choose the runs among the job's traces, at most max_traces_per_step. For recorded traffic, RunSamples
         #    applied the same rule in control.
@@ -259,11 +260,15 @@ def screen(items: Sequence[MemoryItem]) -> list[MemoryItem]:
 
 
 def consolidate(bank: Sequence[MemoryItem], items: Sequence[MemoryItem]) -> list[MemoryItem]:
-    """``bank`` with each item of ``items`` at its end, in order; an item whose slug the bank holds replaces that
-    item, so each slug names one item."""
+    """``bank`` with each item of ``items`` at its end, in order. An item replaces each bank item whose slug, or the
+    slug of whose title, is the item's slug, so each slug names one item.
+
+    The slug of a bank item's title differs from its stored slug only for an item that an older slug rule named. A
+    reused title then still replaces that item.
+    """
     merged = list(bank)
     for item in items:
-        merged = [kept for kept in merged if kept.slug != item.slug] + [item]
+        merged = [kept for kept in merged if item.slug not in (kept.slug, slug_of(kept.title))] + [item]
     return merged
 
 
