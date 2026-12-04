@@ -10,7 +10,7 @@ from reef.artifact.repository import RepositoryBackendFactory
 from reef.control.workers.scenario_deletes import DeletedScenarioCleanup
 from reef.execution.workers import ServiceWorker
 from reef.storage.coordination.work_queue import WorkQueue
-from reef.train.job_queue import JOBS_QUEUE, discard_ended_content
+from reef.train.service.worker import JOBS_QUEUE, discard_ended_content
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +27,7 @@ class EndedWorkSweeper(ServiceWorker):
     ``interval_seconds`` are positive. A failed sweep is logged, and the next one runs after ``interval_seconds``,
     or at once after ``wake``. A sweep first cleans up the deleted scenarios (``DeletedScenarioCleanup.clean_up``),
     so their jobs end and their content goes before the rest of the sweep. Before a sweep deletes the items, it discards the stored content of the checkpoints
-    of the training jobs among them (``reef.train.job_queue.discard_ended_content``), so the artifact store keeps
+    of the training jobs among them (``reef.train.service.worker.discard_ended_content``), so the artifact store keeps
     no checkpoint that no commit took for longer than its job's item. A job item whose content could not be
     discarded stays for the next sweep, for at most one more retention time: then the sweep gives the content up.
     After the items, the sweep frees the storage that discarded content still holds

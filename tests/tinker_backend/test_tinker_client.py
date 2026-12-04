@@ -6,11 +6,18 @@ from types import SimpleNamespace
 import pytest
 
 from reef.core.errors import UpstreamStatusError
-from reef.tinker.sampling import DEFAULT_MAX_TOKENS, SampleResult, TinkerSampler, TinkerSDKSampler, sample_chat
-from reef.train.tinker_backend.checkpoint import TinkerCheckpoint
+from reef.integration.tinker.sampling import (
+    DEFAULT_MAX_TOKENS,
+    SampleResult,
+    TinkerSampler,
+    TinkerSDKSampler,
+    sample_chat,
+)
+from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerSDKClient
-from reef.train.tinker_backend.config import TinkerSettings
-from reef.train.tinker_backend.losses import ImportanceSamplingLoss, TinkerCustomLoss, TokenRow
+from reef.train.tinker_backend.objectives.base import TinkerCustomLoss, TokenRow
+from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
+from reef.train.tinker_backend.settings import TinkerSettings
 
 
 class Future:

@@ -5,12 +5,10 @@ Writes, each in a light and a dark file:
 
 - reef-overview-*.svg: Reef between the harness and the model, for the
   introduction;
-- harness-tutorial-overview-*.svg: what runs on your machine and what runs in
-  Reef, for the harness tutorial;
 - harness-method-step-*.svg: one training job from the method's view, for
-  "Write a harness method";
+  "Write a recipe";
 - harness-adapter-modes-*.svg: the three ways one adapter.yaml runs an agent,
-  for "Harness adapters".
+  for "Connect an agent".
 
 The boxes, colors and fonts are those of render_harness_architecture.py.
 """
@@ -23,7 +21,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from render_architecture import cap, font_files
-from render_harness_architecture import BODY, BOX_H, MONO, THEMES, card, pair, path, write, zone
+from render_harness_architecture import BODY, BOX_H, LABEL_SIZE, MONO, THEMES, card, pair, path, write, zone
 
 ROOT = Path(__file__).resolve().parent
 
@@ -72,10 +70,10 @@ def method_step(theme: str, fonts) -> str:
         "One training job from the method's view. Reef writes the workspace: a copy of the head in harness, "
         "the job's material, and the method's state from the last job. Reef calls run(job) once; the "
         "method reads the workspace, calls the services, and writes the candidate tree, its state and its output. "
-        "Reef then checks the candidate and evaluates it; a selected candidate is a snapshot, which the activation "
+        "Reef then checks the candidate and asks the evaluation; an accepted candidate is a snapshot, which the activation "
         "rule serves or holds for a person.",
         "One training job, from the method's view",
-        "Numbers 5 to 8 are the steps of the architecture figure in Evolve your harness.",
+        "Reef calls run(job) once for each job, and then decides whether the tree that the method leaves is kept.",
         [("you write", "machine"), ("Reef", "reef"), ("files", "store")],
     )
     left, middle, right = STEP_X
@@ -101,7 +99,7 @@ def method_step(theme: str, fonts) -> str:
         o.append(card(p, left, row + 8, STEP_COL, "store", title, line))
     for row, (title, line) in zip(STEP_ROWS, outputs, strict=True):
         o.append(card(p, right, row + 8, STEP_COL, "store", title, line))
-    o.append(card(p, middle, STEP_ROWS[0] + 8, STEP_COL, "machine", "Method", "`run(job)", number=5))
+    o.append(card(p, middle, STEP_ROWS[0] + 8, STEP_COL, "machine", "Algorithm", "`run(job)", number=1))
     o.append(card(p, middle, STEP_ROWS[-1] + 8, STEP_COL, "reef", "Services", "`models · check · evaluate"))
 
     # The workspace goes into the method; what the method writes comes back out.
@@ -113,9 +111,9 @@ def method_step(theme: str, fonts) -> str:
         f'stroke-linejoin="round" stroke-linecap="round"/>'
     )
     o.append(path(p, [(left + STEP_COL, middle_y[0]), (middle, middle_y[0])]))
-    o.append(write(left + STEP_COL + 14, middle_y[0] - 8, "reads", MONO, p["muted"], mono=True))
+    o.append(write(left + STEP_COL + 14, middle_y[0] - 8, "reads", LABEL_SIZE, p["muted"]))
     o.append(path(p, [(middle + STEP_COL, middle_y[0]), (right, middle_y[0])]))
-    o.append(write(middle + STEP_COL + 14, middle_y[0] - 8, "writes", MONO, p["muted"], mono=True))
+    o.append(write(middle + STEP_COL + 14, middle_y[0] - 8, "writes", LABEL_SIZE, p["muted"]))
     o.extend(path(p, [(bus_out, middle_y[0]), (bus_out, y), (right, y)]) for y in middle_y[1:])
     service_x = middle + 120
     o.append(pair(p, service_x, STEP_ROWS[0] + 8 + BOX_H, STEP_ROWS[-1] + 8))
@@ -125,11 +123,11 @@ def method_step(theme: str, fonts) -> str:
     o.append(zone(p, 40, BAND_TOP, STEP_W - 40, BAND_TOP + 140, "reef", p["band"]))
     o.append(cap(56, BAND_TOP + 24, "after run returns, Reef runs", p["reef"]))
     band_row = BAND_TOP + 44
-    o.append(card(p, right, band_row, STEP_COL, "reef", "Check", "`validate_tree", number=6))
-    o.append(card(p, middle, band_row, STEP_COL, "reef", "Evaluation", "`compare · floor · none", number=7))
-    o.append(card(p, left, band_row, STEP_COL, "reef", "Activation rule", "serve or hold", number=8))
+    o.append(card(p, right, band_row, STEP_COL, "reef", "Check", "`validate_tree", number=2))
+    o.append(card(p, middle, band_row, STEP_COL, "reef", "Evaluation", "`accepts(scores)", number=3))
+    o.append(card(p, left, band_row, STEP_COL, "reef", "Activation rule", "serve or hold", number=4))
     o.append(path(p, [(right + STEP_COL // 2, zone_bottom), (right + STEP_COL // 2, band_row)]))
-    o.append(write(right + STEP_COL // 2 + 12, zone_bottom + 26, "the candidate", MONO, p["muted"], mono=True))
+    o.append(write(right + STEP_COL // 2 + 12, zone_bottom + 26, "the candidate", LABEL_SIZE, p["muted"]))
     o.append(path(p, [(right, band_row + BOX_H // 2), (middle + STEP_COL, band_row + BOX_H // 2)]))
     o.append(path(p, [(middle, band_row + BOX_H // 2), (left + STEP_COL, band_row + BOX_H // 2)]))
     o.append(
@@ -186,7 +184,7 @@ def adapter_modes(theme: str, fonts) -> str:
         )
     )
     o.append(path(p, [(tree_x + TREE_W, 104 + BOX_H // 2), (adapter_x, 104 + BOX_H // 2)]))
-    o.append(write(tree_x + TREE_W + 14, 104 + BOX_H // 2 - 8, "render", MONO, p["muted"], mono=True))
+    o.append(write(tree_x + TREE_W + 14, 104 + BOX_H // 2 - 8, "render", LABEL_SIZE, p["muted"]))
 
     modes = [
         (
@@ -204,7 +202,7 @@ def adapter_modes(theme: str, fonts) -> str:
             "Harbor task, in its container",
             [
                 ("Task container", "Harbor starts it with Docker"),
-                ("Install", "`npm <package>@<version>"),
+                ("Install", "the agent, at its pinned version"),
                 ("Run", "`run.task, {task} = the instruction"),
                 ("Verifier", "the task's tests give the score"),
             ],
@@ -250,7 +248,7 @@ def adapter_modes(theme: str, fonts) -> str:
         write(
             40,
             MODES_H - 20,
-            "The middle column needs an npm install: Reef installs the agent in each task's container.",
+            "The middle column needs the install section: Reef installs the agent in each task's container.",
             BODY,
             p["muted"],
         )
@@ -298,50 +296,8 @@ def reef_overview(theme: str, fonts) -> str:
     return "\n".join(o)
 
 
-# What runs where in the harness tutorial: your machine on the left, Reef on the right.
-TUTORIAL_W, TUTORIAL_H = 1044, 364
-TUTORIAL_BOX = 330
-
-
-def harness_tutorial_overview(theme: str, fonts) -> str:
-    p = THEMES[theme]
-    o = svg(
-        p,
-        fonts,
-        TUTORIAL_W,
-        TUTORIAL_H,
-        "What runs where. On your machine, your agent keeps your own settings, rules and skills, and reef-client "
-        "installs and syncs Reef's version. It sends model calls and changed files to Reef, and gets answers and new "
-        "versions back. In Reef, a method proposes a new version, and the snapshots keep every version in Git.",
-        "What runs where",
-        "reef-client sits beside your agent; the method and the snapshots run in Reef.",
-        [("your machine", "machine"), ("Reef", "reef"), ("files", "store")],
-    )
-    top = 100
-    left, right = 56, TUTORIAL_W - 56 - TUTORIAL_BOX
-    rows = [top + 44, top + 44 + BOX_H + 18]
-    zone_bottom = rows[-1] + BOX_H + 20
-    o.append(zone(p, left - 16, top, left + TUTORIAL_BOX + 16, zone_bottom, "machine", p["tint"]))
-    o.append(cap(left, top + 26, "your machine", p["machine"]))
-    o.append(zone(p, right - 16, top, right + TUTORIAL_BOX + 16, zone_bottom, "reef", p["tint"]))
-    o.append(cap(right, top + 26, "Reef", p["reef"]))
-    o.append(card(p, left, rows[0], TUTORIAL_BOX, "machine", "Your agent", "with your own settings, rules and skills"))
-    o.append(card(p, left, rows[1], TUTORIAL_BOX, "machine", "reef-client", "installs and syncs Reef's version"))
-    o.append(card(p, right, rows[0], TUTORIAL_BOX, "reef", "Method", "proposes a new version"))
-    o.append(card(p, right, rows[1], TUTORIAL_BOX, "store", "Snapshots", "every version, in Git"))
-    start, end = left + TUTORIAL_BOX + 16, right - 16
-    center, middle = (start + end) // 2, (top + zone_bottom) // 2
-    o.append(path(p, [(start, middle - 12), (end, middle - 12)]))
-    o.append(write(center, middle - 24, "model calls, changed files", BODY, p["muted"], anchor="middle"))
-    o.append(path(p, [(end, middle + 12), (start, middle + 12)], p["muted"]))
-    o.append(write(center, middle + 36, "answers, new versions", BODY, p["muted"], anchor="middle"))
-    o.append("</svg>")
-    return "\n".join(o)
-
-
 FIGURES = {
     "reef-overview": reef_overview,
-    "harness-tutorial-overview": harness_tutorial_overview,
     "harness-method-step": method_step,
     "harness-adapter-modes": adapter_modes,
 }
@@ -349,9 +305,8 @@ FIGURES = {
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--font-cache", type=Path, default=Path.home() / ".cache" / "reef-fonts")
-    args = parser.parse_args()
-    fonts = font_files(args.font_cache)
+    parser.parse_args()
+    fonts = font_files()
     for name, figure in FIGURES.items():
         for theme in THEMES:
             target = ROOT / f"{name}-{theme}.svg"

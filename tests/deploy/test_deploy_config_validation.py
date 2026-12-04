@@ -9,8 +9,8 @@ import pytest
 
 import reef.deploy.orchestrator as orchestrator
 from reef.cli import main as cli_main
-from reef.deploy.config_utils import DeployConfigError, load_config
-from reef.deploy.execution import validate_services
+from reef.config.loading import DeployConfigError, load_config
+from reef.deploy.execution import validate_processes
 from reef.deploy.process import _command_argv
 
 
@@ -26,7 +26,7 @@ def test_relative_config_uses_working_directory_not_installation(tmp_path: Path,
     installed.mkdir()
     _write(installed, "reef: {recipe: wrong}\n")
     _write(tmp_path, "reef: {recipe: selected}\n")
-    monkeypatch.setattr("reef.deploy.config_utils.PROJECT_ROOT", installed)
+    monkeypatch.setattr("reef.config.loading.PROJECT_ROOT", installed)
     monkeypatch.chdir(tmp_path)
 
     assert load_config("stack.yaml")["reef"]["recipe"] == "selected"
@@ -78,7 +78,7 @@ def test_cli_config_paths_and_child_config_follow_working_directory(tmp_path: Pa
 
 @pytest.mark.unit
 def test_malformed_yaml_is_a_config_error_naming_the_path(tmp_path: Path) -> None:
-    path = _write(tmp_path, "services: [unclosed\n")
+    path = _write(tmp_path, "processes: [unclosed\n")
     with pytest.raises(DeployConfigError, match="not valid YAML") as caught:
         load_config(path)
     assert str(path) in str(caught.value)
@@ -121,7 +121,7 @@ def test_required_environment_variables_report_all_missing_fields(tmp_path: Path
         "  upstream_url: ${REEF_TEST_URL:?}\n"
         "  upstream_model: ${REEF_TEST_MODEL:?}\n"
         "  upstream_api_key: ${REEF_TEST_KEY}\n"
-        "services:\n"
+        "processes:\n"
         "  - env:\n"
         "      MODEL: ${REEF_TEST_MODEL:?}\n",
     )
@@ -130,7 +130,7 @@ def test_required_environment_variables_report_all_missing_fields(tmp_path: Path
     message = str(caught.value)
     assert str(path) in message
     assert "REEF_TEST_URL (reef.upstream_url)" in message
-    assert "REEF_TEST_MODEL (reef.upstream_model, services[0].env.MODEL)" in message
+    assert "REEF_TEST_MODEL (reef.upstream_model, processes[0].env.MODEL)" in message
     assert "secret-value-must-not-appear" not in message
 
 
@@ -155,7 +155,7 @@ def test_required_environment_values_resolve_and_optional_values_can_be_empty(tm
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("example", ["tutorials/evolve-your-harness", "recipes/beta/reefine/examples"])
+@pytest.mark.parametrize("example", ["recipes/beta/reefine/examples"])
 def test_example_missing_environment_fails_before_launch_without_traceback(example, monkeypatch, capsys) -> None:
     for name in ("REEF_UPSTREAM_URL", "REEF_UPSTREAM_MODEL", "REEF_UPSTREAM_API_KEY"):
         monkeypatch.delenv(name, raising=False)
@@ -182,10 +182,10 @@ def test_example_missing_environment_fails_before_launch_without_traceback(examp
 def test_reef_python_defaults_to_the_launching_interpreter(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("REEF_PYTHON", raising=False)
     config = load_config(
-        _write(tmp_path, 'services:\n  - name: worker\n    command: ["${REEF_PYTHON}", "-m", "worker"]\n')
+        _write(tmp_path, 'processes:\n  - name: worker\n    command: ["${REEF_PYTHON}", "-m", "worker"]\n')
     )
 
-    assert config["services"][0]["command"] == [sys.executable, "-m", "worker"]
+    assert config["processes"][0]["command"] == [sys.executable, "-m", "worker"]
 
 
 @pytest.mark.unit
@@ -194,7 +194,7 @@ def test_reef_python_can_be_overridden_without_changing_bare_python(tmp_path: Pa
     config = load_config(
         _write(
             tmp_path,
-            "services:\n"
+            "processes:\n"
             "  - name: managed-worker\n"
             '    command: ["${REEF_PYTHON}", "-m", "managed_worker"]\n'
             "  - name: path-worker\n"
@@ -202,27 +202,27 @@ def test_reef_python_can_be_overridden_without_changing_bare_python(tmp_path: Pa
         )
     )
 
-    assert config["services"][0]["command"][0] == "/opt/worker venv/bin/python"
-    assert config["services"][1]["command"] == "python -m path_worker"
+    assert config["processes"][0]["command"][0] == "/opt/worker venv/bin/python"
+    assert config["processes"][1]["command"] == "python -m path_worker"
 
 
 @pytest.mark.unit
-def test_services_must_be_a_non_empty_list_of_named_objects() -> None:
-    with pytest.raises(DeployConfigError, match="non-empty 'services' list"):
-        validate_services({}, "stack.yaml")
-    with pytest.raises(DeployConfigError, match="non-empty 'services' list"):
-        validate_services({"services": []}, "stack.yaml")
-    with pytest.raises(DeployConfigError, match=r"services\[0\] must be an object, not str"):
-        validate_services({"services": ["not-an-object"]}, "stack.yaml")
-    with pytest.raises(DeployConfigError, match=r"services\[1\] must have a non-empty 'name'"):
-        validate_services({"services": [{"name": "a", "command": "a"}, {"command": "x"}]}, "stack.yaml")
+def test_processes_must_be_a_non_empty_list_of_named_objects() -> None:
+    with pytest.raises(DeployConfigError, match="non-empty 'processes' list"):
+        validate_processes({}, "stack.yaml")
+    with pytest.raises(DeployConfigError, match="non-empty 'processes' list"):
+        validate_processes({"processes": []}, "stack.yaml")
+    with pytest.raises(DeployConfigError, match=r"processes\[0\] must be an object, not str"):
+        validate_processes({"processes": ["not-an-object"]}, "stack.yaml")
+    with pytest.raises(DeployConfigError, match=r"processes\[1\] must have a non-empty 'name'"):
+        validate_processes({"processes": [{"name": "a", "command": "a"}, {"command": "x"}]}, "stack.yaml")
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("command", [None, "", [], [""], ["python", 3]])
 def test_service_command_must_be_a_string_or_string_list(command) -> None:
     with pytest.raises(DeployConfigError, match="non-empty 'command' string or list of strings"):
-        validate_services({"services": [{"name": "worker", "command": command}]}, "stack.yaml")
+        validate_processes({"processes": [{"name": "worker", "command": command}]}, "stack.yaml")
 
 
 @pytest.mark.unit
@@ -242,23 +242,23 @@ def test_command_argv_supports_exact_lists_and_legacy_strings() -> None:
 
 
 @pytest.mark.unit
-def test_duplicate_service_names_are_named() -> None:
+def test_duplicate_process_names_are_named() -> None:
     config = {
-        "services": [
+        "processes": [
             {"name": "worker", "command": "worker"},
             {"name": "api", "command": "api"},
             {"name": "worker", "command": "worker"},
             {"name": "api", "command": "api"},
         ]
     }
-    with pytest.raises(DeployConfigError, match="service names must be unique; duplicated: api, worker"):
-        validate_services(config, "stack.yaml")
+    with pytest.raises(DeployConfigError, match="process names must be unique; duplicated: api, worker"):
+        validate_processes(config, "stack.yaml")
 
 
 @pytest.mark.unit
-def test_valid_services_pass_through_in_order() -> None:
+def test_valid_processes_pass_through_in_order() -> None:
     services = [{"name": "b", "command": "b"}, {"name": "a", "command": ["a", ""]}]
-    assert validate_services({"services": services}, "stack.yaml") == services
+    assert validate_processes({"processes": services}, "stack.yaml") == services
 
 
 @pytest.mark.unit
@@ -282,7 +282,7 @@ def test_cli_overrides_satisfy_required_environment_references(tmp_path: Path, m
         exit_code = 0
 
         def __init__(self, config, services, run_dir, ready_timeout_default, config_path, source_root=None):
-            captured["services"] = services
+            captured["processes"] = services
             captured["config"] = config
             captured["child_config"] = load_config(config_path)
 
@@ -310,7 +310,7 @@ def test_cli_overrides_satisfy_required_environment_references(tmp_path: Path, m
     for key in ("config", "child_config"):
         assert captured[key]["reef"]["upstream_url"] == "http://127.0.0.1:8000/v1"
         assert captured[key]["reef"]["upstream_model"] == "provider/model"
-    assert [service["name"] for service in captured["services"]] == ["reef"]
+    assert [service["name"] for service in captured["processes"]] == ["reef"]
 
 
 @pytest.mark.unit

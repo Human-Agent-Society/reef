@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -11,22 +12,25 @@ import pytest
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.slime_backend.test_slime_component import Stack, batch_for, parameters
+from tests.support import slime_stack
 from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
+from tests.support.slime_stack import Stack, batch_for, parameters
 
 from reef.core.job_data import JobData, TaskSample
 from reef.execution.executor.placement import GpuBundles
+from reef.storage.data.job_data import LocalJobData
 from reef.storage.durable_files import read_json
 from reef.train.component import TrainingJob
 from reef.train.slime_backend import rollout_group as rollout_group_module
 from reef.train.slime_backend.dataset import DATASET_FILE
-from reef.train.slime_backend.harbor_rollouts import TASK_ROLLOUTS_FILE, TaskJobSource
-from reef.train.slime_backend.objectives import SlimeObjective, register_objective, unregister_objective
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
+from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
+from reef.train.slime_backend.rollouts import TASK_ROLLOUTS_FILE, TaskJobSource
 
 OBJECTIVE = "slime_dataset"
-FAMILY = "reef.train.slime_backend.native:SlimeNativeAlgorithm"
+FAMILY = "reef.train.slime_backend.objectives.native:SlimeNativeAlgorithm"
 HARBOR = {"environment": "modal", "concurrency": 4}
 
 
@@ -82,9 +86,8 @@ def task(root: Path, name: str) -> TaskSample:
 @pytest.fixture
 def task_stack(tmp_path, monkeypatch):
     """A Slime component on the slime family, with a fake rollout group."""
-    from tests.slime_backend import test_slime_component
 
-    original = test_slime_component.worker_args
+    original = slime_stack.worker_args
 
     def worker_args(tmp_path, **overrides):
         return original(
@@ -98,7 +101,7 @@ def task_stack(tmp_path, monkeypatch):
             },
         )
 
-    monkeypatch.setattr(test_slime_component, "worker_args", worker_args)
+    monkeypatch.setattr(slime_stack, "worker_args", worker_args)
     events: list[str] = []
     group = TaskRolloutGroup(events, tmp_path)
     stack = Stack(
@@ -124,6 +127,19 @@ def task_job(stack: Stack, root: Path, *, count: int = 3, save_interval: int | N
 
 
 @pytest.mark.unit
+def test_a_task_job_leaves_the_actors_update_count_out_of_its_metrics(tmp_path, task_stack) -> None:
+    from reef.train.slime_backend.reef_adapters.worker_hooks import OPTIMIZER_UPDATES_METRIC
+
+    stack, _, _ = task_stack
+    stack.group.rank_metrics = [{"rollout/raw_reward": 0.25, OPTIMIZER_UPDATES_METRIC: 1}]
+    stack.component.submit(task_job(stack, tmp_path, count=2))
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    assert OPTIMIZER_UPDATES_METRIC not in status.metrics
+    assert all(OPTIMIZER_UPDATES_METRIC not in checkpoint.metrics for checkpoint in status.checkpoints)
+
+
+@pytest.mark.unit
 def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tmp_path, task_stack) -> None:
     stack, events, group = task_stack
     job = task_job(stack, tmp_path, count=3)
@@ -141,6 +157,24 @@ def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tm
     assert (record["skip_rollouts"], record["harbor"]["environment"]) == (0, "modal")
     assert status.metrics["rollout_rewards"] == {"task-0": [1.0] * 4, "task-1": [], "task-2": []}
     assert (status.metrics["rollout_samples"], status.metrics["removed_rollouts"]) == (4, 0)
+
+
+@pytest.mark.unit
+def test_a_task_reached_through_a_link_keeps_the_path_of_its_link(tmp_path, task_stack) -> None:
+    # A launcher links copied task files into the directory of the job's mounts, and gives the job that path
+    # (LocalJobData). Prepared task images name each task by it (TaskImages.for_task), not by the copy's real path.
+    stack, _, group = task_stack
+    copied = task(tmp_path / "copied", "task-0")
+    (tmp_path / "mounts").mkdir()
+    (tmp_path / "mounts" / "partition").symlink_to(tmp_path / "copied")
+    linked = tmp_path / "mounts" / "partition" / "task-0"
+    data = job_data_ref(JobData("tasks", (copied,)))
+    data = replace(data, reader=LocalJobData(data.path, (linked,)))
+    job = TrainingJob("job-0", "slime", stack.start, data, {"objective": OBJECTIVE, "harbor": HARBOR}, scenario="s")
+    stack.component.submit(job)
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    assert group.records[0]["tasks"] == [["task-0", str(linked)]]
 
 
 @pytest.mark.unit
@@ -173,6 +207,28 @@ def test_a_rollout_with_no_group_to_train_fails_the_job_before_the_workers_train
     assert stack.group.train_calls == [] and not status.checkpoints
     # The engines released their memory first.
     assert events == ["sync", "generate:0", "release"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure", [RuntimeError, SystemExit])
+def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_path, task_stack, monkeypatch, failure):
+    stack, events, group = task_stack
+
+    def generate(rollout_id):
+        assert rollout_id == stack.component.next_rollout_id
+        raise failure("generation stopped")
+
+    def release():
+        events.append("release")
+        raise RuntimeError("release failed")
+
+    monkeypatch.setattr(group, "generate", generate)
+    monkeypatch.setattr(group, "release", release)
+    job = task_job(stack, tmp_path)
+    with pytest.raises(failure, match="generation stopped"):
+        stack.component.run_slime_loop(job, tmp_path, 0, 1, None)
+    assert events == ["sync", "release"]
+    assert not stack.group.train_calls
 
 
 @pytest.mark.unit
@@ -243,14 +299,41 @@ def test_slimes_options_that_cannot_work_refuse_a_task_job_at_submit(tmp_path, t
     assert events == []
 
 
-class ImportanceSamplingObjective(SlimeObjective):
-    """A method that a deployment provides, on the importance_sampling family."""
+@pytest.mark.unit
+@pytest.mark.parametrize("batch_size", [6, 12, 17])
+def test_task_job_refuses_a_batch_size_that_would_drop_trials(tmp_path, task_stack, batch_size) -> None:
+    stack, events, _ = task_stack
+    stack.args.rollout_batch_size = 4
+    stack.args.n_samples_per_prompt = 4
+    stack.args.global_batch_size = batch_size
+
+    with pytest.raises(ValueError, match="--global-batch-size"):
+        stack.component.submit(task_job(stack, tmp_path))
+    assert events == []
+
+
+class ImportanceSamplingObjective(ImportanceSamplingAlgorithm):
+    """A method that a deployment provides, on the importance_sampling family of its base."""
 
     name = "test-importance-sampling"
-    loss_family = "importance_sampling"
 
-    def prepare(self, data, state):
+    def prepare_job(self, data, state):
         raise AssertionError("a checked job prepares nothing")
+
+
+class ElsewhereObjective(SlimeAlgorithm):
+    """A method by reference whose loss family neither the recipe nor Slime's built-ins name, so that the driver
+    cannot find it by its family."""
+
+    name = "elsewhere"
+    loss_family = "only-on-another-backend"
+    loss_type = "policy_loss"
+
+    def validate_specific_args(self, args, source):
+        pass
+
+    def prepare_job(self, data, state):
+        raise AssertionError("a refused job prepares nothing")
 
 
 @pytest.mark.unit
@@ -268,29 +351,17 @@ def test_a_job_names_an_objective_whose_loss_family_slime_trains(tmp_path) -> No
                 scenario="s",
             )
         )
-
-        class Elsewhere(SlimeObjective):
-            name = "elsewhere"
-            loss_family = "only-on-another-backend"
-
-            def prepare(self, data, state):
-                raise AssertionError("a refused job prepares nothing")
-
-        register_objective(Elsewhere.name, Elsewhere())
-        try:
-            with pytest.raises(ValueError, match="no loss family 'only-on-another-backend'"):
-                stack.component.submit(
-                    TrainingJob(
-                        "j",
-                        "slime",
-                        stack.component.base_start,
-                        job_data_ref(batch_for(0)),
-                        parameters("elsewhere"),
-                        scenario="s",
-                    )
+        with pytest.raises(ValueError, match="no loss family 'only-on-another-backend'"):
+            stack.component.submit(
+                TrainingJob(
+                    "j",
+                    "slime",
+                    stack.component.base_start,
+                    job_data_ref(batch_for(0)),
+                    parameters(f"{__name__}:ElsewhereObjective"),
+                    scenario="s",
                 )
-        finally:
-            unregister_objective("elsewhere")
+            )
     finally:
         stack.component.close()
 

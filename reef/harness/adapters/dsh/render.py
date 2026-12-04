@@ -38,8 +38,7 @@ from typing import Any, ClassVar
 import yaml
 
 from reef.harness.adapters.common.frontmatter import skill_frontmatter
-from reef.harness.adapters.descriptor import AdapterRenderer
-from reef.harness.tree.render import RenderError
+from reef.harness.adapters.descriptor import AdapterRenderer, RenderError
 
 #: Each profile's patch layer and the directory its inserts name an extension under, relative to the profile.
 PROFILE_PATCHES = {

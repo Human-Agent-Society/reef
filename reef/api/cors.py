@@ -1,41 +1,14 @@
-"""Opt-in browser access to a Reef service from explicitly trusted consoles."""
+"""Opt-in browser access to a Reef server from explicitly trusted consoles."""
 
 from collections.abc import Iterable
-from urllib.parse import urlsplit
 
 from aiohttp import web
+
+from reef.config.parsing import console_origins
 
 _METHODS = frozenset({"GET", "POST", "DELETE"})
 _HEADERS = frozenset({"authorization", "content-type", "x-reef-scenario"})
 _EXPOSE = "x-reef-agent-record-id, x-reef-artifact-id"
-
-
-def console_origins(values: Iterable[str]) -> tuple[str, ...]:
-    """Validate exact HTTP(S) origins; wildcards and URL paths are not origins."""
-    if isinstance(values, str):
-        raise ValueError("reef.console_origins must be a list of origins")
-    origins: list[str] = []
-    for value in values:
-        if not isinstance(value, str):
-            raise ValueError("reef.console_origins must contain only origins")
-        parsed = urlsplit(value)
-        if (
-            parsed.scheme not in ("http", "https")
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.path
-            or parsed.query
-            or parsed.fragment
-            or "*" in value
-            or any(character.isspace() for character in value)
-            or value != f"{parsed.scheme}://{parsed.netloc}"
-        ):
-            raise ValueError("reef.console_origins must contain exact HTTP(S) origins without paths or wildcards")
-        # Force validation of an explicitly supplied port.
-        _ = parsed.port
-        origins.append(value)
-    return tuple(dict.fromkeys(origins))
 
 
 def configure_browser_access(app: web.Application, origins: Iterable[str]) -> None:

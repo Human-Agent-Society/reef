@@ -22,21 +22,23 @@ import pytest
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, job_sized_stages, live_objects
 from tests.support.samples import made_task
-from tests.support.threshold_processor import ThresholdJobData
+from tests.support.threshold_pipeline import ThresholdJobData
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.training_errors import TrainingErrors, local_error_source
-from reef.control.workers.training import POLL_SECONDS, LocalBackendWorker, LocalTrainingWorkers
+from reef.control.workers import training as training_workers
+from reef.control.workers.training import LocalBackendWorker, LocalTrainingWorkers
 from reef.core.job_data import JobOutcome
 from reef.recipe import CompositeRecipe, Recipe
-from reef.samples import NoSamples
+from reef.recipe.stages import PipelineSpec
+from reef.samples import NoSamples, NoStage, SampleStage
+from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import stage_item_id
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.jobs import JobLoop, JobLoopState, RunningJob
-from reef.train.pipeline import PipelineSpec
 from reef.train.types import Sample
 
 pytestmark = pytest.mark.unit
@@ -153,7 +155,7 @@ def test_status_exposes_terminal_processor_outcomes() -> None:
     outcome = {"failed_steps": [{"step": 1, "reason": "mixed_artifact_ids", "artifact_ids": ["old", "new"]}]}
     dispatcher = bound_dispatcher(scenario_double(pipeline_status=outcome))
 
-    assert dispatcher.build_training_status()["scenarios"]["s"]["processor"] == outcome
+    assert dispatcher.build_training_status()["scenarios"]["s"]["pipeline"] == outcome
 
 
 def test_status_reports_the_running_job_and_the_finished_jobs_of_a_job_trainer() -> None:
@@ -301,7 +303,7 @@ def test_an_idle_worker_sleeps_until_the_next_record() -> None:
 
 
 def test_a_worker_with_a_running_job_polls_for_its_checkpoints() -> None:
-    assert worker_wait_timeout(scenario_double(job_running=True)) == POLL_SECONDS
+    assert worker_wait_timeout(scenario_double(job_running=True)) == training_workers.POLL_SECONDS
 
 
 def test_a_worker_with_running_background_jobs_polls_on_a_bounded_interval() -> None:
@@ -313,7 +315,7 @@ def test_a_worker_with_running_background_jobs_polls_on_a_bounded_interval() -> 
 
 
 class BackgroundStep(NoSamples):
-    """Run one step from no record, as the rounds of generated tasks do, and make the step's one task.
+    """Its stage runs one step from no record, as the rounds of generated tasks do, and makes the step's one task.
 
     The first look starts the step. The step runs until a look after ``finished`` is set; that look ends it, and
     the stage then makes the step's one task from no record set. ``finished`` is a class attribute, which
@@ -322,8 +324,14 @@ class BackgroundStep(NoSamples):
 
     finished = Event()
 
-    def __init__(self) -> None:
-        super().__init__()
+    def make_stage(self, context: PipelineContext) -> SampleStage:
+        return BackgroundStepStage(self)
+
+
+class BackgroundStepStage(NoStage):
+    def __init__(self, samples: BackgroundStep) -> None:
+        super().__init__(samples)
+        self.finished = samples.finished
         self.step: Literal["not started", "running", "ended"] = "not started"
         self.made = False
 

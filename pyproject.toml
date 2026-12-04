@@ -28,7 +28,7 @@ dependencies = [
     # generator service play Harbor tasks with reef-eval.
     "harbor>=0.25,<0.26",
     "pyyaml",
-    "reef-client>=0.4.4",
+    "reef-client>=0.5.0",
     "reef-eval>=0.1.1",
     "sqlalchemy>=2.0,<3",
     "tenacity>=9.1.2",  # Harbor's retry policy in the E2B environment subclass.
@@ -202,7 +202,8 @@ extend-immutable-calls = ["reef.recipe.config_fields.section_field", "reef.recip
 # Test code: perf lint and strict class/branch shape rules add churn, not safety.
 "tests/**/*.py" = ["N806", "PERF", "RUF012", "SIM108"]
 # The Top-K objective follows the mathematical notation used in its derivation.
-"recipes/openclawrl/slime/objective.py" = ["N802", "N803", "N806"]
+"recipes/openclawrl/slime/distillation.py" = ["N802", "N803", "N806"]
+"recipes/openclawrl/slime/vocab_parallel.py" = ["N802", "N803", "N806"]
 
 [tool.mypy]
 # Reef's training adapters are checked with the rest of the package; the

@@ -25,15 +25,16 @@ from tests.support.harness_jobs import UNCHANGED, harness_recipe
 from tests.support.harness_service import harness_dispatcher
 
 from reef.api.app import create_app
-from reef.api.artifact_page import build_artifact_page
 from reef.api.auth import page_key_for_digest
-from reef.api.request_page import MAX_ACTIVITY_SHOWN, REFRESH_SECONDS, build_request_page
-from reef.control.operations.harness import STATE_WORDS, settled_step
+from reef.api.pages.artifact import build_artifact_page
+from reef.api.pages.request import MAX_ACTIVITY_SHOWN, REFRESH_SECONDS, build_request_page
+from reef.control.operations.harness import STATE_WORDS, RequestView, settled_step
 from reef.core import AgentRecord, RequestType
+from reef.core.training_request import TrainingRequest
 from reef.harness.tree import TreePatch
 from reef.train.harness_backend.backend import JobProgress
 
-MODULE = Path(__file__).parents[2] / "reef" / "api" / "request_page.py"
+MODULE = Path(__file__).parents[2] / "reef" / "api" / "pages" / "request.py"
 REFRESH = f'<meta http-equiv="refresh" content="{REFRESH_SECONDS}">'
 RECORD_ID = "3f1c2a9d0b7e4c5d8e9f0a1b2c3d4e5f"
 TEXT = "text me when the run is blocked"
@@ -46,19 +47,10 @@ KEY = page_key_for_digest(hashlib.sha256(b"secret").digest(), SCENARIO)
 QUERY = {"scenario": SCENARIO, "key": KEY}
 
 
-def _record(text: str = TEXT, requires: list | None = None) -> dict:
-    """The agent record as ``Dispatcher.read_record`` answers it for a ``POST /reef/train`` training request."""
-    payload = {"text": text, "session": SESSION, "artifact_id": "rel-0", "requires": requires or []}
-    return {
-        "sequence": 1,
-        "agent_record_id": RECORD_ID,
-        "request_type": "train",
-        "created_at": 1_000.0,
-        "references": [],
-        "artifact_ref": None,
-        "score": None,
-        "payload": payload,
-    }
+def _record(text: str = TEXT, requires: list | None = None) -> RequestView:
+    """The ``POST /reef/train`` request ``RECORD_ID`` as ``request_view`` reads it from its queue item."""
+    request = TrainingRequest(text, SESSION, "rel-0", id=RECORD_ID, requires=tuple(requires or ()))
+    return RequestView(request, created_at=1_000.0)
 
 
 def _row(metrics: dict, *, artifact_id: str = "rel-1", parent: str | None = "rel-0", **rest) -> dict:
@@ -82,7 +74,7 @@ CREATION = _row({}, artifact_id="rel-0", parent=None, operation="creation")
 SERVED_CREATION = {**CREATION, "active": True}
 
 
-def request_page(record: dict, rows: list[dict], **options) -> str:
+def request_page(record: RequestView, rows: list[dict], **options) -> str:
     """The request page of ``record`` in this module's scenario."""
     return build_request_page(record, rows, scenario=SCENARIO, **options)
 
@@ -110,7 +102,7 @@ def _section(page: str, name: str) -> str:
 
 
 def test_both_harness_pages_carry_the_readme_logo_from_the_shared_layout() -> None:
-    logo = (MODULE.parents[2] / "docs" / "assets" / "reef-logo-light.svg").read_text().strip()
+    logo = (MODULE.parents[3] / "docs" / "assets" / "reef-logo-light.svg").read_text().strip()
     page = request_page(_record(), [CREATION], now=1_042.0)
     assert logo in page
     # The version page draws with the same layout, so one logo serves both.

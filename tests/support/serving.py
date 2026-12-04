@@ -3,7 +3,10 @@
 import time
 
 from reef.control.dispatcher import Dispatcher
+from reef.core.artifact_selection import ArtifactSelection
+from reef.core.served_models import ServedBesideArtifact
 from reef.inference.interfaces import InferenceBackend
+from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, ServePayload, ServeRequest
 
 
 class Engines(InferenceBackend):
@@ -55,13 +58,35 @@ class Engines(InferenceBackend):
         return [event for event in self.events if event[0] == "load"]
 
 
+def serve_payload(
+    artifact_id: str,
+    *,
+    aliases: tuple[str, ...] = (),
+    beside: tuple[str, ...] = (),
+    serving_config: dict | None = None,
+    component: str = "weights",
+) -> ServePayload:
+    """A serving request for ``artifact_id``, selected alone as ``component``, with each artifact ID of ``beside``
+    served beside it from the same component."""
+    return ServePayload(
+        ServeRequest(
+            artifact_id,
+            ArtifactSelection({component: artifact_id}),
+            aliases,
+            {name: ServedBesideArtifact(component, name, ArtifactSelection({component: name})) for name in beside},
+            {} if serving_config is None else serving_config,
+        )
+    )
+
+
 def wait_for_serving(dispatcher: Dispatcher, scenario: str = "math") -> None:
     """Wait for the current selection's published routes, or report its startup failure."""
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         item = dispatcher.coordination.served_models.current_request(scenario)
-        selected = dispatcher.get_or_create_scenario(scenario).artifact_selection().to_dict()
-        if item is not None and item.payload.get("selection") == selected:
+        selected = dispatcher.get_or_create_scenario(scenario).artifact_selection()
+        request = None if item is None else SERVE_KIND_CONTRACT.payload_of(item).request
+        if item is not None and request is not None and request.selection == selected:
             if item.state == "finished":
                 return
             if item.state == "failed":
