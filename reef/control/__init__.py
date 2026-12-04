@@ -11,6 +11,7 @@ hold the dispatcher, the process-wide owner of every scenario:
 - ``candidates`` answers the evaluation service's reads of a scenario: the candidate artifact and the tasks of a
   rollout. It also keeps the model calls and verifier trajectories of the rollouts.
 - ``ingest`` validates records and appends them to one loaded scenario.
+- ``operational_metrics`` logs the operational metrics of the loaded scenarios at a fixed interval.
 - ``serving`` reads and changes what each scenario serves: the active artifact, the artifacts served beside it
   and their traffic weights.
 - ``status`` builds the training status and runs its health checks.

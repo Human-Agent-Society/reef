@@ -18,6 +18,7 @@ from reef.artifact.repository import EnumerableRepositoryBackendFactory, Reposit
 from reef.artifact.sources import SourceFiles
 from reef.control import ingest
 from reef.control.candidates import ScenarioCandidates
+from reef.control.operational_metrics import OperationalMetrics
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.committer import ComponentArtifact
@@ -118,7 +119,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
     admission needs a load slot.
     """
 
-    operational_metrics_interval_seconds: float = 10.0
     # The longest time between two checks for scenarios that are idle for long enough to unload.
     idle_unload_check_seconds: float = 30.0
 
@@ -375,9 +375,10 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                 daemon=True,
             )
             self.background_threads.preload_thread.start()
+        self.operational_metrics = OperationalMetrics(self.registry, self.errors, self.local_workers.closed)
         if self.experiment_tracker.operational_metrics_enabled:
             self.background_threads.metrics_thread = Thread(
-                target=self.run_operational_metrics,
+                target=self.operational_metrics.run,
                 name="reef-operational-metrics",
                 daemon=True,
             )
@@ -1135,27 +1136,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
 
     # -- Background workers ---------------------------------------------
 
-    def run_operational_metrics(self) -> None:
-        """Sample while training is idle, blocked, or failing, without status polling."""
-        while not self.local_workers.closed.wait(self.operational_metrics_interval_seconds):
-            self.record_operational_metrics()
-
-    def record_operational_metrics(self) -> None:
-        """Publish numeric state only; one unavailable scenario must not hide others."""
-        for current in self.registry.loaded_scenarios():
-            self.record_scenario_operational_metrics(current)
-
-    def record_scenario_operational_metrics(self, current: Scenario) -> None:
-        """Keep recipe, storage, and provider sampling failures local to one scenario."""
-        try:
-            metrics = current.trainer.operational_metrics()
-            metrics.update(current.operations.snapshot())
-            metrics["training/failed_attempts_total"] = self.errors.failure_count(current.name)
-            metrics["training/error"] = int(self.errors.has_error(current.name))
-            current.trainer.pipeline.experiment_logger.log(metrics, namespace="operations")
-        except Exception as exc:
-            logger.warning("operational metrics unavailable for scenario %r (%s)", current.name, type(exc).__name__)
-
     def build_training_status(self) -> Mapping[str, Any]:
         """The training status block; reading it also checks training health (see :class:`TrainingStatus`)."""
         return self.training_status.build()
@@ -1199,7 +1179,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             errors.append(exc)
         if self.background_threads.metrics_thread is not None:
             self.background_threads.metrics_thread.join()
-            self.record_operational_metrics()
+            self.operational_metrics.record()
         replaced = self.local_workers.take_replaced()
         for scenario in (*replaced, *self.registry.loaded_scenarios()):
             # Use scenario.close(), not records.close(). The stages must
