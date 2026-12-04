@@ -9,7 +9,7 @@ from typing import Any
 from reef.storage.data.job_data import JobDataKind
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
 from reef.train.slime_backend.dataset import DatasetSettings
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import HarborSettings
 
 

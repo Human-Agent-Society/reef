@@ -26,7 +26,7 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData, TrajectorySample
 
 #: The objectives and loss families that the OpenClaw-RL recipe provides on Slime.

@@ -16,8 +16,9 @@ from tests.support.trajectories import policy_trajectory
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.reef_adapters import preparation
 from reef.train.slime_backend.reef_adapters.preparation import build_slime_payload
-from reef.train.slime_backend.schedule import RolloutUnit, StepScheduling, schedule_job_data
+from reef.train.slime_backend.schedule import schedule_job_data
 from reef.train.slime_backend.signals import TrainingSignal
+from reef.train.step_scheduling import RolloutUnit, StepScheduling
 from reef.train.types import JobData
 
 

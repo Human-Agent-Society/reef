@@ -22,7 +22,7 @@ from reef.train.slime_backend.objectives.score_centering import (
     settings_from_args,
 )
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 
 

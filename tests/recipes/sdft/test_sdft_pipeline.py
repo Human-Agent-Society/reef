@@ -36,7 +36,7 @@ from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 
 #: The objectives and loss families that the SDFT recipe provides on Slime.

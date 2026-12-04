@@ -15,11 +15,11 @@ from recipes.tttd.recipe import TTTDRecipe
 from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.core.plugins import PluginConfigError
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
+from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
 from reef.train.tinker_backend.objectives.base import TinkerAlgorithm
 from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, ImportanceSamplingLoss
 from reef.train.tinker_backend.preparation import prepare_tinker_job
-from reef.train.tinker_backend.schedule import StepScheduling
 from reef.train.tinker_backend.signals import TrainingSignal
 from reef.train.types import JobData
 
@@ -184,7 +184,7 @@ def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_c
                 "from reef.recipe.registry import recipe_class_for\n"
                 "recipe = recipe_class_for('recipes.tttd.recipe:TTTDRecipe')\n"
                 "from reef.train.tinker_backend.objectives import resolve_objective\n"
-                "from reef.train.tinker_backend.schedule import StepScheduling\n"
+                "from reef.train.step_scheduling import StepScheduling\n"
                 "declared = recipe.objectives['tinker']\n"
                 "algorithm = resolve_objective(recipe.default_parameters()['trajectory']['objective'], declared)\n"
                 "algorithm.validate_scheduling(StepScheduling())\n"

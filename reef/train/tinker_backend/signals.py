@@ -2,7 +2,7 @@
 
 How the component cuts the job data into optimizer steps is no part of it: the
 component reads that from its job parameters
-(``reef.train.tinker_backend.schedule.StepScheduling``).
+(``reef.train.step_scheduling.StepScheduling``).
 """
 
 from __future__ import annotations
