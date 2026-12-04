@@ -6,7 +6,7 @@ acts on it. Every event and decision has a JSON form, so a recipe in its own pro
 recipe in control's process.
 
 - ``events``: ``RecipeEvent`` and its kinds: a record, time, the served artifacts, a job's end, a made or evaluated
-  artifact, a training request, a finished call.
+  artifact, a training request, the records that a commit consumed, a free job slot, a finished call.
 - ``decisions``: ``RecipeDecision`` and its kinds: samples of record sets, a named sample, skipped records, stale
   samples, a job, an activation, a model call, a generation round, the recipe's state, metrics.
 - ``plan``: ``JobPlan``, the samples of a job by ID, with their groups and patches. Control writes the job's data.
@@ -35,8 +35,10 @@ from reef.recipe.interface.events import (
     ArtifactMade,
     CallFinished,
     JobEnded,
+    JobSlotFree,
     RecipeEvent,
     RecordArrived,
+    RecordsConsumed,
     ServedChanged,
     TimePassed,
     TrainingRequested,
@@ -55,6 +57,7 @@ __all__ = [
     "JobEnded",
     "JobPlan",
     "JobPlanEntry",
+    "JobSlotFree",
     "KeepInactive",
     "LogMetrics",
     "MakeNamedSample",
@@ -65,6 +68,7 @@ __all__ = [
     "RecipeDecision",
     "RecipeEvent",
     "RecordArrived",
+    "RecordsConsumed",
     "SampleOrigin",
     "SamplePatch",
     "SampleSet",

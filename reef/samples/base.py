@@ -140,7 +140,7 @@ class ReadyUnit:
 
     Values: ``unit`` is the ready unit; ``samples`` holds each set ID of ``unit``, in unit order, with the samples
     that ``Samples.make_samples`` made of that set, one or more.
-    Purpose: ``SampleStage.take_ready_units`` returns it; ``TrainingPipeline.store_unit`` stores the samples and
+    Purpose: ``SampleStage.take_ready_units`` returns it; ``ClassicRecipe.made_samples`` makes it a decision and
     ends the unit (``SampleStage.consume``).
     """
 

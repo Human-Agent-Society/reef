@@ -3,20 +3,22 @@ interface.
 
 ``ClassicRecipe`` runs a recipe written before the interface (RFC #1861) as a ``RecipeAlgorithm``: it feeds the
 records to the samples class's stage and turns what the stage makes into decisions, chooses the samples of each
-automatic job as the training pipeline does (``reef.control.trainers.pipeline.TrainingPipeline.auto_entries``), shapes them with
-the jobs class, and asks the activation rule about each artifact. It reads the scenario only through
-``ControlQueries`` and acts only through decisions.
+automatic job (``ClassicRecipe.automatic_entries``), shapes them with the jobs class, and asks the activation rule
+about each artifact. It reads the scenario only through ``ControlQueries`` and acts only through decisions. Control's
+training pipeline (``reef.control.trainers.pipeline``) runs it for each trainer.
 """
 
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from itertools import batched
 from typing import Any
 
 from reef.core.activation import ActivationRule
-from reef.core.job_data import SAMPLE_KINDS, Sample, TaskSample, TrajectorySample
+from reef.core.job_data import SAMPLE_KINDS, JobData, Sample, TaskSample, TrajectorySample, WrittenSamples
 from reef.core.training_request import TrainingRequest
 from reef.recipe.base import Recipe
 from reef.recipe.interface import (
@@ -27,6 +29,7 @@ from reef.recipe.interface import (
     JobEnded,
     JobPlan,
     JobPlanEntry,
+    JobSlotFree,
     KeepInactive,
     MakeNamedSample,
     MakeSamples,
@@ -35,6 +38,7 @@ from reef.recipe.interface import (
     RecipeDecision,
     RecipeEvent,
     RecordArrived,
+    RecordsConsumed,
     SamplePatch,
     SampleSet,
     SampleSummary,
@@ -54,8 +58,13 @@ logger = logging.getLogger(__name__)
 #: The key under a sample's Reef metadata that holds its stored ID while the jobs class shapes the job, so that each
 #: sample of the job's data maps back to the stored sample it came from. Control never sees it.
 PLAN_SAMPLE_KEY = "classic_recipe_sample_id"
-#: The most sample summaries that one read of ``ControlQueries.untrained_samples`` returns.
+#: The most sample summaries that one read of ``ControlQueries.untrained_samples`` returns, and the most samples whose
+#: content the recipe reads at once to judge them.
 SUMMARY_PAGE = 1000
+#: The samples of a training request that a jobs class which ``builds_job_data_in_batches`` shapes at a time. The
+#: recipe holds the content of one batch, so this bounds its memory: one trajectory of an agent session can be
+#: megabytes. Control writes a request's job data in batches of the same size.
+REQUEST_BATCH_SAMPLES = 128
 #: A value that no metadata key holds.
 MISSING = object()
 #: The reason of the records that a stage ended without samples (``SkipRecords``).
@@ -63,34 +72,39 @@ ENDED_REASON = "the samples stage ended the records without samples"
 
 
 class ClassicRecipe(RecipeAlgorithm):
-    """A recipe of the classes ``Samples``, ``Jobs`` and ``ActivationRule`` as a ``RecipeAlgorithm``.
+    """A recipe of the classes ``Samples`` and ``Jobs``, with an ``ActivationRule``, as a ``RecipeAlgorithm``.
 
-    Values: ``samples`` and ``jobs`` are the recipe's stage classes, built for ``context``, and ``rule`` its activation
-    rule. The recipe holds the samples class's stage and the served artifacts that it last read; both are rebuilt from
-    the events that control gives again after a restart.
+    Values: ``samples`` and ``jobs`` are the recipe's stage classes, built for ``context``, and ``rule`` its
+    activation rule, or None for a recipe that control asks about no artifact. The recipe holds the samples class's
+    stage and the served artifacts that it last read; both are rebuilt from the events that control gives again
+    after a restart.
 
     Operations (``handle``):
 
-    - a record goes to the stage (``SampleStage.push``), and time to its ``advance``; a job's end to its
-      ``job_ended``;
+    - a record goes to the stage (``SampleStage.push``), and time to its ``advance``, on the monotonic clock that the
+      stages keep (``SampleStage.next_due``); a job's end to its ``job_ended``; the stage releases a record that it
+      ended once a commit consumed it (``RecordsConsumed``);
     - after each event, each unit that the stage made ready becomes ``MakeSamples``, each sample that it made from no
       set ``MakeNamedSample``, and the records that it ended ``SkipRecords``;
-    - new served artifacts make the recipe judge its stored samples (``Samples.is_stale``): ``MarkStale``;
-    - in ``auto`` mode, with no running job and at least ``job_samples`` samples, ``StartJob`` of the samples that
-      ``TrainingPipeline.auto_entries`` would take; a training request starts the job of its samples;
+    - new served artifacts make the recipe judge its untrained samples (``Samples.is_stale``): ``MarkStale``;
+    - a free job slot, in ``auto`` mode, gives ``StartJob`` of the next automatic job (``automatic_entries``) when it
+      holds at least ``sample_count`` samples; a training request gives ``StartJob`` of the samples that it names;
     - a made or evaluated artifact asks the rule: ``Activate`` or ``KeepInactive``.
 
-    Purpose: control runs every recipe written before the interface through it.
+    Purpose: control runs every recipe written before the interface through it (``reef.control.trainers``).
     """
 
-    def __init__(self, samples: Samples, jobs: Jobs, rule: ActivationRule, context: PipelineContext) -> None:
+    def __init__(
+        self, samples: Samples, jobs: Jobs, context: PipelineContext, rule: ActivationRule | None = None
+    ) -> None:
         self.samples = samples
         self.jobs = jobs
         self.rule = rule
         self.context = context
         self.stage = samples.make_stage(context)
         self.served = ServedArtifacts()
-        self.data_number = 0
+        #: The records that the stage ended and the recipe skipped (``SkipRecords``), until a commit consumes them.
+        self.skipped: set[str] = set()
 
     @classmethod
     def of(cls, recipe: Recipe, context: PipelineContext) -> ClassicRecipe:
@@ -102,36 +116,50 @@ class ClassicRecipe(RecipeAlgorithm):
         jobs = Jobs.referenced_class(stages.sample2job).from_config(
             stages.sample2job.config, context=context, record2sample=samples, environ=stages.environ
         )
-        return cls(samples, jobs, recipe.activation_rule(), context)
+        return cls(samples, jobs, context, recipe.activation_rule())
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
-        if isinstance(event, ArtifactMade):
-            return (self.activation(event.artifact_id, self.rule.activates(event.made)),)
-        if isinstance(event, ArtifactEvaluated):
-            return (
-                self.activation(event.artifact_id, self.rule.activates_evaluated(event.artifact_id, event.evaluation)),
-            )
+        if isinstance(event, (ArtifactMade, ArtifactEvaluated)):
+            return (self.activation(event),)
         decisions: list[RecipeDecision] = []
         if isinstance(event, RecordArrived):
             self.stage.push(event.record)
         elif isinstance(event, TimePassed):
-            self.stage.advance(event.now)
+            self.stage.advance(time.monotonic())
         elif isinstance(event, JobEnded):
             self.stage.job_ended(event.outcome)
         elif isinstance(event, ServedChanged):
             self.served = event.served
             decisions.extend(self.judge(control))
+        elif isinstance(event, RecordsConsumed):
+            # The stage keeps an ended record until a commit consumes it: a later record can still name it.
+            consumed = self.skipped & set(event.record_ids)
+            if consumed:
+                self.stage.release_records(frozenset(consumed))
+                self.skipped -= consumed
         decisions.extend(self.made_samples())
         if isinstance(event, TrainingRequested):
-            decisions.extend(self.request_job(event.request, control))
-        elif not any(isinstance(decision, StartJob) for decision in decisions):
-            decisions.extend(self.automatic_job(control, decisions))
+            decisions.append(self.request_job(event.request, control))
+        elif isinstance(event, JobSlotFree):
+            decisions.extend(self.automatic_job(event, control))
         return tuple(decisions)
 
-    @staticmethod
-    def activation(artifact_id: str, activates: bool) -> RecipeDecision:
-        """``Activate`` when ``activates``, else ``KeepInactive``."""
-        return Activate(artifact_id) if activates else KeepInactive(artifact_id)
+    def activation(self, event: ArtifactMade | ArtifactEvaluated) -> RecipeDecision:
+        """``Activate`` or ``KeepInactive`` of the event's artifact, as the rule decides. ``ValueError``: the recipe
+        has no rule."""
+        if self.rule is None:
+            raise ValueError("this classic recipe has no activation rule")
+        activates = (
+            self.rule.activates(event.made)
+            if isinstance(event, ArtifactMade)
+            else self.rule.activates_evaluated(event.artifact_id, event.evaluation)
+        )
+        return Activate(event.artifact_id) if activates else KeepInactive(event.artifact_id)
+
+    def context_changed(self, context: PipelineContext) -> None:
+        """Take ``context``, such as a new training mode, and give it to the stage (``SampleStage.context_changed``)."""
+        self.context = context
+        self.stage.context_changed(context)
 
     def stale(self, samples: tuple[Sample, ...]) -> bool:
         """Whether the stage finds ``samples`` stale against the served artifacts it last read."""
@@ -143,14 +171,15 @@ class ClassicRecipe(RecipeAlgorithm):
         for ready in self.stage.take_ready_units():
             sets = tuple(SampleSet(str(set_id), tuple(samples)) for set_id, samples in ready.samples)
             made = tuple(sample for sample_set in sets for sample in sample_set.samples)
-            decisions.append(MakeSamples(tuple(sorted(ready.unit.consumed_ids())), sets, self.stale(made)))
+            decisions.append(MakeSamples(tuple(ready.unit.consumed_ids()), sets, self.stale(made)))
             self.stage.consume(ready.unit)
         for name, sample in self.stage.made_samples():
+            # Each made sample trains by itself, so the stage judges each one alone.
             decisions.append(MakeNamedSample(name, sample, self.stale((sample,))))
-        ended = self.stage.releasable_record_ids()
+        ended = self.stage.releasable_record_ids() - self.skipped
         if ended:
             decisions.append(SkipRecords(tuple(sorted(ended)), ENDED_REASON))
-            self.stage.release_records(ended)
+            self.skipped |= ended
         return decisions
 
     def untrained(self, control: ControlQueries) -> list[SampleSummary]:
@@ -169,48 +198,82 @@ class ClassicRecipe(RecipeAlgorithm):
             if summary.origin == "recipe":
                 groups.setdefault(summary.group or summary.sample_id, []).append(summary.sample_id)
         stale: list[str] = []
+        batch: list[list[str]] = []
         for members in groups.values():
-            if self.stale(control.samples(tuple(members))):
-                stale.extend(members)
+            batch.append(members)
+            if sum(map(len, batch)) >= SUMMARY_PAGE:
+                stale.extend(self.stale_members(batch, control))
+                batch = []
+        stale.extend(self.stale_members(batch, control))
         return [MarkStale(tuple(stale))] if stale else []
+
+    def stale_members(self, groups: Sequence[Sequence[str]], control: ControlQueries) -> list[str]:
+        """Every sample of each group of ``groups``, lists of sample IDs, that the stage finds stale; it reads the
+        samples of all of them at once."""
+        sample_ids = tuple(sample_id for members in groups for sample_id in members)
+        samples = dict(zip(sample_ids, control.samples(sample_ids), strict=True))
+        return [
+            sample_id
+            for members in groups
+            if self.stale(tuple(samples[member] for member in members))
+            for sample_id in members
+        ]
 
     def trainable(self, summary: SampleSummary) -> bool:
         """Whether the trainer trains ``summary``: its own sample, an upload that the jobs class accepts, or an
-        imported ``train`` task that it accepts (``TrainingPipeline.trainable``)."""
+        imported ``train`` task that it accepts."""
         if summary.origin == "recipe":
             return True
         if summary.origin == "upload":
             return self.jobs.accepts_trajectories
         return summary.split == "train" and self.jobs.accepts_imported_tasks
 
-    def automatic_job(self, control: ControlQueries, decisions: Sequence[RecipeDecision]) -> list[RecipeDecision]:
-        """``StartJob`` of the next automatic job's samples, when one is due (``TrainingPipeline.auto_entries``)."""
-        if self.context.training_mode != "auto" or self.jobs.job_samples is None or control.running_job_ids():
-            return []
-        stale = {
-            sample_id for decision in decisions if isinstance(decision, MarkStale) for sample_id in decision.sample_ids
-        }
+    def automatic_entries(self, control: ControlQueries) -> list[SampleSummary]:
+        """The samples that the next automatic job takes, in store order, whatever their number.
+
+        The candidates are the untrained samples that the trainer trains (``trainable``), of a kind that the recipe
+        gives job parameters (``PipelineContext.job_parameters``; every kind for a trainer without them), and of the
+        kind of the first of them. The job takes the first ``buffer_size`` candidates, or all of them without a
+        ``buffer_size``, and the other candidates of every group that those touch, so a group trains whole. It reads
+        no sample content.
+        """
         kinds = set(self.context.job_parameters) or set(SAMPLE_KINDS)
-        held = [
-            summary
-            for summary in self.untrained(control)
-            if summary.kind in kinds and summary.sample_id not in stale and self.trainable(summary)
-        ]
+        held = [summary for summary in self.untrained(control) if summary.kind in kinds and self.trainable(summary)]
         candidates = [summary for summary in held if summary.kind == held[0].kind] if held else []
         prefix = candidates if self.jobs.buffer_size is None else candidates[: self.jobs.buffer_size]
         groups = {summary.group for summary in prefix if summary.group is not None}
         prefix_ids = {summary.sample_id for summary in prefix}
-        entries = [summary for summary in candidates if summary.sample_id in prefix_ids or summary.group in groups]
-        if len(entries) < self.jobs.job_samples:
-            return []
-        self.data_number += 1
-        return self.job(entries, control, f"{self.context.scenario}:data:{self.data_number}", None)
+        return [summary for summary in candidates if summary.sample_id in prefix_ids or summary.group in groups]
 
-    def request_job(self, request: TrainingRequest, control: ControlQueries) -> list[RecipeDecision]:
-        """``StartJob`` of a training request: the samples that it names, or none for a jobs class that reads
-        requests. Control checked that the scenario holds the samples."""
+    def automatic_job(self, slot: JobSlotFree, control: ControlQueries) -> list[RecipeDecision]:
+        """``StartJob`` of the next automatic job (``automatic_entries``), in ``auto`` mode, when the slot asks for one
+        and it holds at least ``slot.sample_count`` samples."""
+        if self.context.training_mode != "auto" or slot.sample_count is None:
+            return []
+        entries = self.automatic_entries(control)
+        if len(entries) < slot.sample_count:
+            return []
+        return [self.job(entries, control, slot.data_id, None)]
+
+    def request_job(self, request: TrainingRequest, control: ControlQueries) -> RecipeDecision:
+        """``StartJob`` of a training request: the samples that it names, or none for a jobs class that reads requests.
+        Control checked that the trainer trains each of them. A jobs class that ``builds_job_data_in_batches`` shapes
+        ``REQUEST_BATCH_SAMPLES`` of them at a time, so the recipe holds the content of one batch."""
+        data_id = f"{self.context.scenario}:request:{request.id}"
         entries = control.sample_summaries(request.samples)
-        return self.job(entries, control, f"{self.context.scenario}:request:{request.id}", request)
+        if not self.jobs.builds_job_data_in_batches:
+            return self.job(entries, control, data_id, request)
+        plan_entries: list[JobPlanEntry] = []
+        left_out: list[str] = []
+        for batch in batched(entries, REQUEST_BATCH_SAMPLES):
+            batch_job = self.job(batch, control, data_id, request)
+            plan_entries.extend(batch_job.plan.entries)
+            left_out.extend(batch_job.plan.left_out)
+        kinds = {entry.kind for entry in entries}
+        written = WrittenSamples(None, 0) if not plan_entries else WrittenSamples(kinds.pop(), len(plan_entries))
+        data = JobData(data_id, (), request=request, written_samples=written)
+        plan = JobPlan(tuple(plan_entries), tuple(left_out))
+        return StartJob(plan, self.job_parameters(data), request.id)
 
     def job(
         self,
@@ -218,8 +281,9 @@ class ClassicRecipe(RecipeAlgorithm):
         control: ControlQueries,
         data_id: str,
         request: TrainingRequest | None,
-    ) -> list[RecipeDecision]:
-        """``StartJob`` of ``entries``: the jobs class shapes their samples, and the plan names what it kept."""
+    ) -> StartJob:
+        """``StartJob`` of ``entries``: the jobs class shapes their samples, and the plan names what it kept and what it
+        left out."""
         sample_ids = tuple(entry.sample_id for entry in entries)
         stored = dict(zip(sample_ids, control.samples(sample_ids), strict=True))
         given: dict[str, Sample] = {}
@@ -242,8 +306,23 @@ class ClassicRecipe(RecipeAlgorithm):
         if request is not None:
             data = replace(data, request=request)
         groups = {entry.sample_id: entry.group for entry in entries}
-        plan = JobPlan(tuple(plan_entry(sample, stored, groups) for sample in data.samples))
-        return [StartJob(plan, dict(self.jobs.job_parameters(data)), None if request is None else request.id)]
+        plan_entries = tuple(plan_entry(sample, stored, groups) for sample in data.samples)
+        kept = {entry.sample_id for entry in plan_entries}
+        plan = JobPlan(plan_entries, tuple(sample_id for sample_id in sample_ids if sample_id not in kept))
+        return StartJob(plan, self.job_parameters(data), None if request is None else request.id)
+
+    def job_parameters(self, data: JobData) -> dict[str, Any]:
+        """The parameters of the job of ``data`` (``Jobs.job_parameters``); none for a recipe whose context gives no
+        job parameters at all, such as the pipeline of a trainer that submits no job."""
+        return dict(self.jobs.job_parameters(data)) if self.context.job_parameters else {}
+
+    def close(self) -> None:
+        """Close the jobs class and the stage; safe to call more than once. After it returns, no background worker of
+        the stage delivers a result."""
+        try:
+            self.jobs.close()
+        finally:
+            self.stage.close()
 
 
 def tagged(sample_id: str, sample: Sample) -> Sample:

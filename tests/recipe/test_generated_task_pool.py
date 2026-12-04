@@ -518,12 +518,16 @@ def test_a_restart_keeps_the_pool_order_and_leaves_retired_tasks_out(tmp_path: P
 
 
 @pytest.mark.unit
-def test_a_restart_makes_the_next_samples_that_a_stop_left_out(tmp_path: Path) -> None:
+def test_a_restart_makes_the_next_samples_that_a_stop_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     config = {"pool_capacity": 2, "review_interval": 0}
     first = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1)]), **config)
-    train(first, "job-1")
+    names = submit(first)
     # The service stops after the job's end saved the uses and before the pipeline stored the next samples.
-    task_stage(first).made.clear()
+    monkeypatch.setattr(first, "carry_out", lambda decisions: None)
+    first.job_ended(finished_job("job-1", dict.fromkeys(names, (1.0, 0.0))))
+    monkeypatch.undo()
     assert waiting(first) == []
     first.close()
     again = pool_pipeline(tmp_path, ScriptedGenerator(), **config)

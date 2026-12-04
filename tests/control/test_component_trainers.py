@@ -101,8 +101,8 @@ from reef.train.types import JobData, Sample
 class _HeldJobData(ThresholdJobData):
     """Batches like ``ThresholdJobData``, and holds or fails the trainer's cycle that prepares a job.
 
-    ``job_parameters`` runs in the trainer's cycle, under the scenario's cycle lock and outside the trainer's own
-    lock. It counts its calls in ``attempts``. With ``blocks``, it sets ``evaluating`` and waits for ``release``, as a step of minutes would.
+    ``job_parameters`` runs in the trainer's cycle, under the scenario's cycle lock, when the recipe plans the job
+    whose data the trainer reserves. It counts its calls in ``attempts``. With ``blocks``, it sets ``evaluating`` and waits for ``release``, as a step of minutes would.
     With ``fails``, it then raises ``RuntimeError("proposer away")``, so the cycle fails. The ``held_cycle`` fixture
     resets the class attributes and sets ``release`` at teardown.
     """
@@ -396,8 +396,8 @@ def test_a_weights_job_trainer_and_the_harness_trainer_share_one_snapshot_chain(
 def test_a_weights_job_waits_for_the_harness_cycle_of_its_scenario(
     tmp_path: Path, dispatchers: _Dispatchers, held_cycle: type[_HeldJobData]
 ) -> None:
-    """A scenario runs one step at a time: the weights worker submits nothing while the harness cycle evaluates, and
-    the status still reads. Once the cycle ends, the worker submits the job and commits its checkpoint and its end."""
+    """A scenario runs one step at a time: the weights worker submits nothing while the harness cycle evaluates. Once
+    the cycle ends, the worker submits the job and commits its checkpoint and its end."""
     training = WeightsJobComponent(tmp_path / "checkpoints")
     dispatcher, _ = dispatchers.open(recipe=held_recipe(HARNESS), training=training)
     scenario = loaded(dispatcher, 1)
@@ -411,7 +411,7 @@ def test_a_weights_job_waits_for_the_harness_cycle_of_its_scenario(
     time.sleep(0.2)
     assert training.submitted == []
     assert scenario.trainer_for(WEIGHTS).pending_job_data is None
-    assert dispatcher.build_training_status()["scenarios"]["agent"]["commit_number"] == 0
+    assert scenario.commit_number == 0
     held_cycle.release.set()
     harness.join(10)
     assert not harness.is_alive()

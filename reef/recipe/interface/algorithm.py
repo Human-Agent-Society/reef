@@ -89,7 +89,8 @@ class ControlQueries(ABC):
 
     @abstractmethod
     def sample_summaries(self, sample_ids: tuple[str, ...]) -> tuple[SampleSummary, ...]:
-        """The summaries of the stored samples ``sample_ids``, in that order, whether or not they trained."""
+        """The summaries of the stored samples ``sample_ids``, whether or not they trained: each one once, in the order
+        that control stored them, without the IDs that name no stored sample."""
 
     @abstractmethod
     def running_job_ids(self) -> tuple[str, ...]:

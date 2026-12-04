@@ -999,9 +999,10 @@ def test_a_batching_stage_writes_a_requests_job_data_in_batches_and_holds_one(
     processor.queue_requests([training_request(*names)])
     data = processor.build_job_data(None)
 
-    # The check of the queued request reads its batches first, then the build reads the samples again.
+    # The check of the queued request reads its batches first; then the recipe reads them to plan the job, and the
+    # pipeline reads them again to write the plan's rows.
     assert max(held) <= REQUEST_BATCH_SAMPLES, "every read holds one small batch of samples at a time"
-    assert sum(held) == 2 * len(names), "the check of the request reads the samples, and the build reads them again"
+    assert sum(held) == 3 * len(names), "the check, the recipe's plan and the written rows each read the samples once"
     assert data.samples == (), "the rows are written, so the data holds none of them"
     assert data.written_samples == WrittenSamples("trajectory", len(names))
     assert (data.sample_count, data.sample_kind) == (len(names), "trajectory")
