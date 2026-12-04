@@ -146,7 +146,7 @@ def test_report_hits_its_path() -> None:
 @pytest.mark.unit
 def test_report_serializes_typed_reports_through_to_dict() -> None:
     class _Signal:
-        """Duck-typed stand-in for a recipe's reef.core.reports.ReportBase dataclass."""
+        """Duck-typed stand-in for a recipe's reef.core.reports.Report dataclass."""
 
         def to_dict(self, *, references=()):
             return {"score": 1.0, "references": list(references)}

@@ -1,4 +1,5 @@
-"""Work queues: the one protocol through which control gives work to the samples, training and evaluation services.
+"""Work queues: the one protocol through which control gives work to its samples worker and the training and evaluation
+services.
 
 A producer adds a ``WorkItem``. A worker takes the oldest item it can take, holds a lease on it while it works,
 extends the lease, adds progress, and finishes or fails it. An item whose lease expires goes back to the queue,
@@ -26,7 +27,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Literal
+from typing import ClassVar, Literal
 
 from reef.core.errors import ReefError
 from reef.core.values import JsonValue, require_text
@@ -42,7 +43,8 @@ HELD_STATES: frozenset[str] = frozenset({"assigned", "running"})
 #: needs (``WorkQueue.give_back`` with ``deferred``): the number of such give-backs, a positive int. An item without
 #: the key, such as one that an earlier Reef gave back, has the count 0.
 DEFERRED_ATTEMPTS = "deferred_attempts"
-#: The local run scope and attempt that recorded it in take.
+#: The metadata key of the run scope of the current attempt (``WorkQueue.take``, ``WorkItem.run_scope``): a JSON
+#: object ``{"attempt": the attempt count, "scope": a non-empty string}``. Only ``take`` writes it.
 RUN_SCOPE = "reef_worker_run_scope"
 
 
@@ -260,6 +262,9 @@ class WorkQueue(ABC):
     the write lock. A missing item, invalid lease, or mismatch raises ``WorkLeaseLostError`` without mutation.
     """
 
+    #: Store access failures that can also prevent cleanup after a queue operation failed.
+    unavailable_errors: ClassVar[tuple[type[Exception], ...]] = (OSError,)
+
     def __init__(
         self,
         *,
@@ -434,12 +439,21 @@ class WorkQueue(ABC):
         does not exist; a final item does not change."""
 
     @abstractmethod
+    def cancel_items(self, queue: str, item_ids: Sequence[str], error: str) -> int:
+        """Cancel each item of ``item_ids`` in ``queue`` as ``cancel`` does, and return the number of items that
+        changed. The changes get their numbers in the order of ``item_ids``. An ID that names no item, a final item
+        and a repeated ID change nothing. The call is not atomic: an error can leave some of the items cancelled, and
+        a second call cancels the rest. A producer with many items calls it in place of one ``cancel`` for each
+        item, which takes one transaction for each item."""
+
+    @abstractmethod
     def retry(self, queue: str, item_id: str, *, now: float | None = None) -> WorkItem | None:
         """Make a final item ``queued`` again, for the producer that added it, so that a worker takes it once more.
 
-        The item keeps its payload, its progress, its metadata, its ``started_at`` and its attempt counts. It loses
-        its result and its ``ended_at``, keeps the error of a failed item as its last error, and is available at
-        ``now``. A worker can take it whatever its ``attempt_count`` is, so the item gets at least one more attempt;
+        The item keeps its payload, its progress, its ``started_at``, its attempt counts and its metadata except
+        ``metadata[DEFERRED_ATTEMPTS]``: the retry can wait for capacity as often as a new item
+        (``WorkItem.deferred_attempt_count`` is 0 again). It loses its result and its ``ended_at``, keeps the error
+        of a failed item as its last error, and is available at ``now``. A worker can take it whatever its ``attempt_count`` is, so the item gets at least one more attempt;
         a retryable failure of that attempt queues it again only while ``has_attempts_left``. Return the item, or
         None when it does not exist; an item that is not final does not change.
         """
@@ -452,8 +466,9 @@ class WorkQueue(ABC):
         when it does not exist.
 
         A reader of the item uses it to record a fact about the work that it learns after the item exists, such as
-        the experiment run that records a training job (``reef.train.job_queue``). If ``lease`` specifies a worker ID
-        and attempt count, or the claimed work item, raise ``WorkLeaseLostError`` unless that attempt holds the item. The state, payload,
+        the experiment run that records a training job (``reef.train.service.worker``). If ``lease`` gives a worker
+        ID and an attempt count, or the work item of the claim, raise ``WorkLeaseLostError`` unless that attempt holds
+        the item. The state, payload,
         progress, result, error and times do not change. When ``metadata[name]`` already equals
         ``value``, nothing changes; otherwise the change gets the next change sequence. ``name`` is a non-empty
         string.
@@ -496,19 +511,9 @@ class WorkQueue(ABC):
     def locked_item(self, queue: str, item_id: str) -> Iterator[WorkItem | None]:
         """Yield the current item or None. An existing row cannot change until the block exits.
 
-        The caller may act on local state after checking the current item. The block must not call the queue.
+        The caller may act on local state after checking the current item. The block must not call the queue. Keep
+        it short: a database without row locks, such as SQLite, holds its write lock until the block exits.
         """
-
-    @contextmanager
-    def locked_attempt(self, claim: WorkItem) -> Iterator[WorkItem]:
-        """Yield the current item of the same creation and attempt. Raise WorkLeaseLostError if it is gone or replaced."""
-        with self.locked_item(claim.queue, claim.id) as current:
-            if current is None or (current.created_sequence, current.attempt_count) != (
-                claim.created_sequence,
-                claim.attempt_count,
-            ):
-                raise WorkLeaseLostError(f"the attempt no longer owns {claim.queue}/{claim.id}")
-            yield current
 
     def read_items(self, queue: str, item_ids: Sequence[str], *, payload: bool = True) -> tuple[WorkItem, ...]:
         """The items in ``queue`` in the order of ``item_ids``.

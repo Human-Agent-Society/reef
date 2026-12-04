@@ -12,20 +12,21 @@ import pytest
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.slime_backend.test_slime_component import Stack, batch_for
+from tests.support import slime_stack
 from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
+from tests.support.slime_stack import Stack, batch_for
 
 from reef.core.job_data import JobData
 from reef.core.training_request import TrainingRequest
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import TrainingJob
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings
-from reef.train.slime_backend.native import DATASET_SOURCE_PATH, SlimeNativeAlgorithm
+from reef.train.slime_backend.objectives.native import DATASET_SOURCE_PATH, SlimeNativeAlgorithm
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
 
 OBJECTIVE = "slime_dataset"
-FAMILY = "reef.train.slime_backend.native:SlimeNativeAlgorithm"
+FAMILY = "reef.train.slime_backend.objectives.native:SlimeNativeAlgorithm"
 
 
 class DatasetRolloutGroup(SlimeRolloutGroup):
@@ -71,10 +72,17 @@ def dataset_stack(tmp_path: Path, *, rollouts_per_epoch: int = 4) -> tuple[Stack
     return stack, events, group
 
 
-def dataset_job(stack: Stack, job_id: str, *, epochs: int = 1, save_interval: int | None = 2) -> TrainingJob:
+def dataset_job(
+    stack: Stack,
+    job_id: str,
+    *,
+    path: str = "/data/prompts.jsonl",
+    epochs: int = 1,
+    save_interval: int | None = 2,
+) -> TrainingJob:
     parameters: dict[str, Any] = {
         "objective": OBJECTIVE,
-        "dataset": {"path": "/data/prompts.jsonl", "epochs": epochs},
+        "dataset": {"path": path, "epochs": epochs},
     }
     if save_interval is not None:
         parameters["save_interval"] = save_interval
@@ -86,9 +94,8 @@ def dataset_job(stack: Stack, job_id: str, *, epochs: int = 1, save_interval: in
 @pytest.fixture
 def dataset_args(monkeypatch):
     """Stack's workers, started with the slime family instead of sft."""
-    from tests.slime_backend import test_slime_component
 
-    original = test_slime_component.worker_args
+    original = slime_stack.worker_args
 
     def worker_args(tmp_path, loss_family_override=None, **overrides):
         args = original(tmp_path, **overrides)
@@ -98,7 +105,7 @@ def dataset_args(monkeypatch):
             args.compute_advantages_and_returns = True
         return args
 
-    monkeypatch.setattr(test_slime_component, "worker_args", worker_args)
+    monkeypatch.setattr(slime_stack, "worker_args", worker_args)
 
 
 @pytest.mark.unit
@@ -211,8 +218,34 @@ def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -
 
 
 @pytest.mark.unit
+def test_task_source_fills_a_rollout_that_spans_multiple_task_epochs(tmp_path, make_dataset_source) -> None:
+    from reef.train.slime_backend.rollouts import TaskJobSource
+    from reef.train.task_rollouts import HarborSettings
+
+    source_record = TaskJobSource(
+        "job",
+        "token",
+        tuple((name, str(tmp_path / name)) for name in ("a", "b", "c")),
+        HarborSettings(),
+        str(tmp_path),
+        30.0,
+        1,
+    )
+    write_json(tmp_path / DATASET_FILE, source_record.to_record())
+    # The job skips its first rollout of 8 groups, so the cursor starts at the third task.
+    source = make_dataset_source(tmp_path, rollout_batch_size=8)
+
+    groups = source.get_samples(8)
+    assert [[sample.prompt for sample in group] for group in groups] == [
+        [task, task] for task in ("c", "a", "b", "c", "a", "b", "c", "a")
+    ]
+    assert [group[0].group_index for group in groups] == list(range(8))
+    assert [group[0].prompt for group in source.get_samples(2)] == ["b", "c"]
+
+
+@pytest.mark.unit
 def test_the_dataset_stage_makes_a_requests_job_with_its_parameters() -> None:
-    from reef.recipe.dataset import DatasetJobData
+    from reef.train.sample2job.dataset import DatasetJobData
 
     stage = DatasetJobData.__new__(DatasetJobData)
     stage.context = SimpleNamespace(job_parameters={"trajectory": {"objective": OBJECTIVE, "save_interval": 4}})
@@ -224,7 +257,7 @@ def test_the_dataset_stage_makes_a_requests_job_with_its_parameters() -> None:
 
 @pytest.mark.unit
 def test_the_dataset_stage_has_the_job_size_a_weight_trainer_requires() -> None:
-    from reef.recipe.dataset import DatasetJobData
+    from reef.train.sample2job.dataset import DatasetJobData
 
     # The stage sets its own job size, so its config needs none.
     stage = DatasetJobData(SimpleNamespace(scenario="s"))
@@ -232,36 +265,12 @@ def test_the_dataset_stage_has_the_job_size_a_weight_trainer_requires() -> None:
 
 
 @pytest.mark.unit
-def test_the_data_source_loads_the_recorded_job_and_skips_its_trained_rollouts(tmp_path, monkeypatch) -> None:
-    pytest.importorskip("slime.data.data_source", reason="requires Slime's optional dataset dependencies")
-    from reef.train.slime_backend import dataset_source
-
-    monkeypatch.setattr(dataset_source, "load_tokenizer", lambda *args, **kwargs: None)
-    monkeypatch.setattr(dataset_source, "load_processor", lambda *args, **kwargs: None)
+def test_the_data_source_loads_the_recorded_job_and_skips_its_trained_rollouts(tmp_path, make_dataset_source) -> None:
     root = tmp_path / "save"
     prompts = tmp_path / "prompts.jsonl"
     prompts.write_text("".join(json.dumps({"input": f"q{index}", "label": str(index)}) + "\n" for index in range(6)))
-    args = Namespace(
-        save_hf=str(root / "hf" / "{rollout_id}"),
-        prompt_data=None,
-        hf_checkpoint="/models/m",
-        rollout_max_prompt_len=None,
-        input_key="input",
-        multimodal_keys=None,
-        label_key="label",
-        metadata_key="metadata",
-        tool_key=None,
-        apply_chat_template=False,
-        apply_chat_template_kwargs=None,
-        rollout_seed=0,
-        rollout_shuffle=False,
-        rollout_batch_size=2,
-        n_samples_per_prompt=2,
-        buffer_filter_path=None,
-        dump_details=None,
-    )
     write_json(root / DATASET_FILE, {"job_id": "job-0", "path": str(prompts), "skip_rollouts": 2, "token": "a"})
-    source = dataset_source.ReefDatasetSource(args)
+    source = make_dataset_source(root, rollout_batch_size=2)
     assert len(source) == 6
     # Two rollouts of two prompts were trained: the next prompts are q4 and q5, each in a group of two.
     groups = source.get_samples(2)
@@ -270,3 +279,26 @@ def test_the_data_source_loads_the_recorded_job_and_skips_its_trained_rollouts(t
     assert [group[0].label for group in source.get_samples(1)] == ["0"]
     write_json(root / DATASET_FILE, {"job_id": "job-1", "path": str(prompts), "skip_rollouts": 0, "token": "b"})
     assert [group[0].label for group in source.get_samples(1)] == ["0"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("epochs", [1, 2])
+def test_a_dataset_job_rejects_an_incomplete_rollout_batch(
+    tmp_path, dataset_args, make_dataset_source, monkeypatch, epochs
+) -> None:
+    stack, events, group = dataset_stack(tmp_path)
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.write_text("".join(json.dumps({"input": f"q{index}", "label": str(index)}) + "\n" for index in range(5)))
+    source = make_dataset_source(group.root, rollout_batch_size=4)
+    monkeypatch.setattr(group, "rollouts_per_epoch", lambda: len(source) // 4)
+    job = dataset_job(stack, "job-0", path=str(prompts), epochs=epochs)
+    try:
+        stack.component.submit(job)
+        status = finished(stack.component, job.job_id)
+        assert status.state == "failed", status
+        assert status.error is not None
+        assert "has 5 usable prompts, which do not fill batches of 4" in status.error
+        assert not events
+        assert not stack.group.train_calls
+    finally:
+        stack.component.close()

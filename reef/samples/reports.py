@@ -1,7 +1,7 @@
 """Reports as samples: one valid report and the calls of the trajectories that it scores become one sample.
 
 ``ReportSamples`` reads inference and report records. It links the inference records into trajectories
-(``reef.core.trajectory_index``, RFC #1054). A report references the last call of each trajectory that it scores;
+(``reef.core.trajectory.index``, RFC #1054). A report references the last call of each trajectory that it scores;
 the stage expands each reference to the calls of its trajectory. It validates each report, filters the reports that
 are not training data, and forms one ``ReportCandidate`` per report, which ``make_sample`` turns into one sample: by
 default the trajectories as one ATIF trajectory sample with the report's score, which a recipe overrides. It then
@@ -18,15 +18,15 @@ import time
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 from reef.core.job_data import Sample, TaskSample, TrajectorySample
-from reef.core.plugins import NoSettings
+from reef.core.plugins import NoSettings, PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import ReportBase, ReportValidationError, validate_report_payload
-from reef.core.trajectories import make_trajectory
-from reef.core.trajectory_index import TrajectoryIndex
-from reef.samples.base import Record2Sample, SampleResult
+from reef.core.reports import Report, ReportValidationError, validate_report_payload
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.index import TrajectoryIndex
+from reef.samples.base import SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet, RecordSetUnit
 
@@ -46,7 +46,7 @@ class ReportContext:
     """A valid report and the calls of the trajectories that it scores.
 
     Values: ``inferences`` holds the calls of the trajectory of each of the report's references, oldest first,
-    in reference order, each call once (``reef.core.trajectory_index``). ``score`` is the report's score
+    in reference order, each call once (``reef.core.trajectory.index``). ``score`` is the report's score
     (``report_score``) and ``parsed_report`` its payload parsed by the recipe's report type, when it has one.
     Purpose: ``ReportSamples`` makes it, and its ``make_sample`` reads it.
     """
@@ -54,7 +54,7 @@ class ReportContext:
     report: AgentRecord
     score: float | None
     inferences: tuple[AgentRecord, ...]
-    parsed_report: ReportBase | None = None
+    parsed_report: Report | None = None
 
     @property
     def references(self) -> tuple[str, ...]:
@@ -87,7 +87,7 @@ def report_score(report: AgentRecord) -> float | None:
     return float(score)
 
 
-def accepted_by(report_type: type[ReportBase], payload: Mapping[str, Any]) -> bool:
+def accepted_by(report_type: type[Report], payload: Mapping[str, Any]) -> bool:
     """Whether ``report_type`` parses ``payload``."""
     try:
         report_type.from_dict(payload)
@@ -238,57 +238,81 @@ class ReportGroup:
 
 @dataclass(frozen=True)
 class SkippedReport:
-    """``make_sample`` returns this for a valid report that cannot train. The stage releases the report."""
+    """``make_sample`` returns this for a valid report that cannot train. The stage releases the report, and logs
+    ``reason`` at the debug level."""
 
     reason: str
 
 
-class ReportSamples(Record2Sample):
+class ReportSamples(Samples):
     """Turn each valid report and the calls of its trajectories into one sample, alone or in groups.
 
-    A recipe overrides ``make_sample``; the default makes the trajectory sample. The stage attaches the calls and the
-    report ID to the sample's ``source_agent_record_ids``. It forms report candidates, and makes singleton reports
-    and ready groups ready as report sets. Invalid references raise immediately. Deduplication, consumed-source
-    tracking, and group slots preserve retry behavior. Release keeps every live report and the inference records that
-    it references.
+    A recipe overrides ``make_sample``; the default makes the trajectory sample. Its stage (``ReportStage``) reads
+    the reports and the calls, attaches the calls and the report ID to the sample's ``source_agent_record_ids``, and
+    places each report in its group.
 
-    * ``grouping``: which reports train, and how they form groups; ``None`` trains every valid report by itself.
-    * ``exclusive_sources``: a report that ends owns its referenced inference records outright. Use it when each
-      report has its own inferences, as one scored rollout or one distillation sample does.
+    A subclass declares the rest as class attributes and one hook. It needs no constructor and no ``from_config``
+    of its own:
 
-    It takes no config.
+    * ``settings_type``: the settings dataclass that the class's config parses into; the default takes no config.
+      The class reads the parsed value as ``self.settings``.
+    * ``exclusive_sources``: whether a report that ends owns its referenced inference records outright. A subclass
+      sets it to True when each report has its own inferences, as one scored rollout or one distillation sample
+      does. The default is False.
+    * ``make_grouping``: which reports train, and how they form groups. The default trains every valid report by
+      itself. A subclass returns its ``ReportGrouping``, which can depend on ``self.settings``.
+
+    Values: ``settings`` is a value of ``settings_type``, and ``grouping`` is the class's one ``ReportGrouping``.
+    The constructor sets both.
     """
+
+    #: The settings dataclass of the class's config (``recipe.samples`` of a deployment file).
+    settings_type: ClassVar[type[PluginSettings]] = NoSettings
+    #: Whether a report that ends owns its referenced inference records outright (``ReportStage.end_report``).
+    exclusive_sources: ClassVar[bool] = False
 
     def __init__(
         self,
         context: PipelineContext,
-        grouping: ReportGrouping | None = None,
+        settings: PluginSettings | None = None,
         *,
-        exclusive_sources: bool = False,
+        grouping: ReportGrouping | None = None,
     ) -> None:
-        super().__init__()
-        self.scenario = context.scenario
-        self.report_type = context.report_type
-        self.admitted_report_type = context.admitted_report_type
-        self.grouping = ReportGrouping() if grouping is None else grouping
-        self.exclusive_sources = exclusive_sources
-        #: The inference records, by ID, until their release.
-        self.inferences: dict[str, AgentRecord] = {}
-        #: The trajectories of the inference records that the stage read.
-        self.trajectories = TrajectoryIndex()
-        #: Every report the stage read, by ID, until its release.
-        self.reports: dict[str, ReportState] = {}
-        #: Inference records of the reports whose samples the pipeline stored, until their release.
-        self.stored_sources: set[str] = set()
-        #: Inference records that ended reports own. They are released once no live report references them.
-        self.owned_sources: set[str] = set()
-        self.groups: dict[Hashable, ReportGroup] = {}
+        """The samples class of one scenario.
+
+        ``settings`` is the class's parsed config; None takes the defaults of ``settings_type``. ``grouping``
+        replaces the grouping of ``make_grouping``, for a caller that holds its grouping as an object.
+        ``TypeError``: ``settings`` is not a value of ``settings_type``.
+        """
+        settings = self.settings_type() if settings is None else settings
+        if not isinstance(settings, self.settings_type):
+            raise TypeError(
+                f"{type(self).__name__} takes {self.settings_type.__name__} settings, not {type(settings).__name__}"
+            )
+        #: The class's config, a value of ``settings_type``. ``make_grouping`` reads it, so it is set first.
+        self.settings: PluginSettings = settings
+        self.grouping = self.make_grouping() if grouping is None else grouping
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
-        """Every valid report trains by itself. A subclass with a grouping or settings overrides it."""
-        NoSettings.parse(config, plugin_class=cls)
-        return cls(context)
+        """The samples class of one scenario, with ``config`` parsed by ``settings_type`` as its ``settings``.
+
+        A subclass overrides it only when its constructor takes more than the context and the settings, as a
+        class that holds live objects does.
+        """
+        return cls(context, cls.settings_type.parse(config, plugin_class=cls))
+
+    def make_stage(self, context: PipelineContext) -> SampleStage:
+        return ReportStage(self, context)
+
+    def make_grouping(self) -> ReportGrouping:
+        """Which reports train, and how they form groups: the class's grouping.
+
+        The default trains every valid report by itself. A subclass returns its own ``ReportGrouping``. The
+        constructor calls it one time, after it set ``self.settings``, so the hook can read the settings. The
+        fields that a subclass's constructor sets do not exist yet.
+        """
+        return ReportGrouping()
 
     def make_sample(self, context: ReportContext) -> Sample | SkippedReport:
         """Assemble valid feedback into data; raise on a broken training contract.
@@ -306,11 +330,50 @@ class ReportSamples(Record2Sample):
         context = report_candidate(record_set).context
         sample = self.make_sample(context)
         if isinstance(sample, SkippedReport):
+            logger.debug(
+                "%s made no sample of the report %s: %s",
+                type(self).__name__,
+                context.report.agent_record_id,
+                sample.reason,
+            )
             return SampleResult.skipped()
         if not isinstance(sample, (TrajectorySample, TaskSample)):
             raise TypeError(f"{type(self).__name__}.make_sample must return a Sample")
         report_id = context.report.agent_record_id
         return SampleResult.ready((replace(sample, source_agent_record_ids=(*context.references, report_id)),))
+
+
+class ReportStage(SampleStage):
+    """The stage of a ``ReportSamples``: it reads the reports and the calls, and forms one candidate per report.
+
+    It forms report candidates, and makes singleton reports and ready groups ready as report sets. Invalid
+    references raise immediately. Deduplication, consumed-source tracking, and group slots preserve retry behavior.
+    Release keeps every live report and the inference records that it references.
+
+    Values: ``samples`` is the ``ReportSamples`` of the pipeline, whose ``grouping`` places each report.
+    ``scenario``, ``report_type`` and ``admitted_report_type`` come from the pipeline's context.
+    Purpose: ``ReportSamples.make_stage`` makes it, and the pipeline drives it.
+    """
+
+    samples: ReportSamples
+
+    def __init__(self, samples: ReportSamples, context: PipelineContext) -> None:
+        super().__init__(samples)
+        self.scenario = context.scenario
+        self.report_type = context.report_type
+        self.admitted_report_type = context.admitted_report_type
+        self.grouping = samples.grouping
+        #: The inference records, by ID, until their release.
+        self.inferences: dict[str, AgentRecord] = {}
+        #: The trajectories of the inference records that the stage read.
+        self.trajectories = TrajectoryIndex()
+        #: Every report the stage read, by ID, until its release.
+        self.reports: dict[str, ReportState] = {}
+        #: Inference records of the reports whose samples the pipeline stored, until their release.
+        self.stored_sources: set[str] = set()
+        #: Inference records that ended reports own. They are released once no live report references them.
+        self.owned_sources: set[str] = set()
+        self.groups: dict[Hashable, ReportGroup] = {}
 
     def context_changed(self, context: PipelineContext) -> None:
         self.admitted_report_type = context.admitted_report_type
@@ -336,7 +399,7 @@ class ReportSamples(Record2Sample):
         if not self.grouping.is_training_report(record):
             self.handle_other_report(record)
             return
-        parsed_report: ReportBase | None = None
+        parsed_report: Report | None = None
         if self.report_type is not None:
             try:
                 parsed_report = self.report_type.from_dict(record.payload)
@@ -446,14 +509,14 @@ class ReportSamples(Record2Sample):
         references. A report owns its sources when it was a candidate, because no other
         candidate can take them. A report that ended before it was a candidate
         owns its sources when it claims more than one inference, or any number
-        under ``exclusive_sources``. The pipeline forgets the samples of the report's record set.
+        under the samples class's ``exclusive_sources``. The pipeline forgets the samples of the report's record set.
         """
         state = self.reports.get(report.agent_record_id)
         was_candidate = state is not None and state.live
         sources = calls or (state.calls if state is not None else report.references)
         self.reports[report.agent_record_id] = ReportState(report, ReportStatus.ENDED, sources)
         self.end_set(report.agent_record_id)
-        if was_candidate or self.exclusive_sources or len(sources) > 1:
+        if was_candidate or self.samples.exclusive_sources or len(sources) > 1:
             self.owned_sources.update(sources)
 
     # ---------------------------------------------------------------- groups

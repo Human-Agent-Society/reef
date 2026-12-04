@@ -22,13 +22,13 @@ from reef.harness.adapters import get_adapter
 from reef.harness.sync import HARNESS_COMPONENT, HarnessFiles
 from reef.recipe import CompositeRecipe, Recipe, RecipeConfigError
 from reef.recipe.harness import HarnessLayout
+from reef.recipe.stages import PipelineSettings
 from reef.samples import NoSamples
 from reef.storage.scenario.commits import SCENARIO_METADATA_KEY
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingComponent
 from reef.train.jobs import JobLoopState
-from reef.train.pipeline import PipelineSettings
 from reef.train.sample2job import NoJobData
 
 
@@ -672,7 +672,7 @@ def test_a_stage_that_refuses_its_config_fails_the_scenario_with_a_recipe_config
     """The scenario factory builds the trainers from the recipe's stages, and reports a stage's refusal as an error
     of the recipe's config."""
     stages = PipelineSettings(
-        record2sample=PluginReference(NoSamples, {"typo": 1}), sample2job=PluginReference(NoJobData, {})
+        samples=PluginReference(NoSamples, {"typo": 1}), sample2job=PluginReference(NoJobData, {})
     )
     dispatcher = Dispatcher(
         Recipe(pipeline_stages=stages),

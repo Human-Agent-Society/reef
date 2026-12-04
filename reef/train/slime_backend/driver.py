@@ -72,7 +72,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     # SIGTERM unwinds through ``close``, which releases the workers, the engines and the GPUs.
     signal.signal(signal.SIGTERM, stop)
-    runner = start_slime_runner(settings, serving=serving)
+    runner = start_slime_runner(settings, job, directory, serving=serving)
     try:
         metrics = runner.run(job, directory)
         write_json(directory / DRIVER_RESULT_FILE, {"metrics": dict(metrics)})

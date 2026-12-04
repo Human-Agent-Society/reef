@@ -11,7 +11,7 @@ from threading import Event, Thread
 import pytest
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, harness_live_objects, job_sized_stages
-from tests.support.threshold_processor import ThresholdJobData, ThresholdSamples
+from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
@@ -22,12 +22,12 @@ from reef.core.errors import ScenarioCapacityFullError, ScenarioLimitReachedErro
 from reef.evaluation.harness import EvaluationSettings
 from reef.recipe import Recipe
 from reef.recipe.harness import HarnessEvolutionRecipe
+from reef.recipe.stages import PipelineSpec
 from reef.storage.scenario.store import ScenarioSettings
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.pipeline import PipelineSpec
 
 
 class StepJobs(StubTrainingComponent):
@@ -56,7 +56,7 @@ def step_recipe() -> HarnessEvolutionRecipe:
     that trains weights never is."""
     return HarnessEvolutionRecipe(
         evolution=EvolutionSettings(),
-        evaluation=EvaluationSettings(policy="none"),
+        evaluation_settings=EvaluationSettings(policy="none"),
         pipeline_stages=job_sized_stages(PipelineSpec(ThresholdSamples, ThresholdJobData)),
     )
 

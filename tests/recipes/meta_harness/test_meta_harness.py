@@ -5,11 +5,14 @@ Each step answers a training request, as in a deployment that trains in
 (``backend_step``); ``compare`` on means decides it, as a Meta-Harness
 deployment selects. The tasks run the fake pi binary, and ``MarkerScorer``
 scores 1 when the rules carry the marker, so the seed and a tree without the
-marker score 0.
+marker score 0. The last tests load ``MetaHarnessRecipe``: the class of each
+service, a step that a training request starts, and the deployments that the
+recipe refuses.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -23,6 +26,7 @@ from tests.support.harness_jobs import (
     harness_component,
     harness_recipe,
     head_of,
+    make_pi_binary,
     rebuilt_recipe,
 )
 from tests.support.harness_methods import (
@@ -36,25 +40,37 @@ from tests.support.harness_methods import (
     proposal_reply,
     served_runtime,
 )
-from tests.support.harness_service import backend_step, drive_job, harness_dispatcher, report_once, seed_root
+from tests.support.harness_service import (
+    backend_step,
+    drive_job,
+    harness_dispatcher,
+    job_backend,
+    report_once,
+    seed_root,
+)
 from tests.support.records import memory_records
 from tests.support.strategies import resolve_task_scorer
 from tests.support.trainers import recipe_trainer
 
 import recipes.meta_harness
-from recipes.meta_harness import MetaHarness, MetaHarnessSettings
-from recipes.meta_harness.method import parse_proposal
+from recipes.meta_harness import MetaHarness, MetaHarnessRecipe, MetaHarnessSettings
+from recipes.meta_harness.evaluation import KeepHigherMean
+from recipes.meta_harness.proposal import parse_proposal
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
+from reef.core.reports import ScoredRolloutReport
 from reef.core.training_request import TrainingRequest
 from reef.evaluation.harness import ComparePolicy
 from reef.harness.tree import HarnessTree
+from reef.recipe import RecipeConfigError
 from reef.recipe.loading import build_recipe
+from reef.samples.traces import TraceSamples
 from reef.train.backend import ComponentArtifacts
 from reef.train.harness_backend import AgentMethod
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.state import HarnessState
-from reef.train.trainer import Trainer
+from reef.train.sample2job.traces import TraceJobData
 from reef.train.types import JobData, TrainingCommit
 
 #: A tree without the marker: it scores 0 like the seed, so compare rejects it.
@@ -372,3 +388,93 @@ def test_the_agent_folder_is_the_upstream_proposer_as_a_method_made_of_prompts()
     folder = Path(recipes.meta_harness.__file__).with_name("agent")
     method = AgentMethod.from_config({"prompts": str(folder), "model": "proposer"})
     assert "{history}" in method.start and method.resume is None and method.tree == HarnessTree({})
+
+
+def recipe_sections(tmp_path: Path, **method: Any) -> dict[str, Any]:
+    """A deployment of ``MetaHarnessRecipe`` over the fake pi binary: ``meta_harness_sections`` with a declared
+    proposer, and without the keys that the recipe class fixes (the method's class, the policy and its statistic)."""
+    config = meta_harness_sections(tmp_path, **method)
+    config["implementation"] = "recipes.meta_harness.recipe:MetaHarnessRecipe"
+    evolution = config["evolution"]
+    evolution["method"].pop("module")
+    evolution["evaluation"].pop("policy")
+    evolution["evaluation"].pop("statistic")
+    evolution["models"] = {"proposer": {"url": "http://127.0.0.1:9", "model": "proposer"}}
+    return config
+
+
+def test_the_recipe_class_names_one_class_for_each_service_and_a_training_request_runs_one_step(
+    tmp_path: Path,
+) -> None:
+    make_pi_binary(tmp_path)
+    config = recipe_sections(tmp_path, components=["rules"])
+    recipe = build_recipe(config["implementation"], {}, config=config)
+    assert isinstance(recipe, MetaHarnessRecipe)
+    # control and samples: the shared classes of harness evolution, and a training request starts each job.
+    assert (MetaHarnessRecipe.report, recipe.report_type, recipe.training_mode) == (
+        ScoredRolloutReport,
+        ScoredRolloutReport,
+        "manual",
+    )
+    stages = recipe.stages()
+    assert (stages.samples.plugin_class, stages.sample2job.plugin_class) == (TraceSamples, TraceJobData)
+    # evaluation: the recipe's policy class, which compares means unless the deployment sets the statistic.
+    assert MetaHarnessRecipe.evaluation is KeepHigherMean and recipe.harness_settings().policy is KeepHigherMean
+    assert (recipe.evaluation_settings.policy, recipe.evaluation_settings.statistic) == ("compare", "mean")
+    chat = QueueChat(proposal_reply(SEED, IMPROVED), proposal_reply(IMPROVED, ALTERNATE))
+    recipe = dataclasses.replace(recipe, models={"proposer": chat})
+    live = configured_live(recipe, LiveObjects(runtime=served_runtime()))
+    # training: the recipe's method, with the deployment's config.
+    method = harness_component(live).method
+    assert MetaHarnessRecipe.algorithm is MetaHarness and type(method) is MetaHarness
+    assert method.settings == MetaHarnessSettings(components=("rules",))
+    dispatcher = harness_dispatcher(tmp_path, recipe, live, hold_local_cycles=True)
+    try:
+        scenario = dispatcher.get_or_create_scenario("search")
+        policy = harness_component(live).build_policy(job_backend(scenario.trainer, dispatcher=dispatcher))
+        assert type(policy) is KeepHigherMean and policy.statistic == "mean"
+        request = {"text": "Prefer short answers.", "session": "", "artifact_id": ""}
+        dispatcher.accept_request(scenario.name, request, request_id="step-1")
+        first = drive_job(scenario)
+        # The request's text is the proposer's instruction, and the tree with the higher mean is kept.
+        assert search_state(chat.prompts[0])["instruction"] == "Prefer short answers."
+        assert first.metrics["selected"] is True and first.metrics["statistic"] == "mean"
+        assert (first.metrics["candidate_mean"], first.metrics["current_mean"]) == (1.0, 0.0)
+        dispatcher.accept_request(scenario.name, request, request_id="step-2")
+        second = drive_job(scenario)
+        # An equal mean keeps the head tree. The rejected tree stays in the history for the next proposals.
+        assert second.metrics["selected"] is False
+        assert (second.metrics["candidate_mean"], second.metrics["current_mean"]) == (1.0, 1.0)
+        history = job_backend(scenario.trainer, dispatcher=dispatcher).history
+        assert ALTERNATE.checksum() in history.candidates
+    finally:
+        dispatcher.close()
+
+
+def test_the_recipe_refuses_a_deployment_on_which_the_search_cannot_run(tmp_path: Path) -> None:
+    def load(config: dict[str, Any]) -> MetaHarnessRecipe:
+        recipe = build_recipe(config["implementation"], {}, config=config)
+        assert isinstance(recipe, MetaHarnessRecipe)
+        return recipe
+
+    # The proposer is a model of its own, which the deployment declares.
+    undeclared = recipe_sections(tmp_path)
+    undeclared["evolution"].pop("models")
+    with pytest.raises(RecipeConfigError, match=r"'proposer' is not declared under evolution\.models"):
+        load(undeclared)
+    # A part that a proposal may change is a part of the adapter's tree.
+    with pytest.raises(RecipeConfigError, match="components names plugin, not a part of the pi tree"):
+        load(recipe_sections(tmp_path, components=["plugin"]))
+    with pytest.raises(RecipeConfigError, match="mode must be one of"):
+        load(recipe_sections(tmp_path, mode="greedy"))
+    other_method = recipe_sections(tmp_path)
+    other_method["evolution"]["method"] = "tests.support.harness_jobs:IdleMethod"
+    with pytest.raises(RecipeConfigError, match="MetaHarnessRecipe runs the method MetaHarness"):
+        load(other_method)
+    # A deployment may also start a job for each reported run, and select by wins.
+    changed = recipe_sections(tmp_path)
+    changed["data"] = {"training_mode": "auto"}
+    changed["evolution"]["evaluation"]["statistic"] = "wins"
+    recipe = load(changed)
+    assert (recipe.training_mode, recipe.evaluation_settings.statistic) == ("auto", "wins")
+    assert recipe.harness_settings().policy is KeepHigherMean

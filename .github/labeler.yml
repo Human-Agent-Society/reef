@@ -32,7 +32,6 @@
           - "recipes/openclawrl/**"
           - "reef/train/harness_backend/**"
           - "reef/artifact/components.py"
-          - "tutorials/evolve-your-harness/**"
           - "recipes/gepa/**"
           - "tests/api/**/test_harness*.py"
           - "tests/api/**/test_*recipe*.py"

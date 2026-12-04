@@ -17,10 +17,11 @@ from typing import Any
 import pytest
 from tests.support.trajectories import policy_trajectory
 
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
+from reef.train.objectives import RecipeObjectives
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
-from reef.train.slime_backend.distill import DistillAlgorithm, DistillAlgorithmSettings, settings_from_args
-from reef.train.slime_backend.loss_families import register_loss_family, resolve_loss_family, unregister_loss_family
+from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings, settings_from_args
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.types import TrajectorySample
 
 STUDENT_TOKENS = [5, 6, 7, 1, 2, 3]  # three prompt ids, three response ids
@@ -40,18 +41,28 @@ class ToySettings(DistillAlgorithmSettings):
     importance_sampling_cap: float = 0.0
 
 
+def toy_actor_pre_train(actor, rollout_data):
+    """The toy family's teacher pass; no test calls it on a worker."""
+
+
+def toy_loss(args, batch, logits, sum_of_sample_mean):
+    """The toy family's loss; no test calls it on a worker."""
+
+
 class ToyAlgorithm(DistillAlgorithm):
     loss_family = "toydistill"
     settings_type = ToySettings
+    before_train = f"{__name__}:toy_actor_pre_train"
+    loss = f"{__name__}:toy_loss"
+
+
+#: The recipe declaration that provides the toy family.
+TOY = RecipeObjectives(loss_families={"toydistill": f"{__name__}:ToyAlgorithm"})
 
 
 @pytest.fixture
 def toy_family():
-    register_loss_family(ToyAlgorithm())
-    try:
-        yield resolve_loss_family("toydistill")
-    finally:
-        unregister_loss_family("toydistill")
+    return resolve_loss_family("toydistill", TOY)
 
 
 def _sample() -> TrajectorySample:
@@ -224,7 +235,7 @@ def test_the_wire_row_is_the_policy_row_plus_the_teacher_sequence(toy_family) ->
     # A sample without a weight of its own carries 1; a recipe's weight rides along.
     assert row == [*expected, 1.0]
     assert toy_family.shape_sample_row(sample.with_training(distill_sample_weight=0))[6] == 0.0
-    data = to_slime_rollout_data(_payload(TEACHER_TOKENS))
+    data = to_slime_rollout_data(_payload(TEACHER_TOKENS), TOY)
     assert data["loss"] == "toydistill"
     assert data["tokens"] == [STUDENT_TOKENS]
     assert data["response_lengths"] == [3]
@@ -244,28 +255,28 @@ def test_the_wire_row_is_the_policy_row_plus_the_teacher_sequence(toy_family) ->
 @pytest.mark.parametrize("sample_weight", [-1.0, "1", None, float("nan"), True])
 def test_the_payload_rejects_an_invalid_sample_weight(toy_family, sample_weight: Any) -> None:
     with pytest.raises(ValueError, match="sample_weight"):
-        to_slime_rollout_data(_payload(TEACHER_TOKENS, sample_weight=sample_weight))
+        to_slime_rollout_data(_payload(TEACHER_TOKENS, sample_weight=sample_weight), TOY)
 
 
 @pytest.mark.unit
 def test_the_payload_rejects_a_teacher_sequence_that_does_not_end_with_the_response(toy_family) -> None:
     with pytest.raises(ValueError, match="end with the student's response ids"):
-        to_slime_rollout_data(_payload([9, 9, 1, 2, 4]))
+        to_slime_rollout_data(_payload([9, 9, 1, 2, 4]), TOY)
     with pytest.raises(ValueError, match="carry a prompt"):
-        to_slime_rollout_data(_payload([1, 2, 3]))
+        to_slime_rollout_data(_payload([1, 2, 3]), TOY)
     with pytest.raises(ValueError, match="sequence of integers"):
-        to_slime_rollout_data(_payload([9, "1", 2, 3]))
+        to_slime_rollout_data(_payload([9, "1", 2, 3]), TOY)
     with pytest.raises(ValueError, match="must be \\[source_id"):
         to_slime_rollout_data(
-            {"samples": [["i1", [5, 1], [1], [-0.1], 0.0]], "rollout_ids": [0], "loss": "toydistill"}
+            {"samples": [["i1", [5, 1], [1], [-0.1], 0.0]], "rollout_ids": [0], "loss": "toydistill"}, TOY
         )
     with pytest.raises(ValueError, match="must omit advantages"):
-        to_slime_rollout_data(_payload(TEACHER_TOKENS, advantages=[1.0]))
+        to_slime_rollout_data(_payload(TEACHER_TOKENS, advantages=[1.0]), TOY)
 
 
 @pytest.mark.unit
 def test_the_base_registers_no_family_and_imports_no_adapters() -> None:
-    # The base is backend machinery: recipes register their families on it,
+    # The base is backend machinery: recipes build their families on it,
     # and it stays family-blind toward reef_adapters like the rest of the backend contract.
     package = Path(__file__).resolve().parents[2] / "reef" / "train" / "slime_backend" / "distill"
     for path in sorted(package.rglob("*.py")):
@@ -273,8 +284,8 @@ def test_the_base_registers_no_family_and_imports_no_adapters() -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module:
                 assert "reef_adapters" not in node.module, path
-                assert node.module != "reef.train.slime_backend.loss_families", path
+                assert node.module != "reef.train.slime_backend.objectives.loss_families", path
             if isinstance(node, ast.Import):
                 assert all("reef_adapters" not in alias.name for alias in node.names), path
-    with pytest.raises(Exception, match="available families"):
+    with pytest.raises(Exception, match="unsupported Slime loss family 'distill'"):
         resolve_loss_family("distill")
