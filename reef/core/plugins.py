@@ -76,11 +76,12 @@ def plugin_reference(
     return PluginReference(plugin_class, dict(config))
 
 
-def import_plugin_class(reference: str, base: type[BaseT], *, setting: str) -> type[BaseT]:
+def import_plugin_class(reference: str, base: type[BaseT] | tuple[type[BaseT], ...], *, setting: str) -> type[BaseT]:
     """Import the class that the reference ``package.module:ClassName`` names.
 
-    The result is a concrete class that inherits ``base``. Raise ``PluginConfigError``, which names ``setting``,
-    for another syntax, a failed import, and a value that is not such a class.
+    The result is a concrete class that inherits ``base``, or one of the classes of ``base`` when it is a tuple.
+    Raise ``PluginConfigError``, which names ``setting``, for another syntax, a failed import, and a value that is
+    not such a class.
     """
     module_name, separator, attribute = reference.partition(":")
     if not separator or not module_name or not attribute:
@@ -90,7 +91,8 @@ def import_plugin_class(reference: str, base: type[BaseT], *, setting: str) -> t
     except (ImportError, AttributeError) as exc:
         raise PluginConfigError(f"cannot import {setting} {reference!r}: {exc}") from exc
     if not isinstance(resolved, type) or not issubclass(resolved, base):
-        raise PluginConfigError(f"{setting} {reference!r} must name a class that inherits {base.__name__}")
+        bases = " or ".join(one.__name__ for one in (base if isinstance(base, tuple) else (base,)))
+        raise PluginConfigError(f"{setting} {reference!r} must name a class that inherits {bases}")
     if inspect.isabstract(resolved):
         raise PluginConfigError(f"{setting} {reference!r} names an abstract class")
     return resolved

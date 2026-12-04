@@ -3,14 +3,14 @@
 A report type declares its fields. Annotate them and the base class derives
 everything else — parsing, per-field validation with messages that name the
 broken field, and the wire body. Cross-field rules go in an optional
-:meth:`ReportBase.validate` hook, which runs on both parse and construction.
+:meth:`Report.validate` hook, which runs on both parse and construction.
 
 The declaration is shared by every party that touches the wire:
 
-- Producers build the exact report body with :meth:`ReportBase.to_dict`.
+- Producers build the exact report body with :meth:`Report.to_dict`.
 - The service parses a recipe's declared type before durable storage.
-- Clients read its JSON Schema (:meth:`ReportBase.json_schema`) in ``GET /reef/scenarios/{scenario}/contract``.
-- Record-to-sample stages receive the parsed instance through their report context and
+- Clients read its JSON Schema (:meth:`Report.json_schema`) in ``GET /reef/scenarios/{scenario}/contract``.
+- Samples classes receive the parsed instance through their report context and
   rehydrate the same type during durable replay.
 
 The report type is a floor, not a ceiling: parsing validates declared fields
@@ -32,15 +32,17 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.errors import ReefError
+from reef.core.plugins import import_plugin_class
 
 __all__ = [
-    "ReportBase",
+    "Report",
     "ReportValidationError",
+    "report_class_for",
 ]
 
 _MISSING = object()
 
-#: The JSON Schema dialect of ``ReportBase.json_schema``.
+#: The JSON Schema dialect of ``Report.json_schema``.
 JSON_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
 #: The JSON Schema type of each normalized report annotation (``_report_annotation``).
 JSON_SCHEMA_TYPES: dict[type, str] = {float: "number", int: "integer", str: "string", bool: "boolean", dict: "object"}
@@ -65,7 +67,7 @@ def validate_report_payload(payload: Mapping[str, Any]) -> None:
 
 
 @dataclass(frozen=True)
-class ReportBase:
+class Report:
     """One typed report: wire dict in, typed fields out.
 
     Subclasses declare fields and, when the contract has cross-field rules,
@@ -75,7 +77,7 @@ class ReportBase:
     ``str``, ``bool``, ``Mapping[str, str]``, each optionally ``| None``.
     Parsing is pure, cheap, and payload-only; deployment-relative checks (does
     the announced value match this scenario's configuration?) belong to the
-    record-to-sample stage.
+    samples class.
 
     A subclass is a frozen dataclass. A field without a default is required.
     A ``float`` field takes any JSON number, and an ``int`` field takes a
@@ -92,7 +94,7 @@ class ReportBase:
         """Cross-field rules; raise :class:`ReportValidationError`. Runs on parse and construction."""
 
     @classmethod
-    def from_dict(cls, payload: Mapping[str, Any]) -> ReportBase:
+    def from_dict(cls, payload: Mapping[str, Any]) -> Report:
         """Parse a normalized report payload; raise :class:`ReportValidationError` naming any broken field."""
         validate_report_payload(payload)
         kwargs: dict[str, Any] = {}
@@ -226,6 +228,10 @@ class ReportBase:
         return tuple(specs)
 
 
+#: The older name of ``Report``.
+ReportBase = Report
+
+
 @dataclass(frozen=True)
 class _WireSpec:
     name: str
@@ -312,3 +318,12 @@ def _checked(value: Any, annotation: type, nullable: bool, path: str) -> Any:
             raise ReportValidationError(f"{path} must map strings to strings")
         return dict(value)
     raise AssertionError(f"unhandled normalized report annotation: {annotation!r}")
+
+
+def report_class_for(reference: str) -> type[Report]:
+    """The ``Report`` subclass that ``reference``, a ``package.module:ClassName``, names.
+
+    Raise ``PluginConfigError`` when ``reference`` has another form, when the class does not import, or when it is
+    not a concrete ``Report`` subclass (``import_plugin_class``).
+    """
+    return import_plugin_class(reference, Report, setting="report")

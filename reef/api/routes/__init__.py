@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from aiohttp import web
 
-from reef.api.inference_service import InferenceReplica, add_inference_routes
+from reef.api.inference.service import InferenceReplica, add_inference_routes
 from reef.api.request_handling import RequestHandling
 from reef.api.routes.artifact_imports import register_artifact_import_routes
 from reef.api.routes.data import register_data_routes

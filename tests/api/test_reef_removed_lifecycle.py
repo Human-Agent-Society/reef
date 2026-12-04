@@ -75,7 +75,7 @@ def test_recipe_symbols_are_removed_in_favor_of_processors_and_trainer() -> None
         "reef.api.routes.agent_record",
         # The package holds the code of one run, not tasks: it is reef.harness.runs.
         "reef.harness.tasks",
-        # A method's stages are in its ``stages`` module.
+        # The built-in recipes keep no stage modules of their own.
         "reef.recipe.dataset.processor",
         "reef.recipe.generated_tasks.processor",
         "reef.recipe.sft.processor",
@@ -127,7 +127,7 @@ def test_readme_names_are_exported() -> None:
     assert reef.RecordStore is not None
     assert reef.Scenario is not None
     assert reef.TrainingPipeline is not None
-    assert reef.Sample2Job is not None
+    assert reef.Jobs is not None
     assert reef.Trainer is not None
     assert reef.Recipe is not None
 
@@ -155,11 +155,12 @@ def test_dead_accessors_and_symbols_are_removed() -> None:
 def test_naming_unification_renames_are_complete() -> None:
     """One concept, one name: the renamed-away spellings must stay gone."""
     from reef.control.scenario.scenario import Scenario
+    from reef.control.trainers.trainer import Trainer
     from reef.recipe.base import WeightTrainingRecipe
-    from reef.train.trainer import Trainer
 
-    # The objective id is no longer called "algorithm".
-    assert not hasattr(WeightTrainingRecipe, "algorithm")
+    # A job names its algorithm in its parameter ``objective``. A recipe names its algorithm class in ``algorithm``,
+    # none by default; the older recipe attribute ``objective`` is gone.
+    assert not hasattr(WeightTrainingRecipe, "objective") and WeightTrainingRecipe.algorithm is None
     assert WeightTrainingRecipe.default_parameters() == {}
     assert not hasattr(Trainer, "algorithm")
     assert not hasattr(Trainer, "objective")
@@ -232,14 +233,14 @@ def test_noop_naming_is_removed_in_favor_of_recipe() -> None:
 def test_pairing_interlock_surface_is_replaced_by_the_engine_spec() -> None:
     """The subclassed processor bases gave way to one pipeline over three recipe stages.
 
-    Recipes write a ``Sample2Job`` for ``TrainingPipeline``; the processor bases
+    Recipes write a ``Jobs`` for ``TrainingPipeline``; the processor bases
     (``DataProcessor``, ``ReportedFeedbackProcessor``, ``ComputedFeedbackProcessor``)
     and the interlock vocabulary (``PairedCandidate``, the
     ``_collect_candidates``/``_terminal_report_ids`` dual bookkeeping) must
     stay gone.
     """
+    from reef.control.trainers.pipeline import TrainingPipeline
     from reef.samples import assembly
-    from reef.train.pipeline import TrainingPipeline
 
     for name in ("DataProcessor", "ReportedFeedbackProcessor", "ComputedFeedbackProcessor"):
         assert not hasattr(sample2job, name)

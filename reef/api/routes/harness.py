@@ -5,8 +5,8 @@ import asyncio
 from aiohttp import web
 
 from reef.api.auth import page_query
+from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
-from reef.api.routes.payload import read_object
 from reef.api.wire import scenario_header
 from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.operations.harness_imports import HarnessImports, HarnessSyncRequest

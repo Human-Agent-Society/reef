@@ -1,6 +1,6 @@
-"""Slime's job preparation: run the job's objective on its data and build Slime's training payload.
+"""Slime's job preparation: run the job's algorithm on its data and build Slime's training payload.
 
-This module turns the objective's signal (loss family, advantages, next state)
+This module turns the algorithm's signal (loss family, advantages, next state)
 and the job's step schedule into Slime's own wire rows (``build_slime_payload``), and cuts the payload
 into the steps that one Slime rollout trains (``slime_payload_steps``).
 """
@@ -12,11 +12,12 @@ from collections.abc import Mapping
 from typing import Any
 
 from reef.train.objectives import RecipeObjectives
-from reef.train.slime_backend.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives import resolve_objective
-from reef.train.slime_backend.schedule import MaterializedSchedule, StepScheduling, schedule_job_data
-from reef.train.slime_backend.score_centering import sampler_topk_columns
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.score_centering import sampler_topk_columns
+from reef.train.slime_backend.schedule import MaterializedSchedule, schedule_job_data
 from reef.train.slime_backend.signals import PreparedJob
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData, trajectories
 
 
@@ -30,26 +31,26 @@ def prepare_slime_job(
     objectives: RecipeObjectives,
     sampler_topk: bool = False,
 ) -> PreparedJob:
-    """Resolve the job's training objective and produce its complete Slime training payload.
+    """Resolve the job's algorithm and produce its complete Slime training payload.
 
     ``objective_reference`` is the job's ``objective`` parameter. ``scheduling`` is the job's step schedule, which
-    ``SlimeJobParameters`` already checked against the objective. ``step_size`` is Slime's
-    ``--global-batch-size``, the rollouts in one optimizer step. The objective and its loss family resolve through
+    ``SlimeJobParameters`` already checked against the algorithm. ``step_size`` is Slime's
+    ``--global-batch-size``, the rollouts in one optimizer step. The algorithm and its loss family resolve through
     ``objectives``, the recipe's declaration, first. ``sampler_topk`` adds each row's recorded sampler top-K, which score
     centering reads.
     """
-    objective = resolve_objective(objective_reference, objectives)
-    signal = objective.prepare(data, algorithm_state)
+    algorithm = resolve_objective(objective_reference, objectives)
+    signal = algorithm.prepare_job(data, algorithm_state)
     if signal.action == "skip":
         return PreparedJob(
             action="skip",
             next_algorithm_state=signal.next_algorithm_state,
             metrics=signal.metrics,
         )
-    schedule = schedule_job_data(data, objective.rollout_unit, scheduling, step_size=step_size)
+    schedule = schedule_job_data(data, algorithm.rollout_unit, scheduling, step_size=step_size)
     payload = build_slime_payload(
         data,
-        objective.loss_family,
+        algorithm.loss_family,
         signal.advantages,
         schedule,
         objectives=objectives,
@@ -99,7 +100,7 @@ def build_slime_payload(
         "rollout_ids": list(schedule.rollout_ids),
         "loss": loss_family,
         # Each wire row's producing artifact, in the schedule's row order: a schedule may repeat (epochs) and
-        # reorder (shuffle) rows. It is training metadata, not a check; the record-to-sample stage dropped stale
+        # reorder (shuffle) rows. It is training metadata, not a check; the samples class dropped stale
         # samples before the data formed.
         "producing_artifact_ids": [samples[row].artifact_id for row in schedule.row_indices],
     }

@@ -28,7 +28,7 @@ from reef.samples.service import RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE, 
 from reef.storage.coordination.contracts import QueueContract, WorkKind
 from reef.storage.coordination.work_queue import JsonValue, LeaseExtender, WorkLeaseLostError, WorkQueue
 from reef.train.component import TrainingComponent
-from reef.train.job_queue import CHECKS_QUEUE, archive_item_id, cancel_scenario_jobs
+from reef.train.service.worker import CHECKS_QUEUE, archive_item_id, cancel_scenario_jobs
 
 logger = logging.getLogger(__name__)
 
@@ -80,8 +80,8 @@ class ScenarioCleanupResult(Message):
 #: A cleanup item: its payload is ``{}``, because the item's scenario names the deleted scenario.
 SCENARIO_DELETE_KIND_CONTRACT = WorkKind(
     DELETE_KIND,
-    "Remove what Reef keeps of the item's scenario once its delete marked it, and ask the training and samples "
-    "services to remove what they keep.",
+    "Remove what Reef keeps of the item's scenario once its delete marked it, ask the training "
+    "service to remove what it keeps, and wait for the scenario's sample selections to end.",
     EmptyMessage,
     ScenarioCleanupResult,
     EmptyMessage,
@@ -211,11 +211,11 @@ class DeletedScenarioCleanup:
         self.answer_seconds = answer_seconds
         #: Held for one whole ``clean_up``, so two calls at once run one after the other.
         self.lock = threading.Lock()
-        #: Set by ``stop``: the wait of the running ``clean_up`` for the samples service ends at once.
+        #: Set by ``stop``: the wait of the running ``clean_up`` for control's samples worker ends at once.
         self.stopping = threading.Event()
 
     def stop(self) -> None:
-        """End the wait of the running ``clean_up`` for the samples service; its item waits for the next call. The
+        """End the wait of the running ``clean_up`` for control's samples worker; its item waits for the next call. The
         sweep calls it when its process stops. The next ``clean_up`` waits again."""
         self.stopping.set()
 
@@ -232,7 +232,7 @@ class DeletedScenarioCleanup:
                 try:
                     with LeaseExtender(self.queue, item, self.worker_id):
                         result = self.clean_up_scenario(item.scenario)
-                    self.queue.finish(DELETES_QUEUE, item.id, self.worker_id, result.to_json())
+                    self.queue.finish(DELETES_QUEUE, item.id, self.worker_id, result.to_json(), claim=item)
                 except WorkLeaseLostError:
                     # Another control instance continues the item.
                     continue
@@ -241,7 +241,7 @@ class DeletedScenarioCleanup:
                         "could not clean up the deleted scenario %r; the next sweep tries again", item.scenario
                     )
                     with contextlib.suppress(WorkLeaseLostError):
-                        self.queue.fail(DELETES_QUEUE, item.id, self.worker_id, repr(exc), retryable=False)
+                        self.queue.fail(DELETES_QUEUE, item.id, self.worker_id, repr(exc), retryable=False, claim=item)
                     continue
                 cleaned += 1 if result.deleted else 0
         return cleaned
@@ -261,7 +261,7 @@ class DeletedScenarioCleanup:
         - Each training service is asked to move aside what its component keeps for the scenario
           (``JobQueueComponent.archive_scenario``, item ``archive_item_id``). An archive item that failed is queued
           again, once in each call.
-        - The samples service is asked, by a ``delete`` selection of each trainer that had a selection, to drop its
+        - Control's samples worker is asked, by a ``delete`` selection of each trainer that had a selection, to drop its
           instance and its backend of the scenario (``LocalSampleProducers``). The selection runs after any
           selection of the trainer that runs now, so once every selection of the scenario has ended, no selection
           writes samples any more (``UndeletedSelection``). The cleanup waits for that.

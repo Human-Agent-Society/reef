@@ -2,7 +2,7 @@
 
 Everything here is torch/ray free so it runs in the minimal CI gate; the
 shared processor is covered in ``test_distill_stage.py`` and the tensor
-kernels in ``test_distill_parity.py``. The record-to-sample stage renders
+kernels in ``test_distill_parity.py``. The samples class renders
 nothing; ``CharTemplate`` stands in for the training component's chat template
 to check the teacher sequence the component renders from a sample.
 """
@@ -17,25 +17,26 @@ import pytest
 from tests.support.chat_templates import CharTemplate
 
 from recipes.sdft import SDFTRecipe
-from recipes.sdft.slime import SdftObjective, SdftSettings
-from recipes.sdft.stages import DEFAULT_CONTEXT_TEMPLATE, SDFTSamples, SDFTSettings
-from reef.api.training import training_recipe_config
+from recipes.sdft.samples import DEFAULT_CONTEXT_TEMPLATE, SDFTSamples, SDFTSettings
+from recipes.sdft.slime.algorithm import SdftAlgorithm, SdftSettings
+from reef.config.training import training_recipe_config
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
-from reef.core.chat_rendering import TeacherRequest, rendered_job_data
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import TeacherContextReport
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
+from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.samples.distill import student_call
 from reef.train import PipelineContext
-from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import DistillJobData
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
-from reef.train.slime_backend.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 
 #: The objectives and loss families that the SDFT recipe provides on Slime.
@@ -90,7 +91,7 @@ def sdft_pipeline(**config: Any) -> TrainingPipeline:
     context = PipelineContext("science", TeacherContextReport)
     return TrainingPipeline(
         context,
-        record2sample=SDFTSamples(context, SDFTSettings(**config)),
+        samples=SDFTSamples(context, SDFTSettings(**config)),
         sample2job=DistillJobData(context, 1, None),
     )
 
@@ -201,15 +202,15 @@ def test_sdft_recipe_resolves_by_dotted_reference() -> None:
     assert recipe.name == "sdft"
     assert recipe.report_type is TeacherContextReport
     assert SDFTRecipe.default_parameters()["trajectory"] == {"objective": "sdft"}
-    assert SdftObjective.loss_family == "sdft"
-    assert SdftObjective.rollout_unit == "sample"
-    pipeline = recipe.stages().build(PipelineContext("science", TeacherContextReport))
-    assert isinstance(pipeline.record2sample, SDFTSamples)
-    assert pipeline.record2sample.exclusive_sources, "each report owns its inference records"
+    assert SdftAlgorithm.loss_family == "sdft"
+    assert SdftAlgorithm.rollout_unit == "sample"
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
+    assert isinstance(pipeline.samples, SDFTSamples)
+    assert pipeline.samples.exclusive_sources, "each report owns its inference records"
     assert isinstance(pipeline.sample2job, DistillJobData)
     assert pipeline.sample2job.buffer_size is None, "without a trainer default the buffer holds every sample"
-    assert pipeline.record2sample.max_teacher_tokens == 0
-    assert pipeline.record2sample.template == DEFAULT_CONTEXT_TEMPLATE
+    assert pipeline.samples.max_teacher_tokens == 0
+    assert pipeline.samples.settings.context_template == DEFAULT_CONTEXT_TEMPLATE
 
 
 @pytest.mark.unit
@@ -223,18 +224,18 @@ def test_sdft_recipe_hands_each_stage_its_pipeline_config() -> None:
         }
     )
 
-    pipeline = recipe.stages().build(PipelineContext("science", TeacherContextReport))
-    assert isinstance(pipeline.record2sample, SDFTSamples)
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
+    assert isinstance(pipeline.samples, SDFTSamples)
     assert (pipeline.sample2job.job_samples, pipeline.sample2job.buffer_size) == (4, 16)
-    assert pipeline.record2sample.max_teacher_tokens == 24000
-    assert pipeline.record2sample.template == "Example: {context}"
+    assert pipeline.samples.max_teacher_tokens == 24000
+    assert pipeline.samples.settings.context_template == "Example: {context}"
 
 
 @pytest.mark.unit
 def test_sdft_recipe_validates_the_demonstration_template_when_the_pipeline_builds() -> None:
     recipe = sdft_recipe({"pipeline": {"record2sample": {"config": {"context_template": "bare"}}}})
     with pytest.raises(PluginConfigError, match=r"context_template must contain \{context\}"):
-        recipe.stages().build(PipelineContext("science", TeacherContextReport))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
 
 
 @pytest.mark.unit
@@ -242,8 +243,8 @@ def test_sdft_recipe_refuses_a_tokenizer_path_and_backend_objective_config() -> 
     # The training component renders with its own chat template; the stage has no tokenizer to configure.
     recipe = sdft_recipe({"pipeline": {"record2sample": {"config": {"tokenizer_path": "/models/served"}}}})
     with pytest.raises(PluginConfigError, match="unknown config fields: tokenizer_path"):
-        recipe.stages().build(PipelineContext("science", TeacherContextReport))
-    with pytest.raises(RecipeConfigError, match=r"training\.options"):
+        TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
+    with pytest.raises(RecipeConfigError, match=r"recipe\.algorithm"):
         sdft_recipe({"optimization": {"kl_direction": "reverse"}})
 
 
@@ -257,23 +258,35 @@ def test_sdft_recipe_refuses_stage_settings_in_the_recipe_config() -> None:
     # A key in the wrong stage fails when the pipeline builds.
     recipe = sdft_recipe({"pipeline": {"record2sample": {"config": {"batch_size": 4}}}})
     with pytest.raises(PluginConfigError, match="batch_size"):
-        recipe.stages().build(PipelineContext("science", TeacherContextReport))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
 
 
-# --- objective and Slime wire payload ----------------------------------------
+# --- algorithm and Slime wire payload ----------------------------------------
 
 
 @pytest.mark.unit
-def test_objective_trains_every_batch_and_refuses_multiple_epochs() -> None:
-    objective = SdftObjective()
+def test_algorithm_trains_every_batch_and_refuses_multiple_epochs() -> None:
+    # A job's ``objective`` parameter ``sdft`` resolves to the recipe's algorithm class.
+    algorithm = resolve_objective("sdft", SDFTRecipe.objectives["slime"])
     batch = one_job_data(sdft_pipeline(), inference_record("i1"), "100 degrees Celsius.")
 
-    signal = objective.prepare(batch, {"steps": 2})
+    signal = algorithm.prepare_job(batch, {"steps": 2})
 
     assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
     assert signal.metrics == {"steps": 3, "samples": 1}
     with pytest.raises(ValueError, match="epochs"):
-        objective.validate_scheduling(StepScheduling(epochs=2))
+        algorithm.validate_scheduling(StepScheduling(epochs=2))
+
+
+@pytest.mark.unit
+def test_the_algorithm_names_its_two_worker_functions() -> None:
+    # The class names the functions of the GPU workers by reference, so the training service imports no torch.
+    assert SdftAlgorithm.worker_functions() == {
+        "before_train": "recipes.sdft.slime.worker:sdft_actor_pre_train",
+        "loss": "recipes.sdft.slime.worker:sdft_loss",
+    }
+    # The training service finds both functions in the source of the worker module, without importing it.
+    assert SdftAlgorithm().worker_function_problems() == []
 
 
 @pytest.mark.unit

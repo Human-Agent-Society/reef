@@ -6,7 +6,7 @@ import pytest
 from tests.support.activation_rule_plugin import ComponentRule
 
 from recipes.sao import SAORecipe
-from reef.api.training import training_recipe_config
+from reef.config.training import training_recipe_config
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation import PolicyEvaluation, PolicyHarness, PolicyModel, RolloutScore, RolloutScores
 from reef.evaluation import AlwaysActivate, EvaluatedActivation, NeverActivate

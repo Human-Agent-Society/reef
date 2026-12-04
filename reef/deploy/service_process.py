@@ -1,10 +1,10 @@
 """The Reef server process that the orchestrator of ``reef serve`` starts: ``python -m reef.deploy.service_process``.
 
 It reads REEF_CONFIG, translates the YAML into service settings, and starts the app that
-``reef.api.assembly`` builds from them.
+``reef.api.assembly.server`` builds from them.
 """
 
-from reef.deploy.config_utils import DeployConfigError
+from reef.config.loading import DeployConfigError
 from reef.deploy.orchestrator import run_service
 
 if __name__ == "__main__":

@@ -13,12 +13,12 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tests.support.chat_templates import CharTemplate
 from tests.support.job_data import job_data_ref
 from tests.support.objectives import TINKER_OBJECTIVES
 from tests.support.serving import wait_for_serving
+from tests.support.tinker_client import MODEL, UNTRAINED, RemoteClient
 
-from recipes.tttd.tinker import TttdTinkerLoss
+from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
@@ -33,94 +33,32 @@ from reef.deploy import orchestrator
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.training import local_model_required
 from reef.inference.tinker import TINKER_URL, TinkerInferenceRuntime
-from reef.storage.sql.coordination import memory_coordination
-from reef.tinker.checkpoint import MANIFEST
-from reef.tinker.sampling import SampleResult, TinkerSampler
+from reef.integration.tinker.checkpoint import MANIFEST
+from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingArtifactLayout, TrainingJob, job_id_for
 from reef.train.jobs import JobLoopState
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE, RESULT_FILE
 from reef.train.objectives import RecipeObjectives
-from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
-from reef.train.tinker_backend.client import TinkerClient
+from reef.train.step_scheduling import StepScheduling
+from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.component import TinkerJobParameters, TinkerTrainingComponent
-from reef.train.tinker_backend.config import TinkerSettings
 from reef.train.tinker_backend.launch import TinkerDeployment, component_factory
-from reef.train.tinker_backend.loss_families import resolve_loss_family
-from reef.train.tinker_backend.losses import ImportanceSamplingLoss, TokenRow
-from reef.train.tinker_backend.objectives import TinkerObjective
+from reef.train.tinker_backend.objectives import resolve_objective
+from reef.train.tinker_backend.objectives.base import TokenRow
+from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, ImportanceSamplingLoss
 from reef.train.tinker_backend.preparation import prepare_tinker_job
-from reef.train.tinker_backend.schedule import StepScheduling
+from reef.train.tinker_backend.settings import TinkerSettings
 from reef.train.tinker_backend.signals import TrainingSignal
 
-MODEL = "Qwen/Qwen3-8B"
 
+class SampleObjective(ImportanceSamplingLoss):
+    """An algorithm on importance sampling whose advantage of the ``i``-th sample is ``i + 1``."""
 
-class RemoteClient(TinkerClient, TinkerSampler):
-    """One offline double for both SDK boundaries: the trainer's and the sampler's."""
-
-    def __init__(self):
-        self.initializations = 0
-        self.calls = []
-        self.learning_rates = []
-        self.sampled = []
-        self.kl_coefs = []
-        self.closed = False
-        self.fail = False
-        #: The paths that resolve on no service.
-        self.missing = set()
-        #: The model's context window that the service states, or None for none.
-        self.window = None
-
-    def initialize(self):
-        self.initializations += 1
-        return UNTRAINED
-
-    def train(self, checkpoint, batches, loss, learning_rates, *, kl_coef):
-        self.calls.append((checkpoint, batches, loss))
-        self.learning_rates.append(tuple(learning_rates))
-        self.kl_coefs.append(kl_coef)
-        if self.fail:
-            raise TimeoutError("uncertain remote optimizer result")
-        number = len(self.calls)
-        return TinkerCheckpoint(
-            checkpoint.base_model, 32, f"tinker://update-{number}/state", f"tinker://update-{number}/sampler"
-        ), {"loss": -1.25}
-
-    def render(self, messages, *, template_kwargs):
-        self.rendered = (messages, template_kwargs)
-        return [101, 102]
-
-    def decode(self, tokens, *, skip_special_tokens=True):
-        return "hello"
-
-    def sample(self, sampler_path, prompt, params, *, topk_logprobs):
-        self.sampled.append((sampler_path, prompt, params))
-        return SampleResult((201, 202), (-0.2, -0.3), "stop")
-
-    def chat_template(self, template_kwargs):
-        return CharTemplate()
-
-    def context_window(self):
-        return self.window
-
-    def check_remote(self, checkpoint):
-        if checkpoint.state_path in self.missing:
-            raise ValueError(f"the Tinker path {checkpoint.state_path} does not resolve on the configured service")
-
-    def close(self):
-        self.closed = True
-
-
-class SampleObjective(TinkerObjective):
-    loss_family = "importance_sampling"
     name = "tinker-test-objective"
+    action = "train"
 
-    def __init__(self):
-        self.loss_family = "importance_sampling"
-        self.action = "train"
-
-    def prepare(self, batch, state):
+    def prepare_job(self, batch, state):
         return TrainingSignal(
             self.action,
             {"steps": state.get("steps", 0) + 1},
@@ -128,38 +66,23 @@ class SampleObjective(TinkerObjective):
         )
 
 
-class TttdLossObjective(SampleObjective):
-    """The sample objective trained with TTTD's Tinker loss instead of importance sampling."""
+class TttdLossObjective(TttdTinkerAlgorithm):
+    """The sample algorithm's job preparation on TTTD's Tinker loss instead of importance sampling."""
 
     name = "tinker-test-tttd-objective"
-
-    def __init__(self):
-        super().__init__()
-        self.loss_family = "tttd"
+    action = "train"
+    prepare_job = SampleObjective.prepare_job
 
 
 class SkippingObjective(SampleObjective):
-    """The sample objective that skips every job's data."""
+    """The sample algorithm that skips every job's data."""
 
     name = "tinker-test-skipping-objective"
-
-    def __init__(self):
-        super().__init__()
-        self.action = "skip"
-
-
-class SaoLossObjective(SampleObjective):
-    """The sample objective on a loss family that Tinker does not have."""
-
-    name = "tinker-test-sao-objective"
-
-    def __init__(self):
-        super().__init__()
-        self.loss_family = "sao"
+    action = "skip"
 
 
 class GroupedEpochsObjective(SampleObjective):
-    """The sample objective that keeps comparison sets together and trains more than one epoch."""
+    """The sample algorithm that keeps comparison sets together and trains more than one epoch."""
 
     name = "tinker-test-grouped-epochs-objective"
     supports_multiple_epochs = True
@@ -176,7 +99,6 @@ OBJECTIVES = RecipeObjectives(
                 SampleObjective,
                 TttdLossObjective,
                 SkippingObjective,
-                SaoLossObjective,
                 GroupedEpochsObjective,
             )
         },
@@ -276,9 +198,6 @@ def train(component, data, objective_name, **options):
     return wait(component, submit(component, data, objective_name, **options))
 
 
-#: The untrained adapter that ``RemoteClient.initialize`` saves: what a root of an older Reef holds, and what a
-#: component without a seed pins in ``base/``.
-UNTRAINED = TinkerCheckpoint(MODEL, 32, "tinker://base/state", "tinker://base/sampler")
 #: What a job from the default start of a seeded component trains: a new LoRA of the model.
 FRESH = FreshStart(MODEL)
 
@@ -300,7 +219,7 @@ def empty_artifact(tmp_path):
 
 
 def test_a_job_saves_one_checkpoint_and_the_next_job_continues_from_it(component, client, objective):
-    # The record-to-sample stage decides which samples are too stale; the component trains what it receives.
+    # The samples class decides which samples are too stale; the component trains what it receives.
     first = train(component, JobData("older", (item("old:0"),)), objective.name)
     assert first.state == "finished" and first.metrics["optimizer_steps"] == 1
     (checkpoint,) = first.checkpoints
@@ -650,11 +569,11 @@ def test_exclusive_state_dir_and_model_validation(component, config, inference, 
         component.import_start(tmp_path / "other")
 
 
-def test_skip_and_unsupported_loss_do_not_mutate_remote(component, client):
+def test_skip_and_an_algorithm_of_another_backend_do_not_mutate_remote(component, client):
     skipped = train(component, batch(), SkippingObjective.name)
     assert skipped.state == "finished" and skipped.checkpoints == ()
-    refused = train(component, batch(2), SaoLossObjective.name)
-    assert refused.state == "failed" and "unsupported Tinker loss" in refused.error
+    with pytest.raises(ValueError, match="must name a class that inherits TinkerAlgorithm"):
+        train(component, batch(2), "recipes.sao.slime.algorithm:SaoAlgorithm")
     assert not client.calls
 
 
@@ -673,7 +592,8 @@ def test_a_method_whose_loss_has_no_kl_penalty_is_refused_before_training(
     assert client.calls == []
     # TTTD's loss trains the configured KL penalty.
     assert train(component, batch(), second_objective.name, kl_coef=0.1).state == "finished"
-    assert client.calls[-1][2] is resolve_loss_family("tttd", OBJECTIVES)
+    # The job's algorithm is its loss.
+    assert isinstance(client.calls[-1][2], TttdLossObjective)
 
 
 def test_a_schedule_counts_optimizer_steps_across_jobs_and_restarts(config, client, objective):
@@ -722,7 +642,7 @@ def test_each_job_trains_the_loss_of_its_selected_objective(component, client, o
     first = train(component, batch(), objective.name)
     second = train(component, batch(), second_objective.name, start=first.checkpoints[0].path)
     assert isinstance(client.calls[0][2], ImportanceSamplingLoss)
-    assert isinstance(client.calls[1][2], TttdTinkerLoss)
+    assert isinstance(client.calls[1][2], TttdTinkerAlgorithm)
     # The second objective continues the first one's weights and optimizer state, not its objective state.
     assert client.calls[1][0].state_path == "tinker://update-1/state"
     assert second.job_id != first.job_id
@@ -814,11 +734,11 @@ def test_loss_alignment_mask_and_ttdd_centered_kl():
     with pytest.raises(ValueError, match="every response token"):
         rows[0].inputs([2.0])
     # Differences are .3 and .1 on selected tokens, mean .2.
-    inputs = TttdTinkerLoss().inputs(rows, [[-0.5, -0.8], [-0.7]], kl_coef=0.1)
+    inputs = TttdTinkerAlgorithm().inputs(rows, [[-0.5, -0.8], [-0.7]], kl_coef=0.1)
     assert inputs[0]["advantages"] == pytest.approx([0, 1.99, 2.0])
     assert inputs[1]["advantages"] == pytest.approx([-0.99])
-    assert resolve_loss_family("tttd", OBJECTIVES).needs_base_logprobs
-    assert isinstance(resolve_loss_family("tttd", OBJECTIVES), TttdTinkerLoss)
+    assert resolve_objective("tttd", OBJECTIVES).needs_base_logprobs
+    assert isinstance(resolve_objective("tttd", OBJECTIVES), TttdTinkerAlgorithm)
 
 
 @pytest.mark.parametrize(
@@ -939,8 +859,7 @@ def test_deployment_preserves_remote_model_and_discovers_without_sdk(tmp_path, m
             "-c",
             (
                 "import sys; import reef.train.tinker_backend.launch; import recipes.tttd; "
-                "assert 'tinker' not in sys.modules; assert 'torch' not in sys.modules; "
-                "assert 'reef.train.tinker_backend.losses' not in sys.modules"
+                "assert 'tinker' not in sys.modules; assert 'torch' not in sys.modules"
             ),
         ],
         capture_output=True,
@@ -1035,8 +954,8 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
     from reef.control.dispatcher import Dispatcher
     from reef.core import AgentRecord, RequestType
     from reef.recipe.base import WeightTrainingRecipe
-    from reef.storage.sql.sqlite import SQLiteScenarioStorage
-    from reef.train.pipeline import PipelineSpec
+    from reef.recipe.stages import PipelineSpec
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
     @dataclass(frozen=True)
     class PolicyRecipe(WeightTrainingRecipe):
@@ -1046,7 +965,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
 
         @classmethod
         def pipeline_spec(cls):
-            return PipelineSpec(record2sample=ThresholdSamples, sample2job=ThresholdJobData)
+            return PipelineSpec(samples=ThresholdSamples, sample2job=ThresholdJobData)
 
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     settings = TinkerSettings(state_dir=str(tmp_path / "runtime"))
@@ -1102,7 +1021,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
                 agent_record_id="r1",
             )
         )
-        # The samples service, the jobs queue and the training worker each take a turn: wait longer.
+        # The samples worker, the jobs queue and the training worker each take a turn: wait longer.
         deadline = time.monotonic() + 30
         # Submission, the checkpoint's publication and the job's end each commit a step.
         while (loop_state(scenario).finished_jobs < 1) and time.monotonic() < deadline:
@@ -1158,8 +1077,8 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
     from reef.api.app import create_app
     from reef.artifact import InMemoryRepositoryBackend
     from reef.control.dispatcher import Dispatcher
-    from reef.storage.sql.sqlite import SQLiteScenarioStorage
-    from reef.train.pipeline import PipelineSettings
+    from reef.recipe.stages import PipelineSettings
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
     initial = tmp_path / "initial"
     initial.mkdir()
@@ -1200,7 +1119,7 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
         assert len(remote.calls) == 1
         assert len(remote.calls[0][1][0]) == 4
         assert max(abs(row.advantage) for row in remote.calls[0][1][0]) < 100
-        assert isinstance(remote.calls[0][2], TttdTinkerLoss)
+        assert isinstance(remote.calls[0][2], TttdTinkerAlgorithm)
 
     try:
         asyncio.run(run())
@@ -1228,7 +1147,8 @@ def test_sft_trains_tinker_cross_entropy_on_the_target_tokens_without_rollout_lo
         data, "sft", {}, StepScheduling(), batch_size=2, kl_coef=0.0, score_centering=None, objectives=OBJECTIVES
     )
 
-    loss = resolve_loss_family("sft")
+    loss = step.loss
+    assert isinstance(loss, CrossEntropyLoss)
     (rows,) = step.steps
     assert loss.loss_fn == "cross_entropy"
     # Position i predicts token i+1: the two prompt positions before the target weigh 0.

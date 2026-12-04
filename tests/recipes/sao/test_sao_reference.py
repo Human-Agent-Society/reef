@@ -17,7 +17,7 @@ import pytest
 from tests.support.reference_algorithms import sao
 
 from recipes.sao.recipe import SAORecipe
-from reef.train.slime_backend.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
 #: The objectives and loss families that the SAO recipe provides on Slime.
 SAO = SAORecipe.objectives["slime"]
@@ -27,8 +27,8 @@ def _sao_backend_args(**overrides):
     values = {
         "loss_type": "policy_loss",
         "use_rollout_logprobs": False,
-        "custom_advantage_function_path": "recipes.sao.slime.objective.sao_advantages",
-        "custom_pg_loss_function_path": "recipes.sao.slime.objective.sao_loss",
+        "custom_advantage_function_path": "recipes.sao.slime.worker.sao_advantages",
+        "custom_pg_loss_function_path": "recipes.sao.slime.worker.sao_loss",
         "use_critic": True,
         "eps_clip": 0.3,
         "eps_clip_high": 5.0,

@@ -5,8 +5,11 @@
 - ``journal`` — the append-only call journal correlation reads.
 - ``reporter`` — finalized CORAL attempts posted to ``/reef/report``.
 - ``watcher`` — CORAL's on-disk attempt records, reported exactly once each.
-- ``stages``/``recipe`` — sibling groups as grouped relative-reward
-  training units, reusing the tttd objective and loss family.
+- ``recipe`` — ``CoralRecipe``: the class of each step of the loop. Its algorithm is TTT-Discover's
+  (``recipes.tttd``).
+- ``samples`` — control: ``CoralSamples`` makes each scored attempt one sample and holds the
+  siblings of one parent commit until the group is complete.
+- ``jobs`` — control: ``CoralJobData`` makes the data of one job from complete sibling groups.
 - ``bundle`` — the run's result bundle, derived from journal + reports.
 - ``gateway_launcher`` — splices the middleware under CORAL's gateway (a
   ``GatewayManager`` the caller owns, or the one ``AgentManager`` builds).

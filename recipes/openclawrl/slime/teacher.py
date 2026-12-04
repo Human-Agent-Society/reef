@@ -1,4 +1,4 @@
-"""OpenClaw-RL's Megatron teacher: exact per-candidate log-probs at S^q.
+"""GPU workers: OpenClaw-RL's Megatron teacher, exact per-candidate log-probs at S^q.
 
 Upstream's topk-select loss REQUIRES a Megatron PRM teacher — its launcher
 forces ``OPENCLAW_COMBINE_OPD_TEACHER_SOURCE=megatron`` with the comment that
@@ -6,7 +6,7 @@ the inference-side teacher path "does not produce per-cand top-K". The teacher
 is the FROZEN BASE model: the same weights the actor starts from, backed up at
 init under the ``openclaw_teacher`` tag and swapped in for forward-only passes.
 
-The record-to-sample stage ships candidate token sequences (``teacher_tokens_cand``:
+The samples class ships candidate token sequences (``teacher_tokens_cand``:
 hint-enhanced prompt ids + the native response ids, upstream's
 ``teacher_tokens_candidates``), never numbers. This module runs upstream's
 K-loop — one forward-only pass per candidate slot, cyclically reusing a
@@ -23,7 +23,7 @@ TP-aware full-vocab log-softmax at the requested ids — no top-N window, no
 synthetic floor — computed from logits divided by ``rollout_temperature``,
 the same scale ``get_log_probs_and_entropy`` puts ``ell_cur``/``ell_old`` on.
 The packing schedule and the sharded gathers are the Slime backend's
-distillation base (``reef.train.slime_backend.distill``), shared with the
+distillation base (``reef.train.slime_backend.objectives.distill``), shared with the
 distilling recipes.
 
 The forward itself is slime's own ``forward_only`` (the compute_log_prob
@@ -44,7 +44,7 @@ from megatron.core import mpu
 from slime.backends.megatron_utils.data import DataIterator
 from slime.backends.megatron_utils.model import forward_only
 
-from reef.train.slime_backend.distill.teacher import pack_forward_schedule
+from reef.train.slime_backend.objectives.distill.teacher import pack_forward_schedule
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, native_topk_ids
 
 logger = logging.getLogger(__name__)

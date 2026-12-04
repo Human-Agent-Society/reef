@@ -5,8 +5,11 @@ from __future__ import annotations
 import pytest
 from harbor.models.trajectories import Trajectory
 
-from reef.core import trajectories
-from reef.core.atif_payloads import (
+from reef.core.records_types import AgentRecord, RequestType
+from reef.core.trajectory import atif as trajectories
+from reef.core.trajectory.atif import has_image_content, make_trajectory
+from reef.core.trajectory.index import atif_form
+from reef.core.trajectory.payloads import (
     atif_call,
     canonical_json,
     folded_steps,
@@ -15,9 +18,6 @@ from reef.core.atif_payloads import (
     provider_payload,
     response_metrics,
 )
-from reef.core.records_types import AgentRecord, RequestType
-from reef.core.trajectories import has_image_content, make_trajectory
-from reef.core.trajectory_index import atif_form
 
 CHAT = {
     "model": "m",

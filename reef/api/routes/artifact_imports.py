@@ -4,8 +4,8 @@ import asyncio
 
 from aiohttp import web
 
+from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
-from reef.api.routes.payload import read_object
 from reef.control.operations.artifact_imports import ArtifactImports
 
 

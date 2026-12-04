@@ -4,7 +4,7 @@ The agent holds one URL and nothing else: no provider key and no Reef token.
 The URL's path carries a random token, so the agent and every program it
 starts reach the gateway with no credential of their own. Behind it:
 
-- the model routes (``MODEL_PATHS``) go to one model binding with its key;
+- the model routes (``MODEL_CALL_ROUTES``) go to one model binding with its key;
   each call spends one call of a ``ModelCalls`` budget and lands in its
   record, and the request's ``model`` is always the binding's;
 - ``GET /tools`` lists the tools (``AgentTool``), each with its input
@@ -28,18 +28,19 @@ from collections.abc import Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, ClassVar
 
-from reef.harness.runs.model_binding import ModelBinding
-from reef.inference.provider_protocol import (
+from reef_client.provider_protocol import (
     ANTHROPIC_CLIENT_HEADERS,
     ANTHROPIC_PATHS,
+    MODEL_CALL_ROUTES,
     provider_headers,
     response_events,
     usage_of,
 )
 
+from reef.harness.runs.model_binding import ModelBinding
+
 logger = logging.getLogger(__name__)
 
-MODEL_PATHS = ("/v1/chat/completions", "/v1/responses", "/v1/messages")
 #: The most of one reply the gateway keeps to record; the client always gets all of it.
 MAX_RECORDED_BYTES = 2 * 1024 * 1024
 
@@ -175,7 +176,7 @@ class AgentGateway:
 
     def post(self, client: BaseHTTPRequestHandler, route: str, payload: dict[str, Any]) -> None:
         """Answer ``POST <route>``: a model call or a tool call; 404 for anything else."""
-        if route in MODEL_PATHS:
+        if route in MODEL_CALL_ROUTES:
             self.relay_model_call(client, route, payload)
         elif route.removeprefix("/") in self.tools:
             self.call_tool(client, self.tools[route.removeprefix("/")], payload)
@@ -417,7 +418,6 @@ def sse_usage(text: str) -> dict[str, int] | None:
 
 
 __all__ = [
-    "MODEL_PATHS",
     "AgentGateway",
     "AgentTool",
     "ModelCalls",

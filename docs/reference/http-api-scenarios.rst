@@ -81,10 +81,12 @@ Reads the settings of a scenario.
 **Request:** no body.
 
 **Response:** 200 with ``Cache-Control: no-store``: the stored ``training_mode``, ``artifact_evaluation``,
-``activation``, ``serving_config`` and ``record2sample_config``; ``effective_activation`` and
+``activation``, ``serving_config`` and ``samples_config`` (also under its older name ``record2sample_config``);
+``effective_activation`` and
 ``effective_serving_config`` with the deployment's values filled in (default activation ``{"module": "always",
-"config": {}}``); ``served``, each component's served artifacts and weights; and ``job_parameters``, the recipe's
-parameters by sample kind.
+"config": {}}``); ``served``, each component's served artifacts and weights; and ``job_parameters``, the
+parameters of a training job by sample kind, which a request's ``parameters`` merge into: the recipe's parameters
+over the training backend's own defaults.
 
 ``GET /reef/scenarios/{scenario}/contract``
 -------------------------------------------
@@ -95,9 +97,9 @@ Reads what the recipe needs from clients.
 
 **Request:** no body.
 
-**Response:** 200 with ``Cache-Control: no-store`` and ``{scenario, sample2job, required_request_types,
-training_mode, status, parameters_schema, report_schema}``. ``sample2job`` names the sample-to-job stage;
-``processor``, its older name, holds the same value. ``parameters_schema`` is the JSON Schema of the job parameters by
+**Response:** 200 with ``Cache-Control: no-store`` and ``{scenario, jobs, required_request_types,
+training_mode, status, parameters_schema, report_schema}``. ``jobs`` names the recipe's jobs class;
+``sample2job`` and ``processor``, its older names, hold the same value. ``parameters_schema`` is the JSON Schema of the job parameters by
 sample kind. ``report_schema`` is the JSON Schema of the `POST /reef/report
 <http-api-records.rst#post-reef-report>`__ body that the recipe's report type takes, or null when the recipe has no
 report type. Reef can still refuse a valid body, for a rule between fields or for a reference.
@@ -135,9 +137,10 @@ Changes one or more settings.
        ``top_p`` and ``top_k``; a runtime can add engine fields, such as the replica count. Request fields apply to
        the next requests, engine fields to running engines, within seconds.
 
-   ``record2sample_config`` : object
-       ``{<component>: {...}}`` over ``pipeline.record2sample.config``. It replaces the stored mapping; ``{}``
+   ``samples_config`` : object
+       ``{<component>: {...}}`` over ``recipe.samples``. It replaces the stored mapping; ``{}``
        restores the deployment's. The stages reload and replay the records after the committed progress.
+       ``record2sample_config``, its older name, is accepted; a request with both names is refused.
 
    ``served`` : object
        ``{<artifact_id>: <weight>}`` of one component: integers 0 to 100 that sum to 100. The largest weight (the
@@ -153,7 +156,8 @@ Changes one or more settings.
 
 **Response:** 200 with ``scenario`` and each changed setting (``serving_config`` also with
 ``effective_serving_config``). Reef applies ``training_mode``, then ``artifact_evaluation`` and ``activation``,
-``serving_config``, ``record2sample_config`` and ``served``; a failed key keeps the keys before it.
+``serving_config``, ``samples_config`` and ``served``; a failed key keeps the keys before it. ``samples_config``
+is also answered under ``record2sample_config``.
 
 **Errors:**
 

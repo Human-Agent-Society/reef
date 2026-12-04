@@ -84,58 +84,54 @@ recipe:
               extra_body:
                 chat_template_kwargs:
                   enable_thinking: false
-# The config of the generated-task recipe's two stages. Each config is the stage's own, keyed as the stage reads it.
-pipeline:
   # The rounds: one generation of tasks each, run through the generator.
-  record2sample:
-    config:
-      # The next round starts when the last one ends, while fewer than refill_tasks saved tasks wait to train, so
-      # generation runs ahead of training.
-      jobs_per_round: 0
-      refill_tasks: 16
-      # The candidates of one generation are checked at the same time.
-      validation_concurrency: 16
-      generator_url: ${endpoints.generator}
-      # 400 rounds of 16 tasks: more than the 300 jobs of a 300 step run.
-      rounds: 400
-      # Claude Code's runs and the calibration of the variants take longer than the default 1800 s.
-      generation_deadline_seconds: 21600
-      # The stage requires a description; the generator does not read it.
-      description: terminal tasks varied from TMax v1.1 parents
-      generator:
-        module: recipes.beta.autoenvscaling:AutoEnvScalingGenerator
-        config:
-          generator_url: ${endpoints.generator}
-          # The seed tasks. Uploaded as train tasks instead, the seeds would train ahead of every generated task.
-          seed_tasks_path: ${REEF_AUTOENVSCALING_SEEDS_PATH}
-          count: 16
-          # A task is in the band when the Reasoning Agent passes a quarter to three quarters of its rollouts.
-          band_low: 0.25
-          band_high: 0.75
-          # A seed outside the band becomes a parent that a later generation varies; seeds need it.
-          adaptive: true
-          # At most half of a generation's slots go to variants; unused seeds fill the rest.
-          variant_share: 0.5
-          # The Designer: Claude Code on Opus in an E2B sandbox, signed in with CLAUDE_CODE_OAUTH_TOKEN.
-          designer: agent
-          designer_harness: claude-code
-          claude_model: opus
-          # Six Designer runs at once, each in its own sandbox.
-          designer_concurrency: 6
-          # Required, and unused here: Claude Code calls Anthropic itself, seeds have no session, and the review is off.
-          agent_model: Qwen3.5-9B
-          agent_reef_url: http://127.0.0.1:8900
-          # The review would ask agent_model, the policy here, to judge the tests; seeds get no review either way.
-          review: "off"
-          # Solver-Guided Calibration with upstream's band and rollout counts: keep a variant only when the current
-          # policy solves it sometimes. A refused variant is not sent back for revision, as upstream does.
-          calibration: refuse
+  samples:
+    # The next round starts when the last one ends, while fewer than refill-tasks saved tasks wait to train, so
+    # generation runs ahead of training.
+    jobs-per-round: 0
+    refill-tasks: 16
+    # The candidates of one generation are checked at the same time.
+    validation-concurrency: 16
+    generator-url: ${endpoints.generator}
+    # 400 rounds of 16 tasks: more than the 300 jobs of a 300 step run.
+    rounds: 400
+    # Claude Code's runs and the calibration of the variants take longer than the default 1800 s.
+    generation-deadline-seconds: 21600
+    # The stage requires a description; the generator does not read it.
+    description: terminal tasks varied from TMax v1.1 parents
+    generator:
+      module: recipes.beta.autoenvscaling:AutoEnvScalingGenerator
+      config:
+        generator_url: ${endpoints.generator}
+        # The seed tasks. Uploaded as train tasks instead, the seeds would train ahead of every generated task.
+        seed_tasks_path: ${REEF_AUTOENVSCALING_SEEDS_PATH}
+        count: 16
+        # A task is in the band when the Reasoning Agent passes a quarter to three quarters of its rollouts.
+        band_low: 0.25
+        band_high: 0.75
+        # A seed outside the band becomes a parent that a later generation varies; seeds need it.
+        adaptive: true
+        # At most half of a generation's slots go to variants; unused seeds fill the rest.
+        variant_share: 0.5
+        # The Designer: Claude Code on Opus in an E2B sandbox, signed in with CLAUDE_CODE_OAUTH_TOKEN.
+        designer: agent
+        designer_harness: claude-code
+        claude_model: opus
+        # Six Designer runs at once, each in its own sandbox.
+        designer_concurrency: 6
+        # Required, and unused here: Claude Code calls Anthropic itself, seeds have no session, and the review is off.
+        agent_model: Qwen3.5-9B
+        agent_reef_url: http://127.0.0.1:8900
+        # The review would ask agent_model, the policy here, to judge the tests; seeds get no review either way.
+        review: "off"
+        # Solver-Guided Calibration with upstream's band and rollout counts: keep a variant only when the current
+        # policy solves it sometimes. A refused variant is not sent back for revision, as upstream does.
+        calibration: refuse
   # One task job holds exactly 8 saved tasks: one Slime rollout, one optimizer step. A job of fewer tasks than
   # rollout-batch-size would fill its rollout with its first tasks again, and they would train more than once.
-  sample2job:
-    config:
-      buffer_size: 8
-      job_samples: 8
+  jobs:
+    buffer-size: 8
+    job-samples: 8
 training:
   backend: slime
   ready-timeout: 3600
@@ -223,7 +219,6 @@ training:
     # Each rollout's advantage is its reward minus its task's mean reward (no std division), as on Tinker.
     advantage-estimator: grpo
     disable-grpo-std-normalization: true
-    loss-type: policy_loss
     # Slime's own Qwen3.5 loss (examples/fully_async/run-qwen3.5-9B-fully_async.sh at the pinned Slime). REINFORCE on
     # the log-prob of each sampled token, with no PPO ratio; score centering requires it.
     pg-loss-type: reinforce

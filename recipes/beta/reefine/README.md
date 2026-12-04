@@ -9,10 +9,11 @@ A beta harness evolution recipe that refines a coding harness from plain-languag
 The harness: skills, rules, agent commands and, on pi, extensions. Each request (`POST /reef/train`) starts one job.
 On pi, where the host can isolate it, a pi coding agent edits the job's tree, checks it, runs the changed harness in
 trials, and stops. Otherwise the served model writes a design and the files, and a second call reviews them against
-the request, up to three answers. A job without a request learns one skill from failing reports. The evaluation runs
-a health task: it checks that the tree still works, not that the change does what was asked. The job page shows the
-design and the review, and a person activates each tree that changes an extension.
-[`method.py`](method.py), [`agent.py`](agent.py) and [`answer.py`](answer.py) describe the job.
+the request, up to three answers. A job without a request learns one skill from its reports; the method reads each
+report as a failure. The evaluation runs a health task: it checks that the tree still works, not that the change
+does what was asked. The job page shows the design and the review, and a person activates each tree that changes an
+extension. [`recipe.py`](recipe.py) names the class of each Reef service, and [`algorithm.py`](algorithm.py),
+[`agent.py`](agent.py) and [`answer.py`](answer.py) describe the job.
 
 ## When to use it
 
@@ -64,9 +65,11 @@ use the change, and the review. A tree that changes an extension stays inactive 
 The [settings reference](../../../docs/reference/configuration-settings.rst#harness-evolution) describes the
 `recipe.config.evolution` keys. A deployment sets:
 
-- `recipe.implementation`: `recipes.beta.reefine:ReefineRecipe`, whose defaults are in [`recipe.py`](recipe.py).
-  `reef.recipe.harness:HarnessEvolutionRecipe` with `ReefineMethod` runs the method without them.
-- `recipe.config.training-mode`: `manual` (the default) runs one job per request; `auto` learns from failing reports.
+- `recipe.implementation`: `recipes.beta.reefine.recipe:ReefineRecipe`, whose classes and defaults are in
+  [`recipe.py`](recipe.py). `reef.recipe.harness:HarnessEvolutionRecipe` with
+  `evolution.method: recipes.beta.reefine:ReefineMethod` runs the method without them.
+- `recipe.config.training-mode`: `manual` (the default) runs one job per request. `auto` also runs one job per
+  report, which learns one skill from it. The method reads every report as a failure, so report failures only.
 - `evolution.adapter`: `pi` in the example. Serve `claude` with `--inference.upstream-api anthropic` and `codex` with
   `responses`. `terminus` needs `pip install -e recipes/meta_harness/examples/terminal_bench`.
   [`harness_facts/`](harness_facts/) holds what the prompts say about each adapter other than pi.
@@ -75,8 +78,9 @@ The [settings reference](../../../docs/reference/configuration-settings.rst#harn
   [`configs/deployment.yaml`](examples/configs/deployment.yaml) does.
 - `evolution.method.config`: `trial_timeout_s` (300 s) and `multimodal` (`preset`, `url`, `api_key` or
   `api_key_env`; see [`multimodal.py`](multimodal.py)).
-- `evolution.evaluation`: the `floor` policy on the health task by default. Set `tasks`, a `scorer` and
-  `policy: compare` to require a better score on your own tasks.
+- `evolution.evaluation`: `tasks` is required, and the example names the health task. The `floor` policy and the
+  health task's scorer are the defaults. Set your own `tasks`, a `scorer` and `policy: compare` to require a better
+  score on your own tasks.
 - `evolution.max_model_calls_per_step`: the most model calls of one request. The agent makes one per turn.
 - `evolution.state_dir`: with `sandbox: none`, keep it outside every directory with an `AGENTS.md` or `CLAUDE.md`
   above it, because pi reads them.
@@ -93,8 +97,8 @@ No measured results. The example's [historical runs](examples/README.md#historic
 ```text
 beta/reefine/
   __init__.py          exports ReefineRecipe, ReefineMethod and AnswerScorer
-  recipe.py            ReefineRecipe: Reefine's defaults for the evolution section
-  method.py            ReefineMethod: answers a request, or learns one skill from failing traces
+  recipe.py            ReefineRecipe: the class of each Reef service, and the defaults of the evolution section
+  algorithm.py         training: ReefineMethod answers a request, or learns one skill from the job's traces
   answer.py            the text answer: the design, the files, the review and the retries
   prompts/             the text answer's and the agent's prompt templates, and their words per harness
   agent.py             the agent answer: pi edits, checks and tries the job's tree
@@ -106,7 +110,7 @@ beta/reefine/
   pi_extension_api.md  the summary of pi's extension API that the agent reads
   harness_facts/       the facts of each adapter other than pi (<adapter>.yaml)
   multimodal.py        the image, speech, embedding and decision gateway settings
-  scorer.py            AnswerScorer, the health task's scorer
+  scorer.py            evaluation: AnswerScorer, the health task's scorer
   seed/                the first tree of a new scenario: one starter skill
   health/              the health task as a Harbor task directory, for terminus
   examples/            the example: configs, scripted demos, run.sh and run.py

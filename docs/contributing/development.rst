@@ -62,7 +62,7 @@ Hosted-provider tests under `tests/smoke/
 <https://github.com/Human-Agent-Society/reef/tree/main/tests/smoke>`__
 list their opt-in variables and credential requirements.
 For real inference engines, follow `Test a serving runtime
-<../developer-guide/serving-runtimes.rst#test-it>`__.
+<../developer-guide/production-interfaces.rst#serving-runtime>`__.
 These checks require their own environments; the CPU suite does not validate
 real engine behavior.
 
