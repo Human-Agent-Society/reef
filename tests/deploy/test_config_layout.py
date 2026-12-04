@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from reef.core.activation import ActivationRule
 from reef.core.reports import report_class_for
 from reef.deploy import orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides
@@ -23,7 +24,13 @@ from reef.deploy.deployment_config import (
     translate_references,
 )
 from reef.deploy.service_config import normalize_service_config, service_config_from_mapping
-from reef.recipe.base import Recipe
+from reef.evaluation.activation import (
+    AlwaysActivate,
+    EvaluationActivation,
+    activation_reference,
+    build_activation_rule,
+)
+from reef.recipe.base import Recipe, WeightTrainingRecipe
 from reef.train.pipeline import PipelineSettings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -603,12 +610,18 @@ def recipe_classes_of_the_repository() -> list[type[Recipe]]:
 
 
 @pytest.mark.parametrize("recipe_type", recipe_classes_of_the_repository(), ids=lambda recipe: recipe.__qualname__)
-def test_the_named_classes_are_the_classes_the_recipe_builds(recipe_type):
+def test_the_named_classes_and_rule_are_the_ones_the_recipe_builds(recipe_type):
     named = name_recipe_classes({"reef": {"recipe": f"{recipe_type.__module__}:{recipe_type.__qualname__}"}})
     stages = PipelineSettings.from_setting(named["pipeline"], spec=recipe_type.pipeline_spec(), environ={})
     assert stages == PipelineSettings.from_setting(None, spec=recipe_type.pipeline_spec(), environ={})
     report = named.get("report")
     assert (None if report is None else report_class_for(report)) is recipe_type.report
+    rule = build_activation_rule(activation_reference(named["activation"]))
+    evaluation = recipe_type.evaluation if issubclass(recipe_type, WeightTrainingRecipe) else AlwaysActivate
+    if issubclass(evaluation, ActivationRule):
+        assert type(rule) is evaluation
+    else:
+        assert isinstance(rule, EvaluationActivation) and type(rule.evaluation) is evaluation
 
 
 def test_each_component_of_a_composite_names_its_stage_classes_and_a_bare_name_names_none(tmp_path):

@@ -15,10 +15,12 @@ from typing import Any
 
 from reef.api.settings import service_config_arguments, service_owned_keys
 from reef.api.training import training_recipe_config
+from reef.core.activation import ActivationRule
 from reef.core.config import ConfigArgument, config_arguments, config_metadata, parse_config_values
 from reef.core.errors import DeployConfigError
-from reef.core.plugins import PluginConfigError
+from reef.core.plugins import PluginConfigError, PluginReference
 from reef.deploy.config_utils import config_value, interpolate_config, interpolate_config_values
+from reef.evaluation.activation import EvaluationActivation, activation_setting
 from reef.execution.executor.config import ExecutorSettings, WorkerResources, executor_settings
 from reef.inference.registry import runtime_factory_for
 from reef.recipe.base import Recipe, WeightTrainingRecipe
@@ -302,13 +304,30 @@ def named_stages(pipeline: object, recipe_type: type[Recipe]) -> dict[str, Any]:
     return section
 
 
+def default_activation(recipe_type: type[Recipe]) -> dict[str, Any]:
+    """The ``activation`` section of the rule that ``recipe_type`` activates new artifacts with when the deployment
+    sets none.
+
+    A ``WeightTrainingRecipe`` decides with its ``evaluation`` class: the class itself when it is an
+    ``ActivationRule``, else an ``EvaluationActivation`` of it (``WeightTrainingRecipe.activation_rule``). Any other
+    recipe, a composite too, activates with ``always``.
+    """
+    if not issubclass(recipe_type, WeightTrainingRecipe):
+        return {"module": "always", "config": {}}
+    evaluation = recipe_type.evaluation
+    if issubclass(evaluation, ActivationRule):
+        return activation_setting(PluginReference(evaluation, {}))
+    return {"module": class_reference(EvaluationActivation), "config": {"evaluation": class_reference(evaluation)}}
+
+
 def name_recipe_classes(config: Mapping[str, Any]) -> dict[str, Any]:
-    """A copy of the resolved deployment ``config`` that names each stage class and the report type of the recipe.
+    """A copy of the resolved deployment ``config`` that names each stage class, the report type and the activation
+    rule of the recipe.
 
     It changes only a deployment whose ``reef.recipe`` is a ``package.module:ClassName``: a bare name is ``recipe``
     or a YAML preset, which sets its stages in its own file. The ``pipeline`` section names the stage classes of that
-    recipe class (``named_stages``), and ``report`` names its report type when the file sets none and the class
-    declares one. For a ``CompositeRecipe``, each component's ``pipeline`` section and ``report`` name the classes
+    recipe class (``named_stages``), ``report`` names its report type when the file sets none and the class
+    declares one, and ``activation`` names its rule when the file sets none (``default_activation``). For a ``CompositeRecipe``, each component's ``pipeline`` section and ``report`` name the classes
     of that component's recipe, and a top-level ``pipeline`` section, which belongs to the component that trains
     weights, names that component's classes. Thus a process can read these classes from the configuration, without
     the recipe class.
@@ -318,6 +337,8 @@ def name_recipe_classes(config: Mapping[str, Any]) -> dict[str, Any]:
     if recipe_type is None:
         return dict(config)
     named = copy.deepcopy(dict(config))
+    if named.get("activation") is None:
+        named["activation"] = default_activation(recipe_type)
     if not issubclass(recipe_type, CompositeRecipe):
         named["pipeline"] = named_stages(named.get("pipeline"), recipe_type)
         if named.get("report") is None and recipe_type.report is not None:

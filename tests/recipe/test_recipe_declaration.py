@@ -23,6 +23,7 @@ from reef.core.evaluation import (
 from reef.core.job_data import JobData, Sample, SampleKind
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.reports import Report, TeacherContextReport
+from reef.deploy.deployment_config import default_activation
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
 from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
 from reef.recipe.config import stage_config_in_pipeline
@@ -247,6 +248,25 @@ def test_the_evaluation_class_decides_whether_a_new_version_serves() -> None:
     # A rule with settings takes them from the activation section, so the recipe class cannot name it alone.
     with pytest.raises(RecipeConfigError, match=r"ThresholdRecipe\.evaluation names EvaluatedActivation"):
         load_recipe(ThresholdRecipe, settings, {})
+
+
+@pytest.mark.unit
+def test_the_named_activation_of_a_weight_recipe_is_the_rule_of_its_evaluation_class() -> None:
+    settings = {"pipeline": {"sample2job": {"config": {"job-samples": 2}}}}
+    named = default_activation(DeclaredRecipe)
+    assert named == {
+        "module": "reef.evaluation.activation:EvaluationActivation",
+        "config": {"evaluation": "tests.recipe.test_recipe_declaration:PassingVersions"},
+    }
+    rule = load_recipe(DeclaredRecipe, {**settings, "activation": named}, {}).activation_rule()
+    assert isinstance(rule, EvaluationActivation) and isinstance(rule.evaluation, PassingVersions)
+    assert default_activation(AlgorithmOnlyRecipe) == {"module": "always", "config": {}}
+    with pytest.raises(PluginConfigError, match=r"is an activation rule: name it in activation\.module"):
+        EvaluationActivation.from_config({"evaluation": "reef.evaluation.activation:NeverActivate"})
+    with pytest.raises(PluginConfigError, match="takes one key, evaluation"):
+        EvaluationActivation.from_config(
+            {"evaluation": "tests.recipe.test_recipe_declaration:PassingVersions", "x": 1}
+        )
 
 
 @pytest.mark.unit
