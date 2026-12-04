@@ -11,12 +11,12 @@ from typing import Any, Literal
 
 from reef.api.assembly import weight_recipe_config
 from reef.api.request_handling import normalize_request_payload
+from reef.config.parsing import service_config_from_mapping
 from reef.core.job_data import JobData, Sample
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import ReportValidationError, validate_report_payload
 from reef.core.trajectory_index import TrajectoryIndex
 from reef.deploy.orchestrator import load_deployment
-from reef.deploy.service_config import service_config_from_mapping
 from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.samples.context import PipelineContext

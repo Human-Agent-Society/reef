@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from reef.config.layout import default_activation
 from reef.core.activation import MadeArtifact
 from reef.core.config import config_option
 from reef.core.evaluation import (
@@ -23,7 +24,6 @@ from reef.core.evaluation import (
 from reef.core.job_data import JobData, Sample, SampleKind
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.reports import Report, TeacherContextReport
-from reef.deploy.deployment_config import default_activation
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
 from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
 from reef.recipe.config import stage_config_in_pipeline

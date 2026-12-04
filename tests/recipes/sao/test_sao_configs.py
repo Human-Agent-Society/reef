@@ -112,7 +112,7 @@ def _set_test_endpoints(config: dict) -> None:
 
 def _resolved_strings(config: dict, value):
     """Yield every string after applying the orchestrator's config pass."""
-    from reef.deploy.config_utils import interpolate_config
+    from reef.config.loading import interpolate_config
 
     if isinstance(value, dict):
         for item in value.values():
@@ -292,8 +292,8 @@ def _build_slime_parser() -> argparse.ArgumentParser:
 
 def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     """The Slime arguments the Reef server builds, the recipe reference and its loss family."""
-    from reef.deploy.deployment_config import selected_weight_training
-    from reef.deploy.service_config import service_config_from_mapping
+    from reef.config.layout import selected_weight_training
+    from reef.config.parsing import service_config_from_mapping
     from reef.recipe.registry import recipe_class_for
     from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, slime_arguments
 
@@ -478,9 +478,9 @@ def test_user_facing_example_deployments_are_discovered() -> None:
 def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
     from reef.api.assembly import _recipe_owned_settings
     from reef.api.serving import inference_handler_factory_for
-    from reef.api.training import training_recipe_config
+    from reef.config.parsing import service_config_from_mapping
+    from reef.config.training import training_recipe_config
     from reef.deploy.execution import validate_processes
-    from reef.deploy.service_config import service_config_from_mapping
     from reef.recipe import WeightTrainingRecipe, load_recipe_config
     from reef.recipe.registry import recipe_class_for
 
@@ -527,7 +527,7 @@ def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
 
 @pytest.mark.unit
 def test_tttd_deployment_anchors_git_and_checkpoint_state_to_absolute_root() -> None:
-    from reef.deploy.service_config import service_config_from_mapping
+    from reef.config.parsing import service_config_from_mapping
 
     with patch.dict(os.environ, _CONFIG_ENV, clear=False):
         config = load_deployment(REPO_ROOT / "recipes" / "tttd" / "examples" / "tttd" / "serve.yaml")

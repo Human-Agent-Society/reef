@@ -9,10 +9,10 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 
+from reef.config.loading import load_config
+from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError
-from reef.deploy.config_utils import load_config
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
 from reef.routing.containers import ContainerCommandError, DockerComposeRuntime
 from reef.routing.deployment_controller import RoutingDeploymentController
 from reef.routing.registry import DeploymentRegistry, RoutingOwnershipError

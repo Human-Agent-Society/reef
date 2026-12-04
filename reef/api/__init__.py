@@ -20,7 +20,7 @@ A route parses the ``x-reef-*`` headers and calls an operation of
 Assembly wraps the scenario storage with ``reef.storage.scenario.task_import``, which
 imports a deployment's Harbor tasks into each scenario when the scenario opens.
 
-``ServiceSettings`` is frozen, and recipe-specific config fields are not
+``ServiceSettings`` (``reef.config.settings``) is frozen, and recipe-specific config fields are not
 fields on it: they ride in ``recipe_settings`` and each recipe extracts its
 own, so defaults live with the recipe. HTTP modules never import a concrete
 training backend; backend definitions load their optional execution adapters.

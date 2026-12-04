@@ -40,7 +40,7 @@ import reef.routing.manifest as routing_module
 from reef.api.app import CONTROL_APPLICATION, REQUEST_HANDLING_KEY, RoutingPublication, create_app
 from reef.api.lifecycle import REQUEST_ACCEPTANCE, LifecycleSettings
 from reef.api.request_handling import RequestHandling
-from reef.api.settings import ServiceSettings
+from reef.config.settings import ServiceSettings
 from reef.inference.http import HttpInferenceHandler, RequestHeadersFactory
 from reef.routing.deployment_controller import (
     RoutingDeploymentController,

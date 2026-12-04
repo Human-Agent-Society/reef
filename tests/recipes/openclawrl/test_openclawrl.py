@@ -18,7 +18,7 @@ from recipes.openclawrl.prm import PRMJudge
 from recipes.openclawrl.samples import OpenClawRLJudgingSettings, OpenClawRLSamples
 from recipes.openclawrl.sessions import SessionIndex
 from recipes.openclawrl.turns import TurnJudgment
-from reef.api.training import training_recipe_config
+from reef.config.training import training_recipe_config
 from reef.control.scenario.live_objects import scenario_components
 from reef.core import AgentRecord, RequestType
 from reef.core.chat_rendering import rendered_job_data

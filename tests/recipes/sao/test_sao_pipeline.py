@@ -35,6 +35,7 @@ from recipes.sao.jobs import SAOJobData
 from recipes.sao.samples import SAOSamples
 from reef.artifact import CachedRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.artifact.artifact import SnapshotRef
+from reef.config.loading import interpolate_config_values
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core import AgentRecord, RequestType
@@ -42,7 +43,6 @@ from reef.core.chat_rendering import rendered_job_data
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ReportValidationError
 from reef.core.trajectories import source_record_id, trajectory_reward
-from reef.deploy.config_utils import interpolate_config_values
 from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe

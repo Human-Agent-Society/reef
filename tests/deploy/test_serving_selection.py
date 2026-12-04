@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from reef.api.serving import ENGINES, NONE, TRAINER, prepare_engine_serving, serving_mode, serving_runtime_config
-from reef.api.settings import ServiceSettings
+from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError
 from reef.core.weight_layout import ArtifactFormat
 from reef.inference.sglang.chat import SGLangInferenceHandler

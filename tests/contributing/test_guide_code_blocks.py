@@ -18,11 +18,11 @@ from tests.support.remote_sandbox_plugin import StandInRemoteExecutor
 from tests.support.training_deployment import LocalDeployment, LocalServingFactory
 
 from reef.api.serving import serving_mode, serving_runtime_config
-from reef.api.settings import ServiceSettings
-from reef.api.training import training_deployment_for
 from reef.artifact.repository import ConfigurableRepositoryBackendFactory
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
+from reef.config.training import training_deployment_for
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
 from reef.evaluation.activation import activation_reference, build_activation_rule
 from reef.execution.sandbox.config import build_executor
 from reef.harness.adapters import get_adapter

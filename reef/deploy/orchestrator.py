@@ -26,25 +26,7 @@ from typing import Any
 
 import yaml
 
-from reef.api.settings import ServiceSettings, service_config_arguments
-from reef.core.errors import InternalError, RuntimeConfigError
-from reef.deploy.cli import (
-    InvalidOverrideError,
-    _apply_overrides,
-    _parse_overrides,
-    build_serve_parser,
-    native_override,
-    object_override_path,
-)
-from reef.deploy.config_utils import (
-    DeployConfigError,
-    config_value,
-    interpolate_config,
-    interpolate_environment,
-    load_config,
-    recipe_source_root,
-)
-from reef.deploy.deployment_config import (
+from reef.config.layout import (
     component_config_arguments,
     name_recipe_classes,
     normalize_component_config,
@@ -55,12 +37,30 @@ from reef.deploy.deployment_config import (
     translate_override_key,
     translate_references,
 )
+from reef.config.loading import (
+    DeployConfigError,
+    config_value,
+    interpolate_config,
+    interpolate_environment,
+    load_config,
+    recipe_source_root,
+)
+from reef.config.parsing import normalize_service_config, service_config_from_mapping, service_override
+from reef.config.settings import ServiceSettings, service_config_arguments
+from reef.core.errors import InternalError, RuntimeConfigError
+from reef.deploy.cli import (
+    InvalidOverrideError,
+    _apply_overrides,
+    _parse_overrides,
+    build_serve_parser,
+    native_override,
+    object_override_path,
+)
 from reef.deploy.diagnostics import startup_report
 from reef.deploy.execution import process_executor_config, process_executor_selection, validate_processes
 from reef.deploy.generator import attach_generator_process
 from reef.deploy.inference import assemble_provider_processes, command_line_config, resolve_model_paths
 from reef.deploy.process import DEFAULT_GRACE_TIMEOUT_SECONDS, log_status
-from reef.deploy.service_config import normalize_service_config, service_config_from_mapping, service_override
 from reef.deploy.training import assemble_training_processes, local_model_required
 from reef.execution.executor import Executor
 from reef.execution.executor.config import ExecutorSelection, role_executor_settings, select_executor

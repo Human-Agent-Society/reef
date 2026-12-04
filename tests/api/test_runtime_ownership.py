@@ -10,8 +10,8 @@ from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTra
 
 from reef.api import assembly
 from reef.api.assembly import load_named_recipe
-from reef.api.settings import ServiceSettings
 from reef.artifact import GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend
+from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry

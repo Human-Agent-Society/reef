@@ -21,7 +21,7 @@ from recipes.sdpo import SDPOJobData, SDPORecipe, SDPOReport, SDPOSamples
 from recipes.sdpo.jobs import SDPODemonstrationSettings
 from recipes.sdpo.samples import SDPOGrouping, SDPOSettings
 from recipes.sdpo.slime.algorithm import SdpoAlgorithm, SdpoSettings
-from reef.api.training import training_recipe_config
+from reef.config.training import training_recipe_config
 from reef.core import AgentRecord, RequestType
 from reef.core.chat_rendering import rendered_job_data
 from reef.core.plugins import PluginConfigError

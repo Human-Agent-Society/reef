@@ -16,10 +16,10 @@ from tests.support.runtime_stubs import STUB_ROOT, live_objects
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import recipe_trainer
 
-from reef.api.training import training_recipe_config
+from reef.config.layout import translate_override_key
+from reef.config.training import training_recipe_config
 from reef.core.config import config_arguments
 from reef.core.plugins import PluginConfigError
-from reef.deploy.deployment_config import translate_override_key
 from reef.evaluation.activation import AlwaysActivate
 from reef.recipe import RecipeConfigError, config_field
 from reef.recipe.base import WeightTrainingRecipe

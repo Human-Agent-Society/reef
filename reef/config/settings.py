@@ -2,7 +2,7 @@
 
 ``ServiceSettings`` holds the HTTP, storage and shared runtime settings that app assembly reads.
 ``service_config_arguments`` derives the public settings of the ``reef`` section from its fields, and
-``service_owned_keys`` names the keys of that section that the service reads. ``reef.deploy.service_config``
+``service_owned_keys`` names the keys of that section that the service reads. ``reef.config.parsing``
 reads a deployment configuration into a ``ServiceSettings``.
 """
 
@@ -40,7 +40,7 @@ class ServiceSettings:
     Recipe-specific config fields (batch sizes, group counts)
     are not fields here: they stay in ``recipe_settings`` — the raw ``reef``
     config section — and each recipe extracts its own via
-    ``reef.api.training.training_recipe_config``, so their defaults live with the recipe.
+    ``reef.config.training.training_recipe_config``, so their defaults live with the recipe.
 
     ``routing_manifest`` is None, which turns routing off, or a non-empty manifest path; the public reader
     takes a blank value as not supplied, and nothing checks the file when the value is made.

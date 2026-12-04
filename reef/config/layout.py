@@ -13,13 +13,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from reef.api.settings import service_config_arguments, service_owned_keys
-from reef.api.training import training_recipe_config
+from reef.config.loading import config_value, interpolate_config, interpolate_config_values
+from reef.config.settings import service_config_arguments, service_owned_keys
+from reef.config.training import training_recipe_config
 from reef.core.activation import ActivationRule
 from reef.core.config import ConfigArgument, config_arguments, config_metadata, parse_config_values
 from reef.core.errors import DeployConfigError
 from reef.core.plugins import PluginConfigError, PluginReference
-from reef.deploy.config_utils import config_value, interpolate_config, interpolate_config_values
 from reef.evaluation.activation import EvaluationActivation, activation_setting
 from reef.execution.executor.config import ExecutorSettings, WorkerResources, executor_settings
 from reef.inference.registry import runtime_factory_for

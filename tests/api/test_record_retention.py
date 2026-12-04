@@ -10,13 +10,13 @@ from aiohttp import web
 from sqlalchemy.exc import OperationalError
 
 from reef.api import assembly
-from reef.api.settings import ServiceSettings
 from reef.artifact import InMemoryRepositoryBackend
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.scenario_deletes import DELETES_QUEUE
 from reef.core import AgentRecord, RequestType
-from reef.deploy.service_config import service_config_from_mapping
 from reef.recipe import Recipe
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore

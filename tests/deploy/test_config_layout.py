@@ -10,12 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from reef.core.activation import ActivationRule
-from reef.core.reports import report_class_for
-from reef.deploy import orchestrator
-from reef.deploy.cli import _apply_overrides, _parse_overrides
-from reef.deploy.config_utils import DeployConfigError, load_config
-from reef.deploy.deployment_config import (
+from reef.config.layout import (
     component_config_arguments,
     name_recipe_classes,
     normalize_component_config,
@@ -23,7 +18,12 @@ from reef.deploy.deployment_config import (
     translate_layout,
     translate_references,
 )
-from reef.deploy.service_config import normalize_service_config, service_config_from_mapping
+from reef.config.loading import DeployConfigError, load_config
+from reef.config.parsing import normalize_service_config, service_config_from_mapping
+from reef.core.activation import ActivationRule
+from reef.core.reports import report_class_for
+from reef.deploy import orchestrator
+from reef.deploy.cli import _apply_overrides, _parse_overrides
 from reef.evaluation.activation import (
     AlwaysActivate,
     EvaluationActivation,

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
-from reef.api.settings import ServiceSettings
+from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError
 from reef.train.slime_backend.distill.algorithm import DistillAlgorithm, DistillAlgorithmSettings, settings_from_args
 from reef.train.slime_backend.distill.teacher_engine import TeacherEngine, parse_teacher_scores, teacher_vocab_size

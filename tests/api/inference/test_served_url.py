@@ -67,7 +67,7 @@ def test_the_recipe_evaluation_token_is_its_own_and_opens_the_evaluation_routes_
     """The recipe's evaluation calls run candidate code: the service hands them a token of their own, which the app
     accepts on the evaluation routes alone, never a service token. With auth off there is none."""
     from reef.api import assembly
-    from reef.api.settings import ServiceSettings
+    from reef.config.settings import ServiceSettings
 
     seen: dict[str, object] = {}
 
