@@ -2551,6 +2551,32 @@ def test_the_calls_of_each_attempt_stitch_into_one_trajectory_and_the_scored_att
     ]
 
 
+@pytest.mark.unit
+def test_a_failed_rollout_trajectory_is_not_marked_scored() -> None:
+    """A finished rollout whose score is ``"failed"`` (no numeric reward) exports ``scored: false``."""
+    rollout = EvaluationRollout(
+        "s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
+    )
+    item = WorkItem(
+        EVALUATIONS_QUEUE,
+        rollout.item_id(),
+        "s",
+        EVALUATION_ROLLOUT_KIND,
+        rollout.to_json(),
+        state="finished",
+        started_at=1.0,
+        ended_at=2.0,
+        attempt_count=1,
+        result={"score": "failed"},
+    )
+    (trajectory,) = attempt_trajectories(
+        "s", "e1", item, [chat_call(1, 0, [{"role": "user", "content": "solve"}], "")]
+    )
+
+    assert trajectory["extra"]["reef"]["reward"] is None
+    assert trajectory["extra"]["reef"]["evaluation"]["scored"] is False
+
+
 class Messages(list):
     """A request's message list that a weak reference can follow."""
 
