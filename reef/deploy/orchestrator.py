@@ -46,6 +46,7 @@ from reef.deploy.config_utils import (
 )
 from reef.deploy.deployment_config import (
     component_config_arguments,
+    name_stage_classes,
     normalize_component_config,
     normalize_component_layout,
     reject_null_settings,
@@ -475,6 +476,8 @@ def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, 
             if isinstance(value, str) and not value.strip():
                 raise DeployConfigError(f"--{flag} must be non-empty")
         normalized_config = normalize_component_config(normalize_service_config(config), arguments)
+        # Every process reads the stage classes from the configuration (RFC #1861).
+        normalized_config = name_stage_classes(normalized_config)
     except DeployConfigError:
         raise
     except ValueError as exc:

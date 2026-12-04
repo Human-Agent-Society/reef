@@ -88,6 +88,8 @@ The ``pipeline`` section
 Omit ``pipeline`` to use the recipe's classes. To replace the samples class or the jobs class of the recipe, set
 ``pipeline.samples.module`` or ``pipeline.jobs.module`` to a ``package.module:ClassName``. Their settings stay in
 ``recipe.samples`` or ``recipe.jobs``. The older keys ``record2sample`` and ``sample2job`` still load.
+In the resolved configuration that ``--print-config`` shows, each stage names its class: the recipe's own class when
+the file names none.
 
 See `job size <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__,
 `staleness <../developer-guide/write-a-recipe.rst#the-samples-samples-service>`__ and
