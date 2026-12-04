@@ -125,11 +125,13 @@ def test_a_page_with_a_missing_layer_or_a_malformed_line_is_refused(structure: M
         structure.read_structure(PAGE.replace("- **`api/`**:", "- `api/`:"))
 
 
-#: The services that run their queues from ``<package>/service/worker.py``, by service name.
+#: The modules ``<package>/service/worker.py`` that run queues, each with the service that runs it. The training and
+#: evaluation services run every queue that they take there; control runs its samples worker there and its other
+#: queues from ``reef/control``.
 SERVICE_WORKERS = {
-    "samples": "reef/samples/service/worker.py",
-    "training": "reef/train/service/worker.py",
-    "evaluation": "reef/evaluation/service/worker.py",
+    "reef/samples/service/worker.py": "control",
+    "reef/train/service/worker.py": "training",
+    "reef/evaluation/service/worker.py": "evaluation",
 }
 #: The module of each role that every serving engine under ``reef/inference/`` has.
 ENGINE_ROLES = {"backend", "chat", "config", "control", "engine", "launch", "process", "service", "worker"}
@@ -143,7 +145,7 @@ def package_names(directory: Path) -> set[str]:
 def test_each_queue_service_defines_the_contracts_of_its_queues_in_its_service_worker() -> None:
     from reef.api.contracts import QUEUES
 
-    for service, path in SERVICE_WORKERS.items():
+    for path, service in SERVICE_WORKERS.items():
         tree = ast.parse((REPO_ROOT / path).read_text(encoding="utf-8"))
         defined = {
             target.id
@@ -157,7 +159,9 @@ def test_each_queue_service_defines_the_contracts_of_its_queues_in_its_service_w
         }
         module = importlib.import_module(path.removesuffix(".py").replace("/", "."))
         queues = {getattr(module, name).name for name in defined}
-        assert queues == {queue.name for queue in QUEUES if service in queue.consumers}, service
+        consumed = {queue.name for queue in QUEUES if service in queue.consumers}
+        assert queues and queues <= consumed, path
+        assert service == "control" or queues == consumed, path
 
 
 @pytest.mark.unit
