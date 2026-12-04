@@ -50,7 +50,7 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trajectories import policy_trajectory
 
 from reef.api.app import create_app
-from reef.api.artifact_page import harness_artifact_page
+from reef.api.pages.artifact import harness_artifact_page
 from reef.artifact import Artifact, ArtifactNotFoundError, DefaultStart, SnapshotRef
 from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
 from reef.artifact.repository import Repository

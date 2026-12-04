@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 import yaml
 
-from reef.api.serving import serving_runtime_config
+from reef.api.assembly.serving import serving_runtime_config
 from reef.cli import main
 from reef.config.loading import DeployConfigError, interpolate_config
 from reef.config.parsing import service_config_from_mapping

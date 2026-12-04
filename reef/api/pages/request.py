@@ -13,7 +13,7 @@ phase), lists what the method has done so far (the step's activity: model
 calls, the trees it scored and its own lines), and reloads itself every
 ``REFRESH_SECONDS``, so a person opens the link right after asking and
 watches. The layout, the palette and the status wording come from
-:mod:`reef.api.page_layout`, which the version page draws with too; this
+:mod:`reef.api.pages.layout`, which the version page draws with too; this
 module adds only its own sections' style.
 """
 
@@ -23,7 +23,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from reef.api.artifact_page import (
+from reef.api.pages.artifact import (
     failed_words,
     floor_tasks_note,
     method_notes,
@@ -35,7 +35,7 @@ from reef.api.artifact_page import (
     step_href,
     unscored_failures,
 )
-from reef.api.page_layout import document, escape, requires_table, stamp, status_span
+from reef.api.pages.layout import document, escape, requires_table, stamp, status_span
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import (
     STATE_WORDS,

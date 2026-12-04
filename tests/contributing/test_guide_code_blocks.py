@@ -17,7 +17,7 @@ from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
 from tests.support.remote_sandbox_plugin import StandInRemoteExecutor
 from tests.support.training_deployment import LocalDeployment, LocalServingFactory
 
-from reef.api.serving import serving_mode, serving_runtime_config
+from reef.api.assembly.serving import serving_mode, serving_runtime_config
 from reef.artifact.repository import ConfigurableRepositoryBackendFactory
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings

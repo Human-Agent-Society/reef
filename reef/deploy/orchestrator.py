@@ -3,7 +3,7 @@
 Starts the processes of a deployment concurrently while honoring readiness dependencies,
 mirrors child output, watches for unexpected exits, and tears the stack down
 in reverse order on signal. Assembly of the Reef HTTP application itself
-lives in :mod:`reef.api.assembly`; CLI syntax lives in :mod:`reef.deploy.cli`.
+lives in :mod:`reef.api.assembly.server`; CLI syntax lives in :mod:`reef.deploy.cli`.
 """
 
 from __future__ import annotations
@@ -580,7 +580,7 @@ def run_one_service(config_path: str | None, overrides: dict[str, str] | None, s
     settings = service_config_from_mapping(loaded.resolved)
     from aiohttp import web
 
-    from reef.api.services import build_service_app
+    from reef.api.assembly.services import build_service_app
 
     log_status(f"service: {service}")
     try:
@@ -808,7 +808,7 @@ def run_service(config_path: str | Path | None = None) -> int:
     if selected_config is None:
         raise SystemExit("[reef] ERROR: the Reef server process requires REEF_CONFIG")
     settings = service_config_from_mapping(load_config(selected_config))
-    from reef.api.assembly import build_app
+    from reef.api.assembly.server import build_app
     from reef.api.lifecycle import LifecycleSettings
 
     control_file = os.environ.get("REEF_ROUTING_CONTROL_FILE")

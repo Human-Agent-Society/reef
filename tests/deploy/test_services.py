@@ -30,10 +30,10 @@ from tests.support.training_deployment import LocalFacts, LocalServingFactory, f
 from tests.support.trajectories import policy_trajectory
 
 from reef.api import app as service_app
-from reef.api import assembly
-from reef.api import services as service_apps
 from reef.api.app import create_data_app, get_dispatcher
-from reef.api.services import build_service_app
+from reef.api.assembly import server as assembly
+from reef.api.assembly import services as service_apps
+from reef.api.assembly.services import build_service_app
 from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.artifact.files import DirectoryFiles
 from reef.artifact.sources import ArtifactSources, DirectorySource

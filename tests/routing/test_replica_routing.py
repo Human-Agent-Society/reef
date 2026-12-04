@@ -31,7 +31,7 @@ from tests.routing.routing_fakes import (
 )
 
 from reef.api import routed_replica
-from reef.api.services import build_service_app
+from reef.api.assembly.services import build_service_app
 from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError
 from reef.deploy import orchestrator

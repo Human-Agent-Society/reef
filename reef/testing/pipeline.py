@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from reef.api.assembly import weight_recipe_config
+from reef.api.assembly.server import weight_recipe_config
 from reef.api.request_handling import normalize_request_payload
 from reef.config.parsing import service_config_from_mapping
 from reef.core.job_data import JobData, Sample

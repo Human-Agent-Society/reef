@@ -7,7 +7,7 @@ from threading import Barrier
 
 import pytest
 
-from reef.api.assembly import _recipe_owned_settings, build_dispatcher
+from reef.api.assembly.server import _recipe_owned_settings, build_dispatcher
 from reef.config.layout import translate_layout
 from reef.config.loading import load_config
 from reef.config.parsing import service_config_from_mapping

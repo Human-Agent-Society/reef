@@ -1,12 +1,14 @@
 """The HTTP process of each service: process assembly, and HTTP transport over the dispatcher.
 
-``reef.deploy`` starts and stops the deployment's processes. ``assembly`` builds
-the dispatcher and the app. It loads the recipe, which is configuration only,
-and connects the selected integration's training component and inference
-runtime. The process holds those objects in one
-``reef.control.scenario.live_objects.LiveObjects`` value, which assembly gives to the
-dispatcher; a recipe has no runtime and no training component. Assembly
-imports no concrete training framework.
+``reef.deploy`` starts and stops the deployment's processes, and ``reef.config`` holds their settings.
+
+- ``assembly`` builds a service process from its settings. ``server`` builds the dispatcher and the app: it loads
+  the recipe, which is configuration only, and connects the selected integration's training component and inference
+  runtime. The process holds those objects in one ``reef.control.scenario.live_objects.LiveObjects`` value, which
+  assembly gives to the dispatcher; a recipe has no runtime and no training component. Assembly imports no concrete
+  training framework. ``services`` builds the process of one service (``reef serve --service NAME``), and
+  ``serving`` reads how a weight-training deployment serves its snapshots.
+- ``routes`` holds the HTTP routes, and ``pages`` the HTML pages that two of them serve.
 
 Everything HTTP lives here, and only the HTTP parts live in the HTTP layer.
 ``RequestHandling`` is the transport-free core — it parses ``x-reef-*``

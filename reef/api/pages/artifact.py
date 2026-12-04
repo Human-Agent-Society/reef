@@ -12,7 +12,7 @@ row carries the id of the snapshot it ran on, so only the step names it.
 The row readers here serve the request page too: the result, what the
 method said, the runs a rejected step missed and an evaluation that
 could not run, so both pages name one cause the same way. The layout, the
-palette and the status wording come from :mod:`reef.api.page_layout`,
+palette and the status wording come from :mod:`reef.api.pages.layout`,
 which the request page draws with too, so a person moving between the two
 pages by their links reads one design. The page carries its data inline and
 loads no asset, so one curl with the scenario header is the whole read.
@@ -26,7 +26,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from reef.api.page_layout import document, escape, requires_table, stamp, status_label, status_span
+from reef.api.pages.layout import document, escape, requires_table, stamp, status_label, status_span
 from reef.artifact.artifact import ArtifactError, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import before_artifact_id, file_scenario, result_of, running_request_id

@@ -476,8 +476,8 @@ def test_user_facing_example_deployments_are_discovered() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("config_path", EXAMPLE_DEPLOYMENTS, ids=_config_id)
 def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
-    from reef.api.assembly import _recipe_owned_settings
-    from reef.api.serving import inference_handler_factory_for
+    from reef.api.assembly.server import _recipe_owned_settings
+    from reef.api.assembly.serving import inference_handler_factory_for
     from reef.config.parsing import service_config_from_mapping
     from reef.config.training import training_recipe_config
     from reef.deploy.execution import validate_processes

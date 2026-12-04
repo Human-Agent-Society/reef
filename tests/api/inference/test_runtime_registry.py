@@ -7,7 +7,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.inference import wait_for_inference
 
 from reef.api.app import create_app
-from reef.api.assembly import load_named_recipe
+from reef.api.assembly.server import load_named_recipe
 from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects

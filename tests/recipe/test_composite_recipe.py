@@ -408,7 +408,7 @@ def test_composite_recipe_names_its_weight_training_component() -> None:
 def test_service_connects_the_training_component_of_a_composite_weight_component(tmp_path) -> None:
     from tests.support.training_deployment import LocalRuntime
 
-    from reef.api.assembly import _load_deployment
+    from reef.api.assembly.server import _load_deployment
     from reef.config.parsing import service_config_from_mapping
     from reef.config.settings import ServiceSettings
 
@@ -894,7 +894,7 @@ def test_only_a_composite_evaluates_through_the_service(
 ) -> None:
     """A composite's evaluation calls come back to the service and hold its local cycles until it answers. A recipe of
     one component keeps calling its runtime's endpoint directly: it gets no served endpoint and runs at once."""
-    from reef.api import assembly
+    from reef.api.assembly import server as assembly
     from reef.config.settings import ServiceSettings
 
     flat = _TreeRecipe()

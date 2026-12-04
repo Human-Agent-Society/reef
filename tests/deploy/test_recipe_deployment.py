@@ -57,7 +57,7 @@ def test_cli_cannot_reintroduce_process_configuration(tmp_path, flag, from_file)
 
 def test_recipe_endpoint_follows_cli_over_yaml_without_launching_a_process(tmp_path):
     from recipes.openclawrl.recipe import OpenClawRLRecipe
-    from reef.api.assembly import _recipe_owned_settings
+    from reef.api.assembly.server import _recipe_owned_settings
     from reef.config.parsing import service_config_from_mapping
 
     raw = method_config()
@@ -103,7 +103,7 @@ def test_recipe_rejects_model_service_launch_options(tmp_path, field, cli):
 
 
 def test_declared_runtime_starts_http_without_upstream_fields(tmp_path):
-    from reef.api.assembly import _load_deployment
+    from reef.api.assembly.server import _load_deployment
     from reef.config.parsing import service_config_from_mapping
 
     raw = {

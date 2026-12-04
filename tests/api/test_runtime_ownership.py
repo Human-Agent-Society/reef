@@ -8,8 +8,8 @@ import pytest
 from aiohttp import web
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 
-from reef.api import assembly
-from reef.api.assembly import load_named_recipe
+from reef.api.assembly import server as assembly
+from reef.api.assembly.server import load_named_recipe
 from reef.artifact import GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
