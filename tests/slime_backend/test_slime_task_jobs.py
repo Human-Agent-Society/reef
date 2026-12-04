@@ -12,9 +12,10 @@ import pytest
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.slime_backend.test_slime_component import Stack, batch_for, parameters
+from tests.support import slime_stack
 from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
+from tests.support.slime_stack import Stack, batch_for, parameters
 
 from reef.core.job_data import JobData, TaskSample
 from reef.execution.executor.placement import GpuBundles
@@ -85,9 +86,8 @@ def task(root: Path, name: str) -> TaskSample:
 @pytest.fixture
 def task_stack(tmp_path, monkeypatch):
     """A Slime component on the slime family, with a fake rollout group."""
-    from tests.slime_backend import test_slime_component
 
-    original = test_slime_component.worker_args
+    original = slime_stack.worker_args
 
     def worker_args(tmp_path, **overrides):
         return original(
@@ -101,7 +101,7 @@ def task_stack(tmp_path, monkeypatch):
             },
         )
 
-    monkeypatch.setattr(test_slime_component, "worker_args", worker_args)
+    monkeypatch.setattr(slime_stack, "worker_args", worker_args)
     events: list[str] = []
     group = TaskRolloutGroup(events, tmp_path)
     stack = Stack(

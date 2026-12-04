@@ -13,10 +13,10 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tests.support.chat_templates import CharTemplate
 from tests.support.job_data import job_data_ref
 from tests.support.objectives import TINKER_OBJECTIVES
 from tests.support.serving import wait_for_serving
+from tests.support.tinker_client import MODEL, UNTRAINED, RemoteClient
 
 from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.artifact.artifact import Artifact
@@ -34,7 +34,6 @@ from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.training import local_model_required
 from reef.inference.tinker import TINKER_URL, TinkerInferenceRuntime
 from reef.integration.tinker.checkpoint import MANIFEST
-from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingArtifactLayout, TrainingJob, job_id_for
 from reef.train.jobs import JobLoopState
@@ -43,7 +42,6 @@ from reef.train.local_jobs import CHECKPOINTS_FILE, RESULT_FILE
 from reef.train.objectives import RecipeObjectives
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
-from reef.train.tinker_backend.client import TinkerClient
 from reef.train.tinker_backend.component import TinkerJobParameters, TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment, component_factory
 from reef.train.tinker_backend.objectives import resolve_objective
@@ -52,64 +50,6 @@ from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, Import
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.settings import TinkerSettings
 from reef.train.tinker_backend.signals import TrainingSignal
-
-MODEL = "Qwen/Qwen3-8B"
-
-
-class RemoteClient(TinkerClient, TinkerSampler):
-    """One offline double for both SDK boundaries: the trainer's and the sampler's."""
-
-    def __init__(self):
-        self.initializations = 0
-        self.calls = []
-        self.learning_rates = []
-        self.sampled = []
-        self.kl_coefs = []
-        self.closed = False
-        self.fail = False
-        #: The paths that resolve on no service.
-        self.missing = set()
-        #: The model's context window that the service states, or None for none.
-        self.window = None
-
-    def initialize(self):
-        self.initializations += 1
-        return UNTRAINED
-
-    def train(self, checkpoint, batches, loss, learning_rates, *, kl_coef):
-        self.calls.append((checkpoint, batches, loss))
-        self.learning_rates.append(tuple(learning_rates))
-        self.kl_coefs.append(kl_coef)
-        if self.fail:
-            raise TimeoutError("uncertain remote optimizer result")
-        number = len(self.calls)
-        return TinkerCheckpoint(
-            checkpoint.base_model, 32, f"tinker://update-{number}/state", f"tinker://update-{number}/sampler"
-        ), {"loss": -1.25}
-
-    def render(self, messages, *, template_kwargs):
-        self.rendered = (messages, template_kwargs)
-        return [101, 102]
-
-    def decode(self, tokens, *, skip_special_tokens=True):
-        return "hello"
-
-    def sample(self, sampler_path, prompt, params, *, topk_logprobs):
-        self.sampled.append((sampler_path, prompt, params))
-        return SampleResult((201, 202), (-0.2, -0.3), "stop")
-
-    def chat_template(self, template_kwargs):
-        return CharTemplate()
-
-    def context_window(self):
-        return self.window
-
-    def check_remote(self, checkpoint):
-        if checkpoint.state_path in self.missing:
-            raise ValueError(f"the Tinker path {checkpoint.state_path} does not resolve on the configured service")
-
-    def close(self):
-        self.closed = True
 
 
 class SampleObjective(ImportanceSamplingLoss):
@@ -258,9 +198,6 @@ def train(component, data, objective_name, **options):
     return wait(component, submit(component, data, objective_name, **options))
 
 
-#: The untrained adapter that ``RemoteClient.initialize`` saves: what a root of an older Reef holds, and what a
-#: component without a seed pins in ``base/``.
-UNTRAINED = TinkerCheckpoint(MODEL, 32, "tinker://base/state", "tinker://base/sampler")
 #: What a job from the default start of a seeded component trains: a new LoRA of the model.
 FRESH = FreshStart(MODEL)
 

@@ -10,7 +10,7 @@ import urllib.request
 import pytest
 from tests.support.job_data import job_data_ref
 from tests.support.objectives import TINKER_OBJECTIVES
-from tests.tinker_backend.test_spindle_full import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient
+from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient
 
 from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.core.errors import DeployConfigError

@@ -10,11 +10,11 @@ from pathlib import Path
 
 import pytest
 from tests.support.hugging_face_hub import COMMIT
-from tests.tinker_backend.test_spindle_full import BASE
-from tests.tinker_backend.test_spindle_full import MODEL as SPINDLE_MODEL
-from tests.tinker_backend.test_spindle_full import SPINDLE, Exporter, SpindleClient
-from tests.tinker_backend.test_spindle_full import settings as spindle_settings
-from tests.tinker_backend.test_tinker_backend import MODEL, RemoteClient
+from tests.support.spindle import BASE
+from tests.support.spindle import MODEL as SPINDLE_MODEL
+from tests.support.spindle import SPINDLE, Exporter, SpindleClient
+from tests.support.spindle import settings as spindle_settings
+from tests.support.tinker_client import MODEL, RemoteClient
 
 from reef.artifact import REFERENCE_FILE, Artifact, HuggingFaceRevision
 from reef.artifact.base_root import BASE_FILE, BaseRoot

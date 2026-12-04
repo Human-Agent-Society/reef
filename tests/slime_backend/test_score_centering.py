@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import argparse
 import math
-from types import SimpleNamespace
 
 import pytest
 from tests.support.objectives import SLIME_OBJECTIVES
+from tests.support.slime_launch import sao_args
 from tests.support.trajectories import policy_trajectory
 
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight
 from reef.train.slime_backend.objectives.distill import DistillAlgorithmSettings
-from reef.train.slime_backend.objectives.loss_families import loss_family_reference
 from reef.train.slime_backend.objectives.score_centering import (
     ROLLOUT_KEYS,
     TOPK_INDICES_KEY,
@@ -28,30 +27,6 @@ from reef.train.types import JobData
 
 def log_probs_fixture(*probabilities: float) -> list[float]:
     return [math.log(value) for value in probabilities]
-
-
-def sao_args(**overrides: object) -> SimpleNamespace:
-    """The namespace fields ``configure_reef_loss_args`` reads for SAO with score centering on, with the reference of
-    the family that the driver stamps."""
-    values: dict[str, object] = {
-        "loss_family": "sao",
-        "custom_rollout_data_keys": None,
-        "score_centering": True,
-        "score_centering_top_k": 128,
-        "score_centering_min_tail_mass": 1e-6,
-        "context_parallel_size": 1,
-        "use_tis": False,
-        "get_mismatch_metrics": False,
-        "use_opsm": False,
-        "custom_pg_loss_reducer_function_path": None,
-        "eps_clip": 0.2,
-        "eps_clip_high": 0.28,
-        "advantage_estimator": "grpo",
-        "reef_configured_advantage_estimator": None,
-    }
-    values.update(overrides)
-    values.setdefault("loss_family_ref", loss_family_reference(values["loss_family"], SLIME_OBJECTIVES))
-    return SimpleNamespace(**values)
 
 
 @pytest.mark.unit

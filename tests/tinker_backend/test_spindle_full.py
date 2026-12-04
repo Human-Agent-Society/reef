@@ -8,9 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.support.chat_templates import CharTemplate
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
 from tests.support.job_data import job_data_ref
+from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient, settings
 
 from reef.artifact import (
     BASE_FILE,
@@ -27,82 +27,20 @@ from reef.core.job_data import JobData, TrajectorySample
 from reef.core.weight_layout import ArtifactFormat
 from reef.inference.tinker import TinkerInferenceRuntime
 from reef.integration.tinker.checkpoint import MANIFEST
-from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.train.component import TrainingArtifactLayout, TrainingJob, job_id_for
 from reef.train.objectives import RecipeObjectives
 from reef.train.tinker_backend import client as client_module
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
-from reef.train.tinker_backend.client import TinkerClient, TinkerSDKClient
+from reef.train.tinker_backend.client import TinkerSDKClient
 from reef.train.tinker_backend.full import SpindleFullTrainingComponent
 from reef.train.tinker_backend.launch import SpindleFullDeployment, spindle_full_settings
 from reef.train.tinker_backend.objectives.base import TokenRow
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 from reef.train.tinker_backend.settings import SpindleFullSettings
 from reef.train.tinker_backend.signals import TrainingSignal
-from reef.train.tinker_backend.spindle_export import CheckpointExporter, checkpoint_directory, checkpoint_upload
+from reef.train.tinker_backend.spindle_export import checkpoint_directory, checkpoint_upload
 
-MODEL = "org/model"
-SPINDLE = "https://spindle.example"
-BASE = f"hf://{MODEL}@{COMMIT}"
-RELEASES = "org/model-releases"
 FILES = {"config.json": b"{}", "model.safetensors": b"base-weights"}
-
-
-def settings(tmp_path: Path, **options: str) -> SpindleFullSettings:
-    values = {"state_dir": str(tmp_path / "state"), "base_url": SPINDLE, "base": BASE, "release_repo": RELEASES}
-    return SpindleFullSettings(**{**values, **options})
-
-
-class Exporter(CheckpointExporter):
-    """Exports each checkpoint to the next commit of the snapshot repo, and keeps what it exported."""
-
-    def __init__(self) -> None:
-        self.exported: list[tuple[str, HuggingFaceRevision]] = []
-
-    def export(self, state_path, base):
-        self.exported.append((state_path, base))
-        return HuggingFaceRevision(RELEASES, f"{len(self.exported):040x}")
-
-
-class SpindleClient(TinkerClient, TinkerSampler):
-    """The SDK boundaries of a Spindle full-parameter engine as an offline double."""
-
-    def __init__(self) -> None:
-        self.starts: list[TinkerCheckpoint | FreshStart] = []
-        self.sampled: list[str | None] = []
-        self.checked: list[TinkerCheckpoint] = []
-
-    def initialize(self) -> TinkerCheckpoint:
-        raise AssertionError("a full-parameter component saves no base checkpoint")
-
-    def train(self, start, steps, loss, learning_rates, *, kl_coef):
-        self.starts.append(start)
-        number = len(self.starts)
-        return (
-            TinkerCheckpoint(
-                MODEL, None, f"tinker://full-{number}/state", f"tinker://full-{number}/sampler", service=SPINDLE
-            ),
-            {},
-        )
-
-    def chat_template(self, template_kwargs):
-        return CharTemplate()
-
-    def check_remote(self, checkpoint):
-        self.checked.append(checkpoint)
-
-    def render(self, messages, *, template_kwargs):
-        return [101]
-
-    def decode(self, tokens, *, skip_special_tokens=True):
-        return "hello"
-
-    def sample(self, sampler_path, prompt, params, *, topk_logprobs):
-        self.sampled.append(sampler_path)
-        return SampleResult((201,), (-0.2,), "stop")
-
-    def close(self) -> None:
-        return
 
 
 class Objective(ImportanceSamplingLoss):

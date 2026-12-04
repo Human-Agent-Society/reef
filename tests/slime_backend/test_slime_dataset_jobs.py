@@ -12,9 +12,10 @@ import pytest
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.slime_backend.test_slime_component import Stack, batch_for
+from tests.support import slime_stack
 from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
+from tests.support.slime_stack import Stack, batch_for
 
 from reef.core.job_data import JobData
 from reef.core.training_request import TrainingRequest
@@ -86,9 +87,8 @@ def dataset_job(stack: Stack, job_id: str, *, epochs: int = 1, save_interval: in
 @pytest.fixture
 def dataset_args(monkeypatch):
     """Stack's workers, started with the slime family instead of sft."""
-    from tests.slime_backend import test_slime_component
 
-    original = test_slime_component.worker_args
+    original = slime_stack.worker_args
 
     def worker_args(tmp_path, loss_family_override=None, **overrides):
         args = original(tmp_path, **overrides)
@@ -98,7 +98,7 @@ def dataset_args(monkeypatch):
             args.compute_advantages_and_returns = True
         return args
 
-    monkeypatch.setattr(test_slime_component, "worker_args", worker_args)
+    monkeypatch.setattr(slime_stack, "worker_args", worker_args)
 
 
 @pytest.mark.unit

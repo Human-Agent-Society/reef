@@ -22,8 +22,9 @@ from pathlib import Path
 from typing import Any, Self
 
 import pytest
+from tests.support.record_stage import counting_jobs, inference, report
 from tests.support.records import memory_records
-from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent, job_sized_stages
+from tests.support.runtime_stubs import STUB_ROOT, job_sized_stages
 from tests.support.samples_service import make_samples
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import give_requests
@@ -59,7 +60,6 @@ from reef.samples.traces import TraceSamples
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train import PipelineContext
-from reef.train.jobs import JobLoop
 from reef.train.sample2job import DistillJobData, Jobs, JobsSettings
 from reef.train.sample2job.traces import TraceJobData
 from reef.train.training_requests import ScenarioTrainingRequests
@@ -91,12 +91,6 @@ Step = AgentRecord | Serve | Train | str
 
 
 # ------------------------------------------------------------------- the driver
-
-
-def counting_jobs() -> JobLoop:
-    """The job loop of scenario ``s`` over a component that trains nothing, so each reserved batch is one job that
-    ends at once: its submission commits the batch."""
-    return JobLoop(RecordingComponent(), scenario="s")
 
 
 def json_value(value: object) -> object:
@@ -239,34 +233,6 @@ class StreamRun:
 
 
 # ---------------------------------------------------------------- record builders
-
-
-def inference(record_id: str, *, version: str | None = None) -> AgentRecord:
-    """A served call; ``version`` is the artifact that served it, which the inference service records as
-    ``payload.artifact_id``."""
-    training: dict[str, object] = {"tokens": [1, 2, 3], "loss_mask": [0, 1, 1], "rollout_log_probs": [-0.1, -0.2]}
-    payload: dict[str, object] = {"response": {"training": training}}
-    if version is not None:
-        payload["artifact_id"] = version
-    return AgentRecord.create(
-        scenario="s",
-        request_type=RequestType.INFERENCE,
-        agent_record_id=record_id,
-        payload=payload,
-    )
-
-
-def report(record_id: str, *references: str, score: float = 1.0, **metadata: object) -> AgentRecord:
-    payload: dict[str, object] = {"score": score, "references": list(references)}
-    if metadata:
-        payload["metadata"] = metadata
-    return AgentRecord.create(
-        scenario="s",
-        request_type=RequestType.REPORT,
-        agent_record_id=record_id,
-        references=references,
-        payload=payload,
-    )
 
 
 def train_step(record_id: str, *sample_ids: str) -> Train:

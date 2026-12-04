@@ -14,9 +14,9 @@ import pytest
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.slime_backend.test_slime_component import batch_for, parameters, worker_args
 from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
+from tests.support.slime_stack import batch_for, parameters, worker_args
 
 from recipes.tttd.recipe import TTTDRecipe
 from reef.core.job_data import JobData, TaskSample
