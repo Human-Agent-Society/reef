@@ -20,10 +20,10 @@ def caller_query(request: web.Request) -> Caller:
     return cast(Caller, caller)
 
 
-def query_flag(request: web.Request, name: str, *, default: bool = False) -> bool:
-    value = request.query.get(name)
-    if value is None:
-        return default
+def query_flag(request: web.Request, name: str) -> bool:
+    """The boolean query parameter ``name`` of ``request``: True for ``true``, and False for ``false`` or when the
+    query does not give it. Raise ``ValueError``, which answers HTTP 400, for any other value."""
+    value = request.query.get(name, "false")
     if value not in ("true", "false"):
         raise ValueError(f"{name} is true or false")
     return value == "true"
@@ -50,7 +50,9 @@ def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEval
     async def rollouts(request: web.Request) -> web.Response:
         scenario, evaluation_id = request.match_info["scenario"], request.match_info["evaluation_id"]
         # ``calls=false`` leaves out the call totals: such a read reads the queue only. A ValueError answers HTTP 400.
-        calls = query_flag(request, "calls", default=True)
+        calls = request.query.get("calls", "true")
+        if calls not in ("true", "false"):
+            raise ValueError("calls is true or false")
         if "limit" in request.query:
             offset = int(request.query.get("offset", "0"))
             limit = int(request.query["limit"])
@@ -66,13 +68,13 @@ def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEval
                 evaluation_id,
                 offset=offset,
                 limit=limit,
-                calls=calls,
+                calls=calls == "true",
                 state=state,
                 benchmark=request.query.get("benchmark"),
                 lowest_first=sort == "score",
             )
         else:
-            views = await asyncio.to_thread(evaluations.rollouts_json, scenario, evaluation_id, calls=calls)
+            views = await asyncio.to_thread(evaluations.rollouts_json, scenario, evaluation_id, calls=calls == "true")
             page = None if views is None else {"rollouts": views}
         if page is None:
             raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")

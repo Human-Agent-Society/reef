@@ -139,6 +139,10 @@ class StoredEvaluation:
 
         ``mean_score`` and ``benchmark_scores`` follow the request's collection (``EvaluationCollection``). Without
         a collection, ``mean_score`` is the mean of every rollout and ``benchmark_scores`` is empty.
+
+        By default, ``request`` has no ``task_digests``. When ``include_task_digests`` is true and the evaluation
+        pinned its task files, ``request.task_digests`` is the list of accepted task-file digests: entry ``i`` is the
+        digest of ``request.task_names[i]``. An evaluation that did not pin its task files has no ``task_digests``.
         """
         collection = self.request.collection
         return {

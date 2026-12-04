@@ -1684,6 +1684,7 @@ def test_a_retry_after_a_task_replace_uses_the_configured_task_version(tmp_path:
             assert item.attempt_count == 2 and first.is_dir()
             assert (second == first) is pin_task_files
             assert (second_digest == first_digest) is pin_task_files
+            assert "task_digests" not in (await (await client.get(route, headers=AUTH)).json())["request"]
             detail = await client.get(f"{route}?task_digests=true", headers=AUTH)
             assert detail.status == 200
             saved = (await detail.json())["request"]

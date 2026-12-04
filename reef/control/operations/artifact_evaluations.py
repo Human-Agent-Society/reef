@@ -1445,7 +1445,8 @@ class ArtifactEvaluations:
         ``progress`` (``evaluation_progress``), null when the queue holds none of its rollouts. It reads the rollouts
         of these evaluations only, not those of the scenario's other evaluations, and not those of an ended
         evaluation whose progress, or lack of rollouts, ``ended_progress`` or the evaluation store keeps
-        (``EvaluationStore.keep_ended_progress``)."""
+        (``EvaluationStore.keep_ended_progress``). ``include_task_digests`` passes to ``StoredEvaluation.to_json``:
+        when it is true, the request of each evaluation that pinned its task files has ``task_digests``."""
         now = time.time()
         views: list[dict[str, object]] = []
         # The evaluation's end keeps its progress in the store (``EvaluationResults.keep_progress``), so a new process
