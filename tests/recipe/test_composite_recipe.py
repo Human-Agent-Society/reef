@@ -41,7 +41,7 @@ from reef.control.scenario.live_objects import (
 )
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginReference
-from reef.core.reports import ReportValidationError, ScoredRolloutReport
+from reef.core.reports import ReportValidationError, ScoredRolloutReport, TeacherContextReport
 from reef.core.snapshot import RootSource
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.evaluation.harness import EvaluationSettings
@@ -364,6 +364,16 @@ def test_composite_recipe_builds_from_config() -> None:
         build_recipe(
             COMPOSITE, {}, config=composite_config({"implementation": TREE, "config": {"training_mode": "manual"}})
         )
+
+
+@pytest.mark.unit
+def test_each_component_of_a_composite_sets_its_own_report_type() -> None:
+    environ = {"REEF_UPSTREAM_URL": "http://upstream.test"}
+    report = "reef.core.reports:TeacherContextReport"
+    recipe = build_recipe(COMPOSITE, environ, config=composite_config({"implementation": TREE, "report": report}))
+    assert recipe.components["harness"].report_type is TeacherContextReport
+    with pytest.raises(RecipeConfigError, match=r"no report type of its own: set components\.<name>\.report"):
+        build_recipe(COMPOSITE, environ, config=composite_config({"implementation": TREE}, report=report))
 
 
 _WEIGHTS_AND_HARNESS = {

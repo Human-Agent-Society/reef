@@ -13,7 +13,7 @@ declare several.
 """
 
 from reef.core.reports.any_component import AnyComponentReport, shared_report_type
-from reef.core.reports.base import Report, ReportBase, ReportValidationError, validate_report_payload
+from reef.core.reports.base import Report, ReportBase, ReportValidationError, report_class_for, validate_report_payload
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.reports.teacher_context import TeacherContextReport
 
@@ -24,6 +24,7 @@ __all__ = [
     "ReportValidationError",
     "ScoredRolloutReport",
     "TeacherContextReport",
+    "report_class_for",
     "shared_report_type",
     "validate_report_payload",
 ]

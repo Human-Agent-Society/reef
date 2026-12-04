@@ -275,6 +275,11 @@ def translate_references(config: dict[str, Any], arguments: tuple[ConfigArgument
 _EXECUTION_ROLES = ("training", "rollout", "evolution", "generator")
 
 
+def class_reference(declared: type) -> str:
+    """The ``package.module:ClassName`` of the class ``declared``."""
+    return f"{declared.__module__}:{declared.__qualname__}"
+
+
 def named_stages(pipeline: object, recipe_type: type[Recipe]) -> dict[str, Any]:
     """The ``pipeline`` section ``pipeline``, with each stage that names no ``module`` naming the class that
     ``recipe_type`` declares for it (``Recipe.pipeline_spec``).
@@ -293,19 +298,20 @@ def named_stages(pipeline: object, recipe_type: type[Recipe]) -> dict[str, Any]:
         if not isinstance(value, Mapping):
             raise DeployConfigError(f"pipeline.{stage} must be an object")
         if "module" not in value:
-            section[stage] = {**value, "module": f"{declared.__module__}:{declared.__qualname__}"}
+            section[stage] = {**value, "module": class_reference(declared)}
     return section
 
 
-def name_stage_classes(config: Mapping[str, Any]) -> dict[str, Any]:
-    """A copy of the resolved deployment ``config`` whose ``pipeline`` sections name the class of each stage.
+def name_recipe_classes(config: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of the resolved deployment ``config`` that names each stage class and the report type of the recipe.
 
     It changes only a deployment whose ``reef.recipe`` is a ``package.module:ClassName``: a bare name is ``recipe``
-    or a YAML preset, which sets its stages in its own file. The ``pipeline`` section names the classes of that
-    recipe class (``named_stages``). For a ``CompositeRecipe``, the ``pipeline`` section of each component names the
-    classes of that component's recipe, and a top-level ``pipeline`` section, which belongs to the component that
-    trains weights, names that component's classes. Thus a process can read every stage class from the
-    configuration, without the recipe class.
+    or a YAML preset, which sets its stages in its own file. The ``pipeline`` section names the stage classes of that
+    recipe class (``named_stages``), and ``report`` names its report type when the file sets none and the class
+    declares one. For a ``CompositeRecipe``, each component's ``pipeline`` section and ``report`` name the classes
+    of that component's recipe, and a top-level ``pipeline`` section, which belongs to the component that trains
+    weights, names that component's classes. Thus a process can read these classes from the configuration, without
+    the recipe class.
     """
     reference = config.get("reef", {}).get("recipe")
     recipe_type = recipe_class_for(reference) if isinstance(reference, str) and ":" in reference else None
@@ -314,6 +320,8 @@ def name_stage_classes(config: Mapping[str, Any]) -> dict[str, Any]:
     named = copy.deepcopy(dict(config))
     if not issubclass(recipe_type, CompositeRecipe):
         named["pipeline"] = named_stages(named.get("pipeline"), recipe_type)
+        if named.get("report") is None and recipe_type.report is not None:
+            named["report"] = class_reference(recipe_type.report)
         return named
     components = named.get("reef", {}).get("components", {})
     for section in components.values():
@@ -325,6 +333,8 @@ def name_stage_classes(config: Mapping[str, Any]) -> dict[str, Any]:
             continue
         component_config = section.setdefault("config", {})
         component_config["pipeline"] = named_stages(component_config.get("pipeline"), component_type)
+        if section.get("report") is None and component_type.report is not None:
+            section["report"] = class_reference(component_type.report)
     weight_training = weight_training_selection(recipe_type, named.get("reef", {}))
     if named.get("pipeline") is not None and weight_training is not None:
         named["pipeline"] = named_stages(named["pipeline"], weight_training[0])

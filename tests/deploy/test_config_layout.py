@@ -10,12 +10,13 @@ from pathlib import Path
 import pytest
 import yaml
 
+from reef.core.reports import report_class_for
 from reef.deploy import orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides
 from reef.deploy.config_utils import DeployConfigError, load_config
 from reef.deploy.deployment_config import (
     component_config_arguments,
-    named_stages,
+    name_recipe_classes,
     normalize_component_config,
     normalize_component_layout,
     translate_layout,
@@ -602,11 +603,12 @@ def recipe_classes_of_the_repository() -> list[type[Recipe]]:
 
 
 @pytest.mark.parametrize("recipe_type", recipe_classes_of_the_repository(), ids=lambda recipe: recipe.__qualname__)
-def test_the_named_stages_are_the_stages_the_recipe_builds(recipe_type):
-    named = PipelineSettings.from_setting(
-        named_stages(None, recipe_type), spec=recipe_type.pipeline_spec(), environ={}
-    )
-    assert named == PipelineSettings.from_setting(None, spec=recipe_type.pipeline_spec(), environ={})
+def test_the_named_classes_are_the_classes_the_recipe_builds(recipe_type):
+    named = name_recipe_classes({"reef": {"recipe": f"{recipe_type.__module__}:{recipe_type.__qualname__}"}})
+    stages = PipelineSettings.from_setting(named["pipeline"], spec=recipe_type.pipeline_spec(), environ={})
+    assert stages == PipelineSettings.from_setting(None, spec=recipe_type.pipeline_spec(), environ={})
+    report = named.get("report")
+    assert (None if report is None else report_class_for(report)) is recipe_type.report
 
 
 def test_each_component_of_a_composite_names_its_stage_classes_and_a_bare_name_names_none(tmp_path):
@@ -627,6 +629,8 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_bare_name_n
         "inference": inference,
     }
     components = orchestrator.resolve_config(raw, None, tmp_path / "config.yaml").config["reef"]["components"]
+    assert components["weights"]["report"] == "reef.core.reports.teacher_context:TeacherContextReport"
+    assert "report" not in components["records"]
     assert components["weights"]["config"]["pipeline"] == {
         "samples": {"module": "reef.samples.sft:SFTSamples"},
         "jobs": {"module": "reef.train.sample2job.sft:SFTJobData", "config": {"job_samples": 8}},
@@ -639,3 +643,12 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_bare_name_n
     assert (
         "pipeline" not in orchestrator.resolve_config({"inference": inference}, None, tmp_path / "config.yaml").config
     )
+
+
+def test_recipe_report_names_the_report_type_that_replaces_the_recipe_s(tmp_path):
+    raw = {
+        "recipe": {"implementation": "reef.recipe.sft:SFTRecipe", "report": "reef.core.reports:ScoredRolloutReport"},
+        "inference": {"upstream-url": "http://127.0.0.1:9", "upstream-model": "demo"},
+    }
+    config = orchestrator.resolve_config(raw, None, tmp_path / "config.yaml").config
+    assert service_config_from_mapping(config).report_setting == "reef.core.reports:ScoredRolloutReport"

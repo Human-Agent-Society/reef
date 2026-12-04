@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import importlib
 import inspect
 import math
 import types
@@ -31,11 +32,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.errors import ReefError
+from reef.core.errors import ConfigError, ReefError
 
 __all__ = [
     "Report",
     "ReportValidationError",
+    "report_class_for",
 ]
 
 _MISSING = object()
@@ -316,3 +318,21 @@ def _checked(value: Any, annotation: type, nullable: bool, path: str) -> Any:
             raise ReportValidationError(f"{path} must map strings to strings")
         return dict(value)
     raise AssertionError(f"unhandled normalized report annotation: {annotation!r}")
+
+
+def report_class_for(reference: object) -> type[Report]:
+    """The ``Report`` subclass that ``reference``, a ``package.module:ClassName``, names.
+
+    Raise ``ConfigError`` when ``reference`` is not such a string, when the class does not import, or when it is not
+    a ``Report`` subclass.
+    """
+    module_name, _, attribute = reference.partition(":") if isinstance(reference, str) else ("", "", "")
+    if not module_name or not attribute:
+        raise ConfigError(f"a report type is a 'package.module:ClassName', not {reference!r}")
+    try:
+        candidate = getattr(importlib.import_module(module_name), attribute)
+    except (ImportError, AttributeError) as exc:
+        raise ConfigError(f"cannot import report type {reference!r}: {exc}") from exc
+    if not (isinstance(candidate, type) and issubclass(candidate, Report)):
+        raise ConfigError(f"report type {reference!r} is not a Report class")
+    return candidate

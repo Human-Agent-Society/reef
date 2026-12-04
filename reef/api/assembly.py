@@ -179,6 +179,8 @@ def weight_recipe_config(
         recipe_config["activation"] = dict(settings.activation_settings)
     if settings.pipeline_settings is not None:
         recipe_config["pipeline"] = dict(settings.pipeline_settings)
+    if settings.report_setting is not None:
+        recipe_config["report"] = settings.report_setting
     return recipe_config, resolve_config_field_values(recipe_type, recipe_config.get("data", {}), env)
 
 
@@ -264,6 +266,9 @@ def composed_training_recipe(
     if settings.activation_settings is not None:
         # The composite activates the artifacts of all its components with one rule.
         config = {**config, "activation": dict(settings.activation_settings)}
+    if settings.report_setting is not None:
+        # The composite refuses it: each component sets its own report type.
+        config = {**config, "report": settings.report_setting}
     try:
         recipe = build_recipe(selected, env, config=config)
         check_recipe_objects(recipe, live)
@@ -402,6 +407,8 @@ def _load_deployment(
             config["pipeline"] = dict(settings.pipeline_settings)
         if settings.activation_settings is not None:
             config["activation"] = dict(settings.activation_settings)
+        if settings.report_setting is not None:
+            config["report"] = settings.report_setting
         runtime_config = config.get("runtime")
         runtime = (
             RuntimeRegistry().build(
@@ -419,10 +426,14 @@ def _load_deployment(
         except BaseException:
             close_runtimes((), runtime)
             raise
-    if settings.pipeline_settings is not None or settings.activation_settings is not None:
+    if (
+        settings.pipeline_settings is not None
+        or settings.activation_settings is not None
+        or settings.report_setting is not None
+    ):
         raise ValueError(
-            f"recipe {selected!r} is a preset: set its recipe.samples, recipe.jobs, pipeline and activation "
-            "sections in the preset file"
+            f"recipe {selected!r} is a preset: set its recipe.samples, recipe.jobs, recipe.report, pipeline and "
+            "activation sections in the preset file"
         )
     recipe, runtime = load_named_recipe(selected, env, default_runtime=_upstream_runtime(settings))
     return recipe, LiveObjects(runtime=runtime)
