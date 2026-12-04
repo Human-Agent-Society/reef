@@ -1,6 +1,6 @@
 """Trajectories as samples: the calls of each trajectory that ended, without a report (RFC #1054).
 
-``TrajectorySamples`` links the inference records that it reads into trajectories (``reef.core.trajectory_index``).
+``TrajectorySamples`` links the inference records that it reads into trajectories (``reef.core.trajectory.index``).
 A trajectory ends when its last call has had no continuing call and no retry for ``trajectory_idle_seconds``,
 counted from the call's ``created_at``; the stage then forms one ``TrajectorySet`` of its calls and makes it one ATIF ``TrajectorySample`` with
 ``make_trajectory``. It is the stage of a method that needs no report, such as SFT on traffic or on-policy
@@ -21,8 +21,8 @@ from reef.core.config import config_option
 from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.trajectories import make_trajectory
-from reef.core.trajectory_index import TrajectoryIndex
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.index import TrajectoryIndex
 from reef.samples.base import SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet

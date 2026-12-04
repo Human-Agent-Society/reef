@@ -19,7 +19,7 @@ from recipes.reasoning_bank import ReasoningBank, ReasoningBankRecipe, RunSample
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core import AgentRecord, RequestType
 from reef.core.reports import ScoredRolloutReport
-from reef.core.trajectories import make_trajectory, source_record_id
+from reef.core.trajectory.atif import make_trajectory, source_record_id
 from reef.evaluation.harness import NoEvaluationPolicy
 from reef.harness.adapters import get_adapter
 from reef.recipe import RecipeConfigError

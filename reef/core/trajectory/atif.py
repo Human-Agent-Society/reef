@@ -2,7 +2,7 @@
 
 No I/O or model calls live here. The standard steps hold the conversation. ``extra.reef.records`` holds a summary of
 each captured call (``call_summary``): its ID, its time, its artifact and its settings, without the conversation.
-A training component renders the steps into the tokens that it trains (``reef.core.chat_rendering``).
+A training component renders the steps into the tokens that it trains (``reef.core.trajectory.rendering``).
 """
 
 from __future__ import annotations
@@ -13,7 +13,10 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from reef.core.atif_payloads import (
+from reef.core.job_data import TrajectorySample
+from reef.core.records_types import AgentRecord
+from reef.core.trajectory.index import atif_form, value_bytes
+from reef.core.trajectory.payloads import (
     OPENAI_CHAT,
     OPENAI_RESPONSES,
     atif_agent,
@@ -23,9 +26,6 @@ from reef.core.atif_payloads import (
     payload_provider,
     response_metrics,
 )
-from reef.core.job_data import TrajectorySample
-from reef.core.records_types import AgentRecord
-from reef.core.trajectory_index import atif_form, value_bytes
 
 
 def source_record_id(item: TrajectorySample) -> str:

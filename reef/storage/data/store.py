@@ -30,7 +30,7 @@ from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTo
 from reef.core.job_data import JobData, Sample, TaskFiles
 from reef.core.plugins import Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType, stored_record_artifact_id
-from reef.core.trajectory_index import TrajectoryIndex
+from reef.core.trajectory.index import TrajectoryIndex
 from reef.core.values import canonical_json, require_integer
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition
 from reef.storage.data.job_data import (
@@ -560,7 +560,7 @@ class RecordLink:
 
     Purpose: ``DataStore.record_links`` returns it. A reader of record items forms each trajectory from the links:
     an end is a call that no stored call names as ``parent``, and its calls are
-    ``reef.core.trajectory_index.trajectory_calls`` of the path of ``(item ID, entry_count)`` from the root to it.
+    ``reef.core.trajectory.index.trajectory_calls`` of the path of ``(item ID, entry_count)`` from the root to it.
     """
 
     parent: str | None
@@ -707,7 +707,7 @@ class DataStore(Plugin, JobDataReader, ABC):
       ``rollout_call_totals`` gives None, or in a store that adds up its calls at each read.
     * ``record_links(owner, item_ids)`` maps each ID of ``item_ids`` that names a stored record item of ``owner``
       with a message list to its ``RecordLink``. The store links such an item into a trajectory when it creates
-      it, by the rule of ``reef.core.trajectory_index`` among the earlier record items of the same link scope
+      it, by the rule of ``reef.core.trajectory.index`` among the earlier record items of the same link scope
       (``record_link_scope``), and the link never changes; a deleted ancestor is skipped. Other IDs are left out.
     * ``groups(owner, kind, key, before, limit)`` groups the items of ``owner`` and ``kind`` by the string under
       ``key`` in their metadata (``ItemGroup``). It returns the groups whose ``first_sequence`` is below ``before``,

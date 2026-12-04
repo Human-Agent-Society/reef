@@ -21,7 +21,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.job_data import TaskSample
 from reef.core.reports import ReportValidationError
 from reef.core.tasks import write_harbor_task
-from reef.core.trajectories import recorded_payload, recorded_payloads, source_record_id
+from reef.core.trajectory.atif import recorded_payload, recorded_payloads, source_record_id
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.samples.context import PipelineContext
 from reef.samples.traces import InferenceSamples, TraceSamples

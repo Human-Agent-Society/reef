@@ -14,12 +14,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from reef.core.chat_rendering import trained_turns
 from reef.core.config import config_option
 from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginSettings
 from reef.core.reports import TeacherContextReport
-from reef.core.trajectories import make_trajectory
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.rendering import trained_turns
 from reef.samples import ReportContext, ReportSamples
 
 #: ``demonstration`` trains the report's ``teacher_context``. ``response`` trains the recorded response.

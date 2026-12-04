@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from reef.core.chat_rendering import ChatTemplate, TokenizerChatTemplate
+from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate
 from reef.integration.tinker.service import close_service, served_context_windows, tinker_sdk
 from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.config import TinkerServiceSettings
@@ -84,7 +84,7 @@ class TinkerClient(ABC):
     @abstractmethod
     def chat_template(self, template_kwargs: Mapping[str, Any]) -> ChatTemplate:
         """The chat template of the configured base model with ``template_kwargs``, which renders a trajectory
-        that carries no tokens (``reef.core.chat_rendering``)."""
+        that carries no tokens (``reef.core.trajectory.rendering``)."""
 
     def context_window(self) -> int | None:
         """The configured base model's context window in tokens, or None when the client does not know it. Tinker

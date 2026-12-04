@@ -48,11 +48,11 @@ from recipes.openclawrl.turns import (
     turn_job,
     turn_request_messages,
 )
-from reef.core.chat_rendering import TeacherRequest, trajectory_tools
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.trajectories import make_trajectory
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.rendering import TeacherRequest, trajectory_tools
 from reef.execution.jobs import BackgroundJobWorker
 from reef.samples import JudgedSamples, JudgedStage, RecordJudging
 from reef.samples.context import PipelineContext
@@ -271,7 +271,7 @@ class OpenClawRLSamples(JudgedSamples):
     """Step 3 of the method, and the samples class whose stage runs all three: one judged turn becomes one sample.
 
     The sample is the turn's call as an ATIF trajectory, whose reply trains, with its teacher candidates in
-    ``extra.reef.teacher_candidates`` (``reef.core.chat_rendering.teacher_candidates``). Every trained sample carries
+    ``extra.reef.teacher_candidates`` (``reef.core.trajectory.rendering.teacher_candidates``). Every trained sample carries
     at least one teacher candidate; a declined or candidate-less judgment retires the turn. The training component
     renders the sample and its candidates, and the actor computes the student's top-K.
 

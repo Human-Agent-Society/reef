@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 from tests.support.conversations import conversation
 
-from reef.core.trajectories import trajectory_reward
+from reef.core.trajectory.atif import trajectory_reward
 from reef.train.types import trajectory_groups
 
 reef_types = pytest.importorskip("reef.train.types", reason="requires a reef checkout")

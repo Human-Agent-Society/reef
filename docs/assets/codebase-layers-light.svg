@@ -73,6 +73,7 @@
 <text x="50" y="824" font-size="14" font-weight="600" fill="#1f2328">core</text>
 <text x="50" y="846" font-size="13" fill="#59636e">reports/</text>
 <text x="50" y="864" font-size="13" fill="#59636e">tasks/</text>
+<text x="50" y="882" font-size="13" fill="#59636e">trajectory/</text>
 <rect x="205" y="802" width="157" height="110" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
 <text x="219" y="824" font-size="14" font-weight="600" fill="#1f2328">storage</text>
 <text x="219" y="846" font-size="13" fill="#59636e">scenario/</text>

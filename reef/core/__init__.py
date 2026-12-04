@@ -21,6 +21,8 @@ imports ``reef.integration.tinker`` and never ``reef.inference``.
 Anything with one consumer stays in that consumer — the ``x-reef-*`` header
 parsing and the HTTP report envelope live in ``reef/api/wire.py`` — while the
 typed report *body* is ``reports/`` here because four packages parse it.
+``trajectory/`` builds, links and renders the ATIF trajectories that the samples
+classes, the stores and the training components all read.
 
 The boundary is directional: core imports nothing above it. In particular
 ``reef.core`` never imports ``reef.artifact`` — ``snapshot`` lives here

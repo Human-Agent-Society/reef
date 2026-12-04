@@ -33,7 +33,7 @@ from reef.artifact import Artifact, DirectoryFiles
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.core.job_data import TaskSample, TrajectorySample
 from reef.core.snapshot import RootSource
-from reef.core.trajectories import trajectory_reward
+from reef.core.trajectory.atif import trajectory_reward
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
 from reef.execution.executor import ExecutorFuture, base
 from reef.storage.durable_files import write_json

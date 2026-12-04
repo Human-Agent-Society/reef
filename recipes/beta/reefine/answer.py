@@ -32,7 +32,7 @@ from reef.core.job_data import TrajectorySample
 from reef.core.prompts import untrusted_text
 from reef.core.requirements import parse_requires
 from reef.core.training_request import TrainingRequest
-from reef.core.trajectories import recorded_payload
+from reef.core.trajectory.atif import recorded_payload
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.parts import Format, TreeLayout
 from reef.harness.runs.model_binding import ModelBindings

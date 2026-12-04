@@ -37,7 +37,7 @@ from reef.core.job_data import TrajectorySample
 from reef.core.requirements import parse_requires
 from reef.core.tasks import task_instruction
 from reef.core.training_request import TrainingRequest
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
 from reef.evaluation.harness import History, RunRecord
 from reef.evaluation.harness.tasks import client_of, prompt_of
 from reef.harness.adapters.descriptor import AdapterDescriptor

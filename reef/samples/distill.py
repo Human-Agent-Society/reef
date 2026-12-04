@@ -3,7 +3,7 @@
 The distilling recipes make a teacher score the student's own reply. What the teacher reads beyond the student's
 request is the recipe's policy (:meth:`DistillSamples.teacher_request`: a demonstration, environment feedback,
 nothing). A sample is the student's call as an ATIF trajectory with the teacher's request in its metadata
-(``reef.core.chat_rendering.TeacherRequest``); the training component renders both with the model's chat template:
+(``reef.core.trajectory.rendering.TeacherRequest``); the training component renders both with the model's chat template:
 the teacher sequence is the teacher's request followed by the student's reply tokens verbatim. A recipe whose
 teacher context comes from other samples of the same job data, as SDPO's does, writes the request in
 ``make_job_data``.
@@ -14,11 +14,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
-from reef.core.chat_rendering import TeacherRequest, flatten_content, normalize_messages_for_template, trajectory_tools
 from reef.core.config import config_option
 from reef.core.job_data import TrajectorySample
 from reef.core.reports import TeacherContextReport
-from reef.core.trajectories import atif_messages, make_trajectory
+from reef.core.trajectory.atif import atif_messages, make_trajectory
+from reef.core.trajectory.rendering import (
+    TeacherRequest,
+    flatten_content,
+    normalize_messages_for_template,
+    trajectory_tools,
+)
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.reports import ReportContext, ReportSamples
 

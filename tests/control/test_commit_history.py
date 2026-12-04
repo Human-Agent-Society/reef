@@ -34,7 +34,7 @@ from reef.control.scenario import Scenario
 from reef.control.workers import training as training_workers
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import ReefError
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
 from reef.storage.scenario.commit_history import CommitHistoryError, CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord, active_snapshot
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id

@@ -13,10 +13,10 @@ import pytest
 from tests.support.chat_templates import CharTemplate
 
 from reef.core import AgentRecord, RequestType
-from reef.core.chat_rendering import TeacherRequest, rendered_job_data
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import TeacherContextReport
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
+from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.samples.distill import DistillSamples, DistillSamplesSettings
 from reef.samples.samples import recorded_response
 from reef.train import PipelineContext

@@ -5,15 +5,15 @@ references. The sample is the student's call as it ran. OPD's teacher is another
 demonstration: its request is the student's own request. So the sample's teacher request names no messages.
 
 The stage renders no tokens. The training service renders the student's sequence with the model's chat template
-(``reef.core.chat_rendering``), and the teacher sequence is that same token sequence: the request, then the
+(``reef.core.trajectory.rendering``), and the teacher sequence is that same token sequence: the request, then the
 student's reply.
 """
 
 from __future__ import annotations
 
-from reef.core.chat_rendering import TeacherRequest
 from reef.core.job_data import TrajectorySample
 from reef.core.reports import TeacherContextReport
+from reef.core.trajectory.rendering import TeacherRequest
 from reef.samples import ReportContext
 from reef.samples.distill import DistillSamples, student_sample
 

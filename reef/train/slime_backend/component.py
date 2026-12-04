@@ -52,8 +52,8 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from reef.core.chat_rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, rendered_job_data
 from reef.core.job_data import TaskSample
+from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, rendered_job_data
 from reef.core.weight_layout import ArtifactFormat
 from reef.execution.executor import resolve
 from reef.storage.data.job_data import JobDataKind

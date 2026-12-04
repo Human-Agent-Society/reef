@@ -21,7 +21,7 @@ from dataclasses import replace
 from typing import Any, Self
 
 from reef.core.records_types import AgentRecord
-from reef.core.trajectories import trajectory_reward
+from reef.core.trajectory.atif import trajectory_reward
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.context import PipelineContext

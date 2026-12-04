@@ -20,7 +20,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from reef.core.job_data import JobData, trajectory_groups
-from reef.core.trajectories import trajectory_reward
+from reef.core.trajectory.atif import trajectory_reward
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 from reef.train.tinker_backend.schedule import next_steps
 from reef.train.tinker_backend.signals import TrainingSignal

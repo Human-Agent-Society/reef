@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from reef.core.trajectories import trajectory_reward
+from reef.core.trajectory.atif import trajectory_reward
 from reef.train.types import JobData, trajectory_groups
 
 

@@ -64,8 +64,8 @@ from reef.core.evaluation import (
 )
 from reef.core.messages import MessageError
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.trajectories import TrajectoryBuilder
-from reef.core.trajectory_index import RequestValues, TrajectoryIndex
+from reef.core.trajectory.atif import TrajectoryBuilder
+from reef.core.trajectory.index import RequestValues, TrajectoryIndex
 from reef.core.values import deep_merge
 from reef.evaluation.activation import EvaluatedActivation
 from reef.evaluation.service.worker import (

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.job_data import JobData, Sample, TrajectorySample
-from reef.core.trajectories import atif_messages
+from reef.core.trajectory.atif import atif_messages
 
 
 def flatten_content(content: Any) -> str:

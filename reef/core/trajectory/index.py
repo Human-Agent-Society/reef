@@ -24,7 +24,8 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from reef.core.atif_payloads import (
+from reef.core.records_types import AgentRecord, RequestType
+from reef.core.trajectory.payloads import (
     ELEMENTS,
     OPENAI_CHAT,
     OPENAI_RESPONSES,
@@ -35,7 +36,6 @@ from reef.core.atif_payloads import (
     reply_messages,
     step,
 )
-from reef.core.records_types import AgentRecord, RequestType
 
 
 def sha256_text(text: str) -> str:

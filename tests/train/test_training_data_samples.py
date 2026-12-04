@@ -14,7 +14,7 @@ from tests.support.trajectories import policy_trajectory, recorded_trajectory
 from reef.api.streaming import stream_record
 from reef.core import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
-from reef.core.trajectories import (
+from reef.core.trajectory.atif import (
     make_trajectory,
     recorded_payload,
     recorded_payloads,

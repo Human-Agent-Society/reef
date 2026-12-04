@@ -51,7 +51,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
 from reef.harness.tree import TreePatch
 from reef.recipe import Recipe
 from reef.recipe.base import WeightTrainingRecipe

@@ -10,7 +10,7 @@ rollout that lags at most ``max_artifact_lag`` artifacts behind the served one s
 marked stale and never trains.
 
 The stage renders no tokens. The training service renders the sample with the model's chat template
-(``reef.core.chat_rendering``): the tokens of the model's replies train, and they are the action tokens of
+(``reef.core.trajectory.rendering``): the tokens of the model's replies train, and they are the action tokens of
 SAO's advantages (``slime/worker.py``).
 """
 
