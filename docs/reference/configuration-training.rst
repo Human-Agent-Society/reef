@@ -16,6 +16,9 @@ Malformed options fail startup. Worker-specific errors fail the first job.
 - With ``colocate``, ``offload``, ``offload-train`` or ``advantage-estimator: ppo``, the workers keep no CPU copy of their buffers while they sleep, so Reef refuses expandable segments (``expandable_segments:True`` in ``PYTORCH_CUDA_ALLOC_CONF`` or ``PYTORCH_ALLOC_CONF``, or ``SLIME_ENABLE_EXPANDABLE_SEGMENTS=1``): their optimizer step can then write zeros into the weights. A critic enabled with ``use-critic`` is not refused.
 - For multi-node training, use a checkpoint directory readable by the training host. See `checkpoint cadence <../user-guide/operate.rst#set-the-checkpoint-cadence>`__.
 
+For sample jobs, Slime checks every unstarted optimizer step against the workers' data-parallel and virtual pipeline layout before training.
+When a partial step cannot fill the required microbatches, the error reports its row count and the required minimum or alignment.
+
 Train without an inference engine
 ---------------------------------
 
@@ -57,11 +60,16 @@ Use these training and recipe options:
 - Set ``rollout-num-gpus`` for separate GPUs or ``colocate`` to share training GPUs. LoRA actors cannot use rollout engines.
 - Use the built-in algorithm ``slime_dataset`` for the deployment's jobs. It accepts task and dataset jobs.
 - Each job runs ``ceil(tasks / rollout-batch-size)`` rollout iterations. The last batch repeats tasks to fill it. ``save_interval`` counts iterations.
-- Engines accept system, user and assistant text only. Slime controls temperature, top-p, top-k and maximum response length.
+- Engines accept system, user and assistant text only. Slime supplies temperature, top-p, top-k, stop conditions and the trial seed.
+  Trial settings override matching agent options. The smallest agent, trial or job response-token limit applies.
+  A reply that ends at a ``rollout-stop`` string keeps that string, unlike an OpenAI reply. The text then matches
+  the tokens that train.
+  Set template defaults with ``apply-chat-template-kwargs``. An agent can override individual keys.
 - If an iteration has no trainable group, the job fails with its first rollout error. Score centering records the top ``score-centering-top-k`` log probabilities per sampled token.
 - Install Harbor and the selected environment on the Ray actor's host. Set ``agent_host`` for sandboxed agents.
   The actor inherits E2B credentials, API and sandbox URLs, domain, and Modal credentials from the training service.
 
+Set ``global-batch-size`` to a divisor of ``rollout-batch-size * n-samples-per-prompt`` so every trial fits in an optimizer step.
 Set optimizer and learning-rate options in Slime. Use at least two samples per prompt with GRPO.
 Leave task generation and scoring to Reef. Custom data sources and generation functions conflict with Harbor task jobs.
 

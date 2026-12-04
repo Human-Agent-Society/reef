@@ -119,6 +119,9 @@ AGENT_CALLS_METADATA = "agent_calls"
 MAX_PENDING_CALLS = 1000
 #: The metadata of a final rollout item that a retry or a resume runs again once ``max_concurrent_rollouts`` lets it.
 RETRY_WAIT_METADATA = "waits_for_retry"
+#: The metadata of the first rollout item and of each rollout item that a retry of a failure stop ran again: the
+#: number of rollouts that the stop left unstarted, which wait for a resume.
+RETRY_STOP_METADATA = "retry_stopped"
 #: The address at which a task's container reaches this host, by default.
 DEFAULT_AGENT_HOST = "host.docker.internal"
 #: The longest wait for inference to serve a candidate, in seconds: a first start can quantize its weights.
@@ -625,6 +628,9 @@ EVALUATIONS_CONTRACT = QueueContract(
     metadata={
         RETRY_WAIT_METADATA: "true on a final rollout item that a retry or a resume runs again once "
         "max_concurrent_rollouts lets it, else false or missing; control writes it and reads it.",
+        RETRY_STOP_METADATA: "on the first rollout item and each rollout item that a retry of a failure stop ran "
+        "again, the number of rollouts that the stop left unstarted, which wait for a resume; false or missing "
+        "otherwise. Control writes it, reads it, and sets it to false on a resume.",
         AGENT_CALLS_METADATA: "an object of each attempt, as a decimal string, to the number of agent calls that "
         "it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls "
         "check them against it (agent_calls_kept).",
@@ -1375,6 +1381,7 @@ class EvaluationRolloutWorker(QueueWorker):
                 SERVING_QUEUE, item_id, rollout.scenario, SERVE_ARTIFACT_KIND, candidate, serial_key=serial_key
             )
         )
+        item = None
         deadline = time.monotonic() + SERVE_WAIT_S
         try:
             while time.monotonic() < deadline:
@@ -1392,10 +1399,15 @@ class EvaluationRolloutWorker(QueueWorker):
                     return result.served
                 time.sleep(SERVE_POLL_S)
             raise ReefError(f"inference did not serve artifact {rollout.artifact_id} in {SERVE_WAIT_S:.0f} s")
-        except (WorkerStoppedError, WorkLeaseLostError, ReefError):
-            # A final item stays as it is.
-            self.queue.cancel(SERVING_QUEUE, item_id, "the evaluation rollout stopped waiting for the candidate")
-            raise
+        finally:
+            if item is None or not item.final:
+                try:
+                    self.queue.cancel(
+                        SERVING_QUEUE, item_id, "the evaluation rollout stopped waiting for the candidate"
+                    )
+                except self.queue.unavailable_errors:
+                    # The outage that ended the wait can also prevent cancellation. Keep the wait's error.
+                    logger.exception("could not cancel abandoned candidate serving item %s", item_id)
 
     def score(
         self, rollout: EvaluationRollout, lease_lost: threading.Event, attempt: int
@@ -1704,6 +1716,7 @@ __all__ = [
     "MAX_VERIFIER_CALLS",
     "PREPARED_DIGEST_RESULT",
     "PREPARED_IMAGES_RESULT",
+    "RETRY_STOP_METADATA",
     "RETRY_WAIT_METADATA",
     "TASK_TEMPLATE_KIND",
     "TASK_TEMPLATE_KIND_CONTRACT",

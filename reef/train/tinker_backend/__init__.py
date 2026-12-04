@@ -7,8 +7,8 @@ the algorithm classes and resolves a job's algorithm by name. ``signals`` is wha
 is the step schedule that ``preparation`` cuts the job's data into optimizer steps with. ``checkpoints`` is the
 manifest of the checkpoint that a job starts from and saves, and ``rollouts`` runs a task job's rollouts. ``client``
 is the training SDK boundary. ``facts`` is what each backend states from its settings without a client
-(``reef.train.component.TrainingBackendFacts``). ``full`` and ``spindle_export`` are Spindle's full-parameter
-training.
+(``reef.train.component.TrainingBackendFacts``). Spindle's full-parameter training
+(``reef.train.spindle_backend``) runs the same job loop and shares these modules.
 
 The SDK pieces that training and serving share, the checkpoint manifest, the SDK session and sampling, are
 ``reef.integration.tinker``. Sampling on Tinker itself is ``reef.inference.tinker``; serving on engines is

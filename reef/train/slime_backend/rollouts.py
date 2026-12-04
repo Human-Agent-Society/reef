@@ -42,17 +42,10 @@ from reef.harness.harbor.rollouts import TaskLab, TaskRollout, TaskRolloutRunner
 from reef.observability.wandb import release_console_writes
 from reef.storage.durable_files import read_json
 from reef.train.slime_backend.dataset import DATASET_FILE, save_root
-from reef.train.slime_backend.engine_chat import EngineChat
+from reef.train.slime_backend.engine_chat import EngineChat, TrialEngineChat
 from reef.train.slime_backend.objectives.native import DATASET_SOURCE_PATH, SLIME_DEFAULT_SOURCE_PATH
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
-from reef.train.task_rollouts import (
-    ROLLOUT_SCENARIO,
-    ChatEndpoint,
-    HarborSettings,
-    RolloutChat,
-    rollout_assembly,
-    rollout_sample,
-)
+from reef.train.task_rollouts import ROLLOUT_SCENARIO, ChatEndpoint, HarborSettings, rollout_assembly, rollout_sample
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +106,11 @@ def check_task_job_options(args: SlimeArguments) -> None:
     ):
         if refused:
             raise ValueError(f"a task job cannot run with {message}")
+    trials = args.rollout_batch_size * args.n_samples_per_prompt
+    if trials % args.global_batch_size:
+        raise ValueError(
+            f"--global-batch-size ({args.global_batch_size}) must divide the number of trials per rollout ({trials})"
+        )
     if has_group_baseline(args) and args.n_samples_per_prompt < 2:
         raise ValueError(
             f"a task job with --advantage-estimator {args.advantage_estimator} needs --n-samples-per-prompt of at "
@@ -507,25 +505,32 @@ class HarborRolloutSession:
     Harbor lab. ``run`` gives the Slime fields of one rollout and appends its result; a failed rollout gives
     ``removed_fields``, and cancelling ``run`` cancels the rollout and waits for its cleanup. At most
     ``harbor.concurrency`` rollouts and environment builds run at a time. ``close`` closes the chat endpoint and lets
-    the threads end when their work ends. The rollouts start the prepared images that the deployment names for the
-    tasks, when it names them (``task_images_from_environ``).
+    the threads end when their work ends.
+
+    ``builds`` maps each remote task path to the current build attempt on Slime's event loop. Each entry holds
+    the nonnegative index of the prompt group that started the attempt and its future. The future returns an empty
+    string on success or a nonempty error string on failure. ``built`` starts an attempt for a new path and shares
+    every pending attempt. It keeps successful attempts for the session. After a failed or cancelled attempt, only a
+    group with a larger index can replace it. Cancelling a waiter leaves the shared attempt running.
+
+    When the deployment supplies prepared task images, rollouts use them without building an environment.
     """
 
     def __init__(
-        self, source: TaskJobSource, *, chat: RolloutChat, model: str, top_k: int, lab: TaskLab | None = None
+        self, source: TaskJobSource, *, chat: EngineChat, model: str, top_k: int, lab: TaskLab | None = None
     ) -> None:
         settings = source.harbor
         use_loop_free_build_locks()  # each rollout runs on a loop of its own
         use_thread_logging_workers()  # and the loops of the session's threads run at the same time
         release_console_writes()  # and logs from a thread of its own
         self.source = source
+        self.chat = chat
         self.top_k = top_k
         self.assembly = rollout_assembly(settings)
         self.results_path = Path(source.job_directory) / TASK_ROLLOUTS_FILE
         self.results_lock = threading.Lock()
         self.threads = ThreadPoolExecutor(max_workers=settings.concurrency, thread_name_prefix="task-rollout")
-        # One build of each task's remote environment; its rollouts wait for it. Keyed and read on Slime's loop.
-        self.builds: dict[Path, asyncio.Future[str]] = {}
+        self.builds: dict[Path, tuple[int, asyncio.Future[str]]] = {}
         self.endpoint = ChatEndpoint(chat)
         self.endpoint.__enter__()
         self.runner = TaskRolloutRunner(
@@ -548,9 +553,11 @@ class HarborRolloutSession:
         self.endpoint.__exit__()
         self.threads.shutdown(wait=False)
 
-    async def run(self, task: str, task_path: Path, group_index: int) -> SampleFields:
+    async def run(
+        self, task: str, task_path: Path, group_index: int, sampling_params: Mapping[str, Any] | None = None
+    ) -> SampleFields:
         """One rollout of ``task``, called on Slime's event loop."""
-        build_error = await self.built(task_path)
+        build_error = await self.built(task_path, group_index)
         if build_error:
             return self.finish(
                 task,
@@ -558,20 +565,25 @@ class HarborRolloutSession:
                 removed_fields(f"the environment of {task} did not start: {build_error}", self.top_k),
                 None,
             )
-        return await self.on_own_loop(self.rollout(task, task_path, group_index))
+        return await self.on_own_loop(self.rollout(task, task_path, group_index, sampling_params))
 
-    async def built(self, task_path: Path) -> str:
-        """Wait for the one build of the task's remote environment: "", or the error that stopped it.
+    async def built(self, task_path: Path, group_index: int) -> str:
+        """Wait for the shared build of the task's remote environment: "", or the error that stopped it.
 
         Two concurrent rollouts of one task must not build its environment together, which E2B refuses. A task with
-        prepared images has nothing to build (``TaskRolloutRunner.builds_environment_first``).
+        prepared images has nothing to build (``TaskRolloutRunner.builds_environment_first``). A group with a larger
+        index than the group that started a failed or cancelled build starts a new build.
         """
         if not self.runner.builds_environment_first(task_path):
             return ""
-        if task_path not in self.builds:
-            self.builds[task_path] = asyncio.ensure_future(self.on_own_loop(self.build(task_path)))
-        # The shield: an aborted rollout must not cancel the build that other rollouts wait for.
-        return await asyncio.shield(self.builds[task_path])
+        attempt = self.builds.get(task_path)
+        if attempt is None or (
+            group_index > attempt[0] and attempt[1].done() and (attempt[1].cancelled() or attempt[1].result())
+        ):
+            attempt = group_index, asyncio.ensure_future(self.on_own_loop(self.build(task_path)))
+            self.builds[task_path] = attempt
+        # An aborted rollout must not cancel a build that other rollouts wait for.
+        return await asyncio.shield(attempt[1])
 
     async def build(self, task_path: Path) -> str:
         try:
@@ -580,10 +592,16 @@ class HarborRolloutSession:
         except Exception as exc:
             return str(exc) or type(exc).__name__
 
-    async def rollout(self, task: str, task_path: Path, group_index: int) -> SampleFields:
+    async def rollout(
+        self, task: str, task_path: Path, group_index: int, sampling_params: Mapping[str, Any] | None
+    ) -> SampleFields:
         """Run and assemble one rollout on this thread's own loop."""
         try:
-            rollout = await self.runner.run_async(task_path)
+            if sampling_params is None:
+                rollout = await self.runner.run_async(task_path)
+            else:
+                with ChatEndpoint(TrialEngineChat(self.chat, sampling_params)) as endpoint:
+                    rollout = await self.runner.run_async(task_path, inference_url=endpoint.url)
         # Harbor and the agent raise their own types, and one rollout must not stop the Slime rollout's other samples.
         except Exception as exc:
             logger.warning("a rollout of task %s failed", task, exc_info=True)
@@ -667,6 +685,7 @@ def task_session(args: SlimeArguments, token: str) -> HarborRolloutSession | Non
         },
         max_response_tokens=args.rollout_max_response_len,
         topk_logprobs=top_k,
+        template_kwargs=args.apply_chat_template_kwargs,
     )
     SESSIONS[token] = HarborRolloutSession(source, chat=chat, model=args.hf_checkpoint, top_k=top_k)
     return SESSIONS[token]
@@ -675,14 +694,16 @@ def task_session(args: SlimeArguments, token: str) -> HarborRolloutSession | Non
 async def generate_task_rollout(args: SlimeArguments, sample: Any, sampling_params: dict[str, Any]) -> Any:
     """Slime's generate function of a task job's prompt: run one Harbor rollout of its task, and fill ``sample``.
 
-    ``sampling_params`` are not read: ``EngineChat`` sends Slime's rollout distribution with each model call. The
-    result is one ``Sample``, one rollout. Its reward is set, so Slime calls no reward model.
+    Use sampling_params for this trial's model calls. Set the sample's
+    reward so Slime calls no reward model.
     """
     session = task_session(args, sample.metadata["token"])
     if session is None:
         fields = removed_fields("a newer driver of the job replaced this rollout's driver", head_count(args))
     else:
-        fields = await session.run(sample.metadata["task"], Path(sample.metadata["path"]), sample.group_index)
+        fields = await session.run(
+            sample.metadata["task"], Path(sample.metadata["path"]), sample.group_index, sampling_params
+        )
     apply_fields(sample, fields)
     return sample
 

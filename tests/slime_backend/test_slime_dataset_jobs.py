@@ -218,6 +218,32 @@ def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -
 
 
 @pytest.mark.unit
+def test_task_source_fills_a_rollout_that_spans_multiple_task_epochs(tmp_path, make_dataset_source) -> None:
+    from reef.train.slime_backend.rollouts import TaskJobSource
+    from reef.train.task_rollouts import HarborSettings
+
+    source_record = TaskJobSource(
+        "job",
+        "token",
+        tuple((name, str(tmp_path / name)) for name in ("a", "b", "c")),
+        HarborSettings(),
+        str(tmp_path),
+        30.0,
+        1,
+    )
+    write_json(tmp_path / DATASET_FILE, source_record.to_record())
+    # The job skips its first rollout of 8 groups, so the cursor starts at the third task.
+    source = make_dataset_source(tmp_path, rollout_batch_size=8)
+
+    groups = source.get_samples(8)
+    assert [[sample.prompt for sample in group] for group in groups] == [
+        [task, task] for task in ("c", "a", "b", "c", "a", "b", "c", "a")
+    ]
+    assert [group[0].group_index for group in groups] == list(range(8))
+    assert [group[0].prompt for group in source.get_samples(2)] == ["b", "c"]
+
+
+@pytest.mark.unit
 def test_the_dataset_stage_makes_a_requests_job_with_its_parameters() -> None:
     from reef.train.sample2job.dataset import DatasetJobData
 

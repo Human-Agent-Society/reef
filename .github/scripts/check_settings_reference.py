@@ -49,7 +49,8 @@ from reef.train.harness_backend.agent.method import AgentMethodSettings
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.sample2job.base import JobsSettings
 from reef.train.sample2job.traces import TraceJobDataSettings
-from reef.train.tinker_backend.settings import SpindleFullSettings, TinkerServiceSettings, TinkerSettings
+from reef.train.spindle_backend.settings import SpindleFullSettings
+from reef.train.tinker_backend.settings import TinkerServiceSettings, TinkerSettings
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "docs" / "reference" / "configuration-settings.rst"

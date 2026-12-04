@@ -66,7 +66,7 @@ def chat(user: str = "hi", *later: str) -> dict[str, object]:
 
 def serving_both(value: Dispatcher, active: str, beside: str) -> None:
     """Serve ``beside`` with weight 0 beside the ``active`` artifact, and wait until its route is published."""
-    value.set_served("math", {active: 100, beside: 0})
+    value.serving.set_served("math", {active: 100, beside: 0})
     wait_for_serving(value)
 
 
@@ -241,7 +241,7 @@ def test_a_separate_inference_service_follows_a_ratio_change_without_a_restart(t
             mostly_older = {newest["artifact_id"]: 10, older["artifact_id"]: 90}
             assert expected(mostly_newest) != expected(mostly_older)
             for weights in (mostly_newest, mostly_older):
-                value.set_served("math", weights)
+                value.serving.set_served("math", weights)
                 wait_for_serving(value)
                 assert await answered_by() == expected(weights)
         finally:
@@ -304,9 +304,9 @@ def test_an_artifact_that_stops_serving_sends_its_requests_to_the_active_artifac
     async def run() -> None:
         value, _, _, newest, older = two_artifacts(tmp_path)
         weights = {newest["artifact_id"]: 90, older["artifact_id"]: 10}
-        value.set_served("math", weights)
+        value.serving.set_served("math", weights)
         # An activation moves the active artifact alone: the newest artifact stops serving, and the split stays.
-        value.activate("math", older["artifact_id"])
+        value.serving.activate("math", older["artifact_id"])
         wait_for_serving(value)
         table = value.coordination.served_models
         assert table.read_traffic_weights("math") == weights
@@ -482,10 +482,10 @@ def test_an_activation_keeps_the_split_and_a_deletion_removes_it(tmp_path) -> No
     value, _, _, newest, older = two_artifacts(tmp_path)
     try:
         weights = {newest["artifact_id"]: 10, older["artifact_id"]: 90}
-        value.set_served("math", weights)
+        value.serving.set_served("math", weights)
         wait_for_serving(value)
         # The newest artifact is served beside the active one, so it keeps its route and its weight.
-        value.activate("math", newest["artifact_id"])
+        value.serving.activate("math", newest["artifact_id"])
         wait_for_serving(value)
         table = value.coordination.served_models
         assert table.read_traffic_weights("math") == weights
