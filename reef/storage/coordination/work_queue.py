@@ -1,4 +1,5 @@
-"""Work queues: the one protocol through which control gives work to the samples, training and evaluation services.
+"""Work queues: the one protocol through which control gives work to its samples worker and the training and evaluation
+services.
 
 A producer adds a ``WorkItem``. A worker takes the oldest item it can take, holds a lease on it while it works,
 extends the lease, adds progress, and finishes or fails it. An item whose lease expires goes back to the queue,
@@ -25,7 +26,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Literal
+from typing import ClassVar, Literal
 
 from reef.core.errors import ReefError
 from reef.core.values import JsonValue, require_text
@@ -243,6 +244,9 @@ class WorkQueue(ABC):
     old final items (``delete_final``).
     """
 
+    #: Store access failures that can also prevent cleanup after a queue operation failed.
+    unavailable_errors: ClassVar[tuple[type[Exception], ...]] = (OSError,)
+
     def __init__(
         self,
         *,
@@ -394,12 +398,21 @@ class WorkQueue(ABC):
         does not exist; a final item does not change."""
 
     @abstractmethod
+    def cancel_items(self, queue: str, item_ids: Sequence[str], error: str) -> int:
+        """Cancel each item of ``item_ids`` in ``queue`` as ``cancel`` does, and return the number of items that
+        changed. The changes get their numbers in the order of ``item_ids``. An ID that names no item, a final item
+        and a repeated ID change nothing. The call is not atomic: an error can leave some of the items cancelled, and
+        a second call cancels the rest. A producer with many items calls it in place of one ``cancel`` for each
+        item, which takes one transaction for each item."""
+
+    @abstractmethod
     def retry(self, queue: str, item_id: str, *, now: float | None = None) -> WorkItem | None:
         """Make a final item ``queued`` again, for the producer that added it, so that a worker takes it once more.
 
-        The item keeps its payload, its progress, its metadata, its ``started_at`` and its attempt counts. It loses
-        its result and its ``ended_at``, keeps the error of a failed item as its last error, and is available at
-        ``now``. A worker can take it whatever its ``attempt_count`` is, so the item gets at least one more attempt;
+        The item keeps its payload, its progress, its ``started_at``, its attempt counts and its metadata except
+        ``metadata[DEFERRED_ATTEMPTS]``: the retry can wait for capacity as often as a new item
+        (``WorkItem.deferred_attempt_count`` is 0 again). It loses its result and its ``ended_at``, keeps the error
+        of a failed item as its last error, and is available at ``now``. A worker can take it whatever its ``attempt_count`` is, so the item gets at least one more attempt;
         a retryable failure of that attempt queues it again only while ``has_attempts_left``. Return the item, or
         None when it does not exist; an item that is not final does not change.
         """
@@ -412,7 +425,7 @@ class WorkQueue(ABC):
         when it does not exist.
 
         A reader of the item uses it to record a fact about the work that it learns after the item exists, such as
-        the experiment run that records a training job (``reef.train.job_queue``). If ``lease`` specifies a worker ID
+        the experiment run that records a training job (``reef.train.service.worker``). If ``lease`` specifies a worker ID
         and attempt count, raise ``WorkLeaseLostError`` unless that attempt holds the item. The state, payload,
         progress, result, error and times do not change. When ``metadata[name]`` already equals
         ``value``, nothing changes; otherwise the change gets the next change sequence. ``name`` is a non-empty

@@ -69,7 +69,10 @@ class CheckedHarnessRecipe(TextHarnessRecipe):
 def checked_harness() -> CheckedHarnessRecipe:
     seeded = harness_recipe()
     return CheckedHarnessRecipe(
-        evolution=seeded.evolution, evaluation=seeded.evaluation, start=seeded.start, training_mode="auto"
+        evolution=seeded.evolution,
+        evaluation_settings=seeded.evaluation_settings,
+        start=seeded.start,
+        training_mode="auto",
     )
 
 

@@ -4,9 +4,10 @@ A computed-feedback method makes its training signal from the traffic itself.
 A record only becomes judgeable when some later record completes it, and the
 judgment calls models, so it runs on a background worker. ``JudgedSamples``
 owns the record lifecycle around that: tracked (awaiting later traffic), in
-flight (judging), then a judged set that becomes one sample, or terminal. A
-recipe writes the correlation and the judge as a ``RecordJudging``, and the
-sample of one judged record as ``JudgedSamples.make_sample``.
+flight (judging), then a judged set that becomes one sample, or terminal. Its
+stage, ``JudgedStage``, keeps that lifecycle. A recipe writes the correlation
+and the judge as a ``RecordJudging``, and the sample of one judged record as
+``JudgedSamples.make_sample``.
 
 Everything here is reconstructible state: after a crash the trainer replays the
 unacknowledged tail and judging runs again, with a cost bounded by the
@@ -24,7 +25,8 @@ from dataclasses import dataclass
 from reef.core.job_data import TrajectorySample
 from reef.core.records_types import AgentRecord
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, SupportsReceipt
-from reef.samples.base import Record2Sample, SampleResult
+from reef.samples.base import SampleResult, Samples, SampleStage
+from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet
 
 
@@ -38,7 +40,7 @@ class RecordJudging(BackgroundJobRunner, ABC):
     """
 
     @abstractmethod
-    def observe(self, record: AgentRecord, now: float, stage: JudgedSamples) -> None:
+    def observe(self, record: AgentRecord, now: float, stage: JudgedStage) -> None:
         """Correlate one record, with the stage's verbs: ``dispatch``, ``track``, ``retire``, and ``tracked_record``.
 
         The stage has already retired expired records and absorbed finished
@@ -76,22 +78,21 @@ class JudgedSet(RecordSet):
         return (self.record,)
 
 
-class JudgedSamples(Record2Sample, ABC):
+class JudgedSamples(Samples, ABC):
     """Judge records on a background worker, and make one sample of each judged record (``make_sample``).
 
-    Every record is in exactly one state: tracked, in flight, formed into a
-    judged set, or terminal. Terminal records are released from memory and never train. Judged sets form in the
-    order that their judgments arrived.
-
+    Its stage (``JudgedStage``) keeps each record's state: tracked, in flight, formed into a judged set, or terminal.
     Without a worker, records track and expire, and nothing is ever judged.
+
+    Values: ``judging`` is the recipe's correlation and judge; ``worker`` runs the judgments, or is None.
     """
 
     def __init__(self, judging: RecordJudging, worker: BackgroundJobWorker | None) -> None:
-        super().__init__()
         self.judging = judging
         self.worker = worker
-        self.tracked: dict[str, AgentRecord] = {}
-        self.in_flight: dict[str, AgentRecord] = {}
+
+    def make_stage(self, context: PipelineContext) -> SampleStage:
+        return JudgedStage(self)
 
     @abstractmethod
     def make_sample(self, record: AgentRecord, judgment: SupportsReceipt) -> TrajectorySample | None:
@@ -103,8 +104,28 @@ class JudgedSamples(Record2Sample, ABC):
         sample = self.make_sample(record_set.record, record_set.judgment)
         return SampleResult.skipped() if sample is None else SampleResult.ready((sample,))
 
-    # ------------------------------------------------------------- formation
 
+class JudgedStage(SampleStage):
+    """The stage of a ``JudgedSamples``: it judges records on the class's worker, and forms each judged record.
+
+    Every record is in exactly one state: tracked, in flight, formed into a judged set, or terminal. Terminal records
+    are released from memory and never train. Judged sets form in the order that their judgments arrived.
+
+    Values: ``samples`` is the ``JudgedSamples`` of the pipeline; ``judging`` and ``worker`` are its. ``tracked``
+    holds the records that await later traffic, and ``in_flight`` the records whose judgment runs, by receipt.
+    Purpose: ``JudgedSamples.make_stage`` makes it; the recipe's ``RecordJudging.observe`` calls its verbs.
+    """
+
+    samples: JudgedSamples
+
+    def __init__(self, samples: JudgedSamples) -> None:
+        super().__init__(samples)
+        self.judging = samples.judging
+        self.worker = samples.worker
+        self.tracked: dict[str, AgentRecord] = {}
+        self.in_flight: dict[str, AgentRecord] = {}
+
+    # ------------------------------------------------------------- formation
     def push(self, record: AgentRecord) -> None:
         now = time.monotonic()
         # Expiry runs before the record is read, so an expired context can never capture it.

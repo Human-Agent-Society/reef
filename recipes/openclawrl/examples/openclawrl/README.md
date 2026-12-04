@@ -6,10 +6,10 @@ OpenClaw-RL trains an agent from its ordinary usage: each turn is scored by
 what the user did next, a follow-up that moves on counting as acceptance and
 a complaint as rejection, and the policy updates while it keeps serving. The
 method itself is the `openclawrl` recipe package (`recipes/openclawrl/`). Its
-processor rebuilds sessions from the traffic Reef already records, judges
+samples class rebuilds sessions from the traffic Reef already records, judges
 every completed turn through an independently deployed PRM, and turns accepted
 hindsight hints into a training signal. No report call is required. The
-processor prefers a stable, conversation-unique `x-reef-tag-session` value
+samples class prefers a stable, conversation-unique `x-reef-tag-session` value
 and otherwise falls back to matching transcripts; this example's header shim
 supplies the tag for the unmodified Hermes agent.
 
@@ -21,7 +21,7 @@ look AI-written (natural prose, no bold, no lists) but still show every step
 of a correct solution. It never states this preference, so the agent has to
 learn it from the reactions.
 
-The [`openclawrl` recipe page](../../../../docs/user-guide/recipes/openclawrl.rst)
+The [`openclawrl` recipe README](../../README.md)
 documents the recipe's configuration. This README records the stream's
 implementation details and the learning curve of a completed run.
 
@@ -121,7 +121,7 @@ reef-eval starts the task container and the judge service for the next session
   -> hermes runs one turn; its model calls go through the shim to Reef
   -> Reef records the provider exchange and the artifact that answered, without tokens
   -> the harness posts hermes's reply to the student service, and the student reacts
-  -> on the next model call, the processor uses the session tag to bind the preceding call to its following tool result or user reaction
+  -> on the next model call, the samples class uses the session tag to bind the preceding call to its following tool result or user reaction
   -> the PRM judges that next state and may propose a hindsight hint
   -> global_batch_size judged turns form one batch; the training component renders each turn and its hint candidates
   -> the actor computes the student's top-K at the step's start; the top-K select loss trains the policy
@@ -270,14 +270,14 @@ the first reply passes directly.
 The Reef YAML contains no `service` or `services` sections. HTTP settings use
 `reef.*`; Reef assembles inference and training. OpenClawRL's judging stage
 consumes an independently deployed PRM through
-`pipeline.record2sample.config.prm_url` and
-`pipeline.record2sample.config.prm_tokenizer_path`. The tokenizer must match
+`recipe.samples.prm-url` and
+`recipe.samples.prm-tokenizer-path`. The tokenizer must match
 the served PRM. CLI overrides use the same paths, for example:
 
 ```bash
 reef serve -c recipes/openclawrl/examples/openclawrl/serve.yaml \
-  --pipeline.record2sample.config.prm_url http://prm-host:23001 \
-  --pipeline.record2sample.config.prm_tokenizer_path /models/prm-tokenizer
+  --recipe.samples.prm-url http://prm-host:23001 \
+  --recipe.samples.prm-tokenizer-path /models/prm-tokenizer
 ```
 
 The example's Compose file owns PRM and student-model launch arguments, health
@@ -285,5 +285,5 @@ checks and GPU assignments. Configure native SGLang options in those containers'
 commands. The student-model endpoint belongs to the user-simulation harness;
 Reef does not receive it. To use an existing PRM in the Compose example, remove
 the `prm` container and Reef's Compose `depends_on: prm` entry, then update the
-two PRM fields under `pipeline.record2sample.config`. PRM request timeouts and
+two PRM fields under `recipe.samples`. PRM request timeouts and
 scoring errors remain the OpenClawRL recipe's responsibility.
