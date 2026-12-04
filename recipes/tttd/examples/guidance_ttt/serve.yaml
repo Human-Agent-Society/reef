@@ -25,17 +25,14 @@ inference:
   handler-factory: reef.inference.sglang.chat:SGLangInferenceHandler
 recipe:
   implementation: recipes.tttd.recipe:TTTDRecipe
-# TTTD's stages. The record-to-sample stage owns the step grid; the job stage reads it from there.
-# harness/config.py reads this grid, so the harness and the stack cannot disagree about the step.
-pipeline:
-  record2sample:
-    config:
-      groups_per_step: 2
-      rollouts_per_group: 4
-  sample2job:
-    config:
-      # One job is the whole grid, groups_per_step x rollouts_per_group samples: the same value as global-batch-size.
-      job_samples: 8
+  # The step grid. The job stage reads it from here, and so does harness/config.py, so the harness and the
+  # stack cannot disagree about the step.
+  samples:
+    groups-per-step: 2
+    rollouts-per-group: 4
+  jobs:
+    # One job is the whole grid, groups-per-step x rollouts-per-group samples: the same value as global-batch-size.
+    job-samples: 8
 training:
   backend: slime
   ready-timeout: 3600
@@ -61,8 +58,8 @@ training:
     save-hf: "${training.config.checkpoint_dir}/hf/{rollout_id}"
     megatron-to-hf-mode: "bridge"
     num-rollout: "${training.config.steps}"
-    rollout-batch-size: "${pipeline.record2sample.config.groups_per_step}"
-    n-samples-per-prompt: "${pipeline.record2sample.config.rollouts_per_group}"
+    rollout-batch-size: "${recipe.samples.groups-per-step}"
+    n-samples-per-prompt: "${recipe.samples.rollouts-per-group}"
     global-batch-size: "8"
     actor-num-nodes: "1"
     actor-num-gpus-per-node: "${training.config.num_gpus}"
@@ -103,11 +100,8 @@ training:
     adam-beta2: "0.95"
     adam-eps: "1e-8"
     clip-grad: "0"
-    loss-type: "custom_loss"
-    custom-loss-function-path: "recipes.tttd.slime.objective.tttd_loss"
     advantage-estimator: "grpo"
     kl-coef: "0.1"
-    custom-advantage-function-path: "recipes.tttd.slime.objective.tttd_advantages"
     entropy-coef: "0"
     rollout-temperature: "1"
     rollout-max-response-len: "${training.config.max_tokens}"
@@ -125,7 +119,7 @@ storage:
   artifact-cache-dir: ${GUIDANCE_STATE_DIR}/artifact-cache
   agent-record-dir: ${GUIDANCE_STATE_DIR}/agent-record
 
-# Service processes launch locally; Slime's training workers and the engines run on Ray.
+# The processes reef serve starts launch locally; Slime's training workers and the engines run on Ray.
 execution:
   training: ray
   rollout: ray

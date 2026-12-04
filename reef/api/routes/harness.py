@@ -5,11 +5,11 @@ import asyncio
 from aiohttp import web
 
 from reef.api.auth import page_query
+from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
-from reef.api.routes.payload import read_object
 from reef.api.wire import scenario_header
 from reef.control.operations.harness import harness_artifacts, harness_manifest
-from reef.control.operations.harness_imports import HarnessImports
+from reef.control.operations.harness_imports import HarnessImports, HarnessSyncRequest
 from reef.harness.adapters import available_adapters, get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
 
@@ -39,9 +39,10 @@ def register_harness_routes(
         return web.json_response(answer, headers={"x-reef-artifact-id": answer["artifact_id"]})
 
     async def import_files(request: web.Request) -> web.Response:
-        payload = await read_object(request)
-        answer = await asyncio.to_thread(imports.import_files, scenario_header(request.headers), payload)
-        return web.json_response(answer, headers={"x-reef-artifact-id": answer["artifact_id"]})
+        body = await read_object(request)
+        scenario_name = scenario_header(request.headers)
+        answer = await asyncio.to_thread(imports.import_files, scenario_name, HarnessSyncRequest.from_json(body))
+        return web.json_response(answer.to_json(), headers={"x-reef-artifact-id": answer.artifact_id})
 
     async def artifacts(request: web.Request) -> web.Response:
         catalog = await asyncio.to_thread(harness_artifacts, dispatcher, scenario_header(request.headers))

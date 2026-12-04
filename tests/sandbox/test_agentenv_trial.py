@@ -1,24 +1,21 @@
-"""Reef's E2B trial class starting its environments from prepared images on AgentENV
-(``reef.execution.sandbox.agentenv.images``): a ready template or a cold start, the cold start's request and failures,
-the image's start and readiness, and the deletion of a sandbox whose start failed. A local stand-in serves the
-AgentENV API, and stand-ins take the place of the E2B SDK's sandbox."""
+"""Reef's E2B trial class creating its sandboxes on AgentENV: from a template with AgentENV's create call, and from
+prepared images (``reef.execution.sandbox.agentenv.images``): a ready template or a cold start, the create's request,
+its wait for capacity and its failures, the image's start and readiness, and the deletion of a sandbox whose start
+failed. A local stand-in serves the AgentENV API, and stand-ins take the place of the E2B SDK's sandbox."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Sequence
-from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
 
 import aiohttp
-import httpx
 import pytest
-from tests.support.agentenv import ColdAnswer, FakeAgentEnvApi, serving
+from tests.support.agentenv import CAPACITY_REFUSAL, LEGACY_CAPACITY_REFUSAL, ColdAnswer, FakeAgentEnvApi, serving
 from tests.support.e2b_trials import TASK_IMAGE, harbor_e2b_environments, prepared_image
 
-from reef.execution.sandbox.agentenv.images import NETWORK_FIELDS, ColdSandboxError
+from reef.execution.sandbox.agentenv.images import NETWORK_FIELDS, ColdSandboxError, SandboxCreateError
 from reef.execution.sandbox.prepared_images import PreparedImage
 from reef.execution.sandbox.process import SandboxCapacityError, SandboxRequestError
 from reef.execution.sandbox.task_environment import environment_config
@@ -109,17 +106,49 @@ class ColdGuest:
         self.disconnected += 1
 
 
-def created_sandbox(environment: object, api: FakeAgentEnvApi, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Run ``environment._create_sandbox()``, the method that Harbor's ``start`` calls, against ``api``, which
-    ``E2B_API_URL`` names on a free local port."""
+def created_sandbox(
+    environments: object | list[object], api: FakeAgentEnvApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run ``_create_sandbox()``, the method that Harbor's ``start`` calls, of each of ``environments`` (one
+    environment, or a list), in order, against ``api``, which ``E2B_API_URL`` names on a free local port."""
 
     async def run() -> None:
         async with serving(api) as templates:
             monkeypatch.setenv("E2B_API_URL", templates.api_url)
             monkeypatch.setenv("E2B_API_KEY", templates.api_key)
-            await environment._create_sandbox()
+            for environment in environments if isinstance(environments, list) else [environments]:
+                await environment._create_sandbox()
 
     asyncio.run(run())
+
+
+def no_sdk_create(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stand-in for the E2B SDK's create call that fails the test: on AgentENV, the trial sends its own."""
+    e2b = pytest.importorskip("e2b")
+
+    async def create(**options: object) -> object:
+        raise AssertionError("the E2B SDK creates no sandbox on AgentENV")
+
+    monkeypatch.setattr(e2b.AsyncSandbox, "create", staticmethod(create))
+
+
+def stopped_clock(monkeypatch: pytest.MonkeyPatch, environment: object) -> list[float]:
+    """A clock of the trial module and of ``reef.execution.sandbox.agentenv.images`` that moves only when the trial
+    sleeps, from 1000 s, when ``environment`` started. Return the clock's time, as its only item."""
+    from reef.execution.sandbox.agentenv import images as agentenv_images
+    from reef.execution.sandbox.e2b import trial as reef_trial
+
+    clock = [1000.0]
+
+    async def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    monotonic = SimpleNamespace(monotonic=lambda: clock[0])
+    monkeypatch.setattr(reef_trial, "time", monotonic)
+    monkeypatch.setattr(agentenv_images, "time", monotonic)
+    monkeypatch.setattr(reef_trial, "asyncio", SimpleNamespace(sleep=sleep))
+    environment.started_at = clock[0]
+    return clock
 
 
 def cold_stand_ins(
@@ -149,24 +178,67 @@ def cold_stand_ins(
     return steps, guest
 
 
-def sdk_error(status: int, message: str) -> Exception:
-    """The E2B SDK's own error for an answer of the create call with ``status`` and ``message``."""
-    pytest.importorskip("e2b")
-    from e2b.api import handle_api_exception
-    from e2b.api.client.types import Response
-
-    body = json.dumps({"code": status, "message": message}).encode()
-    return handle_api_exception(Response(status_code=HTTPStatus(status), content=body, headers={}, parsed=None))
+@pytest.mark.unit
+def test_a_prepared_image_starts_from_its_ready_template_with_the_body_of_the_sdks_create_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment = prepared_environment(tmp_path, [prepared_image(start="/usr/local/bin/serve", ready="true")])
+    # The same trial elsewhere than on AgentENV: the E2B SDK itself sends its create call to the stand-in.
+    plain = harbor_e2b_environments(tmp_path / "plain")["reef"]
+    steps, guest = cold_stand_ins(monkeypatch, [])
+    api = FakeAgentEnvApi(statuses={"template-1": "ready"})
+    created_sandbox([environment, plain], api, monkeypatch)
+    # The create call of the trial's own template, from the verified template and not from the task's alias, has the
+    # body that the SDK sends. Its snapshot already ran the start command, so nothing runs again, and no cold start
+    # follows.
+    managed, sdk = api.template_bodies
+    # v1 accepts an explicit secure flag. v2 enforces secure access and omits it.
+    # Both wire formats default allowPublicTraffic to true when the option is omitted.
+    sdk.setdefault("secure", True)
+    for body in (managed, sdk):
+        body["network"].setdefault("allowPublicTraffic", True)
+    assert managed == {**sdk, "templateID": "template-1"} and sdk["templateID"] == plain._template_name
+    assert environment._sandbox is guest and steps == [("connect", "sandbox-1", environment._sandbox_timeout)]
+    # Only the trial's own call asks AgentENV to hold it for capacity.
+    assert api.waits[0] is not None and api.waits[0].startswith("wait=") and api.waits[1] is None
+    assert api.cold_bodies == []
 
 
 @pytest.mark.unit
-def test_a_prepared_image_starts_from_its_ready_template_as_a_template_starts(
+def test_a_launch_can_use_the_time_left_after_template_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment = prepared_environment(tmp_path, [prepared_image(template_id="template-1")])
+    cold_stand_ins(monkeypatch, [])
+    clock = stopped_clock(monkeypatch, environment)
+    clock[0] += 100  # 20 seconds remain of the 120-second start deadline.
+    api = FakeAgentEnvApi(statuses={"template-1": "ready"})
+    created_sandbox(environment, api, monkeypatch)
+    assert api.waits == ["wait=6"]  # 16 seconds for creation, including 10 for the reply.
+    assert len(api.template_bodies) == 1
+
+
+@pytest.mark.unit
+def test_on_agentenv_an_ordinary_template_start_waits_for_capacity_in_agentenvs_create_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     e2b = pytest.importorskip("e2b")
-    environment = prepared_environment(tmp_path, [prepared_image(start="/usr/local/bin/serve", ready="true")])
-    plain = harbor_e2b_environments(tmp_path / "plain")["reef"]
-    steps, _ = cold_stand_ins(monkeypatch, [])
+    elsewhere = harbor_e2b_environments(tmp_path / "elsewhere")["reef"]
+    monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", "aenv")
+    environment = harbor_e2b_environments(tmp_path / "agentenv")["reef"]
+    steps, guest = cold_stand_ins(monkeypatch, [])
+    no_sdk_create(monkeypatch)
+    stopped_clock(monkeypatch, environment)
+    api = FakeAgentEnvApi()
+    created_sandbox(environment, api, monkeypatch)
+    [body] = api.template_bodies
+    assert body["templateID"] == environment._template_name
+    # The call stays open for 80% of the start time limit of 120 s, and AgentENV holds it for capacity until 10 s
+    # before. The sandbox keeps its own lifetime.
+    assert api.waits == ["wait=86"] and body["timeout"] == environment._sandbox_timeout == 120 + 900 + 300 + 3600
+    assert environment._sandbox is guest and steps == [("connect", "sandbox-1", environment._sandbox_timeout)]
+
+    # Elsewhere than on AgentENV, the E2B SDK creates the sandbox as in Harbor's class, without the header.
     created: list[dict[str, object]] = []
 
     async def create(**options: object) -> object:
@@ -174,14 +246,9 @@ def test_a_prepared_image_starts_from_its_ready_template_as_a_template_starts(
         return "sandbox"
 
     monkeypatch.setattr(e2b.AsyncSandbox, "create", staticmethod(create))
-    api = FakeAgentEnvApi(statuses={"template-1": "ready"})
-    created_sandbox(environment, api, monkeypatch)
-    asyncio.run(plain._create_sandbox())
-    # The create call of the trial's own template, from the verified template and not from the task's alias. Its
-    # snapshot already ran the start command, so nothing runs again, and no cold start follows.
-    assert environment._sandbox == "sandbox" and created[0] == {**created[1], "template": "template-1"}
-    assert created[1]["template"] == plain._template_name
-    assert (steps, api.cold_bodies) == ([], [])
+    created_sandbox(elsewhere, api, monkeypatch)
+    assert elsewhere._sandbox == "sandbox" and len(created) == 1 and len(api.template_bodies) == 1
+    assert "headers" not in created[0] and "request_timeout" not in created[0]
 
 
 @pytest.mark.unit
@@ -200,9 +267,9 @@ def test_a_prepared_image_starts_from_its_ready_template_as_a_template_starts(
         ("template-1", "invalid-json", None),
         ("template-1", "missing-status", None),
         # AgentENV's answers that the worker has no snapshot of the template, which it gives before it allocates.
-        ("template-1", "ready", (400, "template template-1 not found")),
-        ("template-1", "ready", (400, "worker error: template template-1 not found")),
-        ("template-1", "ready", (500, "worker error: snapshot 'template-1' is not ready")),
+        ("template-1", "ready", (400, {"message": "template template-1 not found"})),
+        ("template-1", "ready", (400, {"message": "worker error: template template-1 not found"})),
+        ("template-1", "ready", (500, {"message": "worker error: snapshot 'template-1' is not ready"})),
     ],
     ids=[
         "no-template",
@@ -225,7 +292,7 @@ def test_a_prepared_image_starts_cold_when_its_template_cannot_start_it(
     monkeypatch: pytest.MonkeyPatch,
     template_id: str | None,
     status: str | int | None,
-    answer: tuple[int, str] | None,
+    answer: ColdAnswer | None,
 ) -> None:
     e2b = pytest.importorskip("e2b")
     from reef.execution.sandbox.agentenv import images as agentenv_images
@@ -236,15 +303,15 @@ def test_a_prepared_image_starts_cold_when_its_template_cannot_start_it(
     environment = prepared_environment(tmp_path, [image])
     # The ready command fails once, as a server that is still starting, and then passes.
     steps, guest = cold_stand_ins(monkeypatch, [1])
-
-    async def create(**options: object) -> object:
-        steps.append(("create", options["template"]))
-        assert answer is not None, "a template that is not ready is not started"
-        raise sdk_error(*answer)
-
-    monkeypatch.setattr(e2b.AsyncSandbox, "create", staticmethod(create))
-    api = FakeAgentEnvApi(statuses={} if status is None else {"template-1": status})
+    no_sdk_create(monkeypatch)
+    api = FakeAgentEnvApi(
+        statuses={} if status is None else {"template-1": status},
+        # A template that is not ready is never started: its create would fail the test.
+        template_answers=[answer or (418, {"message": "a template that is not ready is not started"})],
+    )
     created_sandbox(environment, api, monkeypatch)
+    # Only a ready template is started, once.
+    assert [body["templateID"] for body in api.template_bodies] == ([] if answer is None else ["template-1"])
 
     # The cold start has the values of the template's create call, and the task's resources of a template build.
     assert api.cold_bodies == [
@@ -264,10 +331,9 @@ def test_a_prepared_image_starts_cold_when_its_template_cannot_start_it(
     # Then the image's start runs as AgentENV's template runner ran it: the start command keeps running, and the
     # start ends when the ready command passes. Neither command gets a user, a directory or a variable of the trial:
     # they run as the image's own user, in its directory, with its variables.
-    warm = [("create", "template-1")] if answer is not None else []
     start = {"cmd": "/usr/local/bin/serve --port 8080", "background": True, "timeout": 0}
-    assert steps[: len(warm) + 2] == [*warm, ("connect", "sandbox-1", environment._sandbox_timeout), ("start", start)]
-    ready_runs = steps[len(warm) + 2 :]
+    assert steps[:2] == [("connect", "sandbox-1", environment._sandbox_timeout), ("start", start)]
+    ready_runs = steps[2:]
     assert [options["cmd"] for _, options in ready_runs] == ["test -f /ready"] * 2
     for _, options in ready_runs:
         # Each run ends within the task's start time limit of 120 s.
@@ -281,81 +347,114 @@ def test_a_prepared_image_starts_cold_when_its_template_cannot_start_it(
     [
         # No worker has room: the rollout waits for capacity, and the image does not start cold elsewhere.
         ("busy", SandboxCapacityError, 1),
-        # An answer that did not come can still start the template's sandbox, so no second sandbox starts.
-        ("timeout", SandboxCapacityError, 1),
-        ("gateway", SandboxCapacityError, 1),
+        ("legacy-busy", SandboxCapacityError, 1),
+        # A 503 without AgentENV's refusal, an answer that did not come, or a gateway's page can still start the
+        # template's sandbox, so no second sandbox starts, and the rollout does not wait for capacity.
+        ("proxy-busy", SandboxCreateError, 1),
+        ("timeout", SandboxCreateError, 1),
+        ("gateway", SandboxCreateError, 1),
         ("bad-request", SandboxRequestError, 1),
         # The answer of another template, or an answer that AgentENV does not give for a missing snapshot, is no
         # sign that this template's snapshot is missing.
         ("other-template", SandboxRequestError, 1),
-        ("not-found-404", None, 2),
-        ("other-500", None, 2),
-        # A credential error keeps Harbor's one more try.
-        ("unauthorized", None, 2),
+        ("not-found-404", SandboxCreateError, 1),
+        ("other-500", SandboxCreateError, 1),
+        ("unauthorized", SandboxCreateError, 1),
         ("status-unauthorized", aiohttp.ClientResponseError, 0),
         # A redirect of the read is not followed with the API key.
         ("status-redirect", aiohttp.ClientResponseError, 0),
     ],
 )
 def test_a_template_start_that_fails_otherwise_never_starts_the_image_cold(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, raised: type[Exception] | None, creates: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, raised: type[Exception], creates: int
 ) -> None:
-    e2b = pytest.importorskip("e2b")
     environment = prepared_environment(tmp_path, [prepared_image(start="/usr/local/bin/serve")])
     steps, _ = cold_stand_ins(monkeypatch, [])
-    errors = {
-        "busy": e2b.ServiceBusyException("503: Service temporarily unavailable, please retry. - no nodes available"),
-        "timeout": httpx.ReadTimeout("timed out"),
-        "gateway": json.JSONDecodeError("Expecting value", "<html>504 Gateway Time-out</html>", 0),
-        "bad-request": sdk_error(400, "the template needs 64 vCPUs"),
-        "other-template": sdk_error(400, "template template-2 not found"),
-        "not-found-404": sdk_error(404, "template template-1 not found"),
-        "other-500": sdk_error(500, "worker error: disk full"),
-        "unauthorized": sdk_error(401, "invalid API key"),
+    no_sdk_create(monkeypatch)
+    answers: dict[str, ColdAnswer] = {
+        "busy": CAPACITY_REFUSAL,
+        "legacy-busy": LEGACY_CAPACITY_REFUSAL,
+        "proxy-busy": (503, "<html>503 Service Temporarily Unavailable</html>"),
+        "timeout": "slow",
+        "gateway": (504, "<html>504 Gateway Time-out</html>"),
+        "bad-request": (400, {"message": "the template needs 64 vCPUs"}),
+        "other-template": (400, {"message": "template template-2 not found"}),
+        "not-found-404": (404, {"message": "template template-1 not found"}),
+        "other-500": (500, {"message": "worker error: disk full"}),
+        "unauthorized": (401, {"message": "invalid API key"}),
     }
-    calls: list[dict[str, object]] = []
-
-    async def create(**options: object) -> object:
-        calls.append(options)
-        raise errors[failure]
-
-    monkeypatch.setattr(e2b.AsyncSandbox, "create", staticmethod(create))
+    if failure == "timeout":
+        # The create waits for 80% of the start time limit: less than the second after which AgentENV answers.
+        environment.task_env_config.build_timeout_sec = 1.0
     status = {"status-unauthorized": 401, "status-redirect": "redirect"}.get(failure, "ready")
-    api = FakeAgentEnvApi(statuses={"template-1": status})
-    with pytest.raises(type(errors[failure]) if raised is None else raised):
+    api = FakeAgentEnvApi(statuses={"template-1": status}, template_answers=[answers.get(failure, CAPACITY_REFUSAL)])
+    with pytest.raises(raised):
         created_sandbox(environment, api, monkeypatch)
-    assert len(calls) == creates
+    assert len(api.template_bodies) == creates
     assert (steps, api.cold_bodies, api.deleted, api.followed) == ([], [], [], [])
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("answer", "raised"),
+    ("session", "answer", "raised", "creates"),
     [
-        ((503, {"message": "no nodes available"}), SandboxCapacityError),
-        ((504, "<html>Gateway Time-out</html>"), ColdSandboxError),
-        ((401, {"message": "invalid API key"}), ColdSandboxError),
-        ((500, {"message": "image pull failed"}), ColdSandboxError),
-        ("drop", ColdSandboxError),
+        # The agent's environment does not ask again: its rollout goes back to the queue (EvaluationRolloutWorker).
+        ("t__env", CAPACITY_REFUSAL, SandboxCapacityError, 1),
+        ("t__verifier__tests", CAPACITY_REFUSAL, SandboxCapacityError, 1),
+        ("t__verifier__tests", LEGACY_CAPACITY_REFUSAL, SandboxCapacityError, 1),
+        ("t__verifier__tests", (429, {"message": "too many requests"}), SandboxCapacityError, 1),
+        # It never asks again after an answer that can leave a sandbox.
+        ("t__verifier__tests", (503, "<html>503 Service Temporarily Unavailable</html>"), SandboxCreateError, 1),
+        ("t__verifier__tests", (502, "<html>Bad Gateway</html>"), SandboxCreateError, 1),
+        ("t__verifier__tests", (504, "<html>Gateway Time-out</html>"), SandboxCreateError, 1),
+        ("t__verifier__tests", (401, {"message": "invalid API key"}), SandboxCreateError, 1),
+        ("t__verifier__tests", (500, {"message": "image pull failed"}), SandboxCreateError, 1),
+        ("t__verifier__tests", "drop", SandboxCreateError, 1),
     ],
-    ids=["busy", "gateway", "unauthorized", "service", "dropped"],
+    ids=[
+        "agent-busy",
+        "busy",
+        "legacy-busy",
+        "rate",
+        "proxy-busy",
+        "bad-gateway",
+        "gateway",
+        "unauthorized",
+        "service",
+        "dropped",
+    ],
 )
-def test_a_cold_start_that_fails_is_sent_once_and_keeps_its_meaning(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: ColdAnswer, raised: type[Exception]
+@pytest.mark.parametrize("start", ["template", "cold"])
+def test_agent_and_verifier_send_one_create_to_agentenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    start: str,
+    session: str,
+    answer: ColdAnswer,
+    raised: type[Exception],
+    creates: int,
 ) -> None:
     from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS
 
-    environment = prepared_environment(tmp_path, [prepared_image(template_id=None, start="/usr/local/bin/serve")])
-    if raised is not SandboxCapacityError:
-        # A separate verifier waits for capacity, but it does not ask again after another failure either.
-        environment.session_id = "t__verifier__tests"
+    if start == "template":
+        # An ordinary trial on AgentENV, without a prepared image.
+        monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", "aenv")
+        environment = harbor_e2b_environments(tmp_path)["reef"]
+        api = FakeAgentEnvApi(template_answers=[answer])
+    else:
+        environment = prepared_environment(tmp_path, [prepared_image(template_id=None, start="/usr/local/bin/serve")])
+        api = FakeAgentEnvApi([answer])
+    environment.session_id = session
     steps, _ = cold_stand_ins(monkeypatch, [])
-    api = FakeAgentEnvApi([answer])
+    no_sdk_create(monkeypatch)
+    stopped_clock(monkeypatch, environment)
     with pytest.raises(raised) as failed:
         created_sandbox(environment, api, monkeypatch)
-    # Harbor's retry does not send it again; a full worker waits in the queue as for a template's start.
-    assert (len(api.cold_bodies), steps) == (1, [])
+    assert api.waits == ["wait=86"]
+    assert (len(api.template_bodies if start == "template" else api.cold_bodies), steps) == (creates, [])
     assert (type(failed.value).__name__ in SANDBOX_CAPACITY_ERRORS) == (raised is SandboxCapacityError)
+    # The message becomes the queue item's error, which has no surrounding spaces.
+    assert str(failed.value) == str(failed.value).strip()
 
 
 @pytest.mark.unit
@@ -396,6 +495,7 @@ def test_a_cold_start_that_fails_after_its_sandbox_exists_deletes_it_and_starts_
 ) -> None:
     e2b = pytest.importorskip("e2b")
     from reef.execution.sandbox.agentenv import images as agentenv_images
+    from reef.execution.sandbox.e2b import trial as reef_trial
 
     image = prepared_image(template_id=None, start="/usr/local/bin/serve", ready="test -f /ready")
     environment = prepared_environment(tmp_path, [image])
@@ -405,7 +505,10 @@ def test_a_cold_start_that_fails_after_its_sandbox_exists_deletes_it_and_starts_
     timeouts = {"start-time-limit": ([120, 70, 20], 50.0), "ready-limit": ([600, 350, 100], 250.0)}
     if failure in timeouts:
         guest.ready_seconds = timeouts[failure][1]
-        monkeypatch.setattr(agentenv_images, "time", SimpleNamespace(monotonic=lambda: guest.clock))
+        # One clock for the trial's create deadline and the image's readiness, whatever the host's uptime.
+        clock = SimpleNamespace(monotonic=lambda: guest.clock)
+        monkeypatch.setattr(reef_trial, "time", clock)
+        monkeypatch.setattr(agentenv_images, "time", clock)
         environment.started_at = guest.clock
         if failure == "ready-limit":
             environment.task_env_config.build_timeout_sec = 3600

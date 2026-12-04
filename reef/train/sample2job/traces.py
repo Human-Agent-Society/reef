@@ -17,15 +17,15 @@ from reef.core import RequestType
 from reef.core.config import config_option
 from reef.core.job_data import JobData, TaskSample
 from reef.core.training_request import request_parameter
-from reef.samples import Record2Sample
+from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job.base import Sample2JobSettings
+from reef.train.sample2job.base import JobsSettings
 from reef.train.sample2job.distill import DistillJobData
 
 
 @dataclass(frozen=True)
-class TraceJobDataSettings(Sample2JobSettings):
-    """The config of a harness stage: ``Sample2JobSettings``, and whether each job names the eval split."""
+class TraceJobDataSettings(JobsSettings):
+    """The config of a harness stage: ``JobsSettings``, and whether each job names the eval split."""
 
     evaluation_split: bool = config_option(
         False,
@@ -41,7 +41,7 @@ class TraceJobData(DistillJobData):
 
     Values: as ``DistillJobData``, except that ``job_samples`` defaults to 1,
     so each trace starts a step unless the deployment sets
-    ``pipeline.sample2job.config.job_samples``.
+    ``recipe.jobs.job_samples``.
     In ``manual`` a queued request takes the samples that it names,
     possibly none, so the method reads the request beside them.
 
@@ -53,6 +53,8 @@ class TraceJobData(DistillJobData):
 
     reads_requests = True
     required_request_types = frozenset(RequestType)
+    settings_type = TraceJobDataSettings
+    settings: TraceJobDataSettings
 
     def __init__(
         self,
@@ -74,11 +76,13 @@ class TraceJobData(DistillJobData):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = TraceJobDataSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples, evaluation_split=settings.evaluation_split)
+        stage = cls(context, settings.buffer_size, settings.job_samples, evaluation_split=settings.evaluation_split)
+        stage.settings = settings
+        return stage
 
     def job_parameters(self, data: JobData) -> Mapping[str, Any]:
         parameters = {
@@ -104,7 +108,7 @@ class TrainTaskJobData(TraceJobData):
     step either reads traces or rolls out train tasks; ``job_samples`` and
     ``buffer_size`` set how many tasks one step rolls out. The scenario's training
     state counts how many jobs held each task, and ``auto`` trains a task once.
-    Purpose: a deployment names the class in ``pipeline.sample2job`` for an
+    Purpose: a deployment names the class in ``pipeline.jobs`` for an
     offline run. The harness backend rolls a job's tasks out on the head tree
     before the method runs, and the method reads the runs as traces.
     """

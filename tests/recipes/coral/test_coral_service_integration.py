@@ -1,6 +1,6 @@
-"""End-to-end: adapter -> real reef service -> receipt -> journal -> report.
+"""End-to-end: adapter -> real Reef server -> receipt -> journal -> report.
 
-The reef service is real (``reef.api.app.create_app`` with a stub
+The Reef server is real (``reef.api.app.create_app`` with a stub
 inference backend, exactly as reef's own service tests build it); the
 middleware forwards to it over real HTTP. What LiteLLM would contribute in
 production — an opaque proxy hop — is the pass-through the shim reproduces.
@@ -30,8 +30,8 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.interfaces import InferenceHandler
 from reef.recipe import Recipe
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 class _EchoBackend(InferenceHandler):

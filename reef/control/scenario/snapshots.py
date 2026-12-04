@@ -7,38 +7,16 @@ its operation lock, so long-running training preparation cannot block serving.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 from threading import RLock
 from typing import Any
 
 from reef.artifact.artifact import Artifact, ArtifactError, ArtifactNotFoundError, SnapshotRef
 from reef.artifact.snapshot_chain import ArtifactSnapshotChain
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.components import validate_component_name
+from reef.core.served_models import ServedBesideArtifact
 from reef.core.snapshot import RootSource
 from reef.storage.scenario.commits import CommitRecord, active_record
 from reef.storage.scenario.store import ScenarioStore
-
-
-@dataclass(frozen=True)
-class ServedBesideArtifact:
-    """An artifact served at its own route with a complete component selection.
-
-    ``selection`` maps component names to immutable artifact IDs. It contains
-    ``component`` with value ``artifact_id``. Scenario history builds these
-    values; serving workers materialize the selection to answer that route.
-    """
-
-    component: str
-    artifact_id: str
-    selection: ArtifactSelection
-
-    def __post_init__(self) -> None:
-        validate_component_name(self.component)
-        if not isinstance(self.selection, ArtifactSelection):
-            raise TypeError("a served artifact requires an ArtifactSelection")
-        if self.selection.components.get(self.component) != self.artifact_id:
-            raise ValueError("a served artifact must occur in its selection")
 
 
 class ScenarioSnapshots:

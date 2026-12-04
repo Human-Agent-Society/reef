@@ -12,7 +12,7 @@ from typing import Any
 from tests.support.polling import became_true
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent, job_sized_stages
 from tests.support.samples import data_storage
-from tests.support.threshold_processor import ThresholdJobData, ThresholdSamples
+from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.artifact import DefaultStart, InMemoryRepositoryBackend, SnapshotRef
 from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
@@ -27,13 +27,13 @@ from reef.observability import ExperimentTracker, NullExperimentLogger
 from reef.recipe import CompositeRecipe, Recipe
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.samples import Record2Sample
-from reef.storage.sql.coordination import open_coordination
+from reef.recipe.stages import PipelineSettings, PipelineSpec
+from reef.samples import Samples
+from reef.storage.sql.coordination.store import open_coordination
 from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.job_queue import CHECKS_QUEUE, JobQueueComponent
-from reef.train.pipeline import PipelineSettings, PipelineSpec
-from reef.train.sample2job import Sample2Job
+from reef.train.sample2job import Jobs
+from reef.train.service.worker import CHECKS_QUEUE, JobQueueComponent
 
 WEIGHTS = "weights"
 HARNESS = "harness"
@@ -224,8 +224,8 @@ MAX_ARTIFACT_LAG = 100
 
 
 def component_stages(
-    record2sample: type[Record2Sample] = ThresholdSamples,
-    sample2job: type[Sample2Job] = ThresholdJobData,
+    record2sample: type[Samples] = ThresholdSamples,
+    sample2job: type[Jobs] = ThresholdJobData,
     *,
     record2sample_config: Mapping[str, Any] | None = None,
 ) -> PipelineSettings:
@@ -233,7 +233,7 @@ def component_stages(
     default the threshold stage with the lag bound ``MAX_ARTIFACT_LAG``, and ``sample2job`` with jobs of one
     sample."""
     config = {"max_artifact_lag": MAX_ARTIFACT_LAG} if record2sample_config is None else dict(record2sample_config)
-    return job_sized_stages(PipelineSpec(record2sample, sample2job), {"record2sample": {"config": config}})
+    return job_sized_stages(PipelineSpec(record2sample, sample2job), {"samples": {"config": config}})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -286,7 +286,7 @@ def harness_recipe(
     ``harness.txt`` = ``harness seed``, or from no file when ``seeded`` is False."""
     return TextHarnessRecipe(
         evolution=EvolutionSettings(),
-        evaluation=EvaluationSettings(policy="none"),
+        evaluation_settings=EvaluationSettings(policy="none"),
         pipeline_stages=stages,
         start=seeded_start(HARNESS) if seeded else DefaultStart(),
         training_mode=training_mode,

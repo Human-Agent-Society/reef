@@ -6,7 +6,7 @@ trajectory of the requests a session sent, exactly as Reef served them.
 sample per inference record and lets a deployment without reports evolve on
 recorded traffic alone.
 
-A trace never goes stale (``Record2Sample.is_stale``). The proposer reads what
+A trace never goes stale (``Samples.is_stale``). The proposer reads what
 the served system did and proposes an edit; it computes no ratio against the
 weights that sampled the trace. A trace of weights that the scenario no longer
 serves is still a true record of the served harness, and in a composite the
@@ -21,7 +21,7 @@ from typing import Any, Self
 
 from reef.core.job_data import TrajectorySample
 from reef.core.plugins import NoSettings
-from reef.core.trajectories import make_trajectory
+from reef.core.trajectory.atif import make_trajectory
 from reef.samples.assembly import reported_task
 from reef.samples.base import InferenceRecordSamples, SampleResult
 from reef.samples.context import PipelineContext

@@ -30,26 +30,28 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, TextIO
 
-from reef.core.chat_rendering import needs_rendering, rendered_job_data
 from reef.core.evaluation import RolloutScores
 from reef.core.job_data import JobData, TaskSample, trajectories
+from reef.core.trajectory.rendering import needs_rendering, rendered_job_data
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
+from reef.integration.tinker.checkpoint import MANIFEST
+from reef.integration.tinker.sampling import TinkerSampler
 from reef.storage.data.job_data import JobDataKind
 from reef.storage.durable_files import read_json, write_json
-from reef.tinker.checkpoint import MANIFEST
-from reef.tinker.sampling import TinkerSampler
 from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.learning_rate import learning_rate_metrics, resolve_learning_rate_schedule_state
 from reef.train.local_jobs import LocalJobComponent
+from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.task_rollouts import RolloutSettings, RolloutTokens, TaskJobRollouts, run_train_tasks, task_name
-from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
+from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerClient
-from reef.train.tinker_backend.config import ScoreCentering, TinkerServiceSettings, TinkerSettings
 from reef.train.tinker_backend.facts import SpindleFullFacts, TinkerFacts
+from reef.train.tinker_backend.objectives import resolve_objective
 from reef.train.tinker_backend.parameters import TinkerJobParameters, rollout_settings
 from reef.train.tinker_backend.preparation import prepare_tinker_job
-from reef.train.tinker_backend.rollout import SamplerChat
+from reef.train.tinker_backend.rollouts import SamplerChat
+from reef.train.tinker_backend.settings import ScoreCentering, TinkerServiceSettings, TinkerSettings
 
 #: Seconds that the start's sampler may take to answer its first sample before a task job's rollouts start.
 SAMPLER_WARM_TIMEOUT_S = 3600.0
@@ -120,8 +122,11 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         facts: TinkerFacts | SpindleFullFacts,
         sampler: TinkerSampler | None = None,
         score_centering: ScoreCentering | None = None,
+        objectives: RecipeObjectives = NO_RECIPE_OBJECTIVES,
     ) -> None:
         self.facts = facts
+        #: The algorithms that the recipe provides on Tinker, by name (``resolve_objective``).
+        self.objectives = objectives
         self._model = base_model
         #: The score centering of this component's policy-gradient jobs, or None for none.
         self.score_centering = score_centering
@@ -243,11 +248,17 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         return str(self._base)
 
     def job_parameters(self, parameters: Mapping[str, Any]) -> TinkerJobParameters:
-        """``parameters`` over the component's defaults; ``ValueError`` for an unknown or a malformed parameter."""
-        return TinkerJobParameters.from_parameters(parameters, self._config)
+        """``parameters`` over the component's defaults; ``ValueError`` for an unknown or a malformed parameter, an
+        objective that does not resolve (``resolve_objective``), or a scheduling that the objective refuses."""
+        job_parameters = TinkerJobParameters.from_parameters(parameters, self._config)
+        resolve_objective(job_parameters.objective, self.objectives).validate_scheduling(job_parameters.scheduling)
+        return job_parameters
 
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
         return self.facts.parameters_schema(kind)
+
+    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
+        return self.facts.job_defaults(kind)
 
     def check_job(self, job: TrainingJob) -> None:
         parameters = self.job_parameters(job.parameters)
@@ -382,6 +393,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
             batch_size=parameters.batch_size,
             kl_coef=parameters.kl_coef,
             score_centering=self.score_centering,
+            objectives=self.objectives,
         )
         if prepared.loss is None:
             # The objective skipped the job's data: the job trains nothing and saves no checkpoint.
@@ -463,9 +475,22 @@ class TinkerTrainingComponent(TinkerJobComponent):
     facts: TinkerFacts
 
     def __init__(
-        self, base_model: str, config: TinkerSettings, client: TinkerClient, *, sampler: TinkerSampler | None = None
+        self,
+        base_model: str,
+        config: TinkerSettings,
+        client: TinkerClient,
+        *,
+        sampler: TinkerSampler | None = None,
+        objectives: RecipeObjectives = NO_RECIPE_OBJECTIVES,
     ) -> None:
-        super().__init__(base_model, config, client, facts=TinkerFacts.of(base_model, config), sampler=sampler)
+        super().__init__(
+            base_model,
+            config,
+            client,
+            facts=TinkerFacts.of(base_model, config),
+            sampler=sampler,
+            objectives=objectives,
+        )
         #: The seed of a new LoRA, or None when the service chooses the initial adapter.
         self.seed = config.seed
 

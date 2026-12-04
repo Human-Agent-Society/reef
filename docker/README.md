@@ -82,17 +82,14 @@ docker build -f docker/Dockerfile.reef --target tttd \
 
 ## Demo configs
 
-| Config | Services started | GPU | Changes weights |
+| Config | Processes started | GPU | Changes weights |
 |---|---|---:|---:|
 | `recipes/basic/local-sglang.yaml` | local SGLang + Reef | yes | no |
 | `recipes/basic/external-provider.yaml` | Reef proxying to an HTTP provider | no | no |
 | `recipes/<method>/examples/<example>/serve.yaml` | Ray + inference component + Reef with Slime training | 2+ | yes |
 
-Each config declares its services declaratively (`name`, `command`,
-`ready` probe, `depends_on`). Commands use `${a.b.c}` interpolation against
-the rest of the config, so adding or changing a service is a YAML-only edit.
-The orchestrator launches Reef's HTTP child internally with the same config;
-all other services are plain shell commands. See
+A config names components (inference, training, recipe), not processes. `reef serve` derives the
+processes from them and starts each one after the processes it depends on are ready. See
 [Evolve your model](https://reefinfra.ai/docs/user-guide/evolve-your-model/) for the training
 flow and data contract.
 
@@ -106,9 +103,8 @@ export REEF_TOKEN=$(openssl rand -hex 16)
 reef serve -c recipes/basic/local-sglang.yaml
 ```
 
-Logs and PIDs land in `/tmp/reef-stack/`. To run just the reef HTTP service
-against an already-running provider, use a config whose `services` list
-contains only Reef:
+Logs and PIDs land in `reef.run-dir` (`.reef/run` by default). To run only the Reef server
+against an already-running provider, use a config without local inference or training:
 
 ```bash
 reef serve -c recipes/basic/external-provider.yaml
@@ -118,5 +114,5 @@ reef serve -c recipes/basic/external-provider.yaml
 
 Agent records and exported checkpoints persist under `reef.state_dir`
 (`/var/lib/reef` by default). Stop the processes (`kill` the PIDs in
-`/tmp/reef-stack/`) but keep state; to also delete recorded agent records,
+`reef.run-dir`) but keep state; to also delete recorded agent records,
 remove that directory.

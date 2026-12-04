@@ -16,8 +16,7 @@ from __future__ import annotations
 from reef_terminus.tree import TerminusTreeError, extension_source
 
 from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
-from reef.harness.adapters.descriptor import AdapterRenderer
-from reef.harness.tree.render import RenderError
+from reef.harness.adapters.descriptor import AdapterRenderer, RenderError
 
 
 class TerminusAdapterRenderer(AdapterRenderer):

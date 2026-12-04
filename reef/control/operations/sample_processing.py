@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 
 from reef.control.dispatcher import Dispatcher
-from reef.samples.service import SAMPLES_QUEUE, selection_triggers
+from reef.samples.service import RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE, running_progress, selection_triggers
 from reef.storage.coordination.work_queue import HELD_STATES, JsonValue, WorkItem
 from reef.storage.scenario.records import RecordStore
 
@@ -21,14 +21,12 @@ def processing_item(item: WorkItem) -> dict[str, JsonValue]:
     ``triggers`` lists why the task ran (``selection_triggers``). ``progress`` holds the counts so far of the attempt
     that runs now, and is null otherwise.
     """
-    result = item.result or {}
-    progress = item.metadata.get("progress")
-    current = (
-        item.state in HELD_STATES and isinstance(progress, dict) and progress.get("attempt") == item.attempt_count
-    )
+    result = RECORD_SELECTION_KIND_CONTRACT.result_of(item)
+    progress = running_progress(item)
+    sequences = None if result is None else result.record_sequences
     return {
         "id": item.id,
-        "component": item.payload.get("component"),
+        "component": RECORD_SELECTION_KIND_CONTRACT.payload_of(item).component,
         "state": item.state,
         "attempt_count": item.attempt_count,
         "created_at": item.created_at,
@@ -36,19 +34,22 @@ def processing_item(item: WorkItem) -> dict[str, JsonValue]:
         "ended_at": item.ended_at,
         "available_at": item.available_at,
         "error": item.error,
-        "changed": result.get("changed"),
-        "background": result.get("background"),
-        "records_read": result.get("records_read"),
-        "samples_created": result.get("samples_created"),
-        "record_sequences": result.get("record_sequences"),
+        "changed": None if result is None else result.changed,
+        "background": None if result is None else result.background,
+        "records_read": None if result is None else result.records_read,
+        "samples_created": None if result is None else result.samples_created,
+        "record_sequences": None if sequences is None else list(sequences),
         "triggers": selection_triggers(item),
-        "progress": progress if current else None,
+        "progress": None if progress is None else progress.to_json(),
     }
 
 
 def unchanged(item: WorkItem) -> bool:
     """Whether ``item`` finished and gave its trainer nothing new."""
-    return item.state == "finished" and (item.result or {}).get("changed") is False
+    if item.state != "finished":
+        return False
+    result = RECORD_SELECTION_KIND_CONTRACT.result_of(item)
+    return result is not None and not result.changed
 
 
 def get_processing(dispatcher: Dispatcher, scenario: str, task_id: str) -> dict[str, JsonValue] | None:
@@ -155,15 +156,10 @@ def records_waiting(dispatcher: Dispatcher, scenario: str, trains: frozenset[str
             SAMPLES_QUEUE, scenario=scenario, state="finished", before_sequence=before, limit=SCAN_BATCH
         )
         for item in batch:
-            component = item.payload.get("component")
-            sequences = (item.result or {}).get("record_sequences")
-            if (
-                isinstance(component, str)
-                and component in trains
-                and component not in cursors
-                and isinstance(sequences, list)
-                and isinstance(sequences[-1], int)
-            ):
+            component = RECORD_SELECTION_KIND_CONTRACT.payload_of(item).component
+            result = RECORD_SELECTION_KIND_CONTRACT.result_of(item)
+            sequences = None if result is None else result.record_sequences
+            if component in trains and component not in cursors and sequences is not None:
                 cursors[component] = sequences[-1]
         if set(cursors) == trains:
             return records.count(scenario, after_sequence=min(cursors.values()))
