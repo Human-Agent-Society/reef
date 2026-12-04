@@ -10,12 +10,15 @@ from types import ModuleType
 from typing import Any
 
 import pytest
-from tests.harness.test_native_harness import CHECKER, _FakeModel
-from tests.harness.test_native_harness import _reply as _completion
-from tests.harness.test_native_serve import (
+from tests.support.harness_jobs import MODEL, harness_backend, harness_recipe
+from tests.support.harness_render import NATIVE_SEED_FILES, NATIVE_SEED_TOOLS, native_loop, native_tool, write_rendered
+from tests.support.harness_service import backend_step
+from tests.support.native_harness import CHECKER, FakeModel
+from tests.support.native_harness import model_completion as _completion
+from tests.support.native_serve import (
     SEED_EDGES,
     SEED_STAGES,
-    _FakeReef,
+    FakeReef,
     logged_events,
     main_graph,
     model_reply,
@@ -27,9 +30,6 @@ from tests.harness.test_native_serve import (
     tool_files,
     typed,
 )
-from tests.support.harness_jobs import MODEL, harness_backend, harness_recipe
-from tests.support.harness_render import NATIVE_SEED_FILES, NATIVE_SEED_TOOLS, native_loop, native_tool, write_rendered
-from tests.support.harness_service import backend_step
 from tests.support.polling import wait_until
 from tests.support.strategies import resolve_task_scorer
 from tests.support.trajectories import recorded_trajectory
@@ -47,9 +47,9 @@ from reef.harness.runners.native.enforce import ToolFailedError
 from reef.harness.runners.native.graph import LOOP_LOG_CHARS, TRANSITIONS_PER_STEP
 from reef.harness.runners.native.host import NativeHost
 from reef.harness.runners.native.selftools import SelfTools, ServeState
-from reef.harness.tasks.model_binding import ModelBinding, ModelBindings
-from reef.harness.tasks.run import TaskResult
-from reef.harness.tasks.trajectory import stage_path
+from reef.harness.runs.model_binding import ModelBinding, ModelBindings
+from reef.harness.runs.run import TaskResult
+from reef.harness.runs.trajectory import stage_path
 from reef.harness.tree import HarnessTree, RenderError, TreePatch, render_tree, validate_tree
 from reef.harness.tree.checks import NATIVE_GRAPH_MAX_STEPS, validate_native_loop
 from reef.train.harness_backend.backend import HarnessBackend
@@ -470,14 +470,14 @@ def _loop(code: str, name: str = "main", max_steps: int = 12) -> _Given:
     return _Given(name, max_steps, code, module)
 
 
-class _TextModel(_FakeModel):
+class _TextModel(FakeModel):
     """Answers every request in text."""
 
     def script(self, body: dict) -> dict:
         return _completion(content="done")
 
 
-class _TeamModel(_FakeModel):
+class _TeamModel(FakeModel):
     """Answers by who asks: the checker verifies the claim, the root states it and then agrees."""
 
     def script(self, body: dict) -> dict:
@@ -492,17 +492,17 @@ class _TeamModel(_FakeModel):
 
 @pytest.fixture
 def fake_model():
-    with _FakeModel() as server:
+    with FakeModel() as server:
         yield server
 
 
 @pytest.fixture
 def reef():
-    with contextlib.closing(_FakeReef()) as server:
+    with contextlib.closing(FakeReef()) as server:
         yield server
 
 
-def _run(directory: Path, model: _FakeModel, files: dict[str, str], loop: _Given | None, prompt: str = PROMPT):
+def _run(directory: Path, model: FakeModel, files: dict[str, str], loop: _Given | None, prompt: str = PROMPT):
     """One in process turn on a rendered root of ``files`` and ``loop``; the exit status and the root session's events."""
     if loop is not None:
         files = {**files, **native_loop(loop.name, loop.code, max_steps=loop.max_steps)}
@@ -718,7 +718,7 @@ def test_agent_runs_an_agent_in_its_own_session_and_appends_its_text(tmp_path: P
     assert checker[-1]["data"]["reason"] == {"kind": "completed"}
 
 
-class _CheckerFails(_FakeModel):
+class _CheckerFails(FakeModel):
     """Text for the root; a 500 for the checker."""
 
     def status(self, body: dict[str, Any]) -> int:
@@ -793,7 +793,7 @@ SEED_LOOP_FILE = native_loop("main", SEED_LOOP, max_steps=4)
 
 
 def test_an_artifact_with_a_loop_runs_the_next_turn_and_one_without_returns_to_the_graph(
-    tmp_path: Path, reef: _FakeReef
+    tmp_path: Path, reef: FakeReef
 ) -> None:
     graph_only = {**tool_files("shout", "    return 'LOUD'"), **main_graph(SEED_STAGES, SEED_EDGES)}
     reef.publish("r1", graph_only)
@@ -853,7 +853,7 @@ def test_an_artifact_with_a_loop_runs_the_next_turn_and_one_without_returns_to_t
     ]
 
 
-def test_harness_try_refuses_a_native_loop_patch_on_a_served_loop(tmp_path: Path, reef: _FakeReef) -> None:
+def test_harness_try_refuses_a_native_loop_patch_on_a_served_loop(tmp_path: Path, reef: FakeReef) -> None:
     served = {**tool_files("shout", "    return 'LOUD'"), **native_loop("main", SEED_LOOP, max_steps=8)}
     reef.publish("r1", served)
     other = native_loop("other", SEED_LOOP)

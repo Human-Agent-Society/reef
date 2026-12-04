@@ -21,6 +21,11 @@ from reef.train.slime_backend.reef_adapters.executors.config import (
     DEFAULT_EXECUTOR_BACKEND as DEFAULT_EXECUTOR_BACKEND,
 )
 from reef.train.slime_backend.reef_adapters.executors.config import slime_executor_class
+from reef.train.slime_backend.reef_adapters.training_job.storage import (
+    MEGATRON_TRACKER,
+    is_optimizer_state_loaded,
+    latest_megatron_iteration,
+)
 from reef.train.slime_backend.reef_adapters.worker_hooks import configure_critic_objective
 
 logger = logging.getLogger(__name__)
@@ -45,7 +50,7 @@ class SlimeTrainGroup:
     Custom executors receive the Slime launch configuration in
     ``ExecutorLaunch.options`` and must provide workers with Slime's methods
     and rollout-data transport. Selecting a launcher does not reshard model
-    state or change the configured parallel topology.
+    state or change the configured parallel topology. ``world_size`` counts all worker ranks.
     """
 
     def __init__(
@@ -70,7 +75,7 @@ class SlimeTrainGroup:
         self.role = role
         self._with_ref = with_ref
         self._with_opd_teacher = with_opd_teacher
-        self._world_size = num_nodes * num_gpus_per_node
+        self.world_size = num_nodes * num_gpus_per_node
         backend = args.reef_executor_backend if executor_backend is None else executor_backend
         # Resolve before reserving or launching any workers.
         executor_class = slime_executor_class(backend)
@@ -120,7 +125,7 @@ class SlimeTrainGroup:
                 kwargs={"with_ref": self._with_ref, "with_opd_teacher": self._with_opd_teacher},
                 timeout=DEFAULT_TRAIN_TIMEOUT_S,
             )
-            if len(start_ids) != self._world_size or len(set(start_ids)) != 1:
+            if len(start_ids) != self.world_size or len(set(start_ids)) != 1:
                 raise RuntimeError(f"Slime workers disagree on start rollout id: {start_ids!r}")
             layouts = executor.collective_rpc("parallel_layout", timeout=DEFAULT_TRAIN_TIMEOUT_S)
             if not layouts or not isinstance(layouts[0], dict) or any(layout != layouts[0] for layout in layouts):
@@ -150,7 +155,7 @@ class SlimeTrainGroup:
     def async_train(self, rollout_id, rollout_data_ref, external_data=None):
         # Validate before dispatch: one wrong-length critic result must not
         # launch only part of a collective and strand the other ranks.
-        if isinstance(external_data, list) and len(external_data) != self._world_size:
+        if isinstance(external_data, list) and len(external_data) != self.world_size:
             raise ValueError("critic results must contain one entry per training worker")
         return [
             self.executor.rpc(
@@ -160,7 +165,7 @@ class SlimeTrainGroup:
                 kwargs={"external_data": external_data[rank] if isinstance(external_data, list) else external_data},
                 non_block=True,
             )
-            for rank in range(self._world_size)
+            for rank in range(self.world_size)
         ]
 
     def save_model(self, rollout_id, force_sync=False):
@@ -238,9 +243,20 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
         return
     critic_args.save = critic_save
     critic_init = critic_args.critic_init
-    if (Path(critic_save).expanduser() / "latest_checkpointed_iteration.txt").is_file():
+    critic_rollout_id = latest_megatron_iteration(Path(critic_save).expanduser())
+    if critic_rollout_id is not None:
         load, reason = critic_save, "resumes from its own checkpoint root"
-    elif critic_init and (Path(critic_init).expanduser() / "latest_checkpointed_iteration.txt").is_file():
+        # As for the actor (check_start_checkpoint): the job's choice and the checkpoint's record decide.
+        is_loaded = is_optimizer_state_loaded(
+            Path(critic_save).expanduser(), critic_rollout_id, critic_args.reef_load_optimizer_state
+        )
+        if not is_loaded:
+            logger.warning(
+                "the critic loads rollout %d's checkpoint without its optimizer state: it rebuilds the fp32 master "
+                "weights from the bf16 weights and starts Adam again",
+                critic_rollout_id,
+            )
+    elif critic_init and (Path(critic_init).expanduser() / MEGATRON_TRACKER).is_file():
         # A value model trained on earlier rollouts: its weights and optimizer
         # come from --critic-init once, and every later start resumes from
         # what this run has saved since. The learning-rate schedule is this
@@ -249,6 +265,7 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
         # iteration count differs.
         critic_args.override_opt_param_scheduler = True
         load, reason = critic_init, "starts from the checkpoint in --critic-init"
+        is_loaded = critic_args.reef_load_optimizer_state is not False
     else:
         if critic_init:
             raise ValueError(
@@ -261,7 +278,7 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
         )
         return
     critic_args.load = load
-    critic_args.no_load_optim = False
+    critic_args.no_load_optim = not is_loaded
     critic_args.no_load_rng = False
     critic_args.finetune = False
     critic_args.ckpt_step = None

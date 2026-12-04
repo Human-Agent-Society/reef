@@ -1,7 +1,7 @@
 """Commit history contract and the scenario store that combines it with a record store.
 
 CommitHistory is the contract for the ordered commits of one scenario
-generation. ``reef.storage.sql.commits`` implements it as a table in the scenario's record
+generation. ``reef.storage.sql.scenario.commits`` implements it as a table in the scenario's record
 database. CommitHistoryScenarioStore combines a CommitHistory with an injected
 RecordStore. The history append is the durable commit point; recovery restores
 consumption progress. Artifact publication is not in this module.

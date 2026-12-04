@@ -1,128 +1,215 @@
-HTTP API: training requests and jobs
-====================================
+HTTP API: training
+==================
 
-Submit training requests, inspect or cancel jobs, and choose a trainer's starting artifact.
+A training job trains one component on samples: assigned data items, such as uploaded trajectories and imported
+tasks, and the samples that the recipe makes from records. In ``auto`` mode, a job starts when ``job_samples``
+untrained samples wait, when ``training.manager`` asks, and for each training request; in ``manual`` mode, only for
+requests. Requests run first, oldest first, one per step.
 
-Manual training
----------------
+``POST /reef/train``
+--------------------
 
-``POST /reef/train`` queues a request in either mode; only requests start jobs in ``manual``. Every harness method accepts requests. No receipt or score is needed. A training commit consumes the queued request and stores ``training_request`` metrics; no record is created.
+Queues a training request. A training commit uses it and stores ``training_request`` metrics; it is not a record.
+
+**Served by:** `control <services.rst#control>`__
+
+**Request:** header ``x-reef-scenario``; JSON body:
+
+.. container:: config
+
+   ``text`` : string : required
+       What the person asks for, 1 to 4000 characters. A weight recipe keeps it in the commit metrics; a harness
+       method reads it with the traces that it selects.
+
+   ``session``, ``artifact_id`` : string : required
+       Where the request comes from. Training uses the current committed state.
+
+   ``agent_record_id`` : string
+       The request's ID: an identical retry of a request that Reef still keeps returns it.
+
+   ``samples`` : list
+       Distinct IDs of samples of one kind for the job (``GET .../samples``). A stage that does not read requests
+       needs them. A request can train a sample again and ignores staleness.
+
+   ``train_from`` : string
+       The job's start; default the training start. Without it, jobs run one at a time and each checkpoint moves the
+       training start. With it, the start stays, and jobs run at once when the backend and ``training.max-jobs``
+       allow (Tinker does). A waiting request blocks later ones.
+
+   ``parameters`` : object
+       Weight recipes: job parameters over the recipe's, which are over the backend's own defaults, at most
+       16 KiB. Objects merge by key; other values
+       replace. The backend checks them: `SlimeJobParameters <../../reef/train/slime_backend/parameters.py>`__ and
+       `TinkerJobParameters <../../reef/train/tinker_backend/parameters.py>`__ list the keys, and ``GET
+       .../contract`` gives the schema.
+
+   ``requires`` : list
+       Up to eight things that the change needs where the harness runs: ``{name, kind, check, prompt}``, ``kind``
+       ``permission``, ``env``, ``service`` or ``binary``. ``check`` is an ``env`` item's variable, else a command
+       that exits 0 on success; ``prompt`` has at most 200 characters. Clients run the checks after a person reviews
+       them; Reef runs none. Send no environment values.
+
+   ``client`` : object
+       ``platform``, ``arch``, ``release`` and up to 64 ``commands`` booleans of the client. Reef drops what does not
+       fit.
+
+**Response:** 200 with ``{agent_record_id, scenario, request_type: "train", page_path}``: Reef stored the request.
+``page_path`` opens the `request page <http-api-harness.rst#get-reef-harness-requests-record-id-page>`__.
+
+**Errors:**
+
+- 400: an empty or long ``text``; no ``session`` or ``artifact_id``; a credential, an instruction override or a
+  chat-template token in the text or ``requires`` (the error names the rule, not the text); missing ``samples``,
+  samples of two kinds, more than one job takes, or samples that do not train, such as eval tasks; an unknown
+  ``train_from``; ``parameters`` over 16 KiB; or no training backend.
+- 404: an unknown scenario; a request never creates one.
+- 409: a known ``agent_record_id`` with other content.
+
+**Example:**
 
 .. code:: bash
 
    curl -sS http://127.0.0.1:8900/reef/train \
-     -H "Authorization: Bearer $REEF_TOKEN" \
-     -H "x-reef-scenario: coding" \
+     -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: coding" \
      -H "Content-Type: application/json" \
-     -d '{"agent_record_id":"change-001","text":"Add a skill that runs tests before answering", "session":"session-1", "artifact_id":"artifact-1"}'
+     -d '{"agent_record_id": "change-001", "text": "Add a skill that runs tests before answering",
+          "session": "session-1", "artifact_id": "artifact-1"}'
 
-The body takes these fields:
+.. code:: json
 
-- ``text`` (required): the user's request, 1 to 4000 characters.
-- ``session`` and ``artifact_id`` (required strings): the originating session and artifact. Training uses current committed state, without restoring this artifact.
-- ``agent_record_id``: optional idempotency key. Identical retries return the existing request, including after eviction; changed content returns 409. Omission creates a new ID.
-- ``samples``: the samples that the request's job trains (`Choose the samples that train <http-api-samples.rst#choose-the-samples-that-train>`__).
-- ``train_from``: starting artifact ID, defaulting to the scenario's training start. Unknown scenario artifacts return 400.
-- ``parameters``: a weight recipe only, the parameters of the training job (`Job parameters`_).
-- ``requires``: what the change needs where the harness runs (`Requirements of a change`_).
-- ``client``: optional machine information, described below.
+   {"agent_record_id": "change-001", "scenario": "coding", "request_type": "train",
+    "page_path": "/reef/harness/requests/change-001/page?scenario=coding&key=..."}
 
-HTTP 200 acknowledges durable acceptance, not training success: ``{agent_record_id, scenario, request_type: "train", page_path}``. ``page_path`` opens the `request page <http-api-harness.rst#request-page>`__. Normal authentication applies. Errors:
+A failed request step does not run again: the next step commits ``skipped: "request failed"`` with ``error``, and the
+samples stay untrained. ``recipe.config.evolution.max-steps`` and ``max-failure-streak`` count request steps but stop
+only automatic steps.
 
-- 400 for empty text, text longer than 4000 characters, or missing or non-string ``session`` or ``artifact_id``;
-- 400 for credential-shaped literals or instruction overrides; the error names the rule without storing or repeating the text;
-- 400 from a weight recipe for a request without ``samples``;
-- 404 for an unknown scenario; implicit creation never applies.
+``GET /reef/scenarios/{scenario}/jobs``
+---------------------------------------
 
-How a request trains
-~~~~~~~~~~~~~~~~~~~~
+Lists the scenario's jobs in the jobs queue, oldest first.
 
-In ``auto`` (default), jobs also start at ``job_samples`` or when ``training.manager`` requests one. Explicit requests take priority, oldest first, one per step, regardless of ``job_samples``:
+**Served by:** `data <services.rst#data>`__
 
-- Weight recipes train ``samples`` and retain ``text`` in commit metrics.
-- Harness methods read the request and its selected traces, possibly none.
+**Request:** no body.
 
-``train_from`` decides how the job runs beside other jobs:
+**Response:** 200 with ``{scenario, jobs}`` and ``Cache-Control: no-store``. A job has ``id``, ``state``
+(``queued``, ``assigned``, ``running``, ``finished``, ``failed``), ``attempt_count``, ``parameters``,
+``sample_count``, ``sample_kind``, ``train_from_artifact_id``, ``request`` (``{id, text, parameters}``),
+``checkpoints`` (``{step, path, content, metrics, changed_parts}`` by step), ``result`` (``{state, metrics}``),
+``error``, ``created_at``, ``started_at`` and ``ended_at`` (ISO 8601 UTC), and ``experiment``, the tracker's run.
 
-- Without ``train_from``, one job runs at a time and advances the training start at each checkpoint.
-- With ``train_from``, jobs leave the training start unchanged and submit without waiting. They run concurrently when the backend supports it and ``training.max-jobs`` allows. Tinker supports this.
-- Request order is preserved: a waiting request blocks later requests.
+``POST /reef/scenarios/{scenario}/jobs/{job_id}/cancel``
+--------------------------------------------------------
 
-A running step ignores later requests. Evaluation and publication rules still apply.
+Fails a job that has not ended with ``cancelled by request``; the worker stops a running one at its next poll.
 
-Failed request steps are not retried. The next step commits ``skipped: "request failed"`` and ``error``, consuming only the request. Samples remain available; submit a new request to retry. ``evolution.max_steps`` and ``evolution.max_failure_streak`` count request steps but stop automatic steps only.
+**Served by:** `control <services.rst#control>`__
 
-Job parameters
-~~~~~~~~~~~~~~
+**Request:** no body.
 
-``parameters`` is a weight-job override object, maximum 16 KiB. Nested objects merge by key; other values, including lists, replace defaults. Keys cannot be removed. The backend validates the result and fails rejected requests with its reason. An objective is required.
+**Response:** 200 with ``{scenario, job}``.
 
-- The Tinker component takes ``objective``, ``learning_rate_schedule``, ``scheduling``, ``batch_size``, ``learning_rate``, ``kl_coef``, ``save_interval`` and ``rollout``; ``rollout`` only on a job of tasks.
-- Slime takes ``objective``, ``learning_rate_schedule``, ``scheduling``, ``save_interval``, ``dataset`` and ``harbor``; ``harbor`` only on a job of tasks.
+``POST /reef/scenarios/{scenario}/requests/{request_id}/cancel``
+----------------------------------------------------------------
 
-For Slime, ``save_interval`` counts optimizer steps for sample jobs and rollout iterations for both task and dataset jobs. Checkpoint ``step`` uses the same units. Omit ``save_interval`` for one checkpoint at the end.
+Cancels a training request, by its ``agent_record_id``, and its jobs that have not ended. The trainer commits a
+queued request as ``skipped: "request failed"`` without a job. A job still being prepared is cancelled when it enters
+the queue.
 
-``GET /reef/scenarios/{scenario}/contract`` exposes the parameter JSON Schema.
+**Served by:** `control <services.rst#control>`__
 
-Requirements of a change
-~~~~~~~~~~~~~~~~~~~~~~~~
+**Request:** no body.
 
-Optional ``requires`` lists up to eight ``{name, kind, check, prompt}`` items.
-Kinds are ``permission``, ``env``, ``service`` and ``binary``.
-Clients run checks after user review; Reef never runs them.
-Environment values must not enter requests or trees.
-Optional ``check`` names an environment variable for ``env``; otherwise it is
-a command whose exit code 0 means success. Optional ``prompt`` permits 200 characters.
+**Response:** 200 with ``{scenario, request_id, queued, job}``: whether the request had not ended, and its newest
+job or null.
 
-The optional ``client`` object supplies ``platform``, ``arch``, ``release``
-and up to 64 command-availability booleans. Invalid client fields are ignored.
+``POST /reef/scenarios/{scenario}/train-from``
+----------------------------------------------
 
-Training jobs
--------------
+Sets a component's training start to an artifact and cancels the running job of the old start. The active artifact
+stays. A start is the creation artifact, then the trainer's outputs; a harness sync also moves it.
 
-``GET /reef/scenarios/{scenario}/jobs`` returns ``{scenario, jobs}``: the scenario's training jobs in the jobs queue, oldest first. The data service answers it, and an unknown scenario returns 404.
+**Served by:** `control <services.rst#control>`__
 
-Jobs include ``id``, ``state``, ``parameters``, ``sample_count``, ``sample_kind``,
-``train_from_artifact_id``, originating ``request``, ``checkpoints``, ``result`` and ``error``.
-States are ``queued``, ``assigned``, ``running``, ``finished`` and ``failed``.
-``created_at``, ``started_at`` and ``ended_at`` use ISO 8601 UTC; unset times are null.
-Checkpoints are ordered by ``step`` and include content and metrics.
-``experiment`` links the tracker run when available.
+**Request:** JSON body ``{"artifact_id": "<id>", "component": "<name>"}``; ``component`` for several components.
+Tinker restores the checkpoint with its optimizer state (a base root starts a new one); a harness trainer uses the
+tree; Slime loads the Megatron checkpoint of an artifact of its own save root, and the next job fails for another
+save root or a deleted checkpoint.
 
-Control answers the two cancel routes below. Both return 404 for an unknown scenario.
+**Response:** 200 with ``{scenario, component, artifact_id}``.
 
-``POST /reef/scenarios/{scenario}/jobs/{job_id}/cancel`` returns ``{scenario, job}`` after cancellation:
+**Errors:**
 
-- A queued job fails at once, with the error ``cancelled by request``.
-- A running job fails the same way, and its training worker cancels the run at its next poll.
-- A job that ended stays as it is, so a second cancel changes nothing.
+- 400: an invalid body, an unknown component, no durable bytes, or an artifact that the backend refuses, such as one
+  that no Slime component published.
+- 409: a training commit waits.
 
-The trainer records the failed job's end. Unknown jobs return 404.
+``GET /reef/scenarios/{scenario}/samples``
+------------------------------------------
 
-``POST /reef/scenarios/{scenario}/requests/{request_id}/cancel`` uses the request's ``agent_record_id``. It returns ``{scenario, request_id, queued, job}``:
+Lists the samples in assignment order.
 
-- Queued requests fail with ``cancelled by request`` and ``queued: true``. The trainer commits ``skipped: "request failed"`` without reading samples or submitting a job.
-- Unfinished jobs are cancelled. ``job`` is the request's newest job afterward, or null.
-- Jobs still being prepared are cancelled on entering the queue.
-- Completed requests and repeated cancellations change nothing.
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-A request that the scenario does not have returns 404.
+**Request:** query ``after`` (default 0) and ``limit`` (1 to 1000, default 1000).
 
-Train from an artifact
-----------------------
+**Response:** 200 with ``{scenario, samples, next}``. A sample has ``sample_id``, ``sequence``, ``kind``, ``split``,
+``component`` (its trainer: ``""`` for one trainer, null for an upload), ``group`` (one job trains a group),
+``held_set`` (the assigning set, one row per use) and ``train_counts`` (committed jobs per trainer).
 
-A trainer starts from its creation artifact and advances to its own outputs.
-Harness sync also changes its start.
+``GET /reef/scenarios/{scenario}/next-job``
+-------------------------------------------
 
-``POST /reef/scenarios/{scenario}/train-from`` sets the start to an existing artifact and cancels the running job:
+Shows the samples of the next automatic job, in use order.
 
-Send ``{"artifact_id": "<id>", "component": "<name>"}``; omit ``component``
-for a single-component scenario. The response is ``{scenario, component, artifact_id}``.
-The active serving selection stays unchanged.
+**Served by:** `control <services.rst#control>`__
 
-Tinker restores checkpoint/optimizer state; roots without it start a new optimizer.
-Harness trainers use the artifact's tree. Slime rejects train-from because workers
-continue their own latest checkpoints.
+**Request:** query ``component``, for several trainers.
 
-Malformed requests, unsupported artifacts/components and missing durable bytes return 400.
-Unknown scenarios/artifacts return 404; pending training commits return 409.
+**Response:** 200 with ``{scenario, component, training_mode, samples}``; a sample is ``{sample_id, kind, group,
+component, train_count}``.
+
+``GET /reef/scenarios/{scenario}/sample-processing``
+----------------------------------------------------
+
+Lists control's sample processing tasks, newest first: each one runs the recipe's samples class.
+
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+**Request:** query ``state``, ``before``, ``limit`` (1 to 100, default 50) and ``changed=true``, which hides finished
+tasks that made nothing new (a page reads at most 5,000 tasks).
+
+**Response:** 200 with ``{scenario, enabled, records_waiting, read_at, retention_seconds, counts, tasks, hidden,
+next}``: the kept tasks by state in ``counts``, and the hidden runs in ``hidden``.
+
+``GET /reef/scenarios/{scenario}/sample-processing/{task_id}``
+--------------------------------------------------------------
+
+Reads one task. Finished tasks and their logs expire after ``storage.work-retention-s`` (seven days by default).
+
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+**Request:** no body.
+
+**Response:** 200 with ``id``, ``component``, ``state``, ``attempt_count``, ``created_at``, ``started_at``,
+``ended_at``, ``available_at`` (Unix seconds), ``error``, ``changed``, ``background``, ``records_read``,
+``samples_created``, ``record_sequences``, ``triggers`` and ``progress``. The data query ``group_key`` of
+``stored_by_task`` or ``read_by_task`` finds its samples.
+
+**Errors:**
+
+- 404: a task of another scenario.
+
+``GET /reef/scenarios/{scenario}/sample-processing/{task_id}/logs``
+-------------------------------------------------------------------
+
+Reads the log of one attempt.
+
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+**Request:** query ``attempt`` (default the last), ``after`` (a line number, default -1) and ``limit`` (1 to 1000,
+default 500).
+
+**Response:** 200 with ``{task_id, attempt, attempt_count, running, lines, next}``. A line is ``{number, at, level,
+logger, message}``. A log keeps 2,000 lines per attempt, then a line that says so, and 4,096 characters per line.

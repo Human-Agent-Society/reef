@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 #: The services of a deployment. ``reef serve --service NAME`` runs one in a process; the one-process layout runs
 #: all of them in one process, on the same interfaces.
-SERVICE_NAMES = ("control", "inference", "samples", "training", "evaluation", "data", "harness")
+SERVICE_NAMES = ("control", "inference", "training", "evaluation", "data", "harness")
 
 
 def service_names(names: object) -> frozenset[str]:
@@ -70,10 +70,6 @@ class ServiceSet:
     @property
     def runs_inference(self) -> bool:
         return "inference" in self.names
-
-    @property
-    def runs_samples(self) -> bool:
-        return "samples" in self.names
 
     @property
     def runs_training(self) -> bool:
@@ -152,8 +148,8 @@ class QueueWorker(ServiceWorker):
       count. No worker takes the item for ``first_deferral_seconds``, doubled for each earlier give-back of the item
       for want of capacity (``WorkItem.deferred_attempt_count``), at most ``max_deferral_seconds``. A give-back of a
       worker that stopped does not make the wait longer. The worker goes on to take other items, so one item that
-      finds no capacity does not hold back work that can run. After ``max_deferrals`` such give-backs, the error
-      fails the item as retryable;
+      finds no capacity does not hold back work that can run. The item never fails for want of capacity: it waits
+      until an attempt finds capacity or its producer cancels it;
     - ``WorkLeaseLostError``: the item stays with the worker that holds it now;
     - any other error: the item fails as retryable, until it uses up its attempts.
 
@@ -164,11 +160,12 @@ class QueueWorker(ServiceWorker):
     (``reef.execution.work_logs``).
     """
 
+    #: An optional identifier shared by workers that can cancel the same local runs.
+    run_scope: str | None = None
     permanent_errors: tuple[type[Exception], ...] = (ValueError,)
     keeps_log = False
     first_deferral_seconds = 30.0
     max_deferral_seconds = 600.0
-    max_deferrals = 24
 
     def __init__(
         self,
@@ -209,7 +206,7 @@ class QueueWorker(ServiceWorker):
 
     def finish_item(self, item: WorkItem, result: Mapping[str, JsonValue]) -> None:
         """Commit the result. A worker can include its output writes in this transaction."""
-        self.queue.finish(self.queue_name, item.id, self.worker_id, dict(result))
+        self.queue.finish(self.queue_name, item.id, self.worker_id, dict(result), claim=item)
 
     def start(self) -> None:
         if self.thread is not None:
@@ -252,10 +249,10 @@ class QueueWorker(ServiceWorker):
             return False
         try:
             self.requeue_expired()
-            item = self.queue.take(self.queue_name, self.worker_id, list(self.kinds))
+            item = self.queue.take(self.queue_name, self.worker_id, list(self.kinds), run_scope=self.run_scope)
             if item is not None and self.stopped.is_set():
                 # The stop began during the take: the item has not started, so another worker runs it at once.
-                self.queue.give_back(self.queue_name, item.id, self.worker_id, attempt=item.attempt_count)
+                self.queue.give_back(self.queue_name, item.id, self.worker_id, claim=item)
                 item = None
         except BaseException:
             self.free_slots.release()
@@ -289,7 +286,7 @@ class QueueWorker(ServiceWorker):
         """Run the item that this worker took, and end it."""
         try:
             with LeaseExtender(self.queue, item, self.worker_id) as extender:
-                self.queue.start(self.queue_name, item.id, self.worker_id)
+                self.queue.start(self.queue_name, item.id, self.worker_id, claim=item)
                 result = self.run_item(item, extender.lease_lost)
             self.finish_item(item, result)
         except WorkLeaseLostError:
@@ -297,7 +294,7 @@ class QueueWorker(ServiceWorker):
             return
         except WorkerStoppedError:
             try:
-                self.queue.give_back(self.queue_name, item.id, self.worker_id, attempt=item.attempt_count)
+                self.queue.give_back(self.queue_name, item.id, self.worker_id, claim=item)
             except WorkLeaseLostError:
                 logger.warning("worker %s lost %s", self.worker_id, item.id)
             return
@@ -321,12 +318,14 @@ class QueueWorker(ServiceWorker):
     def defer(self, item: WorkItem, reason: str) -> None:
         """Give ``item`` back with ``reason``, to wait as ``ItemDeferredError`` says. ``item`` is the item as this
         attempt took it, so its deferral count is the stored one: only this attempt can change it while it holds
-        the item."""
-        deferrals = item.deferred_attempt_count
-        if deferrals >= self.max_deferrals:
-            self.fail(item, f"{reason} (given back {deferrals} times)", retryable=True)
-            return
-        delay_seconds = min(self.first_deferral_seconds * 2**deferrals, self.max_deferral_seconds)
+        the item. The queue refuses an error text with surrounding spaces or none, and an exception's message can
+        have them (a sandbox service's answer ends with a newline), so the worker strips ``reason`` first, as
+        ``fail`` does: else the give-back raises, and the item stays held until its lease expires and uses an
+        attempt."""
+        reason = reason.strip() or "waiting for capacity"
+        # The item can wait without limit, so the exponent has a bound: a float holds no ``2**1024``.
+        doublings = min(item.deferred_attempt_count, 32)
+        delay_seconds = min(self.first_deferral_seconds * 2**doublings, self.max_deferral_seconds)
         logger.info("worker %s gives %s back for %.0f s: %s", self.worker_id, item.id, delay_seconds, reason)
         try:
             self.queue.give_back(
@@ -336,7 +335,7 @@ class QueueWorker(ServiceWorker):
                 available_at=time.time() + delay_seconds,
                 error=reason,
                 deferred=True,
-                attempt=item.attempt_count,
+                claim=item,
             )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
@@ -347,9 +346,7 @@ class QueueWorker(ServiceWorker):
         and an exception's message can have them, so the worker strips ``error`` first."""
         error = error.strip() or "the work item failed"
         try:
-            failed = self.queue.fail(
-                self.queue_name, item.id, self.worker_id, error, retryable=retryable, attempt=item.attempt_count
-            )
+            failed = self.queue.fail(self.queue_name, item.id, self.worker_id, error, retryable=retryable, claim=item)
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
             return

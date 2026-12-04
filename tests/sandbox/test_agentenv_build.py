@@ -4,6 +4,7 @@ the state of a template alias that decides whether to build, wait or delete firs
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
 import stat
 import tomllib
@@ -18,10 +19,13 @@ from aiohttp.test_utils import TestServer
 
 from reef.execution.sandbox.agentenv import build as build_module
 from reef.execution.sandbox.agentenv.build import (
+    LAYER_CAPACITY_REFUSAL,
     AgentEnvBuildError,
     AgentEnvTemplates,
     DockerfileBuild,
+    TemplateBuildDeferredError,
     TransientBuildError,
+    build_image,
     dockerfile_build,
     dockerfile_sets_start_command,
     ensure_aenv_template,
@@ -367,3 +371,45 @@ def test_a_500_of_the_agentenv_api_itself_is_not_tried_again(
     assert Path(f"{fake_aenv}.runs").read_text().splitlines() == ["run"]
     with pytest.raises(aiohttp.ClientResponseError, match="500"):
         ensured(FakeAgentEnv([500]), task_build(tmp_path))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("image", [False, True], ids=["template", "image"])
+@pytest.mark.parametrize(
+    ("error", "is_deferred"),
+    [
+        # The proxy's answer while the deployment's layer storage is full. Nginx ends the body with a newline.
+        pytest.param(f"Error: HTTP 503: {LAYER_CAPACITY_REFUSAL}\n", True, id="deferred"),
+        pytest.param("Error: HTTP 503: try later", False, id="other-503"),
+    ],
+)
+def test_a_build_that_the_deployment_defers_fails_at_once_and_another_503_is_built_again(
+    tmp_path: Path, fake_aenv: Path, monkeypatch: pytest.MonkeyPatch, image: bool, error: str, is_deferred: bool
+) -> None:
+    monkeypatch.setenv("FAKE_AENV_MODE", "flaky")
+    monkeypatch.setenv("FAKE_AENV_CREATED", "t1")
+    monkeypatch.setenv("FAKE_AENV_ERROR", error)
+    # A build again must not wait until the waiting template counts as an orphan.
+    monkeypatch.setattr(build_module, "ORPHAN_WAITING_S", 3600.0)
+    # The deadline is far: a deferred build that waited for it would not end in this test.
+    build = dataclasses.replace(task_build(tmp_path, timeout_seconds=3600), image=image)
+    fake = FakeAgentEnv([None, ("t1", "waiting")])
+
+    def run_build() -> None:
+        if image:
+            # An image build reads no template, so the deployment's URL is only written to aenv's credentials.
+            asyncio.run(build_image(AgentEnvTemplates("http://127.0.0.1:9", "key"), build))
+        else:
+            ensured(fake, build)
+
+    if is_deferred:
+        with pytest.raises(TemplateBuildDeferredError, match="defers new template builds") as raised:
+            run_build()
+        assert not isinstance(raised.value, TransientBuildError) and raised.value.template_id == "t1"
+        expected_runs = ["run"]
+    else:
+        run_build()
+        expected_runs = ["run", "run"]
+    assert Path(f"{fake_aenv}.runs").read_text().splitlines() == expected_runs
+    # A template build deletes the waiting template that its failed build made, deferred or not.
+    assert fake.deleted == ([] if image else ["t1"])

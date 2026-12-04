@@ -1,12 +1,15 @@
-"""The generator service as a process ``reef serve`` starts: one more child beside inference, training and HTTP.
+"""The generator process: one more process that ``reef serve`` starts, beside the Reef server and inference.
 
-A deployment with a ``generator`` section gets a ``generator`` service before the HTTP service, which
-depends on it, so ``${endpoints.generator}`` is published by the time the HTTP child and its recipe read
-their configuration. The generator reads the same resolved deployment through ``REEF_CONFIG``; it needs
-no arguments. Its executor is the ``generator`` role of ``execution:``, so a deployment can place it on a
-host with the ``harbor`` command line and the Harbor environment ``generator.environment`` selects (Docker
-by default, or E2B with no Docker on the host) while the rest stays local. It runs under the same
-interpreter as the other children (``REEF_PYTHON``, otherwise the launcher's).
+A deployment with a ``generator`` section gets a ``generator`` process before the Reef server, which depends on
+it, so ``${endpoints.generator}`` is published by the time the Reef server and its recipe read their
+configuration. The generator reads the same resolved deployment through ``REEF_CONFIG``; it needs no arguments.
+Its executor is the ``generator`` role of ``execution:``, so a deployment can place it on a host with the
+``harbor`` command line and the Harbor environment ``generator.environment`` selects (Docker by default, or E2B
+with no Docker on the host) while the rest stays local. It runs under the same interpreter as the other processes
+(``REEF_PYTHON``, otherwise the launcher's).
+
+The generator is not a service (``reef.api.contracts``): it uses no shared store and no work queue, and the
+recipe's task generator calls its HTTP API directly (``reef.samples.generator``).
 """
 
 from __future__ import annotations
@@ -18,12 +21,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from reef.config.loading import DeployConfigError
 from reef.core.config import Settings, config_metadata, config_option
-from reef.deploy.config_utils import DeployConfigError
 from reef.execution.processes import http_readiness_command
 from reef.execution.sandbox.task_environment import checked_task_environment
 
-GENERATOR_SERVICE = "generator"
+GENERATOR_PROCESS = "generator"
 DEFAULT_PORT = 8910
 DEFAULT_CONCURRENCY = 2
 DEFAULT_DESIGNER_TIMEOUT_S = 1800.0
@@ -32,7 +35,7 @@ DEFAULT_READY_TIMEOUT = 60
 
 @dataclass(frozen=True)
 class GeneratorSettings(Settings):
-    """The generator service's own settings; the Reef address, token and served model come from the ``reef`` section.
+    """The generator's own settings; the Reef address, token and served model come from the ``reef`` section.
 
     Values: ``tasks_root`` is a directory path that is not blank. ``port`` is an int in 1..65535. ``concurrency``
     is an int of at least 1. ``designer_timeout_s`` and ``ready_timeout`` are positive. ``designer_api`` is None,
@@ -41,8 +44,8 @@ class GeneratorSettings(Settings):
     environment of every check and rollout.
     ``host`` is a bind address; ``work_dir``, ``agent_host``, ``harbor``, ``designer_url``, ``designer_token`` and
     ``designer_model`` are strings or None, and ``designer_options`` is a mapping or None.
-    Purpose: ``generator_service`` reads the deployment's ``generator`` section into it to start the process;
-    ``reef.deploy.generator_process`` reads it again to build the service.
+    Purpose: ``generator_process_definition`` reads the deployment's ``generator`` section into it to start the process;
+    ``reef.deploy.generator_process`` reads it again to build the server.
     """
 
     tasks_root: str = config_option(help="The directory generated tasks and Harbor job files live under.")
@@ -70,7 +73,7 @@ class GeneratorSettings(Settings):
     )
     concurrency: int = config_option(DEFAULT_CONCURRENCY, help="Rollouts in flight across all rollout requests.")
     designer_url: str | None = config_option(
-        None, help="A Reef service the designer calls go to instead of this deployment's."
+        None, help="A Reef server the designer calls go to instead of this deployment's."
     )
     designer_token: str | None = config_option(None, help="The token for designer-url.")
     designer_model: str | None = config_option(
@@ -115,21 +118,21 @@ class GeneratorSettings(Settings):
             raise ValueError("generator.agent must carry a Harbor agent name or an import_path")
 
 
-def generator_service(config: dict[str, Any]) -> dict[str, Any] | None:
+def generator_process_definition(config: dict[str, Any]) -> dict[str, Any] | None:
     """The generator's process definition, or None when the deployment has no ``generator`` section."""
     section = config.get("generator")
     if section is None:
         return None
     try:
-        generator = GeneratorSettings.from_config(section, setting=GENERATOR_SERVICE)
+        generator = GeneratorSettings.from_config(section, setting=GENERATOR_PROCESS)
     except ValueError as exc:
         raise DeployConfigError(str(exc)) from exc
-    # The same interpreter as every child reef serve starts.
+    # The same interpreter as every process reef serve starts.
     python = os.environ.get("REEF_PYTHON", sys.executable)
     probe_host = "127.0.0.1" if generator.host in ("0.0.0.0", "") else generator.host
     probe_host = f"[{probe_host}]" if ":" in probe_host and not probe_host.startswith("[") else probe_host
     return {
-        "name": GENERATOR_SERVICE,
+        "name": GENERATOR_PROCESS,
         "role": "generator",
         "command": [python, "-m", "reef.deploy.generator_process"],
         "endpoint": f"http://{{host}}:{generator.port}",
@@ -138,14 +141,14 @@ def generator_service(config: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def attach_generator_service(config: dict[str, Any]) -> None:
-    """Put the generator before the HTTP service in ``config["services"]`` and make the HTTP service depend on it."""
-    service = generator_service(config)
-    if service is None:
+def attach_generator_process(config: dict[str, Any]) -> None:
+    """Put the generator before the Reef server in ``config["processes"]`` and make the Reef server depend on it."""
+    generator = generator_process_definition(config)
+    if generator is None:
         return
-    services = config.get("services", [])
-    http = next((entry for entry in services if entry.get("name") == "reef"), None)
-    if http is None:
-        raise DeployConfigError("a generator needs the Reef HTTP service in the deployment")
-    http["depends_on"] = [*http.get("depends_on", []), GENERATOR_SERVICE]
-    config["services"] = [service, *services]
+    processes = config.get("processes", [])
+    server = next((entry for entry in processes if entry.get("name") == "reef"), None)
+    if server is None:
+        raise DeployConfigError("a generator needs the Reef server in the deployment")
+    server["depends_on"] = [*server.get("depends_on", []), GENERATOR_PROCESS]
+    config["processes"] = [generator, *processes]

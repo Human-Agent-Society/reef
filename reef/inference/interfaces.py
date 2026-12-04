@@ -33,6 +33,7 @@ from reef.core.plugins import Plugin
 from reef.core.served_models import ServedArtifact
 from reef.core.values import JsonValue
 from reef.core.weight_layout import WeightFiles
+from reef.storage.coordination.served_models import PHASES, StartupPhase
 
 # -- Identities and errors ----------------------------------------------------
 
@@ -362,14 +363,6 @@ class EngineReplicas:
             "starting": self.starting,
             "replicas": [replica.to_json() for replica in self.replicas],
         }
-
-
-#: The phases of an artifact's startup, in their order (RFC #1283): ``prepare`` (the serving work waits, deploys the
-#: engine, and converts or quantizes the weights), ``start`` (a machine and the weights) and ``load`` (GPU memory,
-#: kernels, CUDA graphs and warm-up). ``reef.inference.startup`` reports them.
-StartupPhase = Literal["prepare", "start", "load"]
-#: The phases, in the order of a startup.
-PHASES: tuple[StartupPhase, ...] = ("prepare", "start", "load")
 
 
 @dataclass(frozen=True)

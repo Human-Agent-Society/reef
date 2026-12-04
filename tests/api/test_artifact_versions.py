@@ -28,14 +28,14 @@ from tests.support.serving import wait_for_serving
 
 from reef.api.app import create_app
 from reef.control.dispatcher import Dispatcher
+from reef.control.trainers.trainer import Trainer
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler
 from reef.observability import TrainFromExperimentEvent, TrainingExperimentContext, TrainingExperimentEvent
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SavedCheckpoint, SnapshotStart
 from reef.train.jobs import JobLoopState
-from reef.train.trainer import Trainer
 
 
 class BlockingBackend(InferenceHandler):
@@ -72,6 +72,27 @@ def restart(tmp_path: Path, backend_factory) -> tuple[Dispatcher, ImportingCompo
 
 
 @pytest.mark.unit
+def test_the_settings_report_the_components_defaults_under_the_recipes_job_parameters(tmp_path) -> None:
+    value, _, _ = dispatcher(tmp_path, job_defaults={"batch_size": 4})
+    value.get_or_create_scenario("math")
+    # What a job of each kind trains with: the recipe names the objective, and the component the batch size.
+    assert value.scenario_settings("math")["job_parameters"] == {
+        kind: {"objective": "sft", "batch_size": 4} for kind in ("trajectory", "task")
+    }
+    value.close()
+
+
+@pytest.mark.unit
+def test_the_settings_report_the_recipes_job_parameters_of_a_component_without_defaults(tmp_path) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    value.get_or_create_scenario("math")
+    assert value.scenario_settings("math")["job_parameters"] == {
+        kind: {"objective": "sft"} for kind in ("trajectory", "task")
+    }
+    value.close()
+
+
+@pytest.mark.unit
 def test_the_status_names_each_components_active_artifact_and_training_start(tmp_path) -> None:
     """Both start at the root snapshot; training moves both, activation moves only the active one, and train-from
     moves only the training start."""
@@ -87,7 +108,7 @@ def test_the_status_names_each_components_active_artifact_and_training_start(tmp
     train(value, 1)
     trained = value.list_artifacts("math")[0]["artifact_id"]
     assert artifacts() == {"active": trained, "training_start": trained}
-    value.activate("math", base)
+    value.serving.activate("math", base)
     assert artifacts() == {"active": base, "training_start": trained}
     value.train_from("math", base)
     assert artifacts() == {"active": base, "training_start": base}
@@ -120,7 +141,7 @@ def test_activate_serves_an_existing_artifact_and_writes_no_new_one(tmp_path) ->
     runtime.restore_order.clear()
     served_before = len(runtime.activated)
 
-    activated = value.activate("math", target["artifact_id"])
+    activated = value.serving.activate("math", target["artifact_id"])
     wait_for_serving(value)
 
     # The snapshot serves as it was made: its own id and bytes, no copy, no new snapshot.
@@ -145,7 +166,7 @@ def test_activate_serves_an_existing_artifact_and_writes_no_new_one(tmp_path) ->
     assert status["commit_number"] == 10
     assert status["last_training_commit"] == last_training_commit
     # Activating the active artifact changes nothing.
-    assert value.activate("math", target["artifact_id"]) == activated
+    assert value.serving.activate("math", target["artifact_id"]) == activated
     assert len(scenario.store.history()) == 10
     value.close()
 
@@ -238,7 +259,7 @@ def test_activation_and_training_start_survive_a_restart(tmp_path) -> None:
     train(value, 1)
     train(value, 2)
     first = value.list_artifacts("math")[-2]
-    activated = value.activate("math", first["artifact_id"])
+    activated = value.serving.activate("math", first["artifact_id"])
     value.train_from("math", created["artifact_id"])
     value.close()
 
@@ -264,7 +285,7 @@ def test_a_lost_activation_record_leaves_the_artifact_the_log_names(tmp_path) ->
     train(value, 2)
     scenario = value.get_or_create_scenario("math")
     newest = scenario.current_snapshot()
-    value.activate("math", value.list_artifacts("math")[-2]["artifact_id"])
+    value.serving.activate("math", value.list_artifacts("math")[-2]["artifact_id"])
     assert isinstance(scenario.store, CommitHistoryScenarioStore)
     last_step = scenario.store.history()[-1].commit_number
     value.close()
@@ -291,7 +312,7 @@ def test_train_from_starts_a_new_experiment_run_segment_and_activate_does_not(tm
     # The creation is the scenario's root snapshot, whose artifact_id is its revision.
     created, target_version = creation["artifact_id"], target["artifact_id"]
 
-    value.activate("math", target_version)
+    value.serving.activate("math", target_version)
     value.train_from("math", created)
     train(value, 3)
     value.registry.experiment_reports.flush()
@@ -459,7 +480,7 @@ def test_a_failed_start_preserves_training_and_reports_inference_failure(tmp_pat
         operation = value.train_from
     else:
         monkeypatch.setattr(training.inference, "activate_checkpoint", fail_restore)
-        operation = value.activate
+        operation = value.serving.activate
     try:
         if component == "training":
             with pytest.raises(RuntimeError, match="restore failed"):

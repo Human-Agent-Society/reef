@@ -1,4 +1,4 @@
-"""Validate process definitions and dependencies, then select their executors."""
+"""Check the processes that ``reef serve`` starts and their dependencies, then select their executors."""
 
 from __future__ import annotations
 
@@ -23,10 +23,10 @@ from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
 
 
-def _service_resources(settings: ExecutorSettings, service: Mapping[str, Any]) -> dict[str, Any]:
-    resources = service.get("resources", {})
+def process_resources(settings: ExecutorSettings, process: Mapping[str, Any]) -> dict[str, Any]:
+    resources = process.get("resources", {})
     if not isinstance(resources, Mapping):
-        raise ValueError("service.resources must be an object of worker launch options")
+        raise ValueError("resources must be an object of worker launch options")
     result = dict(resources)
     for name, value in (
         ("num_cpus", settings.resources.cpus_per_worker),
@@ -37,21 +37,21 @@ def _service_resources(settings: ExecutorSettings, service: Mapping[str, Any]) -
         if (name in result and result[name] != value) or (
             name in settings.options and settings.options[name] != value
         ):
-            raise ValueError(f"service {name} conflicts with executor resources")
+            raise ValueError(f"the process's {name} conflicts with executor resources")
         result[name] = value
     return result
 
 
-def service_executor_selection(config: Mapping[str, Any], service: Mapping[str, Any]) -> ExecutorSelection:
-    # A service's role names the execution.<role> selector it defaults to; only the generator has its own.
-    role = service.get("role", "services")
+def process_executor_selection(config: Mapping[str, Any], process: Mapping[str, Any]) -> ExecutorSelection:
+    # A process's role names the execution.<role> selector it defaults to; only the generator has its own.
+    role = process.get("role", "services")
     settings = (
-        executor_settings(config, service["executor"])
-        if "executor" in service
+        executor_settings(config, process["executor"])
+        if "executor" in process
         else role_executor_settings(config, role)
     )
-    resources = _service_resources(settings, service)
-    local_cuda = service.get("cuda") is not None or "CUDA_VISIBLE_DEVICES" in (service.get("env") or {})
+    resources = process_resources(settings, process)
+    local_cuda = process.get("cuda") is not None or "CUDA_VISIBLE_DEVICES" in (process.get("env") or {})
     return select_executor(
         settings,
         role=role,
@@ -61,9 +61,9 @@ def service_executor_selection(config: Mapping[str, Any], service: Mapping[str, 
     )
 
 
-def service_executor_config(
+def process_executor_config(
     config: Mapping[str, Any],
-    service: Mapping[str, Any],
+    process: Mapping[str, Any],
     run_dir: Path,
     timeout: int,
     config_path: Path,
@@ -71,30 +71,30 @@ def service_executor_config(
     selection: ExecutorSelection | None = None,
     source_root: Path | None = None,
 ) -> ExecutorLaunch:
-    selected = selection or service_executor_selection(config, service)
+    selected = selection or process_executor_selection(config, process)
     settings = selected.settings
     backend = Executor.get_class(settings.backend)
-    resources = _service_resources(settings, service)
+    resources = process_resources(settings, process)
     if issubclass(backend, UniProcExecutor) and (settings.options or resources):
-        raise ValueError("local service execution uses cuda for visibility; resource reservations require Ray/custom")
+        raise ValueError("local process execution uses cuda for visibility; resource reservations require Ray/custom")
     if issubclass(backend, RayExecutor):
-        if service.get("cuda") is not None or "CUDA_VISIBLE_DEVICES" in (service.get("env") or {}):
-            raise ValueError("Ray services must use resources.num_gpus, not cuda/CUDA_VISIBLE_DEVICES")
+        if process.get("cuda") is not None or "CUDA_VISIBLE_DEVICES" in (process.get("env") or {}):
+            raise ValueError("Ray processes must use resources.num_gpus, not cuda/CUDA_VISIBLE_DEVICES")
         options = {**settings.options, **resources}
         env_vars = options.get("runtime_env", {}).get("env_vars", {})
         if "CUDA_VISIBLE_DEVICES" in env_vars:
-            raise ValueError("Ray service runtime_env must not override CUDA_VISIBLE_DEVICES")
+            raise ValueError("a Ray process runtime_env must not override CUDA_VISIBLE_DEVICES")
         if options.get("max_restarts", 0) != 0 or options.get("max_task_retries", 0) != 0:
-            raise ValueError("service executors must not replay process launches")
+            raise ValueError("process executors must not replay process launches")
     worker_class = RayProcessWorker if issubclass(backend, RayExecutor) else ProcessWorker
     return ExecutorLaunch(
         backend=backend,
         options=settings.options,
-        launch_timeout_s=float(service.get("ready_timeout", timeout)),
+        launch_timeout_s=float(process.get("ready_timeout", timeout)),
         workers=(
             WorkerSpec(
                 worker_class,
-                args=(dict(config), [dict(service)], run_dir, timeout, config_path),
+                args=(dict(config), [dict(process)], run_dir, timeout, config_path),
                 kwargs={"source_root": source_root},
                 options=resources,
             ),
@@ -111,74 +111,74 @@ def _command_list(value: Any) -> bool:
     )
 
 
-def validate_services(config: Mapping[str, Any], config_path: str | Path) -> list[dict[str, Any]]:
-    """Services with valid commands and unique names, checked before any process starts."""
-    services = config.get("services")
-    if not isinstance(services, list) or not services:
-        raise DeployConfigError(f"config {config_path} must declare a non-empty 'services' list")
+def validate_processes(config: Mapping[str, Any], config_path: str | Path) -> list[dict[str, Any]]:
+    """The processes ``reef serve`` starts, checked before any of them starts, in dependency order."""
+    processes = config.get("processes")
+    if not isinstance(processes, list) or not processes:
+        raise DeployConfigError(f"config {config_path} must declare a non-empty 'processes' list")
     names: list[str] = []
-    for index, service in enumerate(services):
-        if not isinstance(service, dict):
+    for index, process in enumerate(processes):
+        if not isinstance(process, dict):
             raise DeployConfigError(
-                f"config {config_path}: services[{index}] must be an object, not {type(service).__name__}"
+                f"config {config_path}: processes[{index}] must be an object, not {type(process).__name__}"
             )
-        name = service.get("name")
+        name = process.get("name")
         if not isinstance(name, str) or not name.strip():
-            raise DeployConfigError(f"config {config_path}: services[{index}] must have a non-empty 'name'")
+            raise DeployConfigError(f"config {config_path}: processes[{index}] must have a non-empty 'name'")
         if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
-            raise DeployConfigError(f"invalid service name {name!r}; use letters, digits, '_' or '-'")
-        command = service.get("command")
+            raise DeployConfigError(f"invalid process name {name!r}; use letters, digits, '_' or '-'")
+        command = process.get("command")
         valid_string = isinstance(command, str) and bool(command.strip())
         valid_list = _command_list(command)
         if not valid_string and not valid_list:
             raise DeployConfigError(
-                f"config {config_path}: services[{index}] must have a non-empty 'command' string or list of strings"
+                f"config {config_path}: processes[{index}] must have a non-empty 'command' string or list of strings"
             )
         names.append(name)
     duplicates = sorted({name for name in names if names.count(name) > 1})
     if duplicates:
         raise DeployConfigError(
-            f"config {config_path}: service names must be unique; duplicated: {', '.join(duplicates)}"
+            f"config {config_path}: process names must be unique; duplicated: {', '.join(duplicates)}"
         )
     endpoints = config.get("endpoints", {})
     if not isinstance(endpoints, Mapping):
         raise DeployConfigError("endpoints must be an object")
-    for service in services:
-        dependencies = service.get("depends_on", [])
+    for process in processes:
+        dependencies = process.get("depends_on", [])
         if not isinstance(dependencies, list) or any(not isinstance(dep, str) for dep in dependencies):
-            raise DeployConfigError(f"service {service['name']!r}: depends_on must be a list of names")
+            raise DeployConfigError(f"process {process['name']!r}: depends_on must be a list of names")
         if any(dep not in names for dep in dependencies):
-            raise DeployConfigError(f"service {service['name']!r}: unknown dependency")
-        if "ready" in service and not isinstance(service["ready"], str) and not _command_list(service["ready"]):
+            raise DeployConfigError(f"process {process['name']!r}: unknown dependency")
+        if "ready" in process and not isinstance(process["ready"], str) and not _command_list(process["ready"]):
             raise DeployConfigError(
-                f"service {service['name']!r}: ready must be a string or non-empty list of strings"
+                f"process {process['name']!r}: ready must be a string or non-empty list of strings"
             )
         for field in ("cwd", "endpoint", "advertise_host"):
-            if field in service and not isinstance(service[field], str):
-                raise DeployConfigError(f"service {service['name']!r}: {field} must be a string")
-        if service.get("role", "services") not in ("services", "generator"):
-            raise DeployConfigError(f"service {service['name']!r}: role must be services or generator")
-        if not isinstance(service.get("env", {}), Mapping):
-            raise DeployConfigError(f"service {service['name']!r}: env must be an object")
+            if field in process and not isinstance(process[field], str):
+                raise DeployConfigError(f"process {process['name']!r}: {field} must be a string")
+        if process.get("role", "services") not in ("services", "generator"):
+            raise DeployConfigError(f"process {process['name']!r}: role must be services or generator")
+        if not isinstance(process.get("env", {}), Mapping):
+            raise DeployConfigError(f"process {process['name']!r}: env must be an object")
         try:
-            ready_timeout = float(service.get("ready_timeout", config.get("ready_timeout", 3600)))
+            ready_timeout = float(process.get("ready_timeout", config.get("ready_timeout", 3600)))
             if not math.isfinite(ready_timeout):
                 raise ValueError("ready_timeout must be finite")
             if ready_timeout <= 0:
                 raise ValueError("ready_timeout must be positive")
-            service_executor_config(config, service, Path("."), 3600, Path(config_path))
+            process_executor_config(config, process, Path("."), 3600, Path(config_path))
         except (ValueError, TypeError, ImportError, AttributeError) as exc:
-            raise DeployConfigError(f"service {service['name']!r}: {exc}") from exc
+            raise DeployConfigError(f"process {process['name']!r}: {exc}") from exc
 
     # Stable dependency order, rather than relying on hand-ordered YAML lists.
-    by_name = {service["name"]: service for service in services}
+    by_name = {process["name"]: process for process in processes}
     ordered: list[dict[str, Any]] = []
     visiting: set[str] = set()
     visited: set[str] = set()
 
     def visit(name: str) -> None:
         if name in visiting:
-            raise DeployConfigError(f"service dependency cycle at {name!r}")
+            raise DeployConfigError(f"process dependency cycle at {name!r}")
         if name in visited:
             return
         visiting.add(name)
