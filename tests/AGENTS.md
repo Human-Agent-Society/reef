@@ -73,6 +73,10 @@ during a directory-only migration.
 Update it when moving a listed module or adding a wheel-compatible contract.
 These tests run outside the checkout and must not import Reef from source.
 The source and sandbox jobs still collect all of `tests/`.
+A pull request runs these contracts when a change can make the wheel differ
+from the source tree, or can make the listed modules, their helpers, or recipes
+need a package outside the wheel; `.github/scripts/select_wheel_suite.py`
+lists those changes. Pushes to `main` always run them.
 
 Run `python .github/scripts/check_test_layout.py` from the repository root.
 The check rejects misplaced test modules and invalid wheel-suite entries; it

@@ -281,11 +281,9 @@ def changing_rules(workspace, services) -> None:
 
 @pytest.fixture
 def real_lfs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Git and Git LFS without the user's configuration, and trainers that look at a running job often: a
-    trainer's worker polls a job every ``POLL_SECONDS``, which is 2 seconds in a deployment."""
+    """Git and Git LFS without the user's configuration."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
-    monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.05)
 
 
 @pytest.mark.integration

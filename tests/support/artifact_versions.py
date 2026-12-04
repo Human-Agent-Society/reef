@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import time
-
 from tests.support import records
 from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.polling import became_true
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 from reef.artifact import InMemoryRepositoryBackend
@@ -125,8 +124,6 @@ def train(dispatcher: Dispatcher, index: int) -> None:
     finished = finished_jobs(dispatcher)
     dispatcher.accept_record(inference(index, dispatcher.get_or_create_scenario("math").serving_artifact_id()))
     dispatcher.accept_record(report(index))
-    for _ in range(5000):
-        if finished_jobs(dispatcher) > finished:
-            return
-        time.sleep(0.001)
-    raise AssertionError("async training did not finish its job")
+    # Each check builds the whole status, so a shorter interval mostly takes processor time from the job.
+    if not became_true(lambda: finished_jobs(dispatcher) > finished, timeout_seconds=10.0, interval_seconds=0.02):
+        raise AssertionError("async training did not finish its job")
