@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from typing import Any
 
-from reef.api.serving import ENGINES, NONE, prepare_engine_serving, serving_mode
+from reef.api.assembly.serving import ENGINES, NONE, prepare_engine_serving, serving_mode
 from reef.config.loading import DeployConfigError, config_value
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings

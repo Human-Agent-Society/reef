@@ -272,7 +272,7 @@ def test_selected_recipe_help_works_without_optional_gpu_modules(tmp_path):
 
 
 def test_training_recipe_resolves_fields_once_before_connecting(extension, monkeypatch):
-    from reef.api import assembly
+    from reef.api.assembly import server as assembly
     from reef.config.settings import ServiceSettings
 
     resolved = []

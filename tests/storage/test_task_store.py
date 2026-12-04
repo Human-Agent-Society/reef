@@ -11,7 +11,7 @@ from typing import Any, Self
 
 import pytest
 
-from reef.api.assembly import build_dispatcher
+from reef.api.assembly.server import build_dispatcher
 from reef.config.settings import ServiceSettings
 from reef.core.config import config_option
 from reef.core.errors import ScenarioDeletedError

@@ -23,7 +23,7 @@ from weakref import WeakKeyDictionary
 from tests.support.strategies import resolve_method, resolve_task_scorer
 from tests.support.trajectories import recorded_trajectory
 
-from reef.api.assembly import with_harness_components
+from reef.api.assembly.server import with_harness_components
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.job_data import TrajectorySample

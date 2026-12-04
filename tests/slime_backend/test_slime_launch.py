@@ -8,7 +8,7 @@ import pytest
 from tests.support.runtime_stubs import StubTrainingComponent
 
 from recipes.sao.recipe import SAORecipe
-from reef.api.serving import serving_runtime_config
+from reef.api.assembly.serving import serving_runtime_config
 from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat

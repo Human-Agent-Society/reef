@@ -6,7 +6,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from reef.api import assembly
+from reef.api.assembly import server as assembly
 from reef.api.auth import create_authentication_middleware
 from reef.api.cors import configure_browser_access
 from reef.config.parsing import service_config_from_mapping

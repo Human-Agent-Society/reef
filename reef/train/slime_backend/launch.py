@@ -3,7 +3,7 @@
 Slime trains in the Reef server's process: the runtime factory builds a
 ``SlimeTrainingComponent`` that owns its Ray session and training workers.
 Serving is not Slime's: the deployment's ``inference`` section configures it
-(``reef.api.serving``), and an activated checkpoint reaches the
+(``reef.api.assembly.serving``), and an activated checkpoint reaches the
 serving engines as files. Each job runs in a driver of its own, which Slime
 places. Slime's native options in ``training.options`` reach it unread,
 including those of the rollout engines that a task job's rollouts call

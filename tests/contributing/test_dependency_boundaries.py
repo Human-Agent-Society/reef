@@ -249,7 +249,7 @@ def test_http_app_requires_dispatcher_without_selecting_storage() -> None:
         for target in _imports_of(imported, "reef.storage")
     )
     assert _imports_of(imported, "reef.control.dispatcher.build_default_dispatcher") == []
-    assert _imports_of(imported, "reef.api.assembly") == []
+    assert _imports_of(imported, "reef.api.assembly.server") == []
     assert inspect.signature(module.create_app).parameters["dispatcher"].default is inspect.Parameter.empty
 
 
@@ -666,8 +666,8 @@ def test_only_the_training_service_builds_a_training_component() -> None:
                 and called.value.id == "HarnessTrainingComponent"
             ):
                 built.setdefault(str(path.relative_to(REPO_ROOT)), []).append(called.attr)
-    assert built == {"reef/api/assembly.py": list(builders)}
-    assembly = ast.parse((REPO_ROOT / "reef/api/assembly.py").read_text(encoding="utf-8"))
+    assert built == {"reef/api/assembly/server.py": list(builders)}
+    assembly = ast.parse((REPO_ROOT / "reef/api/assembly/server.py").read_text(encoding="utf-8"))
     guarded = [
         ast.unparse(node.test)
         for node in ast.walk(assembly)

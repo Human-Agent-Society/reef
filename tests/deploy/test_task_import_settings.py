@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from tests.support.task_service_stubs import task_for
 
-from reef.api.assembly import build_dispatcher
+from reef.api.assembly.server import build_dispatcher
 from reef.config.layout import translate_layout
 from reef.config.parsing import normalize_service_config, service_config_from_mapping
 from reef.config.settings import ServiceSettings

@@ -18,7 +18,7 @@ from sqlalchemy import func, select
 from tests.support.conversations import conversation
 from tests.support.trajectories import policy_trajectory
 
-from reef.api.assembly import build_dispatcher
+from reef.api.assembly.server import build_dispatcher
 from reef.config.settings import ServiceSettings
 from reef.core.atif_payloads import canonical_json
 from reef.core.errors import ReefError

@@ -41,7 +41,7 @@ GENERATED_TASK_RECIPE = "reef.recipe.generated_tasks:GeneratedTaskRecipe"
 
 
 def test_configured_handler_rejects_a_function() -> None:
-    from reef.api.serving import inference_handler_factory_for
+    from reef.api.assembly.serving import inference_handler_factory_for
 
     with pytest.raises(ValueError, match="must name a class that inherits InferenceHandler"):
         inference_handler_factory_for("reef.inference.http:provider_request_headers")
@@ -428,7 +428,7 @@ def test_build_dispatcher_rejects_recipe_settings_nothing_consumes(stub_reposito
 
 @pytest.mark.unit
 def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured_inference_handler() -> None:
-    from reef.api.serving import serving_runtime_config
+    from reef.api.assembly.serving import serving_runtime_config
     from reef.config.training import training_deployment_for
     from reef.core.weight_layout import ArtifactFormat
     from reef.inference.sglang.chat import SGLangInferenceHandler
@@ -603,7 +603,7 @@ def test_reef_token_is_service_owned_and_never_reaches_the_recipe() -> None:
     """``reef.token`` feeds ``ServiceSettings.tokens`` under another name; the
     recipe-owned remainder of the section must still exclude it, or every
     training recipe would reject the cookbook configs as unconsumed settings."""
-    from reef.api.assembly import _recipe_owned_settings
+    from reef.api.assembly.server import _recipe_owned_settings
 
     config = {"reef": {"recipe": "openclawrl", "token": "secret", "tokens": ["next"], "batch_size": 2}}
     owned = _recipe_owned_settings(deploy.service_config_from_mapping(config))

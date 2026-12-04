@@ -37,7 +37,7 @@ from tests.routing.routing_fakes import (
 
 import reef.routing.preview as routing_preview
 from reef.api.app import CONTROL_APPLICATION, create_app
-from reef.api.assembly import build_app
+from reef.api.assembly.server import build_app
 from reef.api.errors import translate_error
 from reef.api.lifecycle import REQUEST_ACCEPTANCE, LifecycleSettings
 from reef.api.web import MAX_REQUEST_BYTES

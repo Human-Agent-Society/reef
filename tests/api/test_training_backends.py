@@ -19,8 +19,8 @@ from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.trainers import recipe_trainer
 from tests.support.training_deployment import LocalDeployment
 
-from reef.api import assembly
-from reef.api.assembly import _training_recipe
+from reef.api.assembly import server as assembly
+from reef.api.assembly.server import _training_recipe
 from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
@@ -158,7 +158,7 @@ def test_a_failed_recipe_build_closes_the_component_and_shuts_down_its_runtime(t
     def refuse(*args, **kwargs):
         raise ValueError("bad recipe config")
 
-    monkeypatch.setattr("reef.api.assembly.load_recipe", refuse)
+    monkeypatch.setattr("reef.api.assembly.server.load_recipe", refuse)
     with pytest.raises(ValueError, match="bad recipe config"):
         _training_recipe(SAORecipe, service_config_from_mapping(config), {}, runs_training=True)
     assert Path(f"{marker}.closed").exists()
@@ -256,7 +256,7 @@ class NoTrainingStack:
         if fullname.split('.')[0] in BLOCKED:
             raise RuntimeError('unexpected training dependency: ' + fullname)
 sys.meta_path.insert(0, NoTrainingStack())
-from reef.api.services import build_service_app
+from reef.api.assembly.services import build_service_app
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.config.parsing import service_config_from_mapping
 directory = Path(sys.argv[1])

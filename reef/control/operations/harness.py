@@ -460,7 +460,7 @@ class RequestView:
     Values: ``request`` is the request, with its ID; ``created_at`` is when control queued it, in seconds since the
     epoch, or None when only the catalog row that settled it still records the request.
 
-    Purpose: ``request_view`` makes it; ``harness_request_progress`` and ``reef.api.request_page`` read it.
+    Purpose: ``request_view`` makes it; ``harness_request_progress`` and ``reef.api.pages.request`` read it.
     """
 
     request: TrainingRequest

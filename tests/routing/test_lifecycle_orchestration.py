@@ -13,7 +13,7 @@ from typing import NoReturn
 import pytest
 import yaml
 
-from reef.api.services import SERVICE_APPS, build_service_app
+from reef.api.assembly.services import SERVICE_APPS, build_service_app
 from reef.config.settings import ServiceSettings
 from reef.deploy import orchestrator
 from reef.routing.containers import ContainerRuntime

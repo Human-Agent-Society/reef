@@ -14,7 +14,7 @@ from tests.support.config_helpers import connect_training_objects
 from tests.support.job_data import job_data_ref
 from tests.support.runtime_stubs import RunningEngines
 
-from reef.api.serving import serving_runtime_config
+from reef.api.assembly.serving import serving_runtime_config
 from reef.artifact.artifact import Artifact
 from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping

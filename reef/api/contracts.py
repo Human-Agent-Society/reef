@@ -1,7 +1,7 @@
 """The service contracts of Reef: every service, every work queue between them, and what a recipe adds to each.
 
 A deployment runs seven services (``reef.execution.workers.SERVICE_NAMES``). ``reef serve`` runs all of them in one
-process; ``reef serve --service NAME`` runs one (``reef.api.services``). Services never call each other: they share
+process; ``reef serve --service NAME`` runs one (``reef.api.assembly.services``). Services never call each other: they share
 one store, and a service asks another for work by adding an item to a work queue of that store. ``SERVICES`` says
 what each service does, which HTTP routes it answers, which stores it uses and what a recipe adds to it. ``QUEUES``
 holds the contract of every queue (``reef.storage.coordination.contracts.QueueContract``): its items, who adds them

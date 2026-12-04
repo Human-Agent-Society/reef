@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import event, func, select
 from tests.support.conversations import conversation
 
-from reef.api.assembly import build_dispatcher
+from reef.api.assembly.server import build_dispatcher
 from reef.config.settings import ServiceSettings
 from reef.storage.data.segments import (
     LocalSegmentStore,

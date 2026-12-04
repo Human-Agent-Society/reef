@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from reef.api.assembly import connect_weight_objects
+from reef.api.assembly.server import connect_weight_objects
 from reef.config.loading import load_config
 from reef.deploy.orchestrator import resolve_deployment_config
 

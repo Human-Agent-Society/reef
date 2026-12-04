@@ -21,10 +21,10 @@ from typing import Any
 from aiohttp import web
 
 from reef.api.app import create_app
+from reef.api.assembly.serving import serving_runtime_config
 from reef.api.auth import evaluation_token_for
 from reef.api.lifecycle import LifecycleSettings
 from reef.api.routed_inference import InferenceRetryPolicy
-from reef.api.serving import serving_runtime_config
 from reef.artifact.repository import ConfigurableRepositoryBackendFactory, RepositoryBackendContext
 from reef.artifact.sources import ArtifactSources
 from reef.config.settings import ServiceSettings, service_owned_keys
@@ -128,7 +128,7 @@ def connect_weight_objects(
 
     The result holds the facts of the selected training backend, which come from the component config alone
     (``training_backend_facts``), and the serving runtime, which comes from the deployment's ``inference``
-    settings and the facts' ``artifact_format`` (``reef.api.serving``). With ``runs_training``, the
+    settings and the facts' ``artifact_format`` (``reef.api.assembly.serving``). With ``runs_training``, the
     process is a training service, and the result also holds the training component, built for the recipe's
     ``default_parameters`` and the ``objectives`` that it provides. No other process builds it: control reads the facts and asks the training service
     through the jobs queue (``reef.train.service.worker``). The deployment's ``training.objectives``

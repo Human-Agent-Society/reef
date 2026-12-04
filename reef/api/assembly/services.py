@@ -33,7 +33,7 @@ from pathlib import Path
 from aiohttp import web
 
 from reef.api.app import create_data_app, create_harness_app
-from reef.api.assembly import (
+from reef.api.assembly.server import (
     build_app,
     build_artifact_backend,
     build_data_store,

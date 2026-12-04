@@ -11,8 +11,8 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_backend_plugin import MemoryArtifactBackend
 from tests.support.inference import wait_for_inference
 
-from reef.api import assembly
 from reef.api.app import get_dispatcher
+from reef.api.assembly import server as assembly
 from reef.artifact import GitLFSRepositoryBackendFactory, RepositoryBackendContext, git_lfs
 from reef.config.layout import translate_layout
 from reef.config.parsing import service_config_from_mapping

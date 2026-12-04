@@ -14,7 +14,7 @@ from tests.support.trajectories import policy_trajectory
 from recipes.openclawrl import OpenClawRLJobData, OpenClawRLRecipe
 from recipes.sao import SAOJobData, SAORecipe
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe
-from reef.api.assembly import load_named_recipe
+from reef.api.assembly.server import load_named_recipe
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
