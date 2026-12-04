@@ -1,7 +1,7 @@
 """Storage contracts and values for the published Harbor tasks of a scenario.
 
 A task store holds published tasks, each in the train or eval split. A
-record-to-sample stage generates them. The stage saves each generation job in
+samples class generates them. The stage saves each generation job in
 the store before any rollout. A generation holds its source record ids and the
 directories of its candidate tasks. Each candidate then gets one outcome: the
 stage publishes it to a split, or rejects it with a reason.
@@ -47,6 +47,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -95,7 +96,7 @@ class TaskCandidate:
     ``error``, the reason. A pending candidate has neither.
 
     Purpose: ``TaskStore`` makes it in ``GenerationState.candidates``. The
-    record-to-sample stage reads the task directory (``TaskStore.path``) and the
+    samples class reads the task directory (``TaskStore.path``) and the
     outcome, to validate, publish or run the candidate, also after a restart.
     """
 
@@ -185,7 +186,7 @@ class TaskStore(ABC):
     candidate order, each name once: the first candidate that published it.
     Candidates that publish one name have the same files and split.
 
-    Purpose: a record-to-sample stage writes its generations and publishes their
+    Purpose: a samples class writes its generations and publishes their
     candidates. Readers take the published tasks of a split (``tasks``) and their
     directories (``path``). The stage that writes the store keeps its own
     durable state about its tasks in ``D``. It keeps the state that changes in
@@ -323,7 +324,7 @@ class TaskStorage(ABC):
     def open(self, name: str) -> TaskStore:
         """Open the task store ``name``. A store that holds nothing yet is empty.
 
-        Each record-to-sample stage uses its own ``name``.
+        Each samples class uses its own ``name``.
         """
 
 
@@ -370,6 +371,15 @@ class TaskFileStore(Plugin, ABC):
         must not change it. Raises ``TaskStoreError`` if the store does not
         hold the digest.
         """
+
+    def hold(self, path: Path) -> AbstractContextManager[None]:
+        """Keep ``path``, a directory that ``path`` returned, on disk until the block ends.
+
+        A reader that uses a directory for long, such as an evaluation trial, holds it. The default holds nothing:
+        it is for a store whose directories stay. A store that removes the directories of its local cache overrides
+        this method, and removes no held directory.
+        """
+        return nullcontext()
 
     @abstractmethod
     def contains(self, partition: str, digest: str, name: str) -> bool:
@@ -627,7 +637,7 @@ class LocalTaskFileStore(TaskFileStore):
     The layout is ``<directory>/<scenario key>/<digest>/<task name>/``. The
     store writes a copy under ``<directory>/.staging`` first, and then renames
     it into place. The store never reads ``.staging``. An interrupted copy can
-    stay there. An operator can delete it while no Reef service runs. Without
+    stay there. An operator can delete it while no Reef server runs. Without
     a directory, the store uses a temporary directory and deletes it on
     ``close``. The store creates its directories on the first ``write``.
     """

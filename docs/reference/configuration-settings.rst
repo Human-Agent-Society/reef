@@ -12,10 +12,10 @@ Keys accept hyphens or underscores unless stated otherwise.
 - ``object``: nested keys or backend options.
 - ``plugin``: a built-in name, ``package.module:ClassName``, or an object with ``module`` and ``config``.
 
-Service
--------
+Server
+------
 
-HTTP services, authentication and scenario limits.
+The Reef server: its address, authentication and scenario limits.
 
 .. container:: config
 
@@ -32,10 +32,10 @@ HTTP services, authentication and scenario limits.
        Serve without bearer tokens on an address that other machines can reach. When false, startup refuses a reef.host that is not loopback unless a token is set.
 
    ``reef.served-url`` : string : unset
-       URL at which a composite recipe's own evaluation calls reach this service (default: the bind address, loopback for a wildcard). Set it when the tasks run on another host; other recipes ignore it.
+       URL at which a composite recipe's own evaluation calls reach the model routes (default: the bind address, loopback for a wildcard). Set it to the inference service's address in a split deployment, or when the tasks run on another host; other recipes ignore it.
 
    ``reef.console-origins`` : list : []
-       Exact HTTP(S) origins of the browser consoles that may call the service, as a JSON/YAML list, with no path or wildcard. Empty allows no console.
+       Exact HTTP(S) origins of the browser consoles that may call the Reef server, as a JSON/YAML list, with no path or wildcard. Empty allows no console.
 
    ``reef.routing-manifest`` : string : unset
        Path of the manifest that routes requests among external targets, for a record-only recipe. Unset turns routing off; reef.routing-deployment holds the router's settings.
@@ -59,13 +59,13 @@ HTTP services, authentication and scenario limits.
        Semantic Router settings as a JSON/YAML object; reef serve owns the router unless the lifecycle is external.
 
    ``reef.token`` : string : unset
-       One accepted bearer token. The service also accepts each token of reef.tokens.
+       One accepted bearer token. The Reef server also accepts each token of reef.tokens.
 
    ``reef.run-dir`` : string : .reef/run
-       Service log directory.
+       Log directory of the processes that reef serve starts.
 
    ``reef.ready-timeout`` : integer : 30
-       Readiness deadline of the HTTP service in seconds; with Slime or Reef's serving engines it is at least training.ready-timeout. When set, it is also the deadline of a standalone local engine.
+       Readiness deadline of the Reef server in seconds; with Slime or Reef's serving engines it is at least training.ready-timeout. When set, it is also the deadline of a standalone local engine.
 
    ``harness.inference-url`` : string : unset
        URL at which clients reach the inference service: a client's harness layer sends its model calls there (default: the address the client gave). Set it when the inference service has its own address.
@@ -315,6 +315,9 @@ Request providers and engines that serve trained weights.
    ``inference.remote.slot-urls`` : list : []
        Base URLs of further components, each different from inference.remote.url and from each other. Each one serves one more full-weight checkpoint; adapter artifacts refuse it.
 
+   ``inference.remote.shared-filesystem`` : boolean : false
+       Whether the components see the control plane's files at the same paths. A full-weight load then sends the path instead of uploading the files; each component must run with --shared-filesystem. reef serve sets it for the component that it starts on its own host.
+
 Training
 --------
 
@@ -335,7 +338,10 @@ Training backend and teacher engine.
        Startup deadline in seconds of the inference component and the teacher engine; a positive integer. With Slime or serving engines, reef.ready-timeout is at least this value.
 
    ``training.options`` : object : {}
-       Options owned by the selected training backend. For Slime, they are its native flags without the leading dashes.
+       Options owned by the selected training backend. For Slime, they are its native flags without the leading dashes; a relative path in a path flag, such as save or save-hf, resolves against the working directory of the Reef process.
+
+   ``training.objectives`` : object : unset
+       The algorithm classes of the recipe by training backend: {<backend>: {objectives: {<name>: package.module:ClassName}, loss_families: {<family>: package.module:ClassName}}}. Omitted is the recipe class's own objectives.
 
    ``training.timeout-s`` : number : unset
        Seconds that one call to Slime's training workers or to the Tinker service may take; a positive number. Unset: 14400 with Slime; Tinker waits as long as its SDK does.
@@ -446,11 +452,17 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.implementation`` : string : recipe
        Recipe of the deployment: recipe (records only), a package.module:ClassName, or the name of a YAML preset under REEF_RECIPE_CONFIG_DIR.
 
+   ``recipe.algorithm`` : object : {}
+       Options of the recipe's algorithm, by name. On Slime, each option is the flag <algorithm>-<name>, and Reef also sets loss-type to the algorithm's. Other backends take no algorithm options. The older key recipe.objective still loads.
+
+   ``recipe.report`` : string : unset
+       The report type of the recipe, a package.module:ClassName of a Report class. Omitted is the recipe's own report type. A composite recipe sets it on each component.
+
    ``activation`` : object : unset
        Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated or a package.module:ClassName) and config (review_kinds for always, min_mean_score for evaluated). Omitted is always.
 
    ``pipeline`` : object : unset
-       Pipeline stages as a JSON/YAML object: record2sample and sample2job, each with config and an optional module, a package.module:ClassName. Without module, the stage is the recipe's own class.
+       The recipe's samples class and jobs class as a JSON/YAML object: samples and jobs (older keys record2sample and sample2job), each with an optional module, a package.module:ClassName. Without module, the class is the recipe's own. A file sets their config in recipe.samples and recipe.jobs.
 
 **recipe.config.** Every recipe has ``training-mode``.
 
@@ -503,115 +515,121 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.runtime.parameterization`` : string : lora
        lora: each snapshot is a LoRA's manifest; full: Spindle's full-parameter snapshots.
 
-**pipeline.sample2job.config.** Every built-in sample-to-job stage that trains on records.
+**recipe.jobs.** Every built-in jobs class that trains on records.
 
 .. container:: config
 
-   ``pipeline.sample2job.config.buffer-size`` : integer : unset
+   ``recipe.jobs.buffer-size`` : integer : unset
        The most samples that one automatic job takes, beside the rest of a group; a positive integer, at least job-samples. Omitted takes job-samples; on the generated-task stage it takes 4 when that is more.
 
-   ``pipeline.sample2job.config.job-samples`` : integer : unset
+   ``recipe.jobs.job-samples`` : integer : unset
        The fewest samples one job trains, a positive integer. Required for weight training; the generated-task stage and a harness evolution stage default it to 1.
 
-**pipeline.sample2job.config.** The stages ``TraceJobData`` and ``TrainTaskJobData`` of harness evolution.
+**recipe.jobs.** The jobs classes ``TraceJobData`` and ``TrainTaskJobData`` of harness evolution.
 
 .. container:: config
 
-   ``pipeline.sample2job.config.evaluation-split`` : boolean : false
+   ``recipe.jobs.evaluation-split`` : boolean : false
        Whether each job names the task paths of the scenario's eval split, which a harness step evaluates on. A harness recipe sets it from evolution.evaluation.imported_tasks.
 
-**pipeline.record2sample.config.** The stage ``TrajectorySamples``.
+**recipe.samples.** The samples class ``TrajectorySamples``.
 
 .. container:: config
 
-   ``pipeline.record2sample.config.trajectory-idle-seconds`` : number : 300
+   ``recipe.samples.trajectory-idle-seconds`` : number : 300
        The seconds without a continuing call after which a trajectory ends and trains.
 
-**pipeline.record2sample.config.** The stage ``DistillSamples``.
+**recipe.samples.** The samples class ``DistillSamples``.
 
 .. container:: config
 
-   ``pipeline.record2sample.config.accept-multi-turn-policy-samples`` : boolean : false
+   ``recipe.samples.accept-multi-turn-policy-samples`` : boolean : false
        Train a report's trajectory of several model calls as one multi-turn sample; otherwise the report trains only the last call of its trajectory.
 
-   ``pipeline.record2sample.config.realign-threshold`` : integer : 1024
+   ``recipe.samples.realign-threshold`` : integer : 1024
        Tokens a multi-turn sample may realign where a later prompt rewrote an earlier response.
 
-   ``pipeline.record2sample.config.scaffold-tolerance`` : integer : 0
+   ``recipe.samples.scaffold-tolerance`` : integer : 0
        Tokens at the end of a prompt that the next prompt's history may drop, such as a thinking template's scaffold; the sample keeps them, and the response after them trains.
 
-   ``pipeline.record2sample.config.max-teacher-tokens`` : integer : 0
+   ``recipe.samples.max-teacher-tokens`` : integer : 0
        The longest teacher sequence the trainer scores; a longer sample does not train. 0 is no limit.
 
-**pipeline.record2sample.config.** The stage ``SFTSamples``.
+**recipe.samples.** The samples class ``SFTSamples``.
 
 .. container:: config
 
-   ``pipeline.record2sample.config.target`` : string : demonstration
+   ``recipe.samples.target`` : string : demonstration
        The response to train: demonstration (the report's teacher_context) or response (the recorded response).
 
-   ``pipeline.record2sample.config.max-tokens`` : integer : 0
+   ``recipe.samples.max-tokens`` : integer : 0
        The maximum tokens in a sample; a longer sample does not train. 0 disables the limit.
 
-**pipeline.record2sample.config.** The stage ``GeneratedTaskSamples``.
+**recipe.samples.** The samples class ``GeneratedTaskSamples``.
 
 .. container:: config
 
-   ``pipeline.record2sample.config.rounds`` : integer : 0
+   ``recipe.samples.rounds`` : integer : 0
        The rounds of task generation; 0 generates nothing. A round counts when its generation finishes or runs out of attempts.
 
-   ``pipeline.record2sample.config.jobs-per-round`` : integer : 1
+   ``recipe.samples.jobs-per-round`` : integer : 1
        The finished task jobs after which the next round starts; 0 starts it when the last round ends.
 
-   ``pipeline.record2sample.config.source-records-per-round`` : integer : 0
+   ``recipe.samples.source-records-per-round`` : integer : 0
        The source sessions that each round takes, at most; 0 generates from the description only.
 
-   ``pipeline.record2sample.config.source-tag`` : string : empty
+   ``recipe.samples.min-source-records-per-round`` : integer : 0
+       A round starts only when at least this many source sessions wait; 0 starts it with the sessions that wait, or with none. At most source-records-per-round.
+
+   ``recipe.samples.collect-interval-seconds`` : number : 0
+       Above 0, a round also starts this many seconds after the last round ended, with the source sessions that wait, also fewer than min-source-records-per-round or none. So the tasks that the generator made since then train without new source sessions. 0 turns this off.
+
+   ``recipe.samples.source-tag`` : string : empty
        The name=value tag that marks a source session: each of its model calls carries the header x-reef-tag-<name>: <value>. Required when source-records-per-round is above 0.
 
-   ``pipeline.record2sample.config.refill-tasks`` : integer : unset
+   ``recipe.samples.refill-tasks`` : integer : unset
        Without a training pool, the next round starts only while fewer saved tasks than this wait to train; default 1. Startup refuses it when pool-capacity is above 0.
 
-   ``pipeline.record2sample.config.generator`` : object : unset
+   ``recipe.samples.generator`` : object : unset
        The TaskGenerator class (module) and its config. Required with rounds.
 
-   ``pipeline.record2sample.config.description`` : string : empty
+   ``recipe.samples.description`` : string : empty
        What the tasks are about; every generation request carries it. Required when rounds is above 0.
 
-   ``pipeline.record2sample.config.generator-url`` : string : empty
-       The generator service, ${endpoints.generator}. Required when rounds is above 0.
+   ``recipe.samples.generator-url`` : string : empty
+       The URL of the generator process, ${endpoints.generator}. Required when rounds is above 0.
 
-   ``pipeline.record2sample.config.eval-fraction`` : number : 0
+   ``recipe.samples.eval-fraction`` : number : 0
        The fraction of new source groups that go to the eval split, from 0 to 1.
 
-   ``pipeline.record2sample.config.split-seed`` : integer : 0
+   ``recipe.samples.split-seed`` : integer : 0
        The fixed seed of the task store's train/eval split.
 
-   ``pipeline.record2sample.config.generation-attempts`` : integer : 3
+   ``recipe.samples.generation-attempts`` : integer : 3
        The attempts of a generation whose generator or checks fail to run.
 
-   ``pipeline.record2sample.config.generation-deadline-seconds`` : number : 1800
+   ``recipe.samples.generation-deadline-seconds`` : number : 1800
        The seconds that all attempts of one generation may take.
 
-   ``pipeline.record2sample.config.validation-concurrency`` : integer : 1
+   ``recipe.samples.validation-concurrency`` : integer : 1
        The candidates that one generation checks at once.
 
-   ``pipeline.record2sample.config.pool-capacity`` : integer : 0
+   ``recipe.samples.pool-capacity`` : integer : 0
        Above 0, tasks train again, and rounds start only while fewer tasks than this are active.
 
-   ``pipeline.record2sample.config.review-interval`` : integer : unset
+   ``recipe.samples.review-interval`` : integer : unset
        The task jobs between two pool reviews; 0 reviews nothing; default 0. Every review key needs pool-capacity above 0.
 
-   ``pipeline.record2sample.config.review-window`` : integer : unset
+   ``recipe.samples.review-window`` : integer : unset
        The most recent rewards of a task that a review reads, at least 2; default 2.
 
-   ``pipeline.record2sample.config.review-band-low`` : number : unset
+   ``recipe.samples.review-band-low`` : number : unset
        A review retires a task whose pass rate is below this; from 0 to review-band-high; default 0.
 
-   ``pipeline.record2sample.config.review-band-high`` : number : unset
+   ``recipe.samples.review-band-high`` : number : unset
        A review retires a task whose pass rate is above this; from review-band-low to 1; default 1.
 
-   ``pipeline.record2sample.config.review-min-reward-std`` : number : unset
+   ``recipe.samples.review-min-reward-std`` : number : unset
        A review retires a task whose rewards have a smaller population standard deviation; 0 turns this off; default 0.
 
 Harness evolution
@@ -624,7 +642,7 @@ The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvoluti
 .. container:: config
 
    ``recipe.config.evolution.method`` : plugin : unset
-       The Method that evolves the tree. Required: the training service refuses to start without it.
+       The HarnessAlgorithm that evolves the tree, a package.module:ClassName with its config. Required: the training service refuses to start without it.
 
    ``recipe.config.evolution.adapter`` : string : pi
        The harness adapter the tree renders for: pi, opencode, claude, codex, dsh, hermes, native, python, or an adapter of the reef.harness_adapters entry point.
@@ -657,13 +675,13 @@ The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvoluti
        The most runs a method's services.evaluate starts in one job; reused runs and the job's own evaluation do not count. 0 sets no limit.
 
    ``recipe.config.evolution.executor`` : string : local
-       Where tasks run: local, sandbox, e2b or modal.
+       Where tasks run: local, sandbox, e2b, modal, or the package.module:ClassName of another cloud sandbox provider (a RemoteExecutor subclass).
 
    ``recipe.config.evolution.sandbox`` : object : unset
-       The sandbox settings of the run executor: egress_hosts, limits and env_from for sandbox; the e2b or modal options, forward_ports and env_from for a cloud sandbox.
+       The sandbox settings of the run executor: egress_hosts, limits and env_from for sandbox; the provider's options, forward_ports and env_from for a cloud sandbox.
 
    ``recipe.config.evolution.agent`` : object : unset
-       The coding agent a method runs: adapter, binary, sandbox and timeout_s. Unset runs no agent, and startup refuses a method that needs one.
+       The coding agent a method runs: adapter, binary, sandbox and timeout_s. sandbox is bwrap or seatbelt (the host's local sandbox), none, e2b, modal or a package.module:ClassName as for executor. Unset runs no agent, and startup refuses a method that needs one.
 
 **recipe.config.evolution.evaluation.**
 
@@ -770,12 +788,12 @@ Evaluation service and Harbor task imports.
 Generator
 ---------
 
-Service that writes, checks and runs Harbor tasks.
+The generator process, which writes, checks and runs Harbor tasks.
 
 .. container:: config
 
    ``generator`` : object : unset
-       The generator service, as a JSON/YAML object. With this section, reef serve starts the generator before the HTTP service.
+       The generator, as a JSON/YAML object. With this section, reef serve starts the generator before the Reef server.
 
 **generator.**
 
@@ -809,7 +827,7 @@ Service that writes, checks and runs Harbor tasks.
        Rollouts in flight across all rollout requests.
 
    ``generator.designer-url`` : string : unset
-       A Reef service the designer calls go to instead of this deployment's.
+       A Reef server the designer calls go to instead of this deployment's.
 
    ``generator.designer-token`` : string : unset
        The token for designer-url.
@@ -834,9 +852,10 @@ Executors
 
 ``execution.<role>`` selects a worker executor:
 
+- ``services``: the Reef server and the other processes that ``reef serve`` starts, except the generator.
 - ``training``: Slime training workers.
 - ``rollout``: serving engines.
-- ``generator``: generator service.
+- ``generator``: the generator process.
 - ``evolution``: harness evaluation workers.
 
 Select a backend name, ``package.module:ClassName``, a profile under ``executors``, or an object with the keys below. Profiles accept the same keys.
@@ -846,7 +865,7 @@ Select a backend name, ``package.module:ClassName``, a profile under ``executors
 .. container:: config
 
    ``execution.<role>.backend`` : string : auto
-       Built-in executor (auto, uni, mp or ray) or package.module:ClassName. With Slime, execution.training accepts only auto or ray.
+       Built-in executor (auto, uni, mp or ray) or package.module:ClassName. With Slime, execution.training refuses uni and mp.
 
    ``execution.<role>.options`` : object : {}
        Backend-owned executor options.

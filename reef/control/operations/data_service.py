@@ -20,11 +20,21 @@ from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data import MAX_ITEMS_PER_CREATE, DataAccess, DataStoreUnavailableError
 from reef.control.operations.data_transfer import ArchiveWriters, run_export, run_import
+from reef.core.messages import Message
 from reef.execution.workers import QueueWorker
 from reef.recipe.deployment import harness_adapter
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkQueue
 from reef.storage.data.artifact_items import artifact_item
-from reef.storage.data.queue import ARTIFACT_COPY_KIND, DATA_EXPORT_KIND, DATA_IMPORT_KIND, DATA_QUEUE
+from reef.storage.data.queue import (
+    ARTIFACT_COPY_KIND,
+    DATA_EXPORT_KIND,
+    DATA_EXPORT_KIND_CONTRACT,
+    DATA_IMPORT_KIND,
+    DATA_IMPORT_KIND_CONTRACT,
+    DATA_QUEUE,
+    ExportResult,
+    ItemCount,
+)
 from reef.storage.data.store import ItemConflictError, ItemNotFoundError, NewItem
 
 
@@ -67,7 +77,7 @@ class DataJob(ABC):
     """The work of one kind of ``data`` queue item, which the data service runs.
 
     Values: ``kind`` is the item kind that it runs. ``run(item)`` does the work of ``item``, an item of ``kind``,
-    and returns its result.
+    and returns its result message (``reef.storage.data.queue.DATA_CONTRACT``).
 
     Purpose: ``data_jobs`` makes the data service's jobs; ``DataWorker`` runs each item with the job of its kind.
     """
@@ -77,19 +87,19 @@ class DataJob(ABC):
     def kind(self) -> str: ...
 
     @abstractmethod
-    def run(self, item: WorkItem) -> Mapping[str, JsonValue]: ...
+    def run(self, item: WorkItem) -> Message: ...
 
 
 class ArtifactCopy(DataJob):
-    """Makes the artifact items of the item's scenario (``copy_scenario_artifacts``): ``{items}``."""
+    """Makes the artifact items of the item's scenario (``copy_scenario_artifacts``); the result counts them."""
 
     kind = ARTIFACT_COPY_KIND
 
     def __init__(self, dispatcher: Dispatcher) -> None:
         self.dispatcher = dispatcher
 
-    def run(self, item: WorkItem) -> Mapping[str, JsonValue]:
-        return {"items": copy_scenario_artifacts(self.dispatcher, item.scenario)}
+    def run(self, item: WorkItem) -> ItemCount:
+        return ItemCount(copy_scenario_artifacts(self.dispatcher, item.scenario))
 
 
 class DataImport(DataJob):
@@ -97,10 +107,10 @@ class DataImport(DataJob):
 
     Values: ``dispatcher`` is the dispatcher whose data store holds the items and whose ``data`` queue holds the
     import; ``sources`` reads the URIs that imports name. ``run(item)`` takes an import item that a worker holds
-    (``item.worker_id`` is set) and returns ``{items}``, the count it stored. It raises ``ValueError`` when no worker
-    holds ``item``, and as ``run_import`` for files it cannot import. For a trajectory import, progress entry ``n``
-    of ``item`` is ``{items}``, the count stored after transaction ``n``: each attempt reports the same entries, so a
-    retry adds only those that an earlier attempt did not. ``WorkLeaseLostError`` stops it when its worker no longer
+    (``item.worker_id`` is set) and returns the count it stored (``ItemCount``). It raises ``ValueError`` when no
+    worker holds ``item``, and as ``run_import`` for files it cannot import. For a trajectory import, progress entry
+    ``n`` of ``item`` is an ``ItemCount``, the count stored after transaction ``n``: each attempt reports the same
+    entries, so a retry adds only those that an earlier attempt did not. ``WorkLeaseLostError`` stops it when its worker no longer
     holds ``item``; the items of its earlier transactions stay.
 
     Purpose: ``data_jobs`` makes it; ``DataWorker`` runs each ``data_import`` item with it.
@@ -112,17 +122,19 @@ class DataImport(DataJob):
         self.dispatcher = dispatcher
         self.sources = sources
 
-    def run(self, item: WorkItem) -> Mapping[str, JsonValue]:
+    def run(self, item: WorkItem) -> ItemCount:
         worker_id = item.worker_id
         if worker_id is None:
             raise ValueError(f"no worker holds the import {item.id}")
+        request = DATA_IMPORT_KIND_CONTRACT.payload_of(item)
         data = DataAccess.of(self.dispatcher)
         numbers = itertools.count()
 
         def report_stored(stored: int) -> None:
-            data.queue.append_progress(DATA_QUEUE, item.id, worker_id, {"items": stored}, number=next(numbers))
+            entry = ItemCount(stored).to_json()
+            data.queue.append_progress(DATA_QUEUE, item.id, worker_id, entry, number=next(numbers), claim=item)
 
-        return run_import(data, self.sources, item.payload, report_stored)
+        return run_import(data, self.sources, request, report_stored)
 
 
 class DataExport(DataJob):
@@ -134,8 +146,8 @@ class DataExport(DataJob):
         self.dispatcher = dispatcher
         self.writers = writers
 
-    def run(self, item: WorkItem) -> Mapping[str, JsonValue]:
-        return run_export(DataAccess.of(self.dispatcher), self.writers, item.payload)
+    def run(self, item: WorkItem) -> ExportResult:
+        return run_export(DataAccess.of(self.dispatcher), self.writers, DATA_EXPORT_KIND_CONTRACT.payload_of(item))
 
 
 def data_jobs(dispatcher: Dispatcher, sources: ArtifactSources, writers: ArchiveWriters) -> tuple[DataJob, ...]:
@@ -169,7 +181,7 @@ class DataWorker(QueueWorker):
         super().__init__(queue, DATA_QUEUE, list(self.jobs), worker_id=worker_id, poll_seconds=poll_seconds)
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
-        return self.jobs[item.kind].run(item)
+        return self.jobs[item.kind].run(item).to_json()
 
 
 __all__ = [

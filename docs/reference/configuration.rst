@@ -7,7 +7,7 @@ See the `settings reference <configuration-settings.rst>`__ for all keys, types 
 A typical file
 --------------
 
-Save this as ``reef.yaml`` to connect a local service to a hosted model.
+Save this as ``reef.yaml`` to connect a local Reef server to a hosted model.
 
 .. code:: yaml
 
@@ -31,4 +31,4 @@ Without a file, Reef reads ``REEF_UPSTREAM_URL``, ``REEF_UPSTREAM_MODEL``, ``REE
 - Use the spelling in the settings reference. Some nested sections require underscores.
 
 Reef masks secret fields in ``--print-config``. Credentials embedded in ordinary URLs can still appear.
-An invalid configuration exits with status 2. A failed startup exits with status 1 and identifies the service and log directory.
+An invalid configuration exits with status 2. A failed startup exits with status 1 and identifies the process and the log directory.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Reef service for the no-GPU smoke run: real service, canned model.
+"""The Reef server for the no-GPU smoke run: real server, canned model.
 
 Everything above the inference backend is the production code path —
 ``reef.api.app.create_app`` with the default dispatcher, token auth,
@@ -19,8 +19,8 @@ from aiohttp import web
 from reef.api.app import create_app
 from reef.control.dispatcher import build_default_dispatcher
 from reef.inference.interfaces import InferenceHandler
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 CORRECT = """\
 def merge_sorted(a, b):

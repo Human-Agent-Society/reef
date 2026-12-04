@@ -1,53 +1,89 @@
-# opd
+# OPD
 
-On-policy distillation from a separate frozen teacher as a Reef weight-training recipe on Slime. The student samples responses through Reef, the training component renders each response with the model's chat template, the teacher scores those exact prompt and response token ids, and the sampled-token reverse KL between the two updates the student once per batch. The package holds the method. Its report contract is `reef.core.reports.TeacherContextReport` with an empty `teacher_context`; a reported score is metadata, not training input.
+On-policy distillation ([Thinking Machines Lab](https://thinkingmachines.ai/blog/on-policy-distillation/)) trains a
+student on its own responses, scored token by token by a frozen teacher. The reference implementation is the
+[tinker-cookbook distillation recipe](https://github.com/thinking-machines-lab/tinker-cookbook/tree/dfe4d77e8e8c/tinker_cookbook/recipes/distillation)
+at `dfe4d77e8e8c`; Reef runs it on Slime.
 
-- Method: [Thinking Machines Lab, On-Policy Distillation](https://thinkingmachines.ai/blog/on-policy-distillation/).
-- Reference implementation: the [tinker-cookbook distillation recipe](https://github.com/thinking-machines-lab/tinker-cookbook/tree/dfe4d77e8e8c/tinker_cookbook/recipes/distillation) at `dfe4d77e8e8c`. The Reef implementation configures the Slime backend's distillation base (`reef/train/slime_backend/distill/`) and makes no Tinker API calls.
-- Pins: `slime` pinned to `THUDM/slime@8a53b680e82932dabb48cbfcd34f749854400857` (via `pyproject.toml` `dependency-groups.runtime`).
-- Claim scope: the [math example](examples/math/README.md) distils Qwen3-32B into a Qwen3-8B OpenThoughts3-SFT student through the teacher engine and raises AIME'24 accuracy from 41.0% to about 50%.
+## What it trains
 
-## Layout
+The student's weights. Each report references one receipt with an empty `teacher_context`:
+
+```json
+{"references": ["<inference receipt>"], "metadata": {"teacher_context": ""}}
+```
+
+The teacher scores the student's exact prompt and response token ids. The `opd` loss is the sampled-token reverse
+KL between student and teacher, with one optimizer step per batch. A reported score does not enter the loss.
+
+## When to use it
+
+- A larger or better model can score the student, and you have prompts without answers.
+
+To learn from demonstrations, use [SDFT](../sdft/README.md).
+
+## Requirements
+
+- The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
+- Eight 80 GB GPUs for the example.
+- One of two teachers:
+  - a teacher engine: the `teacher` section starts a frozen SGLang model on its own GPUs. It must use the student's
+    tokenizer, and Slime's `rollout-temperature` must be 1;
+  - a teacher checkpoint (`recipe.algorithm.teacher-checkpoint`) with the student's architecture, parallel layout and token ids.
+- Sequences that fit the teacher's context. A scoring failure stops training before the step.
+
+## Run the example
+
+Download the models, write the chat template and prepare the data as
+[OPD on mathematical reasoning](examples/math/README.md#setup-once) says. Then:
+
+```bash
+export OPD_MODEL_PATH=/work/models/Qwen3-8B-Base-SFT
+export OPD_TEACHER_PATH=/work/models/Qwen3-32B
+export OPD_RUN_DIR=/work/opd
+recipes/opd/examples/math/run.sh
+```
+
+The example distils Qwen3-32B into a Qwen3-8B-Base SFT student for 55 updates. It writes the AIME'24 scores to
+`$OPD_RUN_DIR/results`. `OPD_STEPS=1 OPD_EVAL_REPEATS=1` checks the stack.
+
+## Configuration
+
+- `teacher.model-path` and `teacher.num-gpus`: the teacher engine. Set `recipe.algorithm.teacher: separate`
+  with it. The engine takes the place of `recipe.algorithm.teacher-checkpoint`: set only one of the two.
+- `recipe.jobs.job-samples`: set it to Slime's `global-batch-size`. Sample the next batch after the
+  new artifact serves.
+- `recipe.samples.max-teacher-tokens`: the longest teacher sequence that trains (0, no limit, by
+  default).
+- `recipe.algorithm`: the options of the
+  [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py), each the Slime flag `opd-<name>`. The
+  defaults are the method's ([`OpdSettings`](slime/algorithm.py)); another divergence changes the method, and
+  the workers then run the general hooks of the distillation base.
+  `advantage-clip: 1.0` bounds the teacher-student log-prob difference in the gradient to `[-1, 1]`; it needs the
+  default `top-k-distribution: renormalized`.
+
+The [settings reference](../../docs/reference/configuration-settings.rst) describes the `teacher` section and the
+other keys.
+
+## Results
+
+- [AIME'24](examples/math/README.md#results): one run of 55 updates. Accuracy goes from 41.0% at the SFT checkpoint
+  to 52.1%; the teacher scores 80.2%.
+
+## Files
+
+Each file holds the part of the method that one service runs:
 
 ```text
 opd/
-  recipe.py          OPDRecipe: default objective, loss family "opd", and its stages; its report contract is TeacherContextReport
-  processor.py       OPDSamples: the student's call, whose rendered sequence is the teacher sequence
-  slime/             the Slime objective and the loss family: OPD's defaults on the Slime backend's distillation base
+  __init__.py            exports the recipe and its samples stage
+  recipe.py              OPDRecipe: the class of each step; the report is TeacherContextReport
+  samples.py             control: the student's call, whose rendered sequence the teacher scores
+  slime/
+    algorithm.py         training service: OPD's settings; a teacher engine scores the batch here
+    worker.py            GPU workers: the pass of a teacher checkpoint before each step, and the loss of each step
   examples/
-    math/            DeepMath prompts and AIME'24 evaluation through a direct reef_client campaign driver
+    math/                DeepMath prompts and AIME'24 evaluation through a reef_client driver
 ```
 
-## The teacher
-
-`--opd-teacher=separate` names a checkpoint (`--opd-teacher-checkpoint`) that the teacher pass swaps into the actor's model layout, so teacher and student must share the architecture, parallel layout and token ids. `--opd-top-k=1` selects the base's sampled-token reverse-KL estimator: the loss uses the teacher's log-probability of the student's sampled token, normalized over the full vocabulary, with the score-function gradient. The other divergences and representations of the base are reachable through the inherited `--opd-*` flags; changing them changes the method.
-
-For optional advantage clipping, set `opd-advantage-clip: 1.0` under
-`training.options`. It bounds the sampled teacher/student log-prob difference
-to `[-1, 1]` before importance-sampling and sample weights. Score centering
-uses the same bound. The default is `0`, which leaves the gradient unchanged.
-Clipping requires sampled reverse KL with positive `opd-top-k` and
-`opd-top-k-distribution: renormalized`; the reported divergence stays unclipped.
-
-## Teacher engine
-
-The deployment's `teacher` section serves the teacher as a separate frozen
-SGLang model that scores the student's rendered token ids, so the teacher can
-be larger than the student. Student and teacher must share a tokenizer. That
-is the only OPD the recipe supports today.
-
-```yaml
-teacher:
-  model-path: Qwen/Qwen3-32B
-  num-gpus: 2
-training:
-  options:
-    opd-teacher: separate
-```
-
-`num-gpus` is the teacher's tensor parallel size on its own GPUs. Drop
-`opd-teacher-checkpoint`.
-
-## Where the rest is documented
-
-[The opd recipe page](../../docs/user-guide/recipes/opd.rst) covers the report contract, configuration and the driver flags, and [Loss families](../../docs/developer-guide/loss-families.rst) describes how the family plugs into the Slime backend.
+The tests are in [`tests/recipes/opd/`](../../tests/recipes/opd/).

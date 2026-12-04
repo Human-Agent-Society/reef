@@ -11,13 +11,13 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.control.scenario.scenario import Scenario
+from reef.control.trainers.trainer import Trainer
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import ReportValidationError, validate_report_payload
-from reef.core.training_request import TrainingRequest, normalize_training_request_payload
+from reef.core.training_request import TrainingRequest
 from reef.harness.tree.checks import directive_shaped, secret_shaped
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.scenario.records import RecordConflictError
-from reef.train.trainer import Trainer
 
 
 def training_request_refusal(text: str, requires: Sequence[Mapping[str, Any]] = ()) -> str | None:
@@ -59,18 +59,17 @@ def file_request(current: Scenario, request_id: str, payload: Mapping[str, Any])
         ]
         if not retry and not trainers:
             raise ValueError("explicit training requests require a training backend")
-        request = normalize_training_request_payload(payload)
+        request = TrainingRequest.from_json(payload, request_id=request_id)
         if not retry:
-            refusal = training_request_refusal(request["text"], request["requires"])
+            refusal = training_request_refusal(request.text, request.requires)
             if refusal is not None:
                 raise ValueError(refusal)
-            parsed = TrainingRequest.from_dict(request)
-            check_request(trainers, parsed)
-            if parsed.train_from is not None and not any(
-                row["artifact_id"] == parsed.train_from for row in current.artifact_rows()
+            check_request(trainers, request)
+            if request.train_from is not None and not any(
+                row["artifact_id"] == request.train_from for row in current.artifact_rows()
             ):
-                raise ValueError(f"train_from names no artifact of the scenario: {parsed.train_from!r}")
-        return current.training_requests.file(request_id, request)
+                raise ValueError(f"train_from names no artifact of the scenario: {request.train_from!r}")
+        return current.training_requests.file(request)
     except RecordConflictError:
         current.operations.increment("ingest/rejected_conflict_total")
         raise
