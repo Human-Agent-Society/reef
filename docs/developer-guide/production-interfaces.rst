@@ -485,7 +485,7 @@ then ``status`` until the job ends. The other services read only the backend's f
      - The Spindle key in ``TINKER_API_KEY``, ``MODAL_TOKEN_ID``, ``MODAL_TOKEN_SECRET``, ``HF_TOKEN``
      - All parameters. One engine and one scenario for each base model. Each job pays for the GPU startup and
        the export.
-     - Fake: `test_spindle_full.py <../../tests/tinker_backend/test_spindle_full.py>`__ replaces the SDK, Modal
+     - Fake: `test_spindle_full.py <../../tests/spindle_backend/test_spindle_full.py>`__ replaces the SDK, Modal
        and the Hugging Face Hub
 
 `Train with Tinker <../user-guide/production.rst#train-with-tinker>`__ has the options of the two hosted backends.
