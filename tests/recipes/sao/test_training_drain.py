@@ -119,3 +119,21 @@ class _LabModule(ModuleType):
 
         async def run(self, task, agent, tags=None):
             return SimpleNamespace(rewards={"reward": 0.9}, tags={})
+
+
+FAILED = {
+    **SERVED,
+    "last_training_commit": {"metrics": {"training_job": {"event": "failed", "error": "checkpoint storage is full"}}},
+}
+
+
+def test_a_failed_job_is_not_a_trained_step(drain_module):
+    """`finished_jobs` counts a failed job, and a failed job publishes no weights, so it must not count."""
+    assert drain_module.failed_step(FAILED) == "checkpoint storage is full"
+    assert drain_module.trained_steps(FAILED) == 0
+
+
+def test_a_finished_job_reports_no_failure(drain_module):
+    finished = {**SERVED, "last_training_commit": {"metrics": {"training_job": {"event": "finished"}}}}
+    assert drain_module.failed_step(finished) is None
+    assert drain_module.trained_steps(finished) == 1

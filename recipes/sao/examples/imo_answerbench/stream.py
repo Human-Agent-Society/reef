@@ -121,6 +121,18 @@ def artifacts() -> list[dict] | None:
         return None
 
 
+def failed_step(scenario: dict | None) -> str | None:
+    """The error of the scenario's last training job when it failed, otherwise None.
+
+    ``finished_jobs`` counts a job that failed too (``JobLoopState`` in ``reef/train/jobs.py``).
+    A failed job publishes no weights, so ``served_artifact_id`` stays on the artifact before it
+    and the served-weights rule would count the failure as a trained step.
+    """
+    metrics = ((scenario or {}).get("last_training_commit") or {}).get("metrics") or {}
+    job = metrics.get("training_job") or {}
+    return job.get("error") or "" if job.get("event") == "failed" else None
+
+
 def trained_steps(scenario: dict | None) -> int:
     """The training steps whose weights the engines serve.
 
@@ -136,7 +148,7 @@ def trained_steps(scenario: dict | None) -> int:
     if finished is None:
         # No job loop: the scenario commits once per step, as it did before jobs existed.
         return int(scenario["commit_number"])
-    finished = int(finished)
+    finished = int(finished) - 1 if failed_step(scenario) is not None else int(finished)
     weights = (scenario.get("artifacts") or {}).get("weights") or {}
     served = scenario.get("served_artifact_id")
     return finished if served is not None and served == weights.get("active") else max(finished - 1, 0)
