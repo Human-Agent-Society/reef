@@ -20,7 +20,7 @@ import json
 from dataclasses import dataclass
 
 from reef.core.tasks import HarborTask
-from reef.recipe.generated_tasks.generator import FailedTask, RolledOutTask, check_rewards
+from reef.samples.generated_tasks.generator import FailedTask, RolledOutTask, check_rewards
 from reef.storage.data.tasks import TaskStore
 
 ROLLOUT_KEY_PREFIX = "rollout/"

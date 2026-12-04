@@ -11,7 +11,7 @@ from tests.support.task_service_stubs import generator_state
 from recipes.beta.continual_envs import TrafficTaskGenerator
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.service_config import service_config_from_mapping
-from reef.recipe.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
+from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "recipes/beta/continual_envs/examples/terminalworld/serve.yaml"
 

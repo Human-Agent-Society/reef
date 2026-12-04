@@ -27,13 +27,11 @@
 <text x="36" y="364" font-size="13"><tspan font-size="15" font-weight="600" fill="#8250df">Domain</tspan><tspan dx="10" fill="#59636e">The features: training methods, training, evaluation, serving and agents</tspan></text>
 <rect x="36" y="376" width="157" height="146" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
 <text x="50" y="398" font-size="14" font-weight="600" fill="#1f2328">recipe</text>
-<text x="50" y="420" font-size="13" fill="#59636e">dataset/</text>
-<text x="50" y="438" font-size="13" fill="#59636e">generated_tasks/</text>
-<text x="50" y="456" font-size="13" fill="#59636e">sft/</text>
 <rect x="205" y="376" width="157" height="146" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
 <text x="219" y="398" font-size="14" font-weight="600" fill="#1f2328">samples</text>
 <text x="219" y="420" font-size="13" fill="#59636e">service/</text>
-<text x="219" y="438" font-size="13" fill="#59636e">generator/</text>
+<text x="219" y="438" font-size="13" fill="#59636e">generated_tasks/</text>
+<text x="219" y="456" font-size="13" fill="#59636e">generator/</text>
 <rect x="374" y="376" width="157" height="146" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
 <text x="388" y="398" font-size="14" font-weight="600" fill="#1f2328">train</text>
 <text x="388" y="420" font-size="13" fill="#59636e">service/</text>

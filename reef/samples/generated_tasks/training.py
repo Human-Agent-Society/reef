@@ -3,7 +3,7 @@
 ``GeneratedTaskSamples`` paces the rounds, saves the first result of each train task, and hands the samples of the
 tasks to the pipeline. A ``TaskTraining`` decides the rest: whether a round has room for more tasks, which uses of
 the tasks the end of a task job ends, and which samples come after it. ``SingleUseTraining`` trains each train task
-once. :class:`reef.recipe.generated_tasks.pool.TrainingPool` trains them again until a review retires them.
+once. :class:`reef.samples.generated_tasks.pool.TrainingPool` trains them again until a review retires them.
 
 Both read the samples of the tasks: the published train tasks of complete generations (``published_train_tasks``),
 the sample of one use of a task (``task_item``, named by ``sample_name``), and the samples that the scenario's items
@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from reef.core.job_data import TaskSample
 from reef.core.tasks import read_harbor_task
 from reef.core.values import canonical_json, require_integer, require_text
-from reef.recipe.generated_tasks.generator import check_rewards
+from reef.samples.generated_tasks.generator import check_rewards
 from reef.storage.data.tasks import GenerationState, StoredTask, TaskStore
 from reef.storage.scenario.samples import StoredSample, TrainerSamples
 

@@ -16,21 +16,21 @@ from reef.artifact import SnapshotRef
 from reef.core.job_data import JobOutcome
 from reef.core.tasks import HarborTask
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, SupportsReceipt
-from reef.recipe.generated_tasks import GeneratedTaskJobData
-from reef.recipe.generated_tasks.generator import (
+from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.generator import (
     GeneratedTaskResult,
     GeneratorState,
     TaskGenerator,
     TaskValidationResult,
 )
-from reef.recipe.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings
-from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStore
 from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import JobsSettings
+from reef.train.sample2job.generated_tasks import GeneratedTaskJobData
 
 DESCRIPTION = "shell tasks with hidden state under /var and /etc"
 

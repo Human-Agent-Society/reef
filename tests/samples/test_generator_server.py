@@ -34,7 +34,7 @@ from reef.execution.sandbox.task_environment import (
     ModuleProbe,
 )
 from reef.harness.harbor.rollouts import ReefEvalLab, RolloutTurn, TaskRollout, TaskRolloutRunner, rewards_of
-from reef.recipe.generated_tasks.results import TaskRolloutResult
+from reef.samples.generated_tasks.results import TaskRolloutResult
 from reef.samples.generator import (
     Designer,
     DesignerAnswer,

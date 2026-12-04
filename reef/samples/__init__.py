@@ -44,9 +44,12 @@ Samples classes, each with its stage:
   sample for harness evolution, with the reported score or unscored.
 * ``DistillSamples`` (``distill.py``): one report into one distillation sample, the student's sample plus the
   teacher sequence. ``TeacherRenderer`` renders the teacher's request with the served model's chat template.
-* ``GeneratedTaskSamples`` (in the built-in recipe ``reef.recipe.generated_tasks``): new Harbor tasks from a
-  description and, optionally, from recorded sessions. Its stage gives each published train task to the pipeline
-  (``made_samples``), which stores it as a sample; the training component rolls the tasks out.
+* ``SFTSamples`` (``sft.py``): the samples class of the built-in SFT recipe (``reef.recipe.sft``): one report into
+  the recorded request with its target response.
+* ``GeneratedTaskSamples`` (subpackage ``generated_tasks``): the samples class of the built-in generated-task recipe
+  (``reef.recipe.generated_tasks``): new Harbor tasks from a description and, optionally, from recorded sessions.
+  Its stage gives each published train task to the pipeline (``made_samples``), which stores it as a sample; the
+  training component rolls the tasks out.
 
 Values and shared parts:
 
@@ -60,6 +63,10 @@ Values and shared parts:
 The subpackage ``generator``, which this module does not import, is the generator process. It runs the slow steps
 that need containers (the designer prompt, the authoring rules, the oracle check, and the task rollouts) in a
 process beside the Reef server.
+
+The subpackage ``generated_tasks`` holds ``GeneratedTaskSamples``, the task generator contract, the generation
+runner, the training pool and the task results. It also reads and writes the scenario's task store
+(``reef.storage``).
 
 The modules in this directory depend only on ``reef.core``, ``reef.execution.jobs``
 and ``reef.samples.context``. Thus the trainer can use them without the generator.

@@ -30,15 +30,15 @@ from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.tasks.split import TaskSplit, TaskSplitConflictError, extend_split_by_source
 from reef.core.values import require_integer
 from reef.execution.jobs import BackgroundJobRunner, SupportsReceipt
-from reef.recipe.generated_tasks.generator import GeneratedTaskResult, HeldOutTask, RejectedTask, TaskGenerator
-from reef.recipe.generated_tasks.results import (
+from reef.samples.generated_tasks.generator import GeneratedTaskResult, HeldOutTask, RejectedTask, TaskGenerator
+from reef.samples.generated_tasks.results import (
     TaskRolloutResult,
     delivered_generations,
     mark_delivered,
     rollout_results,
     save_rollout_result,
 )
-from reef.recipe.generated_tasks.training import published_train_tasks, task_item, train_task_names
+from reef.samples.generated_tasks.training import published_train_tasks, task_item, train_task_names
 from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.data.tasks import GenerationState, SplitName, TaskConflictError, TaskStore, TaskStoreError
 

@@ -1,13 +1,15 @@
-"""The generated-task recipe: train on the tasks that the deployment's task generator makes.
+"""The built-in generated-task recipe: train the served model on the tasks that a task generator makes.
 
-The recipe class names one class for each step of the loop, by the service that runs it. Read the files in this
-order to follow one round of task generation to one job:
+A deployment selects the recipe as ``reef.recipe.generated_tasks:GeneratedTaskRecipe``, configures its two stages
+in the ``pipeline`` section, and names the generator (:class:`reef.samples.generated_tasks.TaskGenerator`) in
+``recipe.samples.generator``. The recipe does not depend on the generator's method. Follow one round of task
+generation to one job in this order:
 
-1. ``samples.py`` — the stage holds the source sessions, starts each round when it is due, and hands the saved
-   train tasks to the pipeline.
-2. ``generation.py`` — one generation on the stage's worker: the generator writes the tasks, and the worker
-   validates and publishes them.
-3. ``jobs.py`` — the tasks of the next job become one task job's data.
+1. ``reef.samples.generated_tasks.samples`` — the stage holds the source sessions, starts each round when it is
+   due, and hands the saved train tasks to the pipeline.
+2. ``reef.samples.generated_tasks.generation`` — one generation on the stage's worker: the generator writes the
+   tasks, and the worker validates and publishes them.
+3. ``reef.train.sample2job.generated_tasks`` — the tasks of the next job become one task job's data.
 """
 
 from __future__ import annotations
@@ -17,8 +19,8 @@ from dataclasses import dataclass
 from reef.core.reports import ScoredRolloutReport
 from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.generated_tasks.jobs import GeneratedTaskJobData
-from reef.recipe.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples
+from reef.train.sample2job.generated_tasks import GeneratedTaskJobData
 
 
 @dataclass(frozen=True, kw_only=True)

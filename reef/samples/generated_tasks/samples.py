@@ -7,10 +7,10 @@ task with its train/eval split in the scenario's task store (``generation.py``).
 
 The stage hands each train task of a complete generation to the pipeline
 (``made_samples``), which saves it as a task item that the scenario uses (``stage_item_id``). The
-tasks then train like any other sample: ``GeneratedTaskJobData`` (``jobs.py``) makes one task job of the next job's
-tasks, and the commit that submits the job counts them trained. The training component rolls the
-tasks out on its own sampler and trains on their rollouts; Reef runs no rollout of them. When the job's end
-commits, the stage saves the result of each task of that job, and of an earlier job that a new training start
+tasks then train like any other sample: ``GeneratedTaskJobData`` (``reef.train.sample2job.generated_tasks``) makes
+one task job of the next job's tasks, and the commit that submits the job counts them trained. The training
+component rolls the tasks out on its own sampler and trains on their rollouts; Reef runs no rollout of them. When
+the job's end commits, the stage saves the result of each task of that job, and of an earlier job that a new training start
 cancelled, that has none, from the job's metrics; a task of a later job gets its result at that job's end. When
 every train task of a generation has a result, the next job sends the generation's results to the generator.
 
@@ -25,7 +25,7 @@ them again.
 With ``pool_capacity`` above 0 (``GeneratedTaskSettings``), each train task trains again: when its job ends, the stage
 makes the task's sample of the next use, which waits after the samples that wait already. Rounds then start only
 while fewer train tasks than ``pool_capacity`` are active. Every ``review_interval`` jobs, a review retires the tasks
-whose recent rewards are outside the band or do not spread (:mod:`reef.recipe.generated_tasks.pool`), and the
+whose recent rewards are outside the band or do not spread (:mod:`reef.samples.generated_tasks.pool`), and the
 scenario stops using the sample of a retired task that waits. The task store and the scenario's items hold the pool,
 so a restart continues it.
 
@@ -46,7 +46,9 @@ from reef.core.config import config_option
 from reef.core.job_data import JobOutcome, TaskSample
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, SupportsReceipt
-from reef.recipe.generated_tasks.generation import (
+from reef.samples import ReportContext, ReportGrouping, ReportSamples, ReportStage, SampleStage
+from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.generation import (
     DELIVERY_RECEIPT,
     DeliveryJob,
     DeliveryOutcome,
@@ -60,10 +62,10 @@ from reef.recipe.generated_tasks.generation import (
     next_generation,
     task_counts,
 )
-from reef.recipe.generated_tasks.generator import GeneratorState, TaskGenerator
-from reef.recipe.generated_tasks.pool import PoolReviewRule, TrainingPool
-from reef.recipe.generated_tasks.results import TaskRolloutResult, rollout_results
-from reef.recipe.generated_tasks.training import (
+from reef.samples.generated_tasks.generator import GeneratorState, TaskGenerator
+from reef.samples.generated_tasks.pool import PoolReviewRule, TrainingPool
+from reef.samples.generated_tasks.results import TaskRolloutResult, rollout_results
+from reef.samples.generated_tasks.training import (
     TASK_STORE_NAME,
     SingleUseTraining,
     TaskTraining,
@@ -72,8 +74,6 @@ from reef.recipe.generated_tasks.training import (
     task_item,
     task_items,
 )
-from reef.samples import ReportContext, ReportGrouping, ReportSamples, ReportStage, SampleStage
-from reef.samples.context import PipelineContext
 from reef.samples.generator.client import Generator, HttpGenerator
 from reef.storage.data.tasks import TaskStore
 from reef.storage.scenario.samples import TrainerSamples
@@ -562,7 +562,7 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
     (``made_samples``), which saves it as a task item; a start hands back each one that the scenario's items do
     not hold. A train task is unfinished until it has a result. When a job's end commits (``job_ended``), the stage
     asks its ``TaskTraining`` for the task uses that the end ends, and saves ``rollout(n)`` of
-    :mod:`reef.recipe.generated_tasks.results` for each of their tasks that has no result. When every train task of
+    :mod:`reef.samples.generated_tasks.results` for each of their tasks that has no result. When every train task of
     a generation has a result, the next job sends the generation's results to the generator. A restart sends the
     results that the generator did not receive. A task never goes stale: the algorithm rolls it out with the weights
     that it trains.

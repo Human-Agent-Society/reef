@@ -20,11 +20,11 @@ from tests.recipe.support import (
 
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
-from reef.recipe.generated_tasks.generator import RolledOutTask
-from reef.recipe.generated_tasks.pool import PoolReview, RetiredTask, pool_reviews, retired_tasks, task_uses
-from reef.recipe.generated_tasks.results import rollout_results
-from reef.recipe.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings, GeneratedTaskStage
-from reef.recipe.generated_tasks.training import TaskUse, task_items
+from reef.samples.generated_tasks.generator import RolledOutTask
+from reef.samples.generated_tasks.pool import PoolReview, RetiredTask, pool_reviews, retired_tasks, task_uses
+from reef.samples.generated_tasks.results import rollout_results
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings, GeneratedTaskStage
+from reef.samples.generated_tasks.training import TaskUse, task_items
 from reef.storage.data.tasks import TaskStore
 from reef.storage.scenario.samples import TrainerSamples, stage_item_id
 from reef.train.pipeline import TrainingPipeline

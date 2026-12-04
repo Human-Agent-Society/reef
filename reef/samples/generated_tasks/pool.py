@@ -3,7 +3,7 @@
 With a ``pool_capacity`` above 0, the stage trains its tasks with a ``TrainingPool``: a train task trains again.
 When its task job ends, the samples class makes the task's next sample, which waits after the samples that
 wait already. The pool keeps three more values in the task store's documents, besides those of
-:mod:`reef.recipe.generated_tasks.results`. Each document is written once:
+:mod:`reef.samples.generated_tasks.results`. Each document is written once:
 
 - ``use/<n>/<job>``: the ``TaskUse`` of train task ``n`` in the task job ``job``, with its rewards in that job.
 - ``review/<k>``: the ``PoolReview`` of review ``k``, for ``k`` in 0, 1, 2, ... in order.
@@ -29,8 +29,8 @@ from typing import Literal
 
 from reef.core.job_data import TaskSample
 from reef.core.values import canonical_json, require_integer, require_text
-from reef.recipe.generated_tasks.generator import check_rewards
-from reef.recipe.generated_tasks.training import (
+from reef.samples.generated_tasks.generator import check_rewards
+from reef.samples.generated_tasks.training import (
     USE_KEY_PREFIX,
     NextSamples,
     TaskItems,

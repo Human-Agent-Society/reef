@@ -36,8 +36,9 @@ every ``Recipe`` carries ``activation``, built from the top-level
 artifact that training makes serves. The contract lives in
 ``reef.core.activation``; the built-in rules live in ``reef.evaluation``.
 
-Supervised fine-tuning (``sft``) is bundled; other learning
-methods live outside the core package. The repository's sibling
+The built-in recipes are the modules ``sft``, ``dataset`` and ``generated_tasks``; their samples classes live in
+``reef.samples`` and their jobs classes in ``reef.train.sample2job``. Other learning methods live outside the core
+package. The repository's sibling
 ``recipes`` tree contains cookbook implementations, but Reef neither imports
 them at boot nor ships them in its wheel. Deployments select one explicitly by
 its dotted ``package.module:ClassName`` reference.
