@@ -1,8 +1,15 @@
+"""The aiohttp routes of the services: each module registers the routes of one resource.
+
+A route parses the request and calls ``reef.api.request_handling`` or an operation of ``reef.control.operations``.
+``register_routes`` registers the routes of control's app, and ``register_data_service_routes`` those of the data
+service's app.
+"""
+
 from __future__ import annotations
 
 from aiohttp import web
 
-from reef.api.inference_service import InferenceReplica, add_inference_routes
+from reef.api.inference.service import InferenceReplica, add_inference_routes
 from reef.api.request_handling import RequestHandling
 from reef.api.routes.artifact_imports import register_artifact_import_routes
 from reef.api.routes.data import register_data_routes
@@ -24,16 +31,18 @@ def register_routes(
     app: web.Application,
     *,
     request_handling: RequestHandling,
-    replica: InferenceReplica,
+    replica: InferenceReplica | None,
     evaluations: ArtifactEvaluations,
     imports: ArtifactImports,
     max_task_archive_bytes: int = DEFAULT_MAX_TASK_ARCHIVE_BYTES,
 ) -> None:
-    """The routes of control's app. It serves the data routes too when its process runs the data service.
+    """The routes of control's app, and the routes of the inference and data services when its process runs them.
 
+    ``replica`` answers the model routes; it is None when the process does not run the inference service.
     ``max_task_archive_bytes`` is ``data.max_task_archive_bytes`` (``register_data_routes``).
     """
-    add_inference_routes(app, replica)
+    if replica is not None:
+        add_inference_routes(app, replica)
     register_scenario_reads(app, request_handling=request_handling)
     register_scenario_writes(app, request_handling=request_handling, evaluations=evaluations, imports=imports)
     register_system_routes(app, request_handling=request_handling)

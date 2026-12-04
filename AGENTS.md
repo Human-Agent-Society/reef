@@ -44,35 +44,38 @@ precedence over repository guidance.
 
 Reef connects inference, feedback, learning, and versioned delivery for model
 weights and agent harnesses. The distribution is `reef-infra`; imports use
-`reef`. Use the [codebase map](docs/contributing/codebase-structure.rst) and the
-affected package's `__init__.py` docstring to find the owner of a change.
+`reef`.
 
-| Location | Responsibility |
-| --- | --- |
-| `reef/core/` | Shared value types, wire contracts, and errors |
-| `reef/control/` | The loaded scenarios: scenario state, commit ordering, and recovery (`scenario/`), their coordination, control's background workers (`workers/`), and the operations that a client asks for, without HTTP (`operations/`) |
-| `reef/api/` | The HTTP process of each service: routes, authentication, streaming, and the assembly of the app |
-| `reef/deploy/` | `reef serve`: the configuration of a deployment and the startup of its processes |
-| `reef/recipe/`, `reef/train/` | Recipe contracts, built-in recipes, the training pipeline, training, and backend integrations |
-| `reef/evaluation/` | Candidate evaluation: running and scoring evaluation runs, deciding whether a candidate is published, and plugin configuration |
-| `reef/inference/` | Inference contracts, serving runtimes, and concrete inference integrations, engine control, and weight reception |
-| `reef/routing/` | The Semantic Router integration: the routing manifest, the routing preview, and the router container of a managed deployment |
-| `reef/tinker/` | Tinker SDK pieces that the Tinker training component and the Tinker serving runtime share |
-| `reef/artifact/` | Versioned artifacts, repositories, and the components a recipe declares |
-| `reef/storage/` | Storage contracts, persistence, and retention: the stores of a scenario (`scenario/`), the data store (`data/`), the coordination store (`coordination/`), and their SQLite and PostgreSQL implementations (`sql/`) |
-| `reef/harness/` | Harness adapters, rendering, runners, and trajectories |
-| `reef/execution/` | Shared job scheduling, local process ownership, worker executors, sandbox isolation, file transfer, and cleanup |
-| `reef/samples/` | The record-to-sample stage (`Record2Sample`): which records Reef uses, which train together (report grouping, judging, eligibility checks, the staleness check), and their samples; the samples service (`service/`); and the generator service that writes, checks, and plays Harbor tasks (`generator/`) |
-| `reef/train/sample2job/` | The sample-to-job stage: the samples of the next job into one training job's data (`Sample2Job`), and the job size `job_samples` |
-| `reef/samples/context.py` | The context that the training pipeline and its stages read for one scenario |
-| `recipes/`, `tutorials/` | Method implementations, runnable examples, and tutorials |
-| `tests/`, `docs/`, `docker/` | Verification, documentation, and deployment environments |
+[`reef/README.md`](reef/README.md) is the map of the code: the layer and the
+responsibility of each package under `reef/`, its subpackages, and the import
+rule between layers. Read it, then the `__init__.py` docstring of the affected
+package, to find the owner of a change.
 
+- Keep the code structure and its map in step, in the same pull request. When
+  you add, remove, rename, or move a package or a subpackage, or change what a
+  package does, update its line in `reef/README.md` and the docstring of its
+  `__init__.py`. Then run
+  `.venv/bin/python .github/scripts/check_codebase_structure.py --write` to
+  draw the layer diagram again.
+  `tests/contributing/test_codebase_structure.py` fails when the page, the
+  diagram, the docstrings, or the imports disagree.
+- Services talk only through the work queues of the shared store. Each queue has
+  a `QueueContract` beside the code that runs its items, and each payload,
+  result and progress entry is a `Message` (`reef/core/messages.py`). Build and
+  read items only through the contract (`WorkKind.new_work`, `payload_of`,
+  `result_of`, `progress_of`); never read the keys of a stored item by hand. A
+  new queue is registered in `reef/api/contracts.py`. Document each message's
+  `JSON keys:` in its docstring, and run
+  `.venv/bin/python .github/scripts/check_service_reference.py --write` to
+  regenerate `docs/reference/services.rst`.
+- A package imports only from its own layer and from the layers below, at any
+  scope. Fix an import that goes up by moving the shared code down, not by
+  moving the import into a function.
 - Keep shared mechanisms in `reef/` and method-specific policy in `recipes/`.
   The core must not import cookbook methods; `recipes/` does not ship in the
   Reef wheel.
 - Keep `reef-client` a separate, dependency-free protocol client. Harnesses
-  consume `reef_client`; they should not need Reef's service or training stack.
+  consume `reef_client`; they should not need Reef's server or training stack.
 - Keep the base installation usable on CPU. GPU dependencies belong to the
   supported training environment, and concrete adapters belong under their
   integration. Declare or pin third-party dependencies instead of copying them.
@@ -92,8 +95,8 @@ uv pip install -e ".[dev]" -e ./third_party/reef-client
 pre-commit install
 ```
 
-Reef requires Python 3.12 or newer, one interpreter for the service and every
-child it starts; CI tests 3.12. Git LFS is required for artifact/checkpoint work.
+Reef requires Python 3.12 or newer, one interpreter for `reef serve` and every
+process it starts; CI tests 3.12. Git LFS is required for artifact/checkpoint work.
 
 Training-related work may also need:
 
@@ -370,12 +373,16 @@ keep unrelated working-tree changes intact.
 - For recipes and examples, read [recipes/AGENTS.md](recipes/AGENTS.md) and the
   method's README. Keep examples self-contained.
 - For harness adapters, read
-  [harness-adapters.rst](docs/developer-guide/harness-adapters.rst).
+  [Connect an agent](docs/user-guide/connect-an-agent.rst#write-an-adapter).
   Golden harness trees under `tests/harness/data/harness_goldens/` are
   test fixtures, including their instruction files; preserve exact output.
 - For documentation site changes, read [docs/site/AGENTS.md](docs/site/AGENTS.md).
   With Node.js 22, run `npm ci`, `npm run check:docs`, `npm run lint`, and
   `npm run build` from `docs/site/`, matching the docs CI job.
+- Diagrams use the fonts of the docs site: DM Sans for text, and DM Mono only
+  for code such as a route or a path. The font files are in
+  `docs/assets/fonts`. Change a generated diagram in its
+  `docs/assets/render_*.py` script and run the script; do not edit its SVG.
 - Keep `README.md` and `README.zh.md` synchronized. After reviewing both, run
   `.venv/bin/python .github/scripts/check_readme_i18n.py --write`, then
   `.venv/bin/python .github/scripts/check_readme_i18n.py`, and include the

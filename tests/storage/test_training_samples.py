@@ -18,9 +18,9 @@ from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
 from reef.storage.scenario.store import ScenarioStore
-from reef.storage.sql.data import PostgresDataStore, SQLiteDataStore
-from reef.storage.sql.postgres import PostgresScenarioStorage
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
+from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 def trajectory(text: str, **fields) -> TrajectorySample:

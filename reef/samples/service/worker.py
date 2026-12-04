@@ -1,18 +1,19 @@
-"""The samples service: it turns a scenario's new records into samples, apart from training.
+"""The samples worker: control turns a scenario's new records into samples, apart from the training path.
 
-Control does not make samples on the training path. When a scenario accepts records, and after each commit, control
-adds a ``record_selection`` item for each trainer that trains to the ``samples`` queue. A ``SamplesWorker`` takes the
-item and has a ``SampleProducers`` make the samples: the trainer's record-to-sample stage selects and groups the
-records and makes samples of the record sets that it forms, and the samples become data items that the scenario uses. Control's trainer reads them and builds jobs from them. Slow stages (judges, generated tasks and
-their rollouts) never hold the training path.
+When a scenario accepts records, and after each commit, control adds a ``record_selection`` item for each trainer that
+trains to the ``samples`` queue. Control's ``SamplesWorker`` takes the item and has a ``SampleProducers`` make the
+samples: the trainer's samples class selects and groups the records and makes samples of the record sets that it
+forms, and the samples become data items that the scenario uses. The trainer's worker reads them and builds jobs from
+them. Slow stages (judges, generated tasks and their rollouts) never hold the training path.
 
 A ``record_selection`` item:
 
-- ``id`` is ``record_selection:<scenario>:<component>:<number>``, where ``number`` counts the earlier selections of
-  the same trainer; two requests at once compute the same ID, so they add one item;
+- ``id`` is ``record_selection:<scenario>:<component>:<number>``, where ``number`` is the store's change sequence
+  when it adds the item (``WorkQueue.request``); the store looks for a queued item and adds one in one change, so two
+  requests at once add one item;
 - ``serial_key`` is ``record_selection:<scenario>:<component>``, so one worker at a time selects the records of one
   trainer, in order;
-- ``payload`` is ``{"scenario", "component"}``.
+- ``payload`` is a ``RecordSelection``, and ``result`` is the ``ProducedSamples`` of the selection.
 
 A selection reads every record that its trainer has not used yet when it runs. So a request adds nothing while a
 selection of the same trainer waits in the queue; it adds one when the trainer's selections are final or running.
@@ -38,11 +39,23 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import cast
+from typing import Self
 
+from reef.core.messages import (
+    EmptyMessage,
+    Message,
+    MessageError,
+    read_bool,
+    read_int,
+    read_number,
+    read_optional_int,
+    read_optional_number,
+    read_text,
+)
 from reef.execution.jobs import JOB_LISTENER, JobListener
 from reef.execution.workers import QueueWorker
-from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.contracts import QueueContract, WorkKind
+from reef.storage.coordination.work_queue import HELD_STATES, JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
 
 #: The queue of sample work.
 SAMPLES_QUEUE = "samples"
@@ -54,11 +67,85 @@ BACKGROUND_POLL_SECONDS = 1.0
 #: The longest wait, in seconds, between two fallback looks at background work that changed nothing.
 MAX_BACKGROUND_POLL_SECONDS = 300.0
 #: The sources that request a selection: accepted records, a data sync, a commit, a scenario reload, background
-#: work that still runs, a set that waits for time, and the delete of the scenario, after which the samples service
+#: work that still runs, a set that waits for time, and the delete of the scenario, after which control's samples worker
 #: drops what it keeps of the scenario and makes nothing.
 TRIGGERS = ("records", "data", "commit", "reload", "background", "due", "delete")
 #: The shortest time, in seconds, between two progress writes of one selection.
 PROGRESS_INTERVAL_SECONDS = 1.0
+#: The start of the metadata key that holds when a trigger first requested a selection: ``trigger:<name>``.
+TRIGGER_METADATA_PREFIX = "trigger:"
+#: The metadata key that holds the counts so far of the attempt that runs (``SelectionProgress``).
+PROGRESS_METADATA_KEY = "progress"
+#: The metadata key that holds the wait, in seconds, before a selection's look at background work.
+BACKGROUND_POLL_METADATA_KEY = "background_poll_seconds"
+
+
+@dataclass(frozen=True)
+class RecordSelection(Message):
+    """The payload of a ``record_selection`` item: the trainer whose new records to make samples of.
+
+    JSON keys:
+
+    - ``scenario`` (string): the non-empty name of the item's scenario. It is written but not read: readers use the
+      item's scenario, and the key stays so that the stored JSON does not change.
+    - ``component`` (string): the non-empty name of the trainer's component.
+
+    Purpose: control stores it in ``request_selection``; control's ``SamplesWorker`` and its sample processing pages
+    (``reef.control.operations.sample_processing``) read it.
+    """
+
+    scenario: str
+    component: str
+
+    def __post_init__(self) -> None:
+        if not self.scenario or not self.component:
+            raise MessageError("a record selection names its scenario and its component")
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {"scenario": self.scenario, "component": self.component}
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        return cls(read_text(value, "scenario"), read_text(value, "component"))
+
+
+@dataclass(frozen=True)
+class SelectionProgress(Message):
+    """The counts so far of one attempt of a selection: the object in a ``record_selection`` item's
+    ``metadata["progress"]``.
+
+    JSON keys:
+
+    - ``attempt`` (integer): the attempt that wrote the counts, from 1.
+    - ``records_read`` (integer): the records that the attempt read so far, from 0.
+    - ``samples_created`` (integer): the samples that the attempt stored so far, from 0.
+    - ``at`` (number): when the attempt wrote the counts, in seconds since the epoch.
+
+    Purpose: control's samples worker writes it in ``ItemSelection.progress``; control's ``running_progress`` reads it for
+    the sample processing pages.
+    """
+
+    attempt: int
+    records_read: int
+    samples_created: int
+    at: float
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {
+            "attempt": self.attempt,
+            "records_read": self.records_read,
+            "samples_created": self.samples_created,
+            "at": self.at,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        return cls(
+            read_int(value, "attempt", minimum=1),
+            read_int(value, "records_read"),
+            read_int(value, "samples_created"),
+            read_number(value, "at"),
+        )
 
 
 class Selection(ABC):
@@ -101,7 +188,7 @@ class ItemSelection(Selection):
         self.lease_lost = threading.Event() if lease_lost is None else lease_lost
 
     def requested_by(self, trigger: str) -> bool:
-        return f"trigger:{trigger}" in self.item.metadata
+        return f"{TRIGGER_METADATA_PREFIX}{trigger}" in self.item.metadata
 
     def check_lease(self) -> None:
         if self.lease_lost.is_set():
@@ -112,13 +199,8 @@ class ItemSelection(Selection):
         if now - self.last_write < PROGRESS_INTERVAL_SECONDS:
             return
         self.last_write = now
-        progress: dict[str, JsonValue] = {
-            "attempt": self.item.attempt_count,
-            "records_read": records_read,
-            "samples_created": samples_created,
-            "at": time.time(),
-        }
-        self.queue.write_metadata(SAMPLES_QUEUE, self.item.id, "progress", progress)
+        progress = SelectionProgress(self.item.attempt_count, records_read, samples_created, time.time())
+        self.queue.write_metadata(SAMPLES_QUEUE, self.item.id, PROGRESS_METADATA_KEY, progress.to_json())
 
 
 def selection_key(scenario: str, component: str) -> str:
@@ -133,16 +215,15 @@ def request_selection(
     (one of ``TRIGGERS``); return the item that will read them: a queued one, or a new one."""
     if trigger not in TRIGGERS:
         raise ValueError(f"a selection trigger is one of {TRIGGERS}, not {trigger!r}")
-    payload = cast(dict[str, JsonValue], {"scenario": scenario, "component": component})
     item = queue.request(
         SAMPLES_QUEUE,
         scenario,
         RECORD_SELECTION_KIND,
         selection_key(scenario, component),
-        payload,
+        RecordSelection(scenario, component).to_json(),
         available_at=available_at,
     )
-    key = f"trigger:{trigger}"
+    key = f"{TRIGGER_METADATA_PREFIX}{trigger}"
     if key in item.metadata:
         return item
     return queue.write_metadata(SAMPLES_QUEUE, item.id, key, time.time()) or item
@@ -151,29 +232,48 @@ def request_selection(
 def selection_triggers(item: WorkItem) -> list[JsonValue]:
     """The triggers of the selection ``item``, each ``{"name", "at"}``, oldest first; empty for an older item."""
     found = sorted(
-        (at, name.removeprefix("trigger:"))
+        (at, name.removeprefix(TRIGGER_METADATA_PREFIX))
         for name, at in item.metadata.items()
-        if name.startswith("trigger:") and isinstance(at, (int, float))
+        if name.startswith(TRIGGER_METADATA_PREFIX) and isinstance(at, (int, float))
     )
     return [{"name": name, "at": at} for at, name in found]
 
 
+def running_progress(item: WorkItem) -> SelectionProgress | None:
+    """The counts so far of the attempt of the selection ``item`` that runs now; None when ``item`` is not held or
+    its attempt wrote no counts yet. The counts of an earlier attempt do not count."""
+    progress = item.metadata.get(PROGRESS_METADATA_KEY)
+    if item.state not in HELD_STATES or not isinstance(progress, dict):
+        return None
+    counts = SelectionProgress.from_json(progress)
+    return counts if counts.attempt == item.attempt_count else None
+
+
 @dataclass(frozen=True)
-class ProducedSamples:
-    """What one record selection did.
+class ProducedSamples(Message):
+    """The result of a ``record_selection`` item: what one record selection did.
 
-    Values: ``changed`` is whether it gave the trainer something new to build a job from: a new stored sample or a
-    new training request; ``background`` is whether background work of the stages still runs, so the samples
-    service looks again later. ``due_in_seconds`` is a non-negative finite number: the seconds until a set that waits
-    for time alone is due, such as a trajectory at the end of its idle time. None means that no set waits for time.
+    Every stored result has ``changed`` and ``background``. A result of an older release can lack the other four
+    keys, and a missing key reads as null. The counts describe this completed attempt only, not earlier failed
+    attempts.
 
-    Counts describe this completed attempt only, not earlier failed attempts. None means unavailable.
-    ``records_read`` counts replayed records, including ignored records; ``samples_created`` counts new inserts.
-    ``record_sequences`` is the first and last data sequence of the scenario's own records that the attempt read, or
-    None when it read none of them.
+    JSON keys:
 
-    Purpose: ``SampleProducers.produce`` returns it; the samples worker writes it as the selection's result, and
-    control wakes the trainer's worker only when ``changed`` is true.
+    - ``changed`` (boolean): whether the selection gave the trainer something new to build a job from: a new stored
+      sample or a new training request. It is true when ``samples_created`` is more than 0.
+    - ``background`` (boolean): whether background work of the stages still runs, so that control's samples worker looks
+      again later.
+    - ``records_read`` (integer or null): the records that the attempt replayed, ignored records included, from 0;
+      null when unavailable.
+    - ``samples_created`` (integer or null): the samples that the attempt inserted, from 0; null when unavailable.
+    - ``due_in_seconds`` (number or null): the seconds, finite and from 0, until a set that waits for time alone is
+      due, such as a trajectory at the end of its idle time; null when no set waits for time.
+    - ``record_sequences`` (list of integer or null): ``[first, last]``, the first and last data sequence of the
+      scenario's own records that the attempt read, with ``1 <= first <= last``; null when it read none of them.
+
+    Purpose: control's samples worker makes it in ``SampleProducers.produce`` and its ``SamplesWorker`` stores it; control's
+    ``StoreChangesWatcher`` wakes the trainer's worker only when ``changed`` is true, and the sample processing pages
+    show it.
     """
 
     changed: bool
@@ -198,6 +298,67 @@ class ProducedSamples:
             first, last = self.record_sequences
             if not 1 <= first <= last:
                 raise ValueError("record_sequences is a pair of positive sequences, the first not after the last")
+
+    def to_json(self) -> dict[str, JsonValue]:
+        sequences = self.record_sequences
+        return {
+            "changed": self.changed,
+            "background": self.background,
+            "records_read": self.records_read,
+            "samples_created": self.samples_created,
+            "due_in_seconds": self.due_in_seconds,
+            "record_sequences": None if sequences is None else list(sequences),
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        sequences = value.get("record_sequences")
+        pair: tuple[int, int] | None = None
+        if isinstance(sequences, list) and len(sequences) == 2:
+            first, last = sequences
+            if type(first) is int and type(last) is int:
+                pair = (first, last)
+        if sequences is not None and pair is None:
+            raise MessageError("record_sequences must be a pair of integers or null")
+        fields = (
+            read_bool(value, "changed"),
+            read_bool(value, "background"),
+            read_optional_int(value, "records_read"),
+            read_optional_int(value, "samples_created"),
+            read_optional_number(value, "due_in_seconds"),
+        )
+        try:
+            return cls(*fields, record_sequences=pair)
+        except ValueError as exc:
+            raise MessageError(str(exc)) from exc
+
+
+#: The one kind of item of the samples queue.
+RECORD_SELECTION_KIND_CONTRACT = WorkKind(
+    RECORD_SELECTION_KIND,
+    "Make samples of the records that one trainer has not used yet, and store them as data items of the scenario.",
+    RecordSelection,
+    ProducedSamples,
+    EmptyMessage,
+)
+
+#: The samples queue: control asks for selections, and control's samples worker runs them.
+SAMPLES_CONTRACT = QueueContract(
+    SAMPLES_QUEUE,
+    "The record selections of each trainer, one at a time per trainer; each turns new records into samples.",
+    producers=("control",),
+    consumers=("control",),
+    kinds=(RECORD_SELECTION_KIND_CONTRACT,),
+    metadata={
+        f"{TRIGGER_METADATA_PREFIX}<name>": "A number: when the trigger <name> (one of TRIGGERS) first asked for the "
+        "selection, in seconds since the epoch. The sample processing pages list them, and control's samples worker "
+        "drops a deleted scenario when the trigger delete asked.",
+        PROGRESS_METADATA_KEY: "A SelectionProgress: the counts so far of the attempt that runs. The sample "
+        "processing pages show the counts of the current attempt.",
+        BACKGROUND_POLL_METADATA_KEY: "A number: the seconds that the selection waited before it looked again at "
+        "background work. The samples worker doubles it for the next look while nothing changes.",
+    },
+)
 
 
 class SampleProducers(ABC):
@@ -230,12 +391,12 @@ class SelectionRequest(JobListener):
 
 
 class SamplesWorker(QueueWorker):
-    """One worker of the samples service.
+    """One samples worker of control.
 
     Values: as ``QueueWorker``, on the record selections of the samples queue; ``producers`` makes the samples.
     A selection that names no component fails for good.
 
-    Purpose: the samples service starts one or more (``start``) and stops them (``stop``). A selection that left
+    Purpose: control's dispatcher starts it (``start``) and stops them (``stop``). A selection that left
     work in the background asks for the next selection after the backoff wait (``background_poll_seconds``). A
     selection that left only a set that waits for time asks for the next selection after ``due_in_seconds``.
     """
@@ -249,62 +410,66 @@ class SamplesWorker(QueueWorker):
         self.producers = producers
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
-        component = item.payload.get("component")
-        if not isinstance(component, str) or not component:
-            raise ValueError("a record selection names its component")
+        component = RECORD_SELECTION_KIND_CONTRACT.payload_of(item).component
         token = JOB_LISTENER.set(SelectionRequest(self.queue, item.scenario, component))
         try:
             produced = self.producers.produce(item.scenario, component, ItemSelection(self.queue, item, lease_lost))
         finally:
             JOB_LISTENER.reset(token)
-        sequences = produced.record_sequences
-        return {
-            "changed": produced.changed,
-            "background": produced.background,
-            "records_read": produced.records_read,
-            "samples_created": produced.samples_created,
-            "due_in_seconds": produced.due_in_seconds,
-            "record_sequences": None if sequences is None else list(sequences),
-        }
+        return produced.to_json()
 
     def item_finished(self, item: WorkItem, result: Mapping[str, JsonValue]) -> None:
         # The next selection is a new item: the finished one keeps its ID until it ends, and an add of the same ID
         # changes nothing.
-        component = cast(str, item.payload["component"])
-        if result["background"]:
-            delay = background_poll_seconds(item, changed=bool(result["changed"]))
+        component = RECORD_SELECTION_KIND_CONTRACT.payload_of(item).component
+        produced = ProducedSamples.from_json(result)
+        if produced.background:
+            delay = background_poll_seconds(item, changed=produced.changed)
             next_item = request_selection(
                 self.queue, item.scenario, component, trigger="background", available_at=time.time() + delay
             )
-            self.queue.write_metadata(SAMPLES_QUEUE, next_item.id, "background_poll_seconds", delay)
-        elif result["due_in_seconds"] is not None:
-            delay = cast(float, result["due_in_seconds"])
-            request_selection(self.queue, item.scenario, component, trigger="due", available_at=time.time() + delay)
+            self.queue.write_metadata(SAMPLES_QUEUE, next_item.id, BACKGROUND_POLL_METADATA_KEY, delay)
+        elif produced.due_in_seconds is not None:
+            request_selection(
+                self.queue,
+                item.scenario,
+                component,
+                trigger="due",
+                available_at=time.time() + produced.due_in_seconds,
+            )
 
 
 def background_poll_seconds(item: WorkItem, *, changed: bool) -> float:
     """The wait before the next look at background work after the selection ``item``: ``BACKGROUND_POLL_SECONDS``
     after a change, else twice the wait before ``item``, at most ``MAX_BACKGROUND_POLL_SECONDS``."""
-    last = item.metadata.get("background_poll_seconds")
+    last = item.metadata.get(BACKGROUND_POLL_METADATA_KEY)
     if changed or not isinstance(last, (int, float)):
         return BACKGROUND_POLL_SECONDS
     return min(2 * float(last), MAX_BACKGROUND_POLL_SECONDS)
 
 
 __all__ = [
+    "BACKGROUND_POLL_METADATA_KEY",
     "BACKGROUND_POLL_SECONDS",
     "MAX_BACKGROUND_POLL_SECONDS",
+    "PROGRESS_METADATA_KEY",
     "RECORD_SELECTION_KIND",
+    "RECORD_SELECTION_KIND_CONTRACT",
+    "SAMPLES_CONTRACT",
     "SAMPLES_QUEUE",
     "TRIGGERS",
+    "TRIGGER_METADATA_PREFIX",
     "ItemSelection",
     "ProducedSamples",
+    "RecordSelection",
     "SampleProducers",
     "SamplesWorker",
     "Selection",
+    "SelectionProgress",
     "SelectionRequest",
     "background_poll_seconds",
     "request_selection",
+    "running_progress",
     "selection_key",
     "selection_triggers",
 ]

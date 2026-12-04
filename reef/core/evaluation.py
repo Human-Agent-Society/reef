@@ -1,7 +1,9 @@
 """Artifact-agnostic contracts for evaluating and selecting candidate updates.
 
-An evaluation runs rollouts and gives their scores (``RolloutScores``). A publication policy reads the scores
-and decides whether a snapshot is published; training on tasks assembles the same rollouts into samples.
+An evaluation runs rollouts and gives their scores (``RolloutScores``). ``Evaluation`` is the base class of a
+recipe's ``evaluation``: it reads the scores of a new version (``VersionScores``) and decides whether Reef accepts
+the version. A publication policy of a harness recipe and an activation rule of a weight recipe are both
+evaluations; training on tasks assembles the same rollouts into samples.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from reef.core.job_data import FILES_DIGEST_PATTERN, TrajectorySample
 from reef.core.values import JsonValue, require_integer, require_text
@@ -872,6 +874,67 @@ class SelectionDecision:
             "evaluation": self.evaluation.to_dict(),
             "metrics": dict(self.metrics),
         }
+
+
+#: The versions that an evaluation scores, in pairing order: the new version, and the version that it would
+#: replace.
+EVALUATION_SIDES: tuple[str, ...] = ("candidate", "current")
+
+
+@dataclass(frozen=True)
+class VersionScores:
+    """The scores that an ``Evaluation`` decides from.
+
+    Values: ``candidate`` holds the score of each evaluation run of the new version, or None when no task ran
+    with it. ``current`` holds the scores of the version that the new one would replace, on the same tasks, or
+    None when the evaluation did not run that version. ``mean_score`` and ``current_mean_score`` are the mean
+    of each, or None for a side without a run that has a score.
+    Purpose: Reef makes it from an evaluation of a new version, and ``Evaluation.accepts`` reads it.
+    """
+
+    candidate: RolloutScores | None = None
+    current: RolloutScores | None = None
+
+    def __post_init__(self) -> None:
+        for side in (self.candidate, self.current):
+            if side is not None and not isinstance(side, RolloutScores):
+                raise TypeError("the scores of a version are RolloutScores or None")
+
+    @property
+    def mean_score(self) -> float | None:
+        return None if self.candidate is None else mean_score(self.candidate.rollouts())
+
+    @property
+    def current_mean_score(self) -> float | None:
+        return None if self.current is None else mean_score(self.current.rollouts())
+
+
+class Evaluation(ABC):
+    """The base class of a recipe's ``evaluation``: decides whether Reef accepts a version that training made.
+
+    Values: ``sides`` names the versions whose scores the decision reads, a start of ``EVALUATION_SIDES``.
+    ``("candidate",)``, the default, is the new version. ``("candidate", "current")`` adds the version that the new
+    one would replace, on the same tasks. ``()`` is a decision without scores: no evaluation task runs.
+    Operations: ``accepts(scores)`` is true when Reef accepts the version. ``scores`` holds the sides that the
+    class names, and the method decides from it alone.
+    Purpose: a recipe names a subclass in its attribute ``evaluation``, and Reef builds the class without
+    arguments. For a weight recipe, an accepted version serves; Reef scores the new version on the scenario's
+    evaluation tasks (``artifact_evaluation``), and only the candidate side exists. For a harness recipe, an
+    accepted tree is kept as a new version; the job scores the sides on the tasks of ``evolution.evaluation``.
+    ``ActivationRule`` and the publication policies of ``reef.evaluation.harness`` are the subclasses that Reef has.
+    """
+
+    sides: ClassVar[tuple[str, ...]] = ("candidate",)
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        sides = cls.sides
+        if not isinstance(sides, tuple) or sides != EVALUATION_SIDES[: len(sides)]:
+            raise TypeError(f"{cls.__name__}.sides is (), ('candidate',) or ('candidate', 'current'), not {sides!r}")
+
+    @abstractmethod
+    def accepts(self, scores: VersionScores) -> bool:
+        """Whether Reef accepts the version whose scores are ``scores``."""
 
 
 class CandidateSelector(ABC):

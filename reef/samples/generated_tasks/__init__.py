@@ -1,0 +1,63 @@
+"""Generated tasks: the samples class of the generated-task recipe, which trains on the tasks that a generator makes.
+
+The recipe itself, with the jobs class that control runs, is ``reef.recipe.generated_tasks``. This package is the
+part that control's samples worker runs:
+
+- ``generator``: the contract of the task generator: ``TaskGenerator``, its
+  durable state ``GeneratorState``,
+  ``TaskValidationResult`` and ``GeneratedTaskResult``, one of
+  ``RejectedTask``, ``HeldOutTask``, ``RolledOutTask`` and ``FailedTask``. The request,
+  ``TaskGenerationRequest``, is the generator's
+  (``reef.samples.generator.inputs``).
+- ``samples``: ``GeneratedTaskSamples`` is the samples class and
+  ``GeneratedTaskSettings`` its config; its stage ``GeneratedTaskStage`` holds the source
+  sessions, starts each task-generation round when it is due, and hands the saved train tasks
+  to the sample store.
+  ``StoredGeneratorState`` is the generator's state in the scenario's task store.
+- ``generation``: on the stage's worker. ``GenerationRunner`` owns
+  generation, validation, task publication and result delivery. The module also holds the generation jobs and
+  the lookups of the generations in the task store.
+- ``results``: each train task's first rollout result and the generations
+  delivered to the generator, kept in the task store's documents.
+- ``training``: how the stage trains its train tasks (``TaskTraining``): once
+  each (``SingleUseTraining``), or again from a training pool, and the task
+  samples that both read.
+- ``pool``: the training pool (``TrainingPool``), with ``pool_capacity``: each
+  use of a train task, the pool reviews, and the tasks that a review retired,
+  kept in the same documents.
+
+The generator process (``reef.samples.generator``) writes and checks the tasks; the training component
+runs their training rollouts.
+"""
+
+from reef.samples.generated_tasks.generator import (
+    FailedTask,
+    GeneratedTaskResult,
+    GeneratorState,
+    HeldOutTask,
+    RejectedTask,
+    RolledOutTask,
+    TaskGenerator,
+    TaskValidationResult,
+)
+from reef.samples.generated_tasks.samples import (
+    GeneratedTaskSamples,
+    GeneratedTaskSettings,
+    GeneratedTaskStage,
+    StoredGeneratorState,
+)
+
+__all__ = [
+    "FailedTask",
+    "GeneratedTaskResult",
+    "GeneratedTaskSamples",
+    "GeneratedTaskSettings",
+    "GeneratedTaskStage",
+    "GeneratorState",
+    "HeldOutTask",
+    "RejectedTask",
+    "RolledOutTask",
+    "StoredGeneratorState",
+    "TaskGenerator",
+    "TaskValidationResult",
+]

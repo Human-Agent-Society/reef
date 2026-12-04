@@ -3,10 +3,21 @@ Glossary
 
 A recipe uses feedback from a scenario to update model weights or a harness.
 
+Algorithm
+---------
+
+The class of a recipe that the training service runs for each job. A weight recipe's algorithm is a ``WeightAlgorithm``: it says what each job trains, and gives the loss of each optimizer step; a job names it in its ``objective`` parameter, and some messages of the training backends still call it a loss family. A harness recipe's algorithm is a ``HarnessAlgorithm``: its ``run`` edits the harness tree. See `Write a recipe <../developer-guide/write-a-recipe.rst>`__.
+
 Artifact
 --------
 
 An immutable version of a component, identified by ``artifact_id``. Serving and training can select different artifacts.
+
+Service
+-------
+
+One of the seven parts of a deployment, each with one kind of work: ``control``, ``inference``, ``samples``,
+``training``, ``evaluation``, ``data`` and ``harness``. A service is not a component. See `Services <services.rst>`__.
 
 Component
 ---------
@@ -28,15 +39,10 @@ Job
 
 One training run with starting weights or harness files, job data and recipe parameters.
 
-Loss family
------------
-
-The implementation that computes a tensor loss from model outputs and the objective's training signal. See `Loss families <../developer-guide/loss-families.rst>`__.
-
 OpenClaw-RL
 -----------
 
-A `recipe <../user-guide/recipes/openclawrl.rst>`__ that learns from later conversation turns.
+A `recipe <../../recipes/openclawrl/README.md>`__ that learns from later conversation turns.
 
 Receipt
 -------
@@ -76,7 +82,7 @@ One training input: a recorded trajectory or a task to run. ``job_samples`` coun
 SAO
 ---
 
-`Single-Rollout Asynchronous Optimization <../user-guide/recipes/sao.rst>`__ trains on one graded rollout at a time.
+`Single-Rollout Asynchronous Optimization <../../recipes/sao/README.md>`__ trains on one graded rollout at a time.
 
 Scenario
 --------
@@ -93,12 +99,7 @@ Snapshot chain
 
 The repository history that Reef uses to publish and recover snapshots. Selecting an existing artifact adds no snapshot.
 
-Training objective
-------------------
-
-The part of a recipe that prepares the training signal and selects a loss family.
-
 TTT-Discover
 ------------
 
-A `test-time training recipe <../user-guide/recipes/tttd.rst>`__ that specializes a model as it searches for a solution to one problem.
+A `test-time training recipe <../../recipes/tttd/README.md>`__ that specializes a model as it searches for a solution to one problem.

@@ -1,14 +1,14 @@
-"""Batch goldens of the record-to-sample and sample-to-job stages (RFC #765).
+"""Batch goldens of the samples and jobs classes (RFC #765).
 
 Each stream appends records to a record store, makes their samples as the
-samples service does, and drives a ``Trainer`` through reserve, execute,
+samples worker does, and drives a ``Trainer`` through reserve, execute,
 prepare-commit, and commit, as the dispatcher does. For each
 committed batch, the test saves the batch ID, a stable digest of each item, and
 the record IDs that the commit consumed and released.
 
 The goldens in ``data/record_stage_job_data_goldens.json`` come from the processor
 engines before grouping, judging, eligibility, and selection moved into the
-record-to-sample stage. A change of the stages must keep them unchanged. Change a golden
+samples class. A change of the stages must keep them unchanged. Change a golden
 only for an intended behavior change, and give the reason in the pull request.
 """
 
@@ -17,14 +17,17 @@ from __future__ import annotations
 import json
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Self
 
 import pytest
+from tests.support.record_stage import counting_jobs, inference, report
 from tests.support.records import memory_records
-from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent, job_sized_stages
+from tests.support.runtime_stubs import STUB_ROOT, job_sized_stages
 from tests.support.samples_service import make_samples
-from tests.support.threshold_processor import ThresholdJobData, ThresholdSamples
+from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
+from tests.support.trainers import give_requests
 from tests.support.trajectories import policy_trajectory
 
 from recipes.beta.coral.recipe import CoralRecipe
@@ -32,31 +35,32 @@ from recipes.sdpo import SDPOReport
 from recipes.sdpo.recipe import SDPORecipe
 from recipes.tttd import TTTDGroupedRolloutReport
 from recipes.tttd.recipe import TTTDRecipe
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.config import config_option
 from reef.core.plugins import NoSettings, PluginSettings
-from reef.core.reports import ReportBase, TeacherContextReport
-from reef.core.training_request import normalize_training_request_payload
+from reef.core.reports import Report, TeacherContextReport
+from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import SupportsReceipt
+from reef.recipe.stages import PipelineSpec
 from reef.samples import (
     GroupDecision,
     JudgedSamples,
-    Record2Sample,
     RecordJudging,
     ReportContext,
     ReportGrouping,
     ReportSamples,
+    Samples,
 )
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.distill import DistillSamples
 from reef.samples.staleness import ServedArtifacts, lags_behind
 from reef.samples.traces import TraceSamples
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.sql.coordination import memory_coordination
-from reef.train import PipelineContext, Trainer
-from reef.train.jobs import JobLoop
-from reef.train.pipeline import PipelineSpec
-from reef.train.sample2job import DistillJobData, Sample2Job, Sample2JobSettings
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.train import PipelineContext
+from reef.train.sample2job import DistillJobData, Jobs, JobsSettings
 from reef.train.sample2job.traces import TraceJobData
 from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
@@ -69,7 +73,7 @@ RELOAD = "reload"
 
 @dataclass(frozen=True)
 class Serve:
-    """The scenario serves ``artifact_id`` from this step on; the samples service judges the samples against it."""
+    """The scenario serves ``artifact_id`` from this step on; the samples worker judges the samples against it."""
 
     artifact_id: str
 
@@ -87,12 +91,6 @@ Step = AgentRecord | Serve | Train | str
 
 
 # ------------------------------------------------------------------- the driver
-
-
-def counting_jobs() -> JobLoop:
-    """The job loop of scenario ``s`` over a component that trains nothing, so each reserved batch is one job that
-    ends at once: its submission commits the batch."""
-    return JobLoop(RecordingComponent(), scenario="s")
 
 
 def json_value(value: object) -> object:
@@ -134,13 +132,13 @@ class StreamRun:
 
     ``spec`` names the two stage classes, as a recipe does; ``pipeline`` is
     the deployment's ``pipeline`` section over it. ``job_samples`` is the
-    trainer's samples in one step: the sample-to-job stage's config value,
+    trainer's samples in one step: the jobs class's config value,
     unless ``pipeline`` sets it.
     """
 
     spec: PipelineSpec
     pipeline: Mapping[str, object] = field(default_factory=dict)
-    report_type: type[ReportBase] | None = None
+    report_type: type[Report] | None = None
     training_mode: str = "auto"
     job_samples: int = 1
     served: ServedArtifacts = field(default_factory=ServedArtifacts)
@@ -155,7 +153,9 @@ class StreamRun:
         return Trainer.build(
             "s",
             self.records,
-            pipeline_factory=job_sized_stages(self.spec, self.pipeline, job_samples=self.job_samples).build,
+            pipeline_factory=partial(
+                TrainingPipeline.of, job_sized_stages(self.spec, self.pipeline, job_samples=self.job_samples)
+            ),
             job_loop=counting_jobs(),
             report_type=self.report_type,
             training_mode=self.training_mode,
@@ -170,15 +170,21 @@ class StreamRun:
         return rebuilt
 
     def drain(self, trainer: Trainer) -> None:
-        """Make the samples of the new records, as the samples service does, then commit every batch the trainer can
+        """Make the samples of the new records, as the samples worker does, then commit every batch the trainer can
         reserve now."""
         while True:
-            self.training_requests.give([trainer])
+            give_requests(self.training_requests, trainer)
             make_samples(trainer, self.served)
             result = trainer.advance_job()
             if result is None:
                 return
             batch = trainer.pending_job_data
+            # A stage that builds job data in batches writes the rows and keeps none, so read them back from the
+            # directory: the goldens describe the rows that the job trains, however the pipeline built them.
+            directory = trainer.pending_job_directory
+            batch_samples = () if batch is None else batch.samples
+            if batch is not None and directory is not None:
+                batch_samples = directory.read().samples
             prepared = trainer.prepare_commit(result)
             trainer.settle_commit(prepared)
             self.consumed |= prepared.consumed_ids
@@ -189,7 +195,7 @@ class StreamRun:
                 {
                     "data_id": batch.data_id,
                     "request": None if batch.request is None else batch.request.id,
-                    "items": [describe_item(item) for item in batch.samples],
+                    "items": [describe_item(item) for item in batch_samples],
                     "consumed": sorted(prepared.consumed_ids),
                 }
             )
@@ -213,7 +219,7 @@ class StreamRun:
                         "artifact_id": "artifact-1",
                         "samples": list(step.sample_ids),
                     }
-                    self.training_requests.file(step.request_id, normalize_training_request_payload(payload))
+                    self.training_requests.file(TrainingRequest.from_json(payload, request_id=step.request_id))
                 elif step == CYCLE:
                     self.drain(trainer)
                 elif step == RELOAD:
@@ -227,34 +233,6 @@ class StreamRun:
 
 
 # ---------------------------------------------------------------- record builders
-
-
-def inference(record_id: str, *, version: str | None = None) -> AgentRecord:
-    """A served call; ``version`` is the artifact that served it, which the inference service records as
-    ``payload.artifact_id``."""
-    training: dict[str, object] = {"tokens": [1, 2, 3], "loss_mask": [0, 1, 1], "rollout_log_probs": [-0.1, -0.2]}
-    payload: dict[str, object] = {"response": {"training": training}}
-    if version is not None:
-        payload["artifact_id"] = version
-    return AgentRecord.create(
-        scenario="s",
-        request_type=RequestType.INFERENCE,
-        agent_record_id=record_id,
-        payload=payload,
-    )
-
-
-def report(record_id: str, *references: str, score: float = 1.0, **metadata: object) -> AgentRecord:
-    payload: dict[str, object] = {"score": score, "references": list(references)}
-    if metadata:
-        payload["metadata"] = metadata
-    return AgentRecord.create(
-        scenario="s",
-        request_type=RequestType.REPORT,
-        agent_record_id=record_id,
-        references=references,
-        payload=payload,
-    )
 
 
 def train_step(record_id: str, *sample_ids: str) -> Train:
@@ -295,8 +273,10 @@ class AnyGroupReady(SlotGrouping):
 class AssembledSamples(ReportSamples):
     """One report as one assembled policy sample, in the groups of ``grouping``; a terminal report owns its sources."""
 
+    exclusive_sources = True
+
     def __init__(self, context: PipelineContext, grouping: ReportGrouping) -> None:
-        super().__init__(context, grouping, exclusive_sources=True)
+        super().__init__(context, grouping=grouping)
         self.assembly = SampleAssembly(SampleAssemblySettings())
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:
@@ -321,17 +301,17 @@ class OrderedMixSamples(AssembledSamples):
         return cls(context, AnyGroupReady())
 
 
-class SlotJobData(Sample2Job):
+class SlotJobData(Jobs):
     @classmethod
     def from_config(
         cls,
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
-        settings = Sample2JobSettings.parse(config, plugin_class=cls)
+        settings = JobsSettings.parse(config, plugin_class=cls)
         return cls(context, settings.buffer_size, settings.job_samples)
 
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
@@ -340,12 +320,12 @@ class SlotJobData(Sample2Job):
 
 # Each recipe builds its two stages. These specs name the same stages, as the recipe would.
 
-THRESHOLD_STAGES = PipelineSpec(record2sample=ThresholdSamples, sample2job=ThresholdJobData)
-SLOT_GROUP_STAGES = PipelineSpec(record2sample=SlotGroupSamples, sample2job=SlotJobData)
-ORDERED_MIX_STAGES = PipelineSpec(record2sample=OrderedMixSamples, sample2job=SlotJobData)
-DISTILL_STAGES = PipelineSpec(record2sample=DistillSamples, sample2job=DistillJobData)
+THRESHOLD_STAGES = PipelineSpec(samples=ThresholdSamples, sample2job=ThresholdJobData)
+SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, sample2job=SlotJobData)
+ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, sample2job=SlotJobData)
+DISTILL_STAGES = PipelineSpec(samples=DistillSamples, sample2job=DistillJobData)
 #: The harness-evolution pipeline of reported traces.
-TRACE_STAGES = PipelineSpec(record2sample=TraceSamples, sample2job=TraceJobData)
+TRACE_STAGES = PipelineSpec(samples=TraceSamples, sample2job=TraceJobData)
 
 
 @dataclass(frozen=True)
@@ -428,17 +408,17 @@ class ToySamples(JudgedSamples):
         )
 
 
-class ToyJobData(Sample2Job):
+class ToyJobData(Jobs):
     @classmethod
     def from_config(
         cls,
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
-        settings = Sample2JobSettings.parse(config, plugin_class=cls)
+        settings = JobsSettings.parse(config, plugin_class=cls)
         return cls(context, settings.buffer_size, settings.job_samples)
 
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
@@ -446,7 +426,7 @@ class ToyJobData(Sample2Job):
 
 
 #: Trains the judged records of ``ToyJudging``.
-TOY_COMPUTED_STAGES = PipelineSpec(record2sample=ToySamples, sample2job=ToyJobData)
+TOY_COMPUTED_STAGES = PipelineSpec(samples=ToySamples, sample2job=ToyJobData)
 
 
 def turn(record_id: str, *, version: str, completes: str | None = None, track: bool = True) -> AgentRecord:
@@ -686,7 +666,7 @@ def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
     """Every stream, built fresh: a run keeps its own record store and commits."""
     grid = {"groups_per_step": 2, "rollouts_per_group": 2}
     sdpo = stage_configs(
-        record2sample={
+        samples={
             "groups_per_step": 1,
             "rollouts_per_group": 2,
             "max_teacher_tokens": 18432,

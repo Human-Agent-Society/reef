@@ -15,6 +15,7 @@ import pytest
 
 from reef.core.tasks import read_harbor_task, write_harbor_task
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+from reef.execution.sandbox.prepared_images import PreparedImage, TaskImages
 from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT
 from reef.samples.generator import GeneratedHarborTask, HarborReply, OracleUnavailableError, harbor_task, oracle_check
 from reef.samples.generator.harbor import (
@@ -374,6 +375,32 @@ def test_an_e2b_check_runs_both_agents_in_e2b_and_harbor_sees_the_e2b_key(
         }
         for agent in ("oracle", "nop")
     ]
+
+
+def test_an_e2b_check_with_prepared_images_gives_harbor_the_images_as_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harbor.cli.utils import parse_kwargs
+
+    monkeypatch.setenv("E2B_API_KEY", "e2b-test-key")
+    root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
+    image = PreparedImage("environment", None, "registry.example/tasks/t1@sha256:" + "a" * 64, "tpl-1", None, None)
+    record_path = tmp_path / "runs.jsonl"
+    harbor = fake_harbor(tmp_path, {"oracle": 1.0, "nop": 0.0}, record_path=str(record_path))
+    task_images = TaskImages.of_task(root, [image])
+    assert oracle_check(root, harbor=harbor, environment="e2b", task_images=task_images).is_solvable
+    for run in harbor_runs(record_path):
+        arguments = run["arguments"]
+        assert isinstance(arguments, list)
+        environment_kwargs = [arguments[i + 1] for i, argument in enumerate(arguments) if argument == "--ek"]
+        # Harbor's command line reads each value back as the trial's environment config holds it.
+        assert parse_kwargs(environment_kwargs) == {
+            "prepared_images": [image.to_json()],
+            "task_directory": os.path.abspath(root),
+            "sandbox_timeout_secs": 600 + 900 + 300 + 3600,
+        }
+    with pytest.raises(ValueError, match="only an e2b trial starts from prepared images"):
+        oracle_check(root, harbor=harbor, task_images=task_images)
 
 
 @pytest.mark.parametrize(

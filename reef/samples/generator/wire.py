@@ -1,4 +1,4 @@
-"""The JSON forms the generator service and its client exchange: tasks, oracle results and rollouts."""
+"""The JSON forms the generator and its client exchange: tasks, oracle results and rollouts."""
 
 from __future__ import annotations
 

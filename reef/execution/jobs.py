@@ -1,7 +1,7 @@
 """Asynchronous jobs off the trainer thread: a job runner and the worker that runs it.
 
 Pipeline stages use the worker for slow work that must not block the trainer,
-such as judge calls or task-generation rounds. The generator service runs its
+such as judge calls or task-generation rounds. The generator runs its
 proposals, checks and rollouts on one worker. Its process ownership uses the
 reef.execution.processes module and shared lifecycle contract.
 """
