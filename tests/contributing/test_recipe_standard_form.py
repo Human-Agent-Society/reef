@@ -25,7 +25,10 @@ RECIPE_MODULES = sorted(
         "reef.recipe.dataset",
         "reef.recipe.generated_tasks",
         "reef.recipe.sft",
-        *(".".join(path.relative_to(REPO_ROOT).with_suffix("").parts) for path in (REPO_ROOT / "recipes").rglob("recipe.py")),
+        *(
+            ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts)
+            for path in (REPO_ROOT / "recipes").rglob("recipe.py")
+        ),
     ]
 )
 #: The hooks that the declarations replace. A recipe that still overrides one says why in a comment, and is here.
