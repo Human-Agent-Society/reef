@@ -44,6 +44,7 @@ The features: training methods, training, evaluation, serving and agents.
 
 - **`recipe/`**: defines a training method (a recipe) and loads it. The built-in recipes are the modules `sft`,
   `dataset` and `generated_tasks`.
+  - `interface/`: the decision interface between control and a recipe: events, decisions, job plans.
 - **`samples/`**: picks the records to train on and turns them into samples: the samples class that a recipe
   writes, and the stage that Reef runs around it.
   - `service/`: the samples service.

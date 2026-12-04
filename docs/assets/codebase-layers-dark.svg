@@ -29,6 +29,7 @@
 <text x="36" y="364" font-size="13"><tspan font-size="15" font-weight="600" fill="#ab7df8">Domain</tspan><tspan dx="10" fill="#9198a1">The features: training methods, training, evaluation, serving and agents</tspan></text>
 <rect x="36" y="376" width="157" height="146" rx="6" fill="#151b23" stroke="#3d444d"/>
 <text x="50" y="398" font-size="14" font-weight="600" fill="#f0f6fc">recipe</text>
+<text x="50" y="420" font-size="13" fill="#9198a1">interface/</text>
 <rect x="205" y="376" width="157" height="146" rx="6" fill="#151b23" stroke="#3d444d"/>
 <text x="219" y="398" font-size="14" font-weight="600" fill="#f0f6fc">samples</text>
 <text x="219" y="420" font-size="13" fill="#9198a1">service/</text>

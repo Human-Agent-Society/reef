@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
+from typing import Any
 
 from reef.core.job_data import Sample, TrajectorySample
 
@@ -34,6 +35,19 @@ class ServedArtifacts:
             raise ValueError("served artifact IDs have no two neighbors equal")
         if isinstance(self.commit_number, bool) or not isinstance(self.commit_number, int) or self.commit_number < 0:
             raise ValueError(f"commit_number must be a non-negative int, got {self.commit_number!r}")
+
+    def to_json(self) -> dict[str, Any]:
+        """These served artifacts as a JSON object, which ``from_json`` reads back. ``beside_artifact_ids`` is sorted."""
+        return {
+            "artifact_ids": list(self.artifact_ids),
+            "beside_artifact_ids": sorted(self.beside_artifact_ids),
+            "commit_number": self.commit_number,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> ServedArtifacts:
+        """The value that ``to_json`` wrote. ``KeyError``, ``TypeError`` or ``ValueError`` for a malformed value."""
+        return cls(tuple(value["artifact_ids"]), frozenset(value["beside_artifact_ids"]), value["commit_number"])
 
 
 def lags_behind(samples: Sequence[Sample], served: ServedArtifacts, max_artifact_lag: int) -> bool:

@@ -24,6 +24,8 @@ weights or the harness*. This package holds everything a method binds to:
   ``section_field`` for a field that holds a parsed config section, and
   ``reader_field`` for a field that a ``ConfigReader`` reads from the config.
 - ``config`` — recipe-config YAML loading; ``errors`` — the error family.
+- ``interface`` — the decision interface of RFC #1861: the events that control gives a recipe, the decisions
+  that a recipe gives control, and the job plan. A recipe that implements ``RecipeAlgorithm`` acts only through it.
 
 The package also gives the base class of each class that a weight recipe names, so that one import holds the whole
 contract: ``Report`` (``report``), ``ReportSamples`` (``samples``), ``Jobs`` (``jobs``), ``WeightAlgorithm`` or
