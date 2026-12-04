@@ -17,15 +17,17 @@ from reef.api.settings import service_config_arguments, service_owned_keys
 from reef.api.training import training_recipe_config
 from reef.core.config import ConfigArgument, config_arguments, config_metadata, parse_config_values
 from reef.core.errors import DeployConfigError
+from reef.core.plugins import PluginConfigError
 from reef.deploy.config_utils import config_value, interpolate_config, interpolate_config_values
 from reef.execution.executor.config import ExecutorSettings, WorkerResources, executor_settings
 from reef.inference.registry import runtime_factory_for
 from reef.recipe.base import Recipe, WeightTrainingRecipe
+from reef.recipe.composite import CompositeRecipe
 from reef.recipe.config import RECIPE_STAGE_KEYS, stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import weight_training_selection
 from reef.recipe.registry import recipe_class_for
-from reef.train.pipeline import OLDER_PIPELINE_STAGES
+from reef.train.pipeline import OLDER_PIPELINE_STAGES, pipeline_section
 
 _MISSING = object()
 #: Appended to unknown-section and unknown-field errors.
@@ -271,6 +273,62 @@ def translate_references(config: dict[str, Any], arguments: tuple[ConfigArgument
 
 
 _EXECUTION_ROLES = ("training", "rollout", "evolution", "generator")
+
+
+def named_stages(pipeline: object, recipe_type: type[Recipe]) -> dict[str, Any]:
+    """The ``pipeline`` section ``pipeline``, with each stage that names no ``module`` naming the class that
+    ``recipe_type`` declares for it (``Recipe.pipeline_spec``).
+
+    Each stage keeps its ``config``. The section spells each stage with its new key (``pipeline_section``). The
+    class that a stage names is the class the recipe builds for it, so the stages that the recipe builds do not
+    change. Raise ``DeployConfigError`` for a section or a stage that is not an object.
+    """
+    try:
+        section = pipeline_section(pipeline)
+    except PluginConfigError as exc:
+        raise DeployConfigError(str(exc)) from exc
+    spec = recipe_type.pipeline_spec()
+    for stage, declared in (("samples", spec.samples), ("jobs", spec.sample2job)):
+        value = section.get(stage) or {}
+        if not isinstance(value, Mapping):
+            raise DeployConfigError(f"pipeline.{stage} must be an object")
+        if "module" not in value:
+            section[stage] = {**value, "module": f"{declared.__module__}:{declared.__qualname__}"}
+    return section
+
+
+def name_stage_classes(config: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of the resolved deployment ``config`` whose ``pipeline`` sections name the class of each stage.
+
+    It changes only a deployment whose ``reef.recipe`` is a ``package.module:ClassName``: a bare name is ``recipe``
+    or a YAML preset, which sets its stages in its own file. The ``pipeline`` section names the classes of that
+    recipe class (``named_stages``). For a ``CompositeRecipe``, the ``pipeline`` section of each component names the
+    classes of that component's recipe, and a top-level ``pipeline`` section, which belongs to the component that
+    trains weights, names that component's classes. Thus a process can read every stage class from the
+    configuration, without the recipe class.
+    """
+    reference = config.get("reef", {}).get("recipe")
+    recipe_type = recipe_class_for(reference) if isinstance(reference, str) and ":" in reference else None
+    if recipe_type is None:
+        return dict(config)
+    named = copy.deepcopy(dict(config))
+    if not issubclass(recipe_type, CompositeRecipe):
+        named["pipeline"] = named_stages(named.get("pipeline"), recipe_type)
+        return named
+    components = named.get("reef", {}).get("components", {})
+    for section in components.values():
+        # The recipe loader reports a component that is not an object or names no recipe class.
+        if not isinstance(section, dict) or not isinstance(section.get("implementation"), str):
+            continue
+        component_type = recipe_class_for(section["implementation"])
+        if component_type is None:
+            continue
+        component_config = section.setdefault("config", {})
+        component_config["pipeline"] = named_stages(component_config.get("pipeline"), component_type)
+    weight_training = weight_training_selection(recipe_type, named.get("reef", {}))
+    if named.get("pipeline") is not None and weight_training is not None:
+        named["pipeline"] = named_stages(named["pipeline"], weight_training[0])
+    return named
 
 
 def selected_weight_training(

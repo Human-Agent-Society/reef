@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import importlib
+from pathlib import Path
 
 import pytest
 import yaml
@@ -13,12 +15,17 @@ from reef.deploy.cli import _apply_overrides, _parse_overrides
 from reef.deploy.config_utils import DeployConfigError, load_config
 from reef.deploy.deployment_config import (
     component_config_arguments,
+    named_stages,
     normalize_component_config,
     normalize_component_layout,
     translate_layout,
     translate_references,
 )
 from reef.deploy.service_config import normalize_service_config, service_config_from_mapping
+from reef.recipe.base import Recipe
+from reef.train.pipeline import PipelineSettings
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 from reef.execution.executor.arguments import native_arguments
 
 
@@ -248,16 +255,20 @@ def test_the_recipe_section_holds_the_settings_of_the_recipe_s_stages_and_algori
     config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
     settings = service_config_from_mapping(config)
     # The file names the samples class under the older key record2sample; the resolved section has the new keys.
+    # The jobs stage names the recipe's own class (RFC #1861).
     assert settings.pipeline_settings == {
         "samples": {"module": "recipes.sao.samples:SAOSamples", "config": {"max-artifact-lag": 2}},
-        "jobs": {"config": {"job-samples": 4}},
+        "jobs": {"module": "recipes.sao.jobs:SAOJobData", "config": {"job-samples": 4}},
     }
     assert settings.algorithm_options == {"lambda-alpha": 0.5}
 
     overrides = {"recipe.jobs.job-samples": "8", "recipe.algorithm.lambda-alpha": "0.25"}
     config, _ = orchestrator.resolve_deployment_config(raw, overrides, tmp_path / "config.yaml")
     settings = service_config_from_mapping(config)
-    assert settings.pipeline_settings["jobs"] == {"config": {"job-samples": 8}}
+    assert settings.pipeline_settings["jobs"] == {
+        "module": "recipes.sao.jobs:SAOJobData",
+        "config": {"job-samples": 8},
+    }
     assert settings.algorithm_options == {"lambda-alpha": 0.25}
 
     raw["pipeline"] = {"sample2job": {"config": {"job-samples": 2}}}
@@ -279,7 +290,10 @@ def test_the_older_key_recipe_objective_still_sets_the_algorithm_s_options(tmp_p
     settings = service_config_from_mapping(config)
     assert settings.algorithm_options == {"lambda-alpha": 0.5, "batch": 4}
     # A reference to the older key resolves too.
-    assert settings.pipeline_settings["jobs"] == {"config": {"job-samples": "4"}}
+    assert settings.pipeline_settings["jobs"] == {
+        "module": "recipes.sao.jobs:SAOJobData",
+        "config": {"job-samples": "4"},
+    }
 
     overrides = {"recipe.objective.lambda-alpha": "0.25"}
     config, _ = orchestrator.resolve_deployment_config(raw, overrides, tmp_path / "config.yaml")
@@ -562,3 +576,66 @@ def test_the_evaluation_section_requires_prepared_templates_only_when_it_says_so
         service_config_from_mapping(resolved)
     with pytest.raises(ValueError, match=r"evaluation\.require_prepared_templates must be true or false"):
         dataclasses.replace(default, evaluation_require_prepared_templates="yes")
+
+
+def recipe_classes_of_the_repository() -> list[type[Recipe]]:
+    """The recipe classes of the built-in recipes and of each cookbook ``recipe.py``."""
+    modules = [
+        "reef.recipe.dataset",
+        "reef.recipe.generated_tasks",
+        "reef.recipe.sft",
+        "reef.recipe.harness",
+        *(
+            ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts)
+            for path in (REPO_ROOT / "recipes").rglob("recipe.py")
+        ),
+    ]
+    classes: list[type[Recipe]] = []
+    for name in modules:
+        module = importlib.import_module(name)
+        classes.extend(
+            value
+            for value in vars(module).values()
+            if isinstance(value, type) and issubclass(value, Recipe) and value.__module__ == name
+        )
+    return classes
+
+
+@pytest.mark.parametrize("recipe_type", recipe_classes_of_the_repository(), ids=lambda recipe: recipe.__qualname__)
+def test_the_named_stages_are_the_stages_the_recipe_builds(recipe_type):
+    named = PipelineSettings.from_setting(
+        named_stages(None, recipe_type), spec=recipe_type.pipeline_spec(), environ={}
+    )
+    assert named == PipelineSettings.from_setting(None, spec=recipe_type.pipeline_spec(), environ={})
+
+
+def test_each_component_of_a_composite_names_its_stage_classes_and_a_bare_name_names_none(tmp_path):
+    inference = {"upstream-url": "http://127.0.0.1:9", "upstream-model": "demo"}
+    raw = {
+        "recipe": {
+            "implementation": "reef.recipe.composite:CompositeRecipe",
+            "config": {
+                "components": {
+                    "weights": {
+                        "implementation": "reef.recipe.sft:SFTRecipe",
+                        "config": {"pipeline": {"sample2job": {"config": {"job_samples": 8}}}},
+                    },
+                    "records": {"implementation": "recipe"},
+                }
+            },
+        },
+        "inference": inference,
+    }
+    components = orchestrator.resolve_config(raw, None, tmp_path / "config.yaml").config["reef"]["components"]
+    assert components["weights"]["config"]["pipeline"] == {
+        "samples": {"module": "reef.samples.sft:SFTSamples"},
+        "jobs": {"module": "reef.train.sample2job.sft:SFTJobData", "config": {"job_samples": 8}},
+    }
+    assert components["records"]["config"]["pipeline"] == {
+        "samples": {"module": "reef.samples.base:NoSamples"},
+        "jobs": {"module": "reef.train.sample2job.base:NoJobData"},
+    }
+    # A bare name is the record-only recipe or a preset, which sets its stages in its own file.
+    assert (
+        "pipeline" not in orchestrator.resolve_config({"inference": inference}, None, tmp_path / "config.yaml").config
+    )

@@ -31,6 +31,11 @@ from reef.deploy.service_config import service_config_from_mapping
 from reef.train.slime_backend.launch import SlimeDeployment, global_batch_size, slime_arguments
 
 RECIPE = "recipes.sao.recipe:SAORecipe"
+#: The resolved pipeline of RECIPE with the job size that the tests set: each stage names its class (RFC #1861).
+SAO_STAGES = {
+    "samples": {"module": "recipes.sao.samples:SAOSamples"},
+    "jobs": {"module": "recipes.sao.jobs:SAOJobData", "config": {"buffer_size": 8}},
+}
 CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"
 FULL_WEIGHTS = ArtifactFormat("full")
 INFERENCE_TOKEN_ENV = "REEF_REMOTE_INFERENCE_TOKEN"
@@ -86,7 +91,7 @@ def test_cli_and_yaml_share_selected_recipe_and_native_option_parsing(tmp_path):
     for config in (file_config, cli_config):
         reef = config["reef"]
         # The file and the override write the older key sample2job; the resolved section has the key jobs.
-        assert config["pipeline"] == {"jobs": {"config": {"buffer_size": 8}}}
+        assert config["pipeline"] == SAO_STAGES
         assert reef["training_backend_options"] == {
             "lr": "0.000002",
             "use-critic": True,
@@ -258,7 +263,7 @@ def test_cli_only_training_downloads_once_and_transports_the_resolved_config(tmp
     assert downloads == ["org/model"]
     reef = configs[0]["reef"]
     assert reef["model_path"] == "/downloaded/snapshot"
-    assert configs[0]["pipeline"] == {"jobs": {"config": {"buffer_size": 8}}}
+    assert configs[0]["pipeline"] == SAO_STAGES
     assert interpolate_config(configs[0], reef["training_backend_options"]["hf-checkpoint"]) == reef["model_path"]
     assert not paths[0].exists()
     assert not (tmp_path / "reef.yaml").exists()
