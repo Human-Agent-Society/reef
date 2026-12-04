@@ -12,7 +12,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support import tokenizers
 
 from recipes.openclawrl.turns import main_turn_message, turn_request_messages
-from reef.api.inference_service import build_inference_app
+from reef.api.inference.service import build_inference_app
 from reef.api.streaming import stream_record
 from reef.artifact import Artifact
 from reef.core.errors import inference_aborted
@@ -20,8 +20,8 @@ from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
 from reef.inference.chat import remaining_tool_arguments, sse_json_events
 from reef.inference.interfaces import FixedEngineClients, InferenceArtifact, full_weight_name
 from reef.inference.sglang.chat import NativeStreamCapture, SGLangGenerateClient, SGLangInferenceHandler
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 class RecordingClient(SGLangGenerateClient):
