@@ -188,6 +188,40 @@ def test_a_resumed_dataset_job_skips_the_rollouts_it_saved(tmp_path, dataset_arg
 
 
 @pytest.mark.unit
+def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(tmp_path, dataset_args, monkeypatch) -> None:
+    stack, _, group = dataset_stack(tmp_path, rollouts_per_epoch=2)
+    job = dataset_job(stack, "job-0")
+    directory = stack.component.job_directory("job-0")
+    directory.mkdir(parents=True)
+
+    def interrupt(*args, **kwargs) -> None:
+        raise OSError("checkpoint catalog unavailable")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(stack.storage, "complete", interrupt)
+        with pytest.raises(OSError, match="checkpoint catalog unavailable"):
+            stack.component.run(job, directory)
+    stack.component.close()
+
+    # A new driver loads the checkpoint that the first driver's workers saved, and records it with its reward.
+    restarted = Stack(
+        tmp_path,
+        start_rollout_id=2,
+        loss_family=FAMILY,
+        rollout_group=group,
+        storage=stack.storage,
+        loss_family_override="slime",
+    )
+    try:
+        metrics = restarted.component.run(job, directory)
+        assert restarted.group.train_calls == []
+        assert metrics["rollout/raw_reward"] == pytest.approx(0.25)
+        assert read_json(stack.storage._record_path(1))["reward"] == pytest.approx(0.25)
+    finally:
+        restarted.component.close()
+
+
+@pytest.mark.unit
 def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -> None:
     stack, _, _ = dataset_stack(tmp_path)
     try:

@@ -66,6 +66,8 @@ Use these training and recipe options:
   the tokens that train.
   Set template defaults with ``apply-chat-template-kwargs``. An agent can override individual keys.
 - If an iteration has no trainable group, the job fails with its first rollout error. Score centering records the top ``score-centering-top-k`` log probabilities per sampled token.
+- Reef uses the mean of the iteration's verifier scores for ``rollout/raw_reward`` and ``best_reward`` checkpoint retention.
+  A scored zero counts in this mean. An unscored trial contributes no score.
 - Install Harbor and the selected environment on the Ray actor's host. Set ``agent_host`` for sandboxed agents.
   The actor inherits E2B credentials, API and sandbox URLs, domain, and Modal credentials from the training service.
 
