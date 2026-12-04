@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 from tests.support.trajectories import recorded_trajectory
@@ -31,10 +32,10 @@ from reef.recipe.interface import (
     RecordArrived,
     SamplePatch,
     SampleSet,
+    SampleSummary,
     ServedChanged,
     SkipRecords,
     StartJob,
-    TeacherFromSample,
     TimePassed,
     TrainingRequested,
     decision_from_json,
@@ -59,10 +60,7 @@ EVALUATION = PolicyEvaluation(
 PLAN = JobPlan(
     (
         JobPlanEntry("sample-1", group="g", patch=SamplePatch({"reward": 0.5}, ("call-1",))),
-        JobPlanEntry(
-            "sample-2",
-            patch=SamplePatch(teacher=TeacherFromSample("sample-1", ({"role": "user", "content": "again"},))),
-        ),
+        JobPlanEntry("sample-2", patch=SamplePatch(trajectory={"schema_version": "ATIF-v1.4", "steps": []})),
     )
 )
 EVENTS = [
@@ -114,15 +112,11 @@ def test_an_unknown_kind_is_refused():
 
 
 @pytest.mark.unit
-def test_a_job_plan_names_each_sample_once_and_its_teachers_among_them():
-    with pytest.raises(ValueError, match="at least one sample"):
-        JobPlan(())
+def test_a_job_plan_names_each_sample_once_and_a_patch_replaces_a_trajectory_alone():
     with pytest.raises(ValueError, match="names each sample once"):
         JobPlan((JobPlanEntry("sample-1"), JobPlanEntry("sample-1")))
-    with pytest.raises(ValueError, match="which the job plan does not hold"):
-        JobPlan((JobPlanEntry("sample-1", patch=SamplePatch(teacher=TeacherFromSample("sample-9"))),))
-    with pytest.raises(ValueError, match="sets the teacher once"):
-        SamplePatch({"teacher": {}}, teacher=TeacherFromSample())
+    with pytest.raises(ValueError, match="sets nothing else in it"):
+        SamplePatch({"reward": 1.0}, trajectory={"steps": []})
 
 
 @pytest.mark.unit
@@ -142,3 +136,29 @@ def test_a_job_plan_names_each_sample_once_and_its_teachers_among_them():
 def test_a_value_refuses_what_its_definition_excludes(build, message):
     with pytest.raises(ValueError, match=message):
         build()
+
+
+@pytest.mark.unit
+def test_a_sample_summary_reads_back_from_its_json_and_refuses_an_unknown_origin():
+    summary = SampleSummary("upload-1", "trajectory", "g", "upload")
+    assert SampleSummary.from_json(json.loads(json.dumps(summary.to_json()))) == summary
+    with pytest.raises(ValueError, match="origin is recipe, upload or imported"):
+        SampleSummary("s", "task", None, "elsewhere")
+
+
+@pytest.mark.unit
+def test_a_plan_writes_the_job_data_of_the_stored_samples_with_their_groups_and_patches():
+    first = recorded_trajectory("call-1", {}, 1.0)
+    second = recorded_trajectory("call-2", {}, 0.0)
+    plan = JobPlan(
+        (
+            JobPlanEntry("b", patch=SamplePatch({"reward": 0.5}, ("call-9",))),
+            JobPlanEntry("a", group="job-group"),
+        )
+    )
+    data = plan.job_data({"a": first, "b": second}, {"a": None, "b": "stored-group"}, "demo:data:1")
+    assert data.data_id == "demo:data:1"
+    assert data.samples[0].metadata["reward"] == 0.5
+    assert data.samples[0].source_agent_record_ids == ("call-9",)
+    assert data.samples[0].group_id == "stored-group"
+    assert data.samples[1] == replace(first, group_id="job-group")

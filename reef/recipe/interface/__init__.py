@@ -13,7 +13,7 @@ recipe in control's process.
 - ``algorithm``: ``RecipeAlgorithm``, the recipe's side, and ``ControlQueries``, the reads that control answers.
 """
 
-from reef.recipe.interface.algorithm import ControlQueries, RecipeAlgorithm
+from reef.recipe.interface.algorithm import ControlQueries, RecipeAlgorithm, SampleOrigin, SampleSummary
 from reef.recipe.interface.decisions import (
     Activate,
     CallModel,
@@ -42,7 +42,7 @@ from reef.recipe.interface.events import (
     TrainingRequested,
     event_from_json,
 )
-from reef.recipe.interface.plan import JobPlan, JobPlanEntry, SamplePatch, TeacherFromSample
+from reef.recipe.interface.plan import JobPlan, JobPlanEntry, SamplePatch
 
 __all__ = [
     "Activate",
@@ -65,12 +65,13 @@ __all__ = [
     "RecipeDecision",
     "RecipeEvent",
     "RecordArrived",
+    "SampleOrigin",
     "SamplePatch",
     "SampleSet",
+    "SampleSummary",
     "ServedChanged",
     "SkipRecords",
     "StartJob",
-    "TeacherFromSample",
     "TimePassed",
     "TrainingRequested",
     "decision_from_json",
