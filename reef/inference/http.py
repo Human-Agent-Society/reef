@@ -8,14 +8,18 @@ streamed responses retain the provider's format.
 from __future__ import annotations
 
 import email.utils
+import gzip
 import json
 import math
 import time
+import zlib
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC
 from typing import Any
+
+from reef_client.provider_protocol import provider_headers
 
 from reef.artifact.artifact import Artifact
 from reef.core.config import config_option
@@ -28,7 +32,6 @@ from reef.inference.interfaces import (
     InferenceRuntime,
     InferenceStream,
 )
-from reef.inference.provider_protocol import provider_headers
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry, config_secret, config_string
 from reef.inference.residency import ADAPTER_NAME_PREFIX
 
@@ -175,7 +178,7 @@ class ProviderRequestHeaders(RequestHeadersFactory):
     Purpose: an :class:`HttpInferenceHandler` that calls a provider asks it
     for the headers of each call. ``headers(artifact, path)`` returns the
     identity headers of ``artifact`` followed by
-    :func:`~reef.inference.provider_protocol.provider_headers` for ``path``.
+    :func:`~reef_client.provider_protocol.provider_headers` for ``path``.
     """
 
     def __init__(self, api_key: str) -> None:
@@ -207,7 +210,8 @@ class HttpInferenceHandler(InferenceHandler):
     ``inference`` returns the provider's JSON object. A provider status of 400 or more raises
     ``UpstreamStatusError`` with that status, the provider's ``Retry-After`` wait (``retry_after_seconds``) and the
     limit that its reply names (``upstream_limit``); the handler sends each request once. A successful status
-    whose body is not one JSON object raises it with status 502, since the provider failed and not the caller.
+    whose body is not one JSON object raises ``UpstreamStatusError`` with status 502 and ``is_unusable_answer``,
+    since the provider failed and not the caller.
     ``inference_stream`` owns its provider session until it returns: on any failure or cancellation before then it
     closes the session and re-raises. The returned ``InferenceStream`` then owns the session, and its ``close``
     releases it.
@@ -285,9 +289,13 @@ class HttpInferenceHandler(InferenceHandler):
                 value = await response.json()
             except (ContentTypeError, ValueError) as exc:
                 # A successful status with an unreadable body is the provider's failure, not the caller's.
-                raise UpstreamStatusError(f"{self._error_label} returned a body that is not JSON", status=502) from exc
+                raise UpstreamStatusError(
+                    f"{self._error_label} returned a body that is not JSON", status=502, is_unusable_answer=True
+                ) from exc
         if not isinstance(value, dict):
-            raise UpstreamStatusError(f"{self._error_label} response must be a JSON object", status=502)
+            raise UpstreamStatusError(
+                f"{self._error_label} response must be a JSON object", status=502, is_unusable_answer=True
+            )
         return value
 
     async def inference_stream(
@@ -317,7 +325,7 @@ class HttpInferenceHandler(InferenceHandler):
         if response.status >= 400:
             retry_after = response.headers.get("Retry-After")
             try:
-                body = (await response.read()).decode(errors="replace")
+                body = error_text(await response.read(), response.headers.get("Content-Encoding"))
             finally:
                 await close()
             raise self._status_error(response.status, body, retry_after)
@@ -329,6 +337,23 @@ class HttpInferenceHandler(InferenceHandler):
             chunks=response.content.iter_any(),
             close=close,
         )
+
+
+def error_text(body: bytes, content_encoding: str | None) -> str:
+    """The text of a provider's error body that a session read without decompressing it (``post_stream``).
+
+    A ``gzip`` or ``deflate`` body is decompressed first, so the provider's message reaches the caller: a client maps
+    a known message, such as a context that is too long, to its own error. Another encoding, and a body that does not
+    decompress, stay as they are. Undecodable bytes are replaced."""
+    encoding = (content_encoding or "").strip().lower()
+    try:
+        if encoding == "gzip":
+            body = gzip.decompress(body)
+        elif encoding == "deflate":
+            body = zlib.decompress(body)
+    except (OSError, EOFError, zlib.error):
+        pass
+    return body.decode(errors="replace")
 
 
 # -- Proxy runtime ------------------------------------------------------------

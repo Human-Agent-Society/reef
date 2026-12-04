@@ -2,24 +2,24 @@
 """Rebuild the README architecture diagrams: python3 docs/assets/render_architecture.py
 
 Writes architecture-light.svg and architecture-dark.svg. Each file is
-self-contained: IBM Plex Sans and IBM Plex Mono are embedded, box highlights
-are CSS animations, and the moving dots are SMIL, so the drawing animates inside
-an <img> tag on GitHub and stays a readable static diagram wherever animation
-is off. The fonts are fetched from Google Fonts once and cached under
-~/.cache/reef-fonts (override with --font-cache).
+self-contained: the fonts are embedded, box highlights are CSS animations, and
+the moving dots are SMIL, so the drawing animates inside an <img> tag on GitHub
+and stays a readable static diagram wherever animation is off.
+
+Every diagram of docs/assets uses the fonts of the docs site: DM Sans for text,
+and DM Mono only for code, such as a route or a path. The font files are in
+docs/assets/fonts, with their licenses (SIL Open Font License 1.1).
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
-import re
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 W, H = 1200, 550
-CYCLE = 12  # seconds for one lap of serve, observe, grow, commit
+CYCLE = 12  # seconds for one lap of inference, sample, train, evaluate
 
 THEMES = {
     "light": {
@@ -40,33 +40,45 @@ THEMES = {
     },
 }
 
-FONTS = [("IBM Plex Sans", 500), ("IBM Plex Sans", 600), ("IBM Plex Mono", 400)]
-FONTS_CSS = (
-    "https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@500;600&family=IBM+Plex+Mono:wght@400&display=swap"
-)
-USER_AGENT = "Mozilla/5.0 (Macintosh) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+# The faces that each diagram embeds: (family, weight range, file in docs/assets/fonts). They are the latin subsets
+# of the files that the docs site loads (@fontsource-variable/dm-sans and @fontsource/dm-mono, docs/site/package.json).
+FONTS = [
+    ("DM Sans", "100 1000", "DMSans-Variable-latin.woff2"),
+    ("DM Mono", "400", "DMMono-Regular-latin.woff2"),
+]
+SANS = "'DM Sans', ui-sans-serif, system-ui, sans-serif"
+MONO_FAMILY = "'DM Mono', ui-monospace, monospace"
 
-# The two rows of the diagram: what serves a request, and what learns from it.
-# Each box is a title and two lines of description.
+# The two rows of the diagram: what serves a request, and what learns from it. The learning row is the four
+# classes of a recipe (docs/developer-guide/write-a-recipe.rst). Each box is a title and two lines of description.
 SERVING = [
-    ("Harness", "agent, prompts and tools", "receipt-linked feedback"),
-    ("Scenario", "freezes the snapshot", "stores the interaction"),
-    ("Inference", "provider-native requests", "OpenAI, Anthropic compatible"),
+    ("Your agent", "the served harness:", "prompts, skills and tools"),
+    ("Inference", "serves the active version,", "records each call"),
+    ("Model", "SGLang, vLLM or a provider", "OpenAI, Anthropic compatible"),
 ]
 LEARNING = [
-    ("Records", "matches feedback to", "recorded interactions"),
-    ("Trainer", "runs the recipe", "weights or harness"),
-    ("Evaluation", "evaluates the candidate", "selects or rejects it"),
-    ("Snapshot", "accepted artifact with", "its parent history"),
+    ("Report", "a run's score or feedback,", "checked by its type"),
+    ("Samples", "reports and calls into", "samples, then a job"),
+    ("Algorithm", "trains the job: new", "weights or a new harness"),
+    ("Evaluation", "accepts the candidate,", "or the current one serves"),
 ]
+# The four steps of the loop, as the README's loop diagram names them.
 STEPS = [
-    ("Serve", "request served and recorded"),
-    ("Observe", "feedback matched to records"),
-    ("Grow", "recipe trains on records"),
-    ("Commit", "evaluated, then published"),
+    ("Inference", "each call served and recorded"),
+    ("Sample", "reports and calls into samples"),
+    ("Train", "a job of samples, a candidate"),
+    ("Evaluate", "a new version, if it passes"),
 ]
 # Which step lights each box up.
-PHASE_OF = {"Harness": 1, "Scenario": 1, "Inference": 1, "Records": 2, "Trainer": 3, "Evaluation": 4, "Snapshot": 4}
+PHASE_OF = {
+    "Your agent": 1,
+    "Inference": 1,
+    "Model": 1,
+    "Report": 2,
+    "Samples": 2,
+    "Algorithm": 3,
+    "Evaluation": 4,
+}
 
 # Type scale.
 TITLE, BODY, LABEL, NOTE, CAPS = 24, 17, 16, 15, 14
@@ -78,34 +90,17 @@ ROW2 = [(40, 253), (329, 253), (618, 253), (907, 253)]
 STRIP_Y = 500
 
 
-def font_files(cache: Path) -> list[tuple[str, int, bytes]]:
-    """Latin woff2 for each face, downloaded once through the Google Fonts CSS API."""
-    cache.mkdir(parents=True, exist_ok=True)
-    out = []
-    css = None
-    for family, weight in FONTS:
-        target = cache / f"{family.replace(' ', '')}-{weight}.woff2"
-        if not target.exists():
-            if css is None:
-                req = urllib.request.Request(FONTS_CSS, headers={"User-Agent": USER_AGENT})
-                css = urllib.request.urlopen(req, timeout=30).read().decode()
-            block = next(
-                b
-                for b in re.findall(r"@font-face\s*{(.*?)}", css, re.S)
-                if f"'{family}'" in b and f"font-weight: {weight}" in b and "U+0000-00FF" in b
-            )
-            url = re.search(r"url\((https://[^)]+)\)", block).group(1)
-            target.write_bytes(urllib.request.urlopen(url, timeout=30).read())
-        out.append((family, weight, target.read_bytes()))
-    return out
+def font_files() -> list[tuple[str, str, bytes]]:
+    """The family, the weight range and the woff2 bytes of each face of FONTS."""
+    return [(family, weight, (ROOT / "fonts" / name).read_bytes()) for family, weight, name in FONTS]
 
 
 def text(x, y, s, size, weight=500, fill="", anchor="start", cls="", mono=False, extra=""):
-    fam = "IBM Plex Mono" if mono else "IBM Plex Sans"
+    fam = MONO_FAMILY if mono else SANS
     c = f' class="{cls}"' if cls else ""
     f = f' fill="{fill}"' if fill else ""
     return (
-        f'<text{c} x="{x}" y="{y}" font-family="\'{fam}\', ui-sans-serif, sans-serif" '
+        f'<text{c} x="{x}" y="{y}" font-family="{fam}" '
         f'font-size="{size}" font-weight="{weight}"{f} text-anchor="{anchor}"{extra}>{s}</text>'
     )
 
@@ -115,7 +110,7 @@ def cap(x, y, s, fill, size=CAPS):
 
 
 def label(x, y, s, fill, anchor="middle", size=LABEL):
-    return text(x, y, s, size, 400, fill, anchor, mono=True)
+    return text(x, y, s, size, 500, fill, anchor)
 
 
 def arrow(x, y, direction, color, size=7):
@@ -200,9 +195,10 @@ def render(theme: str, fonts) -> str:
         (
             f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
             f'width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
-            f'aria-label="Reef architecture: a harness sends requests through a scenario to inference; '
-            f"records match feedback to the interactions, the trainer runs the recipe, evaluation accepts "
-            f'or rejects the candidate, and the accepted snapshot serves the next request.">'
+            f'aria-label="Reef architecture: your agent calls the model through Reef inference, which records each '
+            f"call, and reports each run. The recipe's four classes learn from them: the report type checks a "
+            f"report, the samples class makes samples and a job, the algorithm trains the job, and the evaluation "
+            f'accepts the candidate, which then serves the next call.">'
         ),
         styles(p, fonts),
     ]
@@ -223,14 +219,15 @@ def render(theme: str, fonts) -> str:
         )
         o.append(arrow(gx0 + 3, bot, "left", p["muted"]))
         cx = (gx0 + gx1) / 2
-        o.append(label(cx, Y1 - 14, ("request", "proxy")[k], p["muted"]))
-        o.append(label(cx, Y1 + BH + 24, ("receipt", "reply")[k], p["muted"]))
+        o.append(label(cx, Y1 - 14, ("call", "forward")[k], p["muted"]))
+        o.append(label(cx, Y1 + BH + 24, ("reply · receipt", "reply")[k], p["muted"]))
 
     # learning row; the hand-off labels sit below the row
-    o.append(cap(40, Y2 - 18, "learning", p["faint"]))
+    # Right of the two arrows that come down into the report box.
+    o.append(cap(300, Y2 - 18, "learning: the four classes of a recipe", p["faint"]))
     for (x, w), (name, line1, line2) in zip(ROW2, LEARNING, strict=True):
         o.append(box(p, x, Y2, w, name, line1, line2))
-    labels = ["job data", "candidate", "accepted"]
+    labels = ["reports", "a job", "a candidate"]
     for k in range(3):
         gx0, gx1 = ROW2[k][0] + ROW2[k][1], ROW2[k + 1][0]
         y = Y2 + 46
@@ -239,27 +236,31 @@ def render(theme: str, fonts) -> str:
         )
         o.append(arrow(gx1 - 3, y, "right", p["line"]))
         o.append(label((gx0 + gx1) / 2, Y2 + BH + 24, labels[k], p["muted"]))
-    ex, ew = ROW2[2]
-    o.append(label(ex + ew / 2, Y2 + BH + 48, "rejected: keep the current snapshot", p["faint"], size=NOTE))
     lx, lw = ROW2[3]
-    o.append(label(lx + lw / 2, Y2 + BH + 48, "harness pulls the snapshot", p["faint"], size=NOTE))
+    o.append(label(lx + lw / 2, Y2 + BH + 24, "a new version", p["muted"]))
 
-    # scenario -> records, and snapshot -> scenario
+    # agent -> report, inference -> report (the records of the calls), and evaluation -> inference
     sx, sw = ROW1[1]
     rx, rw = ROW2[0]
     down_x, up_x = sx + 60, sx + sw - 60
+    report_x, records_x = rx + 70, rx + rw - 60
     o.append(
-        f'<path id="observe" d="M{down_x} {Y1 + BH + 2} V244 H{rx + rw / 2} V{Y2 - 4}" '
+        f'<path id="report" d="M{report_x} {Y1 + BH + 2} V{Y2 - 4}" stroke="{p["line"]}" stroke-width="1.3" fill="none"/>'
+    )
+    o.append(arrow(report_x, Y2 - 3, "down", p["line"]))
+    o.append(text(report_x + 10, 237, "report", LABEL, 500, p["muted"]))
+    o.append(
+        f'<path id="observe" d="M{down_x} {Y1 + BH + 2} V244 H{records_x} V{Y2 - 4}" '
         f'stroke="{p["line"]}" stroke-width="1.3" fill="none"/>'
     )
-    o.append(arrow(rx + rw / 2, Y2 - 3, "down", p["line"]))
-    o.append(label((down_x + rx + rw / 2) / 2, 237, "records · feedback", p["muted"]))
+    o.append(arrow(records_x, Y2 - 3, "down", p["line"]))
+    o.append(label((down_x + records_x) / 2, 237, "records of the calls", p["muted"]))
     o.append(
         f'<path id="commit" d="M{lx + lw / 2} {Y2 - 2} V216 H{up_x} V{Y1 + BH + 4}" '
         f'stroke="{p["accent"]}" stroke-width="1.4" fill="none"/>'
     )
     o.append(arrow(up_x, Y1 + BH + 3, "up", p["accent"]))
-    o.append(label(lx + lw / 2 - 90, 209, "served next", p["accent"]))
+    o.append(label(lx + lw / 2 - 90, 209, "serves next", p["accent"]))
 
     # the step strip
     for k, (name, desc) in enumerate(STEPS):
@@ -279,7 +280,8 @@ def render(theme: str, fonts) -> str:
         ("fwd1", 0.06, 0.10),
         ("back1", 0.11, 0.15),
         ("back0", 0.16, 0.21),
-        ("observe", 0.27, 0.46),
+        ("report", 0.27, 0.36),
+        ("observe", 0.30, 0.46),
         ("learn0", 0.52, 0.58),
         ("learn1", 0.62, 0.70),
         ("learn2", 0.77, 0.83),
@@ -292,9 +294,8 @@ def render(theme: str, fonts) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--font-cache", type=Path, default=Path.home() / ".cache" / "reef-fonts")
-    args = parser.parse_args()
-    fonts = font_files(args.font_cache)
+    parser.parse_args()
+    fonts = font_files()
     for theme in THEMES:
         target = ROOT / f"architecture-{theme}.svg"
         target.write_text(render(theme, fonts))

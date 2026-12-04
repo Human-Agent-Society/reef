@@ -9,11 +9,19 @@ from unittest.mock import patch
 
 import pytest
 
-from reef.api.settings import ServiceSettings
+from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError
-from reef.train.slime_backend.distill.algorithm import DistillAlgorithm, DistillAlgorithmSettings, settings_from_args
-from reef.train.slime_backend.distill.teacher_engine import TeacherEngine, parse_teacher_scores, teacher_vocab_size
-from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, slime_arguments, teacher_service
+from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, slime_arguments, teacher_process
+from reef.train.slime_backend.objectives.distill.algorithm import (
+    DistillAlgorithm,
+    DistillAlgorithmSettings,
+    settings_from_args,
+)
+from reef.train.slime_backend.objectives.distill.teacher_engine import (
+    TeacherEngine,
+    parse_teacher_scores,
+    teacher_vocab_size,
+)
 
 
 def settings(**kwargs):
@@ -170,12 +178,12 @@ def test_family_flags_binding_and_worker_settings_preserve_engine(teacher_path):
 
 def test_managed_teacher_has_separate_gpu_allocation_and_scoring_endpoint():
     config = asdict(ServiceSettings(recipe="recipe", teacher_model_path="/models/teacher", teacher_num_gpus=2))
-    service = teacher_service(config)
+    service = teacher_process(config)
     assert service["executor"] == "ray"
     assert service["resources"]["num_gpus"] == 2
     assert "CUDA_VISIBLE_DEVICES" not in service.get("env", {})
     assert service["command"][-2:] == ["--tp", "2"]
-    # The HTTP service, where Slime trains, receives the teacher's endpoint in its environment.
+    # The Reef server, where Slime trains, receives the teacher's endpoint in its environment.
     assert SlimeDeployment().http_environment(config) == {TEACHER_URL_ENV: "${endpoints.distill-teacher}"}
     arguments = slime_arguments(config, loss_family="opd", environ={TEACHER_URL_ENV: "http://worker:30001"})
     assert "--opd-teacher-url=http://worker:30001" in arguments
@@ -185,7 +193,7 @@ def test_managed_teacher_has_separate_gpu_allocation_and_scoring_endpoint():
 @pytest.mark.parametrize("flag", ["model-path", "tp", "base-gpu-id", "tokenizer-path", "enable-lora", "enable-mis"])
 def test_managed_teacher_rejects_identity_and_placement_overrides(flag):
     with pytest.raises(DeployConfigError):
-        teacher_service(
+        teacher_process(
             asdict(ServiceSettings(recipe="recipe", teacher_model_path="/teacher", teacher_options={flag: "value"}))
         )
 
@@ -216,8 +224,8 @@ def test_teacher_public_config_resolves_to_owned_dependency(tmp_path):
         None,
         tmp_path / "serve.yaml",
     )
-    services = {service["name"]: service for service in config["services"]}
-    # Slime trains in the HTTP service, which waits for the teacher and reads its endpoint.
+    services = {service["name"]: service for service in config["processes"]}
+    # Slime trains in the Reef server, which waits for the teacher and reads its endpoint.
     assert "distill-teacher" in services["reef"]["depends_on"]
     assert services["reef"]["env"][TEACHER_URL_ENV] == "${endpoints.distill-teacher}"
     assert services["distill-teacher"]["resources"]["num_gpus"] == 2
@@ -226,10 +234,10 @@ def test_teacher_public_config_resolves_to_owned_dependency(tmp_path):
 
 
 def test_unsupported_training_backend_rejects_teacher():
-    from reef.deploy.training import assemble_training_services
+    from reef.deploy.training import assemble_training_processes
 
     with pytest.raises(DeployConfigError, match="teacher engine"):
-        assemble_training_services(
+        assemble_training_processes(
             {
                 "reef": {
                     "recipe": "recipe",
@@ -243,10 +251,10 @@ def test_unsupported_training_backend_rejects_teacher():
 
 
 def test_provider_recipe_rejects_teacher():
-    from reef.deploy.inference import assemble_provider_services
+    from reef.deploy.inference import assemble_provider_processes
 
     with pytest.raises(DeployConfigError, match="weight-training recipe"):
-        assemble_provider_services({"reef": {"recipe": "recipe", "teacher_model_path": "teacher"}})
+        assemble_provider_processes({"reef": {"recipe": "recipe", "teacher_model_path": "teacher"}})
 
 
 def test_engine_columns_match_native_actor_columns_on_identical_logits(monkeypatch):
@@ -254,7 +262,7 @@ def test_engine_columns_match_native_actor_columns_on_identical_logits(monkeypat
 
     torch = pytest.importorskip("torch")
 
-    from reef.train.slime_backend.distill.teacher import gather_teacher_topk
+    from reef.train.slime_backend.objectives.distill.teacher import gather_teacher_topk
 
     mpu = SimpleNamespace(get_tensor_model_parallel_group=lambda: None, get_context_parallel_world_size=lambda: 1)
     monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
@@ -292,7 +300,7 @@ def test_engine_columns_match_native_actor_columns_on_identical_logits(monkeypat
 def test_tokenizer_validation_rejects_equal_size_but_different_mapping(monkeypatch):
     import sys
 
-    from reef.train.slime_backend.distill.teacher_engine import validate_teacher_tokenizer
+    from reef.train.slime_backend.objectives.distill.teacher_engine import validate_teacher_tokenizer
 
     tokenizers = [
         SimpleNamespace(get_vocab=lambda: {"a": 0, "b": 1}),
@@ -318,4 +326,4 @@ def test_teacher_rejects_invalid_or_conflicting_port(port):
     config = asdict(ServiceSettings(recipe="recipe", port=8000, teacher_model_path="/teacher"))
     config["teacher_port"] = port
     with pytest.raises(DeployConfigError, match=r"teacher\.port"):
-        teacher_service(config)
+        teacher_process(config)

@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.loss_families import loss_family_names, resolve_loss_family
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
+from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_loss_family
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings
 
@@ -129,7 +129,7 @@ def validate_advantage_computation(args: SlimeArguments, spec: SlimeAlgorithm | 
 
     A loss family that keeps Slime's advantage pass declares
     ``allows_slime_advantage_computation``. Without a resolved family, any
-    registered family that allows it is accepted.
+    built-in family that allows it is accepted.
     """
     if not args.compute_advantages_and_returns:
         return
@@ -137,7 +137,7 @@ def validate_advantage_computation(args: SlimeArguments, spec: SlimeAlgorithm | 
         if spec.allows_slime_advantage_computation:
             return
     else:
-        if any(resolve_loss_family(name).allows_slime_advantage_computation for name in loss_family_names()):
+        if any(resolve_loss_family(name).allows_slime_advantage_computation for name in BUILTIN_LOSS_FAMILIES):
             return
     raise ValueError(
         "Reef supplies training signals externally; pass --disable-compute-advantages-and-returns in training.options"

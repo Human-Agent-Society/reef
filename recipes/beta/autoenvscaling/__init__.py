@@ -2,7 +2,7 @@
 
 The Designer is a coding agent: it writes a Harbor task in a workspace from one recorded coding-agent
 session and the repository the session changed, runs the task's oracle and nop check itself through a
-tool, and revises until the check passes. The generator service's one-reply prompt Designer is the
+tool, and revises until the check passes. The generator's one-reply prompt Designer is the
 baseline Designer on the same sessions. A pass-rate band marks the tasks the solver can reach, and an optional
 calibration with the solver's rollouts keeps tasks outside it out. The built-in generated-task recipe runs the
 tasks and trains on them.
@@ -18,10 +18,11 @@ tasks and trains on them.
 - ``checks``: the task checks: Harbor's oracle and nop agents, the contamination check, the test review, the
   solver calibration, and the seed check.
 - ``generator``: ``AutoEnvScalingGenerator``: the sessions walked with a cursor, admission and the history
-  step, the agent's check and the task checks through the generator service, the band, the parents and the seeds.
+  step, the agent's check and the task checks through the generator, the band, the parents and the seeds.
 - ``tmax``: the command that converts extracted TMax tasks into seed tasks.
-- ``tinker``: the Tinker objective of a task job, each rollout's reward minus its task's mean reward, on Tinker's
-  built-in importance-sampling loss. It is imported only when that backend resolves the objective.
+- ``tinker``: the training service on Tinker: ``AutoEnvScalingAlgorithm``, the algorithm of a task job. Each
+  rollout's advantage is its reward minus its task's mean reward, on Tinker's built-in importance-sampling loss.
+  It is imported only when that backend resolves a job's ``objective`` reference.
 """
 
 from recipes.beta.autoenvscaling.checks import (

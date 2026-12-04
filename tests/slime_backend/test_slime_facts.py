@@ -7,8 +7,8 @@ import sys
 from pathlib import Path
 
 import pytest
-from tests.slime_backend.test_slime_component import worker_args
-from tests.slime_backend.test_slime_launch import MODEL, SAO, deployment_config, settings_of
+from tests.support.slime_launch import MODEL, SAO, SAO_OBJECTIVES, deployment_config, settings_of
+from tests.support.slime_stack import worker_args
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
@@ -33,7 +33,7 @@ LORA_PARSED = {
 def component_config(tmp_path: Path, options: dict) -> dict:
     """The component config of a Slime deployment whose training options add ``options``."""
     config = deployment_config(tmp_path, training={"options": {"global-batch-size": 4, "lr": 1e-6, **options}})
-    return SlimeDeployment().component_config(settings_of(config), default_parameters=SAO)
+    return SlimeDeployment().component_config(settings_of(config), default_parameters=SAO, objectives=SAO_OBJECTIVES)
 
 
 @pytest.fixture

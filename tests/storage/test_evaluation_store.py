@@ -23,9 +23,9 @@ from reef.storage.scenario.evaluations import (
     EvaluationStore,
     StoredEvaluation,
 )
-from reef.storage.sql.evaluations import SQLEvaluationStore
-from reef.storage.sql.postgres import PostgresScenarioStorage
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
+from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 REQUEST = ArtifactEvaluationRequest("r1", "weights", harness={"name": "terminus-2"}, rollouts_per_task=2)
 RESULT = PolicyEvaluation(
@@ -163,6 +163,8 @@ def test_the_start_reservation_and_work_share_the_evaluation_transaction(storage
             evaluations.create(evaluation_id="e2", **parameters)
         assert evaluations.read("e2") is None
         assert other.evaluations.read_started(start.start_id, start.fingerprint) is None
+        assert evaluations.start_ids(["e1", "e2"]) == {"e1": "start-1"}
+        assert other.evaluations.start_ids(["e1"]) == {}
         separate_start = replace(start, first_work_json='{"scenario": "other"}')
         separate = other.evaluations.create(
             evaluation_id="e1",
