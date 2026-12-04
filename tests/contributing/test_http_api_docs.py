@@ -22,8 +22,8 @@ from reef.control.operations.harness_imports import QueuedImports
 from reef.inference.interfaces import FixedEngineClients
 from reef.inference.null import NullInferenceHandler
 from reef.recipe import Recipe
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 REPOSITORY = Path(__file__).parents[2]
 HTTP_API_PAGES = sorted((REPOSITORY / "docs" / "reference").glob("http-api*.rst"))

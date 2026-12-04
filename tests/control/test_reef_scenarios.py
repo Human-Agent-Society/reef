@@ -24,8 +24,8 @@ from reef.recipe import CompositeRecipe, Recipe, RecipeConfigError
 from reef.recipe.harness import HarnessLayout
 from reef.samples import NoSamples
 from reef.storage.scenario.commits import SCENARIO_METADATA_KEY
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingComponent
 from reef.train.jobs import JobLoopState
 from reef.train.pipeline import PipelineSettings

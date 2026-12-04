@@ -60,9 +60,9 @@ from reef.samples.context import PipelineContext
 from reef.samples.traces import InferenceSamples
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.samples import CONSUMED_SAMPLE_PREFIX
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.data import SQLiteDataStore
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.backend import ArtifactTextFiles, ComponentArtifacts
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs import JobLoop, JobLoopState

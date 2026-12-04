@@ -168,17 +168,17 @@ def test_importing_record_contracts_does_not_load_database_adapters() -> None:
         "import sys; from reef.storage.scenario.records import RecordStore; "
         "from reef.storage.scenario.store import ScenarioStorage, ScenarioStore; "
         "assert not [name for name in sys.modules if name.startswith("
-        "('sqlalchemy', 'psycopg', 'sqlite3', 'reef.storage.sql.sqlite', "
-        "'reef.storage.sql.postgres', 'reef.storage.sql.records'))]; "
-        "from reef.storage.sql.sqlite import SQLiteScenarioStorage; "
-        "from reef.storage.sql.postgres import PostgresScenarioStorage; "
+        "('sqlalchemy', 'psycopg', 'sqlite3', 'reef.storage.sql.scenario.sqlite', "
+        "'reef.storage.sql.scenario.postgres', 'reef.storage.sql.scenario.database'))]; "
+        "from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage; "
+        "from reef.storage.sql.scenario.postgres import PostgresScenarioStorage; "
         "assert issubclass(SQLiteScenarioStorage, ScenarioStorage); "
         "assert issubclass(PostgresScenarioStorage, ScenarioStorage)"
     )
 
 
 def test_sql_record_implementations_do_not_depend_on_scenario_or_training() -> None:
-    for module_name in ("reef.storage.sql.records", "reef.storage.sql.sqlite"):
+    for module_name in ("reef.storage.sql.scenario.database", "reef.storage.sql.scenario.sqlite"):
         module = importlib.import_module(module_name)
         tree = ast.parse(inspect.getsource(module))
 
@@ -187,11 +187,16 @@ def test_sql_record_implementations_do_not_depend_on_scenario_or_training() -> N
         assert _imports_of(imported, "reef.train") == [], module_name
 
 
-def test_shared_sql_record_operations_do_not_select_sqlite() -> None:
-    module = importlib.import_module("reef.storage.sql.records")
-    imported = _imported_modules(ast.parse(inspect.getsource(module)), package="reef.storage.sql")
-    for dependency in ("reef.storage.sql.sqlite", "sqlite3", "sqlalchemy.dialects.sqlite"):
-        assert _imports_of(imported, dependency) == []
+def test_shared_sql_operations_do_not_select_sqlite() -> None:
+    for module_name in (
+        "reef.storage.sql.tables",
+        "reef.storage.sql.data.trajectory_nodes",
+        "reef.storage.sql.scenario.database",
+    ):
+        module = importlib.import_module(module_name)
+        imported = _imported_modules(ast.parse(inspect.getsource(module)), package="reef.storage.sql")
+        for dependency in ("reef.storage.sql.scenario.sqlite", "sqlite3", "sqlalchemy.dialects.sqlite"):
+            assert _imports_of(imported, dependency) == [], module_name
 
 
 def test_dispatcher_does_not_select_a_record_backend() -> None:

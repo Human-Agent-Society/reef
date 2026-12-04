@@ -94,8 +94,8 @@ from reef.samples.context import PipelineContext
 from reef.samples.traces import TraceSamples
 from reef.storage.data.store import NewItem
 from reef.storage.scenario.samples import StoredSample
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.backend import ComponentArtifacts
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent

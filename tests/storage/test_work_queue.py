@@ -38,7 +38,7 @@ from reef.storage.coordination.work_queue import (
     WorkLeaseLostError,
     WorkQueue,
 )
-from reef.storage.sql.coordination import (
+from reef.storage.sql.coordination.store import (
     ADDED_INDEXES,
     PostgresCoordinationDatabase,
     SQLControlLease,
@@ -46,7 +46,7 @@ from reef.storage.sql.coordination import (
     SQLServedModels,
     SQLWorkQueue,
 )
-from reef.storage.sql.records import IN_LIST_SIZE
+from reef.storage.sql.tables import IN_LIST_SIZE
 
 
 @dataclass

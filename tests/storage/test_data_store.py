@@ -50,8 +50,8 @@ from reef.storage.scenario.record_items import (
     record_item,
     stored_evaluation_call,
 )
-from reef.storage.sql.data import USES_TABLE, PostgresDataStore, SQLiteDataStore
-from reef.storage.sql.records import TrajectoryNodes
+from reef.storage.sql.data.store import USES_TABLE, PostgresDataStore, SQLiteDataStore
+from reef.storage.sql.data.trajectory_nodes import TrajectoryNodes
 from reef.storage.sql.setup import prefix_upper_bound
 
 ATIF = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1, "message": "hi"}]}
@@ -1369,7 +1369,7 @@ def test_the_deployment_builds_the_data_store_it_names_and_closes_it(tmp_path, d
     [
         ("unknown", "storage.data_store"),
         ("reef.storage.data.store:DataStore", "abstract"),
-        ({"module": "reef.storage.sql.sqlite:SQLiteScenarioStorage"}, "DataStore"),
+        ({"module": "reef.storage.sql.scenario.sqlite:SQLiteScenarioStorage"}, "DataStore"),
         ("postgres", "record_backend: postgres"),
     ],
 )
@@ -1533,7 +1533,7 @@ def test_the_store_adds_up_the_calls_of_each_rollout_as_they_are_written(store):
 
 
 def test_a_store_counts_the_calls_that_it_kept_before_it_kept_their_totals(open_durable_store, monkeypatch):
-    monkeypatch.setattr("reef.storage.sql.data.CALL_TOTAL_FILL_SEQUENCES", 2)
+    monkeypatch.setattr("reef.storage.sql.data.store.CALL_TOTAL_FILL_SEQUENCES", 2)
     with closing(open_durable_store()) as store:
         store.create("acme", [rollout_call(1, 1, index) for index in range(3)])
         store.create("acme", [trajectory("t1"), rollout_call(2, 1, 0), rollout_call(1, 1, 0, scenario="other")])

@@ -32,8 +32,8 @@ from reef.core.reports import Report, ScoredRolloutReport
 from reef.recipe import Recipe
 from reef.samples.service import SAMPLES_QUEUE
 from reef.storage.coordination.work_queue import NewWork
-from reef.storage.sql.coordination import memory_coordination, open_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination, open_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.pipeline import TrainingPipeline
 from reef.train.service.worker import (
     CHECKS_QUEUE,

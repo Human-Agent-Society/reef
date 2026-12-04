@@ -23,9 +23,9 @@ from reef.storage.scenario.evaluations import (
     EvaluationStore,
     StoredEvaluation,
 )
-from reef.storage.sql.evaluations import SQLEvaluationStore
-from reef.storage.sql.postgres import PostgresScenarioStorage
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
+from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 REQUEST = ArtifactEvaluationRequest("r1", "weights", harness={"name": "terminus-2"}, rollouts_per_task=2)
 RESULT = PolicyEvaluation(

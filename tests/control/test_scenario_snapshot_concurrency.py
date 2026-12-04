@@ -24,8 +24,8 @@ from reef.core import AgentRecord, RequestType
 from reef.core.errors import CommitPendingError
 from reef.execution.workers import SERVICE_NAMES
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import TrainingCommit
 from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.pipeline import PipelineSpec

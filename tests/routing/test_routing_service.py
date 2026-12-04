@@ -46,8 +46,8 @@ from reef.routing.manifest import RoutingDecision
 from reef.routing.preview import PreviewSettings
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import AppendResult
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 def provider_server(*routes: tuple[str, str, web.Handler]) -> TestServer:

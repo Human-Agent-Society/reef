@@ -102,8 +102,8 @@ from reef.storage.coordination.work_queue import (
     clock,
     is_finite_time,
 )
-from reef.storage.sql.records import batches
 from reef.storage.sql.setup import enable_wal, postgres_url, prefix_range, validate_postgres_schema
+from reef.storage.sql.tables import batches
 
 
 @dataclass(frozen=True)

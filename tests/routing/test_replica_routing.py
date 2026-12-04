@@ -40,7 +40,7 @@ from reef.routing.manifest import RoutingSnapshot
 from reef.routing.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV
 from reef.routing.settings import RoutingDeploymentSettings
 from reef.storage.data.tasks import LocalTaskFileStore
-from reef.storage.sql.data import SQLiteDataStore
+from reef.storage.sql.data.store import SQLiteDataStore
 
 ENVIRONMENT = {MANAGEMENT_TOKEN_ENV: "management-test-token", SELECTION_TOKEN_ENV: SELECTION_TOKEN}
 CHAT = {"model": "auto", "messages": [{"role": "user", "content": "hello"}]}

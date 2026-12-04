@@ -1,5 +1,5 @@
-"""Shared SQLAlchemy operations, independent of database setup and dialect: the trajectory nodes of record items
-(``TrajectoryNodes``), their eviction sizes, and the database of one scenario's state (``SQLScenarioDatabase``).
+"""The trajectory nodes of the data store's record items (``TrajectoryNodes``, RFC #1054), and the bytes that
+evicting records frees with their nodes (``EvictionSizes``).
 
 This module has no SQLite, filesystem, or scenario lifecycle dependencies.
 """
@@ -7,16 +7,13 @@ This module has no SQLite, filesystem, or scenario lifecycle dependencies.
 from __future__ import annotations
 
 import json
-from abc import abstractmethod
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, NamedTuple
 
-from sqlalchemy import BigInteger, Column, Index, MetaData, String, Table, Text, and_, select, true, update
+from sqlalchemy import BigInteger, Column, Index, MetaData, String, Table, Text, select, update
 from sqlalchemy.engine import Connection, RowMapping
-from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.atif_payloads import (
     AtifCall,
@@ -28,15 +25,9 @@ from reef.core.atif_payloads import (
     canonical_json,
 )
 from reef.core.errors import ReefError
-from reef.core.serving_config import ServingConfig
 from reef.core.trajectory_index import CallKey, ParentCandidate, best_parent
 from reef.storage.data.segments import SegmentLine, SegmentPartition
-from reef.storage.scenario.commit_history import Closeable
-from reef.storage.scenario.store import ScenarioSettings
-
-#: The most values in one SQL ``IN`` list, below the variable limit of every supported SQLite build.
-IN_LIST_SIZE = 500
-
+from reef.storage.sql.tables import ScopedTable, batches
 
 #: The columns that place a row's content in a segment, NULL for content in the row itself.
 SEGMENT_COLUMNS = ("segment_id", "segment_offset", "segment_length")
@@ -47,45 +38,6 @@ def row_line(row: RowMapping) -> SegmentLine | None:
     if row["segment_id"] is None:
         return None
     return SegmentLine(row["segment_id"], int(row["segment_offset"]), int(row["segment_length"]))
-
-
-def batches[T](values: Iterable[T], size: int = IN_LIST_SIZE) -> Iterable[list[T]]:
-    """``values`` in order, in lists of at most ``size``."""
-    batch: list[T] = []
-    for value in values:
-        batch.append(value)
-        if len(batch) == size:
-            yield batch
-            batch = []
-    if batch:
-        yield batch
-
-
-@dataclass(frozen=True)
-class ScopedTable:
-    """One table of a database, and the namespace of one store in it.
-
-    Values: ``table`` is a SQLAlchemy table. ``scope`` maps column names of
-    ``table`` to values; every name in ``scope`` is a column of ``table``, and
-    the constructor checks it. ``scope`` is empty for a table without a
-    namespace, and it names ``storage_id`` for a table that has that column.
-
-    Purpose: a SQL adapter makes it for one store. The store restricts each
-    operation to the rows whose columns equal ``scope`` (``condition``) and
-    writes ``scope`` into each row it inserts.
-    """
-
-    table: Table
-    scope: Mapping[str, str] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        unknown = set(self.scope) - set(self.table.c.keys())
-        if unknown:
-            raise ValueError(f"the scope names columns that {self.table.name} does not have: {sorted(unknown)!r}")
-
-    def condition(self) -> ColumnElement[bool]:
-        """Select the rows of this store: every column in ``scope`` equals its value."""
-        return and_(true(), *(self.table.c[key] == value for key, value in self.scope.items()))
 
 
 def trajectory_node_table(metadata: MetaData, name: str, *scope_columns: Column[str], segments: bool = False) -> Table:
@@ -517,74 +469,3 @@ class EvictionSizes:
             size += body_bytes
             node = parent
         return size
-
-
-class SQLScenarioDatabase(Closeable):
-    """The database of one scenario's state: its settings, and the tables of the stores that share its transactions.
-
-    Values: ``settings`` is the settings table, and ``scope`` maps its namespace columns to their values (empty in a
-    database of one scenario, ``storage_id`` in the PostgreSQL record database). A subclass gives ``_transaction``
-    and ``_write_if_absent``.
-
-    Purpose: the task, sample, evaluation and commit stores of a session run their SQL in its transactions.
-    """
-
-    def __init__(self, settings: Table, scope: Mapping[str, str] | None = None) -> None:
-        self._settings = ScopedTable(settings, dict(scope or {}))
-
-    @abstractmethod
-    def _transaction(self, *, write: bool) -> AbstractContextManager[Connection]:
-        """Supply one connection with the isolation and local serialization needed. A write scope serializes the
-        writers of the scenario across connections. An adapter that joins an outer transaction leaves its end to
-        that transaction's owner."""
-
-    @abstractmethod
-    def _write_if_absent(
-        self,
-        connection: Connection,
-        table: Table,
-        values: Mapping[str, object] | Sequence[Mapping[str, object]],
-    ) -> bool:
-        """Insert one or more rows, ignoring duplicate keys; report any insertion. Adapters must return an accurate
-        result without assuming that every driver gives the INSERT rowcount."""
-
-    def read_settings(self) -> ScenarioSettings:
-        """The scenario's settings; defaults when none are stored."""
-        table = self._settings.table
-        with self._transaction(write=False) as connection:
-            rows = connection.execute(select(table.c.name, table.c.value_json).where(self._settings.condition()))
-            values = {name: json.loads(value_json) for name, value_json in rows}
-        return ScenarioSettings(
-            training_mode=values.get("training_mode"),
-            artifact_evaluation=values.get("artifact_evaluation"),
-            activation=values.get("activation"),
-            owner=values.get("owner"),
-            serving_config=ServingConfig.from_json(values.get("serving_config", {})),
-            serves=values.get("serves", True),
-            record2sample_config=values.get("record2sample_config", {}),
-        )
-
-    def write_settings(self, settings: ScenarioSettings) -> None:
-        """Replace the stored settings in one transaction; a ``None`` setting, a true ``serves`` and an empty
-        ``record2sample_config`` are not stored."""
-        table = self._settings.table
-        values = {
-            "training_mode": settings.training_mode,
-            "artifact_evaluation": (
-                None if settings.artifact_evaluation is None else dict(settings.artifact_evaluation)
-            ),
-            "activation": None if settings.activation is None else dict(settings.activation),
-            "owner": settings.owner,
-            "serving_config": settings.serving_config.to_json() or None,
-            "serves": None if settings.serves else False,
-            "record2sample_config": dict(settings.record2sample_config) or None,
-        }
-        rows = [
-            {**self._settings.scope, "name": name, "value_json": json.dumps(value, ensure_ascii=False)}
-            for name, value in values.items()
-            if value is not None
-        ]
-        with self._transaction(write=True) as connection:
-            connection.execute(table.delete().where(self._settings.condition()))
-            if rows:
-                connection.execute(table.insert(), rows)

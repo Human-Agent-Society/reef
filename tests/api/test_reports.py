@@ -23,8 +23,8 @@ from reef.core.reports import Report, ReportValidationError, ScoredRolloutReport
 from reef.core.reports.any_component import AnyComponentReport, any_component_report
 from reef.core.reports.base import JSON_SCHEMA_DIALECT
 from reef.recipe.base import Recipe
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import PipelineContext
 from reef.train.pipeline import TrainingPipeline
 

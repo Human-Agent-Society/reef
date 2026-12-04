@@ -39,7 +39,8 @@ from reef.storage.scenario.evaluations import (
     KeyedEvaluationStore,
     StoredEvaluation,
 )
-from reef.storage.sql.records import ScopedTable, SQLScenarioDatabase
+from reef.storage.sql.scenario.database import SQLScenarioDatabase
+from reef.storage.sql.tables import ScopedTable
 
 
 def evaluation_table(metadata: MetaData, *, foreign_key: str | None = None) -> Table:

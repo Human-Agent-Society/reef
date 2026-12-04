@@ -66,8 +66,8 @@ from reef.recipe.loading import load_recipe
 from reef.samples.service import RECORD_SELECTION_KIND, SAMPLES_QUEUE, SamplesWorker, Selection, request_selection
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.scenario.store import ScenarioSettings
-from reef.storage.sql.coordination import memory_coordination, open_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination, open_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobCheckPendingError, SnapshotStart, TrainingArtifactLayout, TrainingJob
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.jobs import JobLoopState

@@ -1288,11 +1288,11 @@ and the upgrade.
    * - ``storage.record-backend``
      - ``ScenarioStorage`` (`store.py <../../reef/storage/scenario/store.py>`__)
      - ``config``, ``directory``, ``task_files`` and ``data``
-     - ``SQLiteScenarioStorage`` (`sqlite.py <../../reef/storage/sql/sqlite.py>`__)
+     - ``SQLiteScenarioStorage`` (`sqlite.py <../../reef/storage/sql/scenario/sqlite.py>`__)
    * - ``storage.data-store``
      - ``DataStore`` (`store.py <../../reef/storage/data/store.py>`__)
      - ``config``, ``directory``, ``task_files`` and ``segments``
-     - ``SQLiteDataStore`` (`data.py <../../reef/storage/sql/data.py>`__)
+     - ``SQLiteDataStore`` (`data.py <../../reef/storage/sql/data/store.py>`__)
    * - ``storage.segment-backend``
      - ``SegmentStore`` (`segments.py <../../reef/storage/data/segments.py>`__)
      - ``config`` and ``directory``, a local directory for the segments or for a cache

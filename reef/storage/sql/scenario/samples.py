@@ -15,7 +15,8 @@ from sqlalchemy import Column, ForeignKey, MetaData, String, Table, Text, select
 
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import CONSUMED_SAMPLE_PREFIX, TrainingState
-from reef.storage.sql.records import ScopedTable, SQLScenarioDatabase
+from reef.storage.sql.scenario.database import SQLScenarioDatabase
+from reef.storage.sql.tables import ScopedTable
 
 
 def scoped_table(name: str, metadata: MetaData, columns: tuple[Column, ...], foreign_key: str | None) -> Table:

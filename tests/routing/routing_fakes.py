@@ -39,8 +39,8 @@ from reef.routing.reef_lifecycle_client import LifecycleStatus, ReefLifecycleCli
 from reef.routing.registry import DeploymentOwnership
 from reef.routing.selection import READINESS_TEXT
 from reef.routing.settings import RoutingDeploymentSettings
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 ROUTER_HASH = "1" * 64
 RUNTIME_HASH = "6" * 64

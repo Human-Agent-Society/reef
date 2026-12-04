@@ -18,7 +18,8 @@ from sqlalchemy.engine import Connection
 
 from reef.storage.scenario.commit_history import CommitHistory, same_commit
 from reef.storage.scenario.commits import CommitHistoryError, CommitRecord, encode_commit
-from reef.storage.sql.records import ScopedTable, SQLScenarioDatabase
+from reef.storage.sql.scenario.database import SQLScenarioDatabase
+from reef.storage.sql.tables import ScopedTable
 
 
 def commit_table(metadata: MetaData, *, foreign_key: str | None = None) -> Table:

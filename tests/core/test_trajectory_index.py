@@ -21,7 +21,7 @@ from reef.core.trajectory_index import (
 )
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import record_item
-from reef.storage.sql.data import SQLiteDataStore
+from reef.storage.sql.data.store import SQLiteDataStore
 
 SYSTEM = {"role": "system", "content": "be brief"}
 USER = {"role": "user", "content": "海 🐟"}
