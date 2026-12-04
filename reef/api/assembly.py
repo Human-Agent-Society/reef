@@ -131,8 +131,16 @@ def connect_weight_objects(
     settings and the facts' ``artifact_format`` (``reef.api.serving``). With ``runs_training``, the
     process is a training service, and the result also holds the training component, built for the recipe's
     ``default_parameters`` and the ``objectives`` that it provides. No other process builds it: control reads the facts and asks the training service
-    through the jobs queue (``reef.train.service.worker``).
+    through the jobs queue (``reef.train.service.worker``). The deployment's ``training.objectives``
+    (``ServiceSettings.training_objectives``) replace ``objectives`` when it sets them. ``ValueError``: a backend's
+    entry of ``training.objectives`` is not a ``RecipeObjectives`` JSON object.
     """
+    if settings.training_objectives is not None:
+        objectives = {}
+        for name, value in settings.training_objectives.items():
+            if not isinstance(value, Mapping):
+                raise ValueError(f"training.objectives.{name} must be an object with objectives and loss_families")
+            objectives[name] = RecipeObjectives.from_json(value)
     backend = training_deployment_for(settings.training_backend)
     config = backend.component_config(asdict(settings), default_parameters=default_parameters, objectives=objectives)
     facts = training_backend_facts(config, model_path=model_path)

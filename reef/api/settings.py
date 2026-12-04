@@ -243,6 +243,17 @@ class ServiceSettings:
             public_path=("training", "options"),
         ),
     )
+    training_objectives: Mapping[str, Any] | None = field(
+        default=None,
+        metadata=config_metadata(
+            (
+                "The algorithm classes of the recipe by training backend: {<backend>: {objectives: {<name>: "
+                "package.module:ClassName}, loss_families: {<family>: package.module:ClassName}}}. Omitted is the "
+                "recipe class's own objectives."
+            ),
+            public_path=("training", "objectives"),
+        ),
+    )
     algorithm_options: Mapping[str, Any] = field(
         default_factory=dict,
         metadata=config_metadata(

@@ -19,6 +19,7 @@ from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.trainers import recipe_trainer
 from tests.support.training_deployment import LocalDeployment
 
+from reef.api import assembly
 from reef.api.assembly import _training_recipe
 from reef.api.settings import ServiceSettings
 from reef.core import plugins
@@ -28,6 +29,7 @@ from reef.deploy.config_utils import DeployConfigError
 from reef.deploy.inference import command_line_config
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.service_config import service_config_from_mapping
+from reef.train.objectives import RecipeObjectives
 
 BACKEND = "tests.support.training_deployment:LocalDeployment"
 RECIPE = "recipes.sao.recipe:SAORecipe"
@@ -291,3 +293,44 @@ assert 'reef.train.slime_backend.facts' in sys.modules
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+class ComponentConfigReadError(Exception):
+    """Raised by ``RecordingDeployment`` with the objectives that it was given."""
+
+
+class RecordingDeployment:
+    """A training deployment that stops at its component config and reports the objectives it got."""
+
+    def component_config(self, settings, *, default_parameters, objectives):
+        raise ComponentConfigReadError(objectives)
+
+
+def test_training_objectives_replace_the_recipe_s_objectives(monkeypatch):
+    monkeypatch.setattr(assembly, "training_deployment_for", lambda name: RecordingDeployment())
+    configured = {"objectives": {"mine": "my_pkg.algorithm:MyAlgorithm"}, "loss_families": {}}
+    settings = ServiceSettings(recipe="recipe", model_path="model", training_objectives={"slime": configured})
+    declared = {"slime": RecipeObjectives({"other": "my_pkg.algorithm:OtherAlgorithm"})}
+    with pytest.raises(ComponentConfigReadError) as read:
+        assembly.connect_weight_objects(
+            settings, model_path="model", default_parameters={}, objectives=declared, runs_training=False
+        )
+    assert read.value.args[0] == {"slime": RecipeObjectives({"mine": "my_pkg.algorithm:MyAlgorithm"})}
+    # Without training.objectives, the recipe's own reach the component.
+    with pytest.raises(ComponentConfigReadError) as read:
+        assembly.connect_weight_objects(
+            ServiceSettings(recipe="recipe", model_path="model"),
+            model_path="model",
+            default_parameters={},
+            objectives=declared,
+            runs_training=False,
+        )
+    assert read.value.args[0] == declared
+    with pytest.raises(ValueError, match=r"training\.objectives\.slime must be an object"):
+        assembly.connect_weight_objects(
+            ServiceSettings(recipe="recipe", model_path="model", training_objectives={"slime": "mine"}),
+            model_path="model",
+            default_parameters={},
+            objectives=declared,
+            runs_training=False,
+        )
