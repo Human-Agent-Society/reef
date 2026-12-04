@@ -26,7 +26,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.chat_rendering import flatten_content
+from reef.core.trajectory.rendering import flatten_content
 
 logger = logging.getLogger(__name__)
 

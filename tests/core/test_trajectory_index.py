@@ -9,8 +9,8 @@ import pytest
 from tests.support.conversations import conversation, turn
 
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.trajectories import make_trajectory
-from reef.core.trajectory_index import (
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.index import (
     CallKey,
     RequestValues,
     TrajectoryIndex,

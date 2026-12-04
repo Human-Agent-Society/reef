@@ -21,7 +21,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.core.job_data import TrajectorySample
-from reef.core.trajectories import source_record_id, trajectory_reward
+from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data, validate_policy_columns
 
 ROW_SHAPE = (

@@ -1,7 +1,7 @@
 """Reports as samples: one valid report and the calls of the trajectories that it scores become one sample.
 
 ``ReportSamples`` reads inference and report records. It links the inference records into trajectories
-(``reef.core.trajectory_index``, RFC #1054). A report references the last call of each trajectory that it scores;
+(``reef.core.trajectory.index``, RFC #1054). A report references the last call of each trajectory that it scores;
 the stage expands each reference to the calls of its trajectory. It validates each report, filters the reports that
 are not training data, and forms one ``ReportCandidate`` per report, which ``make_sample`` turns into one sample: by
 default the trajectories as one ATIF trajectory sample with the report's score, which a recipe overrides. It then
@@ -24,8 +24,8 @@ from reef.core.job_data import Sample, TaskSample, TrajectorySample
 from reef.core.plugins import NoSettings, PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import Report, ReportValidationError, validate_report_payload
-from reef.core.trajectories import make_trajectory
-from reef.core.trajectory_index import TrajectoryIndex
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.index import TrajectoryIndex
 from reef.samples.base import SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet, RecordSetUnit
@@ -46,7 +46,7 @@ class ReportContext:
     """A valid report and the calls of the trajectories that it scores.
 
     Values: ``inferences`` holds the calls of the trajectory of each of the report's references, oldest first,
-    in reference order, each call once (``reef.core.trajectory_index``). ``score`` is the report's score
+    in reference order, each call once (``reef.core.trajectory.index``). ``score`` is the report's score
     (``report_score``) and ``parsed_report`` its payload parsed by the recipe's report type, when it has one.
     Purpose: ``ReportSamples`` makes it, and its ``make_sample`` reads it.
     """

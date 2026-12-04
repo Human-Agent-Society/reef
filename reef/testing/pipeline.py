@@ -15,7 +15,7 @@ from reef.config.parsing import service_config_from_mapping
 from reef.core.job_data import JobData, Sample
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import ReportValidationError, validate_report_payload
-from reef.core.trajectory_index import TrajectoryIndex
+from reef.core.trajectory.index import TrajectoryIndex
 from reef.deploy.orchestrator import load_deployment
 from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
 from reef.recipe.registry import recipe_class_for

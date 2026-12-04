@@ -42,7 +42,7 @@ from reef.core.records_types import AgentRecord, RequestType
 from reef.core.served_models import CACHE_SECONDS
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity
-from reef.core.trajectories import has_image_content
+from reef.core.trajectory.atif import has_image_content
 from reef.core.values import deep_merge
 from reef.evaluation.service.artifact_endpoint import CandidateArtifacts
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers

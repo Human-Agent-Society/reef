@@ -22,7 +22,7 @@ from typing import Any, Self
 
 from recipes.tttd.samples import TTTDSamples
 from reef.core.plugins import PluginConfigError
-from reef.core.trajectories import trajectory_reward
+from reef.core.trajectory.atif import trajectory_reward
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 from reef.train.sample2job import Jobs

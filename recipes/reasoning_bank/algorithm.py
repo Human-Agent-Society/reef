@@ -39,7 +39,7 @@ from recipes.reasoning_bank.memory import (
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.core.prompts import untrusted_text
-from reef.core.trajectories import atif_messages
+from reef.core.trajectory.atif import atif_messages
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree.checks import directive_shaped, secret_shaped
 from reef.train.harness_backend import HarnessAlgorithm, HarnessJob, Trace

@@ -11,7 +11,7 @@ from tests.support.trajectories import policy_trajectory
 
 from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm, AutoEnvScalingTinkerObjective
 from reef.core.job_data import JobData
-from reef.core.trajectories import TrajectorySample
+from reef.core.trajectory.atif import TrajectorySample
 from reef.train.objectives import NO_RECIPE_OBJECTIVES
 from reef.train.tinker_backend.objectives import resolve_objective
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss

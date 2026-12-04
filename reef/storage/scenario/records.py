@@ -147,7 +147,7 @@ class RecordStore(ABC):
         not stored. A store that keeps no trajectories treats each record as a trajectory of one call.
 
         The trajectory is the earlier calls with the same API format and tools whose messages the record's messages
-        extend, and then the record (``reef.core.trajectory_index``). A retry with the same messages takes the place
+        extend, and then the record (``reef.core.trajectory.index``). A retry with the same messages takes the place
         of the call that it retries. A call that retention deleted is left out. A record without a message list is a
         trajectory of one call.
         """

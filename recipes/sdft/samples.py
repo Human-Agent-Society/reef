@@ -6,7 +6,7 @@ The teacher's request is the same request with the demonstration block added, an
 metadata.
 
 The stage renders no tokens. The training service renders both requests with the model's chat template
-(``reef.core.chat_rendering``): the teacher sequence is the tokens of the teacher's request, then the tokens of
+(``reef.core.trajectory.rendering``): the teacher sequence is the tokens of the teacher's request, then the tokens of
 the student's reply, unchanged.
 """
 
@@ -14,10 +14,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from reef.core.chat_rendering import TeacherRequest, normalize_messages_for_template
 from reef.core.config import config_option
 from reef.core.job_data import TrajectorySample
 from reef.core.reports import TeacherContextReport
+from reef.core.trajectory.rendering import TeacherRequest, normalize_messages_for_template
 from reef.samples import ReportContext
 from reef.samples.distill import DistillSamples, DistillSamplesSettings, student_call, student_sample
 

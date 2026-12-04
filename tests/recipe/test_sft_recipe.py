@@ -13,11 +13,11 @@ from typing import Any
 import pytest
 
 from reef.core import AgentRecord, RequestType
-from reef.core.chat_rendering import TokenizerChatTemplate, render_trajectory, rendered_job_data
 from reef.core.job_data import JobData, TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import TeacherContextReport
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
+from reef.core.trajectory.rendering import TokenizerChatTemplate, render_trajectory, rendered_job_data
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for

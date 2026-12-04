@@ -84,6 +84,7 @@ Shared building blocks that the layers above use.
 - **`core/`**: shared data types, config parsing and errors.
   - `reports/`: data types of feedback reports.
   - `tasks/`: data types of Harbor tasks.
+  - `trajectory/`: agent trajectories in ATIF, and the rules that link and render them.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
   - `scenario/`: storage for one scenario.
   - `data/`: storage for the data items of each user.

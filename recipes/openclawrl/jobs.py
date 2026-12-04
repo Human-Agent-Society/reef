@@ -20,7 +20,7 @@ from typing import Any, ClassVar, Self
 from recipes.openclawrl.samples import OpenClawRLSamples
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError
-from reef.core.trajectories import source_record_id, trajectory_reward
+from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 from reef.train.sample2job import Jobs, JobsSettings

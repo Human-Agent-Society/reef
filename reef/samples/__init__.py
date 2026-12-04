@@ -34,7 +34,7 @@ Samples classes, each with its stage:
   extends it.
 * ``ReportSamples`` (``reports.py``, ``ReportStage``): one valid report and the calls of the trajectories that it scores into one
   sample, alone or in groups. A report references the last call of each trajectory; the stage expands it to the
-  trajectory's calls (``reef.core.trajectory_index``). The default sample is the trajectory with the report's score;
+  trajectory's calls (``reef.core.trajectory.index``). The default sample is the trajectory with the report's score;
   a recipe overrides ``make_sample``, and its ``ReportGrouping`` decides which reports train and how they form
   groups.
 * ``JudgedSamples`` (``judging.py``, ``JudgedStage``): records that a model judges on a background worker after later traffic

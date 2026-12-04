@@ -20,10 +20,10 @@ from dataclasses import dataclass
 from typing import Any, Self
 
 from recipes.sdpo.samples import SDPOSamples
-from reef.core.chat_rendering import TeacherRequest
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError
-from reef.core.trajectories import trajectory_reward
+from reef.core.trajectory.atif import trajectory_reward
+from reef.core.trajectory.rendering import TeacherRequest
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 from reef.train.sample2job import Jobs, JobsSettings

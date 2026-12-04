@@ -16,7 +16,7 @@ from recipes.tttd.samples import TTTDGrouping
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ReportValidationError
-from reef.core.trajectories import trajectory_reward
+from reef.core.trajectory.atif import trajectory_reward
 from reef.recipe.config import RecipeConfigError
 from reef.recipe.loading import load_recipe
 from reef.samples import NoSamples

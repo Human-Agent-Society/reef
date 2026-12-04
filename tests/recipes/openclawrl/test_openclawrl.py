@@ -21,9 +21,9 @@ from recipes.openclawrl.turns import TurnJudgment
 from reef.config.training import training_recipe_config
 from reef.control.scenario.live_objects import scenario_components
 from reef.core import AgentRecord, RequestType
-from reef.core.chat_rendering import rendered_job_data
 from reef.core.plugins import PluginConfigError
-from reef.core.trajectories import source_record_id, trajectory_reward
+from reef.core.trajectory.atif import source_record_id, trajectory_reward
+from reef.core.trajectory.rendering import rendered_job_data
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, SupportsReceipt
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import load_recipe

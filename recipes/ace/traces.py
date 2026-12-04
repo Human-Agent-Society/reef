@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from reef.core.trajectories import atif_messages
+from reef.core.trajectory.atif import atif_messages
 from reef.train.harness_backend import Trace
 
 #: The characters of one trace that the Reflector reads; a longer trace keeps its start and its end.

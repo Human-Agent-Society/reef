@@ -15,7 +15,9 @@ from typing import Any, NamedTuple
 from sqlalchemy import BigInteger, Column, Index, MetaData, String, Table, Text, select, update
 from sqlalchemy.engine import Connection, RowMapping
 
-from reef.core.atif_payloads import (
+from reef.core.errors import ReefError
+from reef.core.trajectory.index import CallKey, ParentCandidate, best_parent
+from reef.core.trajectory.payloads import (
     AtifCall,
     CallShape,
     atif_agent,
@@ -24,8 +26,6 @@ from reef.core.atif_payloads import (
     call_shape,
     canonical_json,
 )
-from reef.core.errors import ReefError
-from reef.core.trajectory_index import CallKey, ParentCandidate, best_parent
 from reef.storage.data.segments import SegmentLine, SegmentPartition
 from reef.storage.sql.tables import ScopedTable, batches
 
@@ -151,12 +151,12 @@ class TrajectoryNodes:
     ``scenario``, ``agent_record_id``, ``entry_count``, ``list_sha256``, ``reply_count``, ``reply_sha256``,
     ``entries_json``, ``shape_json``, ``call_json``, ``body_bytes`` and ``record_count``. Each row of the scope is
     the node of one record whose payload has a message list, keyed by the record's sequence, which no later record
-    reuses. The node holds the record's ATIF call (``reef.core.atif_payloads.atif_call``):
+    reuses. The node holds the record's ATIF call (``reef.core.trajectory.payloads.atif_call``):
 
     * ``parent_sequence`` is ``NULL`` or a node of the scope with the same ``scenario`` and the same trajectory
       hash, a smaller sequence and an ``entry_count`` at most this node's. The entries of a node are the entries of
       its parent followed by the JSON list ``entries_json``; ``entry_count`` counts them and ``list_sha256`` is
-      the call's ``CallKey.list_sha256`` (``reef.core.trajectory_index``).
+      the call's ``CallKey.list_sha256`` (``reef.core.trajectory.index``).
     * The shape and the tools of a node are those of its root: ``shape_json`` of a root is the JSON of the call's
       ``shape`` and ``agent``, and ``shape_json`` of any other node is ``NULL``.
     * ``call_json`` is the JSON of the call's ``reply`` and ``call``: its reply and its other request and response

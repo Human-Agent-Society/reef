@@ -12,7 +12,7 @@ each run in the job.
 
 from __future__ import annotations
 
-from reef.core.trajectories import make_trajectory
+from reef.core.trajectory.atif import make_trajectory
 from reef.evaluation.harness.tasks import prompt_of
 from reef.samples.base import SampleResult
 from reef.samples.sets import RecordSet, SingleRecordSet

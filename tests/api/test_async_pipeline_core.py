@@ -16,7 +16,7 @@ from reef.api.app import create_app
 from reef.artifact import Artifact, ArtifactPublicationError, InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.core import AgentRecord, ReefError, RequestType
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
 from reef.inference.interfaces import InferenceHandler
 from reef.observability import ExperimentLogger, ExperimentTracker
 from reef.storage.sql.coordination.store import memory_coordination

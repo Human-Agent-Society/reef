@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 from tests.support.trajectories import policy_trajectory
 
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
 from reef.train.objectives import RecipeObjectives
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings, settings_from_args

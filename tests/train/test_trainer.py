@@ -32,11 +32,11 @@ from reef.artifact import InMemoryRepositoryBackend, SnapshotRef
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.dispatcher import Dispatcher
 from reef.core import AgentRecord, RequestType
-from reef.core.chat_rendering import rendered_job_data
 from reef.core.errors import TrainingStartRefusedError
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ReportValidationError
-from reef.core.trajectories import call_summary, source_record_id, trajectory_reward
+from reef.core.trajectory.atif import call_summary, source_record_id, trajectory_reward
+from reef.core.trajectory.rendering import rendered_job_data
 from reef.recipe import WeightTrainingRecipe
 from reef.samples.service import ProducedSamples
 from reef.storage.data.tasks import LocalTaskFileStore

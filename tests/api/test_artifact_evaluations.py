@@ -63,7 +63,7 @@ from reef.core.evaluation import (
 from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks import write_harbor_task
-from reef.core.trajectories import CONVERSATION_FIELDS
+from reef.core.trajectory.atif import CONVERSATION_FIELDS
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate, activation_reference
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.worker import (

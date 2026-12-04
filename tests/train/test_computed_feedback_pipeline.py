@@ -22,7 +22,7 @@ import pytest
 from tests.support.trajectories import policy_trajectory
 
 from reef.core import AgentRecord, RequestType
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, JobContext, SupportsReceipt
 from reef.execution.sandbox.process import LocalExecutor, ProgramLaunchError
 from reef.samples import JudgedSamples, RecordJudging

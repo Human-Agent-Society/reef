@@ -77,13 +77,13 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateSchema
 from sqlalchemy.sql.elements import ColumnElement
 
-from reef.core.atif_payloads import call_shape, provider_payload
 from reef.core.config import config_metadata, config_option
 from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCallTotals
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.records_types import RecordLoss
-from reef.core.trajectory_index import ParentCandidate, call_key
+from reef.core.trajectory.index import ParentCandidate, call_key
+from reef.core.trajectory.payloads import call_shape, provider_payload
 from reef.core.values import canonical_json
 from reef.storage.data.item_kinds import TaskFilesReference, task_partition
 from reef.storage.data.segments import (

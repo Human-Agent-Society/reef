@@ -33,7 +33,7 @@ class TrajectorySample:
 
     The document is the single source of trajectory data. Reef-specific feedback, captured provider records and
     the training fields live in ``extra.reef``. A sample that a samples class makes carries no tokens: the
-    training component renders it (``reef.core.chat_rendering``) and writes the tokens into ``training``. A task
+    training component renders it (``reef.core.trajectory.rendering``) and writes the tokens into ``training``. A task
     rollout of a training component carries the exact tokens that its engine sampled. Full ATIF validation and
     algorithm-required fields belong to the consumer. A ``group_id`` names the comparison group of the trajectory
     within the job's data (``trajectory_groups``); None means an independent trajectory.
@@ -64,8 +64,8 @@ class TrajectorySample:
 
         Among its fields: ``reward`` and ``feedback``, the supplied or computed training signal;
         ``source_agent_record_id``, the primary source record; ``records``, the summary of each captured call
-        (``reef.core.trajectories.call_summary``); ``teacher`` and ``teacher_candidates``, the teacher requests of a
-        distillation stage (``reef.core.chat_rendering``); ``max_tokens``, the longest sample, in tokens, that a
+        (``reef.core.trajectory.atif.call_summary``); ``teacher`` and ``teacher_candidates``, the teacher requests of a
+        distillation stage (``reef.core.trajectory.rendering``); ``max_tokens``, the longest sample, in tokens, that a
         stage lets train; and ``training``.
         """
         extra = self.trajectory.get("extra") or {}
