@@ -185,6 +185,11 @@ def test_the_endpoint_answers_every_call_from_its_artifact_and_maps_each_failure
             {"artifact_id": "artifact:r7", "path": "/v1/chat/completions"},
         )
         assert call(endpoint.url, "/v1/embeddings", chat)[0] == 404
+        # The Anthropic SDK posts /v1/messages?beta=true: the route is the path without its query.
+        assert call(endpoint.url, "/v1/messages?beta=true", chat) == (
+            200,
+            {"artifact_id": "artifact:r7", "path": "/v1/messages"},
+        )
         assert call(endpoint.url, "/v1/chat/completions", [1, 2])[0] == 400
         assert call(endpoint.url, "/v1/chat/completions", {"messages": [{"content": "bad"}]})[0] == 422
         status, body = call(endpoint.url, "/v1/chat/completions", {"messages": [{"content": "?"}]})

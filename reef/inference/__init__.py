@@ -16,7 +16,8 @@ Import this package without loading optional inference or training frameworks.
 Concrete integrations stay in their own subpackages and never import a training
 backend. Service assembly selects implementations and supplies runtime resources.
 
-``provider_protocol`` holds the provider wire format that the proxy, the model
-clients and the recorders share: headers, Server-Sent Events, stream folding
-and token usage. It imports only the standard library.
+The provider wire format that the proxy, the model clients and the recorders
+share (model-call routes, headers, Server-Sent Events, stream folding and token
+usage) is ``reef_client.provider_protocol``, so Reef and the capture proxy of
+reef-client apply one copy of each rule.
 """

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from reef_client.provider_protocol import SSEFrameDecoder
 from tests.support.sse_streams import OPENAI_SSE, FakeStream
 
 from reef.api.streaming import (
@@ -9,7 +10,6 @@ from reef.api.streaming import (
     receipt_sse_events,
     stream_record,
 )
-from reef.inference.provider_protocol import SSEFrameDecoder
 
 ANTHROPIC_SSE = (
     'data: {"type":"message_start","message":{}}\n\n'
