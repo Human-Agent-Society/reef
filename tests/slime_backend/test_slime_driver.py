@@ -51,6 +51,7 @@ SETTINGS = SlimeSettings(
 SAVING_DRIVER = """
 import json, sys
 from pathlib import Path
+from reef.storage.durable_files import write_json
 directory = Path(sys.argv[1])
 settings = json.loads((directory / "driver.json").read_text())
 start = directory.parent.parent / "reef-starts" / "rollout_0"
@@ -60,8 +61,9 @@ start.mkdir(parents=True)
 megatron = directory.parent.parent / "megatron"
 (megatron / "iter_0000000").mkdir(parents=True)
 (megatron / "latest_checkpointed_iteration.txt").write_text("0")
-(directory / "checkpoints.json").write_text(json.dumps({"checkpoints": [
-    {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {"train/loss": 0.5}, "changed_kinds": []}]}))
+# The component reads the file while the driver runs, so the driver replaces it whole, as LocalJobComponent.save_checkpoint does.
+write_json(directory / "checkpoints.json", {"checkpoints": [
+    {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {"train/loss": 0.5}, "changed_kinds": []}]})
 (directory / "driver-result.json").write_text(json.dumps({"metrics": {"arguments": settings["arguments"]}}))
 """
 
@@ -153,6 +155,7 @@ def test_a_jobs_driver_reports_its_checkpoints_and_the_next_job_continues_them(t
 PARSING_DRIVER = """
 import json, sys
 from pathlib import Path
+from reef.storage.durable_files import write_json
 from reef.train.slime_backend.dataset import save_root
 directory = Path(sys.argv[1])
 paths = dict(a[2:].split("=", 1) for a in json.loads((directory / "driver.json").read_text())["arguments"])
@@ -163,8 +166,9 @@ start.mkdir(parents=True)
 megatron = Path(paths["save"]).resolve()
 (megatron / "iter_0000000").mkdir(parents=True)
 (megatron / "latest_checkpointed_iteration.txt").write_text("0")
-(directory / "checkpoints.json").write_text(json.dumps({"checkpoints": [
-    {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {}, "changed_kinds": []}]}))
+# The component reads the file while the driver runs, so the driver replaces it whole, as LocalJobComponent.save_checkpoint does.
+write_json(directory / "checkpoints.json", {"checkpoints": [
+    {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {}, "changed_kinds": []}]})
 (directory / "driver-result.json").write_text(json.dumps({"metrics": {}}))
 """
 
