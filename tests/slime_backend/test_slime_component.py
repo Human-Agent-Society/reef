@@ -42,7 +42,6 @@ from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleS
 from reef.train.local_jobs import CHECKPOINTS_FILE
 from reef.train.objectives import RecipeObjectives
 from reef.train.slime_backend import component as slime_component
-from reef.train.slime_backend.algorithm import SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.checkpoints import PUBLISHED_START, published_start, write_published_start
 from reef.train.slime_backend.component import (
     ROLLOUT_FILE,
@@ -55,7 +54,9 @@ from reef.train.slime_backend.component import (
     continued_rollout_id,
     start_slime_runner,
 )
-from reef.train.slime_backend.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm, TrainResult
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.reef_adapters import startup
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, TrainingBatchProcessor
@@ -73,7 +74,6 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     retention_options,
 )
 from reef.train.slime_backend.schedule import next_steps
-from reef.train.slime_backend.sft import SftAlgorithm
 from reef.train.slime_backend.signals import TrainingSignal
 from reef.train.types import JobData, trajectories
 
@@ -1608,7 +1608,7 @@ def test_the_component_stamps_a_dotted_family_reference_for_the_workers() -> Non
 
     builtin = SimpleNamespace(loss_family="sft")
     startup.stamp_loss_family_reference(builtin, "sft")
-    assert builtin.loss_family_ref == "reef.train.slime_backend.sft:SftAlgorithm"
+    assert builtin.loss_family_ref == "reef.train.slime_backend.objectives.sft:SftAlgorithm"
 
     # A recipe's family name gets no reference: the factory hands the driver the family's reference instead.
     unreferenced = SimpleNamespace(loss_family="sao")

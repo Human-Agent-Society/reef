@@ -22,12 +22,12 @@ torch = pytest.importorskip("torch")
 
 from recipes.sao.slime.algorithm import SaoAlgorithm
 from recipes.sao.slime.worker import compute_sao_loss
-from reef.train.slime_backend.algorithm import PolicyGradientWeight
-from reef.train.slime_backend.importance_sampling import ImportanceSamplingAlgorithm
-from reef.train.slime_backend.importance_sampling.objective import truncated_importance_sampling
-from reef.train.slime_backend.score_centering import ScoreCenteringSettings
-from reef.train.slime_backend.score_centering.heads import PADDING_LOG_PROB
-from reef.train.slime_backend.score_centering.term import centering_term, importance_weight
+from reef.train.slime_backend.objectives.base import PolicyGradientWeight
+from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
+from reef.train.slime_backend.objectives.importance_sampling.objective import truncated_importance_sampling
+from reef.train.slime_backend.objectives.score_centering import ScoreCenteringSettings
+from reef.train.slime_backend.objectives.score_centering.heads import PADDING_LOG_PROB
+from reef.train.slime_backend.objectives.score_centering.term import centering_term, importance_weight
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids
 
 VOCAB = 7

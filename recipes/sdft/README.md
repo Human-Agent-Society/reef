@@ -50,7 +50,7 @@ every ten steps. `SDFT_STEPS=2 ./run.sh --stream smoke` checks the stack.
 - `recipe.samples.context-template`: the demonstration block of the teacher prompt
   ([`SDFTSettings`](samples.py)).
 - `recipe.algorithm`: the options of the
-  [distillation base](../../reef/train/slime_backend/distill/algorithm.py), each the Slime flag `sdft-<name>`.
+  [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py), each the Slime flag `sdft-<name>`.
   The self-teacher is a copy of the weights that a job starts with, and `teacher-update-rate` moves it between
   the steps of one job. The skill stream sets `teacher-update-rate: 0`; its runs with a moving teacher collapsed.
   SDFT's method is `teacher: self` with `top-k: 0`. With `teacher: separate` or a `top-k` above 0, the workers

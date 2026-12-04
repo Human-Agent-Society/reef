@@ -21,8 +21,8 @@ from tests.support.distill_cpu import FakeActor, install_cpu_batch_adapters, stu
 
 from recipes.sdft.slime import worker
 from recipes.sdft.slime.algorithm import SdftAlgorithm, SdftSettings
-from reef.train.slime_backend.distill import objective, teacher
-from reef.train.slime_backend.loss_families import resolve_objective_paths
+from reef.train.slime_backend.objectives.distill import objective, teacher
+from reef.train.slime_backend.objectives.loss_families import resolve_objective_paths
 
 RESPONSE_LENGTHS = [3, 2]
 SAMPLED_TOKENS = torch.tensor([0, 3, 6, 2, 5])

@@ -33,8 +33,8 @@ from reef.train import PipelineContext
 from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import DistillJobData
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
-from reef.train.slime_backend.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.types import JobData

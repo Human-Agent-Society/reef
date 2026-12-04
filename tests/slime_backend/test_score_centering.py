@@ -10,12 +10,10 @@ import pytest
 from tests.support.objectives import SLIME_OBJECTIVES
 from tests.support.trajectories import policy_trajectory
 
-from reef.train.slime_backend.algorithm import PolicyGradientWeight
-from reef.train.slime_backend.distill import DistillAlgorithmSettings
-from reef.train.slime_backend.loss_families import loss_family_reference
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.schedule import StepScheduling
-from reef.train.slime_backend.score_centering import (
+from reef.train.slime_backend.objectives.base import PolicyGradientWeight
+from reef.train.slime_backend.objectives.distill import DistillAlgorithmSettings
+from reef.train.slime_backend.objectives.loss_families import loss_family_reference
+from reef.train.slime_backend.objectives.score_centering import (
     ROLLOUT_KEYS,
     TOPK_INDICES_KEY,
     TOPK_LOG_PROBS_KEY,
@@ -23,6 +21,8 @@ from reef.train.slime_backend.score_centering import (
     sampler_topk_columns,
     settings_from_args,
 )
+from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
+from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.types import JobData
 
 
@@ -141,7 +141,7 @@ def test_driver_refuses_what_the_term_cannot_correct(overrides: dict, message: s
 @pytest.mark.parametrize("cap", [0.0, 1.2])
 def test_driver_accepts_sampled_opd_and_ships_sampler_heads(family: str, cap: float) -> None:
     pytest.importorskip("torch")
-    from reef.train.slime_backend.loss_families import resolve_loss_family
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
     from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
 
     spec = resolve_loss_family(family, SLIME_OBJECTIVES)
@@ -253,7 +253,7 @@ def wire_data(
 
 def attached(top_k: int, data: dict, payload: dict) -> dict:
     pytest.importorskip("torch")
-    from reef.train.slime_backend.score_centering.heads import attach_sampler_heads
+    from reef.train.slime_backend.objectives.score_centering.heads import attach_sampler_heads
 
     attach_sampler_heads(data, payload, ScoreCenteringSettings(top_k=top_k))
     return data
@@ -262,7 +262,7 @@ def attached(top_k: int, data: dict, payload: dict) -> dict:
 @pytest.mark.unit
 def test_bridge_keeps_the_first_top_k_entries_and_pads_untrained_positions() -> None:
     pytest.importorskip("torch")
-    from reef.train.slime_backend.score_centering.heads import PADDING_LOG_PROB
+    from reef.train.slime_backend.objectives.score_centering.heads import PADDING_LOG_PROB
 
     data = attached(2, *wire_data(loss_mask=[0, 1]))
     assert [ids.tolist() for ids in data[TOPK_INDICES_KEY]] == [[[0, 0], [9, 6]]]
@@ -321,7 +321,7 @@ def test_bridge_checks_alignment_only_against_recorded_rollout_log_probs() -> No
 @pytest.mark.unit
 def test_the_term_is_added_to_the_family_loss_and_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     torch = pytest.importorskip("torch")
-    from reef.train.slime_backend.score_centering import term
+    from reef.train.slime_backend.objectives.score_centering import term
 
     seen: list[PolicyGradientWeight] = []
 

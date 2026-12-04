@@ -13,8 +13,8 @@ from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm, AutoEnvS
 from reef.core.job_data import JobData
 from reef.core.trajectories import TrajectorySample
 from reef.train.objectives import NO_RECIPE_OBJECTIVES
-from reef.train.tinker_backend.losses import ImportanceSamplingLoss
 from reef.train.tinker_backend.objectives import resolve_objective
+from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "recipes/beta/autoenvscaling/examples"
 OBJECTIVE = "recipes.beta.autoenvscaling.tinker:AutoEnvScalingTinkerObjective"

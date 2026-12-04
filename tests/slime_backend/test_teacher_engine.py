@@ -11,9 +11,17 @@ import pytest
 
 from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError
-from reef.train.slime_backend.distill.algorithm import DistillAlgorithm, DistillAlgorithmSettings, settings_from_args
-from reef.train.slime_backend.distill.teacher_engine import TeacherEngine, parse_teacher_scores, teacher_vocab_size
 from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, slime_arguments, teacher_process
+from reef.train.slime_backend.objectives.distill.algorithm import (
+    DistillAlgorithm,
+    DistillAlgorithmSettings,
+    settings_from_args,
+)
+from reef.train.slime_backend.objectives.distill.teacher_engine import (
+    TeacherEngine,
+    parse_teacher_scores,
+    teacher_vocab_size,
+)
 
 
 def settings(**kwargs):
@@ -254,7 +262,7 @@ def test_engine_columns_match_native_actor_columns_on_identical_logits(monkeypat
 
     torch = pytest.importorskip("torch")
 
-    from reef.train.slime_backend.distill.teacher import gather_teacher_topk
+    from reef.train.slime_backend.objectives.distill.teacher import gather_teacher_topk
 
     mpu = SimpleNamespace(get_tensor_model_parallel_group=lambda: None, get_context_parallel_world_size=lambda: 1)
     monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
@@ -292,7 +300,7 @@ def test_engine_columns_match_native_actor_columns_on_identical_logits(monkeypat
 def test_tokenizer_validation_rejects_equal_size_but_different_mapping(monkeypatch):
     import sys
 
-    from reef.train.slime_backend.distill.teacher_engine import validate_teacher_tokenizer
+    from reef.train.slime_backend.objectives.distill.teacher_engine import validate_teacher_tokenizer
 
     tokenizers = [
         SimpleNamespace(get_vocab=lambda: {"a": 0, "b": 1}),

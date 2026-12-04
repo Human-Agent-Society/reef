@@ -82,7 +82,7 @@ On Tinker and Spindle: ``TinkerAlgorithm``
 ------------------------------------------
 
 Tinker computes the loss on its side. The class names a loss of Tinker and shapes the values that the loss reads
-(`losses.py <../../reef/train/tinker_backend/losses.py>`__).
+(`base.py <../../reef/train/tinker_backend/objectives/base.py>`__).
 
 .. list-table::
    :header-rows: 1
@@ -148,7 +148,7 @@ algorithm has two files, and the class names each function of the second one:
      algorithm.py    the algorithm class and its settings; runs in the training service; imports no torch
      worker.py       the functions that the GPU workers call; imports torch
 
-**The class** (`algorithm.py <../../reef/train/slime_backend/algorithm.py>`__ is the base class). Its members
+**The class** (`base.py <../../reef/train/slime_backend/objectives/base.py>`__ holds the base class). Its members
 are in three layers. Most algorithms write only the first:
 
 .. list-table::
@@ -282,7 +282,7 @@ Rules
   does not start.
 - The jobs of one deployment can name different algorithms. Reef refuses a second distillation algorithm in one
   run, and an algorithm that gives a data column of another algorithm another type.
-- An algorithm supports `score centering <../../reef/train/slime_backend/score_centering/__init__.py>`__ only
+- An algorithm supports `score centering <../../reef/train/slime_backend/objectives/score_centering/__init__.py>`__ only
   when it declares ``policy_gradient_weight``.
 
 Test it

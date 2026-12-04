@@ -25,7 +25,7 @@ from slime.backends.megatron_utils.actor import MegatronTrainRayActor
 from slime.observability.timer import Timer
 from torch_memory_saver import torch_memory_saver
 
-from reef.train.slime_backend.distill.teacher import TEACHER_TAG
+from reef.train.slime_backend.objectives.distill.teacher import TEACHER_TAG
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY
 from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
 from reef.train.slime_backend.reef_adapters.megatron.lora import (

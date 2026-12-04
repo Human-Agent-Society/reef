@@ -30,8 +30,8 @@ from reef.recipe.loading import load_recipe
 from reef.train import PipelineContext, Trainer
 from reef.train.pipeline import TrainingPipeline
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
-from reef.train.slime_backend.distill.algorithm import settings_from_args
 from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
 from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.types import JobData
 

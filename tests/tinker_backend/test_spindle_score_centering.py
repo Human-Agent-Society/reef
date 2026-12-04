@@ -24,13 +24,12 @@ from reef.train.tinker_backend import component as component_module
 from reef.train.tinker_backend.config import ScoreCentering, SpindleFullSettings
 from reef.train.tinker_backend.full import SpindleFullTrainingComponent
 from reef.train.tinker_backend.launch import spindle_full_settings
-from reef.train.tinker_backend.losses import (
+from reef.train.tinker_backend.objectives.base import MatrixInput, TokenRow
+from reef.train.tinker_backend.objectives.losses import (
     UNTRAINED_LOGPROB,
     CrossEntropyLoss,
     ImportanceSamplingLoss,
-    MatrixInput,
     ScoreCenteredLoss,
-    TokenRow,
 )
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.rollout import SamplerChat

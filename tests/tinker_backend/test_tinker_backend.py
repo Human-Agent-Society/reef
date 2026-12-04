@@ -46,8 +46,9 @@ from reef.train.tinker_backend.client import TinkerClient
 from reef.train.tinker_backend.component import TinkerJobParameters, TinkerTrainingComponent
 from reef.train.tinker_backend.config import TinkerSettings
 from reef.train.tinker_backend.launch import TinkerDeployment, component_factory
-from reef.train.tinker_backend.losses import CrossEntropyLoss, ImportanceSamplingLoss, TokenRow
 from reef.train.tinker_backend.objectives import resolve_objective
+from reef.train.tinker_backend.objectives.base import TokenRow
+from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, ImportanceSamplingLoss
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.schedule import StepScheduling
 from reef.train.tinker_backend.signals import TrainingSignal

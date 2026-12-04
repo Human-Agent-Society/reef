@@ -2,7 +2,7 @@
 
 SDPO and OPD write their worker hooks as explicit steps (``recipes/sdpo/slime/worker.py``,
 ``recipes/opd/slime/worker.py``). Their tests compare those hooks with the library's general hooks
-(``reef.train.slime_backend.distill.objective``). ``top_k_loss_inputs`` gives one micro-batch as the teacher's pass
+(``reef.train.slime_backend.objectives.distill.objective``). ``top_k_loss_inputs`` gives one micro-batch as the teacher's pass
 leaves it, ``loss_and_gradient`` runs a loss on it, and ``two_step_teacher_passes`` runs a pre-train hook for two
 optimizer steps of a fresh worker, with a plain forward pass in place of Megatron's. A consumer skips without
 torch before it imports this module.
@@ -21,7 +21,7 @@ import pytest
 import torch
 from tests.support.distill_cpu import FakeActor, student_and_teacher_rows
 
-from reef.train.slime_backend.distill import DistillAlgorithm, DistillAlgorithmSettings, teacher
+from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings, teacher
 from reef.train.slime_backend.vocab_parallel import native_topk_ids
 
 RESPONSE_LENGTHS = [3, 2]

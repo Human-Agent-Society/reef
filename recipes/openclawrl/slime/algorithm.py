@@ -20,7 +20,7 @@ from typing import Any
 
 from reef.core.job_data import JobData, TrajectorySample, trajectories
 from reef.core.trajectories import source_record_id, trajectory_reward
-from reef.train.slime_backend.algorithm import OLDER_FLAGS, SlimeAlgorithm
+from reef.train.slime_backend.objectives.base import OLDER_FLAGS, SlimeAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal

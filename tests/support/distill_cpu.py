@@ -14,7 +14,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from reef.train.slime_backend.distill.teacher import ACTOR_TAG
+from reef.train.slime_backend.objectives.distill.teacher import ACTOR_TAG
 
 ROWS, VOCAB = 5, 11
 

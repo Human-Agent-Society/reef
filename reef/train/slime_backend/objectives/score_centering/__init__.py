@@ -47,7 +47,7 @@ from dataclasses import dataclass
 from numbers import Integral
 from typing import Any
 
-from reef.train.slime_backend.algorithm import SlimeAlgorithm, is_finite_number
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm, is_finite_number
 from reef.train.types import TrajectorySample
 
 #: Payload and rollout-data keys of the sampler's top-K: one ``[R, top_k]`` block per sample.

@@ -14,7 +14,7 @@ service renders them:
 So the teacher and the student each give a next-token distribution at each token of one reply. The teacher read
 the demonstration and the student did not. The loss moves the student's distribution toward the teacher's.
 
-Each step below is a function of ``reef.train.slime_backend.distill``, which holds the tensor-parallel details.
+Each step below is a function of ``reef.train.slime_backend.objectives.distill``, which holds the tensor-parallel details.
 The functions write out SDFT's method: the model as its own teacher, and a divergence over the whole vocabulary.
 For a deployment that sets an option outside the method, they call the library's functions, which train every
 setting of a distillation algorithm.
@@ -28,8 +28,8 @@ from typing import Any
 
 import torch
 
-from reef.train.slime_backend.distill import DistillAlgorithmSettings, settings_from_args
-from reef.train.slime_backend.distill.objective import (
+from reef.train.slime_backend.objectives.distill import DistillAlgorithmSettings, settings_from_args
+from reef.train.slime_backend.objectives.distill.objective import (
     batch_sample_weights,
     distill_actor_pre_train,
     distill_loss,
@@ -40,7 +40,7 @@ from reef.train.slime_backend.distill.objective import (
     sum_of_weighted_sample_means,
     truncated_importance_weights,
 )
-from reef.train.slime_backend.distill.teacher import compute_teacher_rows, process_teacher_weights
+from reef.train.slime_backend.objectives.distill.teacher import compute_teacher_rows, process_teacher_weights
 
 
 def outside_sdft_method(args: Namespace, settings: DistillAlgorithmSettings) -> bool:

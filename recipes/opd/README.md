@@ -56,7 +56,7 @@ The example distils Qwen3-32B into a Qwen3-8B-Base SFT student for 55 updates. I
 - `recipe.samples.max-teacher-tokens`: the longest teacher sequence that trains (0, no limit, by
   default).
 - `recipe.algorithm`: the options of the
-  [distillation base](../../reef/train/slime_backend/distill/algorithm.py), each the Slime flag `opd-<name>`. The
+  [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py), each the Slime flag `opd-<name>`. The
   defaults are the method's ([`OpdSettings`](slime/algorithm.py)); another divergence changes the method, and
   the workers then run the general hooks of the distillation base.
   `advantage-clip: 1.0` bounds the teacher-student log-prob difference in the gradient to `[-1, 1]`; it needs the

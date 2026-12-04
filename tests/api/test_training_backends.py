@@ -191,7 +191,10 @@ def test_in_process_serving_boots_on_cpu_without_loading_slime_or_ray(tmp_path):
     script = """
 import sys
 SLIME_OBJECTIVE_MODULES = {
-    'reef.train.slime_backend.' + name for name in ('algorithm', 'objectives', 'policy_rows', 'schedule', 'signals')
+    'reef.train.slime_backend.' + name
+    for name in (
+        'objectives', 'objectives.base', 'objectives.loss_families', 'policy_rows', 'schedule', 'signals'
+    )
 }
 class NoGPU:
     def find_spec(self, fullname, path=None, target=None):

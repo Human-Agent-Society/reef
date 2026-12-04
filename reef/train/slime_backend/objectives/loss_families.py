@@ -1,6 +1,6 @@
 """Slime's loss families: their resolution in the service, the driver and the workers.
 
-A loss family is a :class:`~reef.train.slime_backend.algorithm.SlimeAlgorithm`. An objective names its family in
+A loss family is a :class:`~reef.train.slime_backend.objectives.base.SlimeAlgorithm`. An objective names its family in
 ``loss_family``: a name that the recipe provides (``WeightTrainingRecipe.objectives``), a built-in name
 (``BUILTIN_LOSS_FAMILIES``), or a ``package.module:SPEC`` reference, where ``SPEC`` is a family class with a
 zero-argument constructor.
@@ -22,7 +22,7 @@ from types import MappingProxyType
 from reef.core.errors import InternalError
 from reef.core.plugins import PluginConfigError, import_plugin_class
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives, resolution_choices
-from reef.train.slime_backend.algorithm import WORKER_FUNCTION_ARGUMENTS, SlimeAlgorithm
+from reef.train.slime_backend.objectives.base import WORKER_FUNCTION_ARGUMENTS, SlimeAlgorithm
 
 
 class UnknownLossFamilyError(InternalError, RuntimeError):
@@ -32,9 +32,9 @@ class UnknownLossFamilyError(InternalError, RuntimeError):
 #: The built-in families by name, as the references that the driver and the workers import.
 BUILTIN_LOSS_FAMILIES: Mapping[str, str] = MappingProxyType(
     {
-        "sft": "reef.train.slime_backend.sft:SftAlgorithm",
-        "importance_sampling": "reef.train.slime_backend.importance_sampling:ImportanceSamplingAlgorithm",
-        "slime": "reef.train.slime_backend.native:SlimeNativeAlgorithm",
+        "sft": "reef.train.slime_backend.objectives.sft:SftAlgorithm",
+        "importance_sampling": "reef.train.slime_backend.objectives.importance_sampling:ImportanceSamplingAlgorithm",
+        "slime": "reef.train.slime_backend.objectives.native:SlimeNativeAlgorithm",
     }
 )
 

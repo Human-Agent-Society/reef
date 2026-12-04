@@ -55,11 +55,15 @@ import torch
 import torch.distributed as dist
 from torch.utils.checkpoint import checkpoint
 
-from reef.train.slime_backend.distill.algorithm import DIVERGENCES, DistillAlgorithmSettings, settings_from_args
-from reef.train.slime_backend.distill.teacher_engine import ENGINE_TEACHER_BATCH_KEYS
-from reef.train.slime_backend.score_centering import ScoreCenteringSettings
-from reef.train.slime_backend.score_centering import settings_from_args as centering_settings_from_args
-from reef.train.slime_backend.score_centering.term import score_centering_term
+from reef.train.slime_backend.objectives.distill.algorithm import (
+    DIVERGENCES,
+    DistillAlgorithmSettings,
+    settings_from_args,
+)
+from reef.train.slime_backend.objectives.distill.teacher_engine import ENGINE_TEACHER_BATCH_KEYS
+from reef.train.slime_backend.objectives.score_centering import ScoreCenteringSettings
+from reef.train.slime_backend.objectives.score_centering import settings_from_args as centering_settings_from_args
+from reef.train.slime_backend.objectives.score_centering.term import score_centering_term
 from reef.train.slime_backend.vocab_parallel import (
     gather_log_probs_at_ids,
     global_log_sum_exp,
@@ -688,7 +692,7 @@ def distill_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
         return
     from slime.observability.timer import timer
 
-    from reef.train.slime_backend.distill.teacher import compute_teacher_rows, process_teacher_weights
+    from reef.train.slime_backend.objectives.distill.teacher import compute_teacher_rows, process_teacher_weights
 
     settings = settings_from_args(actor.args)
     with timer("distill_teacher"):

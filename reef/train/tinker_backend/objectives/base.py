@@ -1,15 +1,13 @@
-"""The algorithms of the Tinker backend, each of which is its own loss.
+"""The base class of the Tinker backend's algorithms, each of which is its own loss.
 
 Tinker computes the loss on its side: ``forward_backward`` takes the name of a
 Tinker built-in loss function and, per sample, the ``loss_fn_inputs`` that
 function reads. A :class:`TinkerAlgorithm` therefore names the built-in ``loss_fn``
-it trains with and shapes those inputs from Reef's captured rows. The
-algorithms here are ``importance_sampling`` and ``sft`` (Tinker's
-``cross_entropy``); a method may select another built-in and shape its inputs
-the same way, or compute the loss on the Reef host through
-:class:`TinkerCustomLoss`. :class:`ScoreCenteredLoss` is no algorithm: a
-component with score centering trains an ``importance_sampling`` algorithm with it.
+it trains with and shapes those inputs from Reef's captured rows
+(:class:`TokenRow`). An algorithm may also compute the loss on the Reef host
+through :class:`TinkerCustomLoss`.
 
+``reef.train.tinker_backend.objectives.losses`` holds the built-in algorithms, and
 ``reef.train.tinker_backend.objectives`` resolves a job's algorithm by name.
 """
 
@@ -23,11 +21,7 @@ from typing import Any, ClassVar, Literal
 
 from reef.core.job_data import TrajectorySample
 from reef.train.objectives import WeightAlgorithm
-from reef.train.tinker_backend.config import ScoreCentering
 from reef.train.types.rows import policy_row_violation
-
-#: The sampler log probability of an untrained position's head; its probability is zero in float32.
-UNTRAINED_LOGPROB = -1.0e4
 
 
 @dataclass(frozen=True)
@@ -181,113 +175,6 @@ class TinkerAlgorithm(WeightAlgorithm, ABC):
 
 #: The older name of ``TinkerAlgorithm``, for a recipe that still imports it.
 TinkerLoss = TinkerAlgorithm
-
-
-class ImportanceSamplingLoss(TinkerAlgorithm):
-    """The trajectory advantage on every response token the loss mask selects."""
-
-    name = "importance_sampling"
-
-    def check_kl_coef(self, kl_coef: float) -> None:
-        if kl_coef:
-            raise ValueError("importance_sampling does not implement a KL penalty; set kl-coef to 0")
-
-    def inputs(
-        self, rows: Sequence[TokenRow], base_logprobs: Sequence[Sequence[float]], *, kl_coef: float
-    ) -> list[dict[str, list[Any] | MatrixInput]]:
-        return [row.inputs([row.advantage * mask for mask in row.mask]) for row in rows]
-
-
-class ScoreCenteredLoss(TinkerAlgorithm):
-    """``importance_sampling``'s advantages on Spindle's ``cispo`` loss with score centering (arXiv:2609.20807).
-
-    ``cispo`` weights each sampled token's score by ``clamp(p / q, weight_low, weight_high)`` instead of the full
-    ratio, and score centering adds, at each trained token, the term that removes that weight's drift toward the
-    sampler ``q``; Spindle computes it from the sampler's top-k at the token (``sampler_topk_token_ids`` and
-    ``sampler_topk_logprobs``). Under the full ratio the term is zero, so it needs the clipped weight. Each row
-    carries ``settings.top_k`` or more sampler log probabilities at every trained token; the first
-    ``settings.top_k`` train.
-    """
-
-    loss_fn = "cispo"
-
-    def __init__(self, settings: ScoreCentering) -> None:
-        self.settings = settings
-
-    @property
-    def loss_fn_config(self) -> Mapping[str, float]:
-        return {
-            "score_centering": 1.0,
-            "score_centering_min_tail_mass": self.settings.min_tail_mass,
-            "clip_low_threshold": self.settings.weight_low,
-            "clip_high_threshold": self.settings.weight_high,
-        }
-
-    @property
-    def sampler_topk(self) -> int:
-        return self.settings.top_k
-
-    def check_kl_coef(self, kl_coef: float) -> None:
-        if kl_coef:
-            raise ValueError("score-centered cispo does not implement a KL penalty; set kl-coef to 0")
-
-    def inputs(
-        self, rows: Sequence[TokenRow], base_logprobs: Sequence[Sequence[float]], *, kl_coef: float
-    ) -> list[dict[str, list[Any] | MatrixInput]]:
-        width = self.settings.top_k
-        result: list[dict[str, list[Any] | MatrixInput]] = []
-        for row in rows:
-            padding = len(row.tokens) - len(row.mask) - 1
-            ids: list[tuple[float, ...]] = [(0,) * width] * padding
-            logprobs: list[tuple[float, ...]] = [(UNTRAINED_LOGPROB,) * width] * padding
-            for trained, row_ids, row_logprobs in zip(row.mask, row.topk_indices, row.topk_log_probs, strict=True):
-                if not trained:
-                    ids.append((0,) * width)
-                    logprobs.append((UNTRAINED_LOGPROB,) * width)
-                elif len(row_ids) < width:
-                    raise ValueError(
-                        f"score centering reads {width} sampler log probabilities per trained token; a row has "
-                        f"{len(row_ids)}"
-                    )
-                else:
-                    ids.append(tuple(row_ids[:width]))
-                    logprobs.append(tuple(row_logprobs[:width]))
-            result.append(
-                {
-                    **row.inputs([row.advantage * mask for mask in row.mask]),
-                    "weights": [0.0] * padding + [float(mask) for mask in row.mask],
-                    "sampler_topk_token_ids": MatrixInput(tuple(ids), "int64"),
-                    "sampler_topk_logprobs": MatrixInput(tuple(logprobs), "float32"),
-                }
-            )
-        return result
-
-
-class CrossEntropyLoss(TinkerAlgorithm):
-    """Supervised fine-tuning: Tinker's ``cross_entropy`` on every response token the loss mask selects."""
-
-    name = "sft"
-    loss_fn = "cross_entropy"
-    uses_rollout_log_probs = False
-    uses_advantages = False
-    # The target is fixed and the loss reads no old-policy log probs. Thus each pass trains the same loss.
-    supports_multiple_epochs = True
-
-    def check_kl_coef(self, kl_coef: float) -> None:
-        if kl_coef:
-            raise ValueError("sft trains no KL penalty; set kl-coef to 0")
-
-    def inputs(
-        self, rows: Sequence[TokenRow], base_logprobs: Sequence[Sequence[float]], *, kl_coef: float
-    ) -> list[dict[str, list[Any] | MatrixInput]]:
-        # Position i predicts token i+1; prompt positions weigh 0.
-        return [
-            {
-                "target_tokens": list(row.tokens[1:]),
-                "weights": [0.0] * (len(row.tokens) - len(row.mask) - 1) + [float(mask) for mask in row.mask],
-            }
-            for row in rows
-        ]
 
 
 class TinkerCustomLoss(TinkerAlgorithm):

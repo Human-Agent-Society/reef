@@ -13,7 +13,7 @@ from typing import Any
 
 import torch
 
-from reef.train.slime_backend.score_centering import (
+from reef.train.slime_backend.objectives.score_centering import (
     ROLLOUT_KEYS,
     TOPK_INDICES_KEY,
     TOPK_LOG_PROBS_KEY,

@@ -16,7 +16,8 @@ from reef.integration.tinker.sampling import (
 from reef.train.tinker_backend.checkpoint import TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerSDKClient
 from reef.train.tinker_backend.config import TinkerSettings
-from reef.train.tinker_backend.losses import ImportanceSamplingLoss, TinkerCustomLoss, TokenRow
+from reef.train.tinker_backend.objectives.base import TinkerCustomLoss, TokenRow
+from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 
 
 class Future:

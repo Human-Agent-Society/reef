@@ -29,8 +29,8 @@ from reef.train.component import TrainingBackendFacts, TrainingComponent, Traini
 from reef.train.deployment import TrainingDeployment
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.slime_backend.facts import SlimeFacts
-from reef.train.slime_backend.loss_families import loss_family_reference, resolve_loss_family
 from reef.train.slime_backend.objectives import OBJECTIVES_KEY, resolve_objective
+from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
 
 
 def require_ray_roles(config: dict[str, Any], *roles: str, backend: str) -> None:

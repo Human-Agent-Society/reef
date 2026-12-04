@@ -17,8 +17,8 @@ from tests.support.objectives import SLIME_OBJECTIVES
 from recipes.sao.slime.algorithm import CRITIC_ATTENTION_PARAM_PATTERN, SaoSchedule
 from recipes.tttd.recipe import TTTDRecipe
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
-from reef.train.slime_backend.algorithm import WORKER_FUNCTION_ARGUMENTS, SlimeAlgorithm, module_level_names
-from reef.train.slime_backend.loss_families import (
+from reef.train.slime_backend.objectives.base import WORKER_FUNCTION_ARGUMENTS, SlimeAlgorithm, module_level_names
+from reef.train.slime_backend.objectives.loss_families import (
     BUILTIN_LOSS_FAMILIES,
     UnknownLossFamilyError,
     family_of_reference,
@@ -137,10 +137,10 @@ def test_a_built_in_family_resolves_without_a_recipe_declaration() -> None:
     assert resolve_loss_family("sft").loss_type == "sft_loss"
     assert resolve_loss_family("importance_sampling").loss_type == "custom_loss"
     assert resolve_loss_family("slime").loss_type == "policy_loss"
-    assert loss_family_reference("sft") == "reef.train.slime_backend.sft:SftAlgorithm"
+    assert loss_family_reference("sft") == "reef.train.slime_backend.objectives.sft:SftAlgorithm"
     # The recipe's name comes first, then the built-in one.
     assert loss_family_reference("tttd", TTTD) == TTTD_REFERENCE
-    assert loss_family_reference("sft", TTTD) == "reef.train.slime_backend.sft:SftAlgorithm"
+    assert loss_family_reference("sft", TTTD) == "reef.train.slime_backend.objectives.sft:SftAlgorithm"
 
 
 @pytest.mark.unit
@@ -160,7 +160,7 @@ def test_a_class_reference_resolves_without_a_recipe_declaration() -> None:
         with pytest.raises(UnknownLossFamilyError, match="must name a class that inherits SlimeAlgorithm"):
             resolve_loss_family(f"{__name__}:{attribute}")
     with pytest.raises(UnknownLossFamilyError, match="names an abstract class"):
-        resolve_loss_family("reef.train.slime_backend.algorithm:SlimeAlgorithm")
+        resolve_loss_family("reef.train.slime_backend.objectives.base:SlimeAlgorithm")
     with pytest.raises(UnknownLossFamilyError, match=r"must be 'package\.module:ClassName'"):
         resolve_loss_family(":ALGORITHM")
     with pytest.raises(UnknownLossFamilyError, match="non-empty loss_family"):
@@ -422,7 +422,7 @@ def test_sao_config_freezes_critic_attention_only_for_moe() -> None:
 
 # ---------------------------------------------------------------------------
 # Family conformance: the layout and naming conventions documented in
-# reef/train/slime_backend/algorithm.py.
+# reef/train/slime_backend/objectives/base.py.
 # ---------------------------------------------------------------------------
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -819,7 +819,7 @@ def test_dotted_family_reference_survives_a_fresh_worker_process(tmp_path) -> No
     package = tmp_path / "toy_worker_family"
     package.mkdir()
     (package / "__init__.py").write_text(
-        "from reef.train.slime_backend.algorithm import SlimeAlgorithm\n"
+        "from reef.train.slime_backend.objectives.base import SlimeAlgorithm\n"
         "\n"
         "class ToyWorkerAlgorithm(SlimeAlgorithm):\n"
         "    loss_family = 'toy_worker'\n"
@@ -831,7 +831,7 @@ def test_dotted_family_reference_survives_a_fresh_worker_process(tmp_path) -> No
     )
     script = (
         "from argparse import Namespace\n"
-        "from reef.train.slime_backend.loss_families import (\n"
+        "from reef.train.slime_backend.objectives.loss_families import (\n"
         "    UnknownLossFamilyError, resolve_args_loss_family, resolve_objective_paths\n"
         ")\n"
         "try:\n"

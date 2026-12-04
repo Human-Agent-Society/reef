@@ -417,7 +417,7 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
     # Both driver selection and batch preparation use the same method binding.
     from dataclasses import replace
 
-    from reef.train.slime_backend.loss_families import resolve_loss_family
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     first = policy_trajectory("i1", (5, 1), (1,), (-0.1,), 0.5)
     second = first.with_metadata(source_agent_record_id="i2", reward=1.5)

@@ -1,4 +1,7 @@
-"""Tinker's algorithms by the name that a job's ``objective`` parameter gives.
+"""The objectives of the Tinker backend, and Tinker's algorithms by the name that a job's ``objective`` parameter gives.
+
+``base`` is the base class of every algorithm (``TinkerAlgorithm``): each names its Tinker loss and shapes its
+inputs. ``losses`` holds the built-in algorithms.
 
 A job's ``objective`` names the ``TinkerAlgorithm`` that trains the job, which is also the job's loss: a name that
 the recipe provides (``WeightTrainingRecipe.objectives``), the built-in name ``sft``, or a ``package.module:Name``
@@ -11,7 +14,8 @@ from collections.abc import Mapping
 from types import MappingProxyType
 
 from reef.train.objectives import RecipeObjectives, class_reference, resolve_algorithm
-from reef.train.tinker_backend.losses import CrossEntropyLoss, TinkerAlgorithm
+from reef.train.tinker_backend.objectives.base import TinkerAlgorithm
+from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss
 
 #: The ``WeightTrainingRecipe.objectives`` key of a recipe's Tinker algorithms.
 OBJECTIVES_KEY = TinkerAlgorithm.backend
