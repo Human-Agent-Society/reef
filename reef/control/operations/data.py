@@ -31,7 +31,7 @@ from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_arch
 from reef.core.errors import ReefError
 from reef.core.job_data import TrajectorySample
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
-from reef.core.trajectories import has_image_content
+from reef.core.trajectory.atif import has_image_content
 from reef.recipe.deployment import refuses_images
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.item_kinds import TaskFilesReference

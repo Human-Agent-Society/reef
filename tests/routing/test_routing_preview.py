@@ -37,6 +37,7 @@ from reef.routing.preview import (
     RoutingPreviewClient,
     preview_body,
 )
+from reef.routing.selection import READINESS_TEXT
 
 pytestmark = pytest.mark.unit
 ACTIVE = "a" * 64
@@ -784,7 +785,7 @@ def test_readiness_previews_each_scenario_and_accepts_a_rule_selection() -> None
 
     sent = asyncio.run(run())
     assert [body["model"] for body in sent] == ["reef-entrypoint/chat-opd", "reef-entrypoint/base-opd"]
-    assert all(body["messages"] == [{"role": "user", "content": routing_preview.READINESS_TEXT}] for body in sent)
+    assert all(body["messages"] == [{"role": "user", "content": READINESS_TEXT}] for body in sent)
 
 
 def test_the_client_must_be_started_once_and_closes_cleanly() -> None:

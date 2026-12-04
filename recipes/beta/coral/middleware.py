@@ -17,8 +17,9 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from reef_client.provider_protocol import response_events
+
 from recipes.beta.coral.journal import CallJournal, CallRecord
-from reef.inference.provider_protocol import response_events
 
 logger = logging.getLogger(__name__)
 

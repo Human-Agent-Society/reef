@@ -1,9 +1,9 @@
 #!/bin/bash
-# No-GPU smoke run: real CORAL runtime + real Reef service, canned model.
+# No-GPU smoke run: real CORAL runtime + real Reef server, canned model.
 #
 # Exercises run.py unmodified — AgentManager, worktrees, gateway + LiteLLM,
 # grader daemon, attempt watcher, result bundle — against
-# smoke/echo_reef_service.py (the production Reef service with a canned
+# smoke/echo_reef_service.py (the production Reef server with a canned
 # inference backend) and smoke/scripted_runtime.py (a real AgentRuntime
 # whose agent is scripted). Needs an environment with coral AND reef
 # installed:

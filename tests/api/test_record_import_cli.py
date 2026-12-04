@@ -7,7 +7,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from reef_client.record_import import import_records_file
-from tests.api.test_record_import import dispatcher_for, imported
+from tests.support.record_import import dispatcher_for, imported
 
 from reef.api.request_handling import RequestHandling
 from reef.recipe import Recipe

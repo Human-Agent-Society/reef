@@ -2,7 +2,7 @@
 
 The reference (torch/numpy free) is the source of truth for SAO numerics and is
 exercised by ``test_sao_reference.py``. The tensor code in
-``recipes/sao/slime/objective.py`` is a tensor
+``recipes/sao/slime/worker.py`` is a tensor
 transcription of it, reached by Slime through its generic custom-function
 hooks. These tests run both on the same inputs and assert equality, so a
 divergence between the transcription and the spec fails loudly.
@@ -57,8 +57,12 @@ from argparse import Namespace
 
 from tests.support.reference_algorithms import sao
 
-from recipes.sao.slime.objective import compute_sao_loss, get_skip_observation_advantages_and_returns, sao_advantages
-from reef.train.slime_backend.loss_families import resolve_loss_family
+from recipes.sao.recipe import SAORecipe
+from recipes.sao.slime.worker import compute_sao_loss, get_skip_observation_advantages_and_returns, sao_advantages
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+
+#: The objectives and loss families that the SAO recipe provides on Slime.
+SAO = SAORecipe.objectives["slime"]
 
 
 @pytest.mark.unit
@@ -316,7 +320,7 @@ def test_critic_role_uses_lambda_one_while_actor_adapts_on_the_same_batch() -> N
     values, reward, mask = [1.0, -2.0, 3.0, 0.5], 4.0, [1, 0, 1, 1]
     actor_args = _sao_hook_args(sao_length_adaptive_lambda=True, sao_lambda_alpha=1.5, sao_critic_lambda=1.0)
     critic_args = _sao_hook_args(sao_length_adaptive_lambda=True, sao_lambda_alpha=1.5, sao_critic_lambda=1.0)
-    resolve_loss_family("sao").configure_critic_args(critic_args)
+    resolve_loss_family("sao", SAO).configure_critic_args(critic_args)
 
     actor_data = _hook_rollout_data([values], [reward], [mask])
     critic_data = _hook_rollout_data([values], [reward], [mask])

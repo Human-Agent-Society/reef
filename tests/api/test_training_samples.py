@@ -3,14 +3,43 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import replace
 
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.trajectory_uploads import HEADERS, TOKEN, UploadRecipe, dispatcher_for, upload_trajectories
 
 from reef.api.app import create_app
+from reef.samples.service import RECORD_SELECTION_KIND, RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE, RecordSelection
+from reef.storage.coordination.work_queue import WorkItem, WorkQueue
 
 AUTH = {"Authorization": HEADERS["Authorization"]}
+#: The seconds until the test's own selections are due: no samples worker takes them while the test runs.
+IDLE_SECONDS = 3600.0
+
+
+def add_idle_selection(queue: WorkQueue, name: str, component: str, scenario: str = "s") -> WorkItem:
+    """Add the record selection ``name`` of ``component`` that no samples worker takes: it is due in
+    ``IDLE_SECONDS``. Wait first until the selections that control asked for are final, so that ``take_idle``
+    takes this one."""
+    deadline = time.monotonic() + 20
+    while any(not item.final and item.available_at < time.time() + 60 for item in queue.items(SAMPLES_QUEUE)):
+        assert time.monotonic() < deadline, "control's selections did not end"
+        time.sleep(0.01)
+    work = RECORD_SELECTION_KIND_CONTRACT.new_work(
+        SAMPLES_QUEUE,
+        name,
+        scenario,
+        RECORD_SELECTION_KIND,
+        RecordSelection(scenario, component),
+        available_at=time.time() + IDLE_SECONDS,
+    )
+    return queue.append(work)
+
+
+def take_idle(queue: WorkQueue) -> WorkItem | None:
+    """Take the oldest selection of ``add_idle_selection`` as the worker ``w``, as if its time had come."""
+    return queue.take(SAMPLES_QUEUE, "w", [RECORD_SELECTION_KIND], now=time.time() + 2 * IDLE_SECONDS)
 
 
 def ids(listing: dict) -> list[str]:
@@ -102,18 +131,16 @@ def test_a_listing_pages_through_the_store(tmp_path):
 
 
 def test_sample_processing_reads_retained_tasks_and_rejects_cross_scenario_details(tmp_path):
-    from reef.storage.coordination.work_queue import NewWork
-
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
-            # An unknown work kind remains in the queue, without a worker racing these reads.
+            # The tasks remain in the queue, without a worker racing these reads.
             queue = dispatcher.queue
-            first = queue.append(NewWork("samples", "first", "s", "inspection", {"component": "weights"}))
-            queue.append(NewWork("samples", "last", "s", "inspection", {"component": "weights"}))
-            queue.append(NewWork("samples", "foreign", "other", "inspection"))
+            first = add_idle_selection(queue, "first", "weights")
+            add_idle_selection(queue, "last", "weights")
+            add_idle_selection(queue, "foreign", "weights", scenario="other")
             queue.cancel("samples", first.id, "test failure")
             path = "/reef/scenarios/s/sample-processing"
             response = await client.get(path + "?limit=1", headers=AUTH)
@@ -136,33 +163,33 @@ def test_sample_processing_reads_retained_tasks_and_rejects_cross_scenario_detai
 
 
 def test_sample_processing_folds_tasks_that_changed_nothing_and_shows_triggers_and_progress(tmp_path):
-    from reef.samples.service import SAMPLES_QUEUE
-    from reef.storage.coordination.work_queue import NewWork
-
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     queue = dispatcher.queue
 
     def task(name: str, changed: bool | None) -> None:
-        # An unknown work kind, so no samples worker takes these tasks while the test reads them.
-        queue.append(NewWork(SAMPLES_QUEUE, name, "s", "inspection", {"component": "probe"}))
+        add_idle_selection(queue, name, "probe")
         queue.write_metadata(SAMPLES_QUEUE, name, "trigger:background" if changed is False else "trigger:records", 1.0)
         if changed is None:
             return
-        assert queue.take(SAMPLES_QUEUE, "w", ["inspection"]).id == name
+        assert take_idle(queue).id == name
         queue.finish(SAMPLES_QUEUE, name, "w", {"changed": changed, "background": False})
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
-            queue.append(NewWork(SAMPLES_QUEUE, "oldest", "s", "inspection", {"component": "probe"}))
-            assert queue.take(SAMPLES_QUEUE, "w", ["inspection"]).id == "oldest"
-            queue.finish(SAMPLES_QUEUE, "oldest", "w", {})
+            add_idle_selection(queue, "oldest", "probe")
+            assert take_idle(queue).id == "oldest"
+            # A result of a release before the counts.
+            queue.finish(SAMPLES_QUEUE, "oldest", "w", {"changed": True, "background": False})
             for name, changed in [("a", True), ("b", False), ("c", False), ("d", True), ("e", False)]:
                 task(name, changed)
             task("running", None)
-            assert queue.take(SAMPLES_QUEUE, "w", ["inspection"]).id == "running"
+            assert take_idle(queue).id == "running"
             queue.write_metadata(
-                SAMPLES_QUEUE, "running", "progress", {"attempt": 1, "records_read": 7, "samples_created": 2}
+                SAMPLES_QUEUE,
+                "running",
+                "progress",
+                {"attempt": 1, "records_read": 7, "samples_created": 2, "at": 1.0},
             )
             path = "/reef/scenarios/s/sample-processing"
 
@@ -191,8 +218,7 @@ def test_sample_processing_folds_tasks_that_changed_nothing_and_shows_triggers_a
 
 
 def test_sample_processing_reads_the_log_of_each_attempt_of_a_task(tmp_path):
-    from reef.samples.service import SAMPLES_QUEUE
-    from reef.storage.coordination.work_queue import NewWork, WorkLogLine
+    from reef.storage.coordination.work_queue import WorkLogLine
 
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     queue = dispatcher.queue
@@ -200,13 +226,12 @@ def test_sample_processing_reads_the_log_of_each_attempt_of_a_task(tmp_path):
     async def run():
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
-            # An unknown work kind, so no samples worker takes the task while the test reads it.
-            queue.append(NewWork(SAMPLES_QUEUE, "task", "s", "inspection", {"component": "probe"}))
+            add_idle_selection(queue, "task", "probe")
             path = "/reef/scenarios/s/sample-processing/task/logs"
             waiting = await (await client.get(path, headers=AUTH)).json()
             assert (waiting["attempt"], waiting["lines"], waiting["running"]) == (None, [], False)
 
-            queue.take(SAMPLES_QUEUE, "w", ["inspection"])
+            take_idle(queue)
             lines = [WorkLogLine(n, 1.0, "INFO", "reef.test", f"line {n}") for n in range(3)]
             queue.append_log(SAMPLES_QUEUE, "task", 1, lines)
             page = await (await client.get(path + "?limit=2", headers=AUTH)).json()
@@ -228,8 +253,6 @@ def test_sample_processing_reads_the_log_of_each_attempt_of_a_task(tmp_path):
 
 def test_sample_processing_counts_the_records_after_the_last_one_that_each_trainer_read(tmp_path):
     from reef.control.operations.sample_processing import list_processing
-    from reef.samples.service import SAMPLES_QUEUE
-    from reef.storage.coordination.work_queue import NewWork
 
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     queue = dispatcher.queue
@@ -240,10 +263,10 @@ def test_sample_processing_counts_the_records_after_the_last_one_that_each_train
             records = current.store.records
         assert list_processing(dispatcher, "s")["records_waiting"] is None, "no task says what a trainer read"
         for number, component in enumerate(components):
-            # An unknown work kind, so no samples worker takes the task.
-            queue.append(NewWork(SAMPLES_QUEUE, f"read-{number}", "s", "inspection", {"component": component}))
-            assert queue.take(SAMPLES_QUEUE, "w", ["inspection"]).id == f"read-{number}"
-            queue.finish(SAMPLES_QUEUE, f"read-{number}", "w", {"changed": True, "record_sequences": [1, 1]})
+            add_idle_selection(queue, f"read-{number}", component)
+            assert take_idle(queue).id == f"read-{number}"
+            result = {"changed": True, "background": False, "record_sequences": [1, 1]}
+            queue.finish(SAMPLES_QUEUE, f"read-{number}", "w", result)
         expected = records.count("s", after_sequence=1) if components else None
         assert list_processing(dispatcher, "s")["records_waiting"] == expected
     finally:

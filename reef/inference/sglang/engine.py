@@ -219,7 +219,15 @@ class ReefSGLangEngine(InferenceEngine):
         return self._make_request("update_weights_from_disk", payload)
 
     def pause_generation(self, mode: str = "retract") -> object:
-        return self._make_request("pause_generation", {"mode": mode})
+        """Stop scheduling. ``retract`` also releases every in-flight request's KV and then clears the prefix cache.
+
+        An entry that the outgoing weights built must not be matchable by a request that runs under the next ones.
+        A failed flush raises ``TimeoutError``, and the caller then retires the engine.
+        """
+        result = self._make_request("pause_generation", {"mode": mode})
+        if mode == "retract":
+            self.flush_cache()
+        return result
 
     def continue_generation(self) -> object:
         return self._make_request("continue_generation")

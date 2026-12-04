@@ -85,7 +85,9 @@ class RemoteInferenceBackend(InferenceBackend):
     """Receiver operations of a remote component, called over its control routes.
 
     ``load_weight_files`` packs the directory into a tar file on the control
-    plane's node and uploads it; the component unpacks and loads it.
+    plane's node and uploads it; the component unpacks and loads it. With
+    ``inference.remote.shared-filesystem``, full weights travel as their path
+    instead, and the component reads them in place.
     ``recover`` also covers a component that restarted and so lost the
     engines of ``service``: it starts them again and initializes them with
     the last runtime load ID that ``initialize_version`` set. ``pause`` then
@@ -169,6 +171,9 @@ class RemoteInferenceBackend(InferenceBackend):
             query["adapter_name"] = adapter_name
         if runtime_load_id is not None:
             query["runtime_load_id"] = runtime_load_id
+        if self.service.settings.shared_filesystem and files.layout == "full":
+            self.control.call("PUT", "weights", query={**query, "path": str(files.path.resolve())})
+            return
         with tempfile.TemporaryFile() as archive:
             # A Hugging Face snapshot directory, such as the base model's, links each file into its cache: the
             # archive holds the files themselves, since the component refuses a link that leaves its directory.

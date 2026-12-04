@@ -30,6 +30,12 @@ install:
   package: "opencode-ai"
   version: "1.18.18"
   binary_path: "node_modules/.bin/opencode"
+  # The skill, glob and grep tools run rg, and opencode downloads it when the
+  # PATH has none. A task container can have no network: the bundle holds the
+  # static rg of VS Code's package, from its dependency for the container's CPU.
+  packages: ["@vscode/ripgrep@1.18.0"]
+  commands:
+    rg: "lib/node_modules/@vscode/ripgrep/node_modules/@vscode/ripgrep-linux-{cpu}/bin/rg"
 renderer: reef.harness.adapters.opencode.render:OpencodeAdapterRenderer
 # What Reef may evolve: each kind of file, at the path where opencode reads it. A config/<target>.json
 # of the tree merges into that config file (config, below).
@@ -119,6 +125,9 @@ run:
   layer:
     env:
       OPENCODE_CONFIG: "{root}/opencode/opencode.json"
+      # Before a session loads Reef's plugin, opencode installs @opencode-ai/plugin into the person's config
+      # directory with npm, and npm's audit of that install can take a minute.
+      npm_config_audit: "false"
     register:
       - ["plugin", "-g", "{root}/plugin"]
 # The config files the agent reads, with the defaults Reef merges first and the checks the merged
