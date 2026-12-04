@@ -68,11 +68,11 @@ from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.ray_runtime import RayRuntimeLease, acquire_ray_runtime
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.registry import recipe_class_for
-from reef.routing.containers import ContainerCommandError, DockerComposeRuntime
-from reef.routing.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
-from reef.routing.policy import RouterPolicyError
-from reef.routing.reef_lifecycle_client import RoutingControlError
-from reef.routing.registry import RoutingOwnershipError
+from reef.routing.managed.containers import ContainerCommandError, DockerComposeRuntime
+from reef.routing.managed.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
+from reef.routing.managed.policy import RouterPolicyError
+from reef.routing.managed.reef_lifecycle_client import RoutingControlError
+from reef.routing.managed.registry import RoutingOwnershipError
 
 _WATCHDOG_INTERVAL = 5
 

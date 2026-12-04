@@ -62,7 +62,7 @@ function readTerminologyFiles(directory, extensions) {
 // built apps, which include the routes that this scan of literal paths cannot read.
 const routeFiles = [
   ...readRouteFiles(routesDirectory),
-  ...["reef/api/web.py", "reef/api/inference_service.py", "reef/api/routed_replica.py"].map((path) =>
+  ...["reef/api/web.py", "reef/api/inference/service.py", "reef/api/inference/routed.py"].map((path) =>
     resolve(repoRoot, path),
   ),
 ];

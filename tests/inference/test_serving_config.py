@@ -11,7 +11,7 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 from reef.api.app import create_app
-from reef.api.inference_service import build_inference_app
+from reef.api.inference.service import build_inference_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.workers.serving import ServingWorker

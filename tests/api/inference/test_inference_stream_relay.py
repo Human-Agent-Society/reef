@@ -21,7 +21,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
-from reef.api.inference_service import InferenceReplica, ServedModelsCache, add_inference_routes
+from reef.api.inference.service import InferenceReplica, ServedModelsCache, add_inference_routes
 from reef.api.streaming import frame_for_codex
 from reef.api.wire import parse_request_headers
 from reef.artifact.artifact import Artifact

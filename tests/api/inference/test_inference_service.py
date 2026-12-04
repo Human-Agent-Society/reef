@@ -11,7 +11,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.serving import serve_payload
 
-from reef.api.inference_service import (
+from reef.api.inference.service import (
     ARTIFACT_HEADER,
     ATTEMPT_HEADER,
     BINDING_HEADER,
@@ -434,7 +434,7 @@ def test_inference_records_do_not_need_snapshot_history(tmp_path):
     storage = SQLiteScenarioStorage(tmp_path / "records")
     coordination = memory_coordination()
     try:
-        from reef.api.inference_service import InferenceReplica, ServedModelsCache
+        from reef.api.inference.service import InferenceReplica, ServedModelsCache
         from reef.api.wire import RequestHeaders
 
         replica = InferenceReplica(ServedModelsCache(coordination.served_models), storage, Engines())
@@ -803,7 +803,7 @@ def test_bound_request_keeps_its_target_during_activation(tmp_path: Path) -> Non
 
 @pytest.mark.unit
 def test_a_deployment_replica_waits_the_runtimes_timeout_and_its_proxies_send_the_upstream_key(tmp_path):
-    from reef.api.inference_service import deployment_replica
+    from reef.api.inference.service import deployment_replica
     from reef.inference.engine_clients import DeploymentEngineClients
     from reef.inference.null import NullInferenceRuntime
 

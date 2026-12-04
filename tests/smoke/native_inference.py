@@ -71,7 +71,7 @@ from tests.smoke.inference_features import (
 from tests.smoke.inference_lifecycle import NoTraining, SeededWeights
 from tests.smoke.inference_recovery import ObservedEngines, ServingLog, ended_checks, first_check, serving_log
 
-from reef.api.inference_service import (
+from reef.api.inference.service import (
     ARTIFACT_HEADER,
     RECORD_HEADER,
     SESSION_KEY_HEADER,
@@ -2885,14 +2885,14 @@ async def qualify_routing(run: Run) -> None:
     # The routed one-process app, its dispatcher and the router's deployment code load only for this profile.
     from reef.api.app import create_app
     from reef.control.dispatcher import build_default_dispatcher
-    from reef.routing.policy import RouterManagementClient, RouterPolicyError, RouterRuntime
-    from reef.routing.renderer import (
+    from reef.routing.managed.policy import RouterManagementClient, RouterPolicyError, RouterRuntime
+    from reef.routing.managed.renderer import (
         MANAGEMENT_TOKEN_ENV,
         SELECTION_TOKEN_ENV,
         router_configuration,
         write_private_document,
     )
-    from reef.routing.settings import RoutingDeploymentSettings
+    from reef.routing.managed.settings import RoutingDeploymentSettings
 
     inputs = run.inputs
     binary = inputs.router_binary

@@ -28,6 +28,7 @@ Starts Reef and receives its requests.
 - **`api/`**: runs the HTTP server of each service.
   - `assembly/`: builds the process of each service from its settings.
   - `routes/`: the HTTP routes.
+  - `inference/`: the HTTP process of the inference service.
   - `pages/`: the HTML pages of the harness.
 - **`testing/`**: runs a recipe's pipeline in memory for the recipe's tests, with no server or GPU.
 
@@ -68,6 +69,7 @@ The features: training methods, training, evaluation, serving and agents.
   - `vllm/`: runs vLLM engines.
   - `remote/`: controls engines on another machine.
 - **`routing/`**: sends each request to the model that Semantic Router picks.
+  - `managed/`: starts, watches and stops the Semantic Router of a managed deployment.
 - **`harness/`**: builds the harness for an agent, runs the agent and reads the result.
   - `tree/`: the files of a harness, and their checks.
   - `adapters/`: one adapter for each agent. It says where the files go and how to run the agent.

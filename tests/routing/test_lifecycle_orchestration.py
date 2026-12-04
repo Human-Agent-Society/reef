@@ -16,8 +16,8 @@ import yaml
 from reef.api.assembly.services import SERVICE_APPS, build_service_app
 from reef.config.settings import ServiceSettings
 from reef.deploy import orchestrator
-from reef.routing.containers import ContainerRuntime
-from reef.routing.settings import RoutedServiceSettings, RoutingDeploymentSettings
+from reef.routing.managed.containers import ContainerRuntime
+from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
 
 pytestmark = pytest.mark.unit
 

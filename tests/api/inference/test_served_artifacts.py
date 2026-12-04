@@ -21,7 +21,7 @@ from tests.support.runtime_stubs import live_objects
 from tests.support.serving import wait_for_serving
 
 from reef.api.app import create_app
-from reef.api.inference_service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
+from reef.api.inference.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.sources import DirectorySource

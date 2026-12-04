@@ -21,6 +21,7 @@ from pathlib import Path
 
 import yaml
 
+from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import (
     DEFAULT_RULE,
     SEMANTIC_ROUTER_IMAGE,
@@ -30,7 +31,6 @@ from reef.routing.manifest import (
     RoutingTarget,
     scenario_entrypoint,
 )
-from reef.routing.settings import RoutingDeploymentSettings
 
 #: Container variables holding the router's bearer tokens; Compose passes the values from the owner's environment.
 MANAGEMENT_TOKEN_ENV = "REEF_SR_MANAGEMENT_TOKEN"

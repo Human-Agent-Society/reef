@@ -30,15 +30,15 @@ from tests.routing.routing_fakes import (
     running_router,
 )
 
-from reef.api import routed_replica
 from reef.api.assembly.services import build_service_app
+from reef.api.inference import routed as routed_replica
 from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError
 from reef.deploy import orchestrator
 from reef.deploy.routing.cli import main as routing_cli
+from reef.routing.managed.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV
+from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import RoutingSnapshot
-from reef.routing.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV
-from reef.routing.settings import RoutingDeploymentSettings
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.sql.data.store import SQLiteDataStore
 
