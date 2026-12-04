@@ -62,6 +62,8 @@ Use these training and recipe options:
 - Each job runs ``ceil(tasks / rollout-batch-size)`` rollout iterations. The last batch repeats tasks to fill it. ``save_interval`` counts iterations.
 - Engines accept system, user and assistant text only. Slime supplies temperature, top-p, top-k, stop conditions and the trial seed.
   Trial settings override matching agent options. The smallest agent, trial or job response-token limit applies.
+  A reply that ends at a ``rollout-stop`` string keeps that string, unlike an OpenAI reply. The text then matches
+  the tokens that train.
   Set template defaults with ``apply-chat-template-kwargs``. An agent can override individual keys.
 - If an iteration has no trainable group, the job fails with its first rollout error. Score centering records the top ``score-centering-top-k`` log probabilities per sampled token.
 - Install Harbor and the selected environment on the Ray actor's host. Set ``agent_host`` for sandboxed agents.
