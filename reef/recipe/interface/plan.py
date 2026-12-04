@@ -110,24 +110,37 @@ class JobPlanEntry:
 
 @dataclass(frozen=True)
 class JobPlan:
-    """The samples of one job, in training order.
+    """The samples of one job, in training order, and the samples that it takes without training them.
 
     Values: ``entries`` is a tuple of ``JobPlanEntry``, and no two entries name the same sample. It is empty only for
-    a job whose request gives its whole input, such as a dataset job. Purpose: a ``StartJob`` decision holds it;
-    control checks it against the stored samples and writes the job's data from it (``job_data``).
+    a job whose request gives its whole input, such as a dataset job, or one whose samples are all left out.
+    ``left_out`` is a tuple of distinct non-empty IDs of stored samples that the job takes but leaves out of its data,
+    such as samples that the recipe finds too long; no entry names one. The job's commit counts both trained.
+    Purpose: a ``StartJob`` decision holds it; control checks it against the stored samples and writes the job's data
+    from it (``job_data``).
     """
 
     entries: tuple[JobPlanEntry, ...]
+    left_out: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         sample_ids = [entry.sample_id for entry in self.entries]
         if len(set(sample_ids)) != len(sample_ids):
             raise ValueError("a job plan names each sample once")
+        if not all(isinstance(sample_id, str) and sample_id for sample_id in self.left_out):
+            raise ValueError("left_out holds non-empty sample IDs")
+        if len(set(self.left_out)) != len(self.left_out) or set(self.left_out) & set(sample_ids):
+            raise ValueError("left_out names each sample once, and no sample of an entry")
 
     @property
     def sample_ids(self) -> tuple[str, ...]:
         """The IDs of the plan's samples, in training order."""
         return tuple(entry.sample_id for entry in self.entries)
+
+    @property
+    def taken_sample_ids(self) -> tuple[str, ...]:
+        """The IDs of every sample that the job takes: its entries' samples, then the left-out samples."""
+        return self.sample_ids + self.left_out
 
     def job_data(
         self,
@@ -157,9 +170,9 @@ class JobPlan:
 
     def to_json(self) -> dict[str, Any]:
         """This plan as a JSON object, which ``from_json`` reads back."""
-        return {"entries": [entry.to_json() for entry in self.entries]}
+        return {"entries": [entry.to_json() for entry in self.entries], "left_out": list(self.left_out)}
 
     @classmethod
     def from_json(cls, value: Mapping[str, Any]) -> JobPlan:
         """The plan that ``to_json`` wrote. ``KeyError``, ``TypeError`` or ``ValueError`` for a malformed value."""
-        return cls(tuple(JobPlanEntry.from_json(entry) for entry in value["entries"]))
+        return cls(tuple(JobPlanEntry.from_json(entry) for entry in value["entries"]), tuple(value["left_out"]))

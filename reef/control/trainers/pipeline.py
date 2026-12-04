@@ -1,43 +1,33 @@
-"""The training pipeline: records become job data through two stages.
+"""The training pipeline: control carries out a recipe's decisions for one trainer.
 
 ::
 
-    record ─► samples ─► sample ─► sample2job ─► job data ─► trainer
+    record ─► recipe ─► decisions ─► samples in the store ─► job data ─► trainer
 
-``TrainingPipeline`` holds a recipe's two stages and is the only object
-that the trainer gives records to and takes job data from. A recipe writes the
-stages; it does not subclass the pipeline:
+``TrainingPipeline`` is the only object that the trainer gives records to and takes job data from. It runs the
+trainer's recipe, a ``ClassicRecipe`` of the recipe's two stage classes (``reef.recipe.classic``), through the
+decision interface (``reef.recipe.interface``):
 
-* the samples class (:class:`~reef.samples.Samples`)
-  turns each record set into samples, and names the stage (:class:`~reef.samples.SampleStage`)
-  that decides which records train, in which record sets and units;
-* the jobs class (:class:`~reef.train.sample2job.Jobs`) bounds
-  the size of a job and shapes its samples into the job's data.
+* it gives the recipe each record, the time, each job's end and the served artifacts, and answers its reads
+  (``PipelineQueries``);
+* it carries out the recipe's decisions: it saves the samples of each record set as data items that the scenario
+  uses (``MakeSamples``, ``MakeNamedSample``), ends the records that the recipe skips (``SkipRecords``) and marks
+  the samples that it finds stale (``MarkStale``);
+* when the trainer can take a job, it asks the recipe for the job (``JobSlotFree``, ``TrainingRequested``) and
+  writes the job's data from the recipe's plan (``StartJob``).
 
-The pipeline owns what is the same for every recipe: it routes records, saves the samples of each
-ready unit as data items that the scenario uses, selects the samples of the next job
-(in ``auto``, the first ``buffer_size`` untrained samples in store order, and the
-rest of each group that those touch; in ``manual``, the samples that the
-request names), hands out the data of one job at a time until the
-trainer acknowledges or releases it, and runs the training modes and the
-training requests, which the scenario gives it from the training request queue
-(``reef.train.training_requests``). ``ready`` and ``build_job_data`` take a sample count:
-the trainer asks for its stage's ``job_samples``, and a test or a tool may ask
-for another count. Automatic job data holds at least that many samples. It
-takes whole groups, so it can hold more.
+The pipeline owns what is the same for every recipe: the sample store, the untrained samples that the trainer can
+train, the data of the one job that it hands out until the trainer acknowledges or releases it, the training modes,
+and the training requests, which the scenario gives it from the training request queue
+(``reef.train.training_requests``). ``ready`` and ``build_job_data`` take a sample count: the trainer asks for its
+jobs class's ``job_samples``, and a test or a tool may ask for another count. Automatic job data holds at least that
+many samples. It takes whole groups, so it can hold more.
 
-A client can also upload an ATIF trajectory. It is not a record, so the
-samples class never reads it as a record; the samples class renders it into
-its training sample (``Samples.uploaded_sample``), which counts as one
-sample. It waits in the store with the other samples, in store order.
+A client can also upload an ATIF trajectory. It is not a record; the recipe renders it into its training sample
+when a job takes it (``Samples.uploaded_sample``), and it waits in the store with the other samples, in store order.
 
-A samples class can also make samples from no record set, such as the
-generated-task recipe's tasks (``SampleStage.made_samples``). The pipeline
-stores them like the samples of a unit, and they train like any other sample. The stage reads each job's end (``SampleStage.job_ended``).
-
-Control's samples worker decides which stored samples are stale (``mark_stale``, with the
-stage's ``Samples.is_stale``) and marks them in the store. The automatic
-jobs leave a marked sample out; the pipeline runs no staleness check of its own.
+Control's samples worker gives the recipe the records and the served artifacts (``Trainer.produce_samples``); the
+trainer's worker asks for each job's data. The automatic jobs leave a sample that carries a stale mark out.
 """
 
 from __future__ import annotations
@@ -50,13 +40,35 @@ from dataclasses import dataclass, replace
 from itertools import batched
 from typing import Any
 
-from reef.core.job_data import SAMPLE_KINDS, JobOutcome, SampleKind, WrittenSamples
+from reef.core.job_data import JobOutcome, SampleKind, WrittenSamples
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import Report
 from reef.core.training_request import TrainingRequest
+from reef.core.values import JsonValue
 from reef.observability import ExperimentLogger
+from reef.recipe.classic import REQUEST_BATCH_SAMPLES, ClassicRecipe
+from reef.recipe.interface import (
+    ControlQueries,
+    JobEnded,
+    JobPlan,
+    JobSlotFree,
+    MakeNamedSample,
+    MakeSamples,
+    MarkStale,
+    RecipeDecision,
+    RecipeEvent,
+    RecordArrived,
+    RecordsConsumed,
+    SampleOrigin,
+    SampleSummary,
+    ServedChanged,
+    SkipRecords,
+    StartJob,
+    TimePassed,
+    TrainingRequested,
+)
 from reef.recipe.stages import PipelineSettings, staleness_rule
-from reef.samples import NoSamples, ReadyUnit, Samples
+from reef.samples import NoSamples, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts
@@ -66,12 +78,6 @@ from reef.storage.scenario.samples import StoredSample, consumed_sample_id, memo
 from reef.train.sample2job import Jobs, NoJobData
 from reef.train.types import JobData, Sample, TrajectorySample
 
-#: The samples of a training request that the pipeline reads at a time, both to check the request and to write its
-#: job data. It holds the content of one batch, so this bounds the memory of both. It is much smaller than
-#: ``MAX_QUERY_LIMIT``, which bounds a query and not the bytes that a read holds: one trajectory of an agent
-#: session can be megabytes, so a batch of ``MAX_QUERY_LIMIT`` of them is gigabytes.
-REQUEST_BATCH_SAMPLES = 128
-
 
 @dataclass(frozen=True)
 class WrittenRequestJobData:
@@ -79,10 +85,10 @@ class WrittenRequestJobData:
 
     Values: ``request_id`` is that request. ``identity`` is ``SampleStore.identity_digest`` of the samples that it
     names, as they were when the directory was written. ``directory`` is the reference of the directory.
-    ``reserved_sample_ids`` are the samples that its commit consumes, in job order, and ``samples`` describes its
-    rows.
+    ``reserved_sample_ids`` are the samples that its commit consumes, in job order, ``samples`` describes its
+    rows, and ``parameters`` are its job's parameters, which the recipe gave with the plan.
 
-    Purpose: ``TrainingPipeline.write_request_job_data`` makes it and reads it. A later call for the same request
+    Purpose: ``TrainingPipeline.request_job_data`` makes it and reads it. A later call for the same request
     whose samples give the same ``identity`` returns these values again, and reads no sample content. It holds no
     sample, so it does not reserve the job's data and the scenario's other operations run.
     """
@@ -92,6 +98,7 @@ class WrittenRequestJobData:
     directory: JobDataRef
     reserved_sample_ids: tuple[str, ...]
     samples: WrittenSamples
+    parameters: Mapping[str, Any]
 
 
 logger = logging.getLogger(__name__)
@@ -152,13 +159,16 @@ class TrainingPipeline:
     ) -> None:
         self.context = context
         self.scenario = context.scenario
-        #: The samples class that turns the records into samples.
-        self.samples = NoSamples() if samples is None else samples
-        #: The samples class's stage, which the pipeline feeds and reads (``Samples.make_stage``).
-        self.stage = self.samples.make_stage(context)
-        #: The jobs class that shapes the samples of a job into its data.
-        self.sample2job = NoJobData(context) if sample2job is None else sample2job
-        stage_class = type(self.samples)
+        #: The trainer's recipe: the samples class and the jobs class through the decision interface. It holds the
+        #: samples class's stage (``stage``).
+        self.recipe = ClassicRecipe(
+            NoSamples() if samples is None else samples,
+            NoJobData(context) if sample2job is None else sample2job,
+            context,
+        )
+        #: The reads that the pipeline answers for its recipe.
+        self.queries = PipelineQueries(self)
+        stage_class = type(self.recipe.samples)
         #: The name of the stage's staleness rule (``staleness_rule``); without one, the stage's class. A judgment
         #: holds for one served commit under one rule.
         self.staleness_rule = (
@@ -183,10 +193,10 @@ class TrainingPipeline:
         #: pipeline is ready, hands out the same object, and must not
         #: reshuffle what it references.
         self.pending: JobData | None = None
-        #: The job data directory that ``write_request_job_data`` wrote for ``pending``, or None when the pending
+        #: The job data directory that ``request_job_data`` wrote for ``pending``, or None when the pending
         #: data holds its samples. The job loop submits the job with it and writes no directory again.
         self.pending_directory: JobDataRef | None = None
-        #: What ``write_request_job_data`` last wrote, so that a poll of a job that waits for its check reads no
+        #: What ``request_job_data`` last wrote, so that a poll of a job that waits for its check reads no
         #: sample again; None before it wrote any, and after the request it names was consumed or discarded.
         self.written_request: WrittenRequestJobData | None = None
         self.data_number = 0
@@ -213,10 +223,29 @@ class TrainingPipeline:
         self.trained_sample_ids: set[str] = set()
         #: The ended records of the stage that this pipeline stored and no commit named yet.
         self.stored_ended_record_ids: set[str] = set()
-        #: The artifacts that the scenario served, as control's samples worker's last judgment read them: a sample that
-        #: the stage finds stale against them is stored with the stale mark.
+        #: The records that the recipe skipped (``SkipRecords``) and that no commit named yet.
+        self.skipped_record_ids: set[str] = set()
+        #: The artifacts that the scenario served, as the pipeline last gave them to its recipe (``mark_stale``).
         self.served = ServedArtifacts()
+        #: The parameters of the handed out job data's job, which the recipe gave with it (``StartJob``); empty for
+        #: the data of a failed request.
+        self.pending_parameters: Mapping[str, Any] = {}
         self.set_training_mode(context.training_mode)
+
+    @property
+    def samples(self) -> Samples:
+        """The recipe's samples class."""
+        return self.recipe.samples
+
+    @property
+    def sample2job(self) -> Jobs:
+        """The recipe's jobs class."""
+        return self.recipe.jobs
+
+    @property
+    def stage(self) -> SampleStage:
+        """The stage of the recipe's samples class (``Samples.make_stage``)."""
+        return self.recipe.stage
 
     @property
     def required_request_types(self) -> frozenset[RequestType]:
@@ -261,12 +290,12 @@ class TrainingPipeline:
             # A later switch to auto reads the store again: the train counts skip the samples that trained.
             self.held.clear()
             self.store_sequence = 0
-        self.stage.context_changed(self.context)
+        self.recipe.context_changed(self.context)
 
     def admit_reports_of(self, report_type: type[Report] | None) -> None:
         """Name the contract the scenario's ingress admits when it is wider than this recipe's own."""
         self.context = replace(self.context, admitted_report_type=report_type)
-        self.stage.context_changed(self.context)
+        self.recipe.context_changed(self.context)
 
     # ------------------------------------------------------------ requests
 
@@ -358,12 +387,16 @@ class TrainingPipeline:
         return lineage
 
     def write_record_samples(
-        self, group: str | None, record_ids: tuple[str, ...], samples: tuple[tuple[str, Sample], ...]
+        self,
+        group: str | None,
+        record_ids: tuple[str, ...],
+        samples: tuple[tuple[str, Sample], ...],
+        *,
+        stale: bool,
     ) -> bool:
         """Save samples (``TrainerSamples.write_record_samples``) with their tasks (``lineage``), count the new ones,
-        and return whether one is new. Samples that the stage finds stale against ``served`` are stored with the
-        stale mark, so no reader sees them unmarked."""
-        stale = self.samples.goes_stale and self.samples.is_stale(tuple(sample for _, sample in samples), self.served)
+        and return whether one is new. ``stale`` samples, which the recipe found stale when it made them, are stored
+        with the stale mark, so no reader sees them unmarked."""
         self.check_lease()
         added = self.store.write_record_samples(
             group, record_ids, samples, lineage=self.lineage(record_ids), stale=stale
@@ -371,25 +404,57 @@ class TrainingPipeline:
         self.stored_sample_count += added
         return added > 0
 
-    def store_samples(self) -> bool:
-        """Store the samples of each unit that the stage made ready, and the samples that it made from no set.
+    def give(self, event: RecipeEvent) -> tuple[RecipeDecision, ...]:
+        """Give ``event`` to the recipe, carry out its decisions about samples and records (``carry_out``), and return
+        every decision, so that the caller carries out the ``StartJob`` among them."""
+        self.queries.forget()
+        decisions = self.recipe.handle(event, self.queries)
+        self.carry_out(decisions)
+        return decisions
 
-        When the stage makes a unit ready (``take_ready_units``), the pipeline saves its samples as items
-        (``TrainerSamples.write_record_samples``), which then consumes its records, and the stage ends
-        the unit. Return whether one or more stored sample is new.
+    def carry_out(self, decisions: Sequence[RecipeDecision]) -> None:
+        """Carry out the recipe's decisions about samples and records, in order; ``StartJob`` is the caller's.
+
+        - ``MakeSamples``: sample ``i`` of record set ``s`` gets the ID ``<trainer>:<s>:<i>``, or ``<s>:<i>`` for
+          the only trainer of a scenario. The samples of more than one sample share the group ``<trainer>:<first
+          set>`` (or ``<first set>``): a record set's ID is a record ID, which forms one set only, so the group names
+          these samples and no later ones. Storing them consumes the records.
+        - ``MakeNamedSample``: the sample ``<trainer>:<name>`` (or ``<name>``), of no group and no record.
+        - ``SkipRecords``: the records end without samples; the trainer's next commit names them
+          (``TrainerSamples.end_records``), so they never train after a restart.
+        - ``MarkStale``: the samples carry the stale mark (``TrainerSamples.mark_stale``).
+
+        After new samples, the pipeline reads the store again (``read_store``).
         """
-        ready_units = self.stage.take_ready_units()
-        stored = False
-        for ready in ready_units:
-            stored = self.store_unit(ready) or stored
-        made = self.stage.made_samples()
-        for name, sample in made:
-            # Each made sample trains by itself, so the stage judges each one alone.
-            stored = self.write_record_samples(None, (), ((f"{self.sample_id_prefix}{name}", sample),)) or stored
-        if ready_units or made:
+        prefix = self.sample_id_prefix
+        stored = made = False
+        for decision in decisions:
+            if isinstance(decision, MakeSamples):
+                samples = tuple(
+                    (f"{prefix}{sample_set.set_id}:{index}", sample)
+                    for sample_set in decision.sets
+                    for index, sample in enumerate(sample_set.samples)
+                )
+                group = f"{prefix}{decision.sets[0].set_id}" if len(samples) > 1 else None
+                stored = self.write_record_samples(group, decision.record_ids, samples, stale=decision.stale) or stored
+                made = True
+            elif isinstance(decision, MakeNamedSample):
+                named = ((f"{prefix}{decision.name}", decision.sample),)
+                stored = self.write_record_samples(None, (), named, stale=decision.stale) or stored
+                made = True
+            elif isinstance(decision, SkipRecords):
+                self.skipped_record_ids |= set(decision.record_ids)
+                ended = set(decision.record_ids) - self.stored_ended_record_ids
+                if ended:
+                    self.check_lease()
+                    self.store.end_records(ended)
+                    self.stored_ended_record_ids |= ended
+            elif isinstance(decision, MarkStale):
+                self.check_lease()
+                self.store.mark_stale(decision.sample_ids)
+        if made:
             self.read_store()
         self.received_input = self.received_input or stored
-        return stored
 
     @property
     def sample_id_prefix(self) -> str:
@@ -397,103 +462,48 @@ class TrainingPipeline:
         trainer of a scenario (key ``""``)."""
         return f"{self.store.trainer}:" if self.store.trainer else ""
 
-    def store_unit(self, ready: ReadyUnit) -> bool:
-        """Save the samples of the ready unit ``ready`` as items, and end the unit in the stage; return
-        whether one or more of them is new.
-
-        Sample ``i`` of record set ``s`` has the ID ``<trainer>:<s>:<i>``, or ``<s>:<i>`` for the only trainer of a
-        scenario. The samples of a unit of more than one sample share the group ``<trainer>:<first set>`` (or
-        ``<first set>``): a record set's ID is a record ID, which forms one set only, so the group names this unit
-        and no later unit of the same group key.
-        """
-        prefix = self.sample_id_prefix
-        samples = tuple(
-            (f"{prefix}{set_id}:{index}", sample)
-            for set_id, set_samples in ready.samples
-            for index, sample in enumerate(set_samples)
-        )
-        unit = ready.unit
-        group = f"{prefix}{unit.set_ids()[0]}" if len(samples) > 1 else None
-        stored = self.write_record_samples(group, tuple(unit.consumed_ids()), samples)
-        self.stage.consume(unit)
-        return stored
-
     def push(self, item: AgentRecord) -> None:
-        """Read one record through the samples class's stage."""
-        self.stage.push(item)
-        self.store_samples()
+        """Give the recipe one record (``RecordArrived``)."""
+        self.give(RecordArrived(item))
 
     def job_ended(self, outcome: JobOutcome) -> None:
-        """Give the stage the outcome of a job whose end the trainer committed."""
-        self.stage.job_ended(outcome)
+        """Give the recipe the outcome of a job whose end the trainer committed (``JobEnded``)."""
+        self.give(JobEnded(outcome.job_id, outcome))
 
     def mark_stale(self, served: ServedArtifacts) -> bool:
-        """Control's samples worker's staleness check against ``served``; return whether it judged anew.
+        """Give the recipe the artifacts that the scenario served (``ServedChanged``) when it must judge the stored
+        samples against them; return whether it judged anew.
 
-        A judgment holds for one served commit (``served.commit_number``) under one rule (``staleness_rule``). It does
-        nothing when ``served`` names no artifact, or when this pipeline judged once and the samples were judged at
-        that commit, or a later one, under this rule (``TrainerSamples.judged_commit``). A new pipeline judges once
-        in any case (``judged_once``). Else, for a stage that ``goes_stale``, it asks the stage
-        about each group of this trainer's stored samples that no job trained and that carry no stale mark
-        (``Samples.is_stale``) and marks every sample of a stale group (``TrainerSamples.mark_stale``). Then it
-        stores the judgment (``TrainerSamples.write_judged``). The samples that the pipeline stores later are judged
-        against ``served`` when they are stored (``write_record_samples``), so a sample is judged once when it is
-        written, and again only when the served history or the rule changes.
+        A judgment holds for one served commit (``served.commit_number``) under one rule (``staleness_rule``). The
+        recipe judges when ``served`` names an artifact and this pipeline has not judged yet, or the samples were
+        judged at an earlier commit, or under another rule (``TrainerSamples.judged_commit``). A new pipeline judges
+        once in any case (``judged_once``), so a stage whose code changed under the same class and config judges the
+        stored samples again. The recipe marks every untrained sample of each group that it finds stale
+        (``MarkStale``), and the pipeline stores the judgment (``TrainerSamples.write_judged``). The samples that the
+        recipe makes later are judged against ``served`` when it makes them, so a sample is judged once when it is
+        written, and again only when the served history or the rule changes. When ``served`` names no artifact, the
+        recipe learns it and judges nothing.
 
         A mark is permanent: an artifact that serves again, or a rule that accepts more lag, does not make a marked
         sample fresh, and its records stay consumed, so a restart reads the same decision. A rule that accepts less
-        lag marks more samples. Memory: one ID and group for each candidate sample, and the content of at most
-        ``MAX_QUERY_LIMIT`` samples (and the rest of one group) at a time. The caller holds the trainer's lock for one
-        listing of the scenario's samples without content and one read of the candidates' content, once for each
-        new served commit or rule. Manual mode judges the same way.
+        lag marks more samples. Manual mode judges the same way.
         """
         self.served = served
         if not served.artifact_ids:
+            self.give(ServedChanged(served))
             return False
         if self.judged_once and self.store.judged_commit(self.staleness_rule) >= served.commit_number:
             return False
-        if self.samples.goes_stale:
-            trainer = self.store.trainer
-            groups: dict[str, list[str]] = {}
-            after_sequence = 0
-            while listed := self.store.store.listing(after_sequence=after_sequence, limit=MAX_QUERY_LIMIT):
-                after_sequence = listed[-1].sequence
-                for entry in listed:
-                    if entry.component == trainer and not entry.stale and not entry.train_counts.get(trainer):
-                        members = groups.setdefault(entry.group or entry.sample_id, [])
-                        if entry.sample_id not in members:
-                            members.append(entry.sample_id)
-            batch: list[list[str]] = []
-            for members in groups.values():
-                batch.append(members)
-                if sum(map(len, batch)) >= MAX_QUERY_LIMIT:
-                    self.mark_stale_groups(batch, served)
-                    batch = []
-            self.mark_stale_groups(batch, served)
+        self.give(ServedChanged(served))
         self.check_lease()
         self.store.write_judged(served.commit_number, self.staleness_rule)
         self.judged_once = True
         return True
 
-    def mark_stale_groups(self, groups: Sequence[Sequence[str]], served: ServedArtifacts) -> None:
-        """Read the samples of ``groups``, each a list of sample IDs of one group, and mark every sample of each group
-        that the stage finds stale against ``served``."""
-        sample_ids = [sample_id for members in groups for sample_id in members]
-        samples = {stored.sample_id: stored.sample for stored in self.store.read(sample_ids)}
-        stale = [
-            sample_id
-            for members in groups
-            if self.samples.is_stale(tuple(samples[member] for member in members if member in samples), served)
-            for sample_id in members
-        ]
-        if stale:
-            self.check_lease()
-            self.store.mark_stale(stale)
-
     def judged(self, served: ServedArtifacts) -> bool:
-        """Whether control's samples worker judged this trainer's samples at ``served.commit_number`` or later under this
-        pipeline's rule: always for a scenario that serves no artifact. An automatic job waits for it, so that it
-        takes no sample that control's samples worker would mark stale. A commit number never recurs, so a rollback to an
+        """Whether the recipe judged this trainer's samples at ``served.commit_number`` or later under this pipeline's
+        rule: always for a scenario that serves no artifact. An automatic job waits for it, so that it takes no
+        sample that the recipe would mark stale. A commit number never recurs, so a rollback to an
         artifact judged before is a new judgment, and so is a new rule."""
         return not served.artifact_ids or self.store.judged_commit(self.staleness_rule) >= served.commit_number
 
@@ -575,26 +585,11 @@ class TrainingPipeline:
         return self.training_mode == "auto" and bool(self.store.page(after_sequence=self.store_sequence, limit=1))
 
     def auto_entries(self) -> tuple[tuple[StoredSample, Sample], ...]:
-        """The samples that the next automatic job takes, in store order, each with the sample that it trains.
-
-        The candidates are the held samples that no job data reserved, of a kind that the recipe gives job parameters
-        (``PipelineContext.job_parameters``; every kind for a trainer without a job loop), and of the kind of the
-        first of them. The held samples carry no stale mark of control's samples worker (``read_store``, ``ready``). The
-        job takes the first ``buffer_size`` candidates, or all of them without a ``buffer_size``, and the other
-        candidates of every group that those touch, so a group trains whole.
-        """
-        # A kind that the recipe gives no parameters trains only with a request that gives them.
-        kinds = set(self.context.job_parameters) or set(SAMPLE_KINDS)
-        unreserved = [
-            (stored, sample)
-            for sample_id, (stored, sample) in self.held.items()
-            if sample_id not in self.reserved_sample_ids and stored.kind in kinds
-        ]
-        candidates = [(stored, sample) for stored, sample in unreserved if stored.kind == unreserved[0][0].kind]
-        prefix = candidates if self.buffer_size is None else candidates[: self.buffer_size]
-        groups = {stored.group for stored, _ in prefix if stored.group is not None}
-        prefix_ids = {stored.sample_id for stored, _ in prefix}
-        return tuple(entry for entry in candidates if entry[0].sample_id in prefix_ids or entry[0].group in groups)
+        """The samples that the next automatic job takes, as the recipe chooses them (``ClassicRecipe.automatic_entries``),
+        in store order, each with the sample that it trains: an upload rendered by the samples class, else the stored
+        sample. It reads no sample from the store and asks the recipe for no job."""
+        self.queries.forget()
+        return tuple(self.held[summary.sample_id] for summary in self.recipe.automatic_entries(self.queries))
 
     def request_entries(self, request: TrainingRequest) -> tuple[tuple[StoredSample, Sample], ...]:
         """The samples that ``request`` names and the store holds, in store order, each with the sample that it
@@ -687,34 +682,27 @@ class TrainingPipeline:
         self.read_store()
 
     def produce(self) -> bool:
-        """Advance the work of the samples class: take in background work and store the samples that it made;
-        return whether the trainer received new input since the last call: a sample stored here or by ``push`` when
-        a record completed a set, or a training request that ``push`` read.
+        """Give the recipe the time (``TimePassed``): the stage takes in background work and forms the sets that are
+        due, and the pipeline stores what it made. Return whether the trainer received new input since the last call:
+        a sample stored here or by ``push``, or a training request that the pipeline read.
 
         Control's samples worker calls it (``Trainer.produce_samples``); ``advance`` only reads the sample store.
         """
-        # Background work, such as judgments or finished rounds, forms sets or makes samples without a new record.
-        self.stage.advance(time.monotonic())
-        self.store_samples()
+        self.give(TimePassed(time.time()))
         stored, self.received_input = self.received_input, False
         return stored
 
     def settle_ended_records(self, committed_record_ids: frozenset[str] | set[str]) -> None:
-        """Let the stage release the ended records that a commit named, and store the ended records that no commit
-        named yet, for the trainer's next commit (``TrainerSamples.end_records``).
+        """Give the recipe the records that it skipped and that a commit named (``RecordsConsumed``), and forget the
+        ones that the pipeline stored for that commit (``SkipRecords``).
 
         ``committed_record_ids`` holds the record IDs that the trainer's commits named, in whichever process they ran.
         """
-        ended = self.stage.releasable_record_ids()
-        committed = ended & committed_record_ids
-        if committed:
-            self.stage.release_records(committed)
-        uncommitted = ended - committed - self.stored_ended_record_ids
-        if uncommitted:
-            self.check_lease()
-            self.store.end_records(uncommitted)
-            self.stored_ended_record_ids |= uncommitted
-        self.stored_ended_record_ids -= committed
+        consumed = self.skipped_record_ids & committed_record_ids
+        if consumed:
+            self.skipped_record_ids -= consumed
+            self.give(RecordsConsumed(tuple(sorted(consumed))))
+        self.stored_ended_record_ids -= committed_record_ids
 
     def ready(self, sample_count: int | None) -> bool:
         """Advance the pipeline and check readiness (``holds_job_data``).
@@ -751,78 +739,122 @@ class TrainingPipeline:
     def build_job_data(self, sample_count: int | None) -> JobData:
         """Return the handed out job data, or build the next job's data when ``ready`` for ``sample_count``.
 
-        The data of a failed request (``request_failure``) holds no sample: the trainer consumes the request with a
-        skip row and trains nothing, so the pipeline does not read the samples that the request names.
+        A queued request trains first: the recipe plans its job (``TrainingRequested``, ``request_job_data``). Else the
+        recipe plans the next automatic job (``JobSlotFree``) of at least ``sample_count`` samples. The pipeline writes
+        the job's data from the plan and keeps the job's parameters (``pending_parameters``). The data of a failed
+        request (``request_failure``) holds no sample: the trainer consumes the request with a skip row and trains
+        nothing, so the pipeline asks the recipe nothing and reads no sample that the request names.
         """
-        if self.pending is None:
-            if not self.ready(sample_count):
-                raise RuntimeError(f"scenario {self.scenario!r} has no job data ready")
-            self.data_number += 1
-            # A queued request trains first, with the samples that it names; else ``auto`` takes the waiting samples.
-            request = self.next_request()
-            if request is not None and request.id in self.failed_requests:
-                self.reserved_sample_ids = ()
-                self.pending = JobData(f"{self.scenario}:request:{request.id}", (), request=request)
-                return self.pending
-            if request is not None and self.sample2job.builds_job_data_in_batches:
-                self.pending = self.write_request_job_data(request)
-                return self.pending
-            entries = self.auto_entries() if request is None else self.request_entries(request)
-            self.reserved_sample_ids = tuple(stored.sample_id for stored, _ in entries)
-            samples = tuple(grouped(stored, sample) for stored, sample in entries)
-            if request is None:
-                self.pending = self.sample2job.make_job_data(samples, f"{self.scenario}:data:{self.data_number}")
-            else:
-                data = self.sample2job.make_job_data(samples, f"{self.scenario}:request:{request.id}")
-                self.pending = replace(data, request=request)
+        if self.pending is not None:
+            return self.pending
+        if not self.ready(sample_count):
+            raise RuntimeError(f"scenario {self.scenario!r} has no job data ready")
+        self.data_number += 1
+        request = self.next_request()
+        if request is not None and request.id in self.failed_requests:
+            self.reserved_sample_ids = ()
+            self.pending_parameters = {}
+            self.pending = JobData(f"{self.scenario}:request:{request.id}", (), request=request)
+            return self.pending
+        if request is not None:
+            self.pending = self.request_job_data(request)
+            return self.pending
+        data_id = f"{self.scenario}:data:{self.data_number}"
+        start = self.start_job(JobSlotFree(data_id, sample_count))
+        if start is None:
+            raise RuntimeError(f"the recipe of scenario {self.scenario!r} planned no job, although its samples wait")
+        held = {sample_id: self.held[sample_id][0] for sample_id in start.plan.taken_sample_ids}
+        samples = {sample_id: stored.sample for sample_id, stored in held.items()}
+        groups = {sample_id: stored.group for sample_id, stored in held.items()}
+        self.reserved_sample_ids = start.plan.taken_sample_ids
+        self.pending_parameters = start.parameters
+        self.pending = start.plan.job_data(samples, groups, data_id)
         return self.pending
 
-    def write_request_job_data(self, request: TrainingRequest) -> JobData:
-        """Write the job data directory of ``request`` in batches, and return data that names its written samples.
+    def start_job(self, event: JobSlotFree | TrainingRequested) -> StartJob | None:
+        """Give the recipe ``event`` and return the job that it plans, or None. ``ValueError``: the recipe planned more
+        than one job, or a job of a sample that its trainer cannot take now (``check_plan``)."""
+        starts = [decision for decision in self.give(event) if isinstance(decision, StartJob)]
+        if len(starts) > 1:
+            raise ValueError(f"the recipe of scenario {self.scenario!r} planned {len(starts)} jobs for one free slot")
+        if not starts:
+            return None
+        self.check_plan(starts[0], event)
+        return starts[0]
 
-        The pipeline reads the samples that ``request`` names ``REQUEST_BATCH_SAMPLES`` at a time. It gives each
-        batch to the stage, and the store writes that batch's rows before the pipeline reads the next one. So the
-        call holds one batch, and its memory does not grow with the number of samples that the request names. Only
-        a stage that ``builds_job_data_in_batches`` takes this path, because it reads each sample on its own.
+    def check_plan(self, start: StartJob, event: JobSlotFree | TrainingRequested) -> None:
+        """Raise ``ValueError`` unless ``start`` is a job that the trainer can take for ``event``: an automatic job
+        takes only held samples that no job data reserved, and a request's job only samples that the request names,
+        once each, and names that request."""
+        taken = start.plan.taken_sample_ids
+        if isinstance(event, TrainingRequested):
+            if start.request_id != event.request.id:
+                raise ValueError(
+                    f"the recipe planned the job of request {start.request_id!r} for {event.request.id!r}"
+                )
+            unknown = set(taken) - set(event.request.samples)
+        else:
+            if start.request_id is not None:
+                raise ValueError("the recipe planned a request's job for a free slot")
+            unknown = {sample_id for sample_id in taken if sample_id not in self.held}
+            unknown |= set(taken) & set(self.reserved_sample_ids)
+        if unknown:
+            raise ValueError(
+                f"the recipe planned a job of samples that the trainer cannot take now: {sorted(unknown)}"
+            )
 
-        The call keeps what it wrote (``written_request``) and writes the directory again only when the request
-        names other samples, or one of them changed. A job that waits for the check of its training component
-        releases its data, and the worker polls every two seconds, so the pipeline would otherwise read every
-        named sample again every two seconds, which is gigabytes for a request of many trajectories.
+    def request_job_data(self, request: TrainingRequest) -> JobData:
+        """Write the data of ``request``'s job, which the recipe plans (``TrainingRequested``), and return it.
 
-        It raises what ``request_entries`` raises, and names the samples of the batch that failed. The checks of
-        one kind and of ``max_job_samples`` count every sample read so far, as they count every sample of the job.
-        The store writes no directory when a batch raises.
+        A jobs class that ``builds_job_data_in_batches`` reads each sample on its own, so the pipeline writes the job
+        data directory from the plan ``REQUEST_BATCH_SAMPLES`` samples at a time: the store writes the rows of one
+        batch before the pipeline reads the next, so the call holds one batch, and its memory does not grow with the
+        number of samples that the request names. It returns data that names the written samples. It keeps what it
+        wrote (``written_request``), and plans and writes again only when the request names other samples, or one of
+        them changed: a job that waits for the check of its training component releases its data, and the worker
+        polls every two seconds, so the pipeline would otherwise read every named sample again every two seconds,
+        which is gigabytes for a request of many trajectories. Another jobs class gets data that holds its samples.
+
+        The commit consumes every sample that the plan takes, including one that the recipe leaves out of the data.
         """
         data_id = f"{self.scenario}:request:{request.id}"
+        batches = self.sample2job.builds_job_data_in_batches
         # The digest reads no content, so an unchanged request costs one query for each batch and no sample.
-        identity = self.store.identity_digest(request.samples)
+        identity = self.store.identity_digest(request.samples) if batches else ""
         written = self.written_request
-        if written is not None and written.request_id == request.id and written.identity == identity:
+        if batches and written is not None and written.request_id == request.id and written.identity == identity:
             self.reserved_sample_ids = written.reserved_sample_ids
+            self.pending_parameters = written.parameters
             self.pending_directory = written.directory
             return JobData(data_id, (), request=request, written_samples=written.samples)
-        reserved: list[str] = []
-        kinds: set[SampleKind] = set()
+        start = self.start_job(TrainingRequested(request))
+        if start is None:
+            raise ValueError(f"the recipe planned no job for training request {request.id!r}")
+        plan = start.plan
+        self.reserved_sample_ids = plan.taken_sample_ids
+        self.pending_parameters = start.parameters
+        if not batches:
+            stored = {sample.sample_id: sample for sample in self.store.read(plan.sample_ids)}
+            samples = {sample_id: sample.sample for sample_id, sample in stored.items()}
+            groups = {sample_id: sample.group for sample_id, sample in stored.items()}
+            return plan.job_data(samples, groups, data_id, request)
 
         def rows() -> Iterator[Sample]:
-            for sample_ids in batched(dict.fromkeys(request.samples), REQUEST_BATCH_SAMPLES):
-                entries = self.sample_entries(self.store.read(sample_ids))
-                kinds.update(stored.kind for stored, _ in entries)
-                self.check_entries((), kinds, len(reserved) + len(entries))
-                batch = tuple(grouped(stored, sample) for stored, sample in entries)
-                # The commit consumes every selected sample, including one that the stage leaves out of the data.
-                reserved.extend(stored.sample_id for stored, _ in entries)
-                yield from self.sample2job.make_job_data(batch, data_id).samples
+            for entries in batched(plan.entries, REQUEST_BATCH_SAMPLES):
+                stored = {
+                    sample.sample_id: sample for sample in self.store.read([entry.sample_id for entry in entries])
+                }
+                samples = {sample_id: sample.sample for sample_id, sample in stored.items()}
+                groups = {sample_id: sample.group for sample_id, sample in stored.items()}
+                yield from JobPlan(entries).job_data(samples, groups, data_id).samples
 
         directory = self.store.data.write_job_directory_rows(data_id, rows())
-        self.reserved_sample_ids = tuple(reserved)
         self.pending_directory = directory
-        samples = WrittenSamples(directory.kind, directory.sample_count)
+        written_samples = WrittenSamples(directory.kind, directory.sample_count)
         self.written_request = WrittenRequestJobData(
-            request.id, identity, directory, self.reserved_sample_ids, samples
+            request.id, identity, directory, self.reserved_sample_ids, written_samples, start.parameters
         )
-        return JobData(data_id, (), request=request, written_samples=samples)
+        return JobData(data_id, (), request=request, written_samples=written_samples)
 
     def acknowledge(self, data_id: str) -> frozenset[str]:
         """The commit that submits the job data's job consumed it: return the consumed IDs, ``sample:<id>`` for each
@@ -839,6 +871,7 @@ class TrainingPipeline:
             self.consume_request(self.pending.request.id)
             consumed = consumed | {self.pending.request.id}
         self.pending = None
+        self.pending_parameters = {}
         self.pending_directory = None
         return consumed
 
@@ -847,6 +880,7 @@ class TrainingPipeline:
         if self.pending is None or self.pending.data_id != data_id:
             raise ValueError(f"unknown data_id {data_id!r}")
         self.pending = None
+        self.pending_parameters = {}
         self.pending_directory = None
         self.reserved_sample_ids = ()
 
@@ -894,12 +928,116 @@ class TrainingPipeline:
         return {**state, **self.stage.status()}
 
     def close(self) -> None:
-        """Close the stages; safe to call more than once.
+        """Close the recipe: its jobs class and its stage; safe to call more than once.
 
-        After ``close`` returns, no background worker of a stage may touch
-        shared state or deliver further results.
+        After ``close`` returns, no background worker of a stage may touch shared state or deliver further results.
         """
-        try:
-            self.sample2job.close()
-        finally:
-            self.stage.close()
+        self.recipe.close()
+
+
+class PipelineQueries(ControlQueries):
+    """The reads that a training pipeline answers for its recipe (``ControlQueries``).
+
+    Values: ``pipeline`` is the pipeline. A sample's origin is ``recipe`` for a sample of the pipeline's trainer,
+    ``upload`` for a trajectory of no component and ``imported`` for a task of no component; another trainer's
+    samples are not the recipe's to read as untrained.
+
+    Purpose: ``TrainingPipeline`` makes one and gives it with each event (``TrainingPipeline.give``). In ``auto`` mode
+    the untrained samples are the ones that the pipeline holds (``TrainingPipeline.held``) and that no job data
+    reserved, so a read costs no query. In ``manual`` mode the pipeline holds none, and the read lists the store
+    without content. Either list stays until the pipeline gives the next event or reads the next automatic job
+    (``forget``).
+    """
+
+    def __init__(self, pipeline: TrainingPipeline) -> None:
+        self.pipeline = pipeline
+        #: The untrained samples, listed once for each event; None before the first read.
+        self.listed_untrained: list[SampleSummary] | None = None
+        #: The position of each sample of ``listed_untrained``, by ID; None before the first page.
+        self.positions: dict[str, int] | None = None
+
+    def forget(self) -> None:
+        """Drop what the reads of the last event listed, so that the next read lists the samples again."""
+        self.listed_untrained = None
+        self.positions = None
+
+    @staticmethod
+    def summary(
+        sample_id: str, kind: SampleKind, group: str | None, component: str | None, split: str
+    ) -> SampleSummary:
+        """The summary of one stored sample of this scenario."""
+        origin: SampleOrigin
+        if component is not None:
+            origin = "recipe"
+        elif kind == "trajectory":
+            origin = "upload"
+        else:
+            origin = "imported"
+        return SampleSummary(sample_id, kind, group, origin, "train" if split == "train" else "eval")
+
+    def records(self, record_ids: tuple[str, ...]) -> tuple[AgentRecord, ...]:
+        reader = self.pipeline.context.records
+        found = {} if reader is None else reader.read_many(record_ids)
+        return tuple(found[record_id] for record_id in record_ids)
+
+    def samples(self, sample_ids: tuple[str, ...]) -> tuple[Sample, ...]:
+        held = self.pipeline.held
+        missing = [sample_id for sample_id in sample_ids if sample_id not in held]
+        read = {stored.sample_id: stored.sample for stored in self.pipeline.store.read(missing)} if missing else {}
+        return tuple(held[sample_id][0].sample if sample_id in held else read[sample_id] for sample_id in sample_ids)
+
+    def untrained(self) -> list[SampleSummary]:
+        """Every untrained sample that the recipe reads, in store order, read once until ``forget``."""
+        if self.listed_untrained is not None:
+            return self.listed_untrained
+        pipeline = self.pipeline
+        reserved = set(pipeline.reserved_sample_ids)
+        untrained: list[SampleSummary] = []
+        if pipeline.training_mode == "auto":
+            pipeline.read_store()
+            untrained = [
+                self.summary(stored.sample_id, stored.kind, stored.group, stored.component, stored.split)
+                for sample_id, (stored, _) in pipeline.held.items()
+                if sample_id not in reserved
+            ]
+        else:
+            trainer = pipeline.store.trainer
+            after_sequence = 0
+            while listed := pipeline.store.store.listing(after_sequence=after_sequence, limit=MAX_QUERY_LIMIT):
+                after_sequence = listed[-1].sequence
+                untrained.extend(
+                    self.summary(entry.sample_id, entry.kind, entry.group, entry.component, entry.split)
+                    for entry in listed
+                    if entry.component in (trainer, None)
+                    and not entry.stale
+                    and not entry.train_counts.get(trainer)
+                    and entry.sample_id not in reserved
+                    and entry.sample_id not in pipeline.trained_sample_ids
+                )
+            # A scenario can use one item more than once (RFC #1420): the recipe reads each sample once.
+            untrained = list({summary.sample_id: summary for summary in untrained}.values())
+        self.listed_untrained = untrained
+        return untrained
+
+    def untrained_samples(self, limit: int, after: str | None = None) -> tuple[SampleSummary, ...]:
+        untrained = self.untrained()
+        if self.positions is None:
+            self.positions = {summary.sample_id: index for index, summary in enumerate(untrained)}
+        start = 0 if after is None else self.positions[after] + 1
+        return tuple(untrained[start : start + limit])
+
+    def sample_summaries(self, sample_ids: tuple[str, ...]) -> tuple[SampleSummary, ...]:
+        return tuple(
+            self.summary(entry.sample_id, entry.kind, entry.group, entry.component, entry.split)
+            for entry in self.pipeline.store.listed(sample_ids)
+        )
+
+    def running_job_ids(self) -> tuple[str, ...]:
+        pending = self.pipeline.pending
+        return () if pending is None else (pending.data_id,)
+
+    def served(self) -> ServedArtifacts:
+        return self.pipeline.served
+
+    def state(self, key: str) -> JsonValue:
+        return None

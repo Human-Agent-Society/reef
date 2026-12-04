@@ -27,7 +27,7 @@ weights or the harness*. This package holds everything a method binds to:
   ``reader_field`` for a field that a ``ConfigReader`` reads from the config.
 - ``config`` — recipe-config YAML loading; ``errors`` — the error family.
 - ``classic`` — ``ClassicRecipe``: a recipe of the classes ``Samples``, ``Jobs`` and ``ActivationRule`` through the
-  decision interface, with the samples and jobs that control's training pipeline makes of the same records.
+  decision interface. Control's training pipeline runs every recipe through it.
 - ``interface`` — the decision interface of RFC #1861: the events that control gives a recipe, the decisions
   that a recipe gives control, and the job plan. A recipe that implements ``RecipeAlgorithm`` acts only through it.
 

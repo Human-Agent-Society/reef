@@ -142,6 +142,53 @@ class TrainingRequested(RecipeEvent):
 
 
 @dataclass(frozen=True)
+class RecordsConsumed(RecipeEvent):
+    """A commit of the scenario named ``record_ids``, records that the recipe skipped (``SkipRecords``): control gives
+    none of them again, also after a restart.
+
+    Values: ``record_ids`` is a non-empty tuple of distinct non-empty record IDs. Purpose: control gives it after the
+    commit is durable, so that the recipe can forget the records.
+    """
+
+    kind: ClassVar[str] = "records_consumed"
+    record_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not self.record_ids or not all(isinstance(record_id, str) and record_id for record_id in self.record_ids):
+            raise ValueError("record_ids is a non-empty tuple of non-empty record IDs")
+        if len(set(self.record_ids)) != len(self.record_ids):
+            raise ValueError("record_ids are distinct")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"record_ids": list(self.record_ids)}
+
+
+@dataclass(frozen=True)
+class JobSlotFree(RecipeEvent):
+    """The scenario's trainer can submit one job now, and no training request waits for it.
+
+    Values: ``data_id`` is the non-empty ID that control gives the job's data. ``sample_count`` is a positive int,
+    the fewest samples of an automatic job, or None when control starts no automatic job now. Purpose: control gives
+    it when it reserves the next job; the recipe answers ``StartJob`` of the samples that it trains next, or nothing.
+    """
+
+    kind: ClassVar[str] = "job_slot_free"
+    data_id: str
+    sample_count: int | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.data_id, str) or not self.data_id:
+            raise ValueError("data_id is a non-empty string")
+        if self.sample_count is not None and (
+            not isinstance(self.sample_count, int) or isinstance(self.sample_count, bool) or self.sample_count < 1
+        ):
+            raise ValueError("sample_count is a positive int or None")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"data_id": self.data_id, "sample_count": self.sample_count}
+
+
+@dataclass(frozen=True)
 class CallFinished(RecipeEvent):
     """A call that the recipe asked control to make finished (``CallModel``, ``GenerateTasks``).
 
@@ -190,6 +237,10 @@ def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
         return ArtifactEvaluated(value["artifact_id"], PolicyEvaluation.from_json(value["evaluation"]))
     if kind == TrainingRequested.kind:
         return TrainingRequested(TrainingRequest.from_json(value["request"], request_id=value["request_id"]))
+    if kind == RecordsConsumed.kind:
+        return RecordsConsumed(tuple(value["record_ids"]))
+    if kind == JobSlotFree.kind:
+        return JobSlotFree(value["data_id"], value["sample_count"])
     if kind == CallFinished.kind:
         return CallFinished(value["call_id"], value["result"], value["error"])
     raise ValueError(f"unknown recipe event kind {kind!r}")

@@ -138,11 +138,14 @@ def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, m
         job_parameters=base.pipeline.context.job_parameters,
     )
     control = MemoryControl(ClassicRecipe.of(base.recipe, context), scenario=base.scenario)
+    job_samples = base.pipeline.sample2job.job_samples
     for record in records:
         control.give(RecordArrived(record))
         # The reference advances the stage before it looks for a job (``OfflinePipeline.next_job``); control's step
-        # gives the time as well.
-        control.give(TimePassed(time.monotonic()))
+        # gives the time as well, then offers a job slot until the recipe starts no more jobs.
+        control.give(TimePassed(time.time()))
+        while control.offer_job(job_samples):
+            pass
 
     assert reference_jobs, "the script makes at least one job"
     assert [(data.data_id, data.samples, parameters) for data, parameters in control.jobs] == [
@@ -255,7 +258,7 @@ def test_an_upload_trains_as_the_samples_class_renders_it():
     upload = recorded_trajectory("call-1", {"messages": [{"role": "user", "content": "Hi"}]}, 1.0)
     control = interface_of(pipeline)
     control.entries["upload-1"] = StoredEntry(upload, None, origin="upload")
-    control.give(TimePassed(time.monotonic()))
+    assert control.offer_job(1)
 
     rendered = pipeline.pipeline.samples.uploaded_sample(upload)
     assert len(control.jobs) == 1

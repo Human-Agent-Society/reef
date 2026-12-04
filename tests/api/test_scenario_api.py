@@ -484,7 +484,7 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
     sweep_started = threading.Event()
     original = TrainingPipeline.write_record_samples
 
-    def marked_then_written(pipeline, group, record_ids, samples):
+    def marked_then_written(pipeline, group, record_ids, samples, *, stale):
         if not sweeping:
             request_cleanup(dispatcher.queue, "math")
             dispatcher.registry.archive_registration("math")
@@ -499,7 +499,7 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
                 )
             )
             assert [item.state for item in dispatcher.queue.items(DELETES_QUEUE)] in (["assigned"], ["running"])
-        return original(pipeline, group, record_ids, samples)
+        return original(pipeline, group, record_ids, samples, stale=stale)
 
     monkeypatch.setattr(TrainingPipeline, "write_record_samples", marked_then_written)
     try:

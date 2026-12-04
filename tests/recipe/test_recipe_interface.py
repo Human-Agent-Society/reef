@@ -23,6 +23,7 @@ from reef.recipe.interface import (
     JobEnded,
     JobPlan,
     JobPlanEntry,
+    JobSlotFree,
     KeepInactive,
     LogMetrics,
     MakeNamedSample,
@@ -30,6 +31,7 @@ from reef.recipe.interface import (
     MarkStale,
     PutState,
     RecordArrived,
+    RecordsConsumed,
     SamplePatch,
     SampleSet,
     SampleSummary,
@@ -61,7 +63,8 @@ PLAN = JobPlan(
     (
         JobPlanEntry("sample-1", group="g", patch=SamplePatch({"reward": 0.5}, ("call-1",))),
         JobPlanEntry("sample-2", patch=SamplePatch(trajectory={"schema_version": "ATIF-v1.4", "steps": []})),
-    )
+    ),
+    left_out=("sample-3",),
 )
 EVENTS = [
     RecordArrived(RECORD),
@@ -72,6 +75,9 @@ EVENTS = [
     ArtifactMade("artifact-2", MadeArtifact("harness", frozenset({"skill"}))),
     ArtifactEvaluated("artifact-2", EVALUATION),
     TrainingRequested(TrainingRequest("make it shorter", "session-1", "artifact-1", id="request-1")),
+    RecordsConsumed(("report-3", "call-4")),
+    JobSlotFree("scenario:data:3", 8),
+    JobSlotFree("scenario:data:4", None),
     CallFinished("call-9", result={"choices": []}),
     CallFinished("call-9", error="the model refused the request"),
 ]
@@ -115,6 +121,8 @@ def test_an_unknown_kind_is_refused():
 def test_a_job_plan_names_each_sample_once_and_a_patch_replaces_a_trajectory_alone():
     with pytest.raises(ValueError, match="names each sample once"):
         JobPlan((JobPlanEntry("sample-1"), JobPlanEntry("sample-1")))
+    with pytest.raises(ValueError, match="no sample of an entry"):
+        JobPlan((JobPlanEntry("sample-1"),), left_out=("sample-1",))
     with pytest.raises(ValueError, match="sets nothing else in it"):
         SamplePatch({"reward": 1.0}, trajectory={"steps": []})
 

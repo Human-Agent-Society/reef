@@ -11,6 +11,7 @@ from reef.core.values import JsonValue
 from reef.recipe.interface import (
     Activate,
     ControlQueries,
+    JobSlotFree,
     KeepInactive,
     MakeNamedSample,
     MakeSamples,
@@ -40,7 +41,8 @@ class StoredEntry:
 @dataclass
 class MemoryControl(ControlQueries):
     """Control of one scenario in memory. Each ``StartJob`` makes its job's data at once (``JobPlan.job_data``),
-    counts its samples trained and ends: no job stays running."""
+    counts its samples trained, the left-out ones too, and ends: no job stays running. ``offer_job`` gives the recipe
+    a free job slot (``JobSlotFree``)."""
 
     recipe: RecipeAlgorithm
     scenario: str = "test"
@@ -85,12 +87,19 @@ class MemoryControl(ControlQueries):
                 samples = {sample_id: self.entries[sample_id].sample for sample_id in decision.plan.sample_ids}
                 groups = {sample_id: self.entries[sample_id].group for sample_id in decision.plan.sample_ids}
                 self.jobs.append((decision.plan.job_data(samples, groups, data_id), dict(decision.parameters)))
-                for sample_id in decision.plan.sample_ids:
+                for sample_id in decision.plan.taken_sample_ids:
                     self.entries[sample_id].trained = True
             elif isinstance(decision, (Activate, KeepInactive)):
                 self.activations[decision.artifact_id] = isinstance(decision, Activate)
             elif isinstance(decision, PutState):
                 self.states[decision.key] = decision.value
+
+    def offer_job(self, sample_count: int | None) -> bool:
+        """Give the recipe a free job slot for an automatic job of at least ``sample_count`` samples, under the ID that
+        the job's data gets; return whether the recipe started a job."""
+        jobs = len(self.jobs)
+        self.give(JobSlotFree(f"{self.scenario}:data:{self.data_number + 1}", sample_count))
+        return len(self.jobs) > jobs
 
     def summary(self, sample_id: str) -> SampleSummary:
         entry = self.entries[sample_id]
@@ -104,7 +113,8 @@ class MemoryControl(ControlQueries):
         return tuple(self.entries[sample_id].sample for sample_id in sample_ids)
 
     def sample_summaries(self, sample_ids: tuple[str, ...]) -> tuple[SampleSummary, ...]:
-        return tuple(self.summary(sample_id) for sample_id in sample_ids)
+        named = set(sample_ids)
+        return tuple(self.summary(sample_id) for sample_id in self.entries if sample_id in named)
 
     def untrained_samples(self, limit: int, after: str | None = None) -> tuple[SampleSummary, ...]:
         untrained = [sample_id for sample_id, entry in self.entries.items() if not entry.trained and not entry.stale]

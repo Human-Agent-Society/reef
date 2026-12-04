@@ -761,7 +761,7 @@ class Trainer:
                         .submit(
                             JobLoopState.from_dict(observed_state),
                             data,
-                            self._pipeline.sample2job.job_parameters(data),
+                            self._pipeline.pending_parameters,
                             start=start,
                             train_from=None if start is None or data.request is None else data.request.train_from,
                             train_from_artifact_id=train_from_artifact_id,
