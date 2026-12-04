@@ -11,7 +11,7 @@ module before adding another. Keep new test modules out of the `tests/` root.
 | `core/`, `control/` | Shared value contracts, scenario lifecycle, dispatcher coordination, and commit recovery |
 | `execution/`, `inference/`, `train/` | Worker executors, inference contracts and integrations, and the training pipeline |
 | `sandbox/` | Shared execution, environment contracts, isolation, file transfer, and cleanup |
-| `slime_backend/`, `tinker_backend/` | Contracts specific to a training backend |
+| `slime_backend/`, `tinker_backend/`, `spindle_backend/` | Contracts specific to a training backend |
 | `samples/` | The samples class of the training pipeline, the samples worker, and the generator |
 | `evaluation/`, `harness/`, `observability/` | Candidate evaluation, harness execution, and tracking |
 | `recipe/` | Shared recipe contracts and built-in recipes from `reef/recipe/` |

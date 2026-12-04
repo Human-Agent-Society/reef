@@ -13,7 +13,7 @@ import logging
 import re
 import sys
 import types
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -80,6 +80,8 @@ from reef.train.types import JobData, trajectories
 REWARD_OBJECTIVE = "tests.slime_backend.test_slime_component:RewardObjective"
 #: The algorithm of the critic-only family below, by dotted reference.
 CRITIC_WARMUP_OBJECTIVE = "tests.slime_backend.test_slime_component:CriticWarmupObjective"
+#: The chunked family's algorithm, by dotted reference.
+CHUNKED_OBJECTIVE = "tests.slime_backend.test_slime_component:ChunkedObjective"
 WARMUP = LearningRateSchedule("warmup", 1e-4, warmup_steps=4)
 
 
@@ -127,6 +129,42 @@ class CriticWarmupObjective(CriticWarmupFamily):
     """``CriticWarmupFamily`` under its family's name, with a state that counts the jobs and no metrics."""
 
     name = "test-critic-warmup"
+
+    def prepare_job(self, batch: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+        return TrainingSignal("train", {"steps": next_steps(state)}, {})
+
+
+class ChunkedFamily(SlimeAlgorithm):
+    """A supervised test family that changes prompt lengths before batch admission.
+
+    ``build_rollout_data`` takes policy samples for one save chunk. It raises
+    ``ValueError`` unless ``external_step_sizes == [3]`` and
+    ``rollout_ids == [0, 1, 2]``. It returns the policy rollout data and
+    prepends token 0 to each row whose reward is greater than 1.
+    """
+
+    loss_family = "test-chunked-sft"
+    loss_type = "sft_loss"
+    advantages = "forbidden"
+
+    def validate_specific_args(self, args, source):
+        """Accept the base algorithm's validated arguments."""
+
+    def build_rollout_data(self, payload: Mapping[str, Any], samples: Sequence) -> dict:
+        if payload["external_step_sizes"] != [3] or payload["rollout_ids"] != [0, 1, 2]:
+            raise ValueError("expected one rebased training chunk")
+        data = super().build_rollout_data(payload, samples)
+        data["tokens"] = [
+            [0, *tokens] if reward > 1 else tokens
+            for tokens, reward in zip(data["tokens"], data["rewards"], strict=True)
+        ]
+        return data
+
+
+class ChunkedObjective(ChunkedFamily):
+    """``ChunkedFamily`` under its family's name, with a state that counts the jobs and no metrics."""
+
+    name = "test-chunked-sft"
 
     def prepare_job(self, batch: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         return TrainingSignal("train", {"steps": next_steps(state)}, {})
@@ -229,8 +267,121 @@ def test_a_save_interval_trains_each_run_of_steps_as_its_own_rollout_and_checkpo
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("layout", "message"),
+    [
+        ({"dp_size": 1, "vpp_size": 0}, "positive vpp_size"),
+        ({"dp_size": 1, "vpp_size": 2}, "positive microbatch_group_size_per_vp_stage"),
+        (
+            {"dp_size": 1, "vpp_size": 2, "microbatch_group_size_per_vp_stage": 0},
+            "positive microbatch_group_size_per_vp_stage",
+        ),
+    ],
+)
+def test_the_batch_processor_rejects_an_invalid_pipeline_layout(layout, message):
+    with pytest.raises(ValueError, match=message):
+        TrainingBatchProcessor(SlimeArguments(), layout)
+
+
+@pytest.mark.unit
+def test_the_fixed_batch_minimum_includes_virtual_pipeline_alignment() -> None:
+    processor = TrainingBatchProcessor(
+        SlimeArguments(use_dynamic_batch_size=False, micro_batch_size=2, reef_rollout_tensor_dtypes={}),
+        {"dp_size": 2, "vpp_size": 2, "microbatch_group_size_per_vp_stage": 2},
+    )
+
+    with pytest.raises(ValueError, match="needs at least 7 rows"):
+        processor.check_external_steps({"rollout_ids": list(range(6)), "external_step_sizes": [6]}, 0)
+    processor.check_external_steps({"rollout_ids": list(range(7)), "external_step_sizes": [7]}, 0)
+    with pytest.raises(ValueError, match="9 rows in 5 microbatches"):
+        processor.check_external_steps({"rollout_ids": list(range(9)), "external_step_sizes": [9]}, 0)
+
+
+@pytest.mark.unit
+def test_dynamic_admission_detects_alignment_after_native_packing() -> None:
+    pytest.importorskip("slime.utils.dp_schedule")
+    processor = TrainingBatchProcessor(
+        SlimeArguments(
+            max_tokens_per_gpu=4,
+            balance_by_flops=False,
+            balance_data=False,
+            reef_rollout_tensor_dtypes={},
+        ),
+        {"dp_size": 2},
+    )
+    data = {"rollout_ids": list(range(7)), "external_step_sizes": [4, 3], "tokens": [[0] * 4 for _ in range(7)]}
+    with pytest.raises(ValueError, match="optimizer step 2 has 3 rows"):
+        processor.check_external_steps(data, 0)
+    # Three rows still fit when the packer can put two in one microbatch.
+    data["tokens"][-2:] = [[0] * 2] * 2
+    processor.check_external_steps(data, 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("last_reward", [1.0, 2.0])
+def test_admission_checks_the_custom_family_projection_of_each_save_chunk(tmp_path, stacks, last_reward) -> None:
+    pytest.importorskip("slime.utils.dp_schedule")
+    stack = stacks(tmp_path, loss_family=ChunkedFamily.loss_family, global_batch_size=3)
+    stack.processor.args.max_tokens_per_gpu = 6
+    stack.processor.args.balance_by_flops = False
+    stack.processor.args.balance_data = False
+    stack.processor.train_parallel_config.update(dp_size=2, cp_size=1, microbatch_group_size_per_vp_stage=1)
+    data = batch_for(0, rewards=(1.0, 1.0, 1.0, last_reward, last_reward, last_reward))
+    stack.component.submit(
+        TrainingJob(
+            "job-0",
+            "slime",
+            stack.component.base_start,
+            job_data_ref(data),
+            {**parameters(CHUNKED_OBJECTIVE), "save_interval": 1},
+            scenario="s",
+        )
+    )
+    status = finished(stack.component, "job-0")
+    if last_reward == 1.0:
+        assert status.state == "finished", status.error
+        assert [checkpoint.step for checkpoint in status.checkpoints] == [1, 2]
+    else:
+        assert status.state == "failed"
+        assert "optimizer step 2 has 3 rows" in status.error
+        assert not stack.group.train_calls
+        assert not status.checkpoints
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("dp_size", "remainder", "step_sizes"), [(8, "partial", []), (1, "partial", [16, 1]), (8, "drop", [16])]
+)
+def test_a_partial_step_must_fit_the_worker_layout(tmp_path, stacks, dp_size, remainder, step_sizes) -> None:
+    stack = stacks(tmp_path, global_batch_size=16)
+    stack.processor.train_parallel_config["dp_size"] = dp_size
+    data = batch_for(0, rewards=(1.0,) * 17)
+    stack.component.submit(
+        TrainingJob(
+            "job-0",
+            "slime",
+            stack.component.base_start,
+            job_data_ref(data),
+            {**parameters("sft"), "save_interval": 1, "scheduling": {"remainder": remainder}},
+            scenario="s",
+        )
+    )
+    status = finished(stack.component, "job-0")
+    if step_sizes:
+        assert status.state == "finished", status.error
+        assert [call["external_step_sizes"] for call in stack.processor.calls] == [[size] for size in step_sizes]
+        assert len(status.checkpoints) == len(step_sizes)
+    else:
+        assert status.state == "failed"
+        assert "optimizer step 2 has 1 rows" in status.error
+        assert "8 data-parallel ranks needs at least 8 rows" in status.error
+        assert not stack.group.train_calls
+        assert not status.checkpoints
+
+
+@pytest.mark.unit
 def test_each_rollout_of_a_job_records_the_schedule_progress_up_to_it(tmp_path, stacks) -> None:
-    stack = stacks(tmp_path)
+    stack = stacks(tmp_path, rank_metrics=[{"_reef_optimizer_updates": 1}])
     stack.component.submit(
         TrainingJob(
             "job-0",
@@ -614,7 +765,10 @@ def test_a_symlinked_checkpoint_fails_the_job(tmp_path, stacks, monkeypatch) -> 
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("progress", ["before_save", "after_save", "recorded"])
+@pytest.mark.parametrize(
+    "progress",
+    ["before_save", "after_save", "after_start", "recorded", "foreign_owner", "wrong_rollout", "unsafe_start"],
+)
 def test_a_restarted_component_resumes_its_unfinished_job_without_training_a_saved_rollout(
     tmp_path, stacks, progress
 ) -> None:
@@ -626,20 +780,28 @@ def test_a_restarted_component_resumes_its_unfinished_job_without_training_a_sav
             "scenario": "s",
             "start": str(tmp_path / "reef-starts" / "base"),
             "data": submitted_data(data),
-            "parameters": parameters("sft"),
+            "parameters": parameters("sft", WARMUP),
         },
     )
     # The job started training rollout 0 before the restart.
     write_json(jobs / ROLLOUT_FILE, {"rollout_id": 0, "step": 2})
     start_rollout_id = 0
-    if progress in ("after_save", "recorded"):
+    if progress != "before_save":
         # Megatron saved the rollout, which the restarted workers loaded again.
         (tmp_path / "hf" / "0").mkdir(parents=True)
         (tmp_path / "megatron" / "iter_0000000").mkdir(parents=True)
         start_rollout_id = 1
     saved_start = tmp_path / "reef-starts" / "rollout_0"
+    storage = checkpoint_storage(tmp_path)
+    if progress not in ("before_save", "after_save"):
+        storage.complete("another-job" if progress == "foreign_owner" else "job-0", 0, reward=1.0)
+        target = tmp_path / "unrelated" if progress == "unsafe_start" else saved_start
+        rollout_id = 1 if progress == "wrong_rollout" else 0
+        SlimeStart(rollout_id, "sft", {"steps": 1}, LearningRateScheduleState(WARMUP, 1)).write(target)
+        if progress == "unsafe_start":
+            saved_start.parent.mkdir()
+            saved_start.symlink_to(target, target_is_directory=True)
     if progress == "recorded":
-        SlimeStart(0, "sft", {"steps": 1}, None).write(saved_start)
         write_json(
             jobs / "checkpoints.json",
             {
@@ -655,16 +817,25 @@ def test_a_restarted_component_resumes_its_unfinished_job_without_training_a_sav
             },
         )
 
-    stack = stacks(tmp_path, start_rollout_id=start_rollout_id)
+    stack = stacks(
+        tmp_path, storage=storage, start_rollout_id=start_rollout_id, rank_metrics=[{"_reef_optimizer_updates": 1}]
+    )
     status = finished(stack.component, "job-0")
 
+    errors = {"foreign_owner": "wrong owner", "wrong_rollout": "wrong rollout", "unsafe_start": "unsafe"}
+    if progress in errors:
+        assert status.state == "failed" and errors[progress] in status.error
+        assert status.checkpoints == ()
+        assert stack.group.train_calls == []
+        return
     assert status.state == "finished"
     (checkpoint,) = status.checkpoints
     if progress == "before_save":
         # Nothing was saved: the job trains its rollout again.
         assert stack.group.train_calls == [(0, ["packed"])]
+        assert stack.worker_switch(0)["learning_rate_schedule_state"]["completed_steps"] == 0
         assert checkpoint.path == str(tmp_path / "reef-starts" / "rollout_0")
-    elif progress == "after_save":
+    elif progress in ("after_save", "after_start"):
         assert stack.group.train_calls == []
         assert (status.metrics["rollout_id"], status.metrics["resumed"]) == (0, 1)
         assert checkpoint.path == str(tmp_path / "reef-starts" / "rollout_0")
@@ -675,6 +846,10 @@ def test_a_restarted_component_resumes_its_unfinished_job_without_training_a_sav
     else:
         assert stack.group.train_calls == []
         assert checkpoint.path == str(saved_start)
+
+    # An interrupted save has only its legacy estimate. A normal checkpoint records the actual update count.
+    expected_steps = 2 if progress == "after_save" else 1
+    assert SlimeStart.read(Path(checkpoint.path)).schedule_state == LearningRateScheduleState(WARMUP, expected_steps)
 
 
 @pytest.mark.unit
@@ -738,29 +913,60 @@ def test_a_family_the_workers_cannot_train_is_refused(tmp_path, stacks) -> None:
 
 
 @pytest.mark.unit
-def test_a_schedule_advances_by_optimizer_steps_and_continues_after_a_restart(tmp_path, stacks) -> None:
-    stack = stacks(tmp_path)
+@pytest.mark.parametrize("first_updates", [0, 1, 2])
+def test_a_schedule_advances_by_optimizer_steps_and_continues_after_a_restart(tmp_path, stacks, first_updates) -> None:
+    stack = stacks(tmp_path, rank_metrics=[{"_reef_optimizer_updates": first_updates}])
     first = stack.run("sft", step=0, schedule=WARMUP)
     worker_switch = stack.worker_switch(0)
     assert worker_switch is not None
     assert worker_switch["learning_rate_schedule_state"] == LearningRateScheduleState(WARMUP, 0).to_dict()
-    # Two samples, one optimizer step each: the job's last step ran at the rate of step 1.
-    assert first.checkpoints[0].metrics["learning_rate"] == pytest.approx(2.5e-5)
-    assert first.checkpoints[0].metrics["learning_rate_schedule"] == {"name": "warmup", "completed_steps": 2}
+    (checkpoint,) = first.checkpoints
+    assert SlimeStart.read(Path(checkpoint.path)).schedule_state == LearningRateScheduleState(WARMUP, first_updates)
+    if first_updates:
+        assert checkpoint.metrics["learning_rate"] == pytest.approx(2.5e-5 * (first_updates - 1))
+        assert checkpoint.metrics["learning_rate_schedule"] == {"name": "warmup", "completed_steps": first_updates}
+    else:
+        assert "learning_rate" not in checkpoint.metrics
+    stack.group.rank_metrics = [{"_reef_optimizer_updates": 2}]
     second = stack.run("sft", step=1, schedule=WARMUP)
-    assert stack.worker_switch(1)["learning_rate_schedule_state"]["completed_steps"] == 2
-    # The progress is saved with the rollout's start.
-    assert SlimeStart.read(Path(second.checkpoints[0].path)).schedule_state == LearningRateScheduleState(WARMUP, 4)
+    # With zero updates the workers retain the same schedule state.
+    switch = stack.worker_switch(1)
+    if first_updates:
+        assert switch["learning_rate_schedule_state"]["completed_steps"] == first_updates
+    else:
+        assert switch is None
+    assert SlimeStart.read(Path(second.checkpoints[0].path)).schedule_state == LearningRateScheduleState(
+        WARMUP, first_updates + 2
+    )
     stack.component.close()
 
-    # Workers that loaded the second checkpoint continue the warmup where it stopped.
-    restarted = stacks(tmp_path, start_rollout_id=2)
+    restarted = stacks(tmp_path, start_rollout_id=2, rank_metrics=[{"_reef_optimizer_updates": 2}])
     assert restarted.start == second.checkpoints[0].path
     restarted.run("sft", step=2, schedule=WARMUP)
-    assert restarted.worker_switch(0)["learning_rate_schedule_state"]["completed_steps"] == 4
+    assert restarted.worker_switch(0)["learning_rate_schedule_state"]["completed_steps"] == first_updates + 2
     # A job that selects no schedule keeps the active one.
     restarted.run("sft", step=3)
-    assert restarted.worker_switch(1)["learning_rate_schedule_state"]["completed_steps"] == 6
+    assert restarted.worker_switch(1)["learning_rate_schedule_state"]["completed_steps"] == first_updates + 4
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("rank_counts", "accepted"), [((1, 1), True), ((2, 1), False), ((1, None), False), ((1,), False)]
+)
+def test_recipe_progress_requires_one_matching_update_count_per_actor_rank(tmp_path, stacks, rank_counts, accepted):
+    stack = stacks(tmp_path)
+    stack.group.world_size = 2
+    stack.group.rank_metrics = [{} if count is None else {"_reef_optimizer_updates": count} for count in rank_counts]
+    status = stack.run("sft", step=0, schedule=WARMUP)
+    if accepted:
+        assert status.state == "finished"
+        (checkpoint,) = status.checkpoints
+        assert SlimeStart.read(Path(checkpoint.path)).schedule_state == LearningRateScheduleState(WARMUP, 1)
+        assert "_reef_optimizer_updates" not in checkpoint.metrics
+    else:
+        assert status.state == "failed" and "Actor ranks did not agree" in status.error
+        assert status.checkpoints == ()
+        assert stack.group.saved == []
 
 
 @pytest.mark.unit
@@ -868,6 +1074,20 @@ def test_a_recorded_trajectory_renders_with_the_models_chat_template(tmp_path, s
     (data,) = stack.processor.calls
     # user q | assistant ab in CharTemplate; the actor computes the log-probabilities, so the row ships none.
     assert data["tokens"][1] == [2, 213, 9, 197, 198] and data["loss_masks"][1] == [1, 1]
+
+
+@pytest.mark.unit
+def test_sft_fails_when_every_trajectory_exceeds_its_render_limit(tmp_path, stacks) -> None:
+    stack = stacks(tmp_path)
+    stack.component.template = CharTemplate()
+    steps = [{"step_id": 1, "source": "user", "message": "q"}, {"step_id": 2, "source": "agent", "message": "ab"}]
+    sample = TrajectorySample(
+        {"schema_version": "ATIF-v1.7", "agent": {"name": "a"}, "steps": steps, "extra": {"reef": {"max_tokens": 1}}}
+    )
+    status = stack.run("sft", step=0, batch=JobData("too-long", (sample,)))
+    assert status.state == "failed"
+    assert "none of the 1 trajectories could render" in status.error
+    assert not status.checkpoints and not stack.group.train_calls
 
 
 @pytest.mark.unit

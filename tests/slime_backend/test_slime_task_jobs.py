@@ -127,6 +127,19 @@ def task_job(stack: Stack, root: Path, *, count: int = 3, save_interval: int | N
 
 
 @pytest.mark.unit
+def test_a_task_job_leaves_the_actors_update_count_out_of_its_metrics(tmp_path, task_stack) -> None:
+    from reef.train.slime_backend.reef_adapters.worker_hooks import OPTIMIZER_UPDATES_METRIC
+
+    stack, _, _ = task_stack
+    stack.group.rank_metrics = [{"rollout/raw_reward": 0.25, OPTIMIZER_UPDATES_METRIC: 1}]
+    stack.component.submit(task_job(stack, tmp_path, count=2))
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    assert OPTIMIZER_UPDATES_METRIC not in status.metrics
+    assert all(OPTIMIZER_UPDATES_METRIC not in checkpoint.metrics for checkpoint in status.checkpoints)
+
+
+@pytest.mark.unit
 def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tmp_path, task_stack) -> None:
     stack, events, group = task_stack
     job = task_job(stack, tmp_path, count=3)
@@ -197,6 +210,28 @@ def test_a_rollout_with_no_group_to_train_fails_the_job_before_the_workers_train
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("failure", [RuntimeError, SystemExit])
+def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_path, task_stack, monkeypatch, failure):
+    stack, events, group = task_stack
+
+    def generate(rollout_id):
+        assert rollout_id == stack.component.next_rollout_id
+        raise failure("generation stopped")
+
+    def release():
+        events.append("release")
+        raise RuntimeError("release failed")
+
+    monkeypatch.setattr(group, "generate", generate)
+    monkeypatch.setattr(group, "release", release)
+    job = task_job(stack, tmp_path)
+    with pytest.raises(failure, match="generation stopped"):
+        stack.component.run_slime_loop(job, tmp_path, 0, 1, None)
+    assert events == ["sync", "release"]
+    assert not stack.group.train_calls
+
+
+@pytest.mark.unit
 def test_a_resumed_task_job_skips_the_rollouts_it_saved(tmp_path, task_stack, monkeypatch) -> None:
     stack, _, group = task_stack
     job = task_job(stack, tmp_path, count=4, save_interval=1)
@@ -260,6 +295,19 @@ def test_slimes_options_that_cannot_work_refuse_a_task_job_at_submit(tmp_path, t
     stack, events, _ = task_stack
     stack.args.group_rm = True
     with pytest.raises(ValueError, match="--group-rm"):
+        stack.component.submit(task_job(stack, tmp_path))
+    assert events == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("batch_size", [6, 12, 17])
+def test_task_job_refuses_a_batch_size_that_would_drop_trials(tmp_path, task_stack, batch_size) -> None:
+    stack, events, _ = task_stack
+    stack.args.rollout_batch_size = 4
+    stack.args.n_samples_per_prompt = 4
+    stack.args.global_batch_size = batch_size
+
+    with pytest.raises(ValueError, match="--global-batch-size"):
         stack.component.submit(task_job(stack, tmp_path))
     assert events == []
 

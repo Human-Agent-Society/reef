@@ -496,7 +496,7 @@ class ScenarioCommitter:
         loaded at once (``InferenceRuntime.served_artifact_capacity`` is not 1).
 
         The call does not count the artifacts that serve already.
-        ``Dispatcher.set_served`` serves the new artifacts of a mapping before
+        ``ScenarioServing.set_served`` serves the new artifacts of a mapping before
         it stops the old ones, so it compares the count of the whole mapping
         with the capacity first. The runtime finds a free engine itself when
         the inference worker loads the artifact, and that load fails while

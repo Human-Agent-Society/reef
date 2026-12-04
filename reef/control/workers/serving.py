@@ -333,12 +333,13 @@ class ServingWorker(QueueWorker):
         runtime = self.live.runtime
         if runtime is None:
             raise ValueError("the process has no inference runtime")
-        if self.owner is None or self.owner.lease_lost.is_set():
+        owner = self.owner
+        if owner is None or owner.lease_lost.is_set():
             raise WorkLeaseLostError("the serving worker lost runtime ownership")
         with self.open_lock:
             if not self.opened:
                 self.open_runtime(runtime)
-        if lease_lost.is_set() or self.owner.lease_lost.is_set():
+        if lease_lost.is_set() or owner.lease_lost.is_set():
             raise WorkLeaseLostError("the serving worker lost its lease")
         if item.kind != SERVE_ARTIFACT_KIND:
             self.candidate_starts.clear()
@@ -369,13 +370,14 @@ class ServingWorker(QueueWorker):
             if start is not None and item.created_at < start[0]:
                 return start[1].to_json()
             began = time.time()
-            # An item that its rollout cancelled loses its lease: the runtime stops at its next check, and does not
-            # start the artifact for a rollout that is gone.
+            # Both leases belong to this start. The runtime polls them before each expensive startup step.
             try:
-                with serving_work(lease_lost, redeploy=False):
+                with serving_work(lease_lost, owner.lease_lost, redeploy=False):
                     result = self.serve_artifact(item.scenario, candidate, runtime)
             except StartupStoppedError as error:
                 raise WorkLeaseLostError("the serve item ended while inference started its artifact") from error
+            if lease_lost.is_set() or owner.lease_lost.is_set():
+                raise WorkLeaseLostError("the serving worker lost its lease")
             self.candidate_starts[key] = (began, result)
             return result.to_json()
         selected = self.routes.current_request(item.scenario)
@@ -393,7 +395,7 @@ class ServingWorker(QueueWorker):
         )
         watcher.start()
         try:
-            with serving_work(stop, redeploy=request.redeploy is not None):
+            with serving_work(stop, lease_lost, owner.lease_lost, redeploy=request.redeploy is not None):
                 routes = self.start_request(item, request, runtime, lambda: self.check_stop(stop, lease_lost))
                 return routes.to_json()
         except StartupStoppedError as error:

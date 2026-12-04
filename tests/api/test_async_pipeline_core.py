@@ -15,6 +15,7 @@ from tests.support.serving import wait_for_serving
 from reef.api.app import create_app
 from reef.artifact import Artifact, ArtifactPublicationError, InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.operational_metrics import OperationalMetrics
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, ReefError, RequestType
 from reef.core.trajectory.atif import source_record_id
@@ -442,7 +443,7 @@ def test_operational_sample_wait_ignores_a_matching_backlog_before_training() ->
 
 
 def test_periodic_metrics_report_backlog_during_training_without_status_reads(start_dispatcher, monkeypatch) -> None:
-    monkeypatch.setattr(Dispatcher, "operational_metrics_interval_seconds", 0.01)
+    monkeypatch.setattr(OperationalMetrics, "interval_seconds", 0.01)
     tracker = OperationalExperimentTracker()
     # The root snapshot answers the second pair while the first job trains, so that pair trains one artifact behind.
     _, dispatcher = start_dispatcher(experiment_tracker=tracker, max_artifact_lag=1)
@@ -485,7 +486,7 @@ def test_periodic_metrics_report_backlog_during_training_without_status_reads(st
 
 
 def test_periodic_metrics_keep_failures_after_training_recovery(start_dispatcher, monkeypatch) -> None:
-    monkeypatch.setattr(Dispatcher, "operational_metrics_interval_seconds", 0.01)
+    monkeypatch.setattr(OperationalMetrics, "interval_seconds", 0.01)
     tracker = OperationalExperimentTracker()
     _, dispatcher = start_dispatcher(experiment_tracker=tracker)
     # Control's submission of the job to the jobs queue fails until the test restores it.
@@ -504,7 +505,7 @@ def test_periodic_metrics_keep_failures_after_training_recovery(start_dispatcher
     monkeypatch.setattr(JobQueueComponent, "submit", submit)
     dispatcher.local_workers.wake(dispatcher.get_or_create_scenario("math"))
     _wait_for_jobs(dispatcher, 1)
-    dispatcher.record_operational_metrics()
+    dispatcher.operational_metrics.record()
     final = [metrics for namespace, metrics in tracker.loggers["math"].logged if namespace == "operations"][-1]
     assert final["training/error"] == 0
     assert final["training/failed_attempts_total"] == len(failures)
