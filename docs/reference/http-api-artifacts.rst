@@ -1,90 +1,120 @@
 HTTP API: artifacts
 ===================
 
-List, download and import immutable component artifacts. ``artifact_id`` is opaque; component updates preserve other components' IDs. Activation and serving record operations without creating artifacts or repository revisions. See `Artifact <glossary.rst#artifact>`__.
+An artifact is an immutable version of one component of a scenario, such as model weights or a harness tree
+(`Artifact <glossary.rst#artifact>`__); ``artifact_id`` is opaque. A new artifact of one component keeps the others'
+artifacts. Activation, serving and restore change selections without a new artifact; the `operation history
+<http-api-records.rst#get-reef-scenarios-scenario-operations>`__ records them.
 
-List the artifacts
-------------------
+``GET /reef/scenarios/{scenario}/artifacts``
+--------------------------------------------
 
-``GET /reef/scenarios/{scenario}/artifacts`` returns ``{scenario, artifacts}``, newest first:
+Lists the artifacts, newest first.
 
-.. list-table::
-   :header-rows: 1
-   :widths: 25 75
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-   * - Field
-     - Meaning
-   * - ``artifact_id``
-     - The artifact.
-   * - ``component``
-     - The component whose content it is.
-   * - ``parent_artifact_id``
-     - The artifact that this one derives from, or null.
-   * - ``operation``
-     - ``creation``, ``training``, ``import``, ``sync``, or ``recovery`` when restored without a durable commit log.
-   * - ``recorded_at``
-     - The commit time, ``null`` for the creation artifact.
-   * - ``active``
-     - True for the active artifact of each component.
-   * - ``activated``
-     - True when the artifact has been active at some time.
-   * - ``served``
-     - True when the scenario serves the artifact beside the active artifact (`Set what a scenario serves <http-api-serving.rst#set-what-a-scenario-serves>`__).
-   * - ``metrics``, ``record_progress``
-     - Training rows only: the step's metrics and the record high-water mark that the step consumed.
-   * - ``source``
-     - Import rows: ``{uri, version}`` that the import read. The creation row: ``{kind: "default", inputs}`` or ``{kind: "item", item, uri, version}``.
+**Request:** no body.
 
-Parents are scenario-local: training uses its start; sync uses the previous active artifact; creation and ordinary imports have none. Imports keep ``source`` and optional ``source.item``, never cross-scenario parent links. Non-artifact steps and selection changes appear only in `operation history <http-api-records.rst#record-and-commit-history>`__.
+**Response:** 200 with ``{scenario, artifacts}``. Each row:
 
-Files of an artifact
---------------------
+.. container:: config
 
-Data serves ``GET /reef/scenarios/{scenario}/artifacts/{artifact_id}/files``: ``{scenario, artifact_id, files}``, with ``{path, bytes, url, url_expires_at}`` in path order.
+   ``artifact_id``, ``component`` : string
+       The artifact and its component.
 
-- Signed ``url`` values download directly from storage without tokens until ``url_expires_at`` (Unix seconds). ``expires_in``: 1–86400 seconds, default 3600. Prefer these for large files.
-- Unsupported backends, including ``git_lfs``, return null URL fields; data serves downloads.
+   ``parent_artifact_id`` : string or null
+       In this scenario: a training job's start, or the active artifact before a sync. Creation and imports have
+       none.
 
-``path`` downloads one file; multi-component scenarios require ``component``. Unlisted artifacts or files return 404. ``signed=1`` returns a `signed URL <http-api-data-items.rst#signed-download-urls>`__ for the list or file.
+   ``operation`` : string
+       ``creation``, ``training``, ``import``, ``sync``, or ``recovery`` for one restored without a durable commit
+       log.
 
-Import an artifact
-------------------
+   ``recorded_at`` : number or null
+       The commit time; null for creation and recovery.
 
-``POST /reef/scenarios/{scenario}/artifacts?component=<name>`` imports a directory. Omit ``component`` only for a scenario with one component. Send either:
+   ``active``, ``activated``, ``served`` : boolean
+       Whether it is active, was ever active, and serves beside the active artifact.
 
-- ``{"source": "<uri>"}`` to read a directory by URI.
-- ``{"item": "<id>"}`` to read the ``source_uri`` of an `artifact item <http-api-data-items.rst#artifact-items>`__ owned by the scenario's owner.
+   ``metrics``, ``record_progress`` : object
+       The metrics of a training or sync row; and ``{high_water_sequence, high_water_offset}`` of the records that a
+       training step used.
 
-Layout validation precedes copying. Sources:
+   ``source`` : object
+       Imports: ``{uri, version}``, and ``item`` for an item import. Creation: ``{kind: "default", inputs}`` or
+       ``{kind: "item", item, uri, version}``.
 
-- ``hf://org/model@revision``: Hugging Face snapshot; full 40-digit commit SHAs allow weight references below.
-- ``s3://bucket/prefix/``: prefix objects, excluding folder markers ending in ``/``.
-- ``file:///absolute/path``: service-local directory, percent-encoded as ``Path.as_uri()``; files are copied.
-- A scheme that ``storage.artifact-sources`` adds.
+``GET /reef/scenarios/{scenario}/artifacts/{artifact_id}/files``
+----------------------------------------------------------------
 
-Upload local files to an accessible source first:
+Lists the files of an artifact, or downloads one.
+
+**Served by:** `data <services.rst#data>`__
+
+**Request:** query ``component`` (for several components), ``path`` (download that file), and ``signed=1`` with
+``expires_in`` for a `signed URL <http-api-data-items.rst#get-reef-namespaces-owner-data-item-id-archive>`__ of the
+list or file.
+
+**Response:** 200 with ``{scenario, artifact_id, files}`` in path order, a file being ``{path, bytes, url,
+url_expires_at}``. ``url`` is a direct download URL when the repository backend makes one; the built-in backends make
+none. With ``path``, the file; with ``signed=1``, ``{url, expires_at}``.
+
+**Errors:**
+
+- 400: a missing or unknown component, or no local files.
+- 404: a ``path`` that the artifact does not list.
+
+``POST /reef/scenarios/{scenario}/artifacts``
+---------------------------------------------
+
+Imports a directory as a new artifact of a component. No selection changes and no activation rule runs.
+
+**Served by:** `control <services.rst#control>`__
+
+**Request:** query ``component``, for several components; JSON body with one of:
+
+.. container:: config
+
+   ``source`` : string
+       ``hf://org/model@revision``, ``s3://bucket/prefix/``, ``file:///absolute/path`` on the control machine
+       (``Path.as_uri()``), or a scheme of ``storage.artifact-sources``. Each import makes a new ID.
+
+   ``item`` : string
+       An `artifact item <http-api-data-upload.rst#post-reef-namespaces-owner-data>`__ of the owner. The artifact
+       keeps the item's ID; importing an ID that the component has reads nothing.
+
+Reef checks the component's layout before it copies:
+
+- **Slime full weights:** ``config.json`` and safetensors or bin weights at the root.
+- **Slime LoRA:** ``adapter/adapter_config.json`` and weights, with a rank and target modules that fit.
+- **Tinker:** ``tinker-checkpoint.json`` of the configured model, rank and service.
+- **Harness:** UTF-8 files that pass the adapter's check.
+- **Base root:** only ``base.json``, such as ``{"format": "reef-base-root-1", "inputs": {"model": "/models/qwen",
+  "lora_rank": "8"}}``, whose inputs match the deployment's start. It serves and trains the base model; a new
+  scenario starts from one (`Read the artifacts <../user-guide/operate.rst#read-the-artifacts>`__).
+
+A Hugging Face weight import at a full 40-character commit SHA stores ``hf-reference.json`` (metadata, small files,
+weight checksums) and no weights: keep the repository available and set ``HF_TOKEN`` for a private one. Other imports
+copy the files.
+
+**Response:** 201 with ``{scenario, component, artifact_id}`` once stored; allow a long timeout.
+
+**Errors:**
+
+- 400: an invalid body, an unknown component or one without a layout (before Reef reads), an invalid URI or scheme, a
+  refused layout, a revision that does not resolve, or an item that is not an artifact or has no ``source_uri``.
+- 404: an unknown item.
+- 409: a training commit waits.
+- 503: the Hub or S3 failed, or there is no data store.
+
+**Example:**
 
 .. code:: bash
 
-   curl -sS -X POST -H "Authorization: Bearer $REEF_TOKEN" \
-     -H "Content-Type: application/json" \
-     -d '{"source": "s3://my-bucket/adapters/run-7/"}' \
-     "$REEF_URL/reef/scenarios/code-repair/artifacts"
+   curl -sS -X POST http://127.0.0.1:8900/reef/scenarios/code-repair/artifacts \
+     -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+     -d '{"source": "s3://my-bucket/adapters/run-7/"}'
 
-HTTP 201 returns ``{scenario, component, artifact_id}`` after durable storage; allow long timeouts. URI imports create new IDs even for identical content; item imports preserve IDs. The ``import`` operation changes no serving/training selection and runs no activation rule.
+.. code:: json
 
-**Hugging Face references.** Full-SHA weight imports store ``hf-reference.json``, using Hub metadata, small files and weight checksums without downloading weights. Other components copy files. Keep repositories available for serving/training and configure private-repository authentication, such as ``HF_TOKEN``. Unavailable revisions return 400.
-
-**Layout.** Imports require the backend/configuration's snapshot layout; components without one reject imports.
-
-- Slime full weights: root ``config.json`` and safetensors/bin weights.
-- Slime LoRA: ``adapter/adapter_config.json`` plus adapter safetensors/bin;
-  rank and target modules must fit configuration.
-- Tinker: ``tinker-checkpoint.json`` resolving to the configured model, rank and service.
-- Harness: UTF-8 source files passing the adapter's layout validation.
-
-**Base roots.** Slime/Tinker accept ``base.json`` alone, for example ``{"format": "reef-base-root-1", "inputs": {"model": "/models/qwen", "lora_rank": "8"}}``. Inputs must match the creation row's ``source``; mismatched model/rank/service returns 400 naming differences. These artifacts serve/train the base without adapters and are created for new scenarios (`Artifacts <../user-guide/operate.rst#read-the-artifacts>`__).
-
-Invalid bodies, layouts or sources return 400; unknown scenarios return 404.
-Pending training commits return 409; source-service failures return 503.
-Unknown/unsupported components fail before reading the source.
+   {"scenario": "code-repair", "component": "weights", "artifact_id": "b71e..."}

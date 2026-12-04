@@ -71,7 +71,7 @@ class HarborTask:
     """A Harbor task before it is written: every file of its directory and every task.toml value.
 
     Generators make it. :func:`write_harbor_task` writes it, :func:`read_harbor_task` reads it back, and the
-    generator service sends it as :meth:`document`.
+    generator sends it as :meth:`document`.
 
     Values, checked at construction:
 

@@ -4,7 +4,7 @@
 (``SlimeAlgorithm.build_rollout_data``). The row and rollout-id checks live here, so that families with their own
 row build on the same wire contract. Structural row validity is the
 :func:`reef.train.types.policy_row_violation` predicate. Violations raise training data errors rather than changing
-report eligibility. This module imports no loss family, so ``reef.train.slime_backend.algorithm`` imports it.
+report eligibility. This module imports no loss family, so ``reef.train.slime_backend.objectives.base`` imports it.
 """
 
 from __future__ import annotations
@@ -128,7 +128,7 @@ def build_policy_rollout_data(payload: Mapping[str, Any], samples: Sequence, los
         "loss_masks": loss_masks,
         "rewards": rewards,
         "response_lengths": [len(loss_mask) for loss_mask in loss_masks],
-        # Reef's ``TrajectorySample`` carries no truncation flag (the processor
+        # Reef's ``TrajectorySample`` carries no truncation flag (the samples class
         # never captures the engine's finish reason), so every row ships as
         # non-truncated. If a truncation bit is ever added to the sample and
         # its wire row, thread it through here instead of this constant.

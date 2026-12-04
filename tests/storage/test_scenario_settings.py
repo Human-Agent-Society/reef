@@ -11,8 +11,8 @@ from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import SnapshotRef
 from reef.storage.scenario.commits import CommitHistoryError, CommitRecord
 from reef.storage.scenario.store import ScenarioSettings
-from reef.storage.sql.postgres import PostgresScenarioStorage
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 EVALUATION = {"harness": {"name": "terminus-2"}}
 

@@ -39,6 +39,7 @@ class FakeTrainGroup:
         self.lora = lora
         self.megatron_root = megatron_root
         self.rank_metrics = [{}] if rank_metrics is None else rank_metrics
+        self.world_size = len(self.rank_metrics)
         self.release_error = release_error
         self.train_calls: list[tuple[int, Any]] = []
         self.saved: list[tuple[int, bool]] = []
@@ -83,7 +84,10 @@ class RecordingBatchProcessor(TrainingBatchProcessor):
     """Keeps each job's rollout data instead of splitting it across data-parallel ranks."""
 
     def __init__(self) -> None:
-        super().__init__(SlimeArguments(custom_rollout_data_keys=(), reef_rollout_tensor_dtypes={}), {"dp_size": 1})
+        super().__init__(
+            SlimeArguments(custom_rollout_data_keys=(), reef_rollout_tensor_dtypes={}, use_dynamic_batch_size=True),
+            {"dp_size": 1, "vpp_size": 1},
+        )
         self.calls: list[dict[str, Any]] = []
 
     def prepare_external_train_data(self, data):
@@ -92,12 +96,13 @@ class RecordingBatchProcessor(TrainingBatchProcessor):
 
 
 def checkpoint_storage(
-    root: Path, *, critic_root: Path | None = None, critic_save_interval: int = 1
+    root: Path, *, critic_root: Path | None = None, critic_save_interval: int = 1, saves_optimizer: bool = True
 ) -> CheckpointStorage:
     """Checkpoint storage over ``root/hf/{rollout_id}`` and ``root/megatron`` that every test checkpoint fits.
 
     Each asset measures one byte and the filesystem reports a terabyte free,
     so admission never blocks and retention never deletes a checkpoint.
+    ``saves_optimizer`` is false for a run with ``--no-save-optim``.
     """
     source = root / "source-hf"
     source.mkdir(parents=True, exist_ok=True)
@@ -110,6 +115,7 @@ def checkpoint_storage(
         measure=lambda path: 1,
         disk_usage=lambda path: SimpleNamespace(total=1 << 40, free=1 << 40),
         critic_save_interval=critic_save_interval,
+        saves_optimizer=saves_optimizer,
     )
 
 

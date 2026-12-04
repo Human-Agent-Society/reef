@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
+import zlib
 from collections.abc import Awaitable, Callable
 from email.utils import formatdate
 
@@ -14,7 +16,7 @@ from aiohttp.test_utils import TestServer
 
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
 from reef.inference.http import HttpInferenceHandler, retry_after_seconds
-from reef.inference.interfaces import InferenceArtifact
+from reef.inference.interfaces import InferenceArtifact, ProviderConnections
 
 pytestmark = pytest.mark.unit
 ARTIFACT = InferenceArtifact("test-content")
@@ -104,6 +106,87 @@ def test_a_returned_stream_owns_its_session_until_it_is_closed(monkeypatch: pyte
     asyncio.run(run())
 
 
+def test_shared_connections_open_as_many_connections_as_concurrent_streams_need() -> None:
+    # More streams than aiohttp's default limit of 100 connections; the provider answers none before all arrive.
+    stream_count = 150
+
+    async def run() -> None:
+        arrived: list[asyncio.BaseTransport | None] = []
+        all_arrived = asyncio.Event()
+
+        async def answer(request: web.Request) -> web.Response:
+            await request.read()
+            arrived.append(request.transport)
+            if len(arrived) == stream_count:
+                all_arrived.set()
+            await all_arrived.wait()
+            return web.Response(body=b"data: [DONE]\n\n", content_type="text/event-stream")
+
+        async with provider(CHAT_PATH, answer) as server:
+            connections = ProviderConnections()
+            await connections.open()
+            try:
+                handler = HttpInferenceHandler(str(server.make_url("")), timeout_s=5)
+                handler.use_connections(connections)
+                streams = await asyncio.gather(
+                    *(handler.inference_stream(ARTIFACT, CHAT_PATH, {"stream": True}) for _ in range(stream_count))
+                )
+                for stream in streams:
+                    assert b"".join([chunk async for chunk in stream.chunks]) == b"data: [DONE]\n\n"
+                    await stream.close()
+            finally:
+                await connections.close()
+        assert len(set(arrived)) == stream_count
+
+    asyncio.run(run())
+
+
+def test_shared_connections_serve_only_the_event_loop_that_opened_them() -> None:
+    connections = ProviderConnections()
+
+    async def open_and_read() -> aiohttp.ClientSession | None:
+        await connections.open()
+        return connections.session_on_running_loop()
+
+    async def read() -> aiohttp.ClientSession | None:
+        return connections.session_on_running_loop()
+
+    loop = asyncio.new_event_loop()
+    try:
+        session = loop.run_until_complete(open_and_read())
+        assert session is not None and session is connections.session
+        assert asyncio.run(read()) is None, "another event loop makes a session of its own"
+        with pytest.raises(RuntimeError, match="are open"):
+            loop.run_until_complete(connections.open())
+        loop.run_until_complete(connections.close())
+        assert session.closed and connections.session is None and loop.run_until_complete(read()) is None
+    finally:
+        loop.close()
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate"])
+def test_a_compressed_error_body_of_a_stream_reaches_the_caller_as_its_text(encoding: str) -> None:
+    # A stream's session reads the provider's bytes as they are, so its error body was compressed text.
+    message = b'{"error": {"message": "The input (60010 tokens) is longer than the model\'s context length (65536)"}}'
+    compressed = gzip.compress(message) if encoding == "gzip" else zlib.compress(message)
+
+    async def refuse(request: web.Request) -> web.Response:
+        await request.read()
+        return web.Response(
+            status=400, body=compressed, headers={"Content-Encoding": encoding, "Content-Type": "application/json"}
+        )
+
+    async def run() -> UpstreamStatusError:
+        async with provider(CHAT_PATH, refuse) as server:
+            handler = HttpInferenceHandler(str(server.make_url("")), timeout_s=5)
+            with pytest.raises(UpstreamStatusError) as caught:
+                await handler.inference_stream(ARTIFACT, CHAT_PATH, {"stream": True})
+            return caught.value
+
+    error = asyncio.run(run())
+    assert error.status == 400 and "longer than the model's context length (65536)" in str(error)
+
+
 @pytest.mark.parametrize(
     ("body", "content_type"),
     [
@@ -125,7 +208,7 @@ def test_a_successful_status_with_an_unusable_body_is_a_provider_failure(body: b
             with pytest.raises(UpstreamStatusError) as error:
                 await handler.inference(ARTIFACT, CHAT_PATH, {"model": "student"})
             # 502: the provider failed on its own account, so the caller's request is not blamed.
-            assert error.value.status == 502
+            assert error.value.status == 502 and error.value.is_unusable_answer
 
     asyncio.run(run())
 
@@ -189,7 +272,7 @@ def test_a_retry_after_header_is_whole_seconds_or_an_http_date(value: str | None
     assert retry_after_seconds(value, NOW) == seconds
 
 
-RATE, PAYMENT = UpstreamLimit.RATE, UpstreamLimit.PAYMENT
+RATE, PAYMENT, ACCESS = UpstreamLimit.RATE, UpstreamLimit.PAYMENT, UpstreamLimit.ACCESS
 UNTYPED_402 = b'{"error": {"code": 402, "message": "Insufficient credits"}}'
 # A gateway that wraps the provider's refusal: the code is text, and the provider's number is in the message.
 WRAPPED = json.dumps(
@@ -230,13 +313,17 @@ def limited(**metadata: object) -> bytes:
         (402, limited(limit_source="another_budget"), "4", RATE, 4.0),
         # A limit_source that is no string names no limit.
         (402, limited(limit_source={"name": "openrouter_credits"}), "4", RATE, 4.0),
-        # OpenRouter's 403 for a spending cap is a payment refusal, also with a wait; any other 403 names no limit.
+        # OpenRouter's 403 for a spending cap is a payment refusal, also with a wait.
         (403, limited(limit_source="openrouter_guardrail_budget"), None, PAYMENT, None),
         (403, limited(limit_source="openrouter_workspace_budget"), "5", PAYMENT, 5.0),
         (403, limited(limit_source="openrouter_key_limit"), None, PAYMENT, None),
-        (403, limited(limit_source="openrouter_credits"), None, None, None),
-        (403, b'{"error": {"code": 403, "message": "Forbidden"}}', "5", None, 5.0),
-        (401, b'{"error": {"code": 401, "message": "No auth credentials found"}}', None, None, None),
+        # OpenRouter's 403 for flagged input refused the content, so it names no limit.
+        (403, limited(reasons=["violence"], flagged_input="..."), None, None, None),
+        # A 401, and any other 403, refuse the key.
+        (403, limited(limit_source="openrouter_credits"), None, ACCESS, None),
+        (403, b'{"error": {"code": 403, "message": "Forbidden"}}', "5", ACCESS, 5.0),
+        (403, b"Forbidden", None, ACCESS, None),
+        (401, b'{"error": {"code": 401, "message": "No auth credentials found"}}', None, ACCESS, None),
         (503, b"{}", "7", None, 7.0),
     ],
 )

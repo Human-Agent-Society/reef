@@ -15,6 +15,7 @@ admission, request handling, runtime contracts, native backend contracts.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import uuid
@@ -26,6 +27,8 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Literal
 
+import aiohttp
+
 from reef.artifact.artifact import Artifact
 from reef.core.errors import InferenceUnavailableError, InternalError, ReefError
 from reef.core.evaluation import ArtifactKind, PolicyModel
@@ -33,6 +36,7 @@ from reef.core.plugins import Plugin
 from reef.core.served_models import ServedArtifact
 from reef.core.values import JsonValue
 from reef.core.weight_layout import WeightFiles
+from reef.storage.coordination.served_models import PHASES, StartupPhase
 
 # -- Identities and errors ----------------------------------------------------
 
@@ -364,14 +368,6 @@ class EngineReplicas:
         }
 
 
-#: The phases of an artifact's startup, in their order (RFC #1283): ``prepare`` (the serving work waits, deploys the
-#: engine, and converts or quantizes the weights), ``start`` (a machine and the weights) and ``load`` (GPU memory,
-#: kernels, CUDA graphs and warm-up). ``reef.inference.startup`` reports them.
-StartupPhase = Literal["prepare", "start", "load"]
-#: The phases, in the order of a startup.
-PHASES: tuple[StartupPhase, ...] = ("prepare", "start", "load")
-
-
 @dataclass(frozen=True)
 class StartupStep:
     """One phase of an artifact's startup.
@@ -435,6 +431,53 @@ class StartupSteps:
 #: it to its rollout. A service can set it from the ``x-reef-session-key`` header of a request.
 REQUEST_SESSION_KEY: ContextVar[str | None] = ContextVar("REQUEST_SESSION_KEY", default=None)
 
+#: How long an idle provider connection stays open for reuse. Many HTTP servers close an idle connection after 5
+#: seconds (Node.js and uvicorn by default); a shorter wait closes it first, so no call is sent on a closing connection.
+PROVIDER_KEEPALIVE_SECONDS = 4.0
+
+
+class ProviderConnections:
+    """The outbound HTTP session that one inference service shares among the calls of its handlers.
+
+    Values: ``session`` is None, or an open ``aiohttp.ClientSession`` on the event loop ``loop``; ``loop`` is None
+    exactly when ``session`` is None. The session's connector has no connection limit (``limit=0``), so a call never
+    waits for a free connection. It keeps an idle connection for ``PROVIDER_KEEPALIVE_SECONDS``. The session keeps no
+    cookies, so a provider cannot carry state from one call to another, and it sets no timeout: each call sets its own.
+
+    Purpose: an inference service (``InferenceReplica``) makes one, opens it on its event loop at startup and closes
+    it at shutdown. It gives it to each handler before a call (``InferenceHandler.use_connections``). An HTTP handler
+    sends the call through ``session_on_running_loop``, or through a session of its own for that call when this is
+    None, such as outside the service or on another event loop.
+
+    Operations: ``open`` makes the session on the running loop, and raises ``RuntimeError`` when it is open.
+    ``close`` closes the session and its connections and sets both values to None; it does nothing when the session is
+    not open. ``session_on_running_loop`` is the session when it is open and the running loop is ``loop``, else None.
+    """
+
+    def __init__(self) -> None:
+        self.session: aiohttp.ClientSession | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+
+    async def open(self) -> None:
+        if self.session is not None:
+            raise RuntimeError("the provider connections are open")
+        self.loop = asyncio.get_running_loop()
+        self.session = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(limit=0, keepalive_timeout=PROVIDER_KEEPALIVE_SECONDS),
+            cookie_jar=aiohttp.DummyCookieJar(),
+            timeout=aiohttp.ClientTimeout(),
+        )
+
+    async def close(self) -> None:
+        session, self.session, self.loop = self.session, None, None
+        if session is not None:
+            await session.close()
+
+    def session_on_running_loop(self) -> aiohttp.ClientSession | None:
+        if self.session is None or self.loop is not asyncio.get_running_loop():
+            return None
+        return self.session
+
 
 class InferenceHandler(Plugin, ABC):
     """Execute inference for a selected artifact without implicitly materializing it."""
@@ -457,6 +500,11 @@ class InferenceHandler(Plugin, ABC):
     @abstractmethod
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Return the provider response for one native request payload."""
+
+    def use_connections(self, connections: ProviderConnections) -> None:
+        """Send the later HTTP calls of this handler through ``connections``, the inference service's shared session
+        (``ProviderConnections``). The default does nothing: a handler that sends no HTTP calls of its own ignores it.
+        """
 
     def address_model(self, payload: Mapping[str, Any], model_name: str) -> dict[str, Any]:
         """``payload`` addressed to ``model_name``, the name under which the engine serves an artifact

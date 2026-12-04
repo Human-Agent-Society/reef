@@ -10,7 +10,7 @@ from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 
 from reef.observability import ExperimentRun
-from reef.train.job_queue import scenario_jobs
+from reef.train.service.worker import scenario_jobs
 
 
 class RunRecordingTracker(RecordingExperimentTracker):
@@ -71,7 +71,7 @@ def test_training_starts_and_reads_finish_while_the_tracker_blocks(tmp_path, mon
         value.train_from("math", base_artifact)
         assert entered.wait(5)
         value.train_from("math", trained)
-        value.activate("math", base_artifact)
+        value.serving.activate("math", base_artifact)
         assert value.get_or_create_scenario("math") is scenario
         assert tracker.starts == []
         release.set()
@@ -96,7 +96,7 @@ def test_local_tracker_read_locks(tmp_path, monkeypatch, callback, failing):
     scenario = _scenario(value, 1)
     # An automatic job waits until the selected artifact serves.
     wait_for_serving(value, "agent")
-    # The rows went to the store directly: make their samples, as the samples service does.
+    # The rows went to the store directly: make their samples, as the samples worker does.
     make_samples(scenario)
     # The training service checks the harness job first; the cycle below then commits the job's submission.
     wait_for_job_check(scenario, HARNESS)

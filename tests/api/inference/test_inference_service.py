@@ -9,8 +9,9 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.serving import serve_payload
 
-from reef.api.inference_service import (
+from reef.api.inference.service import (
     ARTIFACT_HEADER,
     ATTEMPT_HEADER,
     BINDING_HEADER,
@@ -30,10 +31,10 @@ from reef.inference.interfaces import (
     StartupStep,
     StartupSteps,
 )
-from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE
+from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE, WITHDRAWAL
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 TOKEN = "service-token"
 HEADERS = {"Authorization": f"Bearer {TOKEN}", "x-reef-scenario": "math", "x-reef-tag-session": "s1"}
@@ -213,11 +214,7 @@ def test_startup_status_follows_work_and_a_retry_remains_starting(tmp_path: Path
         lease = coordination.control_lease.acquire("control")
         item = table.request(
             "math",
-            {
-                "artifact_id": "artifact-1",
-                "aliases": ["artifact-1:weights"],
-                "beside": {"artifact-0": {"component": "weights", "artifact_id": "artifact-0"}},
-            },
+            serve_payload("artifact-1", aliases=("artifact-1:weights",), beside=("artifact-0",)),
             control_lease_number=lease.number,
         )
         app = build_inference_app(table, storage, Engines(), tokens=TOKEN)
@@ -297,7 +294,7 @@ def test_startup_failure_is_safe_and_withdrawal_is_not_starting(tmp_path: Path) 
         storage = SQLiteScenarioStorage(tmp_path / "records")
         table, queue = coordination.served_models, coordination.work_queue
         lease = coordination.control_lease.acquire("control")
-        table.request("math", {"artifact_id": "artifact-1"}, control_lease_number=lease.number)
+        table.request("math", serve_payload("artifact-1"), control_lease_number=lease.number)
         taken = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND])
         queue.fail(SERVING_QUEUE, taken.id, "worker", "private startup diagnostic", retryable=False)
         app = build_inference_app(table, storage, Engines(), tokens=TOKEN)
@@ -318,7 +315,7 @@ def test_startup_failure_is_safe_and_withdrawal_is_not_starting(tmp_path: Path) 
                 assert response.status == 503
                 assert "Retry-After" not in response.headers
                 assert (await response.json())["error"]["type"] == "inference_start_failed"
-                table.request("math", {}, control_lease_number=lease.number)
+                table.request("math", WITHDRAWAL, control_lease_number=lease.number)
                 assert (await client.get("/reef/scenarios/math/inference/status", headers=HEADERS)).status == 404
                 assert (await client.get("/reef/scenarios/unknown/inference/status", headers=HEADERS)).status == 404
                 response = await client.post("/v1/chat/completions", headers=HEADERS, json={"model": "any"})
@@ -345,12 +342,7 @@ def test_an_artifact_that_serves_already_stays_ready_while_another_one_starts_or
             ServedArtifact("artifact-1", "http://127.0.0.1:9", "math-v1"),
             control_lease_number=lease.number,
         )
-        payload = {
-            "artifact_id": "artifact-1",
-            "aliases": [],
-            "beside": {"artifact-0": {"component": "weights", "artifact_id": "artifact-0"}},
-        }
-        table.request("math", payload, control_lease_number=lease.number)
+        table.request("math", serve_payload("artifact-1", beside=("artifact-0",)), control_lease_number=lease.number)
         app = build_inference_app(table, storage, Engines(), tokens=TOKEN)
         try:
             async with TestClient(TestServer(app)) as client:
@@ -411,7 +403,7 @@ def test_a_ready_old_route_does_not_make_its_replacement_ready(tmp_path: Path) -
                     ServedArtifact("artifact-1", str(engine.make_url("/")), "math-v1"),
                     control_lease_number=lease.number,
                 )
-                table.request("math", {"artifact_id": "artifact-2"}, control_lease_number=lease.number)
+                table.request("math", serve_payload("artifact-2"), control_lease_number=lease.number)
                 app = build_inference_app(table, storage, Engines(), tokens=TOKEN)
                 async with TestClient(TestServer(app)) as client:
                     response = await client.get("/reef/scenarios/math/inference/status", headers=HEADERS)
@@ -442,7 +434,7 @@ def test_inference_records_do_not_need_snapshot_history(tmp_path):
     storage = SQLiteScenarioStorage(tmp_path / "records")
     coordination = memory_coordination()
     try:
-        from reef.api.inference_service import InferenceReplica, ServedModelsCache
+        from reef.api.inference.service import InferenceReplica, ServedModelsCache
         from reef.api.wire import RequestHeaders
 
         replica = InferenceReplica(ServedModelsCache(coordination.served_models), storage, Engines())
@@ -526,7 +518,7 @@ def test_a_ready_status_names_the_engine_state_that_its_handler_reports(tmp_path
         storage = SQLiteScenarioStorage(tmp_path / "records")
         table, queue = coordination.served_models, coordination.work_queue
         lease = coordination.control_lease.acquire("control")
-        table.request("math", {"artifact_id": "artifact-1"}, control_lease_number=lease.number)
+        table.request("math", serve_payload("artifact-1"), control_lease_number=lease.number)
         taken = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND])
         queue.start(SERVING_QUEUE, taken.id, "worker")
         served = ServedArtifact("artifact-1", "http://127.0.0.1:9", "math")
@@ -906,3 +898,30 @@ def test_bound_request_keeps_its_target_during_activation(tmp_path: Path) -> Non
         coordination.close()
 
     asyncio.run(check())
+
+
+@pytest.mark.unit
+def test_a_deployment_replica_waits_the_runtimes_timeout_and_its_proxies_send_the_upstream_key(tmp_path):
+    from reef.api.inference.service import deployment_replica
+    from reef.inference.engine_clients import DeploymentEngineClients
+    from reef.inference.null import NullInferenceRuntime
+
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    coordination = memory_coordination()
+    try:
+        for runtime, timeout_seconds in ((None, 12.0), (NullInferenceRuntime(inference_timeout_s=7.0), 7.0)):
+            replica = deployment_replica(
+                coordination.served_models,
+                storage,
+                runtime,
+                upstream_api_key="upstream-key",
+                inference_timeout_s=12.0,
+                for_codex=False,
+            )
+            engines = replica.engines
+            assert isinstance(engines, DeploymentEngineClients)
+            assert replica.timeout_seconds == engines.timeout_seconds == timeout_seconds
+            assert engines.provider_key == "upstream-key"
+    finally:
+        coordination.close()
+        storage.close()

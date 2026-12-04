@@ -14,11 +14,11 @@ from typing import Any
 
 import yaml
 
-from reef.api.settings import service_config_arguments
+from reef.config.layout import RECIPE_SECTION_PATHS, component_config_arguments, deployment_config_arguments
+from reef.config.parsing import service_override
+from reef.config.settings import service_config_arguments
 from reef.core.config import ConfigArgument
 from reef.core.errors import DeployConfigError, ReefError
-from reef.deploy.deployment_config import RECIPE_SECTION_PATHS, component_config_arguments, deployment_config_arguments
-from reef.deploy.service_config import service_override
 from reef.execution.executor.arguments import normalize_native_options
 from reef.execution.workers import SERVICE_NAMES
 
@@ -33,10 +33,10 @@ are not discovered by the launcher.
 
 ``reef serve -c <stack>.yaml`` assembles the configured components and starts
 their processes in dependency order. Each process's readiness probe must pass
-before its dependents start. After all services are up, Reef blocks until SIGTERM/SIGINT; a
+before its dependents start. After all processes are up, Reef blocks until SIGTERM/SIGINT; a
 watchdog thread detects unexpected exits and tears the stack down.
 
-The Reef HTTP child receives the effective configuration from the launcher.
+The Reef server process receives the effective configuration from the launcher.
 
 Config overrides:
   Public settings below share type conversion with YAML. Explicit CLI
@@ -243,7 +243,7 @@ def _apply_overrides(
 def build_serve_parser(
     *, service_arguments: bool = True, config: Mapping[str, Any] | None = None
 ) -> argparse.ArgumentParser:
-    """``reef serve``'s own arguments: the service child's parser plus the model flags.
+    """``reef serve``'s own arguments: the Reef server's parser plus the model flags.
 
     Only the launcher takes them."""
     parser = build_parser(service_arguments=service_arguments)
@@ -264,8 +264,8 @@ def build_serve_parser(
         default=None,
         choices=SERVICE_NAMES,
         help=(
-            "Run one service of the deployment in this process, on the shared store: control, inference, samples, "
-            "training, evaluation, data or harness. Without it, one process runs all of them."
+            "Run one service of the deployment in this process, on the shared store: control, inference, training, "
+            "evaluation, data or harness. Without it, one process runs all of them."
         ),
     )
     # The older name of ``--service``. It gives the same value, and the help does not show it.
@@ -273,6 +273,6 @@ def build_serve_parser(
     parser.add_argument(
         "--print-config",
         action="store_true",
-        help="Print every resolved setting with its source and exit without downloading models or starting services.",
+        help="Print every resolved setting with its source and exit without downloading models or starting processes.",
     )
     return parser
