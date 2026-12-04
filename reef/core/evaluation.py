@@ -158,8 +158,10 @@ def mean_benchmark_score(benchmark_means: Iterable[float | None]) -> float | Non
     """The mean of ``benchmark_means``, with equal weight for each benchmark. Return None if a benchmark has no
     score, because the mean of the other benchmarks does not cover the collection."""
     means = list(benchmark_means)
-    values = [mean for mean in means if mean is not None]
-    return math.fsum(values) / len(values) if values and len(values) == len(means) else None
+    scored_means = [mean for mean in means if mean is not None]
+    if not scored_means or len(scored_means) < len(means):
+        return None
+    return math.fsum(scored_means) / len(scored_means)
 
 
 #: How an evaluation on a collection computes its mean score: ``task`` is the mean of every rollout, and ``benchmark``
