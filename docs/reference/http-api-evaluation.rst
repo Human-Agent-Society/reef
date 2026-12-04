@@ -166,6 +166,13 @@ A rollout waits for capacity from 30 seconds, doubling to 10 minutes, without us
 504 or an answer cut before its first byte, up to four. 5xx failures make an attempt invalid when the last call
 failed or failed calls took 5% of the time between the first and the last call.
 
+A payment or access refusal that reaches the agent fails the rollout with a null score, also when a later call
+succeeds. A rate-limit refusal fails it only when no later call of the same kind succeeds. When the agent declares
+tools, only calls with tools count; a refused last call without tools also fails a trial that ended with an error.
+The endpoint answers a 401, and a 403 that names no spending cap and no flagged input, with the code
+``access_denied``. A 403 spending cap is a payment refusal. An OpenRouter 403 for flagged input fails only the
+attempt.
+
 ``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/calls``
 ---------------------------------------------------------------------------------------------------
 

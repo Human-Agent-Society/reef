@@ -119,8 +119,10 @@ def test_an_upstream_refusal_keeps_its_retry_after_wait(
         (402, UpstreamLimit.RATE, "rate_limit"),
         (429, UpstreamLimit.RATE, "rate_limit"),
         (429, UpstreamLimit.PAYMENT, "payment_required"),
-        # A spending cap and a policy refusal share this status and differ only by the limit.
+        # A spending cap and a refused key share this status and differ only by the limit.
         (403, UpstreamLimit.PAYMENT, "payment_required"),
+        (403, UpstreamLimit.ACCESS, "access_denied"),
+        (401, UpstreamLimit.ACCESS, "access_denied"),
     ],
 )
 def test_a_refusal_that_names_a_limit_answers_with_its_code(
