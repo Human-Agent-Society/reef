@@ -233,8 +233,10 @@ empty when the queue no longer holds the rollout. Each trajectory has ``extra.re
        without tools, such as a title, gets none.
 
    ``evaluation`` : object
-       ``{evaluation_id, task, task_index, repeat, attempt, caller, conversation, scored}``. A verifier trajectory
-       has ``file`` in place of ``conversation``, no reward, and ``scored: false``.
+       ``{evaluation_id, task, task_index, repeat, attempt, caller, conversation, scored}``. ``scored`` is true
+       exactly when the conversation carries a numeric reward, including zero; a failed score gives
+       ``scored: false``. A verifier trajectory has ``file`` in place of ``conversation``, no reward, and
+       ``scored: false``.
 
 **Errors:**
 

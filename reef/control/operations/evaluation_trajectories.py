@@ -153,7 +153,7 @@ def attempt_trajectories(
     Supply the rollout's calls for one caller in attempt and call-index order. Only HTTP 200 responses contribute.
     Each conversation excludes calls that a retry replaced. Set ``include_records=False`` to omit ``extra.reef.records``.
 
-    Only the agent trajectories from a finished rollout's final attempt carry its reward, which is null if scoring failed.
+    Only agent trajectories from a finished rollout's final attempt can carry its numeric reward. A failed score has none.
     When that attempt includes another conversation, single-turn auxiliary title-generation conversations without tools
     receive ``scored=False`` and no reward, while required tool-less roles and subagents keep the rollout reward. Each
     trajectory's ``extra.reef.evaluation`` identifies the evaluation, task, task index, repeat, attempt, caller,
@@ -177,7 +177,6 @@ def iter_attempt_trajectories(
     """Yield the trajectories described by ``attempt_trajectories``, assembling one conversation at a time."""
     rollout = rollout_of(item)
     result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
-    finished = result is not None
     score = None if result is None else result.score.value
     indexes: dict[int, TrajectoryIndex] = {}
     record_ids: dict[int, list[str]] = {}
@@ -224,7 +223,7 @@ def iter_attempt_trajectories(
             for _ in group_positions:
                 builder.add(call_record(scenario, evaluation_id, next(members)))
             is_auxiliary = attempt_has_primary and group_is_auxiliary[conversation]
-            scored = caller == "agent" and finished and attempt == item.attempt_count and not is_auxiliary
+            scored = caller == "agent" and score is not None and attempt == item.attempt_count and not is_auxiliary
             trajectory = builder.sample(reward=score if scored else None).trajectory
             evaluation = {
                 "evaluation_id": evaluation_id,
