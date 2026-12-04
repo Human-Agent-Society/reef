@@ -81,10 +81,11 @@ class UpstreamLimit(Enum):
     payment the provider requires for this request, so the same request does not pass again on its own. ``ACCESS`` is
     a refusal of the credential (a 401, or a 403 that names no other limit and no flagged content), so no request
     passes until the credential or its permissions change. Each value is also the error ``code`` with which the
-    evaluation endpoint answers such a refusal.
+    evaluation endpoint and the service's error translation answer such a refusal.
 
     Purpose: ``reef.inference.http.upstream_limit`` makes it from a provider's reply. The evaluation endpoint sends a
     call that ``RATE`` refused again, and sends no call again that ``PAYMENT`` or ``ACCESS`` refused.
+    ``reef.api.errors`` relays it to the caller of a service route as that error ``code``.
     """
 
     RATE = "rate_limit"

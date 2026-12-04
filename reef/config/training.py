@@ -16,7 +16,7 @@ from reef.train.deployment import TrainingDeployment
 BUILTIN_DEPLOYMENTS = {
     "slime": "reef.train.slime_backend.launch:SlimeDeployment",
     "tinker": "reef.train.tinker_backend.launch:TinkerDeployment",
-    "spindle_full": "reef.train.tinker_backend.launch:SpindleFullDeployment",
+    "spindle_full": "reef.train.spindle_backend.launch:SpindleFullDeployment",
 }
 
 

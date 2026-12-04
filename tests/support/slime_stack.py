@@ -35,6 +35,7 @@ OBJECTIVES = RecipeObjectives(
     {
         **SLIME_OBJECTIVES.loss_families,
         "test-critic-warmup": "tests.slime_backend.test_slime_component:CriticWarmupFamily",
+        "test-chunked-sft": "tests.slime_backend.test_slime_component:ChunkedFamily",
     },
 )
 

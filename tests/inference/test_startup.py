@@ -48,6 +48,7 @@ from reef.inference.startup import StartupFailedError, StartupStoppedError, rede
 from reef.recipe.base import Recipe
 from reef.recipe.composite import CompositeRecipe
 from reef.storage.coordination.served_models import (
+    INFERENCE_OWNER_QUEUE,
     REDEPLOY,
     REPLACED,
     SERVE_ARTIFACT_KIND,
@@ -899,7 +900,7 @@ def test_a_redeploy_stops_the_held_start_and_the_next_control_round_keeps_it(sto
     held = threading.Thread(target=worker.run_once)
     held.start()
     assert runtime.entered.wait(2)
-    control.redeploy("math")
+    control.serving.redeploy("math")
     redeploy = routes.current_request("math")
     assert redeploy.id != first.id and REDEPLOY in redeploy.payload
     # The held start stops within seconds, not when the engine would have started.
@@ -947,7 +948,7 @@ def test_retirement_preserves_an_endpoint_that_another_slot_serves(stoppable, mo
     routes = control.coordination.served_models
     served = routes.read_scenario("math")["active"]
     selection = routes.current_request("math").payload["selection"]
-    control.set_served("math", {})
+    control.serving.set_served("math", {})
     if standalone:
         monkeypatch.setattr(runtime, "serve_artifact", lambda artifact, scenario, serving_config: served)
         worker.queue.append(
@@ -960,7 +961,7 @@ def test_retirement_preserves_an_endpoint_that_another_slot_serves(stoppable, mo
             )
         )
     else:
-        control.set_served("math", {served.artifact_id: 100})
+        control.serving.set_served("math", {served.artifact_id: 100})
 
     finishing = threading.Event()
     publish = threading.Event()
@@ -1002,7 +1003,8 @@ def test_retirement_preserves_an_endpoint_that_another_slot_serves(stoppable, mo
 
 
 @pytest.mark.unit
-def test_a_cancelled_serve_item_stops_the_start_of_its_artifact(tmp_path, monkeypatch):
+@pytest.mark.parametrize("lost_queue", [SERVING_QUEUE, INFERENCE_OWNER_QUEUE])
+def test_lease_loss_stops_the_start_of_a_candidate(tmp_path, monkeypatch, lost_queue):
     # Two slots, so that each item runs on its own thread.
     runtime = StoppableRuntime(2)
     runtime.release.set()
@@ -1023,12 +1025,13 @@ def test_a_cancelled_serve_item_stops_the_start_of_its_artifact(tmp_path, monkey
     worker = ServingWorker(
         recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
-    started, stopped = threading.Event(), threading.Event()
+    started, stopped, release = threading.Event(), threading.Event(), threading.Event()
 
     def serve_artifact(artifact, scenario, serving_config):
         started.set()
         while not stopping():
-            time.sleep(0.02)
+            if release.wait(0.02):
+                return
         stopped.set()
         raise StartupStoppedError
 
@@ -1042,13 +1045,17 @@ def test_a_cancelled_serve_item_stops_the_start_of_its_artifact(tmp_path, monkey
         worker.queue.append(NewWork(SERVING_QUEUE, "evaluation-candidate", "math", SERVE_ARTIFACT_KIND, payload))
         assert worker.run_once()
         assert started.wait(5)
-        worker.queue.cancel(SERVING_QUEUE, "evaluation-candidate", "the rollout stopped waiting")
+        item_id = "evaluation-candidate" if lost_queue == SERVING_QUEUE else worker.owner.item.id
+        worker.queue.cancel(lost_queue, item_id, "the claim ended")
         assert stopped.wait(5)
         worker.item_threads[-1].join(5)
-        # The cancellation stays the item's end.
         item = worker.queue.read(SERVING_QUEUE, "evaluation-candidate")
-        assert (item.state, item.error) == ("failed", "the rollout stopped waiting")
+        if lost_queue == SERVING_QUEUE:
+            assert (item.state, item.error) == ("failed", "the claim ended")
+        else:
+            assert item.state != "finished"
     finally:
+        release.set()
         worker.stop()
         control.close()
 
@@ -1117,7 +1124,7 @@ def stop_all_serving(control, worker, runtime):
     assert worker.run_once()
     artifact_id = control.get_or_create_scenario("math").serving_artifact_id()
     [served] = set(control.coordination.served_models.read_scenario("math").values())
-    assert control.set_served("math", {}) == {"served": {}}
+    assert control.serving.set_served("math", {}) == {"served": {}}
     return artifact_id, served
 
 
@@ -1129,7 +1136,7 @@ def test_a_redeploy_of_a_scenario_that_serves_nothing_starts_no_engine(startup):
     withdrawn = routes.current_request("math")
     assert withdrawn.state == "finished" and not withdrawn.payload
 
-    control.redeploy("math")
+    control.serving.redeploy("math")
     control.publisher.run_once()
     assert routes.current_request("math").id == withdrawn.id
     # The worker has no serving work, and the runtime activated only the first start.
@@ -1180,7 +1187,7 @@ def test_a_restart_of_a_scenario_that_serves_nothing_starts_no_engine(tmp_path):
         assert not restarted.get_or_create_scenario("math").serves
         restarted.publisher.run_once()
         assert not restarted_worker.run_once()
-        restarted.redeploy("math")
+        restarted.serving.redeploy("math")
         assert not restarted_worker.run_once()
         assert routes.current_request("math").id == withdrawn.id
         assert restarted_runtime.opens == 0 and restarted_runtime.activated == []
@@ -1207,17 +1214,17 @@ def test_a_scenario_that_stopped_all_serving_activates_the_same_artifact_again(s
 
     # Before the stop of its endpoint is due, the engine still serves the artifact: the route comes back, and the
     # runtime loads nothing.
-    assert control.set_served("math", {artifact_id: 100}) == {"served": {artifact_id: 100}}
+    assert control.serving.set_served("math", {artifact_id: 100}) == {"served": {artifact_id: 100}}
     assert worker.run_once()
     assert routes.read_scenario("math")["active"] == served
     assert len(runtime.activated) == 1 and runtime.stops == []
 
     # After the runtime stopped the endpoint, the same artifact needs a new activation.
-    control.set_served("math", {})
+    control.serving.set_served("math", {})
     routes.schedule_stop(ScheduledStop(served, 0), control_lease_number=control.publisher.lease_number)
     assert worker.run_once()
     assert runtime.stops == [served]
-    control.set_served("math", {artifact_id: 100})
+    control.serving.set_served("math", {artifact_id: 100})
     assert worker.run_once()
     assert len(runtime.activated) == 2
     assert routes.read_scenario("math")["active"] == served
@@ -1251,7 +1258,7 @@ def test_checkpoint_slots_keep_a_withdrawn_checkpoint_until_its_stop_and_then_lo
 
         # The scenario serves nothing. Its withdrawn route waits for its stop, so the release of what no route uses
         # runs and keeps the checkpoint in its slot.
-        assert control.set_served("math", {}) == {"served": {}}
+        assert control.serving.set_served("math", {}) == {"served": {}}
         assert not worker.run_once()
         assert not worker.release_due and runtime.bindings == {artifact_id: served}
 
@@ -1260,7 +1267,7 @@ def test_checkpoint_slots_keep_a_withdrawn_checkpoint_until_its_stop_and_then_lo
         routes.schedule_stop(ScheduledStop(served, 0), control_lease_number=control.publisher.lease_number)
         assert worker.run_once()
         assert runtime.bindings == {} and worker.activated == {} and first.backend.events[-1] == "pause"
-        control.set_served("math", {artifact_id: 100})
+        control.serving.set_served("math", {artifact_id: 100})
         assert worker.run_once()
         restored = routes.read_scenario("math")["active"]
         assert restored == runtime.bindings[artifact_id] and restored != served and restored.url == served.url

@@ -1278,7 +1278,7 @@ def test_a_rollback_to_an_artifact_judged_before_waits_for_a_new_judgment(dispat
     row_two = stage_item_id("agent", f"{WEIGHTS}:r2:0")
     assert [stored.stale for stored in pipeline.store.read([row_two])] == [False]
 
-    dispatcher.activate("agent", root, WEIGHTS)
+    dispatcher.serving.activate("agent", root, WEIGHTS)
     assert became_true(lambda: scenario.served_artifact_id() == scenario.serving_artifact_id())
     assert not pipeline.judged(scenario.served_artifacts())
     assert checked_commit(scenario, WEIGHTS) is None, "no job before the new judgment"
