@@ -18,9 +18,9 @@ class KeepHigherMean(ComparePolicy):
 
     Values: the fields of ``ComparePolicy``. ``statistic`` is ``mean`` unless the deployment sets
     ``evolution.evaluation.statistic``, and ``min_margin`` is the deployment's, 0 by default.
-    Operations: ``decide`` is ``ComparePolicy.decide``. With ``mean`` it selects exactly when both trees have a
-    mean over their runs that did not fail, and the candidate's mean exceeds the head's by more than
-    ``min_margin``. An equal mean keeps the head tree.
+    Operations: ``decide`` is ``ComparePolicy.decide``. With ``mean`` it selects exactly when at least one pair of
+    runs (one task and repeat on each tree) has no failed run, and the candidate's mean exceeds the head's by more
+    than ``min_margin``. Both means are over those complete pairs only. An equal mean keeps the head tree.
     Purpose: ``MetaHarnessRecipe.evaluation`` names it. The search compares candidates of different jobs by their
     means on the same tasks (``Member.mean_score``), so the decision uses the same statistic.
     """
