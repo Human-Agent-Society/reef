@@ -1,24 +1,85 @@
-# openclawrl
+# OpenClaw-RL
 
-Reproduction of [OpenClaw-RL](https://arxiv.org/abs/2603.10165)'s personal-agent experiment as a Reef weight-training recipe. OpenClaw-RL trains an agent from its ordinary usage: each turn is scored by what the user did next, a follow-up that moves on counts as acceptance and a complaint as rejection, and the policy updates while it keeps serving. The agent uses Reef as its inference endpoint and sends no training report; its harness should stamp a stable, conversation-unique `x-reef-tag-session` value, while the processor can fall back to matching extending transcripts. The package holds the method, and the simulated-student experiment around it lives in [examples/openclawrl](examples/openclawrl/README.md).
+OpenClaw-RL ([arXiv:2603.10165](https://arxiv.org/abs/2603.10165)) trains an agent from its use. A judge reads the
+user's next message as feedback on the agent's last reply.
 
-- Paper: [arXiv:2603.10165](https://arxiv.org/abs/2603.10165)
-- Pins: `slime` pinned to `THUDM/slime@8a53b680e82932dabb48cbfcd34f749854400857` (via `pyproject.toml` `dependency-groups.runtime`); the completed run used Slime `41014d1f` and `Qwen3-4B-Thinking-2507` as the policy and PRM, `Qwen3-32B` as the student, and `hermes-agent@b6bcb3e791c673e63974029bbab40cc9326803ff` (see the example Dockerfiles), over a 72-session GSM8K homework stream
-- Claim scope: one recorded run over the first 36 sessions of the stream. The run reached the paper's adaptation criterion, three passed sessions in a row, at session 14, and the bold and list rates fall over the run. One student persona, one task family; this is an adaptation result, not a benchmark-wide reproduction.
+## What it trains
 
-## Layout
+The served model's weights, while the model serves. The agent uses Reef as its inference endpoint and sends no
+report. The samples class rebuilds sessions from the recorded traffic. A judge model (the PRM) scores each
+turn by its next state: a follow-up that moves on is acceptance, a complaint is rejection. The judge also writes
+hindsight hints. The `openclawrl` objective combines the rewards with distillation toward the frozen base model
+that reads an accepted hint.
+
+## When to use it
+
+- Users' reactions show what they want, and no task checks each attempt.
+
+When a task scores each attempt, use [SAO](../sao/README.md).
+
+## Requirements
+
+- The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst), as the image
+  `docker build -f docker/Dockerfile.reef -t reef-openclawrl .`.
+- A judge model on an SGLang server. Reef does not start it; the example's `docker-compose.yaml` does.
+- Docker and `uv` on the host.
+- Seven GPUs for the example: four train, and one each for the policy, the judge and the simulated student.
+
+## Run the example
+
+```bash
+hf download Qwen/Qwen3-4B-Thinking-2507 --local-dir ~/models/Qwen3-4B-Thinking-2507
+hf download Qwen/Qwen3-32B --local-dir ~/models/Qwen3-32B
+OPENCLAWRL_USER_LLM_URL=http://<host-ip>:30001 \
+OPENCLAWRL_USER_LLM_MODEL=qwen3-32b-user-llm \
+bash recipes/openclawrl/examples/openclawrl/run.sh
+```
+
+[OpenClaw-RL on Reef](examples/openclawrl/README.md) runs 72 GSM8K homework sessions of a Hermes agent with a
+simulated student. Each session's result is in `~/reef-run/lab/trials/gsm8k-sNNN__*/verifier/final.json`.
+
+## Configuration
+
+- The `x-reef-tag-session` request header: the agent sends one value for each conversation, unique in the
+  scenario. Without it, the stage matches transcripts; identical histories or compaction can break the match.
+- `recipe.samples.prm-url` and `prm-tokenizer-path`: the judge. With an empty `prm-url` the stage
+  rebuilds sessions and trains nothing.
+- `recipe.samples`: the judge's limits and `session-ttl-s`
+  ([`OpenClawRLJudgingSettings`](samples.py)).
+- `recipe.jobs.job-samples`: set it to Slime's `global-batch-size`.
+- `recipe.jobs.prm-record-file`: a JSON line of the judged turns for each job.
+- `recipe.algorithm`: the options of [`slime/algorithm.py`](slime/algorithm.py), each the Slime flag
+  `openclawrl-<name>`. Serving and training use one chat template.
+
+A turn trains when the judge scores it +1 or -1 or accepts a hint. The
+[settings reference](../../docs/reference/configuration-settings.rst) describes the other keys.
+
+## Results
+
+- [GSM8K homework stream](examples/openclawrl/README.md#results): one recorded run with Qwen3-4B-Thinking-2507 as
+  the policy and the judge. The agent passed three sessions in a row, the paper's criterion, at session 14, and the
+  rates of bold text and lists fell over the run.
+
+## Files
 
 ```text
 openclawrl/
-  recipe.py        OpenClawRLRecipe: default objective, pipeline stages, loss family "openclawrl"
-  judging.py       OpenClawRLJudging and its settings: rebuilds sessions from recorded traffic, judges turns
-  processor.py     OpenClawRLSamples and OpenClawRLJobData: the judging stage, judged turns into samples and job data, the PRM record file
-  sessions.py      session reconstruction from the records Reef already keeps
-  prm.py           the PRM judge that the judging worker runs
-  slime/           the Slime objective and the loss family and the hint-conditioned teacher
-  examples/openclawrl/  the runnable experiment: student simulator, Harbor sessions, results
+  __init__.py            exports the recipe, its stages and settings
+  recipe.py              OpenClawRLRecipe: the class of each service
+  samples.py             samples: sessions from recorded traffic, the judging of turns, judged turns into samples
+  sessions.py            how a session is recognized from the records
+  turns.py               what the judging of one turn gets and answers
+  prm.py                 one call of the PRM judge
+  jobs.py                samples, the data of a job: OpenClawRLJobData (the judged turns of a job, and the PRM record file)
+  slime/
+    algorithm.py         training service: the openclawrl algorithm and its --openclawrl-* flags
+    worker.py            GPU workers: the four worker functions that the class names, the loss as steps
+    teacher.py           the frozen Megatron teacher
+    selection.py         the selection of the teacher's top-K tensors
+    distillation.py      the distillation term: the top-K surrogate, ported from upstream
+    vocab_parallel.py    the student's log-probabilities at chosen ids under tensor parallelism
+  examples/
+    openclawrl/          the GSM8K homework stream with a simulated student
 ```
 
-## Where the rest is documented
-
-[The openclawrl recipe page](../../docs/user-guide/recipes/openclawrl.rst) covers configuration and the serving stack, and the [example README](examples/openclawrl/README.md) records implementation details, the stream protocol, and the recorded run.
+The tests are in [`tests/recipes/openclawrl/`](../../tests/recipes/openclawrl/).

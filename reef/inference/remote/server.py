@@ -45,7 +45,9 @@ class RemoteInferenceServer:
     ``inference_url`` are all None (no engines run) or all set (one started
     engine stack). Each ``adapters`` entry maps the name of an adapter that the
     running engines loaded to the directory under ``work_dir`` it was loaded
-    from; the map is empty when no engines run.
+    from; the map is empty when no engines run. ``shared_filesystem`` is True
+    when the component sees the control plane's files at the same paths: then
+    a full-weight load may name a directory instead of uploading it.
     ``owner_sequence`` is the greatest positive serving-owner sequence accepted by this process, initially zero.
     Older owners cannot mutate its engines; the mark survives engine restarts but not a component restart.
     ``pins`` tracks acknowledged bindings and admitted requests on this event loop. ``session`` forwards requests
@@ -59,15 +61,25 @@ class RemoteInferenceServer:
     ``PUT engines`` starts ``engine`` with the input that the control plane
     sends, replacing running engines, and refuses any other backend name. The
     other control routes call the engines' ``InferenceBackend``, one at a time.
+    ``PUT weights`` loads an uploaded tar, or, with ``shared_filesystem`` and
+    full weights, the directory that its ``path`` query names, in place.
     ``instance_id`` names this process: ``PUT engines`` and ``GET health``
     report it, so the control plane sees a restarted component, which runs no
     engines. ``GET health`` reports whether engines run and never waits behind
     a control call: it observes their failures through ``InferenceService.poll``.
-    Full weight files are removed after the load, and an adapter's files when
-    it is unloaded or replaced.
+    Uploaded full weight files are removed after the load, and an adapter's files when it is unloaded or
+    replaced. A directory that a ``path`` names belongs to the control plane, so it stays.
     """
 
-    def __init__(self, *, engine: str, control_token: str, inference_token: str, work_dir: Path) -> None:
+    def __init__(
+        self,
+        *,
+        engine: str,
+        control_token: str,
+        inference_token: str,
+        work_dir: Path,
+        shared_filesystem: bool = False,
+    ) -> None:
         if not engine:
             raise ValueError("the remote inference component needs the engine backend it may start")
         if not control_token or not inference_token or control_token == inference_token:
@@ -76,6 +88,7 @@ class RemoteInferenceServer:
         self.control_token = control_token
         self.inference_token = inference_token
         self.work_dir = work_dir
+        self.shared_filesystem = shared_filesystem
         self.lock = asyncio.Lock()
         self.session: ClientSession | None = None
         self.pinned_session: ClientSession | None = None
@@ -433,19 +446,29 @@ class RemoteInferenceServer:
         runtime_load_id = request.query.get("runtime_load_id")
         if layout not in WEIGHT_LAYOUTS or (adapter_name is None) != (layout == "full"):
             raise web.HTTPBadRequest(text="weights need layout full, or layout adapter with an adapter_name")
-        directory = self.work_dir / uuid4().hex
-        archive = directory.with_suffix(".tar")
-        try:
-            with archive.open("wb") as stream:
-                # Write in a thread: a multi-gigabyte upload must not stall the requests this component forwards.
-                async for chunk in request.content.iter_chunked(UPLOAD_CHUNK_BYTES):
-                    await asyncio.to_thread(stream.write, chunk)
-            await asyncio.to_thread(unpack_archive, archive, directory)
-        except BaseException:
-            shutil.rmtree(directory, ignore_errors=True)
-            raise
-        finally:
-            archive.unlink(missing_ok=True)
+        path = request.query.get("path")
+        # Only an uploaded directory is this component's own, to remove after the load.
+        uploaded = path is None
+        if path is not None:
+            if not self.shared_filesystem:
+                raise web.HTTPBadRequest(text="this component reads no paths: start it with --shared-filesystem")
+            directory = Path(path)
+            if layout != "full" or not directory.is_absolute() or not directory.is_dir():
+                raise web.HTTPBadRequest(text="a path names the absolute directory of full weights on this host")
+        else:
+            directory = self.work_dir / uuid4().hex
+            archive = directory.with_suffix(".tar")
+            try:
+                with archive.open("wb") as stream:
+                    # Write in a thread: a multi-gigabyte upload must not stall the requests this component forwards.
+                    async for chunk in request.content.iter_chunked(UPLOAD_CHUNK_BYTES):
+                        await asyncio.to_thread(stream.write, chunk)
+                await asyncio.to_thread(unpack_archive, archive, directory)
+            except BaseException:
+                shutil.rmtree(directory, ignore_errors=True)
+                raise
+            finally:
+                archive.unlink(missing_ok=True)
         files = WeightFiles(directory, "full" if layout == "full" else "adapter")
         loaded = False
         try:
@@ -484,7 +507,7 @@ class RemoteInferenceServer:
                     raise
         finally:
             # Engines read full weights once; an adapter's files stay until it is unloaded.
-            if adapter_name is None or not loaded:
+            if uploaded and (adapter_name is None or not loaded):
                 shutil.rmtree(directory, ignore_errors=True)
         if adapter_name is not None:
             previous = self.adapters.get(adapter_name)

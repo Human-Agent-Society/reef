@@ -4,8 +4,15 @@ from __future__ import annotations
 
 import pytest
 
-from reef.api.serving import ENGINES, NONE, TRAINER, prepare_engine_serving, serving_mode, serving_runtime_config
-from reef.api.settings import ServiceSettings
+from reef.api.assembly.serving import (
+    ENGINES,
+    NONE,
+    TRAINER,
+    prepare_engine_serving,
+    serving_mode,
+    serving_runtime_config,
+)
+from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError
 from reef.core.weight_layout import ArtifactFormat
 from reef.inference.sglang.chat import SGLangInferenceHandler
@@ -130,7 +137,7 @@ def test_engines_load_tinker_snapshots_from_their_sampler_paths():
     # A Tinker artifact holds only its manifest: the engines load the adapter that TinkerSamplerWeights downloads.
     assert config["artifact_format"] == ArtifactFormat("adapter", 32, ("all",)).to_dict()
     assert config["weights"] == {
-        "module": "reef.tinker.weights:TinkerSamplerWeights",
+        "module": "reef.integration.tinker.weights:TinkerSamplerWeights",
         "config": {
             "cache_dir": "state/sampler-weights",
             "api_key_env": "TINKER_API_KEY",

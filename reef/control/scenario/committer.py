@@ -32,11 +32,13 @@ from reef.artifact.repository import StoredFiles
 from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotRestorableError
 from reef.artifact.sources import SourceFiles
 from reef.control.scenario.binding import ScenarioBinding
-from reef.control.scenario.snapshots import ScenarioSnapshots, ServedBesideArtifact
+from reef.control.scenario.snapshots import ScenarioSnapshots
+from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.core.activation import MadeArtifact
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents, validate_component_name
 from reef.core.errors import CommitPendingError, ReefError
+from reef.core.served_models import ServedBesideArtifact
 from reef.core.snapshot import ItemIdentity, RootSource
 from reef.observability.base import TrainingExperimentContext
 from reef.observability.commits import CommitExperimentObserver
@@ -51,7 +53,6 @@ from reef.storage.scenario.commits import (
     to_json_value,
 )
 from reef.storage.scenario.store import ScenarioStore, ScenarioStoreConflictError
-from reef.train.trainer import ComponentTrainer, Trainer
 from reef.train.types import NoArtifactPublication, PreparedCommit, SavedArtifactPublication, TrainingCommit
 
 logger = logging.getLogger(__name__)
@@ -934,7 +935,7 @@ class ScenarioCommitter:
         content = publication.artifact.content
         if content is not None:
             # The snapshot keeps the files. Content that stays is removed with its job's item
-            # (``reef.train.job_queue.discard_ended_content``), so a failure here loses nothing.
+            # (``reef.train.service.worker.discard_ended_content``), so a failure here loses nothing.
             try:
                 artifacts.repository.backend.discard_content(content)
             except ArtifactError:
@@ -1093,7 +1094,7 @@ class ScenarioCommitter:
 
         A flat scenario stages the content as the snapshot. A scenario of several components binds ``component``
         to the content (``stage_stored_combination``). No check runs here: the training service admitted the
-        checkpoint before it stored it (``reef.train.job_queue.TrainingJobWorker``).
+        checkpoint before it stored it (``reef.train.service.worker.TrainingJobWorker``).
         """
         if self._binding.components.single:
             return self._artifacts.stage(next_commit_number, content, parent=checkpoint)

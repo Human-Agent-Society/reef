@@ -2,13 +2,13 @@
 
 from dataclasses import dataclass
 
-from reef.core.reports.base import ReportBase
+from reef.core.reports.base import Report
 
 __all__ = ["ScoredRolloutReport"]
 
 
 @dataclass(frozen=True)
-class ScoredRolloutReport(ReportBase):
+class ScoredRolloutReport(Report):
     """One rollout carrying a finite numeric score."""
 
     score: float

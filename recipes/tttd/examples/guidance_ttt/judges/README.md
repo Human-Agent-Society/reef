@@ -8,7 +8,7 @@ The judge must listen on an interface reachable through that host gateway.
 
 The services accept multipart `POST /submit` with `pid`, `lang`, and `code`.
 They return a submission ID in `sid`. `GET /result/<sid>` returns the result.
-`GET /health` checks the HTTP service. Bootstrap verification checks the evaluator itself.
+`GET /health` checks the Reef server. Bootstrap verification checks the evaluator itself.
 
 | Field | Meaning |
 |---|---|

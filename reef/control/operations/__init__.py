@@ -7,6 +7,8 @@ reads the request, calls one operation, and writes the response.
   collections and a scenario's benchmarks, and ``tasks`` its task archives and a scenario's task listing.
 - ``data_transfer`` imports and exports items, and ``data_service`` holds the worker of the data service.
 - ``artifact_evaluations`` handles the evaluations of an artifact that a client asks for.
+  ``evaluation_results`` ends them as their rollouts end, and ``evaluation_trajectories`` reads the model calls of
+  their rollouts as trajectories.
 - ``artifact_imports`` imports an artifact into a scenario.
 - ``scenario_files`` reads a scenario's artifact files.
 - ``samples`` and ``sample_processing`` read a scenario's training samples and the work that makes them.

@@ -9,9 +9,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from reef.train.learning_rate import LearningRateScheduleState
-from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.distill import DistillAlgorithm
-from reef.train.slime_backend.loss_families import (
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
+from reef.train.slime_backend.objectives.distill import DistillAlgorithm
+from reef.train.slime_backend.objectives.loss_families import (
     UnknownLossFamilyError,
     reset_objective_paths,
     resolve_args_loss_family,
@@ -20,7 +20,7 @@ from reef.train.slime_backend.loss_families import (
 
 #: ``--custom-loss-function-path`` of a custom-loss family with score centering on;
 #: the family's own path moves to ``args.reef_score_centering_base_loss_path``.
-SCORE_CENTERED_CUSTOM_LOSS_PATH = "reef.train.slime_backend.score_centering.term.score_centered_custom_loss"
+SCORE_CENTERED_CUSTOM_LOSS_PATH = "reef.train.slime_backend.objectives.score_centering.term.score_centered_custom_loss"
 
 _WORKER_METRICS: dict[str, float] = {}
 _WORKER_STEP_METRICS: list[dict[str, float]] = []
@@ -380,7 +380,7 @@ def _install_score_centering(args) -> None:
         return
     from slime.backends.megatron_utils import loss
 
-    from reef.train.slime_backend.score_centering.term import add_score_centering
+    from reef.train.slime_backend.objectives.score_centering.term import add_score_centering
 
     # Installed whatever the startup family's loss type: a job may switch to a
     # policy-loss family, and the wrapper only runs for Slime's policy loss.

@@ -1,80 +1,72 @@
-HTTP API: status, status codes and browser access
-=================================================
+HTTP API: status
+================
 
-Use ``/healthz`` to check a process and ``/reef/status`` to inspect its scenarios.
+A probe checks that a process answers; the status route shows the state of the scenarios that a deployment has
+loaded. Job and startup details have their own routes: `jobs <http-api-training.rst#get-reef-scenarios-scenario-jobs>`__
+and `inference status <http-api-inference.rst#get-reef-scenarios-scenario-inference-status>`__.
 
-Health
-------
+``GET /healthz``
+----------------
 
-``GET /healthz`` returns ``{"ok": true}`` without authentication. In external routing mode, inference also exposes
-`GET /readyz <configuration-routing.rst#external-router-lifecycle>`__ to check request readiness.
+Says that the process answers. It is not a check of the scenarios or the engines.
 
-Status
-------
+**Served by:** every service
 
-``GET /reef/status`` returns deployment state. This excerpt shows where to find a scenario's active and training selections.
+**Request:** no body and no token.
+
+**Response:** 200 with ``{"ok": true}``.
+
+``GET /readyz``
+---------------
+
+Says whether a routed inference service can send requests to its router. Only the `external router lifecycle
+<configuration-routing.rst#external-router-lifecycle>`__ adds it.
+
+**Served by:** `inference <services.rst#inference>`__
+
+**Request:** no body and no token.
+
+**Response:** ``{"ready": <boolean>}``: 200 when ready, else 503.
+
+``GET /reef/status``
+--------------------
+
+Reads the state of the deployment and of each loaded scenario that trains.
+
+**Served by:** `control <services.rst#control>`__
+
+**Request:** no body.
+
+**Response:** 200:
+
+.. container:: config
+
+   ``loaded_scenarios`` : integer
+       The scenarios in memory.
+
+   ``scenarios`` : object
+       Per scenario: ``commit_number``, ``artifacts`` (each component's ``active`` and ``training_start``),
+       ``served_artifact_id`` (null until a route is published), ``training_mode``, ``last_training_commit``,
+       ``job_data_ready``, ``artifact_head_sync``, ``inference_admission`` and ``pipeline``, the state of the
+       training pipeline. ``processor`` is the older name of ``pipeline`` and holds the same object. Optional:
+       ``training_jobs``, ``finished_jobs``, ``adapter_runtime_load_id`` and ``components``, the same block for each
+       trainer of a scenario with several.
+
+   ``serving`` : object
+       The adapter residency that the runtime of the weights reports, as ``{"adapters": ...}``; empty when the
+       recipe trains no weights or the runtime reports none.
+
+   ``error``, ``preload_errors`` : string, object
+       Failures of background work and of scenario preloads.
+
+**Example:**
+
+.. code:: bash
+
+   curl -sS http://127.0.0.1:8900/reef/status -H "Authorization: Bearer $REEF_TOKEN"
 
 .. code:: json
 
-   {
-     "loaded_scenarios": 1,
-     "scenarios": {
-       "hello-reef": {
-         "commit_number": 3,
-         "served_artifact_id": "A",
-         "artifacts": {"weights": {"active": "A", "training_start": "B"}}
-       }
-     }
-   }
-
-``error`` and ``preload_errors`` report asynchronous failures.
-Each scenario shows active/training artifacts, committed progress, training mode
-and processor readiness. ``served_artifact_id`` stays null until a route publishes.
-For multiple trainers, inspect ``components``. Use the dedicated
-`job <http-api-training.rst#training-jobs>`__ and
-`startup <http-api-inference.rst#startup-status>`__ routes for details.
-
-Status codes
-------------
-
-.. list-table::
-   :header-rows: 1
-   :widths: 14 86
-
-   * - Status
-     - Cause
-   * - 400
-     - Invalid body, missing scenario header, report schema error, or invalid artifact for serving or training.
-   * - 401
-     - Invalid or missing bearer token. Reef also accepts ``x-api-key`` when Authorization is absent. The two `harness pages <http-api-harness.rst#request-page>`__ also accept ``?key=``.
-   * - 403
-     - Routed request for an unconfigured scenario, target pin outside that scenario, rejected browser request, or upstream 403. Set per-scenario permissions at the gateway.
-   * - 404
-     - Unknown scenario, snapshot, artifact or adapter, or no configured model, harness recipe or served files.
-   * - 409
-     - Conflicting record content, selection change during a pending training commit, or an engine that aborted both attempts.
-   * - Upstream 4xx
-     - Reef preserves the message and statuses 400, 401, 403, 404, 408, 409, 422 and 429. Other upstream 4xx responses become 400.
-   * - 502
-     - Engine connection failure, upstream 5xx or invalid JSON object. The body gives the engine status and message, or its URL and connection error.
-   * - 503
-     - Unavailable store, failed record write, scenario capacity, or an unresolved artifact binding after retry. A full scenario cache or a route lost during retry includes ``Retry-After``.
-   * - 504
-     - Engine exceeded ``inference.timeout-s``.
-
-Browser consoles
-----------------
-
-Add exact trusted origins to the deployment YAML, then restart Reef. Omit paths, trailing slashes, credentials and wildcards.
-
-.. code:: yaml
-
-   reef:
-     console-origins: ["https://api.reefinfra.ai", "http://localhost:3000"]
-
-Without this setting, Reef sends no CORS headers. Unlisted origins are rejected when the setting is active.
-Listed origins can send GET, POST or DELETE with ``Authorization``, ``Content-Type`` and ``x-reef-scenario``.
-Preflight requests need no token. Actual requests use the service's configured authentication. CORS does not enable cookies.
-
-CORS applies to errors and streams and exposes ``x-reef-agent-record-id`` and ``x-reef-artifact-id``.
-Browser HTTPS and local network restrictions still apply. Clients without an ``Origin`` header are unaffected.
+   {"loaded_scenarios": 1,
+    "scenarios": {"hello-reef": {"commit_number": 3, "served_artifact_id": "A",
+                                 "artifacts": {"weights": {"active": "A", "training_start": "B"}}}}}

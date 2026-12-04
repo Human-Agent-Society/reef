@@ -8,7 +8,7 @@ reef:
   run-dir: ~/.reef/reefine/stack
 
 recipe:
-  implementation: recipes.beta.reefine:ReefineRecipe
+  implementation: recipes.beta.reefine.recipe:ReefineRecipe
   # The recipe uses the upstream runtime's model for evaluation as well as serving.
 
   config:
@@ -27,7 +27,6 @@ recipe:
       # --recipe.config.evolution.method.config.multimodal.api_key, else the upstream's when the upstream is this
       # gateway; without one those routes answer 501. For another gateway: preset: openai-compatible and its url.
       method:
-        module: recipes.beta.reefine:ReefineMethod
         config:
           trial_timeout_s: 300
           multimodal:
@@ -41,11 +40,10 @@ recipe:
       # No binary: at startup reef installs the descriptor's pinned pi under
       # ~/.local/share/reef-harness/pi. Set evolution.binary to a path to use an install of your own instead.
       evaluation:
-        # The floor runs the candidate alone on the health task and publishes it when the task passes: it checks
-        # that the tree still works (the model binding, the tools, the extensions load), not that the requested
-        # change does; the step page's design and review and the person judge the change itself.
-        policy: floor
-        scorer: recipes.beta.reefine.scorer:AnswerScorer
+        # The recipe's policy is the floor, and its scorer grades the health task. The floor runs the candidate
+        # alone on the health task and publishes it when the task passes: it checks that the tree still works
+        # (the model binding, the tools, the extensions load), not that the requested change does; the step
+        # page's design and review and the person judge the change itself.
         # On an adapter whose prompt is a Harbor task directory (terminus), the recipe runs the health task as
         # the directory recipes/beta/reefine/health instead, scored by its verifier's reward.
         tasks:
