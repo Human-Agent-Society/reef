@@ -2,6 +2,7 @@ import pytest
 
 from reef.inference.interfaces import StartupStep, StartupSteps
 from reef.inference.startup import report_startup, reported_steps
+from reef.storage.coordination.served_models import StartupReport
 
 
 def entry(artifact_id: str, phase: str, at: float, detail: str | None = None, estimate: float | None = None) -> dict:
@@ -18,14 +19,15 @@ def entry(artifact_id: str, phase: str, at: float, detail: str | None = None, es
 
 @pytest.mark.unit
 def test_reports_become_the_phases_of_their_artifact() -> None:
-    progress = [
+    entries = [
         entry("a", "prepare", 11.0, "Quantizing to NVFP4"),
         entry("b", "start", 12.0, "another artifact"),
         entry("a", "start", 20.0, "Waiting for a B200"),
         entry("a", "start", 25.0, "Downloading weights", 400.0),
         entry("a", "prepare", 26.0, "late"),
-        {"other": 1},
     ]
+    progress = [StartupReport.from_json(stored) for stored in entries]
+    assert [report.to_json() for report in progress] == entries
 
     running = reported_steps(progress, "a", 10.0, None)
     assert running == StartupSteps(

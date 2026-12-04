@@ -26,6 +26,27 @@ def host_sandbox() -> type[SandboxExecutor]:
     return SeatbeltExecutor if sys.platform == "darwin" else BwrapExecutor
 
 
+def selects_remote_executor(kind: object) -> bool:
+    """Whether ``kind`` selects a cloud sandbox provider: a key of ``REMOTE_EXECUTORS``, or a
+    ``package.module:ClassName`` reference, the third rule of ``reef.core.plugins.plugin_class_reference``."""
+    return isinstance(kind, str) and (kind in REMOTE_EXECUTORS or ":" in kind)
+
+
+def remote_executor_class(kind: str, *, setting: str) -> type[RemoteExecutor]:
+    """The ``RemoteExecutor`` subclass that ``kind`` selects: the class of a key of ``REMOTE_EXECUTORS``, or the
+    concrete subclass that a ``package.module:ClassName`` reference names.
+
+    Raise ``PluginConfigError``, which names ``setting``, as ``reef.core.plugins.resolve_plugin_class`` does: for an
+    unknown name, a reference that does not import, and a class that is not a concrete ``RemoteExecutor``.
+    """
+    return resolve_plugin_class(
+        kind,
+        builtins=REMOTE_EXECUTORS,
+        base=RemoteExecutor,  # type: ignore[type-abstract]  # the base is a value; the result is concrete
+        setting=setting,
+    )
+
+
 def remote_executor(
     kind: str,
     section: Mapping[str, object],
@@ -36,8 +57,7 @@ def remote_executor(
 ) -> RemoteExecutor:
     """The cloud sandbox executor of provider ``kind``, from the provider's options in ``section``.
 
-    ``kind`` is a key of ``REMOTE_EXECUTORS``, or the ``package.module:ClassName`` reference of another
-    ``RemoteExecutor`` subclass.
+    ``kind`` selects the provider's class as ``remote_executor_class`` does.
 
     ``section`` may hold other settings of its caller: only ``kind``'s own options
     (``RemoteExecutor.provider_options``) and the shared ``forward_ports`` and ``env_from`` are read. ``timeout_s``
@@ -46,12 +66,7 @@ def remote_executor(
     ``kind`` or a malformed option; the caller preflights the result.
     """
     try:
-        executor_class = resolve_plugin_class(
-            kind,
-            builtins=REMOTE_EXECUTORS,
-            base=RemoteExecutor,  # type: ignore[type-abstract]  # the base is a value; the result is concrete
-            setting="cloud sandbox",
-        )
+        executor_class = remote_executor_class(kind, setting="cloud sandbox")
     except PluginConfigError as exc:
         raise SandboxUnavailableError(str(exc)) from exc
     shared = executor_class.provider_options | {"forward_ports", "env_from"}
@@ -68,9 +83,11 @@ def build_executor(
 ) -> ProgramExecutor:
     """Build the executor a deployment selected.
 
-    ``executor`` is ``local`` (default), ``sandbox``, or a cloud sandbox (``e2b``, ``modal``). ``sandbox`` is the
-    host's local sandbox (``host_sandbox``): bubblewrap on Linux, Seatbelt on macOS. Each executor reads its
-    options from the ``sandbox`` section with its ``from_config``. The executor is
+    ``executor`` is ``local`` (default), ``sandbox``, or a cloud sandbox: ``e2b``, ``modal``, or the
+    ``package.module:ClassName`` reference of another ``RemoteExecutor`` subclass (``remote_executor_class``).
+    ``sandbox`` is the host's local sandbox (``host_sandbox``): bubblewrap on Linux, Seatbelt on macOS. Each
+    executor reads its options from the ``sandbox`` section with its ``from_config``. Raise ``PluginConfigError``
+    for a reference that names no usable class, and ``ReefError`` for another unknown ``executor``. The executor is
     preflighted at build so a hosted deployment that requires the sandbox
     fails to start, not at the first run. The caller binds the result to
     the program it runs with :meth:`ProgramExecutor.for_program`.
@@ -84,12 +101,12 @@ def build_executor(
     if not isinstance(section, Mapping):
         raise ReefError("evolution.sandbox must be a mapping")
     executor: ProgramExecutor
-    if isinstance(kind, str) and kind in REMOTE_EXECUTORS:
-        executor = REMOTE_EXECUTORS[kind].from_config(section, values)
+    if selects_remote_executor(kind):
+        executor = remote_executor_class(str(kind), setting="evolution.executor").from_config(section, values)
     elif kind == "sandbox":
         executor = host_sandbox().from_config(section, values)
     else:
         kinds = ", ".join(f"'{name}'" for name in ("local", "sandbox", *sorted(REMOTE_EXECUTORS)))
-        raise ReefError(f"unknown run executor {kind!r}; use one of {kinds}")
+        raise ReefError(f"unknown run executor {kind!r}; use one of {kinds} or 'package.module:ClassName'")
     executor.preflight()
     return executor

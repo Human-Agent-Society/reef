@@ -55,6 +55,8 @@ SANDBOX_MAX_TIMEOUT_S = 3600
 SANDBOX_RENEW_MARGIN_S = 300
 #: The header that carries a sandbox's traffic access token to a port of a private sandbox.
 TRAFFIC_ACCESS_TOKEN_HEADER = "e2b-traffic-access-token"
+#: The arguments of ``Sandbox.create`` that ``E2BExecutor.open`` sets; ``sandbox_options`` must not name them.
+SANDBOX_CREATE_ARGUMENTS = frozenset({"template", "timeout", "api_key", "metadata"})
 
 
 def template_alias(adapter: str, version: str) -> str:
@@ -166,11 +168,28 @@ class E2BExecutor(RemoteExecutor):
                     raise SandboxUnavailableError("E2B startup probe could not be cleaned up") from exc
         object.__setattr__(self, "validated", True)
 
+    def sandbox_options(self) -> dict[str, Any]:
+        """Return extra keyword arguments passed to ``Sandbox.create``.
+
+        :meth:`open` sets ``SANDBOX_CREATE_ARGUMENTS`` itself, and refuses options that name one of them.
+        """
+        return {}
+
+    def check_sandbox(self, sandbox: Any) -> None:
+        """Inspect a newly created sandbox before port forwarding starts.
+
+        Raise :class:`ProgramLaunchError` to refuse the sandbox; :meth:`open` kills it.
+        """
+
     def open(self) -> E2BSession:
         if not self.template:
             raise ProgramLaunchError("an E2B sandbox needs a template")
         from e2b import Sandbox
 
+        options = self.sandbox_options()
+        reserved = sorted(options.keys() & SANDBOX_CREATE_ARGUMENTS)
+        if reserved:
+            raise ProgramLaunchError(f"sandbox_options must not set {', '.join(reserved)}: E2BExecutor sets them")
         self.reap_once()
         try:
             if self.npm_package:
@@ -181,9 +200,18 @@ class E2BExecutor(RemoteExecutor):
                 timeout=min(int(self.timeout_s + SANDBOX_MARGIN_S), SANDBOX_MAX_TIMEOUT_S),
                 api_key=self.api_key,
                 metadata=self.labels(),
+                **options,
             )
         except Exception as exc:
             raise ProgramLaunchError(f"the E2B sandbox did not start: {exc}") from exc
+        try:
+            self.check_sandbox(sandbox)
+        except BaseException:
+            try:
+                sandbox.kill()
+            except Exception:
+                logger.exception("failed to kill refused E2B sandbox")
+            raise
         session = E2BSession(sandbox, env=self.env)
         try:
             for index, port in enumerate(self.forward_ports):

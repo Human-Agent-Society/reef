@@ -9,8 +9,8 @@ import pytest
 from tests.support.conversations import conversation, turn
 
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.trajectories import make_trajectory
-from reef.core.trajectory_index import (
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.index import (
     CallKey,
     RequestValues,
     TrajectoryIndex,
@@ -21,7 +21,7 @@ from reef.core.trajectory_index import (
 )
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import record_item
-from reef.storage.sql.data import SQLiteDataStore
+from reef.storage.sql.data.store import SQLiteDataStore
 
 SYSTEM = {"role": "system", "content": "be brief"}
 USER = {"role": "user", "content": "海 🐟"}

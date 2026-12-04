@@ -5,19 +5,19 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import threading
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from reef_client.serve import CapturedTurn
+from tests.support.stand_in_reef import StandInReef
 
 from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest, RolloutScore
 from reef.core.records_types import ROLLOUT_HEADER
 from reef.core.tasks import HarborTask, TaskSplit, read_split_manifest, write_harbor_task, write_split_manifest
+from reef.execution.sandbox.prepared_images import PreparedImage, TaskImages
 from reef.execution.sandbox.task_environment import (
     HARBOR_E2B_ENVIRONMENT,
     HARBOR_MODAL_ENVIRONMENT,
@@ -48,70 +48,6 @@ MODAL_CONFIG = {
     "import_path": HARBOR_MODAL_ENVIRONMENT,
     "kwargs": {"sandbox_timeout_secs": 2 * 60 * 60},
 }
-
-
-class StandInReef:
-    """A Reef service that answers inference with a receipt and keeps every report it gets.
-
-    Chat Completions replies ``reply``; Responses replies it one ``output_text`` part per character, after a
-    reasoning item.
-    """
-
-    def __init__(self, *, refuse_reports: bool = False, refuse_inference: bool = False, reply: str = "ls") -> None:
-        self.inferences: list[dict[str, object]] = []
-        self.reports: list[dict[str, object]] = []
-        service = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
-                headers = {name.lower(): value for name, value in self.headers.items()}
-                if self.path in ("/v1/chat/completions", "/v1/responses"):
-                    service.inferences.append({"path": self.path, "headers": headers, "body": body})
-                    receipt = f"rec-{len(service.inferences)}"
-                    if refuse_inference:
-                        self.answer(401, {"error": {"message": "invalid service token"}})
-                    elif self.path == "/v1/responses":
-                        parts = [{"type": "output_text", "text": character} for character in reply]
-                        message = {"type": "message", "role": "assistant", "content": parts}
-                        output = [{"type": "reasoning", "summary": []}, message]
-                        self.answer(200, {"id": receipt, "output": output}, receipt=receipt)
-                    else:
-                        answer = {"id": receipt, "choices": [{"message": {"role": "assistant", "content": reply}}]}
-                        self.answer(200, answer, receipt=receipt)
-                elif self.path == "/reef/report":
-                    service.reports.append({"headers": headers, "body": body})
-                    if refuse_reports:
-                        self.answer(400, {"error": "references must identify an existing inference"})
-                    else:
-                        self.answer(200, {"agent_record_id": f"rep-{len(service.reports)}"})
-                else:
-                    self.answer(404, {"error": self.path})
-
-            def answer(self, status: int, document: dict[str, object], *, receipt: str | None = None) -> None:
-                payload = json.dumps(document).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                if receipt is not None:
-                    self.send_header("x-reef-agent-record-id", receipt)
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, format: str, *args: object) -> None:
-                return None
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-
-    @property
-    def url(self) -> str:
-        return f"http://127.0.0.1:{self.server.server_address[1]}"
-
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
 
 
 class StandInLab(TaskLab):
@@ -609,6 +545,41 @@ def test_docker_rollouts_start_with_no_build_first(reef: StandInReef, tmp_path: 
     rollouts = running.run_rollouts([RolloutRequest(running.harness, running.policy_model, str(task))] * 3)
     assert [rollout.reward for rollout in rollouts] == [1.0] * 3
     assert lab.builds == [], "Harbor builds one Docker image at a time"
+
+
+#: A synthetic prepared image of a task's environment, by digest.
+PREPARED = PreparedImage("environment", None, "registry.example/tasks/t1@sha256:" + "a" * 64, None, None, None)
+
+
+def test_a_task_with_prepared_images_starts_its_rollouts_from_them_with_no_build_first(
+    reef: StandInReef, tmp_path: Path
+) -> None:
+    prepared, plain = written_task(tmp_path / "tasks", "t1"), written_task(tmp_path / "tasks", "t2")
+    lab = StandInLab({"reward": 1.0})
+    images = TaskImages({str(prepared): (PREPARED,), str(plain): ()})
+    running = runner(reef, tmp_path, lab, concurrency=4, environment="e2b", task_images=images)
+    rollouts = running.run_rollouts(
+        [RolloutRequest(running.harness, running.policy_model, str(path)) for path in (prepared, plain) * 2]
+    )
+    assert [rollout.reward for rollout in rollouts] == [1.0] * 4
+    # A prepared image needs no build, so its rollouts wait for none; the other task builds once first, as before.
+    assert [build["task_path"] for build in lab.builds] == [plain]
+    environments = {call["task_path"].name: call["overrides"]["environment"] for call in lab.calls}
+    kwargs = {"prepared_images": [PREPARED.to_json()], "task_directory": str(prepared)}
+    assert environments == {"t1": {**E2B_CONFIG, "kwargs": kwargs}, "t2": E2B_CONFIG}
+
+
+def test_a_task_that_the_prepared_images_do_not_list_runs_no_rollout(reef: StandInReef, tmp_path: Path) -> None:
+    task = written_task(tmp_path / "tasks", "t1")
+    lab = StandInLab({"reward": 1.0})
+    # The same task name in another directory is another task.
+    images = TaskImages({str(tmp_path / "other" / "t1"): (PREPARED,)})
+    running = runner(reef, tmp_path, lab, environment="e2b", task_images=images)
+    with pytest.raises(ValueError, match="list no task at"):
+        running.run_rollouts([RolloutRequest(running.harness, running.policy_model, str(task))] * 2)
+    assert lab.calls == [] and lab.builds == []
+    with pytest.raises(TaskRolloutError, match="only an e2b runner starts prepared images"):
+        runner(reef, tmp_path, lab, environment="docker", task_images=images)
 
 
 def test_run_rollouts_refuses_a_directory_without_task_toml_before_any_build(

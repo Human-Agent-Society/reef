@@ -7,7 +7,7 @@ based regret as the Designer's signal.
 
 - ``generation``: the experience section (results sorted by regret into the frontier, the mastered and the
   out of reach), a generation's records and its report document.
-- ``generator``: ``SpadeTaskGenerator``, the Designer's generations through the generator service.
+- ``generator``: ``SpadeTaskGenerator``, the Designer's generations through the generator.
 
 The Designer's own training follows.
 """
