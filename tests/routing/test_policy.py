@@ -42,13 +42,12 @@ from reef.api.lifecycle import REQUEST_ACCEPTANCE, LifecycleSettings
 from reef.api.request_handling import RequestHandling
 from reef.config.settings import ServiceSettings
 from reef.inference.http import HttpInferenceHandler, RequestHeadersFactory
-from reef.routing.deployment_controller import (
+from reef.routing.managed.deployment_controller import (
     RoutingDeploymentController,
     RoutingDeploymentError,
     RoutingReadinessTimeoutError,
 )
-from reef.routing.manifest import RoutingAdapter, RoutingSnapshot
-from reef.routing.policy import (
+from reef.routing.managed.policy import (
     PolicyState,
     PolicyStateStore,
     RouterManagementClient,
@@ -56,9 +55,10 @@ from reef.routing.policy import (
     RouterRuntime,
     document_etag,
 )
-from reef.routing.reef_lifecycle_client import LifecycleStatus, RoutingControlError, RoutingControlTimeoutError
-from reef.routing.renderer import ManagedRoutingRender, generate
-from reef.routing.settings import RoutingDeploymentSettings
+from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingControlError, RoutingControlTimeoutError
+from reef.routing.managed.renderer import ManagedRoutingRender, generate
+from reef.routing.managed.settings import RoutingDeploymentSettings
+from reef.routing.manifest import RoutingAdapter, RoutingSnapshot
 
 pytestmark = pytest.mark.unit
 
@@ -852,7 +852,7 @@ def test_a_trickling_management_reply_ends_at_its_deadline(case: PolicyCase, tri
 def test_time_spent_encoding_or_decoding_counts_against_the_call_deadline(
     case: PolicyCase, monkeypatch: pytest.MonkeyPatch, slow_step: str
 ) -> None:
-    import reef.routing.policy as policy_module
+    import reef.routing.managed.policy as policy_module
 
     management = case.controller.management
     assert management is not None

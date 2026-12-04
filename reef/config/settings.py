@@ -23,7 +23,7 @@ from reef.core.config import ConfigArgument, config_arguments, config_metadata, 
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.trials import TrialObserver
 from reef.evaluation.service.worker import ON_STOP_CHOICES, check_finish_timeout
-from reef.routing.settings import RoutedServiceSettings, RoutingDeploymentSettings
+from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
 from reef.storage.data.segments import SegmentStore
 from reef.storage.data.store import JOB_DIRECTORY_TTL_SECONDS, DataStore
 from reef.storage.data.tasks import TaskFileStore

@@ -14,7 +14,7 @@ from aiohttp import web
 
 from reef.api.auth import normalize_tokens
 from reef.api.cors import configure_browser_access
-from reef.api.inference_service import deployment_replica
+from reef.api.inference.service import deployment_replica
 from reef.api.lifecycle import (
     LifecycleSettings,
     PendingWrites,

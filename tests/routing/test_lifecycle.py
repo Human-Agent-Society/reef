@@ -57,15 +57,15 @@ from reef.api.request_handling import RequestHandling
 from reef.api.routes.payload import read_object
 from reef.config.settings import ServiceSettings
 from reef.core import AgentRecord
-from reef.routing.deployment_controller import RoutingDeploymentController
-from reef.routing.manifest import RoutingAdapter, RoutingDecision, RoutingSnapshot
-from reef.routing.reef_lifecycle_client import (
+from reef.routing.managed.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.reef_lifecycle_client import (
     CANDIDATE_CHECK_PATH,
     LifecycleStatus,
     ReefLifecycleClient,
     RoutingControlError,
 )
-from reef.routing.settings import RoutingDeploymentSettings
+from reef.routing.managed.settings import RoutingDeploymentSettings
+from reef.routing.manifest import RoutingAdapter, RoutingDecision, RoutingSnapshot
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import AppendResult, RecordConflictError
 

@@ -9,6 +9,7 @@
   training framework. ``services`` builds the process of one service (``reef serve --service NAME``), and
   ``serving`` reads how a weight-training deployment serves its snapshots.
 - ``routes`` holds the HTTP routes, and ``pages`` the HTML pages that two of them serve.
+- ``inference`` holds the HTTP process of the inference service.
 
 Everything HTTP lives here, and only the HTTP parts live in the HTTP layer.
 ``RequestHandling`` is the transport-free core — it parses ``x-reef-*``

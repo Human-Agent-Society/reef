@@ -7,7 +7,7 @@ import logging
 
 from aiohttp import web
 
-from reef.api.inference_service import ARTIFACT_HEADER, RECORD_HEADER, SSERelay
+from reef.api.inference.service import ARTIFACT_HEADER, RECORD_HEADER, SSERelay
 from reef.api.lifecycle import ADMITTED_ROUTING, REQUEST_ACCEPTANCE
 from reef.api.request_handling import RequestHandling
 from reef.api.routed_inference import RoutedAttempt, RoutedInference

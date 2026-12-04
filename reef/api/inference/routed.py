@@ -16,7 +16,7 @@ from dataclasses import replace
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
-from reef.api.inference_service import ServedModelsCache
+from reef.api.inference.service import ServedModelsCache
 from reef.api.lifecycle import PendingWrites
 from reef.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
 from reef.api.routes.routed_chat import serve_routed_chat
@@ -26,10 +26,10 @@ from reef.core.records_types import SCENARIO_HEADER, AgentRecord
 from reef.observability.operations import OperationMetrics
 from reef.recipe import Recipe
 from reef.recipe.deployment import harness_adapter
+from reef.routing.managed.policy import RouterManagementClient, RouterPolicyError
+from reef.routing.managed.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV
 from reef.routing.manifest import RoutingAdapter, RoutingRequestError, RoutingSnapshot, is_router_config_hash
-from reef.routing.policy import RouterManagementClient, RouterPolicyError
 from reef.routing.preview import PreviewSettings, RoutingPreviewClient
-from reef.routing.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV
 from reef.routing.selection import TargetSelector
 from reef.storage.scenario.store import ScenarioStorage
 

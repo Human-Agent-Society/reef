@@ -16,10 +16,10 @@ from tests.routing.routing_fakes import DOMAIN_LABELS, FakeRuntime, write_domain
 
 from reef.config.parsing import normalize_service_config, service_config_from_mapping
 from reef.config.settings import ServiceSettings
-from reef.routing.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.renderer import ManagedRoutingRender, generate, render_external
+from reef.routing.managed.settings import RoutingDeploymentSettings, routing_deployment_settings
 from reef.routing.manifest import RoutingSnapshot
-from reef.routing.renderer import ManagedRoutingRender, generate, render_external
-from reef.routing.settings import RoutingDeploymentSettings, routing_deployment_settings
 
 pytestmark = pytest.mark.unit
 LABELS = {

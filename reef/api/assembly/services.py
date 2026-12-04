@@ -6,7 +6,7 @@ processes on several hosts, SQLite for processes on one host. The services are:
 - ``control``: owns the scenarios. It answers the Reef HTTP API, commits new versions, decides which version serves,
   and queues work for the other services.
 - ``inference``: starts selected artifacts, writes ``served_models``, answers model requests, and appends their records
-  (``reef.api.inference_service``).
+  (``reef.api.inference.service``).
 - ``samples``: makes the samples of record selections from the samples queue.
 - ``training``: runs the jobs of the jobs queue on the training component.
 - ``evaluation``: runs the evaluation rollouts of the evaluations queue; it asks inference to serve each candidate.
@@ -46,8 +46,8 @@ from reef.api.assembly.server import (
     with_harness_components,
 )
 from reef.api.auth import evaluation_token_for
-from reef.api.inference_service import ServedModelsCache, add_inference_routes, deployment_replica
-from reef.api.routed_replica import ReplicaRecords, add_replica_routing
+from reef.api.inference.routed import ReplicaRecords, add_replica_routing
+from reef.api.inference.service import ServedModelsCache, add_inference_routes, deployment_replica
 from reef.api.web import service_application
 from reef.config.settings import ServiceSettings
 from reef.control.scenario.live_objects import RecipeChecks, ServedEndpoint, close_runtimes

@@ -29,9 +29,13 @@ from pathlib import Path
 import yaml
 
 from reef.core.errors import InternalError
-from reef.routing.containers import ContainerCommandError, ContainerEventStream, ContainerInventory, ContainerRuntime
-from reef.routing.manifest import MAX_READINESS_TIMEOUT_SECONDS, RoutingSnapshot, check_policy_change
-from reef.routing.policy import (
+from reef.routing.managed.containers import (
+    ContainerCommandError,
+    ContainerEventStream,
+    ContainerInventory,
+    ContainerRuntime,
+)
+from reef.routing.managed.policy import (
     CommittedPolicy,
     PendingPolicy,
     PolicyState,
@@ -41,16 +45,15 @@ from reef.routing.policy import (
     RouterRuntime,
     document_etag,
 )
-from reef.routing.preview import RESPONSE_WRITE_ALLOWANCE_SECONDS
-from reef.routing.reef_lifecycle_client import (
+from reef.routing.managed.reef_lifecycle_client import (
     MAX_SOCKET_PATH_BYTES,
     LifecycleStatus,
     ReefLifecycleClient,
     RoutingControlError,
     RoutingControlTimeoutError,
 )
-from reef.routing.registry import DeploymentOwnership, DeploymentRegistry
-from reef.routing.renderer import (
+from reef.routing.managed.registry import DeploymentOwnership, DeploymentRegistry
+from reef.routing.managed.renderer import (
     MANAGEMENT_TOKEN_ENV,
     SELECTION_TOKEN_ENV,
     ManagedRoutingRender,
@@ -59,7 +62,9 @@ from reef.routing.renderer import (
     router_configuration,
     write_private_document,
 )
-from reef.routing.settings import RoutedServiceSettings, RoutingDeploymentSettings
+from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
+from reef.routing.manifest import MAX_READINESS_TIMEOUT_SECONDS, RoutingSnapshot, check_policy_change
+from reef.routing.preview import RESPONSE_WRITE_ALLOWANCE_SECONDS
 
 logger = logging.getLogger(__name__)
 #: Consecutive failed router readiness checks before the router counts as failed.

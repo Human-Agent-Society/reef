@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from reef.config.loading import interpolate_config, interpolate_config_values
 from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.core.config import ConfigArgument, parse_config_values
-from reef.routing.settings import routing_deployment_settings
+from reef.routing.managed.settings import routing_deployment_settings
 
 
 def console_origins(values: Iterable[str]) -> tuple[str, ...]:

@@ -14,7 +14,7 @@ from tests.api.inference.served_artifacts import ArtifactEcho, two_artifacts
 from tests.support.serving import wait_for_serving
 
 from reef.api.app import create_app
-from reef.api.inference_service import (
+from reef.api.inference.service import (
     ARTIFACT_HEADER,
     BUCKET_COUNT,
     RECORD_HEADER,
