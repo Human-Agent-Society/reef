@@ -1,12 +1,12 @@
 """Dataset jobs on Slime: a prompt dataset that Slime rolls out, rewards and trains on its own.
 
-A task job runs in the same way, and its prompts are Harbor tasks (``reef.train.slime_backend.harbor_rollouts``).
+A task job runs in the same way, and its prompts are Harbor tasks (``reef.train.slime_backend.rollouts``).
 
 A dataset job has no samples and the job parameter ``dataset``:
 ``{"path": <JSONL>, "epochs": <positive int, default 1>}``. The JSONL is in
 Slime's prompt-data format, whose fields ``training.options`` names
 (``input-key``, ``label-key``, ``metadata-key``, ``apply-chat-template``). The
-deployment's loss family is ``slime`` (``reef.train.slime_backend.native``).
+deployment's loss family is ``slime`` (``reef.train.slime_backend.objectives.native``).
 
 The job's driver records the job in the save root's ``DATASET_FILE``:
 ``job_id``, ``path``, ``skip_rollouts`` (the job's rollouts trained before

@@ -7,8 +7,8 @@ the weights that the job trains and returns the training capture. Each rollout t
 (``rollout_sample``). Reef's serving takes no part.
 
 Tinker runs ``rollouts_per_task`` rollouts of each task before it trains (``run_train_tasks``), and answers on its
-sampler (``reef.train.tinker_backend.rollout``). On Slime, each rollout is one generate step of Slime's own training
-loop (``reef.train.slime_backend.harbor_rollouts``).
+sampler (``reef.train.tinker_backend.rollouts``). On Slime, each rollout is one generate step of Slime's own training
+loop (``reef.train.slime_backend.rollouts``).
 """
 
 from __future__ import annotations

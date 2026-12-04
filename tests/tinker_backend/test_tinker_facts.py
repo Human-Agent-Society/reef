@@ -10,25 +10,30 @@ from pathlib import Path
 
 import pytest
 from tests.support.hugging_face_hub import COMMIT
-from tests.tinker_backend.test_spindle_full import BASE
-from tests.tinker_backend.test_spindle_full import MODEL as SPINDLE_MODEL
-from tests.tinker_backend.test_spindle_full import SPINDLE, Exporter, SpindleClient
-from tests.tinker_backend.test_spindle_full import settings as spindle_settings
-from tests.tinker_backend.test_tinker_backend import MODEL, RemoteClient
+from tests.support.spindle import BASE
+from tests.support.spindle import MODEL as SPINDLE_MODEL
+from tests.support.spindle import SPINDLE, Exporter, SpindleClient
+from tests.support.spindle import settings as spindle_settings
+from tests.support.tinker_client import MODEL, RemoteClient
 
 from reef.artifact import REFERENCE_FILE, Artifact, HuggingFaceRevision
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.core.snapshot import RootSource
 from reef.core.weight_layout import ArtifactFormat
 from reef.train.component import ScenarioRoot, TrainingBackendFacts, TrainingComponent, training_backend_facts
-from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
+from reef.train.spindle_backend.component import SpindleFullTrainingComponent
+from reef.train.spindle_backend.facts import SpindleFullFacts
+from reef.train.spindle_backend.launch import SpindleFullDeployment
+from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.component import TinkerTrainingComponent
-from reef.train.tinker_backend.config import TinkerSettings
-from reef.train.tinker_backend.facts import SpindleFullFacts, TinkerFacts
-from reef.train.tinker_backend.full import SpindleFullTrainingComponent
-from reef.train.tinker_backend.launch import SpindleFullDeployment, TinkerDeployment
+from reef.train.tinker_backend.facts import TinkerFacts
+from reef.train.tinker_backend.launch import TinkerDeployment
+from reef.train.tinker_backend.parameters import TinkerJobDefaults, tinker_parameters_schema
+from reef.train.tinker_backend.settings import TinkerSettings
 
 ITEM = RootSource("item", item="upload-1", uri="file:///upload/", version="")
+#: The job defaults of a deployment that sets none of them: the defaults of ``TinkerServiceSettings``.
+DEFAULTS = TinkerJobDefaults(1, 1e-4, 0.0)
 
 
 def manifest_root(directory: Path, checkpoint: TinkerCheckpoint) -> ScenarioRoot:
@@ -90,7 +95,7 @@ def test_the_tinker_facts_of_a_config_answer_as_the_component_of_the_same_config
     config = {"type": TinkerDeployment.component_type, "state_dir": str(tmp_path / "state"), **options}
     # No API key: the facts need no client.
     facts = training_backend_facts(config, model_path=MODEL, environ={})
-    assert facts == TinkerFacts(MODEL, service, options["lora_rank"])
+    assert facts == TinkerFacts(MODEL, service, options["lora_rank"], DEFAULTS)
     assert facts.artifact_format is None
     assert facts.default_start_inputs == {
         "model": MODEL,
@@ -139,7 +144,7 @@ def test_the_spindle_facts_of_a_config_answer_as_the_component_of_the_same_confi
     }
     facts = training_backend_facts(config, model_path=SPINDLE_MODEL, environ={})
     revision = HuggingFaceRevision(SPINDLE_MODEL, commit)
-    assert facts == SpindleFullFacts(SPINDLE_MODEL, SPINDLE, revision)
+    assert facts == SpindleFullFacts(SPINDLE_MODEL, SPINDLE, revision, DEFAULTS)
     assert facts.artifact_format == ArtifactFormat("full")
     assert facts.default_start_inputs == {"model": base, "service": SPINDLE}
     component = SpindleFullTrainingComponent(SPINDLE_MODEL, settings, SpindleClient(), Exporter())
@@ -170,11 +175,35 @@ def test_the_spindle_facts_of_a_config_answer_as_the_component_of_the_same_confi
 @pytest.mark.unit
 def test_the_facts_check_their_values() -> None:
     with pytest.raises(ValueError, match="lora_rank must be a positive int"):
-        TinkerFacts(MODEL, None, 0)
+        TinkerFacts(MODEL, None, 0, DEFAULTS)
     with pytest.raises(ValueError, match="model must be a non-empty string"):
-        TinkerFacts("", None, 8)
+        TinkerFacts("", None, 8, DEFAULTS)
     with pytest.raises(ValueError, match="is not the repo of the base"):
-        SpindleFullFacts("other/model", SPINDLE, HuggingFaceRevision.parse(BASE))
+        SpindleFullFacts("other/model", SPINDLE, HuggingFaceRevision.parse(BASE), DEFAULTS)
+    with pytest.raises(TypeError, match="defaults must be a TinkerJobDefaults"):
+        TinkerFacts(MODEL, None, 8, None)
+    with pytest.raises(ValueError, match="batch_size must be a positive int"):
+        TinkerJobDefaults(0, 1e-4, 0.0)
+    with pytest.raises(ValueError, match="learning_rate must be positive"):
+        TinkerJobDefaults(1, 0.0, 0.0)
+
+
+@pytest.mark.unit
+def test_the_facts_state_the_default_job_parameters_of_the_deployment(tmp_path) -> None:
+    config = {
+        "type": TinkerDeployment.component_type,
+        "state_dir": str(tmp_path / "state"),
+        "lora_rank": 8,
+        "batch_size": 4,
+        "learning_rate": 0.001,
+    }
+    facts = training_backend_facts(config, model_path=MODEL, environ={})
+    defaults = facts.job_defaults("trajectory")
+    # kl_coef keeps the settings' default, which the deployment does not set.
+    assert defaults == {"batch_size": 4, "learning_rate": 0.001, "kl_coef": 0.0}
+    assert facts.job_defaults("task") == defaults
+    # A default that the schema does not admit would fail every job that took it.
+    assert set(defaults) <= set(tinker_parameters_schema("trajectory")["properties"])
 
 
 def test_the_facts_need_no_sdk_or_training_framework(tmp_path) -> None:

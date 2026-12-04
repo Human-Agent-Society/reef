@@ -1,25 +1,19 @@
-"""Self-Distillation Policy Optimization (arXiv:2601.20802): one method, one package.
+"""Self-Distillation Policy Optimization (arXiv:2601.20802): one method, one package, one file for each service.
 
-- ``recipe`` — the SDPO recipe class, its default job parameters and its
-  ``PipelineSpec``. Its report contract is ``report.SDPOReport``: the shared
-  :class:`reef.core.reports.TeacherContextReport` plus the rollout's
-  coordinates in the sampling step.
-- ``processor`` — the stages ``SDPOSamples`` (the grid, and the teacher's
-  renderer and windows) and ``SDPOJobData``, with
-  a whole sampling step as one batch: the teacher's request is composed once
-  the step's rollouts are known, from the reference's reprompt template.
-- ``slime`` — the Slime loss family: a thin family on the backend's
-  distillation base (``reef.train.slime_backend.distill``), which selects the
-  student's top-K ids, runs the self-teacher forward pass and computes the
-  per-token divergence. Imported by the Slime training component and workers only;
-  this package's public surface never loads it.
+- ``recipe`` — ``SDPORecipe``: the class of each step of the loop.
+- ``report`` — control: ``SDPOReport``, one scored attempt and its coordinates in the sampling step's grid.
+- ``samples`` — control: ``SDPOGrouping`` holds a step's reports until its grid is complete, and
+  ``SDPOSamples`` makes each attempt one sample.
+- ``jobs`` — control: ``SDPOJobData`` makes one step the data of one job. It takes the demonstration for each
+  attempt from a correct sibling and writes the teacher's request.
+- ``slime`` — the training service and its GPU workers: ``SdpoAlgorithm`` (every job trains; the settings and
+  the row of a sample), and the worker module with the self-teacher's pass and the loss on the student's top-K
+  ids. Only the workers import the worker module, which needs torch.
 """
 
-from recipes.sdpo.processor import SDPOJobData, SDPOSamples
+from recipes.sdpo.jobs import SDPOJobData
 from recipes.sdpo.recipe import SDPORecipe
 from recipes.sdpo.report import SDPOReport
-from reef.train.slime_backend.objectives import register_objective
-
-register_objective("sdpo", "recipes.sdpo.slime:SdpoObjective")
+from recipes.sdpo.samples import SDPOSamples
 
 __all__ = ["SDPOJobData", "SDPORecipe", "SDPOReport", "SDPOSamples"]

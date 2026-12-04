@@ -54,7 +54,7 @@ def test_startup_failure_reports_reason_and_logs_then_stops_processes(
             "depends_on": ["model"],
         },
     ]
-    monkeypatch.setattr(orchestrator, "validate_services", lambda config, path: services)
+    monkeypatch.setattr(orchestrator, "validate_processes", lambda config, path: services)
 
     with pytest.raises(SystemExit) as caught:
         cli_main(["serve", "-c", str(config_path)])
@@ -78,7 +78,7 @@ def test_startup_failure_reports_reason_and_logs_then_stops_processes(
     assert not (run_dir / "api.worker.json").exists()
 
 
-def test_sigterm_during_startup_stops_the_service_process(tmp_path: Path) -> None:
+def test_sigterm_during_startup_stops_the_reef_server_process(tmp_path: Path) -> None:
     pid_file = tmp_path / "service.pid"
     _write_stack(tmp_path / "stack.yaml", tmp_path / "logs")
     services = [
@@ -98,7 +98,7 @@ def test_sigterm_during_startup_stops_the_service_process(tmp_path: Path) -> Non
     script.write_text(
         "from reef.cli import main\n"
         "from reef.deploy import orchestrator\n"
-        f"orchestrator.validate_services = lambda config, path: {services!r}\n"
+        f"orchestrator.validate_processes = lambda config, path: {services!r}\n"
         "main(['serve', '-c', 'stack.yaml'])\n"
     )
     root = Path(__file__).resolve().parents[2]

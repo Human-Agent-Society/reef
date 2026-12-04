@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
-from reef.inference.provider_protocol import usage_of
+from reef_client.provider_protocol import usage_of
 
 #: Provider fields forwarded unchanged to native engines.
 NATIVE_REQUEST_KEYS = ("lora_path", "rid", "sglang_sampling_params", "vllm_sampling_params")
