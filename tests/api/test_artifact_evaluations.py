@@ -3233,7 +3233,7 @@ def test_a_changed_rollout_of_a_deleted_scenario_is_no_failure(tmp_path: Path, c
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     try:
         evaluations = ArtifactEvaluations(dispatcher)
-        with caplog.at_level(logging.ERROR, logger="reef.control.operations.artifact_evaluations"):
+        with caplog.at_level(logging.ERROR, logger="reef.control.operations.evaluation_results"):
             evaluations.results.settle_changed("deleted-scenario", "evaluation-1")
         assert caplog.records == []
     finally:

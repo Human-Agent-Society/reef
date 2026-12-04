@@ -64,8 +64,12 @@ def main(arguments: list[str]) -> int:
     parser.add_argument("--grace-seconds", type=float, default=0.0)
     parser.add_argument("--stop-on-signal", action="store_true")
     parser.add_argument("--retire-group-after-exit", action="store_true")
-    parser.add_argument("command", nargs="+")
-    options = parser.parse_args(arguments)
+    # The command follows the first "--" whole, so argparse never reads its arguments, its own "--" included.
+    if "--" not in arguments or arguments.index("--") == len(arguments) - 1:
+        parser.error("give the command after --")
+    separator = arguments.index("--")
+    options = parser.parse_args(arguments[:separator])
+    command_arguments = arguments[separator + 1 :]
     stopping = False
 
     def request_stop(signum: int, frame: object) -> None:
@@ -75,7 +79,7 @@ def main(arguments: list[str]) -> int:
     if options.stop_on_signal:
         signal.signal(signal.SIGTERM, request_stop)
         signal.signal(signal.SIGINT, request_stop)
-    command = subprocess.Popen(options.command, close_fds=True)
+    command = subprocess.Popen(command_arguments, close_fds=True)
     deadline = None if options.timeout_seconds is None else time.monotonic() + options.timeout_seconds
     with selectors.DefaultSelector() as selector:
         selector.register(options.owner_fd, selectors.EVENT_READ)

@@ -82,6 +82,23 @@ def test_a_timeout_retires_the_group_while_the_owner_is_present(tmp_path: Path) 
         os.close(owner)
 
 
+def test_the_command_keeps_its_own_double_dash_and_option_like_arguments() -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        result = subprocess.run(
+            [sys.executable, str(owner_guard.SCRIPT), str(read_fd), "--", "printf", "%s|", "--", "--timeout-seconds"],
+            pass_fds=(read_fd,),
+            start_new_session=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    assert (result.returncode, result.stdout) == (0, "--|--timeout-seconds|")
+
+
 @pytest.mark.parametrize(("exit_code", "expected"), [(0, 0), (3, 3), (-signal.SIGTERM, 128 + signal.SIGTERM)])
 def test_the_guard_exits_with_the_status_of_a_command_that_exits(exit_code: int, expected: int) -> None:
     ending = f"os.kill(os.getpid(), {-exit_code})" if exit_code < 0 else f"sys.exit({exit_code})"
