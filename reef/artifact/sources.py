@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import stat
+import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -97,8 +98,11 @@ class S3PrefixFiles(SourceFiles):
     and have at least one component and no ``..`` component. Otherwise, raise ``ArtifactSourceError``.
     Each ``as_posix()`` path maps to one raw key. The suffixes ``./weights`` and ``weights`` both become
     ``weights``.
-    Raise ``ValueError`` if two distinct keys map to one path, a path is both a file and a folder,
-    or the prefix has no files.
+    Raise ``ValueError``, before any download, if two distinct keys map to paths that are equal after Unicode
+    canonical caseless matching (NFD, ``casefold``, NFD), such as ``weights`` and ``./weights``, ``Weights`` and
+    ``weights``, or the NFC and NFD forms of ``é``. A case-insensitive or normalizing filesystem would store
+    those paths as one file, and ``copy_into`` would overwrite one object with the other. Also raise
+    ``ValueError`` if a path is both a file and a folder, or the prefix has no files.
 
     ``paths()`` lists normalized paths in component order. ``key(path)`` returns the mapped raw key.
     ``read_bytes(path)`` reads that object's bytes. Both raise ``FileNotFoundError`` for paths absent from
@@ -116,6 +120,8 @@ class S3PrefixFiles(SourceFiles):
         self.bucket = bucket
         prefix = prefix if not prefix or prefix.endswith("/") else f"{prefix}/"
         self.keys: dict[str, str] = {}
+        # The raw key of each path, by the path's canonical caseless form.
+        caseless_keys: dict[str, str] = {}
         etags: list[tuple[str, str]] = []
         try:
             for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
@@ -128,9 +134,12 @@ class S3PrefixFiles(SourceFiles):
                     if not relative.parts or relative.is_absolute() or ".." in relative.parts:
                         raise ArtifactSourceError(f"{uri} holds an object outside its prefix: {item['Key']}")
                     path = relative.as_posix()
-                    if path in self.keys and self.keys[path] != item["Key"]:
+                    caseless = unicodedata.normalize("NFD", unicodedata.normalize("NFD", path).casefold())
+                    earlier = caseless_keys.setdefault(caseless, item["Key"])
+                    if earlier != item["Key"]:
                         raise ValueError(
-                            f"{uri} holds multiple objects for file {path}: {self.keys[path]}, {item['Key']}"
+                            f"{uri} holds multiple objects for file {path}: {earlier}, {item['Key']}. Keys must "
+                            "differ by more than './', letter case or Unicode normalization"
                         )
                     self.keys[path] = item["Key"]
                     etags.append((path, str(item["ETag"])))
