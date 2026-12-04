@@ -1,11 +1,13 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import langJson from "@shikijs/langs/json";
 import langPython from "@shikijs/langs/python";
 import langShellscript from "@shikijs/langs/shellscript";
 import langShellsession from "@shikijs/langs/shellsession";
 import langYaml from "@shikijs/langs/yaml";
+import GithubSlugger from "github-slugger";
+import { Marked } from "marked";
 import {
   RstDefinitionList,
   RstDefinitionListItem,
@@ -22,6 +24,7 @@ import {
 } from "rst-compiler";
 import { createHighlighterCoreSync } from "shiki/core";
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
+import { siteConfig } from "./site";
 
 export type TocItem = {
   id: string;
@@ -34,6 +37,7 @@ export type Doc = {
   title: string;
   description: string;
   content: string;
+  // The page's path in the repository: docs/<section>/<page>.rst or recipes/[beta/]<recipe>/README.md.
   sourcePath: string;
   toc: TocItem[];
 };
@@ -51,85 +55,103 @@ export type NavGroup = {
 };
 
 const docsRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
+const repoRoot = join(docsRoot, "..");
 
 const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<string> }> = [
   {
-    // What Reef is, what to install, the loop every later page assumes, and
-    // what is underneath it. Architecture sits last because it spends the
-    // vocabulary quickstart.rst teaches. The first entry is where /docs lands.
     title: "Getting Started",
     files: [
       "getting-started/intro.rst",
       "getting-started/installation.rst",
-      "getting-started/quickstart.rst",
-      "getting-started/harness-tutorial.rst",
-      "getting-started/core-loop.rst",
     ],
   },
   {
-    // Operating Reef: pick a method, run the lane it belongs to, keep the
-    // deployment running, and find out why it did not.
-    title: "User Guide",
+    title: "Core Guides",
+    files: [
+      "user-guide/use-reef.rst",
+      "developer-guide/write-a-recipe.rst",
+      "user-guide/evolve-your-model.rst",
+      "user-guide/evolve-your-harness.rst",
+      "user-guide/connect-an-agent.rst",
+      "user-guide/production.rst",
+    ],
+  },
+  {
+    title: "More Guides",
+    files: [
+      "user-guide/evolve-your-harness-memory.rst",
+      "developer-guide/write-an-algorithm.rst",
+      "developer-guide/production-interfaces.rst",
+      "user-guide/operate.rst",
+      "concepts/state-model.rst",
+    ],
+  },
+  {
+    title: "Recipes",
     files: [
       "user-guide/recipes.rst",
-      "user-guide/evolve-your-harness.rst",
-      "user-guide/evolve-your-model.rst",
-      "user-guide/tinker.rst",
       "user-guide/recipes/sft.rst",
-      "user-guide/recipes/sao.rst",
-      "user-guide/recipes/sdft.rst",
-      "user-guide/recipes/sdpo.rst",
-      "user-guide/recipes/opd.rst",
-      "user-guide/recipes/tttd.rst",
-      "user-guide/recipes/guidance-ttt.rst",
-      "user-guide/recipes/openclawrl.rst",
-      "user-guide/recipes/gepa.rst",
-      "user-guide/operate.rst",
-      "user-guide/troubleshooting.rst",
+      // Weight training
+      "../recipes/sao/README.md",
+      "../recipes/sdft/README.md",
+      "../recipes/sdpo/README.md",
+      "../recipes/opd/README.md",
+      "../recipes/tttd/README.md",
+      "../recipes/openclawrl/README.md",
+      // Harness evolution
+      "../recipes/gepa/README.md",
+      "../recipes/meta_harness/README.md",
+      "../recipes/ace/README.md",
+      "../recipes/reasoning_bank/README.md",
+      // The templates for a new recipe and a new example
+      "../recipes/minimal/README.md",
+      "../recipes/basic/README.md",
+      // Beta: weight training, harness evolution, then the task generators of generated tasks
+      "../recipes/beta/coral/README.md",
+      "../recipes/beta/reefine/README.md",
+      "../recipes/beta/autoenvscaling/README.md",
+      "../recipes/beta/continual_envs/README.md",
+      "../recipes/beta/spade/README.md",
     ],
   },
   {
-    // Writing your own method against Reef's contracts.
-    title: "Developer Guide",
-    files: [
-      "developer-guide/write-a-recipe.rst",
-      "developer-guide/write-a-harness-method.rst",
-      "developer-guide/harness-adapters.rst",
-      "developer-guide/sandboxes.rst",
-      "developer-guide/executors.rst",
-      "developer-guide/loss-families.rst",
-      "developer-guide/components.rst",
-      "developer-guide/processors.rst",
-    ],
-  },
-  {
-    title: "CLI Reference",
+    title: "Configuration Reference",
     files: [
       "reference/cli.rst",
       "reference/configuration.rst",
+      "reference/configuration-settings.rst",
+      "reference/configuration-inference.rst",
+      "reference/configuration-training.rst",
+      "reference/configuration-recipe.rst",
+      "reference/configuration-harness.rst",
+      "reference/configuration-generated-tasks.rst",
+      "reference/configuration-routing.rst",
+      "reference/configuration-observability.rst",
     ],
   },
   {
     title: "API Reference",
     files: [
+      "reference/services.rst",
       "reference/http-api.rst",
-      "reference/python-api.rst",
+      "reference/http-api-inference.rst",
+      "reference/http-api-records.rst",
+      "reference/http-api-scenarios.rst",
+      "reference/http-api-artifacts.rst",
+      "reference/http-api-training.rst",
+      "reference/http-api-evaluation.rst",
+      "reference/http-api-harness.rst",
+      "reference/http-api-data-items.rst",
+      "reference/http-api-data-upload.rst",
+      "reference/http-api-status.rst",
       "reference/glossary.rst",
-    ],
-  },
-  {
-    title: "Advanced Topics",
-    files: [
-      "advanced_topics/state-model.rst",
     ],
   },
   {
     title: "Contributing",
     files: [
       "contributing/codebase-structure.rst",
-      "contributing/adding-components.rst",
       "contributing/development.rst",
-      "contributing/testing.rst",
     ],
   },
 ];
@@ -140,13 +162,14 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
 const navigated = new Set<string>(navigationSources.flatMap((group) => group.files));
 // Pages live in one directory per navigation section, so a page's path names
 // its section and the URL follows the path.
-const sectionDirectories = ["getting-started", "user-guide", "user-guide/recipes", "developer-guide", "reference", "advanced_topics", "contributing"];
+const sectionDirectories = ["getting-started", "user-guide", "user-guide/recipes", "developer-guide", "reference", "concepts", "contributing"];
 const navigableSources = [
   ...readdirSync(docsRoot),
   ...sectionDirectories.flatMap((directory) =>
     readdirSync(join(docsRoot, directory)).map((name) => `${directory}/${name}`),
   ),
 ].filter((name) => name.endsWith(".rst"));
+// scripts/check-doc-links.mjs checks that every recipe README is listed too.
 const unnavigated = navigableSources.filter((name) => !navigated.has(name));
 if (unnavigated.length > 0) {
   throw new Error(
@@ -156,8 +179,11 @@ if (unnavigated.length > 0) {
 
 // Every page carries its path as its slug, so each one has a route of its own
 // and none of them claims /docs. That route redirects to docsIndexHref below.
-function slugFromSourcePath(sourcePath: string) {
-  return sourcePath.slice(0, -".rst".length);
+// A recipe's README is the page user-guide/recipes/<directory>, with hyphens
+// for underscores; a beta recipe's too.
+function slugFromNavigationPath(navigationPath: string) {
+  if (navigationPath.endsWith(".rst")) return navigationPath.slice(0, -".rst".length);
+  return `user-guide/recipes/${basename(dirname(navigationPath)).replaceAll("_", "-")}`;
 }
 
 function decodeHtml(value: string) {
@@ -327,13 +353,22 @@ function writeFlow(generatorState: RstGeneratorState, node: RstDirective, source
 // the key as a literal, with the default as an optional classifier
 // (``key`` : default). Each key gets an id, so rows are deep-linkable without
 // spending headings on them.
+// The row ids already written on each page. A key that repeats on one page, such as ``limit`` on two endpoints,
+// gets -2, -3 and so on, so that no two rows share an id and the first row keeps the plain one.
+const configIds = new WeakMap<RstGeneratorState, Map<string, number>>();
+
 function writeConfig(generatorState: RstGeneratorState, node: RstDirective, sourcePath: string) {
   const { items, fields } = containerParts(node, sourcePath);
   if (fields.length) throw new Error(`${sourcePath}: a config container takes no field`);
+  const used = configIds.get(generatorState) ?? new Map<string, number>();
+  configIds.set(generatorState, used);
   generatorState.writeLine('<div class="config-card">');
   for (const item of items) {
     const key = item.term.map((text) => text.textContent).join("");
-    const id = `cfg-${key.toLowerCase().replace(/[^a-z0-9_.-]+/g, "-")}`;
+    const base = `cfg-${key.toLowerCase().replace(/[^a-z0-9_.-]+/g, "-")}`;
+    const count = (used.get(base) ?? 0) + 1;
+    used.set(base, count);
+    const id = count === 1 ? base : `${base}-${count}`;
     generatorState.writeLine(
       `<div class="config-row" id="${escapeHtml(id)}"><code class="config-key">${escapeHtml(key)}</code>`,
     );
@@ -449,6 +484,30 @@ function compileRst(content: string, sourcePath: string) {
   return output.body;
 }
 
+// A README renders as on GitHub: GFM, with heading ids from github-slugger, so
+// the anchors of the repository's links hold on the site too. Code blocks get
+// the highlighting of the RST code directive.
+function compileMarkdown(content: string) {
+  const slugger = new GithubSlugger();
+  const markdown = new Marked({
+    gfm: true,
+    renderer: {
+      heading({ tokens, depth }) {
+        const html = this.parser.parseInline(tokens);
+        return `<h${depth} id="${escapeHtml(slugger.slug(plainHtml(html)))}">${html}</h${depth}>\n`;
+      },
+      code({ text, lang }) {
+        const language = lang?.match(/^[a-z0-9_+#.-]+/i)?.[0].toLowerCase() ?? "text";
+        return (
+          highlightedHtml(text, language) ??
+          `<pre class="code language-${escapeHtml(language)}">${escapeHtml(text).replace(/\n/g, "&#10;")}</pre>\n`
+        );
+      },
+    },
+  });
+  return markdown.parse(content, { async: false });
+}
+
 function heading(html: string, level: 1 | 2 | 3) {
   const match = html.match(new RegExp(`<h${level} id="([^"]+)">([\\s\\S]*?)</h${level}>`));
   if (!match) return undefined;
@@ -472,29 +531,36 @@ function tableOfContents(html: string) {
 // Pages without an authored summary continue to use their first paragraph.
 const docDescriptions: Partial<Record<string, string>> = {
   "getting-started/intro":
-    "Learn how Reef connects inference, feedback, and continual learning to evolve model weights or agent harnesses.",
+    "Train model weights or update an agent's harness from feedback.",
   "getting-started/installation":
-    "Install Reef for harness evolution on a laptop, GPU-based model training, or client-only access to an existing deployment.",
-  "getting-started/quickstart":
-    "Start Reef locally without a GPU, send an inference request, report feedback, and inspect the snapshot history.",
-  "getting-started/harness-tutorial":
-    "Start Reef, connect your coding agent, give feedback on a session, and see Reef evolve the agent's harness from it.",
+    "Install the service, GPU training image, or client.",
+  "user-guide/use-reef":
+    "One workload through the whole loop: call, report, train, serve.",
+  "developer-guide/write-a-recipe":
+    "Define a training method as four classes, each with a base class.",
   "user-guide/recipes":
-    "Compare Reef recipes for model training and harness evolution. Choose a method based on your workload, feedback, and compute requirements.",
+    "Choose a recipe for your workload, feedback and compute budget.",
   "user-guide/evolve-your-harness":
-    "Evolve agent rules, prompts, skills, and configuration with Reef. Evaluate candidate changes and publish accepted harness versions without a GPU.",
+    "A harness recipe from its ideas to its code, with GEPA.",
   "user-guide/evolve-your-model":
-    "Configure Reef to train model weights from feedback and serve accepted updates through the same inference endpoint.",
+    "A weight recipe from its ideas to its code, with SDFT.",
+  "user-guide/connect-an-agent":
+    "Connect a client or a coding agent, and write an adapter.",
+  "user-guide/production":
+    "Processes, state, training, serving and sandboxes for production.",
   "reference/http-api":
-    "Use the Reef HTTP API to send inference requests, report feedback, inspect scenarios, and manage model and harness artifacts.",
+    "Find routes for inference, feedback, scenarios, data and artifacts.",
 };
 
-function loadDoc(sourcePath: string): Doc {
-  const source = readFileSync(join(docsRoot, sourcePath), "utf8");
-  const content = compileRst(source, sourcePath);
+// A navigation entry is a path from docs/; a page's sourcePath is its path in
+// the repository.
+function loadDoc(navigationPath: string): Doc {
+  const sourcePath = posix.normalize(posix.join("docs", navigationPath));
+  const source = readFileSync(join(repoRoot, sourcePath), "utf8");
+  const content = sourcePath.endsWith(".md") ? compileMarkdown(source) : compileRst(source, navigationPath);
   const title = heading(content, 1)?.title;
   if (!title) throw new Error(`${sourcePath} is missing a level-one heading`);
-  const slug = slugFromSourcePath(sourcePath);
+  const slug = slugFromNavigationPath(navigationPath);
   const description = docDescriptions[slug] ?? plainHtml(content.match(/<p>([\s\S]*?)<\/p>/)?.[1] ?? "");
   return {
     slug,
@@ -508,12 +574,17 @@ function loadDoc(sourcePath: string): Doc {
 
 const docs = navigationSources.flatMap((group) => group.files.map(loadDoc));
 const docsBySlug = new Map(docs.map((doc) => [doc.slug, doc]));
+const collisions = docs.filter((doc) => docsBySlug.get(doc.slug) !== doc);
+if (collisions.length > 0) {
+  throw new Error(`Documentation pages with the URL of another page: ${collisions.map((doc) => doc.sourcePath).join(", ")}`);
+}
+const docsBySourcePath = new Map(docs.map((doc) => [doc.sourcePath, doc]));
 
 export const navigation: NavGroup[] = navigationSources.map((group) => ({
   title: group.title,
-  items: group.files.map((sourcePath) => {
-    const doc = docsBySlug.get(slugFromSourcePath(sourcePath));
-    if (!doc) throw new Error(`Documentation page not found: ${sourcePath}`);
+  items: group.files.map((navigationPath) => {
+    const doc = docsBySlug.get(slugFromNavigationPath(navigationPath));
+    if (!doc) throw new Error(`Documentation page not found: ${navigationPath}`);
     return {
       title: doc.title,
       description: doc.description,
@@ -533,6 +604,20 @@ export function getAllDocs() {
 
 export function getDoc(slug: string) {
   return docsBySlug.get(slug);
+}
+
+// Where a relative link of the page at sourcePath goes: a file that is a site
+// page becomes that page; any other file or directory of the repository becomes
+// its GitHub view.
+export function resolveDocHref(href: string, sourcePath: string) {
+  if (!href || href.startsWith("#") || /^[a-z][a-z0-9+.-]*:/i.test(href)) return href;
+  const [pathname, hash] = href.split("#");
+  const suffix = hash ? `#${hash}` : "";
+  const target = posix.normalize(posix.join(posix.dirname(sourcePath), decodeURIComponent(pathname))).replace(/\/$/, "");
+  const page = docsBySourcePath.get(target);
+  if (page) return `/docs/${page.slug}${suffix}`;
+  const directory = existsSync(join(repoRoot, target)) && statSync(join(repoRoot, target)).isDirectory();
+  return `${siteConfig.repository}/${directory ? "tree" : "blob"}/main/${target}${suffix}`;
 }
 
 export function getAdjacentDocs(slug: string) {

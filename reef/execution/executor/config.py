@@ -1,4 +1,8 @@
-"""Shared YAML executor selectors for services, training and rollout roles."""
+"""Shared YAML executor selectors for the roles of ``execution:``.
+
+The roles are ``services`` (the Reef server and the other processes that ``reef serve`` starts), ``generator`` (the
+generator process), ``training`` and ``rollout`` (Slime) and ``evolution`` (harness evolution workers).
+"""
 
 from __future__ import annotations
 
@@ -16,8 +20,20 @@ from reef.execution.executor.requirements import ExecutionRequirements
 class WorkerResources:
     """Optional per-worker requests; None preserves component defaults."""
 
-    cpus_per_worker: float | None = config_option(None, help="CPU allocation per worker.")
-    gpus_per_worker: float | None = config_option(None, help="GPU allocation per worker.")
+    cpus_per_worker: float | None = config_option(
+        None,
+        help=(
+            "CPU allocation per worker, a finite number of at least 0. Omitted keeps the component's "
+            "default, normally 1."
+        ),
+    )
+    gpus_per_worker: float | None = config_option(
+        None,
+        help=(
+            "GPU allocation per worker, a finite number of at least 0 and not below the component's "
+            "declared need. Omitted keeps the component's default, normally 0."
+        ),
+    )
 
     def __post_init__(self) -> None:
         ExecutionRequirements(
@@ -28,11 +44,23 @@ class WorkerResources:
 
 @dataclass(frozen=True)
 class ExecutorSettings:
-    backend: str = config_option("auto", help="Built-in executor, package.module:ClassName, or named profile.")
+    backend: str = config_option(
+        "auto",
+        help=(
+            "Built-in executor (auto, uni, mp or ray) or package.module:ClassName. With Slime, "
+            "execution.training refuses uni and mp."
+        ),
+    )
     options: Mapping[str, Any] = field(
         default_factory=dict, metadata=config_metadata("Backend-owned executor options.")
     )
-    workers: int | None = config_option(None, help="Number of workers; omitted uses the component requirement.")
+    workers: int | None = config_option(
+        None,
+        help=(
+            "Number of workers, a positive integer; omitted uses the component requirement. Only "
+            "execution.evolution takes more than 1: training and rollout refuse it."
+        ),
+    )
     resources: WorkerResources = field(default_factory=WorkerResources)
 
     def __post_init__(self) -> None:
@@ -90,9 +118,9 @@ def select_executor(
         raise ValueError(
             f"execution.{role}.workers/resources are not supported by Slime; use its model topology configuration"
         )
-    # The generator is one service controller like the rest; its role only lets a deployment place it apart.
+    # The generator is one process like the Reef server; its role only lets a deployment place it apart.
     if role in ("services", "generator") and settings.workers not in (None, 1):
-        raise ValueError(f"execution.{role}.workers must be 1; service replication is not supported")
+        raise ValueError(f"execution.{role}.workers must be 1; process replication is not supported")
     requires_resources = requires_resources or settings.resources != WorkerResources()
     if settings.backend != "auto":
         return ExecutorSelection(settings, "explicit backend/profile selection")
@@ -101,13 +129,13 @@ def select_executor(
     elif local_cuda and (requires_resources or settings.options):
         raise ValueError("auto cannot combine local CUDA visibility with cluster resource options")
     elif local_cuda:
-        backend, reason = "uni", "one service controller with local CUDA visibility"
+        backend, reason = "uni", "one process with local CUDA visibility"
     elif requires_resources or settings.options:
-        backend, reason = "ray", "service requests cluster resource/worker options"
+        backend, reason = "ray", "the process requests cluster resource/worker options"
     elif in_ray_placement_group:
-        backend, reason = "ray", "service is running inside a Ray placement group"
+        backend, reason = "ray", "the process runs inside a Ray placement group"
     else:
-        backend, reason = "uni", "one service controller with no cluster placement requirements"
+        backend, reason = "uni", "one process with no cluster placement requirements"
     return ExecutorSelection(replace(settings, backend=backend), reason)
 
 

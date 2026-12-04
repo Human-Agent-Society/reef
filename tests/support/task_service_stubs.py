@@ -1,4 +1,4 @@
-"""Test doubles for the generator service: a Harbor task document and a service in memory. Also the state of a task
+"""Test doubles for the generator: a Harbor task document and a service in memory. Also the state of a task
 generator in a SQLite scenario storage."""
 
 from __future__ import annotations
@@ -10,8 +10,9 @@ from pathlib import Path
 
 from reef.core.tasks import HarborTask, HarborTaskConflictError, HarborTaskError, read_harbor_task, write_harbor_task
 from reef.harness.harbor.rollouts import RolloutTurn, TaskRollout
-from reef.recipe.generated_tasks.processor import TASK_STORE_NAME, StoredGeneratorState
-from reef.record2sample.generator import (
+from reef.samples.generated_tasks.samples import StoredGeneratorState
+from reef.samples.generated_tasks.training import TASK_STORE_NAME
+from reef.samples.generator import (
     DesignerRequest,
     DuplicateTaskError,
     Generator,
@@ -22,7 +23,7 @@ from reef.record2sample.generator import (
     WrittenTask,
     content_hash,
 )
-from reef.storage.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 DOCUMENT = {
     "instruction": (
@@ -101,7 +102,7 @@ def rollout_turn(model: str | None, rollout: int, artifact_id: str | None = None
 
 
 class StandInGenerator(Generator):
-    """A generator service in memory: scripted refusals, checks and rewards; tasks written under a root."""
+    """A generator in memory: scripted refusals, checks and rewards; tasks written under a root."""
 
     def __init__(
         self,

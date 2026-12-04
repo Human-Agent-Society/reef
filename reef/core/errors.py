@@ -6,10 +6,14 @@ catch any domain error with one exception type. Each class name ends in
 :class:`InternalError` is the base of every failure that the caller's
 request did not cause. ``inference_aborted`` reads how a response reports
 an engine abort, for the service, the training pipeline and the training
-components alike.
+components alike. ``UpstreamLimit`` names the provider limit that refused a
+request, for the handler that reads the provider's reply and for the evaluation
+that acts on it.
 """
 
+import math
 from collections.abc import Mapping
+from enum import Enum
 
 
 class ReefError(Exception):
@@ -70,8 +74,24 @@ class TrainingStartRefusedError(ReefError):
     """A trainer cannot start training from the artifact it was given; nothing changed."""
 
 
+class UpstreamLimit(Enum):
+    """The kind of limit that refused a request, as the provider's status, ``Retry-After`` and structured fields say.
+
+    Values: ``RATE`` is a limit that ends with time, so the same request can pass later unchanged. ``PAYMENT`` is a
+    payment the provider requires for this request, so the same request does not pass again on its own. Each value is
+    also the error ``code`` with which the evaluation endpoint answers such a refusal.
+
+    Purpose: ``reef.inference.http.upstream_limit`` makes it from a provider's reply. The evaluation endpoint sends a
+    call that ``RATE`` refused again, and sends no call again that ``PAYMENT`` refused.
+    """
+
+    RATE = "rate_limit"
+    PAYMENT = "payment_required"
+
+
 class UpstreamStatusError(ReefError):
-    """An upstream service answered an inference request with an error status.
+    """An upstream service failed an inference request: it answered with an error status, or with a 2xx status
+    whose body is not one JSON object.
 
     Carries ``status`` so the service can hand the caller the upstream's own
     4xx and message rather than collapsing both into an opaque 500. That
@@ -79,11 +99,40 @@ class UpstreamStatusError(ReefError):
     (shrinking ``max_tokens`` when the engine reports a context overflow, for
     instance), and an opaque 500 leaves them retrying the identical request
     until they give up.
+
+    ``retry_after_seconds`` is the wait that the upstream asked for before the next try, from its ``Retry-After``
+    header: a finite number of seconds of at least 0, or None when the upstream named no valid wait. ``limit`` is the
+    limit that refused the request (``UpstreamLimit``), or None when the reply names none. The constructor raises
+    ``ValueError`` for another ``retry_after_seconds`` and ``TypeError`` for another ``limit``.
+
+    ``status`` is the status that the service hands its caller. ``is_unusable_answer`` tells which of the two
+    failures this is. When it is False, the upstream answered with an error status and ``status`` is that status.
+    When it is True, the upstream answered with a 2xx status whose body is not one JSON object: ``status`` is 502,
+    and ``retry_after_seconds`` and ``limit`` are None. The upstream processed that request, so a caller that sends
+    a refused request again does not send this one again. The constructor raises ``ValueError`` for another
+    combination. ``HttpInferenceHandler.post_json`` makes both kinds, and the evaluation endpoint reads the flag.
     """
 
-    def __init__(self, message: str, *, status: int) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int,
+        retry_after_seconds: float | None = None,
+        limit: UpstreamLimit | None = None,
+        is_unusable_answer: bool = False,
+    ) -> None:
         super().__init__(message)
+        if retry_after_seconds is not None and not (math.isfinite(retry_after_seconds) and retry_after_seconds >= 0):
+            raise ValueError("retry_after_seconds is a finite number of seconds of at least 0, or None")
+        if limit is not None and not isinstance(limit, UpstreamLimit):
+            raise TypeError("limit is an UpstreamLimit or None")
+        if is_unusable_answer and (status != 502 or retry_after_seconds is not None or limit is not None):
+            raise ValueError("an unusable answer has status 502, no retry_after_seconds and no limit")
         self.status = status
+        self.retry_after_seconds = retry_after_seconds
+        self.limit = limit
+        self.is_unusable_answer = is_unusable_answer
 
 
 class RuntimeConfigError(ConfigError):

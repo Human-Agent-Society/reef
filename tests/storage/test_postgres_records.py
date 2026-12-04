@@ -7,16 +7,17 @@ from threading import Barrier
 
 import pytest
 
+from reef.api.assembly.server import _recipe_owned_settings, build_dispatcher
+from reef.config.layout import translate_layout
+from reef.config.loading import load_config
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.core.errors import ReefError, ScenarioDeletedError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.snapshot import SnapshotRef
-from reef.service.assembly import _recipe_owned_settings, build_dispatcher
-from reef.service.deploy.config_utils import load_config
-from reef.service.deploy.deployment_config import translate_layout
-from reef.service.deploy.service_config import ServiceSettings, service_config_arguments, service_config_from_mapping
-from reef.storage.commits import CommitRecord
-from reef.storage.postgres import PostgresRecordDatabase, PostgresScenarioStorage, postgres_url
-from reef.storage.record_items import ItemRecordStore
+from reef.storage.scenario.commits import CommitRecord
+from reef.storage.scenario.record_items import ItemRecordStore
+from reef.storage.sql.scenario.postgres import PostgresRecordDatabase, PostgresScenarioStorage, postgres_url
 
 
 def record(record_id="first", scenario="math"):
@@ -105,9 +106,9 @@ def test_factory_commit_recovery_and_archive(postgres_config, tmp_path):
     "values",
     [
         {"record_backend": "unknown"},
-        {"record_backend": "reef.storage.scenario:ScenarioStorage"},
-        {"record_backend": {"module": "reef.storage.sqlite:SQLiteScenarioDatabase"}},
-        {"record_backend": {"module": "reef.storage.sqlite:SQLiteScenarioStorage", "options": {}}},
+        {"record_backend": "reef.storage.scenario.store:ScenarioStorage"},
+        {"record_backend": {"module": "reef.storage.sql.scenario.sqlite:SQLiteScenarioDatabase"}},
+        {"record_backend": {"module": "reef.storage.sql.scenario.sqlite:SQLiteScenarioStorage", "options": {}}},
         {"record_backend": "postgres"},
         {"record_database_url": "postgresql:///db"},
         {"record_backend": "postgres", "record_database_url": "sqlite:///local"},
@@ -124,17 +125,20 @@ def test_deployment_file_names_a_storage_plugin_with_its_config(tmp_path):
     path = tmp_path / "deployment.yaml"
     path.write_text(
         "recipe:\n  implementation: recipe\n"
-        "storage:\n  record_backend:\n    module: reef.storage.postgres:PostgresScenarioStorage\n"
+        "storage:\n  record_backend:\n    module: reef.storage.sql.scenario.postgres:PostgresScenarioStorage\n"
         "    config:\n      database_url: postgresql://user:secret@example.invalid/db\n"
         "  coordination_backend: postgres\n  record_database_url: postgresql://user:secret@example.invalid/db\n"
     )
     settings = service_config_from_mapping(translate_layout(load_config(path)))
     assert settings.record_backend == {
-        "module": "reef.storage.postgres:PostgresScenarioStorage",
+        "module": "reef.storage.sql.scenario.postgres:PostgresScenarioStorage",
         "config": {"database_url": "postgresql://user:secret@example.invalid/db"},
     }
     argument = next(argument for argument in service_config_arguments() if argument.name == "record_backend")
-    assert argument.parse("reef.storage.sqlite:SQLiteScenarioStorage") == "reef.storage.sqlite:SQLiteScenarioStorage"
+    assert (
+        argument.parse("reef.storage.sql.scenario.sqlite:SQLiteScenarioStorage")
+        == "reef.storage.sql.scenario.sqlite:SQLiteScenarioStorage"
+    )
     assert argument.parse('{"module": "a.b:C"}') == {"module": "a.b:C"}
 
 
@@ -156,6 +160,21 @@ def test_config_interpolation_and_credentials(monkeypatch, tmp_path):
     assert "secret" not in str(error.value)
 
 
+def test_a_postgres_url_ends_connections_to_a_server_that_stopped_answering():
+    url = postgres_url("postgresql://user:secret@db.example/reef?connect_timeout=3&sslmode=require")
+    assert url.drivername == "postgresql+psycopg"
+    # A value that the URL sets stays; the others get their defaults.
+    assert url.query == {
+        "connect_timeout": "3",
+        "sslmode": "require",
+        "keepalives": "1",
+        "keepalives_idle": "30",
+        "keepalives_interval": "10",
+        "keepalives_count": "3",
+        "tcp_user_timeout": "60000",
+    }
+
+
 @pytest.mark.parametrize("backend", ["sqlite", "postgres", "sqlite-plugin", "postgres-plugin"])
 def test_deployment_selects_record_backend(backend, request, tmp_path):
     values: dict = {}
@@ -163,11 +182,14 @@ def test_deployment_selects_record_backend(backend, request, tmp_path):
         url, schema = request.getfixturevalue("postgres_config")
         values = {"record_backend": backend, "record_database_url": url, "record_database_schema": schema}
     elif backend == "sqlite-plugin":
-        values = {"record_backend": "reef.storage.sqlite:SQLiteScenarioStorage", "coordination_backend": "sqlite"}
+        values = {
+            "record_backend": "reef.storage.sql.scenario.sqlite:SQLiteScenarioStorage",
+            "coordination_backend": "sqlite",
+        }
     elif backend == "postgres-plugin":
         url, schema = request.getfixturevalue("postgres_config")
         plugin = {
-            "module": "reef.storage.postgres:PostgresScenarioStorage",
+            "module": "reef.storage.sql.scenario.postgres:PostgresScenarioStorage",
             "config": {"database_url": url, "schema": schema},
         }
         # The records are record items, so a new host needs the data store in PostgreSQL too.
@@ -175,7 +197,7 @@ def test_deployment_selects_record_backend(backend, request, tmp_path):
             "record_backend": plugin,
             "coordination_backend": "postgres",
             "data_store": {
-                "module": "reef.storage.sql_data:PostgresDataStore",
+                "module": "reef.storage.sql.data.store:PostgresDataStore",
                 "config": {"database_url": url, "schema": f"{schema}_data"},
             },
             "record_database_url": url,

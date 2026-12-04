@@ -21,22 +21,22 @@ from tests.support.runtime_stubs import (
 from reef.artifact import DefaultStart, InMemoryRepositoryBackend
 from reef.artifact.repository import RepositoryBackendFactory
 from reef.artifact.sources import ArtifactSources
-from reef.dispatcher import Dispatcher
-from reef.pipeline_context import PipelineContext
+from reef.control.dispatcher import Dispatcher
+from reef.control.operations.data_service import DataWorker, data_jobs
+from reef.control.operations.data_transfer import ArchiveWriters
+from reef.control.scenario.live_objects import LiveObjects
 from reef.recipe import Recipe
 from reef.recipe.base import WeightTrainingRecipe
-from reef.record2sample import NoSamples, Record2Sample
-from reef.sample2job import Sample2Job, Sample2JobSettings
-from reef.scenario.live_objects import LiveObjects
-from reef.service.data_service import DataWorker, data_jobs
-from reef.service.data_transfer import ArchiveWriters
-from reef.service.task_import import DataScenarioStorage
-from reef.storage.sql_coordination import memory_coordination
-from reef.storage.sql_data import SQLiteDataStore
-from reef.storage.sqlite import SQLiteScenarioStorage
-from reef.storage.tasks import LocalTaskFileStore
+from reef.recipe.stages import PipelineSpec
+from reef.samples import NoSamples, Samples
+from reef.samples.context import PipelineContext
+from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.scenario.task_import import DataScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import JobData
-from reef.train.pipeline import PipelineSpec
+from reef.train.sample2job import Jobs, JobsSettings
 
 TOKEN = "upload-test-token"
 HEADERS = {"x-reef-scenario": "s", "Authorization": f"Bearer {TOKEN}"}
@@ -82,7 +82,7 @@ async def upload_trajectories(
     )
 
 
-class UploadJobData(Sample2Job):
+class UploadJobData(Jobs):
     accepts_trajectories = True
 
     @classmethod
@@ -91,10 +91,10 @@ class UploadJobData(Sample2Job):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
-        settings = Sample2JobSettings.parse(config, plugin_class=cls)
+        settings = JobsSettings.parse(config, plugin_class=cls)
         return cls(context, settings.buffer_size, settings.job_samples)
 
     def make_job_data(self, samples, data_id):
@@ -122,7 +122,7 @@ class UploadRecipe(WeightTrainingRecipe):
     starts from ``start``.
     """
 
-    batch_stage: type[Sample2Job] = UploadJobData
+    batch_stage: type[Jobs] = UploadJobData
     task_stage: type[NoSamples] = NoSamples
     batches: list[RecordedJob] = field(default_factory=list)
     #: The content of a new scenario's root snapshot.

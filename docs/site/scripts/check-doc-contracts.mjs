@@ -11,9 +11,11 @@ function read(path) {
 }
 
 const configSource = read("recipes/basic/local-sglang.yaml");
-const routesDirectory = resolve(repoRoot, "reef/service/routes");
+const routesDirectory = resolve(repoRoot, "reef/api/routes");
 const homeSource = read("docs/site/app/page.tsx");
-const wireGuide = read("docs/reference/http-api.rst");
+const httpApiPages = readdirSync(resolve(repoRoot, "docs/reference"))
+  .filter((name) => /^http-api.*\.rst$/.test(name))
+  .map((name) => `docs/reference/${name}`);
 const rootReadme = read("README.md");
 
 function readRouteFiles(directory) {
@@ -55,8 +57,15 @@ function readTerminologyFiles(directory, extensions) {
   });
 }
 
-// The routes of every app, and the routes that every app shares (``reef/service/web.py``: ``/healthz``).
-const routeFiles = [...readRouteFiles(routesDirectory), resolve(repoRoot, "reef/service/web.py")];
+// The routes of every app, the routes that every app shares (``reef/api/web.py``: ``/healthz``), the model routes
+// and the routed inference app's ``/readyz``. tests/contributing/test_http_api_docs.py checks the routes of the
+// built apps, which include the routes that this scan of literal paths cannot read.
+const routeFiles = [
+  ...readRouteFiles(routesDirectory),
+  ...["reef/api/web.py", "reef/api/inference/service.py", "reef/api/inference/routed.py"].map((path) =>
+    resolve(repoRoot, path),
+  ),
+];
 const routeSource = routeFiles.map(read).join("\n");
 
 const serviceConfig = configSource.match(/^reef:\s*\n((?:[ \t]+.*\n?)*)/m)?.[1];
@@ -65,16 +74,21 @@ if (!port) {
   throw new Error("Could not derive the Reef port from recipes/basic/local-sglang.yaml");
 }
 
-// A raw string route with a matcher, {step:\d{1,9}}, is the docs row's {step}.
+// A parameter whose matcher lists literal choices, {route:chat/completions}, is one docs path per choice; any other
+// matcher, {step:\d{1,9}}, is the docs heading's {step}.
 // A signed download (``add_signed_download(app, "...", handler)``) is a GET route too.
+function documentedPaths(path) {
+  const choice = path.match(/\{(\w+):([\w/-]+(?:\|[\w/-]+)*)\}/);
+  if (choice) return choice[2].split("|").flatMap((value) => documentedPaths(path.replace(choice[0], value)));
+  return [path.replace(/\{(\w+):(?:[^{}]|\{[^{}]*\})*\}/g, "{$1}")];
+}
 const routes = [
-  ...routeSource.matchAll(/app\.router\.add_(get|post)\(r?"([^"]+)"/g),
+  ...routeSource.matchAll(/app\.router\.add_(get|post|put|delete)\(\s*r?"([^"]+)"/g),
   ...[...routeSource.matchAll(/add_signed_download\(app, r?"([^"]+)"/g)].map(([match, path]) => [match, "get", path]),
-].map(([, method, path]) => ({
-  method: method.toUpperCase(),
-  path: path.replace(/\{(\w+):(?:[^{}]|\{[^{}]*\})*\}/g, "{$1}"),
-}));
-if (!routes.length) throw new Error("Could not derive aiohttp routes from reef/service/routes");
+].flatMap(([, method, path]) =>
+  documentedPaths(path).map((documented) => ({ method: method.toUpperCase(), path: documented })),
+);
+if (!routes.length) throw new Error("Could not derive aiohttp routes from reef/api/routes");
 
 const health = routes.find(({ method, path }) => method === "GET" && path.includes("health"))?.path;
 if (!health) throw new Error("Could not derive the Reef health route");
@@ -89,15 +103,15 @@ if (!homeSource.includes(`localhost:${port}${health}`)) {
 if (!rootReadme.includes(`127.0.0.1:${port}${health}`)) {
   failures.push(`README.md must use 127.0.0.1:${port}${health}`);
 }
-// Scoped to the Routes table, not the whole page: a route named only in the
-// prose of a later section still leaves the table an incomplete index.
-const routesTable = wireGuide.match(/\nRoutes\n-+\n([\s\S]*?)\n[A-Z][^\n]*\n-{3,}\n/)?.[1];
-if (!routesTable) {
-  throw new Error("Could not find the Routes table in docs/reference/http-api.rst");
-}
+// Each route heads one section of an HTTP API page: ``METHOD /path`` over an underline.
+const endpointHeadings = new Set(
+  httpApiPages.flatMap((page) =>
+    [...read(page).matchAll(/^``((?:GET|POST|PUT|DELETE) \/[^`\s]*)``\n([-~^])\2+$/gm)].map(([, endpoint]) => endpoint),
+  ),
+);
 for (const { method, path } of routes) {
-  if (!routesTable.includes(`\`${method} ${path}\``)) {
-    failures.push(`docs/reference/http-api.rst Routes table is missing the ${method} ${path} route`);
+  if (!endpointHeadings.has(`${method} ${path}`)) {
+    failures.push(`no docs/reference/http-api*.rst section is headed \`\`${method} ${path}\`\``);
   }
 }
 
@@ -147,8 +161,8 @@ const droppedIdentifiers = [
   // Earlier surface-runtime spellings stay removed.
   ["SurfaceRuntime", /\bSurfaceRuntime\b/],
   ["TrainingSurfaceRuntime", /\bTrainingSurfaceRuntime\b/],
-  // The old pairing interlock base's candidate type; the reported-feedback
-  // processor replaced it (recipe processor class names survive as adapters).
+  // The old pairing interlock base's candidate type; the record-to-sample stage
+  // for reported feedback replaced it (the recipes' stage class names survive as adapters).
   ["PairedCandidate", /\bPairedCandidate\b/],
   // The online_grpo example arm is gone. This scan covers reef/**.py only, so the
   // identifier stays mentionable in docs and benchmark history notes.
@@ -205,10 +219,10 @@ function terminologySource(path, source) {
   // Preserve SR's JSON field spelling only at its wire boundary and in its tests.
   // Surrounding text and identifiers still follow the repository's terminology.
   if ([
-    "reef/service/routing_preview.py",
-    "tests/reef_service/routing/routing_fakes.py",
-    "tests/reef_service/routing/test_routing_preview.py",
-    "tests/reef_service/routing/test_routing.py",
+    "reef/routing/preview.py",
+    "tests/routing/routing_fakes.py",
+    "tests/routing/test_routing_preview.py",
+    "tests/routing/test_routing.py",
   ].includes(path)) {
     source = source.replace(/(["'])selection_provenance(?=\1|\.)/g, "$1selection_metadata");
   }
@@ -253,8 +267,7 @@ const glossaryTerms = [
   "Feedback",
   "Recipe",
   "Recipe reference",
-  "Loss family",
-  "Training objective",
+  "Algorithm",
   "Snapshot chain",
   "Artifact",
   "Component",

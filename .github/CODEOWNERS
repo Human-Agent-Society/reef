@@ -16,9 +16,11 @@
 
 # Core product areas. Keep these entries separate so ownership can be
 # delegated one subsystem at a time as the maintainer group grows.
-/reef/service/ @BobbyZhouZijian @quao627
-/reef/scenario/ @BobbyZhouZijian @quao627
-/reef/dispatcher/ @BobbyZhouZijian @hanfeiyu
+/reef/api/ @BobbyZhouZijian @quao627
+/reef/deploy/ @BobbyZhouZijian @quao627
+/reef/control/ @BobbyZhouZijian @hanfeiyu
+/reef/control/scenario/ @BobbyZhouZijian @quao627
+/reef/control/operations/ @BobbyZhouZijian @quao627
 /reef/core/ @BobbyZhouZijian @quao627
 /recipes/basic/ @BobbyZhouZijian @quao627
 /third_party/ @BobbyZhouZijian @Benjamin-eecs
@@ -29,7 +31,6 @@
 /recipes/tttd/ @Benjamin-eecs @MikeZheng777
 /recipes/openclawrl/ @Benjamin-eecs @MikeZheng777
 /reef/train/harness_backend/ @Benjamin-eecs @hanfeiyu
-/tutorials/evolve-your-harness/ @Benjamin-eecs @quao627
 /recipes/gepa/ @simonucl @Benjamin-eecs
 
 # Runnable examples of the weight methods (the method packages above stay
@@ -53,14 +54,11 @@
 # Documentation defaults to these owners. Domain references override it.
 /docs/ @BobbyZhouZijian @Benjamin-eecs
 /docs/user-guide/evolve-your-harness.rst @Benjamin-eecs @quao627
-/docs/developer-guide/harness-adapters.rst @Benjamin-eecs @quao627
-/docs/developer-guide/write-a-harness-method.rst @Benjamin-eecs @quao627
+/docs/user-guide/connect-an-agent.rst @Benjamin-eecs @quao627
+/docs/user-guide/evolve-your-harness-memory.rst @Benjamin-eecs @quao627
 /docs/developer-guide/write-a-recipe.rst @Benjamin-eecs @quao627
 /docs/user-guide/recipes.rst @Benjamin-eecs @quao627
 /docs/user-guide/recipes/ @Benjamin-eecs @quao627
 /docs/user-guide/evolve-your-model.rst @hanfeiyu @MikeZheng777
-/docs/developer-guide/loss-families.rst @hanfeiyu @MikeZheng777
+/docs/developer-guide/write-an-algorithm.rst @hanfeiyu @MikeZheng777
 /docs/reference/cli.rst @BobbyZhouZijian @quao627
-# python-api.rst merges the former recipe/surface and batch/processor/preparer
-# pages, so it keeps both prior owners.
-/docs/reference/python-api.rst @Benjamin-eecs @hanfeiyu

@@ -11,20 +11,28 @@ from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.trajectories import policy_trajectory
 
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe, TTTDSamples, TTTDSettings
-from recipes.tttd.objective import adaptive_entropic_advantages
+from recipes.tttd.advantages import adaptive_entropic_advantages
+from recipes.tttd.samples import TTTDGrouping
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ReportValidationError
-from reef.core.trajectories import trajectory_reward
+from reef.core.trajectory.atif import trajectory_reward
 from reef.recipe.config import RecipeConfigError
 from reef.recipe.loading import load_recipe
-from reef.record2sample import NoSamples
-from reef.train import PipelineContext, Trainer
-from reef.train.pipeline import TrainingPipeline
-from reef.train.slime_backend.loss_families import resolve_loss_family
+from reef.recipe.stages import PipelineSpec
+from reef.samples import NoSamples
+from reef.train import PipelineContext
+from reef.train.objectives import RecipeObjectives
+from reef.train.sample2job import JobsSettings
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import TrajectorySample, trajectory_groups
+
+#: The objectives and loss families that the TTT-Discover recipe provides on Slime.
+TTTD = TTTDRecipe.objectives["slime"]
 
 
 class _ExperimentLogger:
@@ -92,7 +100,7 @@ def _processor(experiment_logger=None, job_samples=None) -> TrainingPipeline:
     record2sample = TTTDSamples(context, TTTDSettings(groups_per_step=2, rollouts_per_group=3))
     return TrainingPipeline(
         context,
-        record2sample=record2sample,
+        samples=record2sample,
         sample2job=TTTDJobData(context, record2sample, None, job_samples),
     )
 
@@ -101,6 +109,28 @@ def _recipe(config: dict) -> TTTDRecipe:
     recipe = load_recipe(TTTDRecipe, {"model": {"path": "Qwen/Qwen3-8B"}, **config}, {})
     assert isinstance(recipe, TTTDRecipe)
     return recipe
+
+
+@pytest.mark.unit
+def test_tttd_recipe_names_one_class_for_each_service() -> None:
+    from recipes.tttd.slime.algorithm import TttdAlgorithm
+    from recipes.tttd.tinker import TttdTinkerAlgorithm
+
+    # control: the report type. samples and control: the two stages.
+    assert _recipe({"data": {}}).report_type is TTTDGroupedRolloutReport
+    assert TTTDRecipe.pipeline_spec() == PipelineSpec(samples=TTTDSamples, sample2job=TTTDJobData)
+    # training: each job names the algorithm as its objective, and each backend imports its class by reference.
+    assert TTTDRecipe.default_parameters() == {"trajectory": {"objective": "tttd"}, "task": {"objective": "tttd"}}
+    slime, tinker = "recipes.tttd.slime.algorithm:TttdAlgorithm", "recipes.tttd.tinker:TttdTinkerAlgorithm"
+    assert TTTDRecipe.objectives == {
+        "slime": RecipeObjectives({"tttd": slime}, {"tttd": slime}),
+        "tinker": RecipeObjectives({"tttd": tinker}, {"tttd": tinker}),
+    }
+    assert (TttdAlgorithm.loss_family, TttdTinkerAlgorithm.loss_family) == ("tttd", "tttd")
+    assert TttdAlgorithm.worker_functions() == {
+        "token_advantages": "recipes.tttd.slime.worker:tttd_advantages",
+        "loss": "recipes.tttd.slime.worker:tttd_loss",
+    }
 
 
 @pytest.mark.unit
@@ -116,19 +146,27 @@ def test_tttd_pipeline_section_sets_the_grid_once_for_every_stage() -> None:
         }
     )
 
-    pipeline = recipe.stages().build(PipelineContext("discovery", report_type=recipe.report_type))
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("discovery", report_type=recipe.report_type))
 
-    assert isinstance(pipeline.record2sample, TTTDSamples)
+    assert isinstance(pipeline.samples, TTTDSamples)
     assert isinstance(pipeline.sample2job, TTTDJobData)
-    assert (pipeline.record2sample.groups_per_step, pipeline.record2sample.rollouts_per_group) == (2, 3)
+    grouping = pipeline.samples.grouping
+    assert isinstance(grouping, TTTDGrouping)
+    assert (grouping.groups_per_step, grouping.rollouts_per_group) == (2, 3)
     assert (pipeline.sample2job.groups_per_step, pipeline.sample2job.rollouts_per_group) == (2, 3)
-    assert pipeline.record2sample.assembly.settings.accept_multi_turn_policy_samples
+    assert pipeline.samples.exclusive_sources, "each report owns its inference record"
+    assert pipeline.samples.settings.accept_multi_turn_policy_samples
     assert pipeline.sample2job.max_job_samples == 6
+    # Each stage keeps its parsed settings.
+    assert pipeline.samples.settings == TTTDSettings(
+        groups_per_step=2, rollouts_per_group=3, accept_multi_turn_policy_samples=True
+    )
+    assert pipeline.sample2job.settings == JobsSettings()
 
 
 @pytest.mark.unit
 def test_tttd_default_grid_is_the_paper_grid() -> None:
-    pipeline = _recipe({"data": {}}).stages().build(PipelineContext("discovery"))
+    pipeline = TrainingPipeline.of(_recipe({"data": {}}).stages(), PipelineContext("discovery"))
 
     assert isinstance(pipeline.sample2job, TTTDJobData)
     assert (pipeline.sample2job.groups_per_step, pipeline.sample2job.rollouts_per_group) == (8, 64)
@@ -154,7 +192,7 @@ def test_tttd_refuses_the_grid_in_the_recipe_config(key: str) -> None:
 def test_tttd_refuses_a_bad_stage_config_when_the_pipeline_builds(pipeline: dict, message: str) -> None:
     recipe = _recipe({"data": {}, "pipeline": pipeline})
     with pytest.raises(PluginConfigError, match=message):
-        recipe.stages().build(PipelineContext("discovery", report_type=recipe.report_type))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("discovery", report_type=recipe.report_type))
 
 
 @pytest.mark.unit
@@ -183,18 +221,20 @@ def test_tttd_job_data_needs_the_tttd_sample_stage() -> None:
 @pytest.mark.unit
 def test_tttd_backend_contract_owns_its_dynamic_function_paths() -> None:
     pytest.importorskip("torch")
-    from reef.train.slime_backend.loss_families import resolve_objective_paths
+    from reef.train.slime_backend.objectives.loss_families import resolve_objective_paths
 
     args = SimpleNamespace(
         loss_family="tttd",
+        # The driver stamps the family's reference, which a worker imports.
+        loss_family_ref=TTTD.loss_families["tttd"],
         compute_advantages_and_returns=True,
         kl_coef=0.1,
     )
 
     resolve_objective_paths(args)
 
-    assert args.custom_loss_function_path.endswith("recipes.tttd.slime.objective.tttd_loss")
-    assert args.custom_advantage_function_path.endswith("recipes.tttd.slime.objective.tttd_advantages")
+    assert args.custom_loss_function_path.endswith("recipes.tttd.slime.worker.tttd_loss")
+    assert args.custom_advantage_function_path.endswith("recipes.tttd.slime.worker.tttd_advantages")
 
 
 @pytest.mark.unit
@@ -212,7 +252,7 @@ def test_tttd_backend_contract_owns_its_dynamic_function_paths() -> None:
     ],
 )
 def test_tttd_backend_contract_rejects_objective_drift(overrides, message) -> None:
-    tttd = resolve_loss_family("tttd")
+    tttd = resolve_loss_family("tttd", TTTD)
     values = {
         "compute_advantages_and_returns": True,
         "kl_coef": 0.1,
@@ -227,7 +267,7 @@ def test_tttd_backend_contract_rejects_objective_drift(overrides, message) -> No
 def test_tttd_accepts_any_positive_kl_coef() -> None:
     # The paper's 0.1 is a default, not an invariant: any positive coefficient
     # keeps the reference-model group alive and scales the KL correction.
-    tttd = resolve_loss_family("tttd")
+    tttd = resolve_loss_family("tttd", TTTD)
     tttd.validate_specific_args(
         SimpleNamespace(compute_advantages_and_returns=True, kl_coef=0.2),
         "reef.recipe=tttd",
@@ -289,7 +329,7 @@ def test_tttd_accepts_one_artifact_id() -> None:
 @pytest.mark.unit
 def test_tttd_rejects_and_releases_a_step_spanning_artifact_ids(caplog) -> None:
     processor = _processor()
-    with caplog.at_level("WARNING", logger="recipes.tttd.processor"):
+    with caplog.at_level("WARNING", logger="recipes.tttd.samples"):
         for group in range(2):
             for rollout in range(3):
                 version = "checkpoint-1" if (group, rollout) != (1, 2) else "checkpoint-2"
@@ -311,7 +351,7 @@ def test_tttd_rejects_and_releases_a_step_spanning_artifact_ids(caplog) -> None:
             "artifact_ids": ["checkpoint-1", "checkpoint-2"],
         }
     ]
-    retention = processor.record2sample.releasable_record_ids()
+    retention = processor.stage.releasable_record_ids()
     expected_ids = {
         f"{prefix}-0-{group}-{rollout}" for prefix in ("i", "r") for group in range(2) for rollout in range(3)
     }
@@ -320,7 +360,7 @@ def test_tttd_rejects_and_releases_a_step_spanning_artifact_ids(caplog) -> None:
 
 @pytest.mark.unit
 def test_tttd_caches_policy_samples_at_push(monkeypatch) -> None:
-    from reef.record2sample import assembly as reported_module
+    from reef.samples import assembly as reported_module
 
     calls = 0
     make_trajectory = reported_module.make_trajectory
@@ -367,7 +407,7 @@ def test_tttd_refuses_reports_before_their_inferences() -> None:
 def test_tttd_invalid_single_report_does_not_wait_for_missing_inference() -> None:
     processor = _processor()
     with pytest.raises(ReportValidationError):
-        processor.push(_report(0, processor.record2sample.groups_per_step, 0, 1.0))
+        processor.push(_report(0, processor.samples.settings.groups_per_step, 0, 1.0))
     assert not processor.ready(6)
 
 
@@ -426,7 +466,7 @@ def test_tttd_keeps_one_group_when_all_rewards_are_constant() -> None:
             processor.push(_report(0, group, rollout, 1.0))
 
     batch = processor.build_job_data(6)
-    result = prepare_slime_job(batch, "tttd", {}, StepScheduling(), step_size=6)
+    result = prepare_slime_job(batch, "tttd", {}, StepScheduling(), step_size=6, objectives=TTTD)
 
     assert len(trajectory_groups(batch)) == 1
     assert result.payload is not None
@@ -471,7 +511,7 @@ def test_adaptive_entropic_advantages_match_pinned_reference(rewards, expected) 
 @pytest.mark.unit
 def test_importance_sampling_surrogate_is_unclipped() -> None:
     torch = pytest.importorskip("torch")
-    from recipes.tttd.slime.objective import importance_sampling_surrogate
+    from recipes.tttd.slime.worker import importance_sampling_surrogate
 
     current = torch.tensor([0.0, math.log(4.0)], requires_grad=True)
     rollout = torch.zeros(2)
@@ -488,7 +528,7 @@ def test_importance_sampling_surrogate_is_unclipped() -> None:
 @pytest.mark.unit
 def test_tttd_custom_loss_uses_rollout_log_probs_without_clipping(monkeypatch) -> None:
     torch = pytest.importorskip("torch")
-    from recipes.tttd.slime.objective import tttd_loss
+    from recipes.tttd.slime.worker import tttd_loss
 
     module_name = "slime.backends.megatron_utils.loss"
     fake_loss_module = ModuleType(module_name)
@@ -530,7 +570,7 @@ def test_tttd_custom_loss_uses_rollout_log_probs_without_clipping(monkeypatch) -
 @pytest.mark.unit
 def test_tttd_custom_loss_cancels_slime_dynamic_batch_normalization(monkeypatch) -> None:
     torch = pytest.importorskip("torch")
-    from recipes.tttd.slime.objective import tttd_loss
+    from recipes.tttd.slime.worker import tttd_loss
 
     module_name = "slime.backends.megatron_utils.loss"
     fake_loss_module = ModuleType(module_name)
@@ -566,7 +606,7 @@ def test_tttd_custom_loss_cancels_slime_dynamic_batch_normalization(monkeypatch)
 @pytest.mark.unit
 def test_tttd_frozen_base_kl_executes_and_centers_masked_tokens(monkeypatch) -> None:
     torch = pytest.importorskip("torch")
-    from recipes.tttd.slime.objective import tttd_advantages
+    from recipes.tttd.slime.worker import tttd_advantages
 
     core = ModuleType("megatron.core")
     core.mpu = SimpleNamespace(
@@ -606,7 +646,7 @@ def test_tttd_objective_flags_a_batch_of_constant_groups() -> None:
     def sample(record_id: str, reward: float) -> TrajectorySample:
         return policy_trajectory(record_id, (5, 1), (1,), (-0.1,), reward)
 
-    objective = resolve_objective("tttd")
+    algorithm = resolve_objective("tttd", TTTD)
     constant = JobData(
         "b",
         tuple(
@@ -624,5 +664,5 @@ def test_tttd_objective_flags_a_batch_of_constant_groups() -> None:
         ),
     )
 
-    assert objective.prepare(constant, {}).metrics["constant_groups_retained"] == 1
-    assert objective.prepare(mixed, {}).metrics["constant_groups_retained"] == 0
+    assert algorithm.prepare_job(constant, {}).metrics["constant_groups_retained"] == 1
+    assert algorithm.prepare_job(mixed, {}).metrics["constant_groups_retained"] == 0

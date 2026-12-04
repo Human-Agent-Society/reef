@@ -77,7 +77,7 @@ class NoRedirects(urllib.request.HTTPRedirectHandler):
 
 
 class SmokeClient:
-    """Requests to one Reef service with one service token; ``checks`` collects every outcome in order."""
+    """Requests to one Reef server with one service token; ``checks`` collects every outcome in order."""
 
     def __init__(self, url: str, token: str) -> None:
         self.url = url.rstrip("/")

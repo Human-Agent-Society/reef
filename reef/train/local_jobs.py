@@ -18,8 +18,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from reef.storage.data.job_data import JobDataRef, LocalJobData
 from reef.storage.durable_files import read_json, write_json
-from reef.storage.job_data import JobDataRef, LocalJobData
 from reef.train.component import JobStatus, SavedCheckpoint, TrainingComponent, TrainingJob
 
 logger = logging.getLogger(__name__)
@@ -30,6 +30,18 @@ JOB_FILE = "job.json"
 RESULT_FILE = "result.json"
 #: The checkpoints a job saved so far, in step order.
 CHECKPOINTS_FILE = "checkpoints.json"
+
+
+def saved_checkpoints(directory: Path) -> tuple[SavedCheckpoint, ...]:
+    """The checkpoints that the job in ``directory`` saved so far (``LocalJobComponent.save_checkpoint``); none for
+    a directory that does not exist yet."""
+    value = read_json(directory / CHECKPOINTS_FILE)
+    if value is None:
+        return ()
+    return tuple(
+        SavedCheckpoint(entry["step"], entry["path"], entry["artifact_path"], entry["metrics"])
+        for entry in value["checkpoints"]
+    )
 
 
 def submitted_job(job_id: str, backend: str, submitted: Mapping[str, Any]) -> TrainingJob:
@@ -60,8 +72,9 @@ class LocalJobComponent(TrainingComponent):
     once the job ended, ``result.json`` (``{"state", "metrics", "error"?}``).
     A job's metrics and its checkpoints' metrics must encode as JSON. The job
     thread writes a job's last checkpoint before its result, so a job with a
-    result has its complete checkpoint list. The subclass calls
-    :meth:`start_jobs` once it can train; until then no job runs.
+    result has its complete checkpoint list. The process that runs the jobs
+    calls :meth:`start_jobs` (``reef.train.service.worker.TrainingJobWorker.start``);
+    until then no job runs.
     """
 
     def __init__(self, jobs_root: Path) -> None:
@@ -120,13 +133,7 @@ class LocalJobComponent(TrainingComponent):
 
     def saved(self, directory: Path) -> tuple[SavedCheckpoint, ...]:
         """The checkpoints the job in ``directory`` saved so far."""
-        value = read_json(directory / CHECKPOINTS_FILE)
-        if value is None:
-            return ()
-        return tuple(
-            SavedCheckpoint(entry["step"], entry["path"], entry["artifact_path"], entry["metrics"])
-            for entry in value["checkpoints"]
-        )
+        return saved_checkpoints(directory)
 
     def save_checkpoint(self, directory: Path, checkpoint: SavedCheckpoint) -> None:
         """Record a complete checkpoint: once this returns, ``status`` reports it.

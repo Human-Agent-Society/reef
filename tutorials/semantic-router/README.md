@@ -1,6 +1,6 @@
 # Route requests between a student and a teacher per Scenario
 
-Clients call a record-only Reef service directly. `reef serve` runs one
+Clients call a record-only Reef server directly. `reef serve` runs one
 unmodified Semantic Router (SR) container next to Reef and asks it which model
 an automatic request should use; Reef then calls that model and returns its
 normal JSON or SSE response with a receipt. Each Scenario has its own targets,
@@ -40,7 +40,7 @@ What this covers, and what it does not:
   learned model selectors, confidence escalation, fallback or shadow
   requests, are not used.
 - The service records inference and feedback. It does not train models.
-- Any holder of a Reef service token may name any configured Scenario. Binding
+- Any holder of a Reef server token may name any configured Scenario. Binding
   callers to Scenarios belongs to a gateway in front of Reef.
 
 ## Requirements
@@ -179,7 +179,7 @@ reef serve -c ~/reef-routing/reef.yaml
 ```
 
 `reef serve` finds or builds the SR image (step 1), renders the SR
-configuration, starts the SR container and the Reef service, waits until SR
+configuration, starts the SR container and the Reef server, waits until SR
 runs exactly that configuration, publishes SR's runtime hash to Reef, checks
 every model service and one preview per Scenario, and only then accepts
 requests. Its `[reef-routing] {..., "state": "prepared"}` line names the image
@@ -194,7 +194,7 @@ SR's HTTP API is published on `127.0.0.1:50053` only, with two credentials that
 `reef serve` generates at each start: one allows only previews, the other only
 configuration and readiness. Reef's own lifecycle control uses a private Unix
 socket, never `reef.port`. See the
-[configuration reference](../../docs/reference/configuration.rst#managed-routing-lifecycle)
+[settings reference](../../docs/reference/configuration-settings.rst#server)
 for every `routing_deployment` setting.
 
 ## 5. Send requests
@@ -435,7 +435,7 @@ uses no Docker and changes no deployment, but cannot tell whether the image
 exists or will become ready:
 
 ```bash
-python -m reef.service.deploy.routing.cli validate --config /path/to/candidate-reef.yaml
+python -m reef.deploy.routing.cli validate --config /path/to/candidate-reef.yaml
 ```
 
 For a manifest that names no image it prints `"snapshot_version": null` and
@@ -451,8 +451,8 @@ killed, the SR container can remain until the next start or an explicit
 cleanup:
 
 ```bash
-python -m reef.service.deploy.routing.cli status --deployment-id opd-routing
-python -m reef.service.deploy.routing.cli cleanup --deployment-id opd-routing
+python -m reef.deploy.routing.cli status --deployment-id opd-routing
+python -m reef.deploy.routing.cli cleanup --deployment-id opd-routing
 ```
 
 Both use the same per-user ownership registry as `reef serve`
@@ -466,7 +466,7 @@ the image as usual. Only after checking that Docker has finished a recorded
 operation, acknowledge it:
 
 ```bash
-python -m reef.service.deploy.routing.cli cleanup --deployment-id opd-routing \
+python -m reef.deploy.routing.cli cleanup --deployment-id opd-routing \
   --acknowledge-unknown "<operation-id-from-status>"
 ```
 
@@ -478,7 +478,7 @@ The routing, preview client, lifecycle and policy-update tests use a fake SR
 preview listener and local providers, so they need neither Docker nor SR:
 
 ```bash
-python -m pytest tests/reef_service/routing -q
+python -m pytest tests/routing -q
 ```
 
 They check what Reef sends and records, not how the real SR answers.

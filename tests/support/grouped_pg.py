@@ -1,45 +1,59 @@
-"""Shared test-only grouped-pg processor and training objective.
+"""Shared test-only grouped-pg processor and training algorithm.
 
 Group-relative pg is the shape a cookbook grouped method would register: a
-processor that groups reports by ``metadata.comparison_set`` and an objective
+processor that groups reports by ``metadata.comparison_set`` and an algorithm
 that turns the resulting ``JobData`` into group-relative
 advantages. Both live here rather than in ``reef`` because no bundled recipe
 uses them — the grouping machinery they exercise (group keys, slots, the
 ``ReportGrouping.decide`` barrier, ``JobData`` through the trainer and the
 runtime) IS production code, and these suites are what keep it pinned.
 
-``GROUPED_PG_OBJECTIVE`` is the dotted ``module:Objective`` spelling the
+``GROUPED_PG_OBJECTIVE`` is the dotted ``module:Class`` spelling the
 resolver (``reef.train.slime_backend.objectives.resolve_objective``) accepts, so tests exercise
-the same custom-objective path a reader's package would.
+the same by-reference path a reader's package would.
 """
 
 from __future__ import annotations
 
+from argparse import Namespace
 from collections.abc import Hashable, Mapping
 from dataclasses import replace
 from typing import Any, Self
 
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.records_types import AgentRecord
-from reef.core.trajectories import trajectory_reward
-from reef.pipeline_context import PipelineContext
-from reef.record2sample import GroupDecision, Record2Sample, ReportContext, ReportGrouping, ReportSamples
-from reef.record2sample.assembly import SampleAssembly, SampleAssemblySettings
-from reef.sample2job import Sample2Job, Sample2JobSettings
-from reef.train.pipeline import TrainingPipeline
-from reef.train.slime_backend.objectives import SlimeObjective
+from reef.core.trajectory.atif import trajectory_reward
+from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
+from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
+from reef.samples.context import PipelineContext
+from reef.train.sample2job import Jobs, JobsSettings
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
 from reef.train.types import JobData, Sample, TrajectorySample, trajectory_groups
 
 GROUPED_PG_OBJECTIVE = "tests.support.grouped_pg:GroupedPolicyObjective"
+PG_FAMILY = "tests.support.grouped_pg:PgAlgorithm"
 
 
-class GroupedPolicyObjective(SlimeObjective):
-    name = "test-grouped-pg"
+class PgAlgorithm(SlimeAlgorithm):
+    """The ``pg`` family: Slime's ``policy_loss`` with one advantage for each sample."""
+
     loss_family = "pg"
+    loss_type = "policy_loss"
+    advantages = "required"
+
+    def validate_specific_args(self, args: Namespace, source: str) -> None:
+        pass
+
+
+class GroupedPolicyObjective(PgAlgorithm):
+    """Group-relative advantages on the ``pg`` family: another name for the loss of its base."""
+
+    name = "test-grouped-pg"
     rollout_unit = "comparison_set"
 
-    def prepare(self, batch: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+    def prepare_job(self, batch: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         advantages: list[float] = []
         for comparison_set in trajectory_groups(batch):
             rewards = [trajectory_reward(sample) for sample in comparison_set]
@@ -70,32 +84,30 @@ class ComparisonSetGrouping(ReportGrouping):
 class ComparisonSetSamples(ReportSamples):
     """One report as one sample in its comparison set (``ComparisonSetGrouping``)."""
 
-    def __init__(self, context: PipelineContext, settings: SampleAssemblySettings | None = None) -> None:
-        super().__init__(context, ComparisonSetGrouping())
-        self.assembly = SampleAssembly(SampleAssemblySettings() if settings is None else settings)
+    settings_type = SampleAssemblySettings
+    settings: SampleAssemblySettings
 
-    @classmethod
-    def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
-        return cls(context, SampleAssemblySettings.parse(config, plugin_class=cls))
+    def make_grouping(self) -> ComparisonSetGrouping:
+        return ComparisonSetGrouping()
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:
         set_id = comparison_set_id(context.report)
         if set_id is None:
             raise ValueError("grouped training requires metadata.comparison_set")
-        return replace(self.assembly.build(context, context.require_score()), group_id=set_id)
+        return replace(SampleAssembly(self.settings).build(context, context.require_score()), group_id=set_id)
 
 
-class GroupedPolicyJobData(Sample2Job):
+class GroupedPolicyJobData(Jobs):
     @classmethod
     def from_config(
         cls,
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Record2Sample,
+        record2sample: Samples,
         environ: Mapping[str, str],
     ) -> Self:
-        settings = Sample2JobSettings.parse(config, plugin_class=cls)
+        settings = JobsSettings.parse(config, plugin_class=cls)
         return cls(context, settings.buffer_size, settings.job_samples)
 
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
@@ -108,6 +120,6 @@ def grouped_policy_pipeline(
     """Reports grouped by ``metadata.comparison_set``, two to a group."""
     return TrainingPipeline(
         context,
-        record2sample=ComparisonSetSamples(context),
+        samples=ComparisonSetSamples(context),
         sample2job=GroupedPolicyJobData(context, buffer_size, job_samples),
     )

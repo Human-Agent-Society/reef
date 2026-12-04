@@ -39,6 +39,8 @@ class SlimeArguments(Namespace):
     apply_chat_template_kwargs: dict[str, object] | None = None
     load: str | None
     ref_load: str | None
+    # The job's load_optimizer_state, which the actor and the critic both follow (load_start_checkpoint).
+    reef_load_optimizer_state: bool | None = None
     megatron_to_hf_mode: str
     use_wandb: bool
     wandb_key: str | None
@@ -46,12 +48,13 @@ class SlimeArguments(Namespace):
     custom_megatron_init_path: str | None
     custom_critic_args_hook_path: str | None = None
     no_save_optim: bool = False
-    # Refused by validate_slime_args: the component never releases its workers between jobs.
+    # Refused by validate_slime_args: the workers keep running through a job.
     release_train: bool
     custom_model_provider_path: str | None
     custom_rollout_data_keys: tuple[str, ...] | list[str] | None = ()
     rollout_data_transport: str
     megatron_config_path: str | None
+    disable_grad_buffers_cpu_backup: bool
     disable_param_buffers_cpu_backup: bool
     override_opt_param_scheduler: bool
     no_load_optim: bool
@@ -60,8 +63,10 @@ class SlimeArguments(Namespace):
     ckpt_step: int | None
     reef_executor_backend: str
     reef_train_executor_options: dict[str, object]
+    # Slime's --train-env-vars: environment variables of the training workers, over the Ray cluster's.
+    train_env_vars: dict[str, str]
     advantage_estimator: str
-    # Slime's native options that a task job reads (reef.train.slime_backend.harbor_rollouts).
+    # Slime's native options that a task job reads (reef.train.slime_backend.rollouts).
     rewards_normalization: bool
     n_samples_per_prompt: int
     rollout_batch_size: int

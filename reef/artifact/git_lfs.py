@@ -5,10 +5,12 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import tempfile
 import time
 import uuid
 from collections.abc import Collection, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +49,10 @@ CONTENT_DIRECTORY = "content"
 FETCH_BATCH_COMMITS = 1000
 _LFS_PATTERNS = ("*.safetensors", "*.bin", "*.pt", "*.pth", "*.ckpt")
 _LFS_ATTRIBUTES = "".join(f"{pattern} filter=lfs diff=lfs merge=lfs -text\n" for pattern in _LFS_PATTERNS)
+#: The text of an LFS pointer, as the LFS clean filter writes it for a file that is not empty.
+LFS_POINTER = "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n"
+#: Most files that one ``write_tree`` hashes at the same time.
+HASH_THREAD_COUNT = 8
 #: The lock file of a local repository's LFS objects (``LocalLFSObjects``).
 OBJECTS_LOCK_FILE = "reef-objects.lock"
 #: The write log of a local repository: each write that makes a ref reference LFS objects adds one byte.
@@ -471,22 +477,89 @@ class _GitWorkspace:
             index.unlink(missing_ok=True)
 
     def write_tree(self, source: Path, paths: Sequence[str]) -> str:
-        """The Git tree of ``paths`` from ``source``, written to the clone: LFS files go through the clean filter."""
+        """The Git tree of ``paths`` from ``source``, written to the clone.
+
+        A file that the LFS attributes select is an LFS pointer in the tree, and its bytes are an LFS object of the
+        clone. A regular file with no other name, on the filesystem of the clone's objects, becomes the object by a
+        hard link (``link_lfs_objects``): it is read once, for its SHA-256, and no byte is copied. The LFS clean
+        filter copies every other LFS file, such as a file that an import linked from a person's own directory, so
+        an object never shares its bytes with a file that someone else may change. Both ways give the same tree.
+        """
         index = self.work_dir / "content-index"
         index.unlink(missing_ok=True)
         environment = {"GIT_INDEX_FILE": str(index)}
+        root = source.resolve()
+        objects = self.clone_dir / ".git" / "lfs" / "objects"
+        objects.mkdir(parents=True, exist_ok=True)
         try:
             self._run(("git", "read-tree", "--empty"), cwd=self.clone_dir, environment=environment)
+            linked: tuple[str, ...] = ()
             if paths:
-                self._run(
-                    ("git", f"--work-tree={source.resolve()}", "update-index", "-z", "--add", "--stdin"),
+                answer = self._run(
+                    ("git", f"--work-tree={root}", "check-attr", "-z", "--stdin", "filter"),
                     cwd=self.clone_dir,
                     environment=environment,
                     input_text="\0".join(paths),
+                ).split("\0")
+                # The answer repeats path, attribute and value for each path.
+                selected = (path for path, value in zip(answer[0::3], answer[2::3], strict=False) if value == "lfs")
+                device = objects.stat().st_dev
+                linked = tuple(path for path in selected if sole_name(root / path, device))
+            linked_paths = frozenset(linked)
+            copied = [path for path in paths if path not in linked_paths]
+            if copied:
+                self._run(
+                    ("git", f"--work-tree={root}", "update-index", "-z", "--add", "--stdin"),
+                    cwd=self.clone_dir,
+                    environment=environment,
+                    input_text="\0".join(copied),
+                )
+            if linked:
+                self._run(
+                    ("git", "update-index", "--index-info"),
+                    cwd=self.clone_dir,
+                    environment=environment,
+                    input_text=self.link_lfs_objects(root, linked, objects),
                 )
             return self._run(("git", "write-tree"), cwd=self.clone_dir, environment=environment)
         finally:
             index.unlink(missing_ok=True)
+
+    def link_lfs_objects(self, root: Path, paths: Sequence[str], objects: Path) -> str:
+        """Link each file of ``paths`` under ``root`` into ``objects`` as an LFS object; return the index entries.
+
+        The result has one ``git update-index --index-info`` line for each path: the blob of the file's LFS pointer,
+        under the file's mode, as the LFS clean filter would give it. An empty file has no object, and its blob is
+        empty, as the clean filter leaves it. The files are hashed in up to ``HASH_THREAD_COUNT`` threads. An object
+        that ``objects`` holds already holds the same bytes, so it stays. A new object is read-only, as a
+        materialization leaves it (``clone_for_materialize``), so a write through any of its names is refused. A
+        filesystem that refuses the link gets a copy (``link_or_copy``), which takes the object's name only when it
+        is complete.
+        """
+
+        def described(path: str) -> tuple[str, int, int]:
+            with (root / path).open("rb") as stream:
+                oid = hashlib.file_digest(stream, "sha256").hexdigest()
+            status = (root / path).stat()
+            return oid, status.st_size, status.st_mode
+
+        with ThreadPoolExecutor(min(HASH_THREAD_COUNT, len(paths))) as pool:
+            descriptions = list(pool.map(described, paths))
+        entries = []
+        for path, (oid, size, mode) in zip(paths, descriptions, strict=True):
+            pointer = ""
+            if size:
+                stored = objects / oid[:2] / oid[2:4] / oid
+                if not stored.exists():
+                    stored.parent.mkdir(parents=True, exist_ok=True)
+                    written = stored.with_name(f"{oid}.{uuid.uuid4().hex}.tmp")
+                    link_or_copy(str(root / path), str(written))
+                    written.chmod(0o444)
+                    os.replace(written, stored)
+                pointer = LFS_POINTER.format(oid=oid, size=size)
+            blob = self._run(("git", "hash-object", "-w", "--stdin"), cwd=self.clone_dir, input_text=pointer)
+            entries.append(f"{'100755' if mode & stat.S_IXUSR else '100644'} {blob}\t{path}\n")
+        return "".join(entries)
 
     def commit(self, message: str) -> str:
         self.git("add", "-A")
@@ -634,6 +707,12 @@ class _GitWorkspace:
         return self._git_client.run(
             command, cwd=cwd, source_error=source_error, input_text=input_text, environment=environment
         )
+
+
+def sole_name(path: Path, device: int) -> bool:
+    """Whether ``path`` is a regular file, not a symbolic link, on the filesystem ``device`` with no other name."""
+    status = path.lstat()
+    return stat.S_ISREG(status.st_mode) and status.st_dev == device and status.st_nlink == 1
 
 
 def same_file(first: Path, second: Path) -> bool:
@@ -1147,10 +1226,12 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
         the content's ref.
 
         The files keep every name, also ``.gitattributes`` and the manifest's: the backend's own LFS attributes
-        are at the commit's root, outside the content. Weight files go through the LFS clean filter, so Git LFS
-        keeps one object for equal bytes, whatever content or snapshot holds them. The push uploads the LFS
-        objects before the ref moves, so content that exists has its objects on the remote. Then the clone drops
-        its copies of them (``_GitWorkspace.drop_objects``): the repository holds the bytes.
+        are at the commit's root, outside the content. Weight files are LFS objects, so Git LFS keeps one object
+        for equal bytes, whatever content or snapshot holds them. A weight file with no other name becomes its
+        object by a hard link (``_GitWorkspace.write_tree``), and a local repository links it again. So the caller
+        must not change such a file in place afterwards; it may remove the file or replace it by a rename. The
+        push uploads the LFS objects before the ref moves, so content that exists has its objects on the remote.
+        Then the clone drops its links to them (``_GitWorkspace.drop_objects``): the repository holds the bytes.
         """
         ref_name = self.content_ref(name)
         if not directory.is_dir():

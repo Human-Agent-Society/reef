@@ -12,20 +12,21 @@ import pytest
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.slime_backend.test_slime_component import Stack, batch_for
+from tests.support import slime_stack
 from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
+from tests.support.slime_stack import Stack, batch_for
 
 from reef.core.job_data import JobData
 from reef.core.training_request import TrainingRequest
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import TrainingJob
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings
-from reef.train.slime_backend.native import DATASET_SOURCE_PATH, SlimeNativeAlgorithm
+from reef.train.slime_backend.objectives.native import DATASET_SOURCE_PATH, SlimeNativeAlgorithm
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
 
 OBJECTIVE = "slime_dataset"
-FAMILY = "reef.train.slime_backend.native:SlimeNativeAlgorithm"
+FAMILY = "reef.train.slime_backend.objectives.native:SlimeNativeAlgorithm"
 
 
 class DatasetRolloutGroup(SlimeRolloutGroup):
@@ -86,9 +87,8 @@ def dataset_job(stack: Stack, job_id: str, *, epochs: int = 1, save_interval: in
 @pytest.fixture
 def dataset_args(monkeypatch):
     """Stack's workers, started with the slime family instead of sft."""
-    from tests.slime_backend import test_slime_component
 
-    original = test_slime_component.worker_args
+    original = slime_stack.worker_args
 
     def worker_args(tmp_path, loss_family_override=None, **overrides):
         args = original(tmp_path, **overrides)
@@ -98,7 +98,7 @@ def dataset_args(monkeypatch):
             args.compute_advantages_and_returns = True
         return args
 
-    monkeypatch.setattr(test_slime_component, "worker_args", worker_args)
+    monkeypatch.setattr(slime_stack, "worker_args", worker_args)
 
 
 @pytest.mark.unit
@@ -212,7 +212,7 @@ def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -
 
 @pytest.mark.unit
 def test_the_dataset_stage_makes_a_requests_job_with_its_parameters() -> None:
-    from reef.recipe.dataset import DatasetJobData
+    from reef.train.sample2job.dataset import DatasetJobData
 
     stage = DatasetJobData.__new__(DatasetJobData)
     stage.context = SimpleNamespace(job_parameters={"trajectory": {"objective": OBJECTIVE, "save_interval": 4}})
@@ -224,7 +224,7 @@ def test_the_dataset_stage_makes_a_requests_job_with_its_parameters() -> None:
 
 @pytest.mark.unit
 def test_the_dataset_stage_has_the_job_size_a_weight_trainer_requires() -> None:
-    from reef.recipe.dataset import DatasetJobData
+    from reef.train.sample2job.dataset import DatasetJobData
 
     # The stage sets its own job size, so its config needs none.
     stage = DatasetJobData(SimpleNamespace(scenario="s"))

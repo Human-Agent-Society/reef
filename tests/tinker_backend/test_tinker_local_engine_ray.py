@@ -7,7 +7,7 @@ control actor and backend are those of a deployment. Only the serving executor
 is the CPU stand-in of ``tests.support.stub_engine``, which the deployment
 selects as its ``rollout`` executor. The test process is the control
 plane: it builds Tinker's training component and the serving runtime of its
-adapters as the HTTP service does and drives one
+adapters as the Reef server does and drives one
 TTTD step through the Dispatcher, then restarts. It sends generations through
 the runtime's request handler, as the inference service does, and checks which
 weights each published route reaches. The Tinker SDK and the
@@ -31,19 +31,18 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import pytest
-
 from tests.support.config_helpers import connect_training_objects
 from tests.support.stub_engine import adapter_weights_id
 
+from reef.config.parsing import service_config_from_mapping
+from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import UpstreamStatusError
 from reef.core.served_models import ScenarioModel, ServedArtifact
-from reef.dispatcher import Dispatcher
+from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.interfaces import InferenceArtifact, InferenceOwnerLostError, RuntimeLoadId, full_weight_name
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
-from reef.scenario.live_objects import LiveObjects
-from reef.service.deploy.orchestrator import resolve_deployment_config
-from reef.service.deploy.service_config import service_config_from_mapping
 from reef.train.jobs import JobLoopState
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -243,15 +242,15 @@ def inference_component(tmp_path):
 
 @contextmanager
 def control_plane(tmp_path, monkeypatch, url, repository):
-    """Build Tinker's component, its serving runtime and a Dispatcher over them, as the HTTP service does, and close both after.
+    """Build Tinker's component, its serving runtime and a Dispatcher over them, as the Reef server does, and close both after.
 
     ``repository`` is the artifact backend factory; a restart passes the same one, which holds the snapshots.
     """
     from recipes.tttd.recipe import TTTDRecipe
-    from reef.dispatcher import Dispatcher
-    from reef.storage.sql_coordination import open_coordination
-    from reef.storage.sqlite import SQLiteScenarioStorage
-    from reef.train.pipeline import PipelineSettings
+    from reef.control.dispatcher import Dispatcher
+    from reef.recipe.stages import PipelineSettings
+    from reef.storage.sql.coordination.store import open_coordination
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
     if not REAL:
         monkeypatch.syspath_prepend(str(write_fake_sdk(tmp_path, MODEL)))
@@ -286,9 +285,12 @@ def control_plane(tmp_path, monkeypatch, url, repository):
         },
     }
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
-    assert [service["name"] for service in config["services"]] == ["reef"]
+    assert [service["name"] for service in config["processes"]] == ["reef"]
     component, inference = connect_training_objects(
-        service_config_from_mapping(config), model_path=MODEL, default_parameters={}
+        service_config_from_mapping(config),
+        model_path=MODEL,
+        default_parameters={},
+        objectives=TTTDRecipe.objectives,
     )
     dispatcher = None
     try:

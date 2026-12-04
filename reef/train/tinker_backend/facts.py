@@ -19,12 +19,12 @@ from reef.artifact.repository import DefaultStart
 from reef.artifact.sources import REFERENCE_FILE, HuggingFaceRevision, read_reference
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
-from reef.storage.job_data import JobDataKind
-from reef.tinker.checkpoint import MANIFEST
+from reef.integration.tinker.checkpoint import MANIFEST
+from reef.storage.data.job_data import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
-from reef.train.tinker_backend.checkpoint import TinkerCheckpoint
-from reef.train.tinker_backend.config import SpindleFullSettings, TinkerSettings
-from reef.train.tinker_backend.parameters import tinker_parameters_schema
+from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
+from reef.train.tinker_backend.parameters import TinkerJobDefaults, tinker_parameters_schema
+from reef.train.tinker_backend.settings import SpindleFullSettings, TinkerSettings
 
 
 @dataclass(frozen=True)
@@ -32,7 +32,8 @@ class TinkerFacts(TrainingBackendFacts):
     """The facts of one Tinker deployment, which trains a LoRA of ``model`` on ``service``.
 
     Values: ``model`` is the non-empty base model. ``service`` is the base URL of the Tinker-compatible service,
-    None for hosted Tinker. ``lora_rank`` is a positive int.
+    None for hosted Tinker. ``lora_rank`` is a positive int. ``defaults`` are the deployment's default job
+    parameters, with which ``job_defaults`` answers for every kind.
 
     The members are those of ``TrainingBackendFacts``. A snapshot holds only its checkpoint manifest, so
     ``artifact_format`` is None. Each job trains from its own start, so scenarios and the jobs of one scenario
@@ -53,8 +54,11 @@ class TinkerFacts(TrainingBackendFacts):
     model: str
     service: str | None
     lora_rank: int
+    defaults: TinkerJobDefaults
 
     def __post_init__(self) -> None:
+        if not isinstance(self.defaults, TinkerJobDefaults):
+            raise TypeError("TinkerFacts.defaults must be a TinkerJobDefaults")
         if not isinstance(self.model, str) or not self.model:
             raise ValueError("TinkerFacts.model must be a non-empty string")
         if self.service is not None and (not isinstance(self.service, str) or not self.service):
@@ -65,7 +69,7 @@ class TinkerFacts(TrainingBackendFacts):
     @classmethod
     def of(cls, model: str, settings: TinkerSettings) -> Self:
         """The facts of the component that trains ``model`` with ``settings``."""
-        return cls(model, settings.base_url, settings.lora_rank)
+        return cls(model, settings.base_url, settings.lora_rank, TinkerJobDefaults.of(settings))
 
     @property
     def name(self) -> str:
@@ -97,6 +101,9 @@ class TinkerFacts(TrainingBackendFacts):
 
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
         return tinker_parameters_schema(kind)
+
+    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
+        return self.defaults.parameters
 
     def validated(self, checkpoint: TinkerCheckpoint) -> TinkerCheckpoint:
         checkpoint.check_compatible(self.model, service=self.service)
@@ -158,7 +165,8 @@ class SpindleFullFacts(TrainingBackendFacts):
     """The facts of one Spindle full-parameter deployment, which trains all the parameters of ``base`` on ``service``.
 
     Values: ``model`` is the base model, which is ``base.repo``. ``service`` is the base URL of the Spindle
-    deployment, or None. ``base`` is the Hugging Face revision that the deployment's engine trains.
+    deployment, or None. ``base`` is the Hugging Face revision that the deployment's engine trains. ``defaults``
+    are the deployment's default job parameters, with which ``job_defaults`` answers for every kind.
 
     The members are those of ``TrainingBackendFacts``. Every snapshot refers to full weights on the Hub, so
     ``artifact_format`` is ``ArtifactFormat("full")``. Each job trains from its own start, so scenarios and the jobs
@@ -180,8 +188,11 @@ class SpindleFullFacts(TrainingBackendFacts):
     model: str
     service: str | None
     base: HuggingFaceRevision
+    defaults: TinkerJobDefaults
 
     def __post_init__(self) -> None:
+        if not isinstance(self.defaults, TinkerJobDefaults):
+            raise TypeError("SpindleFullFacts.defaults must be a TinkerJobDefaults")
         if not isinstance(self.base, HuggingFaceRevision):
             raise TypeError("SpindleFullFacts.base must be a HuggingFaceRevision")
         if self.model != self.base.repo:
@@ -192,7 +203,7 @@ class SpindleFullFacts(TrainingBackendFacts):
     @classmethod
     def of(cls, model: str, settings: SpindleFullSettings) -> Self:
         """The facts of the component that trains ``model`` with ``settings``."""
-        return cls(model, settings.base_url, settings.base_revision)
+        return cls(model, settings.base_url, settings.base_revision, TinkerJobDefaults.of(settings))
 
     @property
     def name(self) -> str:
@@ -223,6 +234,9 @@ class SpindleFullFacts(TrainingBackendFacts):
 
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
         return tinker_parameters_schema(kind)
+
+    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
+        return self.defaults.parameters
 
     def validated(self, checkpoint: TinkerCheckpoint) -> TinkerCheckpoint:
         checkpoint.check_compatible(self.model, service=self.service)

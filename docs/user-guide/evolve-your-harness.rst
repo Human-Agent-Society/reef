@@ -1,533 +1,492 @@
-Evolve your harness
-===================
+Evolve a harness: the GEPA example
+==================================
 
-A harness is everything around the model: rules, skills, commands, tools,
-config and extension code. Harness evolution improves the harness while the
-model weights stay fixed, so it needs no GPU and works with a closed model
-endpoint. It fits when the problem is in the text around the model, not when
-the model cannot do the task.
+`GEPA <https://arxiv.org/abs/2507.19457>`__ improves the instruction texts of a program by reflection. On Reef,
+the program is an agent's harness tree, and the texts are its rules, skills and commands. In each iteration GEPA
+takes one tree that it made before, the parent. It shows a model how the parent did on a few tasks, and the model
+rewrites one text. GEPA accepts the new tree, the child, when it scores higher than the parent on those tasks.
+An accepted child then runs every evaluation task. This is GEPA's validation pass. The child serves when its mean
+score is above the served tree's.
 
-You evolve a harness in four stages:
+This page shows the four classes of the GEPA recipe (`recipes/gepa/ <../../recipes/gepa/recipe.py>`__).
+`Write a recipe <../developer-guide/write-a-recipe.rst>`__ defines each class.
 
-#. **Start Reef with a recipe.** ``reef serve -c deployment.yaml`` starts the
-   service. The deployment chooses the agent, the method and the evaluation
-   (see the table below).
-#. **Connect your agent.** ``reef-client harness connect`` installs the active
-   selection as your agent's own plugin. It also sends the agent's model calls
-   through Reef.
-#. **Use the agent and score it.** Use the agent as you always do, and score
-   sessions with ``POST /reef/report``. When enough scored sessions wait, a
-   training step changes the harness and evaluates the change. The offline
-   way uses uploaded tasks in place of sessions.
-#. **Get the new snapshot.** Reef stores each selected change as a new snapshot.
-   Your next agent session syncs first: it sends back the files you changed
-   and installs the active selection. A deployment can make a new snapshot wait
-   for a person (see `Activate an inactive artifact`_).
+.. figure:: ../assets/example-gepa-light.svg
+   :alt: The ideas of GEPA at the steps of the loop. The agent runs a task with the served tree and reports the run with its score. Control: the report is the default report type. Samples: TraceSamples makes one trace of the run and its score. Control: jobs.py makes one job of one minibatch. Training, in job N: GEPA.run reflects on the minibatch and accepts a child that beats its parent. Evaluation, in the same job N: evaluation.py runs the validation pass and keeps the child by the mean score. Control commits the tree when it is kept, and the agent pulls it. Training, in job N+1: archive_for_job updates the archive and its Pareto fronts with the validation scores of job N.
 
-`Quickstart`_ gives the commands. The deployment chooses three things:
+The four classes of GEPA
+------------------------
+
+A recipe is four classes. GEPA writes two of them, the algorithm and the evaluation, and takes two from Reef.
+It also writes a jobs class, which arranges the samples of a job:
 
 .. list-table::
    :header-rows: 1
-   :widths: 30 70
 
-   * - Key
-     - Chooses
-   * - ``evolution.adapter``
-     - the agent (see `The harness tree`_)
-   * - ``evolution.method``
-     - how a step changes the tree (see `Choose or write a method`_)
-   * - ``evolution.evaluation``
-     - whether a change is published (see `Evaluation: the publication policy`_)
+   * - Attribute
+     - GEPA's class
+     - Written by
+     - What it does in GEPA
+   * - ``report``
+     - ``ScoredRolloutReport``
+     - Reef
+     - A report holds the score of one run of the served tree
+   * - ``samples``
+     - ``TraceSamples``, with ``MinibatchJobData`` for the data of a job
+     - Reef, and GEPA for the jobs class
+     - One reported run becomes one trace: a task, a reply and a score. One job holds one minibatch:
+       ``minibatch_size`` traces
+   * - ``algorithm``
+     - ``GEPA``
+     - GEPA
+     - ``run(job)`` selects a parent, asks a model to rewrite one text of it, and accepts the child when it
+       beats the parent on the minibatch
+   * - ``evaluation``
+     - ``ValidationMeanPolicy``
+     - GEPA
+     - It runs the child on every evaluation task, and keeps the child when its mean score is above the served
+       tree's
 
-How it works
-------------
+The recipe class names them (`recipe.py <../../recipes/gepa/recipe.py>`__):
 
-.. figure:: ../assets/harness-architecture-light.svg
-   :alt: Harness evolution: what runs on a person's machine, what runs in Reef, the routes between them, and the two ways a step gets its traces
+.. code:: python
 
-   What runs on your machine and in Reef. The numbers match the steps below.
+   # control: a report holds the score of one run of the served tree, and names the run by its references.
+   report = ScoredRolloutReport
+   # samples: one reported run becomes one trace with its score: one example of a minibatch. The feedback text
+   # that reflection reads about the example is made later, in the job (feedback.py says why).
+   samples = TraceSamples
+   # samples, the data of one job: one minibatch. MinibatchJobData starts a job when minibatch_size runs wait,
+   # and the job holds exactly those runs.
+   jobs = MinibatchJobData
+   # training: GEPA.run makes the job's tree. It first folds the validation of the job before into the archive
+   # (the Pareto fronts). Then it samples a parent from the fronts, reflects on the minibatch to rewrite one
+   # component of the parent, and accepts the child only when it scores strictly higher than the parent on the
+   # minibatch.
+   algorithm = GEPA
+   # evaluation: GEPA's validation pass, in the same job after GEPA.run. ValidationMeanPolicy scores the child on
+   # every evaluation task and keeps it when its mean score is above the served tree's.
+   evaluation = ValidationMeanPolicy
 
-.. list-table::
-   :header-rows: 1
-   :widths: 8 92
+Reef calls the classes in this order. The names are short for the real ones:
 
-   * - Step
-     - What happens
-   * - 1
-     - ``reef-client harness run`` installs the active selection and starts the
-       agent with your own configuration plus the snapshot.
-   * - 2
-     - The agent's model calls go to ``/reef/scenarios/<scenario>/v1/*``.
-       Reef forwards and records each one. When the agent exits, the client
-       sends the files that the session changed.
-   * - 3
-     - The person, or a program that checks the work, scores the session with
-       ``POST /reef/report``.
-   * - 4
-     - When ``job_samples`` traces wait (default 1), a training step starts
-       (see `Step data`_).
-   * - 5
-     - The method edits a copy of the head: the newest snapshot that a step
-       selected or that a sync committed (see `Choose or write a method`_).
-   * - 6
-     - Reef checks the new tree. An unchanged or invalid tree skips the step.
-   * - 7
-     - The candidate and the head play the same tasks, and the policy
-       compares their scores (see `Evaluation: the publication policy`_).
-   * - 8
-     - A selected candidate becomes a new snapshot and the new head. It serves
-       at once, or waits until a person activates it (see `Activate an
-       inactive artifact`_).
+.. code:: text
 
-Two ways to evolve
-~~~~~~~~~~~~~~~~~~
+   # control, for each report of a run
+   report = ScoredRolloutReport.from_dict(body)                 # 1. report
 
-Both ways feed the same training step (4 to 8).
+   # control, for each stored report
+   trace = TraceSamples.make_sample(context)                    # 2. samples
 
-.. list-table::
-   :header-rows: 1
-   :widths: 16 42 42
+   # control, when minibatch_size traces wait
+   data = MinibatchJobData.make_job_data(traces, data_id)       #    samples, the data of a job
 
-   * - What
-     - Online: learn from sessions
-     - Offline: learn from uploaded tasks
-   * - Traces
-     - sessions that people run and score
-     - runs of the next train tasks, run on the head
-   * - Evaluation tasks
-     - instructions in ``evolution.evaluation.tasks``, or none (``policy: none``)
-     - the eval split of the uploaded tasks
-   * - Agents
-     - ``claude``, ``pi``, ``opencode``, ``codex`` (the adapters with a plugin)
-     - every adapter with an npm, uv or git ``install``
-   * - Recipes
-     - ACE, ReasoningBank, GEPA (AIME example)
-     - GEPA with ``TrainTaskJobData``
+   # training service, job N
+   GEPA.run(job)                                                # 3. algorithm: leaves the child as the job's tree
+   evaluation = ValidationMeanPolicy.evaluate(child)            # 4. evaluation: the validation pass
+   decision = ValidationMeanPolicy.decide(child, evaluation)    #    keep the child?
 
-A method can also learn from neither. Meta-Harness searches against fixed
-evaluation tasks, and a training request starts each step (`Step data`_).
+   # training service, job N+1
+   GEPA.run(job)                                                # 3. first reads the scores of job N
 
-Quickstart
-----------
+In a harness job, the method makes a tree, and then the policy evaluates it. So ``GEPA.run`` reads the scores of
+its validation pass when the next job starts.
 
-You need a Reef checkout (`Laptop, no GPU
-<../getting-started/installation.rst#laptop-no-gpu>`__), ``pip install
-reef-client``, a model endpoint that can call tools, and Node with ``npm``.
-The offline way also needs Docker. The tutorial's deployment listens on
-``127.0.0.1:8901`` without a token; with one, add ``-H "Authorization:
-Bearer $REEF_TOKEN"`` to each ``curl``.
+1. The report (control)
+-----------------------
 
-Online: learn from your sessions
+**Class:** ``ScoredRolloutReport`` (`scored_rollout.py <../../reef/core/reports/scored_rollout.py>`__), a class
+that Reef has.
+
+**Implements:** one field, ``score``
+(`definition <../developer-guide/write-a-recipe.rst#the-report-control>`__).
+
+GEPA learns from runs of the served tree on training tasks. A client pulls the tree, runs a task with it through
+Reef, and reports the run with its score. The report names the model calls of the run in ``references``. Control
+refuses a report without a score.
+
+2. The samples (control)
+------------------------
+
+**Class:** ``TraceSamples`` (`traces.py <../../reef/samples/traces.py>`__), a class that Reef has.
+
+**Implements:** ``make_sample(context)``
+(`definition <../developer-guide/write-a-recipe.rst#the-samples-control>`__).
+
+GEPA needs each run as one example of a minibatch. ``TraceSamples`` makes one sample of each report: the calls
+that the report references, as Reef served them, with the reported score. The method reads the sample as a trace:
+a task, a reply and a score. Reflection also reads a feedback text about each example. The method makes that text
+in the job, in step 5 of ``run``; `feedback.py <../../recipes/gepa/feedback.py>`__ says why.
+
+The data of a job: one minibatch
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. code:: bash
+**Class:** ``MinibatchJobData`` (`jobs.py <../../recipes/gepa/jobs.py>`__), written by GEPA. It is the attribute
+``jobs``, the second step of the samples.
 
-   export REEF_UPSTREAM_URL=https://api.moonshot.ai   # without /v1
-   export REEF_UPSTREAM_MODEL=kimi-k2.6
-   export REEF_UPSTREAM_API_KEY=sk-...
-   reef serve -c tutorials/evolve-your-harness/configs/deployment.yaml
+**Implements:** the constructor. It keeps the ``make_job_data(samples, data_id)`` of Reef's ``TraceJobData``
+(`definition <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__).
 
-   # On your machine: connect once, then use pi as you always do.
-   reef-client harness connect <scenario> --reef http://127.0.0.1:8901
-   pi
+A GEPA iteration compares a parent and its child on one minibatch, so a job must hold exactly one minibatch.
+``TraceJobData``, the jobs class that a harness recipe has by default, starts a job for each trace.
+``MinibatchJobData`` starts a job when ``job_samples`` traces wait, and the job holds exactly those traces. Its
+constructor gives that one size to ``TraceJobData`` twice, as the most traces that a job takes and as the fewest:
 
-After the session, `report feedback on its last model call
-<../getting-started/harness-tutorial.rst#tell-reef-how-it-went>`__.
-Then check for a new harness:
+.. code:: python
 
-.. code:: bash
+   super().__init__(
+       context, job_samples, job_samples, max_job_samples=max_job_samples, evaluation_split=evaluation_split
+   )
 
-   # A row with "selected": true is a new snapshot.
-   curl -s -H "x-reef-scenario: <scenario>" http://127.0.0.1:8901/reef/harness/artifacts
+A deployment sets the size once, as ``minibatch_size`` in the method's config. The default is 3.
+``GEPARecipe.stages`` gives that value to the jobs class as ``job_samples``.
 
-The next ``pi`` session uses the active selection.
+3. The algorithm (training): one GEPA iteration
+-----------------------------------------------
 
-Offline: learn from uploaded tasks
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+**Class:** ``GEPA`` (`algorithm.py <../../recipes/gepa/algorithm.py>`__), written by GEPA.
 
-Change the deployment's evaluation and add a ``pipeline`` section:
+**Implements:** ``run(job)``
+(`definition <../developer-guide/write-a-recipe.rst#a-recipe-that-evolves-a-harness>`__).
+
+GEPA needs a search that continues from job to job. It keeps the search in one file of the method's state,
+``state/archive.json``, which Reef commits with each job. The archive holds every candidate: the texts of one
+tree that GEPA accepted, with its validation scores, one for each evaluation task
+(``evolution.evaluation.tasks``).
+
+``run`` has seven steps, and the code has a comment for each one.
+
+**Step 1: the archive update of the job before.** The archive that the last job committed can hold a pending
+candidate: an accepted child without validation scores. The policy of
+`section 4 <#the-evaluation-training-after-the-method-the-validation-pass>`__ scored that child after ``run``
+returned. So ``run`` now reads the policy's decision and the scores of both trees from the scenario's history
+(``archive_for_job``). ``Archive.settle`` gives the pending candidate its validation scores. When the policy kept
+the child, the candidate becomes the served one (`archive.py <../../recipes/gepa/archive.py>`__):
+
+.. code:: python
+
+   pending = self.pending
+   if pending is not None:
+       self.record_validation(pending, candidate_scores)
+       self.charge(len(candidate_scores) * repeats)
+   if self.served is not None and self.candidates[self.served].val_scores is None:
+       self.record_validation(self.served, served_scores)
+   if selected and pending is not None:
+       self.served = pending
+   self.clear_pending()
+
+**Step 2: the budget.** Each scored run is one metric call. The search stops when the archive has spent its
+budget, ``max_metric_calls``:
+
+.. code:: python
+
+   if settings.max_metric_calls is not None and archive.metric_calls >= settings.max_metric_calls:
+       reason = f"the budget of {settings.max_metric_calls} metric calls is spent"
+       return self.finish(workspace, archive, reason, {"stopped": reason})
+
+The archive counts the validation of the first tree, each minibatch of a parent and of a child, and the
+validation of each accepted child.
+
+**Step 3: a parent from the Pareto front.** For each evaluation task, the front holds the candidates with the
+best score on that task. ``Archive.select_parent`` first drops each candidate that other candidates cover on all
+its fronts. It then samples one of the others from a list. A candidate is in the list once for each front that
+holds it, so a candidate on more fronts is more likely:
+
+.. code:: python
+
+   survivors = remove_dominated(self.fronts(), [self.mean_val(index) for index in range(len(self.candidates))])
+   frequency: dict[int, int] = {}
+   for task in sorted(survivors):
+       for index in sorted(survivors[task]):
+           frequency[index] = frequency.get(index, 0) + 1
+   sampling = [index for index, count in frequency.items() for _ in range(count)]
+
+A candidate that is the best on one task only can thus still be a parent.
+
+**Step 4: the minibatch.** The job's traces are runs of the served tree. When the parent is the served candidate,
+the traces are the parent's minibatch, and the job starts no run. Another parent runs the same tasks in the job
+(``GEPA.minibatch``):
+
+.. code:: python
+
+   if parent == archive.served:
+       archive.charge(len(traces))
+       return [
+           Example(task, trace.reply or "", 0.0 if trace.score is None else trace.score, trace.failure or "")
+           for task, trace in traces
+       ]
+   tasks = [task for task, _ in traces]
+   task_runs = services.evaluate(candidate_tree(head, archive.candidates[parent].texts), tasks)
+   archive.charge(len(task_runs))
+
+``services.evaluate`` is Reef's: it runs a tree on tasks with the worker pool and the scorer of the deployment's
+evaluation.
+
+**Step 5: the reflective mutation.** The method takes one text of the parent: a file of the tree with rules, a
+skill or a command. The texts of a candidate take turns. A reflection model reads that text and one record for
+each example of the minibatch, and writes a new text:
+
+.. code:: python
+
+   prompt = render_prompt(parent_texts[component], reflective_dataset(minibatch, self.feedback))
+   reflection = services.models.get(settings.reflection_model, services.models.served)
+   reply = reflection.chat([{"role": "user", "content": prompt}])
+   new_text = extract_new_text(reply)
+
+The reflection model is the model that the deployment declares as ``evolution.models.reflection``. Without it,
+the served model reflects. The prompt is GEPA's own
+(`reflection_prompt.md <../../recipes/gepa/reflection_prompt.md>`__). A record holds the task, the reply and a
+feedback text (`feedback.py <../../recipes/gepa/feedback.py>`__):
+
+.. code:: python
+
+   return [
+       {
+           INPUTS_KEY: example.task,
+           OUTPUTS_KEY: example.output,
+           FEEDBACK_KEY: example.error or feedback.feedback(example.task, example.output, example.score),
+       }
+       for example in minibatch
+   ]
+
+The feedback text is the whole signal that reflection gets. The default ``Feedback`` class only restates the
+score. A deployment that can say why an answer is wrong names its own class in
+``evolution.method.config.feedback``.
+
+The child is the served tree with the child's texts in place of its own:
+
+.. code:: python
+
+   child_texts = {**parent_texts, component: new_text}
+   child = candidate_tree(head, child_texts)
+
+**Step 6: the acceptance on the minibatch.** The child runs the tasks of the minibatch, with
+``services.evaluate``. The method accepts the child only when the sum of its scores is strictly higher than the
+parent's:
+
+.. code:: python
+
+   parent_total, child_total = sum(record["parent_scores"]), sum(child_scores)
+   if child_total <= parent_total:
+       # The one ending GEPA counts as a spent iteration: a child that lost the minibatch comparison.
+       archive.reject()
+       archive.log_proposal(record)
+       summary = f"the child scored {child_total:g} on the minibatch and its parent {parent_total:g}"
+       return self.finish(workspace, archive, summary, record)
+
+``record`` is the record of the iteration: the parent, the text that changed, and the scores of both sides. It
+goes into the archive and into the job's notes. After a rejected child, ``run`` leaves the tree as it was, and
+Reef skips the job: the job has no evaluation and no new version.
+
+**Step 7: the candidate.** An accepted child joins the archive as the pending candidate, and it becomes the tree
+of the job:
+
+.. code:: python
+
+   record["accepted"] = True
+   record["candidate"] = archive.add(child_texts, parent, child_scores, workspace.step)
+   archive.log_proposal(record)
+   workspace.write_tree(child)
+
+Every ending of ``run`` writes the archive to ``state/`` (``GEPA.finish``).
+
+4. The evaluation (training, after the method): the validation pass
+-------------------------------------------------------------------
+
+**Class:** ``ValidationMeanPolicy`` (`evaluation.py <../../recipes/gepa/evaluation.py>`__), written by GEPA.
+
+**Implements:** ``setting_defaults``. It keeps the decision of Reef's ``ComparePolicy``, an ``Evaluation`` that
+reads the scores of the child and of the served tree
+(`definition <../developer-guide/write-a-recipe.rst#the-evaluation-evaluation>`__).
+
+GEPA needs a validation pass, so that the tree with the highest mean score on the evaluation tasks serves. When
+``run`` leaves a child, the training service calls the policy in the same job. ``evaluate`` runs the child on every
+evaluation task. The scores of the served tree usually come from the score cache of the scenario's history.
+``decide`` keeps the child when its mean score is above the served tree's.
+
+The class is ``ComparePolicy`` with one fixed setting, the statistic:
+
+.. code:: python
+
+   setting_defaults = MappingProxyType({"statistic": MEAN})
+
+   def __init__(self, evaluator: HarnessCandidateEvaluator, *, statistic: str = MEAN, min_margin: float = 0.0):
+       self.check_statistic(statistic)
+       super().__init__(evaluator, statistic=statistic, min_margin=min_margin)
+
+``ComparePolicy.decide`` compares the two means (`policy.py <../../reef/evaluation/harness/policy.py>`__):
+
+.. code:: python
+
+   metrics.update({"candidate_mean": candidate_mean, "current_mean": current_mean})
+   selected = candidate_mean - current_mean > self.min_margin
+
+A child that the policy rejects still gets its validation scores in the archive, in step 1 of the next job, and
+can be a parent.
+
+Control commits a kept tree as a new version. With the default activation rule the version serves, and a client
+pulls it with ``GET /reef/harness``.
+
+Run it
+------
+
+The example runs GEPA on AIME math problems, as the GEPA project's own example does: it evolves the system prompt
+of a pi agent, ``rules.md``. It needs no GPU. It needs:
+
+- the pi harness, version 0.84.2, as ``REEF_PI_BINARY``;
+- ``OPENAI_API_KEY``. A live run calls two paid models: ``gpt-4.1-mini-2025-04-14`` solves the problems, and
+  ``gpt-5-2025-08-07`` reflects;
+- network access to Hugging Face, where the driver loads the AIME problems.
+
+The driver, `run.py <../../recipes/gepa/examples/aime/run.py>`__, takes the place of ``reef serve``. It loads the
+deployment file and starts a Reef server in its own process. The driver is also the client: it runs each minibatch
+as pi runs through that server, and reports each score.
+
+The deployment file (`gepa.yaml <../../recipes/gepa/examples/aime/gepa.yaml>`__) selects the recipe. The recipe
+class names the method, the jobs class and the policy:
 
 .. code:: yaml
 
    recipe:
-     config:
-       evolution:
-         evaluation:
-           imported_tasks: true
-           scorer: reef.evaluation.harness:VerifierRewardScorer
-           policy: compare
-   pipeline:
-     sample2job:
-       module: reef.sample2job.traces:TrainTaskJobData
-       config: {buffer_size: 4}
+     implementation: recipes.gepa.recipe:GEPARecipe
 
-Then upload Harbor task directories as task items of the scenario's owner,
-which is the scenario's own name unless it was given another. Each item's
-metadata names the scenario and the split. The first train task starts the
-run:
+The file gives the settings of the method under ``recipe.config.evolution.method.config``:
 
-.. code:: bash
+.. code:: yaml
 
-   tar -czf train.tar.gz -C <tasks-directory> <task-a> <task-b>
-   curl -f "http://127.0.0.1:8901/reef/namespaces/<scenario>/data/tasks" \
-     --get --data-urlencode 'metadata={"scenarios": {"<scenario>": "train"}}' -X POST \
-     -H "Content-Type: application/gzip" --data-binary @train.tar.gz
-   tar -czf eval.tar.gz -C <tasks-directory> <task-c>
-   curl -f "http://127.0.0.1:8901/reef/namespaces/<scenario>/data/tasks" \
-     --get --data-urlencode 'metadata={"scenarios": {"<scenario>": "eval"}}' -X POST \
-     -H "Content-Type: application/gzip" --data-binary @eval.tar.gz
+   minibatch_size: 3
+   seed: 0
+   skip_perfect_score: true
+   perfect_score: 1.0
+   max_metric_calls: 150
+   # The evolvable parts of the tree. run.py appends "skill" under REEF_GEPA_MULTI=1.
+   components: [rules]
+   # The wording GEPA's own default evaluator writes into the reflective
+   # records, in the harness/ package.
+   feedback: harness.aime:AIMEFeedback
 
-Run the example
-~~~~~~~~~~~~~~~
+``evolution.evaluation.scorer`` names the scorer of the example. ``evolution.evaluation.tasks`` is empty in the
+file: the driver fills it with the 45 validation problems.
 
-The example runs the online way without a person:
+Check the setup first. The dry run checks the pi version and the pinned problems, loads the recipe from the
+deployment file, and prints its plan as JSON. It calls no model:
 
 .. code:: bash
 
-   export REEF_UPSTREAM_API_KEY=sk-...    # only if your endpoint needs one
-   cd tutorials/evolve-your-harness && ./run.sh
+   cd recipes/gepa/examples/aime
+   uv pip install -e .
+   REEF_PI_BINARY=/path/to/pi ./run.sh --dry-run
 
-``configs/serve.yaml`` holds the endpoint, the model and the token. Three
-exact-answer tasks go through Reef, and each graded reply starts one step.
-A row of ``/reef/harness/artifacts`` with ``selected: true`` means a new harness
-was published. Tied or unchanged candidates keep the current harness.
-See `Troubleshooting <troubleshooting.rst>`__.
-
-The harness tree
-----------------
-
-A harness tree is one directory of text files. Each snapshot holds one tree,
-and each step changes it with a patch: paths mapped to their new text, or to
-``null`` for a removal. Every adapter uses the same tree path for the same
-part:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 34 18 48
-
-   * - Path
-     - Part
-     - Holds
-   * - ``rules.md``
-     - ``rules``
-     - the text every session reads
-   * - ``skills/<name>/SKILL.md``
-     - ``skill``
-     - an Agent Skill
-   * - ``commands/<name>.md``
-     - ``command``
-     - a prompt template a person types as a command
-   * - ``extensions/<name>.<ext>``
-     - ``extension``
-     - code the agent loads
-   * - ``config/<target>.json``
-     - ``config``
-     - keys merged into one of the agent's config files
-   * - ``native/{tools,hooks,graphs,agents,loops}/<name>``
-     - ``native_*``
-     - the native loop's tools, hooks, control flow, subagents and loop code
-
-.. list-table::
-   :header-rows: 1
-   :widths: 14 22 64
-
-   * - Adapter
-     - Agent
-     - Parts
-   * - ``pi``
-     - pi coding agent
-     - rules, skill, command, extension, config (an empty ``defaultTools``)
-   * - ``opencode``
-     - OpenCode
-     - rules, skill, command, extension, config
-   * - ``claude``
-     - Claude Code
-     - rules, skill, command, extension (with ``config/hooks.json``)
-   * - ``codex``
-     - Codex CLI
-     - skill, command
-   * - ``dsh``
-     - DeepSeek Harness
-     - rules, skill, command, extension, config
-   * - ``hermes``
-     - Hermes Agent
-     - rules, skill, command, extension, config
-   * - ``native``
-     - Reef's own loop
-     - rules, skill, config, and the five ``native_*`` parts
-
-For the first four, the parts are what the agent's own plugin carries: the
-same plugin runs in the evaluation and on a person's machine. Reef refuses a
-file at a path that no part takes. A tree never chooses where
-model calls go: Reef writes the endpoint, key and model at render time. The
-adapter guide gives each adapter's `render paths
-<../developer-guide/harness-adapters.rst#render-paths>`__ and `model binding
-checks <../developer-guide/harness-adapters.rst#model-binding-checks>`__.
-
-How a step runs
----------------
-
-Step data
-~~~~~~~~~
-
-A step starts when ``pipeline.sample2job.config.job_samples`` traces wait
-(default 1). One trace is one scored report, with every model call it names.
-In ``manual`` mode (``recipe.config.training_mode: manual``), a training
-request starts each step instead: ``POST /reef/train`` with a ``text`` that
-the method reads as an instruction (`Manual training
-<../reference/http-api.rst#manual-training>`__). The step needs no trace.
-To learn from inference traffic without reports, name the inference stage;
-each call is then one unscored trace:
-
-.. code-block:: yaml
-
-   pipeline:
-     record2sample: {module: reef.record2sample.traces:InferenceSamples}
-
-Offline runs on uploaded tasks
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-``reef.sample2job.traces:TrainTaskJobData`` makes each step from the train
-split of the scenario's imported tasks:
-
-- Each uploaded train task trains once, in upload
-  order. A step of train tasks runs up to ``buffer_size`` of them (default
-  ``job_samples``) on the head, and the method reads those runs.
-- A step holds either traces or train tasks, so recorded sessions still
-  start their own steps.
-- The eval split is the evaluation's task source. The stage needs a scorer
-  and task directories (see `Task directories`_).
-
-Upload the tasks as in `Offline: learn from uploaded tasks`_ (`Create task
-items <../reference/http-api.rst#create-task-items>`__), or import them with
-the deployment's ``task-import`` section.
-
-Evaluation: the publication policy
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-``evolution.evaluation`` names the tasks, the ``scorer`` (an
-``TaskScorer``) and the ``policy``. The tasks come from ``tasks`` (prompts
-or task directories), ``task_manifest`` with ``tasks_root``, or
-``imported_tasks``. A prompt run starts in an empty root, so a prompt must
-state the whole problem.
-
-.. list-table::
-   :header-rows: 1
-   :widths: 14 40 46
-
-   * - Policy
-     - Runs
-     - Publishes the candidate when
-   * - ``compare``
-     - the candidate and the head, ``repeats`` times per task
-     - ``statistic: wins`` (default): it wins more than ``min_margin``
-       pairings beyond its losses; ``statistic: mean``: its mean beats the
-       head's by more than ``min_margin``
-   * - ``floor``
-     - the candidate only
-     - every run that completed scores at least ``floor_score``, and every task
-       has such a run
-   * - ``none``
-     - nothing
-     - always; it needs no tasks and no scorer
-
-A run that gave no answer scores 0. A failed run, one that the
-environment could not run, counts for neither tree: ``wins`` drops its pair
-and ``mean`` leaves it out. A tie publishes nothing. Reef keeps every scored run and reuses it for the same tree,
-task and repeat, so a step usually runs only the candidate's runs.
-`Harness evolution keys <../reference/configuration.rst#harness-evolution-keys>`__
-lists every key.
-
-Running runs
-^^^^^^^^^^^^^^^^
-
-.. list-table::
-   :header-rows: 1
-   :widths: 20 80
-
-   * - ``evolution.executor``
-     - Where a task runs
-   * - ``local`` (default)
-     - a plain subprocess, with no isolation; for development
-   * - ``sandbox``
-     - a local sandbox: read-only base, explicit credentials only, no
-       network unless ``evolution.sandbox.egress_hosts`` is set. Linux uses
-       a bubblewrap jail; macOS uses a Seatbelt profile
-   * - ``e2b``, ``modal``
-     - one cloud sandbox per run (``reef-infra[e2b]`` or
-       ``reef-infra[modal]``), with outbound internet
-
-``evolution.sandbox.env_from`` lists the only variables a run gets. See
-`Sandbox environments <../developer-guide/sandboxes.rst>`__.
-
-Task directories
-^^^^^^^^^^^^^^^^
-
-A Harbor task directory holds an instruction, an environment and tests. Reef
-runs each one in its own container: Harbor starts it, Reef installs the
-adapter's pinned agent with npm (uv for ``python``) and copies in the rendered tree, the agent
-plays the instruction, and the tests' reward is the score
-(``VerifierRewardScorer``). The image needs glibc.
-
-The agent reaches Reef at ``evolution.evaluation.agent_host`` (default
-``host.docker.internal``) in place of a loopback address. On Linux, set it
-to an address the container reaches, such as the Docker bridge gateway.
-Startup refuses task directories when the adapter has no npm, uv or git ``install``,
-when the executor is not ``local``, or with ``collect_failures``. An offline
-run's evaluation tasks must be directories too.
-
-Collection: growing evaluation suite
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-``collect_failures: true`` makes the prompts of each step's traces permanent
-evaluation tasks, so a later candidate cannot bring an old failure back. Reef
-screens each prompt, and caps them at ``max_collected_per_client`` (5) and
-``max_collected_tasks`` (50). A ``TaskCollector`` chooses which prompts
-(`Collect traffic prompts
-<../developer-guide/write-a-harness-method.rst#collect-traffic-prompts>`__).
-
-History
-~~~~~~~
-
-- ``GET /reef/harness/artifacts`` has a row per step: the patch, the scores,
-  the method's summary and its cost. ``/reef/harness/artifacts/<step>/page``
-  explains one step.
-- ``<evolution.state_dir>/<scenario>/harness/`` keeps ``history/`` (every
-  tree, run and decision; the score cache) and ``steps/<step>/`` (each
-  workspace and its model calls). Nothing prunes it, and it holds client
-  traffic: protect it.
-
-Use a published tree
---------------------
-
-``reef-client harness`` installs the active selection as your agent's own
-plugin, with the agent's own command, so every session of the agent loads it
-beside your own configuration. A session that starts through Reef also sends
-its model calls to Reef. To go back to an earlier snapshot, activate it
-(`Activate an inactive artifact`_); your next sync installs it.
-The deployment's ``evolution.adapter`` decides the agent; ``GET
-/reef/scenarios`` lists each harness with its ``adapter``.
+Then run the search:
 
 .. code:: bash
 
-   pip install reef-client
-   reef-client harness connect --reef http://127.0.0.1:8901
+   export OPENAI_API_KEY=...
+   REEF_PI_BINARY=/path/to/pi REEF_GEPA_WORKERS=4 ./run.sh
 
-.. list-table::
-   :header-rows: 1
-   :widths: 18 82
+A live run is about 150 search runs and the validation passes, and then 300 test runs.
+``REEF_GEPA_WORKERS`` is the count of runs at once; the default is 128 worker processes.
 
-   * - Command
-     - What it does
-   * - ``connect``
-     - Installs the active selection under ``~/.local/share/reef-client/harness/<scenario>``
-       and as the agent's plugin, installs the pinned agent when the machine
-       lacks it, and makes the agent's own command run through Reef. It asks
-       only for a token and a harness when it must.
-   * - ``run``
-     - Syncs (waiting at most 2 s for Reef), starts the agent with its model
-       calls on Reef, and sends the session's changes from the background when
-       it exits. Arguments after ``--`` go to the agent.
-   * - ``sync``
-     - Sends your changed files, then installs the result. Reef merges them
-       onto the active selection by each part's ``merge``: text by line, code by file.
-       It commits the merged tree as a sync: one commit makes it a new
-       snapshot, the active selection and the next step's training start.
-       ``--discard`` drops your files.
-   * - ``status``
-     - Shows the installed artifact, the active selection and the changed
-       files.
-   * - ``disconnect``
-     - Removes the plugin, the install and the agent command.
+In each round, the driver pulls the served tree, runs the three problems of the minibatch, and reports the three
+scores. The third report starts the job. The driver prints one line for each round:
 
-.. list-table::
-   :header-rows: 1
-   :widths: 12 88
+.. code:: python
 
-   * - Agent
-     - The snapshot, as your agent's plugin
-   * - ``claude``
-     - The plugin ``reef``: skills and commands as ``reef:<name>``, the rules
-       as its output style, the extensions as its hooks.
-   * - ``pi``
-     - A pi package: skills, prompts and extensions beside yours, the rules
-       after your system prompt.
-   * - ``opencode``
-     - A global plugin: rules, skills, commands and config merged over yours.
-       opencode has no command that removes a plugin, so its entry stays after
-       ``disconnect`` and loads nothing.
-   * - ``codex``
-     - The plugin ``reef`` in ``~/.codex``: skills and commands as
-       ``$reef:<name>``.
+   print(f"round {step}: {calls}/{budget} metric calls, {len(search_archive.candidates)} candidates")
 
-Reef never reads your own configuration, and evaluates each snapshot without
-it. Your configuration still reaches the model calls that Reef records, such
-as your rules and the names of your skills.
+When the budget is spent, the driver scores the first tree and the served tree on 150 test problems. It prints
+both scores, and writes them with the validation means to ``work/summary.json``.
 
-A client of your own reads a snapshot with ``GET /reef/harness`` and commits a
-sync with ``POST /reef/harness/import`` (see `HTTP API
-<../reference/http-api.rst#importing-a-harness>`__).
+The repository keeps the records of two runs of this recipe, with the seeds 0 and 1. The first tree scored 26.67%
+and 24.00% on the test problems, and the served tree 46.67% and 36.00%. Both runs predate the current driver.
+`The AIME example <../../recipes/gepa/examples/aime/README.md#the-validation-contract>`__ compares them with the
+GEPA project's own optimizer.
 
-Activate an inactive artifact
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Test it without a model
+-----------------------
 
-Tree code runs with your privileges. To make a person approve a change, set
-the deployment's top-level ``activation`` section (`Configuration
-<../reference/configuration.rst#the-activation-section>`__):
-
-- ``module: never`` leaves every win inactive.
-- ``module: always`` with ``config: {review_kinds: [extension]}`` leaves
-  inactive only the wins that touch those kinds. The other wins serve at
-  once.
-- A kind that is always reviewed, such as native's ``native_loop``, always
-  waits.
-
-An inactive artifact sits in ``GET /reef/harness/artifacts`` with ``active:
-false`` and ``activated: false``, and Reef serves it to no client. The next
-steps train from it in the meantime. To serve it, set ``served`` to the row's
-``artifact_id`` with weight 100. The same request serves an earlier
-snapshot again. Clients install the active selection at their next sync:
+The recipe's tests run whole jobs on Reef's harness backend with no model and no pi
+(`test_gepa.py <../../tests/recipes/gepa/test_gepa.py>`__). A canned reply is the reflection model, and a script
+that answers with its rules is the agent.
 
 .. code:: bash
 
-   curl -sS -X POST -H "Content-Type: application/json" -d '{"served": {"<artifact_id>": 100}}' \
-     http://127.0.0.1:8901/reef/scenarios/<scenario>/update
+   python -m pytest tests/recipes/gepa/test_gepa.py -q
 
-`Set what a scenario serves <operate.rst#set-what-a-scenario-serves>`__ describes
-the request, and `Train from an artifact
-<operate.rst#train-from-an-artifact>`__ describes how to make the steps train
-from another snapshot.
+One test runs a GEPA iteration through its two jobs. A ``step`` of the test is one job. Job 1 accepts a child,
+and the policy keeps it. The archive that job 1 commits holds the child as the pending candidate:
 
-Choose or write a method
-------------------------
+.. code:: python
 
-The deployment names one method in ``evolution.method``:
+   assert notes["accepted"] is True and notes["candidate"] == 1
+   # GEPA's count: the seed's validation (2 tasks), the served minibatch (1, from the traces) and the child's (1).
+   assert notes["metric_calls"] == 4
+   # The child is the step's candidate, and its validation mean beats the seed's.
+   assert first.metrics["selected"] is True and first.metrics["patch"] == {"rules.md": REFLECTED}
+   archive = archive_of(first)
+   assert (archive.pending, archive.pending_step) == (1, 1)
 
-.. list-table::
-   :header-rows: 1
-   :widths: 22 58 20
+Job 2 starts with the archive update. The child gets its validation scores and becomes the served candidate:
 
-   * - Method
-     - How it learns
-     - Policy
-   * - `GEPA <recipes/gepa.rst>`__
-     - A reflection model rewrites one file from a minibatch's feedback.
-     - ``compare``, mean
-   * - `Meta-Harness <../../recipes/meta_harness/README.md>`__
-     - On each training request, a model reads every earlier candidate and its
-       scores, and writes a new tree.
-     - ``compare``, mean
-   * - `ACE <../../recipes/ace/README.md>`__
-     - A reflector and a curator edit a playbook in ``rules.md``.
-     - ``none``
-   * - `ReasoningBank <../../recipes/reasoning_bank/README.md>`__
-     - Judged successes and failures become memory skills.
-     - ``none``
-   * - `Reefine <../../recipes/beta/reefine/README.md>`__ (beta)
-     - A coding agent answers plain-language requests.
-     - ``floor``
+.. code:: python
 
-`Write a harness method <../developer-guide/write-a-harness-method.rst>`__
-shows how to write your own. `Harness adapters
-<../developer-guide/harness-adapters.rst>`__ shows how to connect another
-agent.
+   artifacts.publish("r1", HarnessTree.read(first.artifact.local_path))
+   second = step(backend, 2, first.state, sample("a2", 1.0))
+   # The next step folds the validation in from the history; the task that could not run is a zero, not a gap.
+   settled = archive_of(second)
+   assert (settled.served, settled.pending) == (1, None)
+   assert (settled.candidates[1].val_scores, settled.candidates[0].val_scores) == ([1.0, 0.0], [0.0, 0.0])
+
+`test_gepa_fidelity.py <../../tests/recipes/gepa/test_gepa_fidelity.py>`__ runs the ``gepa`` package and this
+recipe from one seed, when the package is installed. It requires the same parents and candidates at each
+iteration.
+`test_gepa_aime_harness.py <../../tests/recipes/gepa/test_gepa_aime_harness.py>`__ tests the AIME example.
+
+Other sources of runs
+---------------------
+
+Every harness recipe can also take its runs from these two sources.
+
+**Unscored traffic.** Set ``pipeline.samples.module: reef.samples.traces:InferenceSamples``: each model call
+becomes one trace without a score. To give explicit instructions, send a
+`manual training request <../reference/http-api-training.rst#post-reef-train>`__.
+
+**Uploaded tasks.** To train and evaluate on Harbor task directories, set
+``recipe.config.evolution.evaluation.imported_tasks: true`` with the scorer
+``reef.evaluation.harness:VerifierRewardScorer``, and name the jobs class
+``reef.train.sample2job.traces:TrainTaskJobData`` in ``pipeline.jobs.module``.
+`Upload the task directories <../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__
+with a ``train`` or ``eval`` assignment, evaluation tasks first. Reef runs each train task once, in upload order.
+Task directories need Docker and ``evolution.executor: local``.
+
+To check either source, ``GET /reef/harness/artifacts`` has a row for each job, and the page of a job shows its
+request, patch, metrics and result.
+
+Review a tree before it serves
+------------------------------
+
+The code of a tree runs with your privileges. To review each new version first, set ``activation.module: never``
+and `activate the versions that you accept <operate.rst#set-what-a-scenario-serves>`__. A version that does not
+serve shows ``active: false`` in ``GET /reef/scenarios/{scenario}/artifacts``. ``evolution.state_dir`` holds the
+history of each scenario, with the runs and the traces of clients: protect it.
+
+Limits
+------
+
+- **Text parts only.** GEPA rewrites the text files of the tree: the rules, the skills and the commands.
+  ``components`` names the parts that it rewrites; the default is ``[rules, skill]``.
+- **No merge.** Each child comes from one parent by reflection. GEPA's merge of two candidates is not implemented.
+- **The archive is one job behind.** The last child of a search gets its validation scores in the archive only
+  when one more job runs.
+- **One policy and one job size.** ``GEPARecipe`` accepts only the policy ``compare`` with the statistic ``mean``,
+  and only ``minibatch_size`` as the job size. For another policy or job size, use
+  ``reef.recipe.harness:HarnessEvolutionRecipe`` with ``evolution.method: recipes.gepa:GEPA``.
+- **Traces that you trust.** The reflection prompt holds the text of the traces as it is. Use traffic that you
+  trust, or the ``never`` activation rule, so that a person activates each version.
+
+Next steps
+----------
+
+- `Example: SDFT <evolve-your-model.rst>`__: a recipe that trains weights.
+- `Example: ReasoningBank <evolve-your-harness-memory.rst>`__: a recipe that builds a memory as skills.
+- `The GEPA recipe <../../recipes/gepa/README.md>`__: its configuration and its measured results.
