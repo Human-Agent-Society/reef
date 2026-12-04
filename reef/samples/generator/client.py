@@ -1,4 +1,4 @@
-"""The generator service from the processor's side: one asynchronous method per step, jobs waited for by polling."""
+"""The generator from the stage's side: one asynchronous method per step, jobs waited for by polling."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ DEFAULT_JOB_TIMEOUT_S = 4 * 3600.0
 
 
 class GeneratorError(InternalError, RuntimeError):
-    """The generator service refused a request, failed a job, or could not be reached."""
+    """The generator refused a request, failed a job, or could not be reached."""
 
 
 class DuplicateTaskError(GeneratorError):
@@ -66,7 +66,7 @@ class WrittenTask:
 
 
 class Generator(ABC):
-    """What a task generating processor asks of the generator service."""
+    """What a stage that generates tasks asks of the generator."""
 
     @abstractmethod
     async def propose(
@@ -115,7 +115,7 @@ class Generator(ABC):
 
 
 class HttpGenerator(Generator):
-    """The generator service over HTTP; a job is polled every ``poll_s`` seconds until it is done or failed.
+    """The generator over HTTP; a job is polled every ``poll_s`` seconds until it is done or failed.
 
     ``timeout_s`` bounds one HTTP exchange; ``job_timeout_s`` bounds a whole job, the longest a rollout job or a check
     may take, after which the job is given up and reported as an error.
@@ -192,7 +192,7 @@ class HttpGenerator(Generator):
         tags: Mapping[str, str],
         model: str | None = None,
     ) -> ProposedTask:
-        """Ask the service's designer for one task of ``request``.
+        """Ask the generator's designer for one task of ``request``.
 
         The client reads the local materials that ``request.inputs.assets`` names (``read_asset_files``) and sends
         their contents. The task of a request with source records keeps their IDs, in order, as its

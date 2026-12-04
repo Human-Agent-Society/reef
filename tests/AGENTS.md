@@ -12,12 +12,12 @@ module before adding another. Keep new test modules out of the `tests/` root.
 | `execution/`, `inference/`, `train/` | Worker executors, inference contracts and integrations, and the training pipeline |
 | `sandbox/` | Shared execution, environment contracts, isolation, file transfer, and cleanup |
 | `slime_backend/`, `tinker_backend/` | Contracts specific to a training backend |
-| `samples/` | The record-to-sample stage of the training pipeline, the samples service, and the generator service |
+| `samples/` | The samples class of the training pipeline, the samples worker, and the generator |
 | `evaluation/`, `harness/`, `observability/` | Candidate evaluation, harness execution, and tracking |
 | `recipe/` | Shared recipe contracts and built-in recipes from `reef/recipe/` |
 | `recipes/<recipe>/` | Cookbook methods and their examples; use the method name for beta recipes too |
 | `api/` | HTTP contracts and service workflows across components |
-| `deploy/` | Deployment configuration, service startup, executors, and component selection |
+| `deploy/` | Deployment configuration, process startup, executors, and component selection |
 | `routing/` | The Semantic Router integration: routing policy, lifecycle, and the routing deployment |
 | `cli/`, `reef_client/` | CLI behavior and the separate `reef_client` package |
 | `contributing/` | Repository policy, documentation, and checks across shipped examples |
@@ -73,6 +73,10 @@ during a directory-only migration.
 Update it when moving a listed module or adding a wheel-compatible contract.
 These tests run outside the checkout and must not import Reef from source.
 The source and sandbox jobs still collect all of `tests/`.
+A pull request runs these contracts when a change can make the wheel differ
+from the source tree, or can make the listed modules, their helpers, or recipes
+need a package outside the wheel; `.github/scripts/select_wheel_suite.py`
+lists those changes. Pushes to `main` always run them.
 
 Run `python .github/scripts/check_test_layout.py` from the repository root.
 The check rejects misplaced test modules and invalid wheel-suite entries; it

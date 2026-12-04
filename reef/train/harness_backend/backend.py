@@ -10,7 +10,7 @@ component (``reef.train.harness_backend.component``):
     out on the head tree first. Write them to a fresh ``Workspace``, then
     ``propose`` runs the method in it:
 
-    1. Call ``Method.run`` once with the job's services, and keep its
+    1. Call ``HarnessAlgorithm.run`` once with the job's services, and keep its
        model calls with the job record, even when it raises.
     2. Read what the method says about its job from ``output/``, clipped
        and redacted as the record keeps it, and its files from ``state/``.
@@ -60,12 +60,12 @@ from reef.evaluation.harness import (
     RunRecord,
 )
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.harness.tasks.model_binding import ModelBindings
+from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import clip_record_text, clip_record_value, directive_shaped, secret_shaped
 from reef.train.backend import ArtifactTextFiles, PreparedHarnessJob
 from reef.train.harness_backend.calls import JobCalls, call_tokens
-from reef.train.harness_backend.contract import AgentExecution, Method, MethodJob
+from reef.train.harness_backend.contract import AgentExecution, HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.records import CALLS_FILE, JobRecord
 from reef.train.harness_backend.services import JobServices
 from reef.train.harness_backend.state import HarnessState
@@ -171,7 +171,7 @@ class JobLimits:
 class HarnessBackend(HarnessCandidateEvaluator):
     """Evolve one harness component: one candidate per job, evaluated against the head tree.
 
-    Values: ``method`` is the deployment's ``Method``, the one part of a job that is not Reef's; methods never
+    Values: ``method`` is the deployment's ``HarnessAlgorithm``, the one part of a job that is not Reef's; methods never
     subclass the backend. ``models`` are the scenario's model bindings for every job. ``agent`` is the
     deployment's coding agent, ``None`` when it configured none or the method
     does not run it. ``evaluator`` is ``None`` when the deployment configured
@@ -185,7 +185,7 @@ class HarnessBackend(HarnessCandidateEvaluator):
         self,
         *,
         descriptor: AdapterDescriptor,
-        method: Method,
+        method: HarnessAlgorithm,
         agent: AgentExecution | None,
         evaluator: HarnessTaskEvaluator | None,
         tasks: EvaluationTasks,
@@ -339,7 +339,7 @@ class HarnessBackend(HarnessCandidateEvaluator):
             agent=self.agent,
         )
         try:
-            self.method.run(MethodJob(workspace, services))
+            self.method.run(HarnessJob(workspace, services))
         finally:
             # Written even when the job raised: the calls before the failure are the job's record.
             self.records.write(workspace.root, CALLS_FILE, calls.entries)
@@ -372,7 +372,7 @@ class HarnessBackend(HarnessCandidateEvaluator):
             requires = merge_requires(data.request.requires, added)
             if len(requires) > MAX_REQUIRES:
                 return skipped(state, metrics, f"the step requires {len(requires)} items; at most {MAX_REQUIRES}")
-            metrics["training_request"] = {"id": data.request.id, **data.request.to_dict(), "requires": requires}
+            metrics["training_request"] = {"id": data.request.id, **data.request.to_json(), "requires": requires}
             if refused:
                 metrics["training_request"]["refused_requires"] = refused
         candidate = HarnessCandidate(

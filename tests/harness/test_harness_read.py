@@ -17,14 +17,16 @@ from reef.recipe import CompositeRecipe, Recipe
 from reef.recipe.deployment import harness_adapter
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.loading import load_recipe
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.settings import EvolutionSettings
 
 #: The files pi reads for a tree that holds only ``rules.md`` with the text ``rule``: its package and empty configs.
 PI_RULES_RENDER = render_tree(HarnessTree({"rules.md": "rule"}), get_adapter("pi"))
 #: A pi harness evolution recipe: what its components serves is the subject here, so it never builds a backend.
-PI_RECIPE = HarnessEvolutionRecipe(evolution=EvolutionSettings(), evaluation=EvaluationSettings(policy="none"))
+PI_RECIPE = HarnessEvolutionRecipe(
+    evolution=EvolutionSettings(), evaluation_settings=EvaluationSettings(policy="none")
+)
 
 
 @dataclass(frozen=True, kw_only=True)

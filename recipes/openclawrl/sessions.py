@@ -1,4 +1,4 @@
-"""Session reconstruction from harness tags or trace matching.
+"""Samples: session reconstruction from harness tags or trace matching.
 
 A stable, conversation-unique ``x-reef-tag-session`` value identifies a
 conversation directly and binds its turns in arrival order. Without one, a
@@ -16,11 +16,14 @@ counters are the only way the outside can tell "no session ever bound" from
 from __future__ import annotations
 
 import heapq
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.chat_rendering import flatten_content
+from reef.core.trajectory.rendering import flatten_content
+
+logger = logging.getLogger(__name__)
 
 #: Ceiling on live sessions. The fallback opens one session per unmatched
 #: request, so without a ceiling a client it never matches grows the table
@@ -123,7 +126,7 @@ class SessionIndex:
     must never be judged against its own reply.
 
     Everything here runs on the trainer thread, which must not block
-    (``reef/train/pipeline.py``), once per record: the untagged path
+    (``reef/control/trainers/pipeline.py``), once per record: the untagged path
     walks the live sessions and the tagged path is a single lookup, and
     ``max_sessions`` is what bounds the first of those.
     """
@@ -271,3 +274,66 @@ class SessionIndex:
                 self._counts["dropped_unbound"] += 1
             receipts.append(session.last_receipt)
         return tuple(receipts)
+
+
+# How often a run may repeat the "nothing is binding" warning, and how many
+# dead-on-arrival sessions it takes to raise it at all. A conversation whose
+# last turn never got a next state is ordinary; a run where those outnumber
+# the turns that did bind is a correlation failure.
+UNBOUND_WARN_INTERVAL_S = 300.0
+UNBOUND_WARN_FLOOR = 8
+
+
+class CorrelationWarnings:
+    """The warnings of a run whose correlation produces nothing, each at most as often as it is useful.
+
+    Values: ``warned_untagged`` and ``warned_evicted`` are whether the two one-time warnings were logged.
+    ``last_unbound_warning`` is the monotonic time of the last warning that nothing binds.
+    Purpose: ``OpenClawRLJudging.expire`` calls ``warn`` with the ``Stats`` of its ``SessionIndex``.
+    """
+
+    def __init__(self) -> None:
+        self.warned_untagged = False
+        self.warned_evicted = False
+        self.last_unbound_warning = -UNBOUND_WARN_INTERVAL_S
+
+    def warn(self, stats: Stats, now: float) -> None:
+        """Say out loud when correlation is producing nothing.
+
+        A turn that never binds is never judged and never trains, and it does
+        so without an error: the only symptom is a training set that stays
+        empty, which is invisible without reading this file. WARNING because
+        reef configures no logging and anything below it is discarded; rate
+        limited because this is reached once per record.
+        """
+        if stats.untagged and not self.warned_untagged:
+            self.warned_untagged = True
+            logger.warning(
+                "openclawrl: correlating by trace matching — this traffic carries no "
+                "x-reef-tag-session tag. Trace matching binds only agents that resend their "
+                "whole transcript on every request; an agent that keeps or rewrites its "
+                "history locally yields no trainable turns. Stamp x-reef-tag-session, stable "
+                "and unique per conversation, to correlate reliably."
+            )
+        if stats.evicted and not self.warned_evicted:
+            self.warned_evicted = True
+            logger.warning(
+                "openclawrl: the session table hit max_open_sessions and is evicting the least "
+                "recently active sessions (%d so far); their pending turns retire untrained. "
+                "Unmatched requests each open a session, so this usually means correlation is "
+                "failing rather than that the traffic has that many live conversations.",
+                stats.evicted,
+            )
+        if (
+            stats.dropped_unbound >= UNBOUND_WARN_FLOOR
+            and stats.dropped_unbound > stats.bound
+            and now - self.last_unbound_warning >= UNBOUND_WARN_INTERVAL_S
+        ):
+            self.last_unbound_warning = now
+            logger.warning(
+                "openclawrl: %d session(s) expired without ever binding a turn, against %d bound "
+                "turn(s). Unbound turns are never judged and never train — check that every "
+                "inference in a conversation carries the same x-reef-tag-session value.",
+                stats.dropped_unbound,
+                stats.bound,
+            )

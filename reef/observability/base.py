@@ -97,7 +97,7 @@ class ExperimentRun:
     each is None or a non-empty string, None when the tracker does not know it.
 
     Purpose: ``ExperimentTracker.experiment_run`` makes it. Control writes ``to_dict()`` into the work item of
-    each training job that the run records (``reef.train.job_queue.JobExperimentRecorder``), and the job listing
+    each training job that the run records (``reef.train.service.worker.JobExperimentRecorder``), and the job listing
     reads it back with ``from_dict``.
     """
 
@@ -143,7 +143,7 @@ class ExperimentRun:
 class ExperimentLogger:
     """Scenario-scoped, provider-neutral metric logger.
 
-    Recipe and processor code choose a namespace but never import a concrete
+    Recipe and stage code choose a namespace but never import a concrete
     tracking SDK. Implementations must isolate provider failures internally;
     observability is never part of a scenario's update transaction.
     """

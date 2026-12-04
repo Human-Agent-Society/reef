@@ -25,7 +25,7 @@ from slime.backends.megatron_utils.actor import MegatronTrainRayActor
 from slime.observability.timer import Timer
 from torch_memory_saver import torch_memory_saver
 
-from reef.train.slime_backend.distill.teacher import TEACHER_TAG
+from reef.train.slime_backend.objectives.distill.teacher import TEACHER_TAG
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY
 from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
 from reef.train.slime_backend.reef_adapters.megatron.lora import (
@@ -50,11 +50,11 @@ from reef.train.slime_backend.reef_adapters.worker_hooks import (
 
 
 def _loss_family_hook(args: Any, arg_name: str) -> Any:
-    """Load a worker hook the active loss family registered via ``@worker_hook``.
+    """Load the worker function of the active loss family that ``args`` holds under ``arg_name``, or None.
 
-    ``resolve_objective_paths`` projects each family's registered dotted paths
-    onto ``args`` during Megatron init, so families extend the actor without
-    this adapter naming any of them.
+    ``resolve_objective_paths`` sets the dotted path of each function that a
+    family names onto ``args`` during Megatron init, so families extend the
+    actor without this adapter naming any of them.
     """
     path = getattr(args, arg_name, None)
     if not path:

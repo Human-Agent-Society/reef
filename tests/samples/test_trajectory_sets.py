@@ -9,12 +9,13 @@ from tests.support.conversations import conversation, turn
 from tests.support.records import report
 
 from reef.core.plugins import PluginConfigError
-from reef.samples import ReportSamples, ReportSet, TrajectorySamples
+from reef.samples import ReportSamples, ReportSet, SampleStage, TrajectorySamples
 from reef.train import PipelineContext
 
 
-def report_stage() -> ReportSamples:
-    return ReportSamples(PipelineContext(scenario="math"))
+def report_stage() -> SampleStage:
+    context = PipelineContext(scenario="math")
+    return ReportSamples(context).make_stage(context)
 
 
 def test_a_report_on_the_last_call_trains_the_whole_trajectory() -> None:
@@ -23,12 +24,13 @@ def test_a_report_on_the_last_call_trains_the_whole_trajectory() -> None:
         stage.push(conversation(f"call-{turns}", turns))
     stage.push(conversation("other", 1, tools=("bash",)))
     stage.push(report("r1", "call-3", "other", score=0.5))
-    (unit,) = stage.take_ready_units()
+    (ready,) = stage.take_ready_units()
+    unit = ready.unit
     assert isinstance(unit, ReportSet)
     (entry,) = unit.entries
     assert entry.context.references == ("call-1", "call-2", "call-3", "other")
     assert entry.context.score == 0.5
-    ((_, (sample,)),) = stage.unit_samples(unit)
+    ((_, (sample,)),) = ready.samples
     assert sample.source_agent_record_ids == ("call-1", "call-2", "call-3", "other", "r1")
     stage.consume(unit)
     assert {"call-1", "call-2", "call-3", "other", "r1"} <= stage.releasable_record_ids()
@@ -50,13 +52,15 @@ def test_a_report_whose_trajectory_holds_another_candidates_call_ends() -> None:
         stage.push(conversation(f"call-{turns}", turns))
     stage.push(report("r1", "call-2"))
     stage.push(report("r2", "call-3"))
-    (unit,) = stage.take_ready_units()
+    (ready,) = stage.take_ready_units()
+    unit = ready.unit
     assert unit.set_ids() == ("r1",)
     assert "r2" in stage.releasable_record_ids()
 
 
-def trajectory_stage(idle: float = 10.0) -> TrajectorySamples:
-    return TrajectorySamples(PipelineContext(scenario="math"), trajectory_idle_seconds=idle)
+def trajectory_stage(idle: float = 10.0) -> SampleStage:
+    context = PipelineContext(scenario="math")
+    return TrajectorySamples(context, trajectory_idle_seconds=idle).make_stage(context)
 
 
 def test_a_trajectory_forms_its_set_after_its_last_call_was_idle(monkeypatch) -> None:
@@ -73,7 +77,8 @@ def test_a_trajectory_forms_its_set_after_its_last_call_was_idle(monkeypatch) ->
     assert stage.take_ready_units() == ()
     assert stage.next_due() == 115.0
     stage.advance(115.0)
-    (unit,) = stage.take_ready_units()
+    (ready,) = stage.take_ready_units()
+    unit = ready.unit
     assert unit.set_ids() == (("trajectory", "call-2"),)
     assert unit.consumed_ids() == {"call-1", "call-2"}
     assert "r1" in stage.releasable_record_ids()
@@ -92,7 +97,8 @@ def test_a_trajectory_read_after_its_idle_time_forms_its_set_at_once(monkeypatch
     stage.advance(50.0)
     assert stage.take_ready_units() == ()
     stage.advance(55.0)
-    (unit,) = stage.take_ready_units()
+    (ready,) = stage.take_ready_units()
+    unit = ready.unit
     assert unit.set_ids() == (("trajectory", "call-2"),)
 
 
@@ -106,7 +112,8 @@ def test_a_retried_call_ends_with_the_trajectory_that_replaced_it(monkeypatch) -
     later.payload["messages"] += [turn(9), turn(2)]
     stage.push(later)
     stage.advance(60.0)
-    (unit,) = stage.take_ready_units()
+    (ready,) = stage.take_ready_units()
+    unit = ready.unit
     assert unit.consumed_ids() == {"retry", "later"}
     assert "first" in stage.releasable_record_ids()
 
@@ -122,7 +129,8 @@ def test_a_branch_that_shares_calls_with_an_earlier_set_ends_without_a_set(monke
     branch.payload["messages"][-1] = {"role": "assistant", "content": "another answer"}
     stage.push(branch)
     stage.advance(12.0)
-    (unit,) = stage.take_ready_units()
+    (ready,) = stage.take_ready_units()
+    unit = ready.unit
     assert unit.consumed_ids() == {"call-1", "call-2"}
     stage.advance(20.0)
     assert stage.take_ready_units() == ()

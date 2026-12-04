@@ -19,7 +19,7 @@ python=$("${REEF_PYTHON:-python3}" -c 'import sys; print(sys.executable)')
 export REEF_PYTHON="$python"
 deployment_section="{}"
 if [[ -n $sr_image ]]; then
-    revision=$("$python" -c 'from reef.routing.containers import SEMANTIC_ROUTER_REVISION; print(SEMANTIC_ROUTER_REVISION)')
+    revision=$("$python" -c 'from reef.routing.managed.containers import SEMANTIC_ROUTER_REVISION; print(SEMANTIC_ROUTER_REVISION)')
     installed=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$sr_image")
     [[ $installed == "$revision" ]] || { echo "SR_IMAGE must have revision $revision." >&2; exit 1; }
     deployment_section="{semantic_router_image: '$sr_image'}"
@@ -142,6 +142,6 @@ driver_pid=$!
 if wait "$driver_pid"; then
     cat "$run_dir/driver.log"
 else
-    echo "Driver stopped. See $run_dir/driver.log; check the native service before starting another run." >&2
+    echo "Driver stopped. See $run_dir/driver.log; check the native Reef server before starting another run." >&2
     exit 1
 fi
