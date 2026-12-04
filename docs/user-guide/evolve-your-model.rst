@@ -202,7 +202,8 @@ each token of the reply:
    )
 
    # 4. Truncated importance weights: min(p / q, ``importance_sampling_cap``) for each sampled token, where p is
-   #    its probability under the trained weights and q under the weights that the job started with. At the
+   #    its probability under the trained weights. q is its probability under the sampler when every sample
+   #    records the sampler's log-probabilities, else under the weights that the job started with. At the
    #    default ``sequence`` level a sample's weight is the mean over its tokens. A cap of 0 gives no weights.
    importance_weights, metrics = truncated_importance_weights(
        args,

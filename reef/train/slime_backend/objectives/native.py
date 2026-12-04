@@ -32,6 +32,10 @@ class SlimeNativeAlgorithm(SlimeAlgorithm):
     """Slime's ``policy_loss`` on the advantages that Slime computes from its own rollouts' rewards.
 
     A job names it ``slime_dataset``; its loss family is ``slime``. Reef prepares no job of it (``prepare_job``).
+    Slime's own loop trains only the actor, so the worker options must name no critic. Validation raises
+    ``RuntimeError`` unless ``compute_advantages_and_returns`` is true, ``advantage_estimator`` is not ``"ppo"``
+    and ``use_critic`` is false. ``configure_backend_args`` sets ``data_source_path`` to ``DATASET_SOURCE_PATH``
+    when it is unset, Slime's default or that path, and raises ``ValueError`` for another source.
     """
 
     name = "slime_dataset"
@@ -57,6 +61,11 @@ class SlimeNativeAlgorithm(SlimeAlgorithm):
     def validate_specific_args(self, args: Namespace, source: str) -> None:
         if not args.compute_advantages_and_returns:
             raise RuntimeError(f"{source} needs Slime's advantages: remove --disable-compute-advantages-and-returns")
+        if args.advantage_estimator == "ppo" or args.use_critic:
+            raise RuntimeError(
+                f"{source} cannot train a critic in Slime's dataset or task loop. "
+                "Use an estimator that needs no critic, such as --advantage-estimator grpo."
+            )
 
 
 __all__ = ["DATASET_SOURCE_PATH", "SlimeNativeAlgorithm"]

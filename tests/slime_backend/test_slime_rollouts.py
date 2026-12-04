@@ -7,10 +7,14 @@ the fields against Slime's real ``Sample`` and ``BatchBuilder`` where Slime is i
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
+import math
 import threading
 import time
+import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +26,7 @@ from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.storage.durable_files import write_json
 from reef.train.slime_backend import rollouts as slime_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE
-from reef.train.slime_backend.engine_chat import EngineChat
+from reef.train.slime_backend.engine_chat import EngineChat, TrialEngineChat
 from reef.train.slime_backend.rollouts import (
     GENERATE_FUNCTION_PATH,
     HarborRolloutSession,
@@ -80,10 +84,10 @@ LIMITED = {**GENERATED, "meta_info": {**GENERATED["meta_info"], "finish_reason":
 CHAT = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2, "temperature": 0.7, "seed": 3}
 
 
-def post(agent: dict[str, Any], messages: list[dict[str, str]]) -> dict[str, Any]:
+def post(agent: dict[str, Any], messages: list[dict[str, str]], **options: Any) -> dict[str, Any]:
     request = urllib.request.Request(
         f"{agent['kwargs']['api_base']}/chat/completions",
-        data=json.dumps({"model": "m", "messages": messages, "temperature": 0.7}).encode(),
+        data=json.dumps({"model": "m", "messages": messages, "temperature": 0.7, **options}).encode(),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -92,9 +96,23 @@ def post(agent: dict[str, Any], messages: list[dict[str, str]]) -> dict[str, Any
 
 
 class AgentLab(TaskLab):
-    """Calls the model ``turns`` times through the agent's api_base and gives the task's reward."""
+    """A Harbor lab fixture with a finite numeric verifier score, including zero, or None for no score.
 
-    def __init__(self, *, reward: float = 1.0, error: str = "", turns: int = 1, build_error: str = "") -> None:
+    The model call count is a nonnegative integer. The run and build errors are strings, empty on success.
+    A run with an error returns that message and empty rewards before calling the model.
+    Otherwise it makes the configured number of calls and returns the score under ``reward``, or empty rewards
+    when the score is None. An environment build records the task name and returns its configured error text.
+    """
+
+    def __init__(self, *, reward: float | None = 1.0, error: str = "", turns: int = 1, build_error: str = "") -> None:
+        if reward is not None and (
+            isinstance(reward, bool) or not isinstance(reward, (int, float)) or not math.isfinite(reward)
+        ):
+            raise ValueError("the verifier reward must be a finite number or None")
+        if type(turns) is not int or turns < 0:
+            raise ValueError("the number of model calls must be a nonnegative integer")
+        if not isinstance(error, str) or not isinstance(build_error, str):
+            raise TypeError("the run and build errors must be strings")
         self.reward = reward
         self.error = error
         self.turns = turns
@@ -110,7 +128,7 @@ class AgentLab(TaskLab):
         for _ in range(self.turns):
             answer = post(agent, messages)
             messages += [answer["choices"][0]["message"], {"role": "user", "content": "next"}]
-        return RolloutRow(rewards={"reward": self.reward})
+        return RolloutRow(rewards={"reward": self.reward} if self.reward is not None else {})
 
     async def build_environment(self, task_path, *, overrides) -> str:
         self.builds.append(task_path.name)
@@ -217,9 +235,16 @@ def test_score_centering_gets_a_head_per_response_token_with_a_uniform_head_wher
 @pytest.mark.parametrize(
     ("lab", "answer", "reward", "error"),
     [
+        (AgentLab(reward=None), (200, GENERATED), None, "no finite primary reward"),
         (AgentLab(error="the sandbox did not start"), (200, GENERATED), None, "the sandbox did not start"),
         # The verifier scored the rollout, but the agent made no call: the sample cannot train, and the reward reports.
         (AgentLab(reward=1.0, turns=0), (200, GENERATED), 1.0, "no model call"),
+        (
+            AgentLab(reward=0.0),
+            (200, {**GENERATED, "meta_info": {**GENERATED["meta_info"], "finish_reason": {"type": "abort"}}}),
+            None,
+            "abort",
+        ),
         # An agent that gives up when the engines fail.
         (AgentLab(), (500, "no engine"), None, "HTTPError 500"),
     ],
@@ -238,6 +263,26 @@ def test_a_failed_rollout_is_a_removed_sample_outside_its_prompt_group(
     assert error in sample.metadata["abort_reason"]
     (result,) = read_task_rollout_results(Path(source.job_directory))
     assert (result.reward, result.assembled) == (reward, False)
+
+
+@pytest.mark.parametrize(("settings", "rewards"), [({}, []), ({"verifier_timeout_reward": 0.0}, [0.0])])
+def test_a_verifier_timeout_reports_only_an_explicit_score(tmp_path, sessions, settings, rewards) -> None:
+    trial = tmp_path / "trial"
+    trial.mkdir()
+    (trial / "result.json").write_text(json.dumps({"exception_info": {"exception_type": "VerifierTimeoutError"}}))
+
+    class TimedOutLab(AgentLab):
+        """Call the model and return the trial whose verifier timed out."""
+
+        async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+            post(agent, [{"role": "user", "content": "first"}])
+            return RolloutRow(rewards={}, error="verifier timed out", trial_uri=trial.as_uri())
+
+    source = source_of(tmp_path, **settings)
+    fields = run_one(sessions(source, TimedOutLab()), source)
+    (result,) = read_task_rollout_results(Path(source.job_directory))
+    assert fields.remove_sample == (not rewards)
+    assert task_job_metrics([result.task], [result])["rollout_rewards"][result.task] == rewards
 
 
 class RaisingLab(AgentLab):
@@ -387,9 +432,41 @@ def test_a_remote_environment_builds_once_for_the_tasks_rollouts(tmp_path, sessi
 def test_a_failed_build_removes_the_tasks_samples_after_a_second_try(tmp_path, sessions) -> None:
     source = source_of(tmp_path, environment="e2b")
     lab = AgentLab(build_error="no template")
-    fields = run_one(sessions(source, lab), source)
-    assert fields.remove_sample and "did not start: no template" in fields.error
-    assert lab.builds == ["add", "add"] and lab.runs == 0
+    session = sessions(source, lab)
+    ((name, path),) = source.tasks
+
+    async def scenario() -> None:
+        async def group(index: int) -> list[SampleFields]:
+            return await asyncio.gather(*(session.run(name, Path(path), index) for _ in range(2)))
+
+        failed = await group(0)
+        assert all(fields.remove_sample and "did not start: no template" in fields.error for fields in failed)
+        assert lab.builds == ["add", "add"] and lab.runs == 0
+        lab.build_error = ""
+        assert all(fields.remove_sample for fields in await group(0))
+        assert not any(fields.remove_sample for fields in await group(1))
+        assert not any(fields.remove_sample for fields in await group(2))
+
+    asyncio.run(scenario())
+    assert lab.builds == ["add", "add", "add"] and lab.runs == 4
+
+
+@pytest.mark.unit
+def test_a_later_group_rebuilds_after_a_cancelled_build(tmp_path, sessions) -> None:
+    source = source_of(tmp_path, environment="e2b")
+    lab = AgentLab()
+    session = sessions(source, lab)
+    ((name, path),) = source.tasks
+
+    async def scenario() -> SampleFields:
+        cancelled = asyncio.get_running_loop().create_future()
+        cancelled.cancel()
+        session.builds[Path(path)] = (0, cancelled)
+        return await session.run(name, Path(path), 1)
+
+    fields = asyncio.run(scenario())
+    assert not fields.remove_sample
+    assert lab.builds == ["add"] and lab.runs == 1
 
 
 class EnvironmentLab(AgentLab):
@@ -440,7 +517,12 @@ def test_rollouts_of_a_task_with_prepared_images_start_with_no_build_first(
 
 
 class Args(SimpleNamespace):
-    """Slime's options that a task job reads, with the values that work."""
+    """Build the Slime options that task admission reads.
+
+    The defaults describe a valid task job. ``global_batch_size`` counts trials per optimizer step.
+    A valid size is a positive integer that divides ``rollout_batch_size * n_samples_per_prompt``.
+    ``overrides`` replaces defaults without validation so rejection tests can construct invalid options.
+    """
 
     def __init__(self, **overrides: Any) -> None:
         values = {
@@ -449,6 +531,7 @@ class Args(SimpleNamespace):
             "rewards_normalization": True,
             "n_samples_per_prompt": 2,
             "rollout_batch_size": 4,
+            "global_batch_size": 4,
             "over_sampling_batch_size": 4,
             "group_rm": False,
             "reward_key": None,
@@ -598,14 +681,44 @@ def test_task_prompts_shuffle_by_seed_and_epoch_only() -> None:
 def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_older_driver(
     tmp_path, monkeypatch
 ) -> None:
-    source = source_of(tmp_path)
+    source = source_of(tmp_path, concurrency=2)
+    override_task = tmp_path / "tasks" / "override"
+    override_task.mkdir()
+    (override_task / "task.toml").write_text('version = "1.0"\n')
+    source = dataclasses.replace(source, tasks=(*source.tasks, ("override", str(override_task))))
     write_json(tmp_path / "save" / DATASET_FILE, source.to_record())
-    made: list[Any] = []
+    made = []
+    requests = []
+    concurrent = threading.Barrier(2)
+
+    class OptionLab(TaskLab):
+        """Call the trial endpoint once with agent options and return reward 0.25.
+
+        Wait for both trials. A successful local build returns an empty error.
+        """
+
+        async def build_environment(self, task_path, *, overrides) -> str:
+            return ""
+
+        async def run(self, task_path, agent, *, key, tags, overrides):
+            concurrent.wait(timeout=5)
+            options = {"chat_template_kwargs": {"enable_thinking": True}} if task_path == override_task else {}
+            post(agent, [{"role": "user", "content": "hi"}], stop=["agent"], seed=99, max_tokens=8, **options)
+            return RolloutRow(rewards={"reward": 0.25})
 
     class Session(HarborRolloutSession):
-        def __init__(self, source, *, chat, model, top_k) -> None:
+        def __init__(self, source, *, chat, model, top_k):
             made.append(chat)
-            super().__init__(source, chat=Chat((200, GENERATED)), model=model, top_k=top_k, lab=AgentLab(reward=0.25))
+            chat.tokenizer = SimpleNamespace(
+                apply_chat_template=lambda messages, *, enable_thinking=True, **options: [1, 2, int(enable_thinking)]
+            )
+
+            def record(body):
+                requests.append(body)
+                return 200, GENERATED
+
+            monkeypatch.setattr(chat, "generate", record)
+            super().__init__(source, chat=chat, model=model, top_k=top_k, lab=OptionLab())
 
     monkeypatch.setattr(slime_rollouts, "HarborRolloutSession", Session)
     monkeypatch.setattr(slime_rollouts, "SESSIONS", {})
@@ -618,17 +731,42 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
         rollout_top_p=1.0,
         rollout_top_k=-1,
         rollout_max_response_len=64,
+        apply_chat_template_kwargs={"enable_thinking": False},
         use_score_centering=False,
         score_centering_top_k=2,
     )
-    ((name, path),) = source.tasks
-    sample = FakeSample(metadata={"task": name, "path": path, "token": "token"})
-    assert asyncio.run(generate_task_rollout(args, sample, {})) is sample
-    assert sample.reward == 0.25 and sample.status == FakeSample.Status.COMPLETED
-    # The session answers on Slime's router, with Slime's rollout distribution and response limit.
+
+    async def generate():
+        trials = [
+            generate_task_rollout(
+                args,
+                FakeSample(index=index, metadata={"task": name, "path": path, "token": "token"}),
+                {"sampling_seed": index, "stop": [name], "stop_token_ids": [index], "max_new_tokens": 4},
+            )
+            for index, (name, path) in enumerate(source.tasks)
+        ]
+        return await asyncio.gather(*trials)
+
+    samples = asyncio.run(generate())
+    assert all(sample.reward == 0.25 and sample.status == FakeSample.Status.COMPLETED for sample in samples)
     assert made[0].router_url == "http://10.0.0.1:3000"
-    assert made[0].distribution == {"temperature": 0.9, "top_p": 1.0, "top_k": -1}
-    assert made[0].max_response_tokens == 64
+    assert sorted(requests, key=lambda request: request["sampling_params"]["sampling_seed"]) == [
+        {
+            "input_ids": [1, 2, index],
+            "return_logprob": True,
+            "sampling_params": {
+                "temperature": 0.9,
+                "top_p": 1.0,
+                "top_k": -1,
+                "sampling_seed": index,
+                "stop": [name],
+                "stop_token_ids": [index],
+                "max_new_tokens": 4,
+            },
+        }
+        for index, (name, _) in enumerate(source.tasks)
+    ]
+    name, path = source.tasks[0]
 
     stale = FakeSample(metadata={"task": name, "path": path, "token": "older-driver"})
     asyncio.run(generate_task_rollout(args, stale, {}))
@@ -636,6 +774,13 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
     assert len(made) == 1
     for session in slime_rollouts.SESSIONS.values():
         session.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("limit", ["4", 0, -1, True])
+def test_a_trial_rejects_an_invalid_response_token_limit(limit) -> None:
+    with pytest.raises(ValueError, match="max_new_tokens must be a positive integer or None"):
+        TrialEngineChat(Chat((200, GENERATED)), {"max_new_tokens": limit})
 
 
 @pytest.mark.unit
@@ -667,6 +812,28 @@ def test_the_engine_chat_answers_with_the_capture_of_the_engines_tokens() -> Non
         "slime:job",
         "3",
     )
+
+
+@pytest.mark.unit
+def test_a_trial_keeps_the_stop_list_it_received() -> None:
+    chat = Chat((200, GENERATED))
+    stops = ["end"]
+    trial = TrialEngineChat(chat, {"stop": stops})
+    stops.append("short")
+    assert trial.answer("/v1/chat/completions", CHAT)[0] == 200
+    assert chat.bodies[0]["sampling_params"]["stop"] == ["end"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("agent_limit", "expected"), [(None, 2048), (512, 512), (4096, 2048)])
+def test_trial_token_budget_applies_to_calls_without_an_agent_limit(agent_limit, expected) -> None:
+    chat = Chat((200, GENERATED))
+    trial = TrialEngineChat(chat, {"max_new_tokens": 2048})
+    request = {"messages": CHAT["messages"]}
+    if agent_limit is not None:
+        request["max_tokens"] = agent_limit
+    assert trial.answer("/v1/chat/completions", request)[0] == 200
+    assert chat.bodies[0]["sampling_params"]["max_new_tokens"] == expected
 
 
 @pytest.mark.unit
@@ -774,6 +941,57 @@ def test_slime_gives_a_lone_rollout_of_a_group_no_advantage() -> None:
     builder = slime_builder()
     samples = slime_samples([assembled(1.0), removed_fields("a", 0), removed_fields("b", 0)])
     assert builder.convert(samples)["rewards"] == [0.0, 0.0, 0.0]
+
+
+@pytest.mark.parametrize(
+    ("statuses", "expected_rewards"),
+    [
+        ((200, 200), [0.0]),
+        ((200, 401), []),
+        ((200, 402, 200), []),
+        ((200, 403), []),
+        ((403, 200), [0.0]),
+        ((200, 429), []),
+        ((429, 200), [0.0]),
+        ((200, 503), []),
+        ((503, 200), [0.0]),
+    ],
+)
+def test_training_rewards_exclude_provider_refusals_and_terminal_service_failures(
+    tmp_path: Path, statuses: tuple[int, ...], expected_rewards: list[float]
+) -> None:
+    class RetryingLab(AgentLab):
+        """Attempt each call even after an HTTP error and return a verifier score of zero."""
+
+        async def run(self, task_path: Path, agent, *, key: str, tags, overrides) -> RolloutRow:
+            messages = [{"role": "user", "content": "first"}]
+            for status in statuses:
+                try:
+                    answer = post(agent, messages)
+                except urllib.error.HTTPError as exc:
+                    assert exc.code == status
+                else:
+                    messages.extend([answer["choices"][0]["message"], {"role": "user", "content": "next"}])
+            return RolloutRow(rewards={"reward": 0.0})
+
+    class RetryingChat(Chat):
+        """Return each configured HTTP status in call order."""
+
+        def generate(self, body: Mapping[str, object]):
+            reply = super().generate(body)
+            status = statuses[len(self.bodies) - 1]
+            return reply if status == 200 else (status, "unavailable")
+
+    source = source_of(tmp_path)
+    chat = RetryingChat((200, GENERATED))
+    session = HarborRolloutSession(source, chat=chat, model="m", top_k=0, lab=RetryingLab())
+    try:
+        fields = run_one(session, source)
+    finally:
+        session.close()
+    (result,) = read_task_rollout_results(Path(source.job_directory))
+    assert fields.remove_sample == (not expected_rewards)
+    assert task_job_metrics([result.task], [result])["rollout_rewards"][result.task] == expected_rewards
 
 
 def build_on_own_loops(locks: dict, rollouts: int) -> tuple[list[BaseException], int]:

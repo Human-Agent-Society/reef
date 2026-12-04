@@ -71,7 +71,7 @@ def test_training_starts_and_reads_finish_while_the_tracker_blocks(tmp_path, mon
         value.train_from("math", base_artifact)
         assert entered.wait(5)
         value.train_from("math", trained)
-        value.activate("math", base_artifact)
+        value.serving.activate("math", base_artifact)
         assert value.get_or_create_scenario("math") is scenario
         assert tracker.starts == []
         release.set()

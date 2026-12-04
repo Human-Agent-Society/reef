@@ -227,7 +227,9 @@ class ScenarioTrainingRequests:
                     "scenario %r: request %s is held elsewhere; it settles later", self.scenario, request.id
                 )
                 return
-            self.queue.finish(TRAINING_REQUESTS_QUEUE, item.id, self.worker_id, RequestConsumed().to_json())
+            self.queue.finish(
+                TRAINING_REQUESTS_QUEUE, item.id, self.worker_id, RequestConsumed().to_json(), claim=item
+            )
 
 
 __all__ = [

@@ -1074,7 +1074,9 @@ def test_an_activation_never_judges_a_component_again(tmp_path: Path) -> None:
         first = scenario.current_snapshot()
         scenario.commit(TrainingCommit(state={}, artifact=_tree(tmp_path, "b", "two")), component="harness")
         checks.count = 0
-        dispatcher.activate("agent", scenario.repository.resolve(first).component("harness").artifact_id, "harness")
+        dispatcher.serving.activate(
+            "agent", scenario.repository.resolve(first).component("harness").artifact_id, "harness"
+        )
         served = scenario.repository.materialize(scenario.current_snapshot()).components
         assert served is not None
         current = scenario.current_snapshot()
@@ -1087,7 +1089,7 @@ def test_an_activation_never_judges_a_component_again(tmp_path: Path) -> None:
         )
         assert scenario.current_snapshot() == head
         held = scenario.repository.resolve(scenario.store.history()[-1].snapshot).component("harness").artifact_id
-        assert dispatcher.activate("agent", held, "harness").artifact_id == held
+        assert dispatcher.serving.activate("agent", held, "harness").artifact_id == held
         assert checks.count == 1
 
 

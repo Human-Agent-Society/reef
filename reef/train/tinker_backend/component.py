@@ -1,8 +1,8 @@
 """Tinker as a training component: each job trains its data remotely, from the job's start checkpoint.
 
 ``TinkerJobComponent`` is the job loop that every component on a Tinker-compatible service shares;
-``TinkerTrainingComponent`` trains a LoRA on it, and ``reef.train.tinker_backend.full`` all the parameters on
-Spindle. A job starts from ``job.start``, a directory that holds a Tinker checkpoint
+``TinkerTrainingComponent`` trains a LoRA on it, and ``reef.train.spindle_backend.component``
+trains all the parameters on Spindle. A job starts from ``job.start``, a directory that holds a Tinker checkpoint
 manifest, or the backend's default start, which starts a new model of the base model. The manifest
 carries the remote training state, the learning-rate schedule's progress and
 the objective's state, so a job that starts from it continues all three. Each
@@ -46,7 +46,7 @@ from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.task_rollouts import RolloutSettings, RolloutTokens, TaskJobRollouts, run_train_tasks, task_name
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerClient
-from reef.train.tinker_backend.facts import SpindleFullFacts, TinkerFacts
+from reef.train.tinker_backend.facts import TinkerFacts, TinkerServiceFacts
 from reef.train.tinker_backend.objectives import resolve_objective
 from reef.train.tinker_backend.parameters import TinkerJobParameters, rollout_settings
 from reef.train.tinker_backend.preparation import prepare_tinker_job
@@ -108,7 +108,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
     job from such a start trains (``training_start``), which snapshots it imports, and what it looks up on the
     service for an import (``check_remote_artifact``).
 
-    ``facts`` are the backend's facts of the same model and settings (``TinkerFacts`` or ``SpindleFullFacts``):
+    ``facts`` are the backend's facts of the same model and settings (``TinkerServiceFacts``):
     the name, the artifact format, the sharing of scenarios and jobs, the parameters schema and ``validated`` are
     its answers.
     """
@@ -119,7 +119,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         config: TinkerServiceSettings,
         client: TinkerClient,
         *,
-        facts: TinkerFacts | SpindleFullFacts,
+        facts: TinkerServiceFacts,
         sampler: TinkerSampler | None = None,
         score_centering: ScoreCentering | None = None,
         objectives: RecipeObjectives = NO_RECIPE_OBJECTIVES,

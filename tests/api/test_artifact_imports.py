@@ -162,7 +162,7 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
     )
 
     # The artifact is then an ordinary row: it serves and trains as any other.
-    activated = value.activate("math", imported.artifact_id)
+    activated = value.serving.activate("math", imported.artifact_id)
     assert scenario.serving_artifact_id() == imported.artifact_id == activated.artifact_id
     value.train_from("math", imported.artifact_id)
     # The training start names the imported artifact's snapshot; the training service imports it for a job.

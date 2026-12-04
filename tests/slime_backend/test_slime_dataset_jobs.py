@@ -132,9 +132,24 @@ def test_the_slime_family_serves_the_dataset_and_leaves_the_advantages_to_slime(
     assert args.data_source_path == DATASET_SOURCE_PATH
     with pytest.raises(ValueError, match="remove --data-source-path"):
         family.configure_backend_args(Namespace(data_source_path="my.source.Source"))
-    family.validate_specific_args(Namespace(compute_advantages_and_returns=True), "test")
+    family.validate_specific_args(
+        Namespace(compute_advantages_and_returns=True, advantage_estimator="grpo", use_critic=False), "test"
+    )
     with pytest.raises(RuntimeError, match="needs Slime's advantages"):
         family.validate_specific_args(Namespace(compute_advantages_and_returns=False), "test")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("estimator", "use_critic"), [("ppo", False), ("ppo", True), ("grpo", True)])
+def test_native_job_options_reject_a_critic(estimator, use_critic) -> None:
+    args = Namespace(
+        loss_type="policy_loss",
+        compute_advantages_and_returns=True,
+        advantage_estimator=estimator,
+        use_critic=use_critic,
+    )
+    with pytest.raises(RuntimeError, match=r"cannot train a critic.*--advantage-estimator grpo"):
+        SlimeNativeAlgorithm().validate_backend_args(args, recipe="dataset")
 
 
 @pytest.mark.unit
@@ -188,6 +203,40 @@ def test_a_resumed_dataset_job_skips_the_rollouts_it_saved(tmp_path, dataset_arg
 
 
 @pytest.mark.unit
+def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(tmp_path, dataset_args, monkeypatch) -> None:
+    stack, _, group = dataset_stack(tmp_path, rollouts_per_epoch=2)
+    job = dataset_job(stack, "job-0")
+    directory = stack.component.job_directory("job-0")
+    directory.mkdir(parents=True)
+
+    def interrupt(*args, **kwargs) -> None:
+        raise OSError("checkpoint catalog unavailable")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(stack.storage, "complete", interrupt)
+        with pytest.raises(OSError, match="checkpoint catalog unavailable"):
+            stack.component.run(job, directory)
+    stack.component.close()
+
+    # A new driver loads the checkpoint that the first driver's workers saved, and records it with its reward.
+    restarted = Stack(
+        tmp_path,
+        start_rollout_id=2,
+        loss_family=FAMILY,
+        rollout_group=group,
+        storage=stack.storage,
+        loss_family_override="slime",
+    )
+    try:
+        metrics = restarted.component.run(job, directory)
+        assert restarted.group.train_calls == []
+        assert metrics["rollout/raw_reward"] == pytest.approx(0.25)
+        assert read_json(stack.storage._record_path(1))["reward"] == pytest.approx(0.25)
+    finally:
+        restarted.component.close()
+
+
+@pytest.mark.unit
 def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -> None:
     stack, _, _ = dataset_stack(tmp_path)
     try:
@@ -215,6 +264,32 @@ def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -
             stack.component.submit(dataset_job(stack, "job-0"))
     finally:
         stack.component.close()
+
+
+@pytest.mark.unit
+def test_task_source_fills_a_rollout_that_spans_multiple_task_epochs(tmp_path, make_dataset_source) -> None:
+    from reef.train.slime_backend.rollouts import TaskJobSource
+    from reef.train.task_rollouts import HarborSettings
+
+    source_record = TaskJobSource(
+        "job",
+        "token",
+        tuple((name, str(tmp_path / name)) for name in ("a", "b", "c")),
+        HarborSettings(),
+        str(tmp_path),
+        30.0,
+        1,
+    )
+    write_json(tmp_path / DATASET_FILE, source_record.to_record())
+    # The job skips its first rollout of 8 groups, so the cursor starts at the third task.
+    source = make_dataset_source(tmp_path, rollout_batch_size=8)
+
+    groups = source.get_samples(8)
+    assert [[sample.prompt for sample in group] for group in groups] == [
+        [task, task] for task in ("c", "a", "b", "c", "a", "b", "c", "a")
+    ]
+    assert [group[0].group_index for group in groups] == list(range(8))
+    assert [group[0].prompt for group in source.get_samples(2)] == ["b", "c"]
 
 
 @pytest.mark.unit

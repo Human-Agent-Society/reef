@@ -44,6 +44,7 @@ from reef.control.operations.collections import collection_tasks
 from reef.control.operations.data import DataAccess, DataStoreUnavailableError
 from reef.control.operations.evaluation_results import (
     CANCELLED_ERROR,
+    FAILURE_STOP_PREFIX,
     EvaluationResults,
     evaluation_progress,
     rollout_cancelled,
@@ -74,12 +75,14 @@ from reef.core.evaluation import (
     harness_item,
     harness_item_config,
     harness_item_env,
+    mean_benchmark_score,
     mean_score,
 )
 from reef.core.values import deep_merge
 from reef.evaluation.service.worker import (
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
+    RETRY_STOP_METADATA,
     RETRY_WAIT_METADATA,
     EvaluationRollout,
     TreeHarness,
@@ -641,6 +644,20 @@ class ArtifactEvaluations:
                     scenario,
                     request.max_concurrent_rollouts,
                 )
+            if resumes:
+                for item in items:
+                    if item.metadata.get(RETRY_STOP_METADATA):
+                        self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_STOP_METADATA, False)
+            elif (
+                stored.error is not None
+                and stored.error.startswith(FAILURE_STOP_PREFIX)
+                and len(items) < total
+                and not any(rollout_cancelled(item) for item in items)
+            ):
+                # The prefix scheduler reads the first rollout before admission. A retried rollout must
+                # also retain the stop if queue retention removes an older completed item during the retry.
+                for item_id in dict.fromkeys(item.id for item in (items[0], *again)):
+                    self.queue.write_metadata(EVALUATIONS_QUEUE, item_id, RETRY_STOP_METADATA, total - len(items))
             # An ended evaluation runs before its rollouts change, so the settle that follows each change sees it
             # running.
             reopened = current.store.evaluations.reopen(evaluation_id) if ended else stored
@@ -847,7 +864,7 @@ class ArtifactEvaluations:
         """
         with self.dispatcher.locked_scenario(scenario) as current:
             request, _artifact, model, api = self.checked(current, artifact_id, settings)
-            owner = self.dispatcher.task_owner(scenario) if request.environment == "e2b" else None
+            owner = self.dispatcher.candidates.task_owner(scenario) if request.environment == "e2b" else None
             selection = {**current.artifact_selection().to_dict(), request.component: request.artifact_id}
             samples = self.dispatcher.storage.sample_store(scenario, current.store)
             # The listing reads no task files: the eval split can hold many more tasks than the evaluation runs.
@@ -1443,6 +1460,16 @@ class ArtifactEvaluations:
             kept, progress = self.ended_progress.read(scenario, stored)
             if not kept and stored.evaluation_id in stored_progress:
                 progress = stored_progress[stored.evaluation_id]
+                collection = stored.request.collection
+                if progress is not None and collection is not None and collection.average == "benchmark":
+                    # Older progress averaged only the benchmarks with scores. Their separate means survived retention.
+                    benchmarks = cast(list[dict[str, JsonValue]], progress["benchmarks"])
+                    progress = {
+                        **progress,
+                        "mean_score": mean_benchmark_score(
+                            cast(float | None, row["mean_score"]) for row in benchmarks
+                        ),
+                    }
                 self.ended_progress.add(scenario, stored, (), progress)
             elif not kept:
                 items = self.results.rollouts(stored.evaluation_id, scenario, payload=False)

@@ -56,6 +56,9 @@ every ten steps. `SDFT_STEPS=2 ./run.sh --stream smoke` checks the stack.
   SDFT's method is `teacher: self` with `top-k: 0`. With `teacher: separate` or a `top-k` above 0, the workers
   run the general functions of the distillation base.
   The recipe refuses an `optimization` section.
+  With Slime's `calculate-per-token-loss`, keep `skip-response-tokens` at 0: training refuses the combination.
+  The importance weight (`importance-sampling-cap`) compares the trainer with the sampler when every sample records
+  the sampler's log-probabilities, and with the job's start weights otherwise.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the keys of `DistillSamples`
 and the other keys.

@@ -707,7 +707,7 @@ def build_dispatcher(
             dispatcher.workers.add(
                 EvaluationRolloutWorker(
                     dispatcher.queue,
-                    LocalCandidateEndpoints(dispatcher),
+                    LocalCandidateEndpoints(dispatcher.candidates),
                     worker_id=instance_id("evaluation"),
                     trial_observer=(
                         None
@@ -727,7 +727,7 @@ def build_dispatcher(
             dispatcher.workers.add(
                 TaskTemplateWorker(
                     dispatcher.queue,
-                    LocalCandidateEndpoints(dispatcher),
+                    LocalCandidateEndpoints(dispatcher.candidates),
                     (
                         DockerfileTemplateBuilder()
                         if settings.evaluation_task_template_builder is None

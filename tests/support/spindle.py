@@ -9,10 +9,10 @@ from tests.support.hugging_face_hub import COMMIT
 
 from reef.artifact import HuggingFaceRevision
 from reef.integration.tinker.sampling import SampleResult, TinkerSampler
+from reef.train.spindle_backend.export import CheckpointExporter
+from reef.train.spindle_backend.settings import SpindleFullSettings
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerClient
-from reef.train.tinker_backend.settings import SpindleFullSettings
-from reef.train.tinker_backend.spindle_export import CheckpointExporter
 
 MODEL = "org/model"
 
