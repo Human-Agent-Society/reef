@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import re
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -626,6 +627,26 @@ class WandbExperimentTracker(ExperimentTracker):
         artifact = client.Artifact(name=f"reef-checkpoint-{_artifact_name(identity)}", type="model")
         artifact.add_dir(str(directory))
         run.log_artifact(artifact)
+
+
+def release_console_writes() -> None:
+    """Give ``sys.stdout`` and ``sys.stderr`` back their own ``write`` after W&B's import replaced it.
+
+    W&B replaces the ``write`` of both streams when it is imported (``wandb.sdk.lib.console_capture``), whether a run
+    starts or not, and each write then takes W&B's module lock and logs an error under it when a callback fails. In a
+    process whose threads log at once, such as a Slime rollout session, a thread that holds a logging handler's lock
+    and one that holds W&B's lock wait for each other for good. Reef records metrics in W&B, never console output, so
+    the streams keep their own writes. This module is Reef's one owner of W&B's behavior.
+    """
+    try:
+        from wandb.sdk.lib import console_capture  # noqa: F401  (its import replaces the writes)
+    except ImportError:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        write = getattr(stream, "write", None)
+        code, cells = getattr(write, "__code__", None), getattr(write, "__closure__", None)
+        if code is not None and code.co_name == "write_with_callbacks" and cells:
+            stream.write = cells[code.co_freevars.index("orig_write")].cell_contents  # type: ignore[method-assign]
 
 
 def stable_run_id(

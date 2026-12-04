@@ -1,9 +1,9 @@
 """The AutoEnvScaling task generator: recorded coding sessions rebuilt as Harbor tasks, and a pass-rate band.
 
 ``generate`` has the Designer rebuild the next ``count`` sessions of the sources file. Admission
-(:func:`admitted_task`) holds each reply to the generator service's parser and authoring checks and appends a
+(:func:`admitted_task`) holds each reply to the generator's parser and authoring checks and appends a
 Dockerfile step that keeps the repository's history up to the base commit only. ``validate`` runs the task checks
-on a copy under the generator service's tasks root. With ``calibration`` on, the last check runs the current
+on a copy under the generator's tasks root. With ``calibration`` on, the last check runs the current
 solver's rollouts on the task and holds their mean reward to the band.
 
 The generator keeps its state in its ``GeneratorState``, which is in the scenario's task store, and keeps no file
@@ -30,7 +30,8 @@ check, the test review and the solver calibration when they are on.
 With ``seed_tasks_path`` an adaptive generation also takes seed tasks, Harbor tasks that reef wrote: its slots go to
 variants first, then to the seeds not used yet, then to sessions. A seed takes its slot as it is, with no Designer run.
 It runs the seed check and the contamination check, and a training seed outside the band becomes a parent whose
-variants have no session.
+variants have no session. So a seed's first training rollouts measure it before it is varied; upstream varies its
+first TMax tasks with no rollout, at a pass rate of 0.5.
 """
 
 from __future__ import annotations
@@ -99,7 +100,7 @@ from reef.core.values import require_integer
 from reef.execution.sandbox.config import remote_executor
 from reef.execution.sandbox.process import SandboxUnavailableError
 from reef.execution.sandbox.remote import RemoteExecutor
-from reef.recipe.generated_tasks.generator import (
+from reef.samples.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
     GeneratorState,
@@ -148,7 +149,7 @@ DEFAULT_AGENT_API = "openai"
 DEFAULT_AGENT_TOKEN_ENV = "REEF_TOKEN"
 # The cloud sandbox the agent runs in: a provider of reef.execution.sandbox.config.REMOTE_EXECUTORS.
 DEFAULT_AGENT_SANDBOX = "e2b"
-# The Designer: the coding agent, or the generator service's one-reply prompt Designer on the same sessions.
+# The Designer: the coding agent, or the generator's one-reply prompt Designer on the same sessions.
 DESIGNERS = ("agent", "prompt")
 DEFAULT_DESIGNER = "agent"
 # The coding agent that is the agent Designer: Reefine's pi, or Claude Code signed in with its owner's OAuth token.
@@ -165,7 +166,7 @@ DEFAULT_CALIBRATION_MARGIN = 0.15
 DEFAULT_CALIBRATION_MIN_STD = 0.1
 DEFAULT_CONTAMINATION = "off"
 # A repository task builds a toolchain and the repository: more room and time than a generated shell task gets. The
-# build (1200 s) and the verifier (450 s) stay inside the service's 1800 s bound on one oracle or nop trial
+# build (1200 s) and the verifier (450 s) stay inside the generator's 1800 s bound on one oracle or nop trial
 # (ORACLE_TIMEOUT_S), so a slow build or verifier refuses the task instead of stopping the round.
 REPOSITORY_TASK_CONFIG: dict[str, dict[str, object]] = {
     "agent": {"timeout_sec": 3600},
@@ -299,7 +300,7 @@ def admitted_task(
 ) -> HarborTask:
     """A Designer's reply as a Harbor task: the one admission for every Designer's task and the agent's candidates.
 
-    The reply goes through the generator service's parser and authoring checks, the rules a prompt Designer's
+    The reply goes through the generator's parser and authoring checks, the rules a prompt Designer's
     reply is held to; a task they refuse raises ``ValueError`` (a
     :class:`~reef.samples.generator.designer.DesignerReplyError` from the parser). The Dockerfile gets
     :data:`HISTORY_STEP` for the repository at ``checkout_path`` as its last step. The step runs as root; a final
@@ -333,7 +334,7 @@ def admitted_task(
 
 
 class GeneratorChecks(CandidateChecks):
-    """``task_check`` through the generator service: the candidate written under a name of its own, checked by
+    """``task_check`` through the generator: the candidate written under a name of its own, checked by
     Harbor's oracle and nop agents, then deleted.
 
     The agent calls :meth:`check` on a gateway thread while the generation's event loop waits for the agent. The
@@ -398,7 +399,7 @@ class GeneratorChecks(CandidateChecks):
     def checked(self, task_dir: Path, number: int) -> dict[str, object]:
         """The workspace's task through admission, the oracle check and, once that passes, the test review.
 
-        Raises ``GeneratorError`` when the generator service could not check it.
+        Raises ``GeneratorError`` when the generator could not check it.
         """
         try:
             task = admitted_task(
@@ -916,7 +917,7 @@ def number_key(config: Mapping[str, object], label: str, default: float) -> floa
 
 def calibration_check(
     config: Mapping[str, object],
-    service: Generator,
+    generator_client: Generator,
     *,
     scenario: str,
     band: PassRateBand,
@@ -934,7 +935,7 @@ def calibration_check(
         validate_calibration(rollouts, max_rollouts, margin, min_std)
         return None
     return CalibrationCheck(
-        service,
+        generator_client,
         scenario=scenario,
         rollouts=rollouts,
         max_rollouts=max_rollouts,
@@ -972,7 +973,7 @@ def contamination_check(config: Mapping[str, object]) -> ContaminationCheck | No
 
 
 class AutoEnvScalingGenerator(TaskGenerator):
-    """Recorded sessions rebuilt as Harbor tasks by the Designer, checked through the generator service, and banded
+    """Recorded sessions rebuilt as Harbor tasks by the Designer, checked through the generator, and banded
     by the solver's pass rate.
 
     ``task_checks`` run in ``validate`` after Harbor's oracle and nop check, in order. The first refusing check
@@ -1004,7 +1005,7 @@ class AutoEnvScalingGenerator(TaskGenerator):
         self,
         *,
         scenario: str,
-        service: Generator,
+        generator_client: Generator,
         designer: TaskDesigner,
         sources: tuple[SessionSource, ...],
         state: GeneratorState,
@@ -1035,7 +1036,7 @@ class AutoEnvScalingGenerator(TaskGenerator):
         if calibration is not None and calibration.band != band:
             raise ValueError("calibration and training must use the same pass-rate band")
         self.scenario = scenario
-        self.service = service
+        self.generator_client = generator_client
         self.designer = designer
         if is_adaptive and not isinstance(designer, VariantDesigner):
             raise ValueError("adaptive generation needs a VariantDesigner")
@@ -1050,13 +1051,13 @@ class AutoEnvScalingGenerator(TaskGenerator):
         self.designer_concurrency = designer_concurrency
         self.band = band
         self.max_checks = max_checks
-        self.task_checks: tuple[TaskCheck, ...] = (OracleCheck(service), *task_checks)
+        self.task_checks: tuple[TaskCheck, ...] = (OracleCheck(generator_client), *task_checks)
         if calibration is not None:
             self.task_checks = (*self.task_checks, calibration)
         self.seeds = seeds
         # A seed has no reference solution and no session: its seed check, then the contamination check.
         self.seed_checks: tuple[TaskCheck, ...] = (
-            SeedCheck(service),
+            SeedCheck(generator_client),
             *(check for check in task_checks if isinstance(check, ContaminationCheck)),
         )
         # Only a refusing review may fail the agent's own check.
@@ -1123,7 +1124,7 @@ class AutoEnvScalingGenerator(TaskGenerator):
             designer = task_designer(
                 config, environ, scenario=scenario, cache_dir=Path(temporary.name) / "repositories"
             )
-            service = HttpGenerator(generator_url)
+            generator_client = HttpGenerator(generator_url)
             band_low = band_bound(config.get("band_low", DEFAULT_BAND_LOW), "band_low")
             band_high = band_bound(config.get("band_high", DEFAULT_BAND_HIGH), "band_high")
             band = PassRateBand(band_low, band_high)
@@ -1131,10 +1132,10 @@ class AutoEnvScalingGenerator(TaskGenerator):
             contamination = contamination_check(config)
             review = review_check(config, environ, scenario=scenario)
             # The calibration runs last: its rollouts are the costliest check.
-            calibration = calibration_check(config, service, scenario=scenario, band=band)
+            calibration = calibration_check(config, generator_client, scenario=scenario, band=band)
             return cls(
                 scenario=scenario,
-                service=service,
+                generator_client=generator_client,
                 designer=designer,
                 sources=load_sources(Path(sources_path)) if sources_path else (),
                 state=state,
@@ -1455,7 +1456,7 @@ class AutoEnvScalingGenerator(TaskGenerator):
             raise ValueError("a task without a session is a variant of a seeded parent, with the seed's id")
         record_source = source_record_id if source is None else source.record_id
         checks = GeneratorChecks(
-            self.service,
+            self.generator_client,
             asyncio.get_running_loop(),
             generation=self.generation,
             index=index,
@@ -1551,13 +1552,13 @@ class AutoEnvScalingGenerator(TaskGenerator):
         """The task checks on a written copy, which is removed again; a duplicate or a taken name is invalid.
 
         A refusing check that finds a defect, or cannot run, makes the task invalid, and the report keeps the two
-        apart. An oracle check that cannot run raises: the generator service is not usable for the round. So does
-        a refusing calibration whose rollout request the generator service fails. A seed (a task that names a
+        apart. An oracle check that cannot run raises: the generator is not usable for the round. So does
+        a refusing calibration whose rollout request the generator fails. A seed (a task that names a
         ``seed_task`` and no ``parent_task``) runs ``seed_checks`` in place of ``task_checks``: no review and no
         calibration, which would keep out the seeds outside the band, the parents of the variants.
         """
         try:
-            written = await self.service.write_task(task)
+            written = await self.generator_client.write_task(task)
         except (DuplicateTaskError, TaskNameConflictError) as exc:
             self.save_validation(task.name, (), STAGE_CHECK, "")
             return TaskValidationResult((f"refused: {exc}",))
@@ -1590,7 +1591,7 @@ class AutoEnvScalingGenerator(TaskGenerator):
         finally:
             # A copy that was already staged belongs to its writer, which may be running it.
             if written.created:
-                await self.service.delete_task(task.name)
+                await self.generator_client.delete_task(task.name)
         self.save_validation(task.name, tuple(results), stage, str(written.path))
         return TaskValidationResult(errors)
 

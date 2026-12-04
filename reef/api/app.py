@@ -14,7 +14,8 @@ from aiohttp import web
 
 from reef.api.auth import normalize_tokens
 from reef.api.cors import configure_browser_access
-from reef.api.inference_service import InferenceReplica, ServedModelsCache
+from reef.api.inference.routed_chat import register_routed_chat
+from reef.api.inference.service import deployment_replica
 from reef.api.lifecycle import (
     LifecycleSettings,
     PendingWrites,
@@ -29,7 +30,6 @@ from reef.api.request_handling import InferenceRetryPolicy, RequestHandling
 from reef.api.routes import register_data_service_routes, register_routes
 from reef.api.routes.harness import register_harness_routes
 from reef.api.routes.records import register_record_routes
-from reef.api.routes.routed_chat import register_routed_chat
 from reef.api.web import service_application
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
@@ -37,8 +37,7 @@ from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
-from reef.inference.engine_clients import DeploymentEngineClients
-from reef.inference.interfaces import FixedEngineClients, InferenceHandler
+from reef.inference.interfaces import InferenceHandler
 from reef.recipe import Recipe
 from reef.recipe.deployment import harness_adapter
 from reef.routing.manifest import RoutingAdapter, RoutingRequestError, RoutingSnapshot, check_policy_change
@@ -98,7 +97,7 @@ class RoutingPublication(RoutingPublisher):
     candidate's adapter with ``RoutingAdapter.from_snapshot`` from the current adapter's credential
     environment and inference timeout, which refuses a target whose credential variable is missing there.
     ``publish`` assigns that adapter in one step; a refusal leaves the adapter unchanged. ``check_ready``
-    refuses a missing or unpublished runtime, then checks every provider and previews every Scenario.
+    refuses a missing or unpublished runtime, then checks every provider and selects once for every Scenario.
     """
 
     def __init__(self, request_handling: RequestHandling) -> None:
@@ -109,11 +108,11 @@ class RoutingPublication(RoutingPublisher):
 
     async def check_ready(self) -> None:
         routing = self.request_handling.routing
-        preview = self.request_handling.preview
-        if routing is None or routing.router_config_hash is None or preview is None:
+        selector = self.request_handling.selector
+        if routing is None or routing.router_config_hash is None or selector is None:
             raise RoutingRequestError("routing has no verified router runtime", code="routing_unpublished", status=503)
         await routing.check_ready()
-        await preview.check_ready(routing)
+        await selector.check_ready(routing)
 
     def candidate(self, manifest_path: str, snapshot_version: str, router_config_hash: str | None) -> RoutingAdapter:
         current = self.request_handling.routing
@@ -256,6 +255,8 @@ def create_app(
     artifact_imports: ArtifactImports | None = None,
     harness_inference_url: str | None = None,
     max_task_archive_bytes: int = DEFAULT_MAX_TASK_ARCHIVE_BYTES,
+    upstream_api_key: str | None = None,
+    inference_timeout_s: float = 300.0,
 ) -> web.Application:
     """Build the HTTP app around an existing dispatcher; close it only when requested.
 
@@ -284,9 +285,10 @@ def create_app(
     ``record_retention`` runs ``Dispatcher.prune_record_archives`` with it when the app starts and every 60 seconds
     after that; None runs no record retention.
 
-    Without routing, the app runs the inference routes in the same process (``reef.api.inference_service``): they read
-    ``served_models`` and reach each row's engine through the runtime that inference serves it with, or through
-    ``inference_handler`` when the caller gives one.
+    Without routing, the app serves control's routes and the routes of each other service that ``dispatcher`` runs
+    (``register_routes``). When it runs the inference service, the model routes answer through the replica of
+    ``deployment_replica``, with ``upstream_api_key`` and ``inference_timeout_s`` (``inference.upstream_api_key``,
+    ``inference.timeout_s``), or through ``inference_handler`` when the caller gives one.
     """
     # Read ``tokens`` once: an iterator is empty after one pass, and no tokens would turn authentication off.
     accepted_tokens = normalize_tokens(tokens)
@@ -308,7 +310,7 @@ def create_app(
     if lifecycle is None and routing is not None and routing.router_config_hash is None:
         raise ValueError("an unmanaged routed app needs a verified router runtime hash")
     writes = None if lifecycle is None else PendingWrites()
-    preview_client = None if preview is None else RoutingPreviewClient(preview)
+    selector = None if preview is None else RoutingPreviewClient(preview)
     publisher = dispatcher.publisher
     if publisher is None:
         raise ValueError("the Reef app runs control: build its dispatcher with the control service")
@@ -318,7 +320,7 @@ def create_app(
         retry_policy=inference_retry_policy,
         routing=routing,
         writes=writes,
-        preview=preview_client,
+        selector=selector,
     )
     app = service_application(accepted_tokens, evaluation_tokens=evaluation_tokens)
     app[REQUEST_HANDLING_KEY] = request_handling
@@ -354,26 +356,22 @@ def create_app(
     configure_browser_access(app, console_origins)
     artifact_evaluations = ArtifactEvaluations(dispatcher) if evaluations is None else evaluations
     if routing is None:
-        runtime = dispatcher.live.runtime
-        replica = InferenceReplica(
-            ServedModelsCache(dispatcher.coordination.served_models),
-            dispatcher.record_storage,
-            (
-                DeploymentEngineClients(
-                    runtime,
-                    provider_key=None if runtime is None else runtime.provider_key,
-                    timeout_seconds=300.0 if runtime is None else runtime.inference_timeout_s,
-                )
-                if inference_handler is None
-                else FixedEngineClients(inference_handler)
-            ),
-            timeout_seconds=300.0 if runtime is None else runtime.inference_timeout_s,
-            for_codex=harness_adapter(dispatcher.recipe) == "codex",
-        )
         register_routes(
             app,
             request_handling=request_handling,
-            replica=replica,
+            replica=(
+                deployment_replica(
+                    dispatcher.coordination.served_models,
+                    dispatcher.record_storage,
+                    dispatcher.live.runtime,
+                    upstream_api_key=upstream_api_key,
+                    inference_timeout_s=inference_timeout_s,
+                    for_codex=harness_adapter(dispatcher.recipe) == "codex",
+                    inference_handler=inference_handler,
+                )
+                if dispatcher.services.runs_inference
+                else None
+            ),
             evaluations=artifact_evaluations,
             imports=(
                 ArtifactImports(
@@ -387,19 +385,19 @@ def create_app(
     else:
         register_routed_chat(app, request_handling=request_handling)
         register_record_routes(app, request_handling=request_handling)
-    if routing is not None and preview_client is not None:
+    if routing is not None and selector is not None:
 
         async def run_selection(app: web.Application) -> AsyncIterator[None]:
-            # One reusable router session for the app's lifetime, closed after requests have drained.
-            await preview_client.start()
+            # One selector for the app's lifetime, closed after requests have drained.
+            await selector.start()
             try:
                 if lifecycle is None:
                     await routing.check_ready()
-                    await preview_client.check_ready(routing)
+                    await selector.check_ready(routing)
                 # A managed child checks both later, before each open, under the runtime its owner publishes.
                 yield
             finally:
-                await preview_client.close()
+                await selector.close()
 
         app.cleanup_ctx.append(run_selection)
 

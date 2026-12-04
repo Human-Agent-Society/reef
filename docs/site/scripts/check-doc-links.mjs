@@ -1,7 +1,8 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, extname, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import GithubSlugger from "github-slugger";
+import { marked, Parser } from "marked";
 import { RstToHtmlCompiler } from "rst-compiler";
 
 const docsRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -33,16 +34,6 @@ function filesWithExtension(directory, extension) {
   });
 }
 
-function plainHeading(value) {
-  return value
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/<[^>]+>/g, "")
-    .replace(/[`*_~]/g, "")
-    .replace(/\s+#+\s*$/, "")
-    .trim();
-}
-
 // Headings are all this check needs, so code blocks compile to nothing.
 function compileForHeadings(source) {
   const compiler = new RstToHtmlCompiler();
@@ -65,20 +56,46 @@ function documentHeadings(file) {
     const html = compileForHeadings(readFileSync(file, "utf8"));
     for (const match of html.matchAll(/<h[1-6] id="([^"]+)">/g)) headings.add(match[1]);
   } else {
+    // The ids that lib/docs.ts gives a README's headings, which are GitHub's.
     const slugger = new GithubSlugger();
-    let inCodeBlock = false;
-    for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
-      if (line.trimStart().startsWith("```")) {
-        inCodeBlock = !inCodeBlock;
-        continue;
-      }
-      if (inCodeBlock) continue;
-      const match = line.match(/^#{1,6}\s+(.+)$/);
-      if (match) headings.add(slugger.slug(plainHeading(match[1])));
-    }
+    marked.walkTokens(markdownTokens(file), (token) => {
+      if (token.type === "heading") headings.add(slugger.slug(plainHtml(Parser.parseInline(token.tokens))));
+    });
   }
   headingCache.set(file, headings);
   return headings;
+}
+
+function plainHtml(value) {
+  return value
+    .replace(/<[^>]+>/g, " ")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&amp;", "&")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const tokenCache = new Map();
+function markdownTokens(file) {
+  if (!tokenCache.has(file)) tokenCache.set(file, marked.lexer(readFileSync(file, "utf8")));
+  return tokenCache.get(file);
+}
+
+// Every link and image of a Markdown file as marked reads it, so the check
+// sees the links the site renders, reference links included, and not the text
+// of code blocks; raw HTML contributes its href and src attributes.
+function markdownLinks(file) {
+  const links = [];
+  marked.walkTokens(markdownTokens(file), (token) => {
+    if (token.type === "link" || token.type === "image") links.push(token.href);
+    if (token.type === "html") {
+      for (const match of token.text.matchAll(/\s(?:href|src)="([^"]+)"/g)) links.push(match[1]);
+    }
+  });
+  return links;
 }
 
 const failures = [];
@@ -118,9 +135,7 @@ if (unknownDirectives.length) {
 
 const markdownFiles = filesWithExtension(repoRoot, ".md");
 for (const file of markdownFiles) {
-  const content = readFileSync(file, "utf8");
-  const linkPattern = /\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+"[^"]*")?\s*\)/g;
-  for (const match of content.matchAll(linkPattern)) validateLink(file, match[1] ?? match[2]);
+  for (const href of markdownLinks(file)) validateLink(file, href);
 }
 
 const rstFiles = filesWithExtension(docsRoot, ".rst");
@@ -153,11 +168,50 @@ function validateGridTables(file, content) {
   }
 }
 
-function docSlug(file) {
-  return relative(docsRoot, file).replaceAll("\\", "/").slice(0, -".rst".length);
+// The site's pages are the entries of navigationSources in lib/docs.ts, paths
+// from docs/. A recipe README is user-guide/recipes/<directory>, as lib/docs.ts
+// names it.
+function docSlug(navigationPath) {
+  if (navigationPath.endsWith(".rst")) return navigationPath.slice(0, -".rst".length);
+  return `user-guide/recipes/${basename(dirname(navigationPath)).replaceAll("_", "-")}`;
 }
 
-const siteSlugs = new Set(rstFiles.map(docSlug));
+const navigationPaths = [
+  ...readFileSync(join(docsRoot, "site/lib/docs.ts"), "utf8").matchAll(/^\s*"([^"\s]+\.(?:rst|md))",?$/gm),
+].map((match) => match[1]);
+const siteSlugs = new Set();
+for (const navigationPath of navigationPaths) {
+  const slug = docSlug(navigationPath);
+  if (siteSlugs.has(slug)) failures.push(`two pages at /docs/${slug}: one of them is ${navigationPath}`);
+  siteSlugs.add(slug);
+}
+
+// Each recipe's README is its page, so every one must be in the navigation:
+// every directory of recipes/ and recipes/beta/ that has a README.md.
+const navigated = new Set(navigationPaths);
+for (const directory of ["recipes", "recipes/beta"]) {
+  for (const entry of readdirSync(join(repoRoot, directory), { withFileTypes: true })) {
+    const readme = `../${directory}/${entry.name}/README.md`;
+    if (entry.isDirectory() && existsSync(resolve(docsRoot, readme)) && !navigated.has(readme)) {
+      failures.push(`recipe README missing from navigationSources in docs/site/lib/docs.ts: ${readme.slice(3)}`);
+    }
+  }
+}
+
+// A redirect leads to a page, never away from one, and has both slash forms.
+const redirects = JSON.parse(readFileSync(join(docsRoot, "site/vercel.json"), "utf8")).redirects;
+const redirectSources = new Set(redirects.map((redirect) => redirect.source));
+const docsRoute = (path) => path.replace(/#.*$/, "").replace(/\/$/, "").replace(/^\/docs\/?/, "");
+for (const { source, destination } of redirects) {
+  if (!source.startsWith("/docs")) continue;
+  if (siteSlugs.has(docsRoute(source))) failures.push(`redirect away from a page: ${source}`);
+  if (destination.startsWith("/docs") && !siteSlugs.has(docsRoute(destination))) {
+    failures.push(`redirect to a missing page: ${source} -> ${destination}`);
+  }
+  const otherForm = source.endsWith("/") ? source.slice(0, -1) : `${source}/`;
+  if (!redirectSources.has(otherForm)) failures.push(`redirect without the form ${otherForm}: ${source}`);
+}
+
 // /docs is served by app/docs/page.tsx, which redirects into the reading order.
 if (existsSync(join(docsRoot, "site/app/docs/page.tsx"))) siteSlugs.add("");
 const siteSources = [

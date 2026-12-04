@@ -7,7 +7,7 @@ No service calls another. Each one reads and writes this store.
 - ``served_models`` holds the serving requests and the routes that completed requests publish.
 - ``control_lease`` holds the control lease: which control instance is active.
 
-These modules import ``reef.core`` and each other. ``reef.storage.sql.coordination`` implements the tables.
+These modules import ``reef.core`` and each other. ``reef.storage.sql.coordination.store`` implements the tables.
 
 Import each module directly; this package exports nothing.
 """

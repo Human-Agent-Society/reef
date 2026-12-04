@@ -29,8 +29,7 @@ import tomli_w
 
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
-from reef.harness.adapters.descriptor import AdapterRenderer
-from reef.harness.tree.render import RenderError
+from reef.harness.adapters.descriptor import AdapterRenderer, RenderError
 
 CONFIG = "codex/config.toml"
 MODELS = "codex/models.json"

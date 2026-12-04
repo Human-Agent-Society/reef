@@ -20,7 +20,7 @@ Train without an inference engine
 ---------------------------------
 
 Set ``inference.backend: none`` for supervised fine-tuning on uploaded trajectories or imported records.
-Use the `trajectory upload <http-api-data-upload.rst#create-trajectory-items>`__ or import records with ``POST /reef/records``.
+Use the `trajectory upload <http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__ or import records with ``POST /reef/records``.
 The trainer uses the GPUs named by ``training.options.actor-*``. Inference routes return 404.
 
 Use ``inference.model-path`` for the starting weights. Omit inference engine settings, teacher, generator and composite recipes.
@@ -55,7 +55,7 @@ Use these training and recipe options:
            concurrency: 8
 
 - Set ``rollout-num-gpus`` for separate GPUs or ``colocate`` to share training GPUs. LoRA actors cannot use rollout engines.
-- Use the ``slime`` loss family for the deployment and objective. It accepts task and dataset jobs.
+- Use the built-in algorithm ``slime_dataset`` for the deployment's jobs. It accepts task and dataset jobs.
 - Each job runs ``ceil(tasks / rollout-batch-size)`` rollout iterations. The last batch repeats tasks to fill it. ``save_interval`` counts iterations.
 - Engines accept system, user and assistant text only. Slime supplies temperature, top-p, top-k, stop conditions and the trial seed.
   Trial settings override matching agent options. The smallest agent, trial or job response-token limit applies.
@@ -78,6 +78,8 @@ Send ``POST /reef/train`` with a Slime prompt dataset:
    {"text": "GRPO on the prompts", "session": "s", "artifact_id": "artifact-1",
     "parameters": {"dataset": {"path": "/data/prompts.jsonl", "epochs": 1}, "save_interval": 10}}
 
-Use an absolute ``dataset.path`` on the Ray cluster. Each epoch runs ``len(dataset) // rollout-batch-size`` rollout iterations.
+Use an absolute ``dataset.path`` on the Ray cluster. Each epoch budgets one rollout per ``rollout-batch-size`` usable prompts.
+Reef checks the prompt count after Slime applies its length limit. Choose a batch size that divides that count.
+An incompatible dataset fails before generation. Oversampling and rollout filters can change which prompts contribute to training.
 ``save_interval`` counts rollout iterations. Omit it to save only at job end.
 Set Slime's dataset and reward plugin options under ``training.options``. Reef sets ``data-source-path`` from the request.
