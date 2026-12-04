@@ -31,6 +31,7 @@ from reef.evaluation.activation import (
     build_activation_rule,
 )
 from reef.recipe.base import Recipe, WeightTrainingRecipe
+from reef.train.objectives import RecipeObjectives
 from reef.train.pipeline import PipelineSettings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -622,6 +623,13 @@ def test_the_named_classes_and_rule_are_the_ones_the_recipe_builds(recipe_type):
         assert type(rule) is evaluation
     else:
         assert isinstance(rule, EvaluationActivation) and type(rule.evaluation) is evaluation
+    objectives = named["reef"].get("training_objectives")
+    if issubclass(recipe_type, WeightTrainingRecipe):
+        assert {backend: RecipeObjectives.from_json(value) for backend, value in objectives.items()} == (
+            recipe_type.objectives
+        )
+    else:
+        assert objectives is None
 
 
 def test_each_component_of_a_composite_names_its_stage_classes_and_a_bare_name_names_none(tmp_path):
