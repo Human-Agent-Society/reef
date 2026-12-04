@@ -1,23 +1,88 @@
-# sdft
+# SDFT
 
-Reproduction of [Self-Distillation Fine-Tuning](https://arxiv.org/abs/2601.19897) as a Reef weight-training recipe. SDFT learns from demonstrations on policy: the served model reads a demonstration in its prompt and is the teacher, the same model without it is the student, and the loss is the per-token KL between their next-token distributions along the student's own sample. The package holds the method; its report contract, a rollout's receipt plus the teacher's `context` (`reef.core.reports.TeacherContextReport`), is shared with SDPO.
+Self-Distillation Fine-Tuning ([arXiv:2601.19897](https://arxiv.org/abs/2601.19897)) learns from demonstrations on
+the model's own responses. The reference implementation is
+[idanshen/Self-Distillation](https://github.com/idanshen/Self-Distillation) at `d77573212fa0`.
 
-- Paper: [arXiv:2601.19897](https://arxiv.org/abs/2601.19897)
-- Reference implementation: [idanshen/Self-Distillation](https://github.com/idanshen/Self-Distillation) at `d77573212fa0`; the recipe's processor maps onto its `main.py` (the demonstration prompt) and the Slime backend's distillation base (`reef/train/slime_backend/distill/`, which the `sdft` family configures) onto `distil_trainer.py` (the loss). Forward KL is the default, as the authors' 2026-04-07 note says the paper's results used it; reverse KL is a switch.
-- Pins: `slime` pinned to `THUDM/slime@8a53b680e82932dabb48cbfcd34f749854400857` (via `pyproject.toml` `dependency-groups.runtime`)
-- Claim scope: [SDFT on a skill stream](examples/skill_stream/README.md), the paper's Figure 3 protocol (Tool Use, then Science Q&A) against an SFT control on the same demonstrations. The CEO-Bench comparison is the roadmap's next item ([#502](https://github.com/Human-Agent-Society/reef/issues/502)).
+## What it trains
 
-## Layout
+The served model's weights. Each report references one receipt and gives a demonstration:
+
+```json
+{"references": ["<inference receipt>"], "metadata": {"teacher_context": "<demonstration>"}}
+```
+
+The served model that reads the demonstration in its prompt is the teacher. The same model without it is the
+student. The `sdft` loss is the forward KL over the whole vocabulary along the student's response. By default the
+teacher moves 1% toward the policy after each step. Scores do not enter the loss.
+
+## When to use it
+
+- You have demonstrations, and the model must learn a new skill and forget less of the old ones.
+
+To train directly on the demonstration tokens, use [SFT](../../docs/user-guide/recipes/sft.rst). To learn from
+scored attempts without demonstrations, use [SDPO](../sdpo/README.md).
+
+## Requirements
+
+- The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst), as the `reef`
+  image (`docker/Dockerfile.reef`).
+- Docker and `uv` on the host.
+- Eight GPUs for the example: four train and four serve.
+- One chat template for serving and training.
+
+## Run the example
+
+```bash
+hf download Qwen/Qwen2.5-7B-Instruct --local-dir ~/models/Qwen2.5-7B-Instruct
+cd recipes/sdft/examples/skill_stream
+./run.sh
+```
+
+[SDFT on a skill stream](examples/skill_stream/README.md) trains Tool Use, then Science Q&A, and scores both skills
+every ten steps. `SDFT_STEPS=2 ./run.sh --stream smoke` checks the stack.
+
+## Configuration
+
+- `recipe.jobs.job-samples`: the samples of one job. Set it to Slime's `global-batch-size`.
+  Sample again after the new artifact serves: an older response does not train.
+- `recipe.samples.max-teacher-tokens`: set it to the trainer's `seq-length`.
+- `recipe.samples.context-template`: the demonstration block of the teacher prompt
+  ([`SDFTSettings`](samples.py)).
+- `recipe.algorithm`: the options of the
+  [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py), each the Slime flag `sdft-<name>`.
+  The self-teacher is a copy of the weights that a job starts with, and `teacher-update-rate` moves it between
+  the steps of one job. The skill stream sets `teacher-update-rate: 0`; its runs with a moving teacher collapsed.
+  SDFT's method is `teacher: self` with `top-k: 0`. With `teacher: separate` or a `top-k` above 0, the workers
+  run the general functions of the distillation base.
+  The recipe refuses an `optimization` section.
+  With Slime's `calculate-per-token-loss`, keep `skip-response-tokens` at 0: training refuses the combination.
+  The importance weight (`importance-sampling-cap`) compares the trainer with the sampler when every sample records
+  the sampler's log-probabilities, and with the job's start weights otherwise.
+
+The [settings reference](../../docs/reference/configuration-settings.rst) describes the keys of `DistillSamples`
+and the other keys.
+
+## Results
+
+- [Skill stream](examples/skill_stream/README.md#results): one run each on Qwen2.5-7B-Instruct. After both stages,
+  Tool Use falls from 67% to 61% with SDFT and from 70% to 56% with an SFT control on the same demonstrations.
+
+## Files
+
+Each file holds the part of the method that one service runs:
 
 ```text
 sdft/
-  recipe.py          SDFTRecipe: default objective, pipeline spec, loss family "sdft"; its report contract is reef.core.reports.TeacherContextReport
-  processor.py       SDFTSamples: the shared DistillSamples with the demonstration appended to the recorded request
-  slime/             the Slime objective and the loss family: SDFT's defaults and hook names on the Slime backend's distillation base
+  __init__.py            exports the recipe and its samples stage
+  recipe.py              SDFTRecipe: the class of each step; the report is TeacherContextReport
+  samples.py             control: the teacher's request is the student's request with the demonstration
+  slime/
+    algorithm.py         training service: every job trains; SDFT's settings; a sample's row holds its teacher sequence
+    worker.py            GPU workers: the self-teacher's pass before each step, and the KL loss of each step
   examples/
-    skill_stream/    Tool Use, then Science Q&A, through reef-eval: the paper's Figure 3 against an SFT control
+    quickstart/          two GPUs: five steps of the loop on sums, with a demonstration for each answer
+    skill_stream/        Tool Use, then Science Q&A, against an SFT control
 ```
 
-## Where the rest is documented
-
-[The sdft recipe page](../../docs/user-guide/recipes/sdft.rst) covers the report contract, the `pipeline` configuration of the stages and the driver flags, and [Loss families](../../docs/developer-guide/loss-families.rst) describes how the family plugs into the Slime backend.
+The tests are in [`tests/recipes/sdft/`](../../tests/recipes/sdft/).

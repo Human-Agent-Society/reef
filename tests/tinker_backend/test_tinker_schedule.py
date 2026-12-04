@@ -7,24 +7,9 @@ from dataclasses import replace
 import pytest
 from tests.support.trajectories import policy_trajectory
 
-from reef.train.tinker_backend.schedule import StepRows, StepScheduling, next_steps, pack_rollouts, schedule_job_data
+from reef.train.step_scheduling import StepScheduling
+from reef.train.tinker_backend.schedule import StepRows, next_steps, schedule_job_data
 from reef.train.types import JobData
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "kwargs, message",
-    [
-        ({"epochs": 0}, "epochs must be a positive int"),
-        ({"shuffle": 1}, "shuffle must be a bool"),
-        ({"remainder": "pad"}, "remainder must be"),
-        ({"packing_length": 0}, "packing_length must be None or a positive int"),
-        ({"packing_length": True}, "packing_length must be None or a positive int"),
-    ],
-)
-def test_step_scheduling_validates_fields(kwargs, message) -> None:
-    with pytest.raises(ValueError, match=message):
-        StepScheduling(**kwargs)
 
 
 def job_data(group_ids, token_counts=None, data_id="grouped") -> JobData:
@@ -133,13 +118,6 @@ def test_shuffle_varies_by_epoch_and_rows_but_not_between_calls() -> None:
 def test_empty_job_data_is_rejected() -> None:
     with pytest.raises(ValueError, match="empty job data"):
         schedule_job_data(JobData("empty", ()), "sample", StepScheduling(), step_size=1)
-
-
-@pytest.mark.unit
-def test_pack_rollouts_fills_each_pack_best_fit_decreasing_and_keeps_source_order() -> None:
-    # 12 exceeds the limit and is a pack of its own; 9 takes 1, 7 takes 2, and 6 takes 4.
-    assert pack_rollouts([6, 9, 2, 7, 4, 1, 12], 10) == [[0, 4], [1, 5], [2, 3], [6]]
-    assert pack_rollouts([], 10) == []
 
 
 @pytest.mark.unit

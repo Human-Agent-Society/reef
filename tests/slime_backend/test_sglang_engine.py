@@ -167,6 +167,23 @@ def test_pause_generation_forwards_in_place_mode(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("mode", ["retract", "in_place"])
+def test_a_retracting_pause_clears_the_prefix_cache_after_the_pause(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Nothing the previous weights built may survive into the next ones; an in-place pause keeps the KV."""
+    module = _load_sglang_engine_module(monkeypatch)
+    calls = []
+    engine = object.__new__(module.ReefSGLangEngine)
+    engine._make_request = lambda endpoint, payload=None: calls.append(endpoint)
+    engine.flush_cache = lambda: calls.append("flush_cache")
+
+    engine.pause_generation(mode)
+
+    assert calls == (["pause_generation", "flush_cache"] if mode == "retract" else ["pause_generation"])
+
+
+@pytest.mark.unit
 def test_disk_weight_update_does_not_implicitly_flush_kv_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     module = _load_sglang_engine_module(monkeypatch)
     requested = []

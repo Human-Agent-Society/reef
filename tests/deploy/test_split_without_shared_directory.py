@@ -54,9 +54,9 @@ from reef.recipe import Recipe
 from reef.recipe.base import WEIGHTS_COMPONENT
 from reef.recipe.composite import CompositeRecipe
 from reef.samples.service.worker import SAMPLES_QUEUE
-from reef.storage.sql.coordination import open_coordination
+from reef.storage.sql.coordination.store import open_coordination
 from reef.train.component import SavedCheckpoint, TrainingComponent, TrainingJob
-from reef.train.job_queue import (
+from reef.train.service.worker import (
     CHECKS_QUEUE,
     JOBS_QUEUE,
     TrainingCheckWorker,
@@ -182,13 +182,13 @@ def split(
     components: tuple[TrainingComponent, ...],
     *,
     inference_apart: bool = False,
-    samples_apart: bool = False,
+    data_apart: bool = False,
     harness_apart: bool = False,
     services: dict[str, Dispatcher] | None = None,
 ) -> Iterator[Dispatcher]:
     """Control over ``recipe`` with the facts of ``live`` and no training component, while the training service
     runs ``components`` from the same queue. The control process also runs the other services. With
-    ``inference_apart``, ``samples_apart`` or ``harness_apart``, that service is a dispatcher of its own, with its
+    ``inference_apart``, ``data_apart`` or ``harness_apart``, that service is a dispatcher of its own, with its
     own directory ``tmp_path / <service>``; with ``inference_apart`` it has its own runtime, so the weights that it
     loads are not under control's. ``services`` gets each dispatcher that runs apart, by its service name."""
     storage = data_storage(tmp_path / "records")
@@ -196,7 +196,7 @@ def split(
     coordination = open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None)
     names = {
         name
-        for name, apart in (("inference", inference_apart), ("samples", samples_apart), ("harness", harness_apart))
+        for name, apart in (("inference", inference_apart), ("data", data_apart), ("harness", harness_apart))
         if apart
     }
     control = Dispatcher(
@@ -281,11 +281,9 @@ def changing_rules(workspace, services) -> None:
 
 @pytest.fixture
 def real_lfs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Git and Git LFS without the user's configuration, and trainers that look at a running job often: a
-    trainer's worker polls a job every ``POLL_SECONDS``, which is 2 seconds in a deployment."""
+    """Git and Git LFS without the user's configuration."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
-    monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.05)
 
 
 @pytest.mark.integration
@@ -312,8 +310,8 @@ def test_a_weight_scenario_trains_serves_and_is_deleted_with_no_weight_byte_in_c
         assert status["last_training_commit"]["metrics"]["training_job"]["event"] == "finished"
         trained = scenario.artifact_status()["weights"]["active"]
         assert trained != root
-        control.activate("math", root)
-        control.activate("math", trained)
+        control.serving.activate("math", root)
+        control.serving.activate("math", trained)
         control.train_from("math", root)
         _, snapshot = scenario.resolve_artifact(trained)
         # The serving runtime of this process made the weights local, as the reader of the weights; a snapshot
@@ -402,11 +400,11 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         checked("a refused import")
 
         checks = len(recipe.check.directories)
-        control.activate("math", imported.artifact_id)
+        control.serving.activate("math", imported.artifact_id)
         checked("activate the import")
-        control.activate("math", root)
+        control.serving.activate("math", root)
         checked("activate the root")
-        assert control.restore("math", after_training) == {"weights": trained}
+        assert control.serving.restore("math", after_training) == {"weights": trained}
         checked("restore")
         # A selection checks nothing: each artifact was admitted when it was stored.
         assert len(recipe.check.directories) == checks
@@ -497,12 +495,12 @@ def scenario_files(directory: Path, scenario: str) -> list[str]:
 
 
 #: The directory of each service of ``split``, and the records of the shared storage.
-SERVICE_DIRECTORIES = ("control", "training", "samples", "inference", "harness", "records")
+SERVICE_DIRECTORIES = ("control", "training", "data", "inference", "harness", "records")
 
 
 @pytest.mark.integration
 def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_path: Path, real_lfs: None) -> None:
-    """Control, the samples service and the training service run apart. A delete only marks the scenario; control's
+    """Control, the data service and the training service run apart. A delete only marks the scenario; control's
     sweep then removes the rest, each service what it owns, and nothing of the scenario stays in a service's
     directory, the artifact store or the queues."""
     for service in ("control", "training"):
@@ -517,7 +515,7 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         recipe,
         control_live,
         (component,),
-        samples_apart=True,
+        data_apart=True,
         inference_apart=True,
         harness_apart=True,
         services=services,
@@ -535,7 +533,7 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         # The mark alone: the scenario is gone for every caller before any cleanup.
         assert not control.has_scenario("demo")
         control.sweeper.sweep()
-        # Each service ends the items of its cleanup: the training service's archive, the samples service's drop.
+        # Each service ends the items of its cleanup: the training service's archive, the samples worker's drop.
         queues = (JOBS_QUEUE, CHECKS_QUEUE, SAMPLES_QUEUE, DELETES_QUEUE)
         wait_until(
             lambda: all(item.final for queue in queues for item in control.queue.items(queue, scenario="demo")),
@@ -637,21 +635,17 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         assert (artifact_directory(control, "agent", active["harness"], "harness") / "rules.md").is_file()
         checked("artifact files of the harness")
         # An evaluation's rollout reads its candidate: the harness component alone.
-        _, candidate = control.candidate("agent", active["harness"], "harness")
+        _, candidate = control.candidates.candidate("agent", active["harness"], "harness")
         assert candidate.local_path is not None and not list(candidate.local_path.rglob(MODEL))
         checked("an evaluation candidate")
 
         synced = harness_import(
             control,
             "agent",
-            {
-                "base_artifact_id": manifest["artifact_id"],
-                "files": {
-                    path: text.replace("marker rules", "synced rules") for path, text in manifest["files"].items()
-                },
-            },
+            {path: text.replace("marker rules", "synced rules") for path, text in manifest["files"].items()},
+            manifest["artifact_id"],
         )
-        assert synced["changed"]
+        assert synced.changed
         checked("harness sync")
         given = tmp_path / "given"
         given.mkdir()
@@ -665,13 +659,13 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         )
         checked("harness import")
 
-        control.activate("agent", root["weights"], "weights")
+        control.serving.activate("agent", root["weights"], "weights")
         checked("activate older weights")
-        control.activate("agent", imported.artifact_id, "harness")
+        control.serving.activate("agent", imported.artifact_id, "harness")
         checked("activate the imported harness")
-        assert control.restore("agent", after_training) == active
+        assert control.serving.restore("agent", after_training) == active
         checked("restore")
-        control.set_served("agent", {active["weights"]: 50, root["weights"]: 50}, "weights")
+        control.serving.set_served("agent", {active["weights"]: 50, root["weights"]: 50}, "weights")
         checked("serve two weights")
         control.train_from("agent", root["weights"], "weights")
         control.train_from("agent", active["weights"], "weights")
@@ -719,11 +713,11 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
     )
     try:
         assert control.get_or_create_scenario("demo") is not None
-        # The samples service made the scenario local in an earlier run, then stopped.
-        earlier = git_backends(tmp_path / "samples")
+        # The data service made the scenario local in an earlier run, then stopped.
+        earlier = git_backends(tmp_path / "data")
         backend = earlier("demo")
         backend.materialize(backend.current())
-        assert scenario_files(tmp_path / "samples", "demo")
+        assert scenario_files(tmp_path / "data", "demo")
         control.delete_scenario("demo")
         control.sweeper.sweep()
         control.queue.delete_final(finished_before=time.time() + 1)
@@ -732,20 +726,20 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
         service_storage = data_storage(tmp_path / "records")
         service = Dispatcher(
             recipe,
-            git_backends(tmp_path / "samples"),
+            git_backends(tmp_path / "data"),
             live=LiveObjects(data_store=service_storage.data),
             scenario_storage=service_storage,
             record_storage=service_storage.inner,
             coordination=open_coordination(
                 "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
             ),
-            components=frozenset({"samples"}),
+            components=frozenset({"data"}),
         )
         try:
             wait_until(
-                lambda: not scenario_files(tmp_path / "samples", "demo"),
+                lambda: not scenario_files(tmp_path / "data", "demo"),
                 "the service kept its copies of the deleted scenario",
-                lambda: scenario_files(tmp_path / "samples", "demo"),
+                lambda: scenario_files(tmp_path / "data", "demo"),
             )
         finally:
             service.close()

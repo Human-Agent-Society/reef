@@ -9,14 +9,16 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
+from tests.support.grouped_pg import PgAlgorithm
+from tests.support.objectives import SLIME_OBJECTIVES
 from tests.support.trajectories import policy_trajectory
 
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
-from reef.train.slime_backend.objectives import SlimeObjective
 from reef.train.slime_backend.reef_adapters import preparation
 from reef.train.slime_backend.reef_adapters.preparation import build_slime_payload
-from reef.train.slime_backend.schedule import RolloutUnit, StepScheduling, schedule_job_data
+from reef.train.slime_backend.schedule import schedule_job_data
 from reef.train.slime_backend.signals import TrainingSignal
+from reef.train.step_scheduling import RolloutUnit, StepScheduling
 from reef.train.types import JobData
 
 
@@ -70,7 +72,8 @@ def test_to_slime_rollout_data_converts_non_empty_payload_and_preserves_groups()
             "loss": "pg",
             "advantages": [0.25, -0.25],
             "external_step_sizes": [1],
-        }
+        },
+        SLIME_OBJECTIVES,
     )
 
     assert converted["tokens"] == [[10, 11, 12], [10, 11, 12]]
@@ -104,7 +107,7 @@ def test_to_slime_rollout_data_aggregates_rollout_mask_sums() -> None:
         "external_step_sizes": [2],
     }
 
-    converted = to_slime_rollout_data(payload)
+    converted = to_slime_rollout_data(payload, SLIME_OBJECTIVES)
 
     # IDs [0, 0, 1], per-sample mask totals [2, 1, 4] => aggregate and
     # broadcast [3, 3, 4].
@@ -113,7 +116,7 @@ def test_to_slime_rollout_data_aggregates_rollout_mask_sums() -> None:
 
 @pytest.mark.unit
 def test_to_slime_rollout_data_omits_optional_empty_log_probs() -> None:
-    converted = to_slime_rollout_data(wire_payload(log_probs=[[], [], []], loss="sft"))
+    converted = to_slime_rollout_data(wire_payload(log_probs=[[], [], []], loss="sft"), SLIME_OBJECTIVES)
 
     assert "rollout_log_probs" not in converted
 
@@ -124,7 +127,8 @@ def test_to_slime_rollout_data_keeps_non_empty_log_probs() -> None:
         wire_payload(
             log_probs=[[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]],
             loss="sft",
-        )
+        ),
+        SLIME_OBJECTIVES,
     )
 
     assert converted["rollout_log_probs"] == [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]]
@@ -137,14 +141,15 @@ def test_to_slime_rollout_data_rejects_non_empty_log_prob_shape_mismatch() -> No
             wire_payload(
                 log_probs=[[0.1], [0.3, 0.4], [0.5, 0.6]],
                 loss="sft",
-            )
+            ),
+            SLIME_OBJECTIVES,
         )
 
 
 @pytest.mark.unit
 def test_a_batch_with_rows_without_log_probs_ships_none() -> None:
     # The actor computes the old-policy log-probabilities, so a rendered row next to recorded ones is no error.
-    data = to_slime_rollout_data(wire_payload(log_probs=[[], [0.3, 0.4], [0.5, 0.6]], loss="sft"))
+    data = to_slime_rollout_data(wire_payload(log_probs=[[], [0.3, 0.4], [0.5, 0.6]], loss="sft"), SLIME_OBJECTIVES)
     assert "rollout_log_probs" not in data
 
 
@@ -172,7 +177,7 @@ def test_a_batch_with_rows_without_log_probs_ships_none() -> None:
 )
 def test_to_slime_rollout_data_validates_non_empty_and_parallel_shapes(payload, message) -> None:
     with pytest.raises(ValueError, match=message):
-        to_slime_rollout_data(payload)
+        to_slime_rollout_data(payload, SLIME_OBJECTIVES)
 
 
 def slime_payload(
@@ -186,7 +191,11 @@ def slime_payload(
 ) -> dict[str, object]:
     """Slime's payload of ``batch`` for an objective whose ``rollout_unit`` is ``unit``."""
     return build_slime_payload(
-        batch, loss_family, advantages, schedule_job_data(batch, unit, scheduling, step_size=step_size)
+        batch,
+        loss_family,
+        advantages,
+        schedule_job_data(batch, unit, scheduling, step_size=step_size),
+        objectives=SLIME_OBJECTIVES,
     )
 
 
@@ -269,7 +278,7 @@ def test_assembled_multi_turn_sample_uses_existing_slime_payload_path() -> None:
     payload = slime_payload(JobData("batch", (sample,)), "sft", None, StepScheduling(), step_size=1)
 
     assert payload["samples"] == [["harbor-report", [10, 20, 11, 21], [1, 0, 1], [-0.1, 0.0, -0.2], 0.75]]
-    converted = to_slime_rollout_data(payload)
+    converted = to_slime_rollout_data(payload, SLIME_OBJECTIVES)
 
     assert converted["tokens"] == [[10, 20, 11, 21]]
     assert converted["loss_masks"] == [[1, 0, 1]]
@@ -305,7 +314,7 @@ def test_slime_preparation_step_size_cuts_one_batch_into_steps() -> None:
     assert payload["rollout_ids"] == [0, 0, 1, 1, 2, 2, 3, 3]
     assert payload["external_step_sizes"] == [2, 2]
     assert payload["advantages"] == list(range(8))
-    converted = to_slime_rollout_data(payload)
+    converted = to_slime_rollout_data(payload, SLIME_OBJECTIVES)
     assert converted["external_step_sizes"] == [2, 2]
 
 
@@ -394,27 +403,28 @@ def test_to_slime_rollout_data_validates_step_layout() -> None:
         "loss": "sft",
     }
 
-    assert to_slime_rollout_data({**payload, "external_step_sizes": [3, 1]})["external_step_sizes"] == [3, 1]
+    assert to_slime_rollout_data({**payload, "external_step_sizes": [3, 1]}, SLIME_OBJECTIVES)[
+        "external_step_sizes"
+    ] == [3, 1]
     with pytest.raises(ValueError, match="sum 3 must equal the 4 distinct rollout_ids"):
-        to_slime_rollout_data({**payload, "external_step_sizes": [3]})
+        to_slime_rollout_data({**payload, "external_step_sizes": [3]}, SLIME_OBJECTIVES)
     with pytest.raises(ValueError, match="positive integers"):
-        to_slime_rollout_data({**payload, "external_step_sizes": [4, 0]})
+        to_slime_rollout_data({**payload, "external_step_sizes": [4, 0]}, SLIME_OBJECTIVES)
     # Reef always fixes the step layout; a payload without one is refused.
     with pytest.raises(ValueError, match="positive integers"):
-        to_slime_rollout_data(payload)
+        to_slime_rollout_data(payload, SLIME_OBJECTIVES)
 
 
 @pytest.mark.unit
 def test_prepare_slime_job_reports_schedule_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
-    class ScheduleObjective(SlimeObjective):
+    class ScheduleObjective(PgAlgorithm):
         name = "test-schedule"
-        loss_family = "pg"
         supports_multiple_epochs = True
 
-        def prepare(self, batch, state):
+        def prepare_job(self, batch, state):
             return TrainingSignal("train", {}, {"steps": 1}, tuple(range(8)))
 
-    monkeypatch.setattr(preparation, "resolve_objective", lambda _name: ScheduleObjective())
+    monkeypatch.setattr(preparation, "resolve_objective", lambda _name, _recipe: ScheduleObjective())
 
     result = preparation.prepare_slime_job(
         grouped_batch(8, 1),
@@ -422,6 +432,7 @@ def test_prepare_slime_job_reports_schedule_metrics(monkeypatch: pytest.MonkeyPa
         {},
         StepScheduling(epochs=2, remainder="drop"),
         step_size=3,
+        objectives=SLIME_OBJECTIVES,
     )
 
     assert result.metrics == {"steps": 1, "epochs": 2, "optimizer_steps": 4, "dropped_rollouts": 2}
@@ -433,17 +444,18 @@ def test_prepare_slime_job_reports_schedule_metrics(monkeypatch: pytest.MonkeyPa
 def test_prepare_slime_job_groups_rows_by_the_objective_rollout_unit(
     monkeypatch: pytest.MonkeyPatch, unit: RolloutUnit, rollout_ids: list[int]
 ) -> None:
-    class GroupedObjective(SlimeObjective):
+    class GroupedObjective(PgAlgorithm):
         name = "test-rollout-unit"
-        loss_family = "pg"
         rollout_unit = unit
 
-        def prepare(self, batch, state):
+        def prepare_job(self, batch, state):
             return TrainingSignal("train", {}, {}, (1.0, -1.0, 1.0, -1.0))
 
-    monkeypatch.setattr(preparation, "resolve_objective", lambda _name: GroupedObjective())
+    monkeypatch.setattr(preparation, "resolve_objective", lambda _name, _recipe: GroupedObjective())
 
-    result = preparation.prepare_slime_job(grouped_batch(2, 2), "any", {}, StepScheduling(), step_size=1)
+    result = preparation.prepare_slime_job(
+        grouped_batch(2, 2), "any", {}, StepScheduling(), step_size=1, objectives=SLIME_OBJECTIVES
+    )
 
     assert result.payload is not None
     assert result.payload["rollout_ids"] == rollout_ids

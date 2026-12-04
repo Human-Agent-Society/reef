@@ -24,16 +24,11 @@ from typing import Any
 import tomli_w
 import yaml
 
-from reef.core.errors import ReefError
 from reef.core.values import deep_merge
-from reef.harness.adapters.descriptor import AdapterDescriptor
+from reef.harness.adapters.descriptor import AdapterDescriptor, RenderError
 from reef.harness.adapters.matchers import Each, select
 from reef.harness.adapters.parts import Format
 from reef.harness.tree.tree import HarnessTree
-
-
-class RenderError(ReefError):
-    """The tree cannot be rendered for this adapter."""
 
 
 def render_tree(

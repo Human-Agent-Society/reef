@@ -26,8 +26,7 @@ from typing import Any
 import yaml
 
 from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
-from reef.harness.adapters.descriptor import AdapterRenderer
-from reef.harness.tree.render import RenderError
+from reef.harness.adapters.descriptor import AdapterRenderer, RenderError
 
 _CONFIG = "hermes/config.yaml"
 _MARKER = "hermes/.no-bundled-skills"

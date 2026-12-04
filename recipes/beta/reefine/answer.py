@@ -32,10 +32,10 @@ from reef.core.job_data import TrajectorySample
 from reef.core.prompts import untrusted_text
 from reef.core.requirements import parse_requires
 from reef.core.training_request import TrainingRequest
-from reef.core.trajectories import recorded_payload
+from reef.core.trajectory.atif import recorded_payload
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.parts import Format, TreeLayout
-from reef.harness.tasks.model_binding import ModelBindings
+from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree import HarnessTree, TreePatch
 from reef.train.harness_backend import ModelCalls, Services, Trace
 
@@ -218,8 +218,14 @@ class Answer:
     Values: ``patch`` changes the head tree, or is the empty patch when the
     job changes nothing. ``requires`` are the requires items the change
     adds, each through the screens of ``screened_requires``; the empty patch
-    adds none. ``notes`` are what the job records: the design, the review,
-    what was refused or left undeclared. They hold ``failure`` (or
+    adds none. ``notes`` are what the job records (``metrics.method_notes``,
+    shown on the job page): ``design``, as ``kept_design`` cuts it;
+    ``review``, or ``review_failure`` when the review did not run;
+    ``refused_requires`` and ``undeclared_env``, the ``requires``
+    items refused and the variables an extension reads that no item names;
+    ``attempts``, ``kept_attempt`` and ``dropped_attempts`` of the request
+    loop; and, for the agent, ``agent`` (its run) and ``unread`` (the files
+    it left that the candidate leaves out). They hold ``failure`` (or
     ``declined``, for a design that says no file can deliver the request),
     why nothing changes, exactly when the patch is empty.
     Purpose: ``answer_request`` and the agent make it; ``ReefineMethod``
@@ -822,6 +828,9 @@ def review_answer(
     reason; or ``None`` and the reason the job has no review, which the job records so the page says the one
     check of whether the files deliver the request did not run. New commands are judged by ``adapter``'s own
     command surface."""
+    # A check of the candidate, which is near the publication policy's concern, and it stays in the method: its
+    # points go into the prompt of the next answer, and it selects one answer among the job's own. A publication
+    # policy gets the scores of evaluation runs alone: no model, no request text and no second answer.
     written: dict[str, Any] = {"files": patch.to_json()}
     if requires:
         written["requires"] = [dict(item) for item in requires]
@@ -975,6 +984,9 @@ def failures_text(traces: Sequence[Trace]) -> str:
     """The job's traces as a prompt reads them: one object per trace with the request as served (the trace's last
     captured exchange; the task of a run, whose trace has no trajectory), the trace's score and its feedback
     verbatim (``null`` where there is none)."""
+    # What a step reads of one run is the samples class's concern, and ``TraceSamples`` makes that choice: the
+    # request as served, the reported score and the feedback. This function only writes the three as prompt
+    # text. It stays in the method because a run that the backend rolled out comes from no samples stage.
     views = []
     for trace in traces:
         document = trace.trajectory()
