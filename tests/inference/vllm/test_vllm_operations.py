@@ -6,11 +6,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.support.stub_engine import bare_worker
 
 from reef.core.weight_layout import WeightFiles
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
 from reef.inference.deployment import InferenceConnection
+from reef.inference.engine_worker import EngineSlots
 from reef.inference.vllm.backend import VLLMInferenceBackend
 from reef.inference.vllm.config import VLLMSettings
 from reef.inference.vllm.service import VLLMInferenceService
@@ -141,9 +143,10 @@ def test_worker_loads_an_adapter_directory_into_every_engine_then_stamps_the_ver
             set_runtime_load_id=Remote("version"),
         )
 
-    monkeypatch.setattr(worker_module.ray, "get", lambda refs: list(refs))
-    worker = worker_module.VLLMWorker.__new__(worker_module.VLLMWorker)
-    worker.group = SimpleNamespace(engines=[engine(), engine()])
+    monkeypatch.setattr("ray.get", lambda refs: list(refs))
+    worker = bare_worker(
+        worker_module.VLLMWorker, "vLLM", "in_place", group=SimpleNamespace(all_engines=[engine(), engine()])
+    )
     worker.load_adapter_from_disk("reef-adapter-math.v1", "/ckpt/adapter", "inc:1")
     assert [name for name, _, _ in calls] == ["load", "load", "version", "version"]
     assert calls[0][2] == {"lora_name": "reef-adapter-math.v1", "lora_path": "/ckpt/adapter"}
@@ -151,10 +154,10 @@ def test_worker_loads_an_adapter_directory_into_every_engine_then_stamps_the_ver
     calls.clear()
     worker.load_adapter_from_disk("reef-adapter-math.v1", "/ckpt/adapter")
     assert [name for name, _, _ in calls] == ["load", "load"]
-    worker.group = SimpleNamespace(engines=[engine({"success": False, "message": "no adapter_config.json"})])
+    worker.group = SimpleNamespace(all_engines=[engine({"success": False, "message": "no adapter_config.json"})])
     with pytest.raises(RuntimeError, match="refused adapter"):
         worker.load_adapter_from_disk("x", "/p", "inc:2")
-    worker.group = SimpleNamespace(engines=[])
+    worker.group = SimpleNamespace(all_engines=[])
     with pytest.raises(RuntimeError, match="no vLLM engines"):
         worker.load_adapter_from_disk("x", "/p", "inc:2")
 
@@ -168,16 +171,20 @@ def test_worker_reloads_full_weights_into_every_engine_with_the_version(monkeypa
         def remote(self, *args, **kwargs):
             calls.append((args, kwargs))
 
-    monkeypatch.setattr(worker_module.ray, "get", lambda refs: list(refs))
-    worker = worker_module.VLLMWorker.__new__(worker_module.VLLMWorker)
-    worker.group = SimpleNamespace(engines=[SimpleNamespace(update_weights_from_disk=Remote())] * 2)
+    monkeypatch.setattr("ray.get", lambda refs: list(refs))
+    worker = bare_worker(
+        worker_module.VLLMWorker,
+        "vLLM",
+        "in_place",
+        group=SimpleNamespace(all_engines=[SimpleNamespace(update_weights_from_disk=Remote())] * 2),
+    )
     backend = VLLMInferenceBackend(UniProcExecutor.from_workers([worker]))
     # A repeated load of the same files reaches every engine again.
     files = WeightFiles(Path("/ckpt/hf"), "full")
     backend.load_weight_files(files, adapter_name=None, runtime_load_id="inc:3")
     backend.load_weight_files(files, adapter_name=None, runtime_load_id="inc:3")
-    assert calls == [(("/ckpt/hf",), {"runtime_load_id": "inc:3"})] * 4
-    worker.group = SimpleNamespace(engines=[])
+    assert calls == [((), {"model_path": "/ckpt/hf", "runtime_load_id": "inc:3"})] * 4
+    worker.group = SimpleNamespace(all_engines=[])
     with pytest.raises(RuntimeError, match="no vLLM engines"):
         worker.load_weights_from_disk("/ckpt/hf", "inc:3")
 
@@ -214,19 +221,17 @@ def test_worker_pauses_in_the_configured_mode_and_recovers_only_dead_engines(mon
             continue_generation=SimpleNamespace(remote=lambda: events.append((name, "resume"))),
         )
 
-    monkeypatch.setattr(worker_module.ray, "get", lambda refs: list(refs))
-    worker = worker_module.VLLMWorker.__new__(worker_module.VLLMWorker)
-    worker.config = VLLMSettings("model", 2, 1, 2, router_url="http://router", pause_mode="retract")
+    monkeypatch.setattr("ray.get", lambda refs: list(refs))
+    config = VLLMSettings("model", 2, 1, 2, router_url="http://router", pause_mode="retract")
     group = SimpleNamespace(all_engines=[engine("a"), None])
-    group.engines = [engine for engine in group.all_engines if engine is not None]
 
     def restart_dead_engines():
         events.append("recover")
         group.all_engines = [engine("a"), engine("b")]
 
     group.recover = restart_dead_engines
-    worker.group = group
-    engines = worker_module._VLLMEngineGroup(worker)
+    worker = bare_worker(worker_module.VLLMWorker, "vLLM", config.pause_mode, config=config, group=group)
+    engines = EngineSlots(worker)
     engines.pause()
     engines.resume()
     assert events == [("a", "pause", "retract"), ("a", "resume")]

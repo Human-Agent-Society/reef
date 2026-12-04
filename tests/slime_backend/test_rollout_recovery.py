@@ -6,6 +6,7 @@ import types
 from pathlib import Path
 
 import pytest
+from tests.support.stub_engine import bare_worker
 
 from reef.execution.executor.delegating import DelegatingExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
@@ -131,10 +132,10 @@ def test_rollout_init_failure_releases_already_launched_engines(monkeypatch):
 
     monkeypatch.setattr(module, "SGLangCluster", Cluster)
     monkeypatch.setattr(
-        module.ray, "get", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("failed init"))
+        sys.modules["ray"], "get", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("failed init"))
     )
     killed = []
-    monkeypatch.setattr(module.ray, "kill", lambda worker, **kwargs: killed.append(worker))
+    monkeypatch.setattr(sys.modules["ray"], "kill", lambda worker, **kwargs: killed.append(worker))
     args = SGLangSettings("model", 1, 1, 1)
     with pytest.raises(RuntimeError, match="failed init"):
         module.SGLangWorker(args, "borrowed-placement")
@@ -143,14 +144,9 @@ def test_rollout_init_failure_releases_already_launched_engines(monkeypatch):
 
 def _worker(module, group, config=None):
     """A bare serving worker over ``group``, with the inference control its constructor builds."""
-    from reef.inference.recovery import InferenceControl
-
-    worker = object.__new__(module.SGLangWorker)
-    worker.config = SGLangSettings("model", 1, 1, 1) if config is None else config
-    worker.cluster = types.SimpleNamespace(group=group, routers=[])
-    worker._closed = False
-    worker._control = InferenceControl(module._SGLangEngineGroup(worker))
-    return worker
+    config = SGLangSettings("model", 1, 1, 1) if config is None else config
+    cluster = types.SimpleNamespace(group=group, routers=[])
+    return bare_worker(module.SGLangWorker, "SGLang", config.pause_mode, config=config, cluster=cluster)
 
 
 class _ServerGroup:
@@ -224,7 +220,7 @@ def test_uncertain_weight_update_synchronously_retires_engine_handles(monkeypatc
     group = _ServerGroup(list(engines))
     manager = _worker(module, group, SGLangSettings("model", 1, 1, 1, pause_mode="retract"))
     killed = []
-    monkeypatch.setattr(module.ray, "kill", lambda engine, **kwargs: killed.append((engine, kwargs)))
+    monkeypatch.setattr(sys.modules["ray"], "kill", lambda engine, **kwargs: killed.append((engine, kwargs)))
 
     assert manager.terminate_updatable_engines() == 2
     assert group.all_engines == [None, None]
@@ -249,7 +245,7 @@ def test_recovered_engine_is_paused_before_an_in_place_update_continues(
 
     engine = types.SimpleNamespace(pause_generation=RecordingRemote("pause"))
     manager = _worker(module, _ServerGroup([engine]))
-    manager._control.paused = True
+    manager.control.paused = True
 
     manager.recover_updatable_engines()
 
@@ -258,10 +254,10 @@ def test_recovered_engine_is_paused_before_an_in_place_update_continues(
 
 @pytest.mark.unit
 @pytest.mark.parametrize("pause_mode", ["retract", "in_place"])
-def test_retracting_pause_clears_the_shared_cache_before_a_publication(
+def test_a_pause_before_a_publication_reaches_each_live_engine_in_the_configured_mode(
     monkeypatch: pytest.MonkeyPatch, pause_mode: str
 ) -> None:
-    """Nothing the previous weights built may survive into the next ones."""
+    """Each engine actor clears its own cache in a retracting pause (``test_sglang_engine``)."""
     module = _load_manager_module(monkeypatch, serving=True)
     calls: list[str] = []
 
@@ -273,20 +269,14 @@ def test_retracting_pause_clears_the_shared_cache_before_a_publication(
             calls.append(":".join((self.event, *map(str, args))))
             return self.event
 
-    engines = [
-        types.SimpleNamespace(pause_generation=RecordingRemote("pause"), flush_cache=RecordingRemote("flush"))
-        for _ in range(2)
-    ]
+    engines = [types.SimpleNamespace(pause_generation=RecordingRemote("pause")) for _ in range(2)]
     # The dead slot recovers later; the pause fences the engines that survive.
     group = _ServerGroup([*engines, None])
     manager = _worker(module, group, SGLangSettings("model", 1, 1, 1, pause_mode=pause_mode))
 
     manager.pause_generation_for_update()
 
-    if pause_mode == "retract":
-        assert calls == ["pause:retract", "pause:retract", "flush", "flush"]
-    else:
-        assert calls == ["pause:in_place", "pause:in_place"], "an engine that keeps in-flight KV keeps its cache"
+    assert calls == [f"pause:{pause_mode}"] * 2
 
 
 @pytest.mark.unit
@@ -408,7 +398,7 @@ def test_shutdown_retires_the_engines_and_the_router_once(monkeypatch):
     )
     worker.cluster.routers.append(router)
     killed = []
-    monkeypatch.setattr(module.ray, "kill", lambda target, **kwargs: killed.append(target))
+    monkeypatch.setattr(sys.modules["ray"], "kill", lambda target, **kwargs: killed.append(target))
     worker.shutdown()
     worker.shutdown()
     assert killed == [engine]

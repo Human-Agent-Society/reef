@@ -6,11 +6,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.support.stub_engine import bare_worker
 
 from reef.core.weight_layout import WeightFiles
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
 from reef.inference.deployment import InferenceConnection
+from reef.inference.engine_worker import EngineSlots
 from reef.inference.sglang.backend import SGLangInferenceBackend
 from reef.inference.sglang.config import SGLangSettings
 from reef.inference.sglang.service import SGLangInferenceService
@@ -109,9 +111,8 @@ def test_worker_recovery_counts_the_dead_engines_it_refilled():
         group.all_engines = [engine or object() for engine in group.all_engines]
 
     group = SimpleNamespace(all_engines=[object(), None, None], recover=restart_dead_engines)
-    worker = worker_module.SGLangWorker.__new__(worker_module.SGLangWorker)
-    worker.cluster = SimpleNamespace(group=group)
-    engines = worker_module._SGLangEngineGroup(worker)
+    worker = bare_worker(worker_module.SGLangWorker, "SGLang", "retract", cluster=SimpleNamespace(group=group))
+    engines = EngineSlots(worker)
 
     assert engines.recover() == 2
     assert engines.recover() == 0, "no dead engine: nothing to restart"
@@ -193,9 +194,13 @@ def test_worker_loads_an_adapter_directory_into_every_engine_then_stamps_the_ver
             load_lora_adapter_from_disk=Remote("load", result), set_runtime_load_id=Remote("version")
         )
 
-    monkeypatch.setattr(worker_module.ray, "get", lambda refs: list(refs))
-    worker = worker_module.SGLangWorker.__new__(worker_module.SGLangWorker)
-    worker.cluster = SimpleNamespace(group=SimpleNamespace(all_engines=[engine(), engine()]))
+    monkeypatch.setattr("ray.get", lambda refs: list(refs))
+    worker = bare_worker(
+        worker_module.SGLangWorker,
+        "SGLang",
+        "retract",
+        cluster=SimpleNamespace(group=SimpleNamespace(all_engines=[engine(), engine()])),
+    )
     worker.load_adapter_from_disk("reef-adapter-math.v1", "/ckpt/adapter", "inc:1")
     assert [name for name, _, _ in calls] == ["load", "load", "version", "version"]
     assert calls[0][2] == {"lora_name": "reef-adapter-math.v1", "lora_path": "/ckpt/adapter"}
@@ -229,9 +234,13 @@ def test_worker_reloads_full_weights_into_every_engine(monkeypatch):
     def engine(result=None):
         return SimpleNamespace(update_weights_from_disk=Remote(result or {"success": True}))
 
-    monkeypatch.setattr(worker_module.ray, "get", lambda refs: list(refs))
-    worker = worker_module.SGLangWorker.__new__(worker_module.SGLangWorker)
-    worker.cluster = SimpleNamespace(group=SimpleNamespace(all_engines=[engine(), engine()]))
+    monkeypatch.setattr("ray.get", lambda refs: list(refs))
+    worker = bare_worker(
+        worker_module.SGLangWorker,
+        "SGLang",
+        "retract",
+        cluster=SimpleNamespace(group=SimpleNamespace(all_engines=[engine(), engine()])),
+    )
     backend = SGLangInferenceBackend(UniProcExecutor.from_workers([worker]))
     # A repeated load of the same files reaches every engine again.
     files = WeightFiles(Path("/ckpt/hf"), "full")
@@ -243,8 +252,8 @@ def test_worker_reloads_full_weights_into_every_engine(monkeypatch):
         worker.load_weights_from_disk("/ckpt/hf", "inc:3")
 
 
-def test_engine_control_reaches_live_engines_and_a_retracting_pause_flushes_their_cache(monkeypatch):
-    from reef.inference.recovery import InferenceControl
+def test_engine_control_reaches_only_the_live_engines(monkeypatch):
+    from reef.inference import engine_worker
     from reef.inference.sglang import worker as worker_module
     from reef.inference.sglang.launch import SGLangEngineGroup
 
@@ -268,12 +277,11 @@ def test_engine_control_reaches_live_engines_and_a_retracting_pause_flushes_thei
     group = SGLangEngineGroup(config, None, ("router", 3000))
     live = engine("live")
     group.all_engines = [None, live]
-    monkeypatch.setattr(worker_module.ray, "get", lambda refs, **_: list(refs))
-    monkeypatch.setattr(worker_module, "retire_engines", lambda engines: None)
-    worker = worker_module.SGLangWorker.__new__(worker_module.SGLangWorker)
-    worker.config = config
-    worker.cluster = SimpleNamespace(group=group)
-    worker._control = InferenceControl(worker_module._SGLangEngineGroup(worker))
+    monkeypatch.setattr("ray.get", lambda refs, **_: list(refs))
+    monkeypatch.setattr(engine_worker, "retire_engines", lambda engines: None)
+    worker = bare_worker(
+        worker_module.SGLangWorker, "SGLang", config.pause_mode, config=config, cluster=SimpleNamespace(group=group)
+    )
 
     assert worker.get_runtime_load_ids() == ["weights:1"]
     worker.pause_generation_for_update()
@@ -284,6 +292,5 @@ def test_engine_control_reaches_live_engines_and_a_retracting_pause_flushes_thei
     assert calls == [
         ("live", "get_runtime_load_id"),
         ("live", "pause_generation"),
-        ("live", "flush_cache"),
         ("live", "continue_generation"),
     ]
