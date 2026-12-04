@@ -1,6 +1,7 @@
 """``reef/README.md`` maps every package of ``reef/``, and its diagram is the drawing of its table.
 
-Parts of the same kind keep the same layout: each queue service, each SQL store and each serving engine.
+Parts of the same kind keep the same layout: each queue service, each SQL store, each serving engine and each
+weight-training backend.
 """
 
 import ast
@@ -136,6 +137,19 @@ SERVICE_WORKERS = {
 #: The module of each role that every serving engine under ``reef/inference/`` has.
 ENGINE_ROLES = {"backend", "chat", "config", "control", "engine", "launch", "process", "service", "worker"}
 
+#: The modules that every weight-training backend has, each with the same name (RFC #1867).
+WEIGHT_BACKEND_ROLES = {
+    "checkpoints",
+    "component",
+    "facts",
+    "launch",
+    "objectives",
+    "parameters",
+    "rollouts",
+    "schedule",
+    "signals",
+}
+
 
 def package_names(directory: Path) -> set[str]:
     return {path.name for path in directory.iterdir() if (path / "__init__.py").is_file()}
@@ -175,3 +189,11 @@ def test_the_sql_package_has_one_subpackage_for_each_store() -> None:
 def test_each_serving_engine_has_a_module_for_each_role(engine: str) -> None:
     modules = {path.stem for path in (REPO_ROOT / "reef/inference" / engine).glob("*.py")}
     assert ENGINE_ROLES - modules == set()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("backend", ["slime_backend", "tinker_backend"])
+def test_each_weight_backend_has_a_module_for_each_role(backend: str) -> None:
+    directory = REPO_ROOT / "reef/train" / backend
+    modules = {path.stem for path in directory.glob("*.py")} | package_names(directory)
+    assert WEIGHT_BACKEND_ROLES - modules == set()

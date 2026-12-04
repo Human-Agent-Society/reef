@@ -41,16 +41,16 @@ from reef.train.jobs import JobLoopState
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE, RESULT_FILE
 from reef.train.objectives import RecipeObjectives
-from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
+from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerClient
 from reef.train.tinker_backend.component import TinkerJobParameters, TinkerTrainingComponent
-from reef.train.tinker_backend.config import TinkerSettings
 from reef.train.tinker_backend.launch import TinkerDeployment, component_factory
 from reef.train.tinker_backend.objectives import resolve_objective
 from reef.train.tinker_backend.objectives.base import TokenRow
 from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, ImportanceSamplingLoss
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.schedule import StepScheduling
+from reef.train.tinker_backend.settings import TinkerSettings
 from reef.train.tinker_backend.signals import TrainingSignal
 
 MODEL = "Qwen/Qwen3-8B"

@@ -1,7 +1,7 @@
 """The manifest of a Tinker artifact, as the serving side reads it.
 
 A Tinker artifact holds only the manifest ``MANIFEST``. The training component
-writes the whole manifest (``reef.train.tinker_backend.checkpoint``), and the
+writes the whole manifest (``reef.train.tinker_backend.checkpoints``), and the
 serving side reads only the sampler that it names (``TinkerArtifact``).
 """
 

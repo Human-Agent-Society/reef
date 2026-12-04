@@ -10,8 +10,8 @@ from typing import Any, Self
 from reef.storage.data.job_data import JobDataKind
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
 from reef.train.task_rollouts import RolloutSettings
-from reef.train.tinker_backend.config import TinkerServiceSettings
 from reef.train.tinker_backend.schedule import StepScheduling
+from reef.train.tinker_backend.settings import TinkerServiceSettings
 
 
 def rollout_settings(parameters: Mapping[str, Any]) -> RolloutSettings:

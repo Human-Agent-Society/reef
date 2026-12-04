@@ -77,14 +77,6 @@ from reef.train.slime_backend.checkpoints import (
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings, save_root
 from reef.train.slime_backend.facts import SLIME_COMPONENT, SlimeFacts
-from reef.train.slime_backend.harbor_rollouts import (
-    TaskJobSource,
-    check_rollout_can_train,
-    check_task_job_options,
-    has_group_baseline,
-    read_task_rollout_results,
-    task_job_metrics,
-)
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.distill import DistillAlgorithm
@@ -124,6 +116,14 @@ from reef.train.slime_backend.rollout_group import (
     dispose_serving,
     serving_exists,
     serving_session,
+)
+from reef.train.slime_backend.rollouts import (
+    TaskJobSource,
+    check_rollout_can_train,
+    check_task_job_options,
+    has_group_baseline,
+    read_task_rollout_results,
+    task_job_metrics,
 )
 from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.task_rollouts import HarborSettings, task_name

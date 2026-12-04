@@ -119,7 +119,8 @@ subpackage, or change what a package does:
    of the same kind keep one layout:
    - the samples worker and the training and evaluation services define their queues in `<package>/service/worker.py`;
    - `storage/sql/` has one subpackage for each storage package;
-   - every serving engine under `inference/` has the same module for each role.
+   - every serving engine under `inference/` has the same module for each role;
+   - the Slime and Tinker training backends have the same module for each role.
 
 To move a package to another layer, move its line to that layer and fix the imports that the new layer does not allow.
 To add a recipe, a backend, a runtime or an adapter, see

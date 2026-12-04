@@ -29,9 +29,9 @@ from reef.storage.data.job_data import JobDataKind
 from reef.train.component import TrainingBackendFacts, TrainingComponent, TrainingComponentFactory
 from reef.train.deployment import EngineWeights, InProcessTrainingDeployment
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
-from reef.train.tinker_backend.config import SpindleFullSettings, TinkerServiceSettings, TinkerSettings
 from reef.train.tinker_backend.facts import SpindleFullFacts, TinkerFacts
 from reef.train.tinker_backend.objectives import OBJECTIVES_KEY
+from reef.train.tinker_backend.settings import SpindleFullSettings, TinkerServiceSettings, TinkerSettings
 
 #: The key of a Tinker component config that holds the recipe's Tinker objectives (``RecipeObjectives.to_json``).
 OBJECTIVES_CONFIG_KEY = "objectives"

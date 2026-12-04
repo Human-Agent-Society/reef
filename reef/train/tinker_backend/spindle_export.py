@@ -16,7 +16,7 @@ from collections.abc import Callable
 from typing import Any
 
 from reef.artifact.sources import HuggingFaceRevision
-from reef.train.tinker_backend.config import SpindleFullSettings
+from reef.train.tinker_backend.settings import SpindleFullSettings
 
 #: Where the export function mounts the checkpoint Volume; Spindle mounts it at the same path.
 CHECKPOINT_MOUNT = "/checkpoints"

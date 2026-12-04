@@ -1,6 +1,6 @@
 """Dataset jobs on Slime: a prompt dataset that Slime rolls out, rewards and trains on its own.
 
-A task job runs in the same way, and its prompts are Harbor tasks (``reef.train.slime_backend.harbor_rollouts``).
+A task job runs in the same way, and its prompts are Harbor tasks (``reef.train.slime_backend.rollouts``).
 
 A dataset job has no samples and the job parameter ``dataset``:
 ``{"path": <JSONL>, "epochs": <positive int, default 1>}``. The JSONL is in

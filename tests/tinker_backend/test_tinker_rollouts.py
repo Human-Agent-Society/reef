@@ -20,13 +20,13 @@ from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.train.component import TrainingJob
 from reef.train.task_rollouts import ChatEndpoint, RolloutTokens, TaskJobRollouts, run_train_tasks
 from reef.train.tinker_backend import component as component_module
-from reef.train.tinker_backend.checkpoint import TinkerCheckpoint
+from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerClient
 from reef.train.tinker_backend.component import ROLLOUTS_FILE, TinkerTrainingComponent
-from reef.train.tinker_backend.config import TinkerSettings
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 from reef.train.tinker_backend.parameters import rollout_settings
-from reef.train.tinker_backend.rollout import SamplerChat
+from reef.train.tinker_backend.rollouts import SamplerChat
+from reef.train.tinker_backend.settings import TinkerSettings
 from reef.train.tinker_backend.signals import TrainingSignal
 
 MODEL = "Qwen/Qwen3-8B"

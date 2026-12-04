@@ -44,14 +44,14 @@ from reef.train.learning_rate import learning_rate_metrics, resolve_learning_rat
 from reef.train.local_jobs import LocalJobComponent
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.task_rollouts import RolloutSettings, RolloutTokens, TaskJobRollouts, run_train_tasks, task_name
-from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
+from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerClient
-from reef.train.tinker_backend.config import ScoreCentering, TinkerServiceSettings, TinkerSettings
 from reef.train.tinker_backend.facts import SpindleFullFacts, TinkerFacts
 from reef.train.tinker_backend.objectives import resolve_objective
 from reef.train.tinker_backend.parameters import TinkerJobParameters, rollout_settings
 from reef.train.tinker_backend.preparation import prepare_tinker_job
-from reef.train.tinker_backend.rollout import SamplerChat
+from reef.train.tinker_backend.rollouts import SamplerChat
+from reef.train.tinker_backend.settings import ScoreCentering, TinkerServiceSettings, TinkerSettings
 
 #: Seconds that the start's sampler may take to answer its first sample before a task job's rollouts start.
 SAMPLER_WARM_TIMEOUT_S = 3600.0

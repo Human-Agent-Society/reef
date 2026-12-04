@@ -1,7 +1,7 @@
 """Sampling on Tinker: the SDK sampler and the text chat request and response that Tinker serves.
 
 The serving runtime ``reef.inference.tinker`` and the training component's rollouts
-(``reef.train.tinker_backend.rollout``) both sample through these. ``chat_request`` validates an
+(``reef.train.tinker_backend.rollouts``) both sample through these. ``chat_request`` validates an
 OpenAI text chat request into messages and sampling parameters, ``TinkerSampler`` renders and samples,
 and ``chat_completion`` shapes the answer with the training capture that Reef records: the token IDs,
 the loss mask, the sampled log probabilities and, when asked, the sampler's top-k at each sampled token.

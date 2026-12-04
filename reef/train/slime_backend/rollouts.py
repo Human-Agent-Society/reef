@@ -63,7 +63,7 @@ LOCK_POLL_SECONDS = 0.2
 #: How long the end of a rollout's own loop waits for the logging callbacks that the rollout's model calls queued.
 LOGGING_FLUSH_SECONDS = 10.0
 #: The Slime generate function of a task job's prompts.
-GENERATE_FUNCTION_PATH = "reef.train.slime_backend.harbor_rollouts.generate_task_rollout"
+GENERATE_FUNCTION_PATH = "reef.train.slime_backend.rollouts.generate_task_rollout"
 #: The only rollout function that runs a prompt's generate function with these failure and abort rules.
 SLIME_SYNC_ROLLOUT_PATH = "slime.rollout.sglang_rollout.generate_rollout"
 #: The estimators for which Slime subtracts each prompt group's mean reward (``BatchBuilder._post_process_rewards``).
