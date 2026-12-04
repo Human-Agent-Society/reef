@@ -361,9 +361,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
     lands, failed calls too (``CaptureObserver``).
 
     An unrecorded rollout (``is_unrecorded``) keeps the bodies of its answered calls as its ``turns`` while
-    ``keeps_turns``. Without ``keeps_turns``, its proxy keeps no request body and no answered response body, its
-    ``turns`` are empty, and a call counts as answered when it answered 200. ``keeps_turns`` changes nothing for a
-    recorded rollout.
+    ``keeps_turns``. Without ``keeps_turns``, its proxy keeps no request body and no answered response body, and its
+    ``turns`` are empty. ``keeps_turns`` changes nothing for a recorded rollout. In every mode, a call is answered
+    when ``call_answered`` is true for it: HTTP 200 and a reply that reached its terminal event.
 
     ``builds_templates`` false makes each trial and each environment build of an ``e2b`` runner start only from
     templates that exist (``environment_config``); a runner on another environment refuses it. ``task_images`` gives

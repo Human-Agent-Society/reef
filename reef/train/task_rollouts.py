@@ -301,8 +301,8 @@ def training_rollout(rollout: TaskRollout) -> TaskRollout:
     """``rollout`` as training reads it, with ``reward`` None when training must not use its score.
 
     The reward becomes None, and ``error`` keeps its reason or gets one, when a status of ``model_call_statuses`` is
-    401 or 402, when the last of them is 403, 429 or 5xx, when the last call answered 200 but is not answered
-    (``model_calls_answered``: its stream ended without a complete answer), or when a turn's response reports an
+    401 or 402, when the last of them is 403, 429 or 5xx, when the last of them is 200 and that call is not
+    answered (``model_calls_answered``: its stream ended without a complete answer), or when a turn's response reports an
     engine abort (``inference_aborted``). A rollout that has no reward and no error gets the error that the verifier
     gave no score. Every other rollout comes back unchanged; ``rewards`` never changes.
     """
