@@ -1,4 +1,4 @@
-"""The smallest Harbor agent that talks to a Reef service.
+"""The smallest Harbor agent that talks to a Reef server.
 
 One model call per trial: the task instruction goes to Reef's
 ``/v1/chat/completions`` (Reef records it and returns a receipt), the

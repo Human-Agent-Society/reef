@@ -9,6 +9,8 @@ The modules follow these responsibilities:
   archival coordination. It keeps each scenario's settings through the
   injected storage. It asks its ``admission.ScenarioAdmission`` before it
   creates or loads a scenario; the dispatcher unloads an idle scenario to free a load slot.
+  In a process that does not run control, its ``CommitFollower`` loads the
+  newer instance after control's commits, without the scenario's lock.
 - ``live_objects`` holds the runtime, the training components, the data store
   and the served endpoint that one process builds for the recipe
   (``LiveObjects``), and the functions that need both a recipe and one of

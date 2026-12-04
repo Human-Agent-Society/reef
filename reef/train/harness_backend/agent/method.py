@@ -29,7 +29,7 @@ from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.harness.tree import HarnessTree
 from reef.train.harness_backend.agent.run import fill
-from reef.train.harness_backend.contract import Method, MethodJob
+from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.workspace import NOTES_FILE, SUMMARY_FILE, json_object, output_text
 
 START_FILE = "START.md"
@@ -58,7 +58,7 @@ class AgentMethodSettings(PluginSettings):
             raise ValueError("model must name a model binding")
 
 
-class AgentMethod(Method):
+class AgentMethod(HarnessAlgorithm):
     """A method that is a folder of prompts, which the deployment's coding agent runs each job.
 
     Values: ``start`` is the prompt of a job and ``resume`` the prompt of a
@@ -92,7 +92,7 @@ class AgentMethod(Method):
         # The rest is the agent's own tree; rendering it for the agent's adapter refuses a file no part takes.
         return cls(start, resume, HarnessTree(files), settings.model)
 
-    def run(self, job: MethodJob) -> None:
+    def run(self, job: HarnessJob) -> None:
         workspace, services = job.workspace, job.services
         head = workspace.tree()
         prompt = self.start

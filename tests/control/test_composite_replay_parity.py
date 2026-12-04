@@ -37,25 +37,23 @@ from tests.support.component_trainers import (
     two_trainer_recipe,
 )
 from tests.support.records import report, token_inference
-from tests.support.samples_service import make_samples
+from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
-from tests.support.threshold_processor import ThresholdJobData, ThresholdSamples
+from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trajectories import policy_trajectory
 
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario import Scenario
 from reef.core import AgentRecord, RequestType
-from reef.core.reports import ReportBase
+from reef.core.reports import Report
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
-from reef.execution.workers import SERVICE_NAMES
+from reef.recipe.stages import PipelineSettings
 from reef.samples import GroupDecision, JudgedSamples, RecordJudging, ReportContext, ReportGrouping
-from reef.samples.assembly import SampleAssemblySettings
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts, lags_behind
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.pipeline import PipelineSettings
 from reef.train.types import JobData, Sample
 
 
@@ -141,9 +139,10 @@ class _StepGrouping(ReportGrouping):
 class _StepSamples(ThresholdSamples):
     """``ThresholdSamples`` in ``_StepGrouping``'s groups, with exclusive sources."""
 
-    def __init__(self, context: PipelineContext, settings: SampleAssemblySettings | None = None) -> None:
-        super().__init__(context, settings, grouping=_StepGrouping())
-        self.exclusive_sources = True
+    exclusive_sources = True
+
+    def make_grouping(self) -> _StepGrouping:
+        return _StepGrouping()
 
 
 def step_stages() -> PipelineSettings:
@@ -171,7 +170,7 @@ class _TTTDHarnessRecipe(TextHarnessRecipe):
     """The text harness recipe whose trainer parses each report as a TTTD rollout report."""
 
     @property
-    def report_type(self) -> type[ReportBase]:  # type: ignore[override]
+    def report_type(self) -> type[Report]:  # type: ignore[override]
         return TTTDGroupedRolloutReport
 
 
@@ -187,10 +186,9 @@ def composite_dispatcher(
         recipe=recipe,
         # Loading a scenario wakes its workers: held, they leave every step to the test.
         hold_local_cycles=True,
-        # No samples worker: only the test makes samples, in ``step``.
-        components=frozenset(SERVICE_NAMES) - {"samples"},
     )
-    return dispatcher
+    # No samples worker: only the test makes samples, in ``step``.
+    return without_samples_worker(dispatcher)
 
 
 def opened_scenario(dispatcher: Dispatcher) -> Scenario:
@@ -209,7 +207,7 @@ agent_report = partial(report, scenario="agent")
 
 
 def step(scenario, component: str) -> list[tuple[str, ...]] | None:
-    # The samples service makes the samples of the rows appended since the last step, as its worker would.
+    # The samples worker makes the samples of the rows appended since the last step, as its worker would.
     make_samples(scenario)
     result = checked_commit(scenario, component)
     if result is None:
@@ -328,7 +326,7 @@ def another_roles_report(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
         assert step(scenario, HARNESS) is None
         append_records(scenario, (turn("i3b", "s", 2),))
         trained = step(scenario, WEIGHTS)
-        released = scenario.trainer_for(HARNESS).pipeline.record2sample.releasable_record_ids()
+        released = scenario.trainer_for(HARNESS).pipeline.stage.releasable_record_ids()
         return trained, "i3" in released, stored_ids(scenario)
     finally:
         dispatcher.close()
@@ -422,7 +420,7 @@ def tttd_report(record_id: str, reference: str, rollout: int, score: float) -> A
 def tttd_failed_step(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
     harness = _TTTDHarnessRecipe(
         evolution=EvolutionSettings(),
-        evaluation=EvaluationSettings(policy="none"),
+        evaluation_settings=EvaluationSettings(policy="none"),
         pipeline_stages=tttd_stages(),
         start=seeded_start(HARNESS),
     )

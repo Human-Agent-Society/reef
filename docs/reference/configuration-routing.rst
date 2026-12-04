@@ -10,13 +10,13 @@ In the manifest:
 - Give each target a model name, immutable revision and HTTP URL. Use ``api_key_env`` for credentials.
 - List each scenario's allowed targets and default target. The first matching keyword or domain rule wins.
   Only enabled targets can serve as defaults or rule targets.
-- Set ``automatic_model`` to a name distinct from all targets. A client can request it or `pin a target <http-api-routing.rst>`__.
+- Set ``automatic_model`` to a name distinct from all targets. A client can request it or `pin a target <http-api-inference.rst#routed-deployments>`__.
 - Include ``deployment`` even if empty. For domain rules, follow the `classifier setup <../../tutorials/semantic-router/README.md#route-by-a-pretrained-domain-classifier>`__.
 
 Managed routing lifecycle
 -------------------------
 
-Use Linux, Docker Compose and the local ``uni`` service executor. Bind Reef to loopback.
+Use Linux, Docker Compose and the local ``uni`` executor for every process. Bind Reef to loopback.
 Give each deployment a unique ``reef.routing-deployment.deployment-id`` per user and host.
 
 .. code:: bash

@@ -28,14 +28,14 @@ from tests.support.serving import wait_for_serving
 
 from reef.api.app import create_app
 from reef.control.dispatcher import Dispatcher
+from reef.control.trainers.trainer import Trainer
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler
 from reef.observability import TrainFromExperimentEvent, TrainingExperimentContext, TrainingExperimentEvent
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SavedCheckpoint, SnapshotStart
 from reef.train.jobs import JobLoopState
-from reef.train.trainer import Trainer
 
 
 class BlockingBackend(InferenceHandler):
@@ -69,6 +69,27 @@ def restart(tmp_path: Path, backend_factory) -> tuple[Dispatcher, ImportingCompo
         coordination=memory_coordination(),
     )
     return value, component
+
+
+@pytest.mark.unit
+def test_the_settings_report_the_components_defaults_under_the_recipes_job_parameters(tmp_path) -> None:
+    value, _, _ = dispatcher(tmp_path, job_defaults={"batch_size": 4})
+    value.get_or_create_scenario("math")
+    # What a job of each kind trains with: the recipe names the objective, and the component the batch size.
+    assert value.scenario_settings("math")["job_parameters"] == {
+        kind: {"objective": "sft", "batch_size": 4} for kind in ("trajectory", "task")
+    }
+    value.close()
+
+
+@pytest.mark.unit
+def test_the_settings_report_the_recipes_job_parameters_of_a_component_without_defaults(tmp_path) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    value.get_or_create_scenario("math")
+    assert value.scenario_settings("math")["job_parameters"] == {
+        kind: {"objective": "sft"} for kind in ("trajectory", "task")
+    }
+    value.close()
 
 
 @pytest.mark.unit

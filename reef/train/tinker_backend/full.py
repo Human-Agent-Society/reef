@@ -15,13 +15,14 @@ from pathlib import Path
 
 from reef.artifact.sources import REFERENCE_FILE, HuggingFaceRevision, HuggingFaceRevisionFiles, read_reference
 from reef.core.values import JsonValue
-from reef.tinker.checkpoint import MANIFEST
-from reef.tinker.sampling import TinkerSampler
-from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
+from reef.integration.tinker.checkpoint import MANIFEST
+from reef.integration.tinker.sampling import TinkerSampler
+from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
+from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerClient
 from reef.train.tinker_backend.component import TinkerJobComponent
-from reef.train.tinker_backend.config import SpindleFullSettings
 from reef.train.tinker_backend.facts import SpindleFullFacts
+from reef.train.tinker_backend.settings import SpindleFullSettings
 from reef.train.tinker_backend.spindle_export import CheckpointExporter
 
 
@@ -59,6 +60,7 @@ class SpindleFullTrainingComponent(TinkerJobComponent):
         exporter: CheckpointExporter,
         *,
         sampler: TinkerSampler | None = None,
+        objectives: RecipeObjectives = NO_RECIPE_OBJECTIVES,
     ) -> None:
         # The facts refuse a base model that is not the repo of the base.
         facts = SpindleFullFacts.of(base_model, config)
@@ -73,6 +75,7 @@ class SpindleFullTrainingComponent(TinkerJobComponent):
             facts=facts,
             sampler=sampler,
             score_centering=config.score_centering_settings,
+            objectives=objectives,
         )
 
     def complete_artifact(self, checkpoint: TinkerCheckpoint, directory: Path) -> None:

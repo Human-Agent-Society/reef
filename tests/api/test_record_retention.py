@@ -9,22 +9,22 @@ import pytest
 from aiohttp import web
 from sqlalchemy.exc import OperationalError
 
-from reef.api import assembly
-from reef.api.settings import ServiceSettings
+from reef.api.assembly import server as assembly
 from reef.artifact import InMemoryRepositoryBackend
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.scenario_deletes import DELETES_QUEUE
 from reef.core import AgentRecord, RequestType
-from reef.deploy.service_config import service_config_from_mapping
 from reef.recipe import Recipe
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore
 from reef.storage.scenario.record_items import record_item
 from reef.storage.scenario.records import RecordRetention
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.data import SQLiteDataStore
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 def trace(record_id: str, scenario: str = "math") -> AgentRecord:

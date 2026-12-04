@@ -16,7 +16,7 @@ from reef.core.config import config_option
 from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginSettings
 from reef.core.records_types import AgentRecord
-from reef.core.trajectories import make_trajectory
+from reef.core.trajectory.atif import make_trajectory
 from reef.samples.reports import ReportContext
 from reef.samples.samples import make_multi_turn_policy_trajectory, make_policy_trajectory
 
@@ -42,7 +42,7 @@ def reported_task(metadata: object) -> dict[str, Any] | None:
 
 @dataclass(frozen=True)
 class SampleAssemblySettings(PluginSettings):
-    """The sample-assembly keys of a record-to-sample stage's config. A stage's settings extend this class.
+    """The sample-assembly keys of a samples class's config. A stage's settings extend this class.
 
     Values: ``realign_threshold`` and ``scaffold_tolerance`` are non-negative; the constructor refuses other values.
     Purpose: a stage that builds policy samples parses it and gives it to ``SampleAssembly``.
