@@ -635,7 +635,7 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         assert (artifact_directory(control, "agent", active["harness"], "harness") / "rules.md").is_file()
         checked("artifact files of the harness")
         # An evaluation's rollout reads its candidate: the harness component alone.
-        _, candidate = control.candidate("agent", active["harness"], "harness")
+        _, candidate = control.candidates.candidate("agent", active["harness"], "harness")
         assert candidate.local_path is not None and not list(candidate.local_path.rglob(MODEL))
         checked("an evaluation candidate")
 

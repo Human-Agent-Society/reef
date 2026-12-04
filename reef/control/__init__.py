@@ -8,6 +8,8 @@ hold the dispatcher, the process-wide owner of every scenario:
   background threads. It delegates scenario table management (creation, resolution,
   per-scenario locking) to :class:`reef.control.scenario.ScenarioRegistry`, then layers
   record acceptance and the training workers on top.
+- ``candidates`` answers the evaluation service's reads of a scenario: the candidate artifact and the tasks of a
+  rollout. It also keeps the model calls and verifier trajectories of the rollouts.
 - ``ingest`` validates records and appends them to one loaded scenario.
 - ``status`` builds the training status and runs its health checks.
 - ``training_errors`` keeps the training errors and failure counts that the status
