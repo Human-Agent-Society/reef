@@ -1765,3 +1765,28 @@ def test_a_runtime_without_an_owner_sequence_starts_no_engine(component):
     with pytest.raises(RuntimeError, match="serving-owner sequence"):
         runtime.open()
     assert component[1] == []
+
+
+def test_only_the_component_s_flag_gives_its_engines_an_nccl_weight_push(component, server):
+    url, events = component[:2]
+    control = RemoteControl(url, CONTROL_TOKEN)
+    payload = {"backend": "sglang", "config": {"model_path": "toy"}, "num_gpus": 1}
+    with pytest.raises(RuntimeError, match="400: weight_push is this component's own setting: --nccl-weight-push"):
+        control.call("PUT", "engines", payload={**payload, "config": {"model_path": "toy", "weight_push": True}})
+    assert events == []
+    server.nccl_weight_push = True
+    control.call("PUT", "engines", payload=payload)
+    assert events[0] == ("start", {"backend": "sglang", "model_path": "toy", "weight_push": True}, "placement-1")
+
+
+@pytest.mark.parametrize(("engine", "shared_filesystem"), [("sglang", False), ("vllm", True)])
+def test_an_nccl_weight_push_needs_sglang_engines_and_a_shared_filesystem(tmp_path, engine, shared_filesystem):
+    with pytest.raises(ValueError, match="needs SGLang engines and a shared filesystem"):
+        RemoteInferenceServer(
+            engine=engine,
+            control_token=CONTROL_TOKEN,
+            inference_token=INFERENCE_TOKEN,
+            work_dir=tmp_path,
+            shared_filesystem=shared_filesystem,
+            nccl_weight_push=True,
+        )

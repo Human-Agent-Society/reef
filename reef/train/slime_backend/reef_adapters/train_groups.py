@@ -184,6 +184,25 @@ class SlimeTrainGroup:
         """Load the actor's current weights into the rollout manager's engines, with Slime's own weight transfer."""
         self.executor.collective_rpc("update_weights", timeout=self.train_timeout_s)
 
+    def push_weights(self, engines: list[object], engine_gpu_counts: list[int], runtime_load_id: str) -> None:
+        """Send the actor's current weights to Reef's serving ``engines`` over NCCL (``reef.core.weight_push``).
+
+        Each engine has the GPUs that ``engine_gpu_counts`` gives, and reports ``runtime_load_id`` afterwards. The
+        pipeline stages share one Ray lock, which the call removes when it returns.
+        """
+        import ray
+        from slime.ray.utils import Lock
+
+        lock = Lock.options(num_cpus=0).remote()
+        try:
+            self.executor.collective_rpc(
+                "push_weights_to_engines",
+                args=(engines, engine_gpu_counts, lock, runtime_load_id),
+                timeout=self.train_timeout_s,
+            )
+        finally:
+            ray.kill(lock)
+
     def onload(self):
         return self.executor.collective_rpc("wake_up", timeout=self.train_timeout_s)
 

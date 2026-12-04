@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import fields, is_dataclass
 from typing import Any
@@ -217,6 +218,56 @@ class ReefSGLangEngine(InferenceEngine):
         if files is not None:
             payload["files"] = files
         return self._make_request("update_weights_from_disk", payload)
+
+    # A training job's NCCL weight push (``reef.core.weight_push``) calls the next three, with the arguments of
+    # Slime's weight sender. SGLang answers a failed call with HTTP 400, which ``_make_request`` raises.
+
+    def init_weights_update_group(
+        self, master_address: str, master_port: int, rank_offset: int, world_size: int, group_name: str, backend: str
+    ) -> object:
+        """Join the NCCL group ``group_name`` of the sender at ``master_address:master_port``."""
+        return self._make_request(
+            "init_weights_update_group",
+            {
+                "master_address": master_address,
+                "master_port": master_port,
+                "rank_offset": rank_offset,
+                "world_size": world_size,
+                "group_name": group_name,
+                "backend": backend,
+            },
+        )
+
+    def update_weights_from_distributed(
+        self,
+        names: list[str],
+        dtypes: list[object],
+        shapes: list[Sequence[int]],
+        group_name: str,
+        flush_cache: bool = False,
+        weight_version: str | None = None,
+        load_format: str | None = None,
+    ) -> object:
+        """Receive one bucket of weights that the sender broadcasts in ``group_name``, and serve ``weight_version``.
+
+        ``dtypes`` are torch dtypes, or their names; SGLang takes the names without the ``torch.`` prefix.
+        """
+        payload: dict[str, Any] = {
+            "names": names,
+            "dtypes": [str(dtype).removeprefix("torch.") for dtype in dtypes],
+            "shapes": [list(shape) for shape in shapes],
+            "group_name": group_name,
+            "flush_cache": flush_cache,
+        }
+        if weight_version is not None:
+            payload["weight_version"] = weight_version
+        if load_format is not None:
+            payload["load_format"] = load_format
+        return self._make_request("update_weights_from_distributed", payload)
+
+    def destroy_weights_update_group(self, group_name: str) -> object:
+        """Leave the NCCL group ``group_name``."""
+        return self._make_request("destroy_weights_update_group", {"group_name": group_name})
 
     def pause_generation(self, mode: str = "retract") -> object:
         return self._make_request("pause_generation", {"mode": mode})

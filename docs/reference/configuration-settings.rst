@@ -263,6 +263,9 @@ Request providers and engines that serve trained weights.
    ``inference.prefix-sharing`` : boolean : false
        Share the engines' prefix cache among requests on the same snapshot; false turns the prefix cache off. The engines finish their requests and clear the cache before each snapshot load.
 
+   ``inference.nccl-weight-push`` : boolean : false
+       Send a new version's full weights from the Slime training job to the SGLang engines over NCCL when it is activated, while the job still holds them; otherwise, and when the push fails, the engines read the files. Needs one Ray cluster and a shared filesystem; start a remote inference component with --nccl-weight-push.
+
    ``inference.upstream-url`` : string : unset
        Upstream provider base URL, without the /v1 suffix.
 

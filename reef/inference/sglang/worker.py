@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 import ray
+from ray.actor import ActorHandle
+from ray.exceptions import RayError
 
+from reef.core.weight_push import WEIGHT_OFFER_NAMESPACE
 from reef.execution.executor.placement import GpuBundles
 from reef.inference.process import retire_engines
 from reef.inference.recovery import InferenceControl, InferenceEngineGroup
 from reef.inference.sglang.config import SGLangSettings
 from reef.inference.sglang.launch import SGLangCluster
+
+logger = logging.getLogger(__name__)
+
+#: Seconds that a weight offer may take to name its export.
+OFFER_ANSWER_TIMEOUT_S = 10.0
 
 
 class SGLangWorker:
@@ -64,12 +74,19 @@ class SGLangWorker:
     def load_weights_from_disk(self, model_path: str, runtime_load_id: str | None = None) -> None:
         """Reload every engine's weights from a Hugging Face directory and serve them as ``runtime_load_id``.
 
-        The engines read the directory themselves. Generation is already
-        paused by the caller.
+        With ``weight_push`` and a ``runtime_load_id``, a training job that offers the same weight files sends
+        them over NCCL (``push_offered_weights``). Otherwise, and when that push fails, the engines read the
+        directory themselves. Generation is already paused by the caller.
         """
         engines = self.engines
         if not engines:
             raise RuntimeError("no SGLang engines can load weights")
+        if (
+            self.config.weight_push
+            and runtime_load_id is not None
+            and self.push_offered_weights(Path(model_path), runtime_load_id)
+        ):
+            return
         results = ray.get(
             [
                 engine.update_weights_from_disk.remote(model_path=model_path, runtime_load_id=runtime_load_id)
@@ -79,6 +96,27 @@ class SGLangWorker:
         for result in results:
             if isinstance(result, dict) and result.get("success") is False:
                 raise RuntimeError(f"SGLang refused weights from {model_path!r}: {result.get('message', result)}")
+
+    def push_offered_weights(self, directory: Path, runtime_load_id: str) -> bool:
+        """Let the training job that offers the weight files of ``directory`` push them to the engines.
+
+        The offer is a named Ray actor in ``WEIGHT_OFFER_NAMESPACE`` whose export holds the same files
+        (``same_weight_files``). Return whether one pushed the weights, so that every engine serves
+        ``runtime_load_id``. False when no offer matches, or when the push failed or took longer than
+        ``request_timeout``: the engines may then hold a part of the new weights, so the caller loads the directory.
+        """
+        offer = matching_weight_offer(directory)
+        if offer is None:
+            return False
+        engines = self.engines
+        counts = [self.config.gpus_per_engine] * len(engines)
+        try:
+            ray.get(offer.push.remote(engines, counts, runtime_load_id), timeout=self.config.request_timeout)
+        except RayError:
+            logger.warning("the training job's weight push failed; the engines read %s", directory, exc_info=True)
+            return False
+        logger.info("a training job pushed the weights of %s to %d engines", directory, len(engines))
+        return True
 
     def inference_url(self) -> str | None:
         return self.cluster.endpoint
@@ -126,6 +164,44 @@ class SGLangWorker:
                 router.kill()
                 router.join(timeout=5)
         self.cluster.routers.clear()
+
+
+def same_weight_files(directory: Path, export: Path) -> bool:
+    """Whether ``directory`` holds the weight files of ``export`` itself, and no other ones.
+
+    True when both hold the same non-empty set of ``*.safetensors`` names, and each name is one file in both: the
+    same device and inode. A store that links the export, and a directory that links the store, leave the files so.
+    A copy has its own inode, so it never matches, even with the same bytes. A missing file gives False.
+    """
+    names = sorted(path.name for path in directory.glob("*.safetensors"))
+    if not names or names != sorted(path.name for path in export.glob("*.safetensors")):
+        return False
+    try:
+        for name in names:
+            served, saved = (directory / name).stat(), (export / name).stat()
+            if (served.st_dev, served.st_ino) != (saved.st_dev, saved.st_ino):
+                return False
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def matching_weight_offer(directory: Path) -> ActorHandle | None:
+    """The Ray handle of a weight offer whose export holds the weight files of ``directory``, or None.
+
+    An offer that ends while it is asked is skipped.
+    """
+    for entry in ray.util.list_named_actors(all_namespaces=True):
+        if entry["namespace"] != WEIGHT_OFFER_NAMESPACE:
+            continue
+        try:
+            offer = ray.get_actor(entry["name"], namespace=WEIGHT_OFFER_NAMESPACE)
+            export = ray.get(offer.export_directory.remote(), timeout=OFFER_ANSWER_TIMEOUT_S)
+        except (ValueError, RayError):
+            continue
+        if export and same_weight_files(directory, Path(export)):
+            return offer
+    return None
 
 
 class _SGLangEngineGroup(InferenceEngineGroup):

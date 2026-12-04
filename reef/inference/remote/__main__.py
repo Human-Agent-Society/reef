@@ -42,6 +42,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--nccl-weight-push",
+        action="store_true",
+        help=(
+            "take a new version's full weights over NCCL from the training job that saved them, when that job still "
+            "holds them on this Ray cluster; needs --shared-filesystem and SGLang engines (inference.nccl-weight-push)"
+        ),
+    )
+    parser.add_argument(
         "--control-token-env",
         default=DEFAULT_CONTROL_TOKEN_ENV,
         help=f"environment variable with the control token (default: {DEFAULT_CONTROL_TOKEN_ENV})",
@@ -60,6 +68,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--ray-num-gpus", type=int, default=None, help="GPUs the started Ray session declares (default: detected)"
     )
     arguments = parser.parse_args(argv)
+    if arguments.nccl_weight_push and (not arguments.shared_filesystem or arguments.engine != "sglang"):
+        parser.error("--nccl-weight-push needs --shared-filesystem and --engine sglang")
     tokens = []
     for variable in (arguments.control_token_env, arguments.inference_token_env):
         token = os.environ.get(variable, "").strip()
@@ -88,6 +98,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             inference_token=tokens[1],
             work_dir=arguments.work_dir.resolve(),
             shared_filesystem=arguments.shared_filesystem,
+            nccl_weight_push=arguments.nccl_weight_push,
         )
         web.run_app(server.application(), host=arguments.host, port=arguments.port, print=None)
     finally:

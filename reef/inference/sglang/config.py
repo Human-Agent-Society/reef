@@ -20,9 +20,12 @@ class SGLangSettings(EngineSettings):
     construction sets ``incremental_streaming_output`` to true and gives
     ``disable_radix_cache`` a value. ``router_port`` is the port the router
     binds, or ``None`` for a probed one. ``pause_mode`` is ``in_place`` or
-    ``retract``. Both timeouts are positive seconds.
-    Purpose: the serving assembly writes the value (``serving_engine_config``);
-    the engine group, the engines and the worker read it.
+    ``retract``. Both timeouts are positive seconds. ``weight_push`` is True
+    when the worker takes full weights from a training job that offers them
+    over NCCL (``reef.core.weight_push``), before it reads them from disk.
+    Purpose: the serving assembly writes the value (``serving_engine_config``),
+    and an inference component sets ``weight_push`` from its own flag; the
+    engine group, the engines and the worker read it.
     """
 
     model_path: str
@@ -38,6 +41,7 @@ class SGLangSettings(EngineSettings):
     startup_timeout: float = 14400
     executor: str | type[Executor] = "reef.inference.sglang.executor:SGLangExecutor"
     executor_options: dict[str, Any] = field(default_factory=dict)
+    weight_push: bool = False
 
     def __post_init__(self) -> None:
         if self.pause_mode not in {"in_place", "retract"}:
@@ -58,6 +62,8 @@ class SGLangSettings(EngineSettings):
             raise ValueError("an SGLang engine must fit on one node")
         if self.request_timeout <= 0 or self.startup_timeout <= 0:
             raise ValueError("SGLang timeouts must be positive")
+        if not isinstance(self.weight_push, bool):
+            raise ValueError("SGLang weight_push must be a bool")
 
     def _prefix_sharing_is_safe(self, options: dict[str, Any]) -> bool:
         """Whether no radix-cache entry can outlive the weights that built it.

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ from slime.utils.reloadable_process_group import monkey_patch_torch_dist
 monkey_patch_torch_dist()
 
 # isort: split
+from ray.actor import ActorHandle
 from slime.backends.megatron_utils.actor import MegatronTrainRayActor
 from slime.observability.timer import Timer
 from torch_memory_saver import torch_memory_saver
@@ -207,6 +208,37 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         finally:
             if self.args.offload_train:
                 self.sleep()
+
+    def push_weights_to_engines(
+        self, engines: Sequence[ActorHandle], engine_gpu_counts: Sequence[int], lock: ActorHandle, runtime_load_id: str
+    ) -> None:
+        """Send the actor's weights to Reef's serving ``engines`` over NCCL, under ``runtime_load_id``.
+
+        Every rank takes part: the tensor-parallel ranks gather each parameter, and the first rank of each pipeline
+        stage broadcasts it in Hugging Face form (``EngineWeightPush``). ``lock`` is the Ray lock that the stages
+        share, so one stage sends at a time. The engines stay paused. Only full, unquantized weights that stay on
+        the GPU push; another actor raises ``RuntimeError``.
+        """
+        # Imported here: Slime's sender loads Megatron's parallel state, which the worker module does not need.
+        from reef.train.slime_backend.reef_adapters.megatron.engine_weight_push import EngineWeightPush
+
+        # Slime's own weight updater holds the model's name and its quantization, as Slime read them.
+        updater = self.weight_updater
+        if (
+            self.role != "actor"
+            or self.args.offload_train
+            or megatron_lora_enabled(self.args)
+            or updater.quantization_config is not None
+        ):
+            raise RuntimeError("only an actor with full, unquantized weights on its GPUs pushes them to engines")
+        sender = EngineWeightPush(
+            self.args,
+            self.model,
+            lambda: self.weights_backuper.get("actor"),
+            model_name=updater.model_name,
+            quantization_config=None,
+        )
+        sender.push(engines, engine_gpu_counts, lock, runtime_load_id)
 
     def load_other_checkpoint(self, model_tag: str, path: str) -> None:
         super().load_other_checkpoint(model_tag, path)

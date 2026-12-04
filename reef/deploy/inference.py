@@ -175,7 +175,9 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
     The component (``python -m reef.inference.remote``) listens on a free
     loopback port and may start only ``inference.backend`` engines. It shares
     this host's files, so it loads full weights in place
-    (``inference.remote.shared-filesystem``). Its two
+    (``inference.remote.shared-filesystem``), and with
+    ``inference.nccl-weight-push`` takes them from the training job over
+    NCCL when it can. Its two
     tokens are generated into this process's environment, unless set, so the
     component and the Reef server inherit them. It joins the Ray cluster of
     the deployment (``RAY_ADDRESS``, which ``reef serve`` sets when the
@@ -206,6 +208,8 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
     ]
     if settings.ray_address:
         command.extend(["--ray-address", settings.ray_address])
+    if settings.nccl_weight_push:
+        command.append("--nccl-weight-push")
     return {
         "name": INFERENCE_COMPONENT_PROCESS,
         "executor": "uni",
@@ -241,6 +245,7 @@ _CONFIGURED_FIELDS = {
     "inference_remote",
     "inference_handler_factory",
     "inference_handler_config",
+    "nccl_weight_push",
     "ray_address",
     "ray_namespace",
     "train_timeout_s",

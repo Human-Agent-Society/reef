@@ -435,6 +435,23 @@ A new version loads into the running engine. Poll ``GET /reef/scenarios/{scenari
 ``state`` is ``ready`` before you send traffic after a restart.
 `Inference settings <../reference/configuration-inference.rst>`__ has the keys of each row.
 
+**Send new weights over NCCL.** When Slime trains on your GPUs and SGLang serves on the same Ray cluster, set
+``inference.nccl-weight-push: true``. The training job that saved a version then sends its weights to the engines over
+NCCL when the version is activated, and the engines read no files:
+
+- After its last checkpoint, the job keeps its GPUs for up to 3 minutes. It releases them after the push, or when the
+  next job starts.
+- The engines read the files as before when no job holds the weights (after a restart, or for a LoRA adapter), when the
+  version is activated more than 3 minutes after its job ends, or when the push fails.
+- A remote inference component needs ``--shared-filesystem --nccl-weight-push``, the job's Ray cluster, and an NCCL
+  connection to the training GPUs.
+
+Each push first connects the job and the engines over NCCL, which takes a few seconds. Turn it on only where the
+engines take longer than that to read a version's files, as from a network filesystem.
+
+To check it, the inference component's log shows the engines' ``POST /update_weights_from_distributed`` requests for
+each new version.
+
 Run tasks in sandboxes
 ----------------------
 
