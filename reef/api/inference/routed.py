@@ -16,10 +16,10 @@ from dataclasses import replace
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
+from reef.api.inference.routed_chat import serve_routed_chat
 from reef.api.inference.service import ServedModelsCache
 from reef.api.lifecycle import PendingWrites
 from reef.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
-from reef.api.routes.routed_chat import serve_routed_chat
 from reef.config.settings import ServiceSettings
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.records_types import SCENARIO_HEADER, AgentRecord

@@ -591,7 +591,7 @@ def create_acceptance_middleware(acceptance: RequestAcceptance) -> Middleware:
             return await handler(request)
         # Admission and the routing policy are fixed together, before any body byte is awaited: the upload
         # counts toward the drain, and a policy published meanwhile cannot change what this request uses.
-        # The body itself is read once, with its deadline, by the route (routes/payload.py).
+        # The body itself is read once, with its deadline, by the route (``reef/api/payload.py``).
         routing = None if acceptance.publisher is None else acceptance.publisher.current()
         task = acceptance.register(
             selects_route=routing is not None and resource is not None and resource.canonical == "/v1/chat/completions"

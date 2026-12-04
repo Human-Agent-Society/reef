@@ -53,8 +53,8 @@ from reef.api.lifecycle import (
     register_admission,
     serve_managed,
 )
+from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
-from reef.api.routes.payload import read_object
 from reef.config.settings import ServiceSettings
 from reef.core import AgentRecord
 from reef.routing.managed.deployment_controller import RoutingDeploymentController
