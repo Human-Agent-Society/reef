@@ -49,11 +49,11 @@ from reef.core import AgentRecord, RequestType
 from reef.core.reports import Report
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
+from reef.recipe.stages import PipelineSettings
 from reef.samples import GroupDecision, JudgedSamples, RecordJudging, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts, lags_behind
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.pipeline import PipelineSettings
 from reef.train.types import JobData, Sample
 
 

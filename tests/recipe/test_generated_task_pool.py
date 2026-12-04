@@ -18,6 +18,7 @@ from tests.recipe.support import (
     train_job,
 )
 
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
 from reef.samples.generated_tasks.generator import RolledOutTask
@@ -27,7 +28,6 @@ from reef.samples.generated_tasks.samples import GeneratedTaskSamples, Generated
 from reef.samples.generated_tasks.training import TaskUse, task_items
 from reef.storage.data.tasks import TaskStore
 from reef.storage.scenario.samples import TrainerSamples, stage_item_id
-from reef.train.pipeline import TrainingPipeline
 
 TASK_A, TASK_B, TASK_C = "harbor-00000-000", "harbor-00000-001", "harbor-00000-002"
 #: The review keys of a band and a spread, AutoEnvScaling's: a review retires a task whose pass rate is outside 0.25 to

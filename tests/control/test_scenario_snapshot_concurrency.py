@@ -22,12 +22,12 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario import Scenario
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import CommitPendingError
+from reef.recipe.stages import PipelineSpec
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import TrainingCommit
 from reef.train.component import SavedCheckpoint, TrainingJob
-from reef.train.pipeline import PipelineSpec
 from reef.train.service.worker import CHECKS_QUEUE, JobQueueComponent
 from reef.train.types import JobData
 

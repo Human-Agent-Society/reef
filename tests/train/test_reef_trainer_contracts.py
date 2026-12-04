@@ -6,9 +6,11 @@ from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent
 from tests.support.samples_service import make_samples
 from tests.support.threshold_pipeline import ThresholdJobData
 
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.evaluation import UpdateCandidate
-from reef.train import JobData, PipelineContext, PreparedHarnessJob, Trainer, TrainingCommit, TrainingPipeline
+from reef.train import JobData, PipelineContext, PreparedHarnessJob, TrainingCommit
 from reef.train.component import SavedCheckpoint, TrainingComponent, TrainingJob
 from reef.train.jobs import JobLoop, JobLoopState
 

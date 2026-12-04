@@ -38,6 +38,8 @@ from reef.artifact.artifact import SnapshotRef
 from reef.config.loading import interpolate_config_values
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ReportValidationError
@@ -47,13 +49,13 @@ from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
+from reef.recipe.stages import PipelineSettings
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import PipelineContext, Trainer
+from reef.train import PipelineContext
 from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.jobs import JobLoop, JobLoopState
-from reef.train.pipeline import PipelineSettings, TrainingPipeline
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.schedule import StepScheduling
@@ -136,7 +138,7 @@ def test_sao_recipe_defaults_are_reef_side_only() -> None:
     assert (stages.samples.plugin_class, stages.sample2job.plugin_class) == (SAOSamples, SAOJobData)
     # Without a configured buffer_size the buffer holds the data of one job.
     sized = SAORecipe(pipeline_stages=job_sized_stages(SAORecipe.pipeline_spec(), job_samples=128))
-    assert sized.stages().build(PipelineContext("math")).buffer_size == 128
+    assert TrainingPipeline.of(sized.stages(), PipelineContext("math")).buffer_size == 128
 
 
 @pytest.mark.unit
@@ -149,7 +151,7 @@ def test_sao_recipe_reads_reef_side_config() -> None:
         {},
     )
 
-    sample2job = recipe.stages().build(PipelineContext("math")).sample2job
+    sample2job = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).sample2job
     assert (sample2job.job_samples, sample2job.buffer_size) == (2, 16)
 
 
@@ -164,7 +166,7 @@ def test_example_pipeline_section_builds_the_sao_stages(example: str) -> None:
     assert deployment["training"]["options"]["global-batch-size"] == "${training.config.global_batch_size}"
     assert deployment["recipe"]["jobs"]["job-samples"] == "${training.config.global_batch_size}"
 
-    pipeline = recipe.stages().build(PipelineContext("math"))
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
     assert pipeline.sample2job.job_samples == global_batch_size
 
     assert isinstance(pipeline.samples, SAOSamples)
@@ -196,7 +198,7 @@ def test_sao_recipe_refuses_a_bad_stage_config_when_the_pipeline_builds(
 ) -> None:
     recipe = load_recipe(SAORecipe, {"pipeline": pipeline}, {})
     with pytest.raises(PluginConfigError, match=message):
-        recipe.stages().build(PipelineContext("math"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
 
 
 @pytest.mark.unit

@@ -32,12 +32,12 @@ from reef.harness.sync import HARNESS_COMPONENT, HarnessFiles
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceStream, RuntimeLoadMismatchError
 from reef.recipe import Recipe
+from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.samples import NoSamples
 from reef.samples.service import SAMPLES_QUEUE
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import TrainingCommit
-from reef.train.pipeline import PipelineSettings, PipelineSpec
 
 
 class ContractInferenceHandler(InferenceHandler):

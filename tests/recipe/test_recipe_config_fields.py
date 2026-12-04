@@ -18,6 +18,7 @@ from tests.support.trainers import recipe_trainer
 
 from reef.config.layout import translate_override_key
 from reef.config.training import training_recipe_config
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.config import config_arguments
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import AlwaysActivate
@@ -26,9 +27,9 @@ from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.config_fields import resolve_config_field_values
 from reef.recipe.loading import load_recipe
+from reef.recipe.stages import PipelineSettings, PipelineSpec, pipeline_section
 from reef.samples import NoSamples
 from reef.samples.context import PipelineContext
-from reef.train.pipeline import PipelineSettings, PipelineSpec, pipeline_section
 from reef.train.sample2job import NoJobData
 from reef.train.sample2job.traces import TraceJobData, TraceJobDataSettings
 
@@ -224,7 +225,7 @@ def test_a_stage_setting_in_the_recipe_config_is_refused_with_its_pipeline_key()
     # The stage's own range check fails when the pipeline builds.
     recipe = load_recipe(SAORecipe, {"pipeline": {"sample2job": {"config": {"buffer_size": -1}}}}, {})
     with pytest.raises(PluginConfigError, match="buffer_size must be None or a positive int"):
-        recipe.stages().build(PipelineContext("math"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
 
 
 @pytest.mark.unit

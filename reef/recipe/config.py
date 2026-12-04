@@ -10,7 +10,7 @@ import yaml
 
 from reef.core.plugins import PluginConfigError
 from reef.recipe.errors import RecipeConfigError
-from reef.train.pipeline import pipeline_section
+from reef.recipe.stages import pipeline_section
 
 
 def load_recipe_config(path: str | Path) -> dict[str, Any]:

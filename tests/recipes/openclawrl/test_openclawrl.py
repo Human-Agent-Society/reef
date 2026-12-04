@@ -20,6 +20,7 @@ from recipes.openclawrl.sessions import SessionIndex
 from recipes.openclawrl.turns import TurnJudgment
 from reef.config.training import training_recipe_config
 from reef.control.scenario.live_objects import scenario_components
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
@@ -29,7 +30,6 @@ from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import load_recipe
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
-from reef.train.pipeline import TrainingPipeline
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.types import JobData
@@ -371,7 +371,7 @@ def test_the_pipeline_section_configures_the_stages() -> None:
             },
         }
     )
-    built = recipe.stages().build(PipelineContext("s"))
+    built = TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
     try:
         assert isinstance(built.samples, OpenClawRLSamples)
         assert isinstance(built.sample2job, OpenClawRLJobData)
@@ -391,7 +391,9 @@ def test_the_pipeline_section_configures_the_stages() -> None:
 
 @pytest.mark.unit
 def test_the_default_stages_are_correlate_only_and_buffer_one_job() -> None:
-    built = openclawrl_recipe({"sample2job": {"config": {"job_samples": 16}}}).stages().build(PipelineContext("s"))
+    built = TrainingPipeline.of(
+        openclawrl_recipe({"sample2job": {"config": {"job_samples": 16}}}).stages(), PipelineContext("s")
+    )
     assert isinstance(built.samples, OpenClawRLSamples)
     assert built.samples.openclawrl_judging.prm is None and built.stage.worker is None
     assert built.buffer_size == 16
@@ -430,14 +432,14 @@ def test_the_retired_teacher_settings_are_refused() -> None:
 def test_the_recipe_refuses_a_bad_stage_config_when_the_pipeline_builds(pipeline: dict, match: str) -> None:
     recipe = openclawrl_recipe(pipeline)
     with pytest.raises(PluginConfigError, match=match):
-        recipe.stages().build(PipelineContext("s"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
 
 
 @pytest.mark.unit
 def test_the_batches_need_the_openclawrl_sample_stage() -> None:
     recipe = openclawrl_recipe({"record2sample": {"module": "reef.samples:NoSamples"}})
     with pytest.raises(PluginConfigError, match="OpenClawRLJobData needs OpenClawRLSamples"):
-        recipe.stages().build(PipelineContext("s"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
 
 
 @pytest.mark.unit

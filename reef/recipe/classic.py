@@ -3,7 +3,7 @@ interface.
 
 ``ClassicRecipe`` runs a recipe written before the interface (RFC #1861) as a ``RecipeAlgorithm``: it feeds the
 records to the samples class's stage and turns what the stage makes into decisions, chooses the samples of each
-automatic job as the training pipeline does (``reef.train.pipeline.TrainingPipeline.auto_entries``), shapes them with
+automatic job as the training pipeline does (``reef.control.trainers.pipeline.TrainingPipeline.auto_entries``), shapes them with
 the jobs class, and asks the activation rule about each artifact. It reads the scenario only through
 ``ControlQueries`` and acts only through decisions.
 """

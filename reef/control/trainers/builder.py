@@ -9,13 +9,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from reef.artifact.components import ScenarioComponents
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.core.components import RECORDS_COMPONENT
 from reef.core.job_data import SampleKind
 from reef.core.reports import Report
 from reef.observability import ExperimentLogger
+from reef.recipe.stages import PipelineSettings
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskStorage, TaskStore
 from reef.storage.scenario.records import RecordStore
@@ -23,8 +27,6 @@ from reef.storage.scenario.samples import SampleStore, TrainerSamples
 from reef.train.backend import CommittedArtifacts, ComponentArtifacts
 from reef.train.component import ScenarioRoot, TrainingComponent, component_root
 from reef.train.jobs import JobLoop
-from reef.train.pipeline import PipelineSettings
-from reef.train.trainer import ComponentTrainer, Trainer
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -122,7 +124,7 @@ def build_trainer(
     return Trainer.build(
         scenario,
         records,
-        pipeline_factory=spec.stages.build,
+        pipeline_factory=partial(TrainingPipeline.of, spec.stages),
         job_loop=job_loop,
         root=root,
         job_parameters=spec.job_parameters,

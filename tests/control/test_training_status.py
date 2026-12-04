@@ -31,13 +31,13 @@ from reef.control.training_errors import TrainingErrors, local_error_source
 from reef.control.workers.training import POLL_SECONDS, LocalBackendWorker, LocalTrainingWorkers
 from reef.core.job_data import JobOutcome
 from reef.recipe import CompositeRecipe, Recipe
+from reef.recipe.stages import PipelineSpec
 from reef.samples import NoSamples, NoStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import stage_item_id
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.jobs import JobLoop, JobLoopState, RunningJob
-from reef.train.pipeline import PipelineSpec
 from reef.train.types import Sample
 
 pytestmark = pytest.mark.unit

@@ -5,7 +5,7 @@ pipeline saves the samples of each ready unit as data items that the scenario us
 In ``auto``, the next job takes the untrained samples: the first
 ``buffer_size`` of them in store order, and the rest of each group that those
 touch. When at least ``job_samples`` samples wait, the trainer asks the
-training pipeline (:class:`~reef.train.pipeline.TrainingPipeline`) for the
+training pipeline (:class:`~reef.control.trainers.pipeline.TrainingPipeline`) for the
 next job's data. In ``manual``, a training request names the samples of
 its job. The pipeline gives the job's samples to a recipe's ``Jobs``. A
 sample is a ``Sample``.

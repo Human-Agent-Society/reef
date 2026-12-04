@@ -31,6 +31,8 @@ from tests.support.task_service_stubs import StandInGenerator, task_for
 
 from reef.artifact import SnapshotRef
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import JobOutcome, TaskSample
 from reef.core.plugins import PluginConfigError
@@ -66,10 +68,8 @@ from reef.storage.scenario.record_items import ItemRecordStore, used_records_nam
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.scenario.store import ScenarioStore
-from reef.train import Trainer
 from reef.train.component import TrainingComponent
 from reef.train.jobs import JobLoop
-from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job.generated_tasks import GeneratedTaskJobData
 
 MODULE = "tests.recipe.test_generated_tasks"
@@ -1094,7 +1094,7 @@ def test_the_recipe_binds_the_objective_and_its_stages() -> None:
     assert recipe.report_type is ScoredRolloutReport
     check_recipe_objects(recipe, training_live())
     assert recipe.parameters_by_kind()["task"]["rollout"] == ROLLOUT, "every job is a task job"
-    built = recipe.stages().build(PipelineContext("one"))
+    built = TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
     assert isinstance(built.samples, GeneratedTaskSamples) and built.stage.worker is None, "no round runs"
     assert isinstance(built.sample2job, GeneratedTaskJobData)
     assert (built.sample2job.job_samples, built.buffer_size) == (1, 4), "a job takes one to four tasks"
@@ -1152,7 +1152,9 @@ def test_the_pipeline_section_configures_the_stages_and_builds_the_generator_onc
     )
     ScriptedGenerator.built.clear()
     session, samples = scenario_session(tmp_path, "one")
-    built = recipe.stages().build(PipelineContext("one", task_storage=session.tasks, samples=samples.for_trainer("")))
+    built = TrainingPipeline.of(
+        recipe.stages(), PipelineContext("one", task_storage=session.tasks, samples=samples.for_trainer(""))
+    )
     assert isinstance(built.samples, GeneratedTaskSamples)
     assert isinstance(built.samples.task_generator, ScriptedGenerator)
     [generator_arguments] = ScriptedGenerator.built
@@ -1186,7 +1188,7 @@ def test_a_generator_without_the_task_storage_of_a_scenario_session_is_refused()
     recipe = generated_pipeline_recipe({}, {"record2sample": record2sample})
     ScriptedGenerator.built.clear()
     with pytest.raises(PluginConfigError, match="generator needs the task storage of a scenario session"):
-        recipe.stages().build(PipelineContext("one"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
     assert ScriptedGenerator.built == []
 
 
@@ -1225,7 +1227,7 @@ def test_a_generator_setting_that_names_no_usable_generator_is_refused(generator
         },
     )
     with pytest.raises(PluginConfigError, match=message):
-        recipe.stages().build(PipelineContext("one"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
 
 
 def test_the_rollout_settings_of_a_task_job_are_no_sample2job_config() -> None:
@@ -1235,7 +1237,7 @@ def test_the_rollout_settings_of_a_task_job_are_no_sample2job_config() -> None:
     }
     recipe = generated_pipeline_recipe({}, {"sample2job": sample2job})
     with pytest.raises(PluginConfigError, match="unknown config fields: rollouts_per_task"):
-        recipe.stages().build(PipelineContext("one"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
 
 
 class ConfiglessSamples(Samples):
@@ -1251,7 +1253,7 @@ class ConfiglessSamples(Samples):
 def test_a_stage_without_from_config_cannot_be_named_in_the_pipeline_section() -> None:
     recipe = generated_pipeline_recipe({}, {"record2sample": {"module": f"{MODULE}:ConfiglessSamples"}})
     with pytest.raises(PluginConfigError, match="ConfiglessSamples cannot be built from a deployment file"):
-        recipe.stages().build(PipelineContext("one"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
 
 
 def fail_first_result_saves(

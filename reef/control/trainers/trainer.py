@@ -19,6 +19,7 @@ from threading import Lock
 from typing import Any
 
 from reef.artifact.artifact import Artifact
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError
@@ -38,7 +39,6 @@ from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleStore, TrainerSamples, memory_samples
 from reef.train.component import JobCheckPendingError, ScenarioRoot
 from reef.train.jobs import JobLoop, JobLoopState
-from reef.train.pipeline import TrainingPipeline
 from reef.train.types import JobData, PreparedCommit, TrainingCommit
 
 

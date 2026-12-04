@@ -6,7 +6,7 @@ Reef reuses records in a pipeline of two steps::
 
 This package reads records and makes samples. A sample is a ``Sample``: a ``TrajectorySample`` that trains
 directly, or a ``TaskSample`` that the algorithm rolls out. A recipe's ``Jobs`` (``reef.train.sample2job``) shapes
-the samples into job data, and ``reef.train.pipeline.TrainingPipeline`` drives both stages.
+the samples into job data, and ``reef.control.trainers.pipeline.TrainingPipeline`` drives both stages.
 
 Entry point: ``Samples`` in ``base.py``.
 

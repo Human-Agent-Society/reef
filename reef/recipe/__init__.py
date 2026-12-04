@@ -6,6 +6,8 @@ weights or the harness*. This package holds everything a method binds to:
 - ``base`` — ``Recipe`` (the default record-only recipe and base contract:
   its stages, its report type and ``build_components``) and
   ``WeightTrainingRecipe``, with its default job parameters.
+- ``stages`` — ``PipelineSettings``, the samples class and the jobs class of a
+  recipe with their configs, read from the deployment's ``pipeline`` section.
 - ``harness`` — ``HarnessEvolutionRecipe``, the configuration of every harness
   evolution method; ``reef.train.harness_backend`` builds itself from it.
 - ``composite`` — ``CompositeRecipe`` maps each snapshot component's name to
@@ -25,7 +27,7 @@ weights or the harness*. This package holds everything a method binds to:
   ``reader_field`` for a field that a ``ConfigReader`` reads from the config.
 - ``config`` — recipe-config YAML loading; ``errors`` — the error family.
 - ``classic`` — ``ClassicRecipe``: a recipe of the classes ``Samples``, ``Jobs`` and ``ActivationRule`` through the
-  decision interface, with the samples and jobs that the training pipeline makes of the same records.
+  decision interface, with the samples and jobs that control's training pipeline makes of the same records.
 - ``interface`` — the decision interface of RFC #1861: the events that control gives a recipe, the decisions
   that a recipe gives control, and the job plan. A recipe that implements ``RecipeAlgorithm`` acts only through it.
 

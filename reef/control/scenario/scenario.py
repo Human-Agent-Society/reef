@@ -13,6 +13,7 @@ from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotResto
 from reef.artifact.sources import SourceFiles
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.committer import ComponentArtifact, ScenarioCommitter
+from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.core.activation import ActivationRule
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import RECORDS_COMPONENT
@@ -32,7 +33,6 @@ from reef.storage.scenario.commits import SCENARIO_METADATA_KEY, CommitRecord
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.store import ScenarioStore
 from reef.train.component import TrainingComponent
-from reef.train.trainer import ComponentTrainer, Trainer
 from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import TrainingCommit
 
@@ -440,9 +440,21 @@ class Scenario:
         return len(set(ids) - consumed)
 
     def refresh_requests(self) -> None:
-        """Give every trainer the queued requests that no commit consumed (``ScenarioTrainingRequests.give``)."""
-        if self.training_requests is not None:
-            self.training_requests.give(component_trainer.trainer for component_trainer in self.trainers)
+        """Give every trainer the queued requests that none of the trainers consumed, and finish the items of those
+        that one consumed (``ScenarioTrainingRequests.settle``). A trainer's commit, or its recovery, consumes a
+        request."""
+        if self.training_requests is None:
+            return
+        queued = self.training_requests.queued()
+        ids = [request.id for request in queued]
+        consumed: set[str] = set()
+        for component_trainer in self.trainers:
+            consumed |= component_trainer.trainer.consumed_among(ids)
+        self.training_requests.settle(consumed)
+        pending = tuple(request for request in queued if request.id not in consumed)
+        failures = self.training_requests.failures()
+        for component_trainer in self.trainers:
+            component_trainer.trainer.queue_requests(pending, failures)
 
     def served_component(self) -> str | None:
         """The loaded component, the pulled file component, or the sole component; None when several could serve."""

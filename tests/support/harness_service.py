@@ -28,6 +28,7 @@ from reef.artifact import Artifact, CachedRepositoryBackendFactory, InMemoryRepo
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import SNAPSHOT_ROW_KEYS, Scenario
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.evaluation import CandidateEvaluationPlugin
 from reef.core.snapshot import RootSource
@@ -40,7 +41,6 @@ from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.manager import TrainingManager
-from reef.train.trainer import Trainer
 from reef.train.types import JobData, TrainingCommit
 
 #: The repository of each test directory, so that a dispatcher that a test opens again finds its snapshots, as a

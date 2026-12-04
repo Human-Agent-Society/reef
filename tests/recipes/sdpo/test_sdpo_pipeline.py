@@ -22,13 +22,14 @@ from recipes.sdpo.jobs import SDPODemonstrationSettings
 from recipes.sdpo.samples import SDPOGrouping, SDPOSettings
 from recipes.sdpo.slime.algorithm import SdpoAlgorithm, SdpoSettings
 from reef.config.training import training_recipe_config
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import load_recipe
-from reef.train import PipelineContext, Trainer
-from reef.train.pipeline import TrainingPipeline
+from reef.train import PipelineContext
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
@@ -271,7 +272,7 @@ def test_sdpo_recipe_trains_samples_from_the_paper_grid() -> None:
     recipe = recipe_from({})
     assert recipe.report_type is SDPOReport
     assert resolve_objective(recipe.default_parameters()["trajectory"]["objective"], SDPO).rollout_unit == "sample"
-    pipeline = recipe.stages().build(PipelineContext("science", SDPOReport))
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", SDPOReport))
     record2sample, sample2job = pipeline.samples, pipeline.sample2job
     assert isinstance(record2sample, SDPOSamples)
     assert isinstance(sample2job, SDPOJobData)
@@ -324,7 +325,7 @@ def test_the_pipeline_section_configures_each_stage_and_the_job_stage_reads_the_
             }
         }
     )
-    pipeline = recipe.stages().build(PipelineContext("science", SDPOReport))
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", SDPOReport))
     record2sample, sample2job = pipeline.samples, pipeline.sample2job
     assert isinstance(record2sample, SDPOSamples) and isinstance(sample2job, SDPOJobData)
     # The job stage reads the grid and the teacher's windows from the sample stage.
@@ -348,7 +349,7 @@ def test_the_sample_stage_refuses_rendering_settings(key: str, value: Any) -> No
     # The training component renders with its own chat template and template arguments.
     recipe = recipe_from({"pipeline": {"record2sample": {"config": {key: value}}}})
     with pytest.raises(PluginConfigError, match=f"unknown config fields: {key}"):
-        recipe.stages().build(PipelineContext("science", SDPOReport))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("science", SDPOReport))
 
 
 @pytest.mark.unit
@@ -361,11 +362,13 @@ def test_the_recipe_refuses_stage_settings_in_the_wrong_place() -> None:
     # A key in the wrong stage, and an invalid teacher window, fail when the pipeline builds.
     context = PipelineContext("science", SDPOReport)
     with pytest.raises(PluginConfigError, match="success_reward_threshold"):
-        recipe_from({"pipeline": {"record2sample": {"config": {"success_reward_threshold": 1}}}}).stages().build(
-            context
+        TrainingPipeline.of(
+            recipe_from({"pipeline": {"record2sample": {"config": {"success_reward_threshold": 1}}}}).stages(), context
         )
     with pytest.raises(PluginConfigError, match="max_teacher_prompt_tokens"):
-        recipe_from({"pipeline": {"record2sample": {"config": {"max_teacher_tokens": 0}}}}).stages().build(context)
+        TrainingPipeline.of(
+            recipe_from({"pipeline": {"record2sample": {"config": {"max_teacher_tokens": 0}}}}).stages(), context
+        )
 
 
 def wire(weights: list[float]) -> dict[str, Any]:

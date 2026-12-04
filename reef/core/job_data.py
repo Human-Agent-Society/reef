@@ -188,7 +188,7 @@ class WrittenSamples:
     number, a non-negative int, and it is 0 exactly when ``kind`` is None.
 
     Purpose: the training pipeline sets ``JobData.written_samples`` when it writes a job's samples in batches, so
-    that it holds one batch and not the job (``reef.train.pipeline``). ``Jobs.job_parameters`` reads the kind
+    that it holds one batch and not the job (``reef.control.trainers.pipeline``). ``Jobs.job_parameters`` reads the kind
     from it, since it cannot read the samples.
     """
 

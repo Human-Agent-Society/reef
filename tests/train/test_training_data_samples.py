@@ -246,9 +246,9 @@ def test_request_only_batch_preserves_manual_training_contract():
 
 
 def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job():
+    from reef.control.trainers.pipeline import TrainingPipeline
     from reef.samples import ReportSamples
     from reef.samples.context import PipelineContext
-    from reef.train.pipeline import TrainingPipeline
     from reef.train.sample2job import Jobs
 
     class MixedTasks(ReportSamples):

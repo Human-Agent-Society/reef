@@ -17,18 +17,19 @@ from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import task_for
 
 from reef.artifact import SnapshotRef
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import TaskSample
 from reef.core.reports import ReportValidationError
 from reef.core.tasks import write_harbor_task
 from reef.core.trajectory.atif import recorded_payload, recorded_payloads, source_record_id
 from reef.recipe.harness import HarnessEvolutionRecipe
+from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
 from reef.samples.traces import InferenceSamples, TraceSamples
 from reef.storage.data.store import NewItem
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id
-from reef.train.pipeline import PipelineSettings, TrainingPipeline
 from reef.train.sample2job.traces import TraceJobData, TrainTaskJobData
 from reef.train.types import JobData
 
@@ -95,14 +96,14 @@ def records_pipeline(
 
 
 def _processor() -> TrainingPipeline:
-    return harness_stages().build(PipelineContext("s"))
+    return TrainingPipeline.of(harness_stages(), PipelineContext("s"))
 
 
 def test_the_default_stages_train_reports_and_the_inference_stages_train_records() -> None:
-    reported = harness_stages(buffer_size=6, job_samples=2).build(PipelineContext("s"))
+    reported = TrainingPipeline.of(harness_stages(buffer_size=6, job_samples=2), PipelineContext("s"))
     assert (type(reported.samples), type(reported.sample2job)) == (TraceSamples, TraceJobData)
     assert reported.buffer_size == 6
-    recorded = harness_stages(inference=True, job_samples=2).build(PipelineContext("s"))
+    recorded = TrainingPipeline.of(harness_stages(inference=True, job_samples=2), PipelineContext("s"))
     assert (type(recorded.samples), type(recorded.sample2job)) == (InferenceSamples, TraceJobData)
     assert recorded.buffer_size == 2, "the buffer takes one job's data"
 
@@ -218,13 +219,13 @@ def test_trace_processor_refuses_a_non_finite_score() -> None:
 
 
 def _record_processor() -> TrainingPipeline:
-    return harness_stages(inference=True).build(PipelineContext("s"))
+    return TrainingPipeline.of(harness_stages(inference=True), PipelineContext("s"))
 
 
 def test_record_driven_processor_batches_every_n_inferences_unscored() -> None:
     """The report-free policy: recorded traffic alone forms the batch, in
     arrival order, with score None on every sample."""
-    processor = harness_stages(inference=True, job_samples=2).build(PipelineContext("s"))
+    processor = TrainingPipeline.of(harness_stages(inference=True, job_samples=2), PipelineContext("s"))
     first = {"messages": [{"role": "user", "content": "first"}]}
     second = {"messages": [{"role": "user", "content": "second"}]}
     processor.push(_inference("inf-1", first))
@@ -262,7 +263,7 @@ def test_record_driven_processor_releases_reports_untouched() -> None:
 
 
 def test_record_driven_processor_overflow_stays_pending_for_the_next_batch() -> None:
-    processor = harness_stages(inference=True, job_samples=2).build(PipelineContext("s"))
+    processor = TrainingPipeline.of(harness_stages(inference=True, job_samples=2), PipelineContext("s"))
     for index in range(3):
         processor.push(_inference(f"inf-{index}", {"messages": []}))
     batch = processor.build_job_data(2)

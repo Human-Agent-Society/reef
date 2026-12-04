@@ -23,9 +23,9 @@ from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.harness import HarnessEvolutionRecipe
+from reef.recipe.stages import PipelineSettings
 from reef.samples.traces import TraceSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm
-from reef.train.pipeline import PipelineSettings
 from reef.train.sample2job.traces import TraceJobData, TraceJobDataSettings
 
 

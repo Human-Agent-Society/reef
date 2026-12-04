@@ -26,6 +26,7 @@ from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.sources import DirectorySource
 from reef.control.dispatcher import Dispatcher
+from reef.control.trainers.trainer import Trainer
 from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ReefError
 from reef.core.served_models import ScheduledStop, ServedArtifact
@@ -33,7 +34,6 @@ from reef.inference.interfaces import FixedEngineClients
 from reef.storage.coordination.served_models import WITHDRAWAL
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.trainer import Trainer
 
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hi"}]}
 

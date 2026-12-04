@@ -33,6 +33,7 @@ from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotResto
 from reef.artifact.sources import SourceFiles
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.snapshots import ScenarioSnapshots
+from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.core.activation import MadeArtifact
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents, validate_component_name
@@ -52,7 +53,6 @@ from reef.storage.scenario.commits import (
     to_json_value,
 )
 from reef.storage.scenario.store import ScenarioStore, ScenarioStoreConflictError
-from reef.train.trainer import ComponentTrainer, Trainer
 from reef.train.types import NoArtifactPublication, PreparedCommit, SavedArtifactPublication, TrainingCommit
 
 logger = logging.getLogger(__name__)

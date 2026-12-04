@@ -59,6 +59,7 @@ from reef.api.assembly.server import with_harness_components
 from reef.artifact import Artifact
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, harness_models, harness_served_model
+from reef.control.trainers.trainer import Trainer
 from reef.core.activation import MadeArtifact
 from reef.core.errors import ConfigError
 from reef.core.evaluation import RolloutScore
@@ -102,7 +103,6 @@ from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.sample2job.traces import TraceJobData, TrainTaskJobData
-from reef.train.trainer import Trainer
 from reef.train.types import JobData, TrainingCommit
 
 MARKER = TreePatch(changed_rules("marker rules\n"))

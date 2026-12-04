@@ -6,12 +6,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Self
 
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.config import config_option
 from reef.samples import ReportContext, ReportGrouping, ReportSamples, Samples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts, lags_behind
-from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import Jobs, JobsSettings
 from reef.train.types import JobData, Sample, TrajectorySample
 

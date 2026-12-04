@@ -18,8 +18,8 @@ from recipes.openclawrl.examples.openclawrl.user_sim.personas import (
 )
 from recipes.openclawrl.jobs import OpenClawRLJobSettings
 from recipes.openclawrl.samples import OpenClawRLJudgingSettings, OpenClawRLSamples
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.samples.staleness import ServedArtifacts
-from reef.train.pipeline import TrainingPipeline
 
 CLEAN_REPLY = """Sure, here is the working.
 

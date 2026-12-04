@@ -31,8 +31,8 @@ from reef.evaluation.activation import (
     build_activation_rule,
 )
 from reef.recipe.base import Recipe, WeightTrainingRecipe
+from reef.recipe.stages import PipelineSettings
 from reef.train.objectives import RecipeObjectives
-from reef.train.pipeline import PipelineSettings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 from reef.execution.executor.arguments import native_arguments

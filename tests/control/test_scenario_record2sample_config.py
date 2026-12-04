@@ -16,10 +16,10 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.recipe import Recipe
+from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.samples import NoStage, SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet
-from reef.train.pipeline import PipelineSettings, PipelineSpec
 
 STAGE = f"{__name__}:WindowSamples"
 

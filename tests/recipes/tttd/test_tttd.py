@@ -13,16 +13,18 @@ from tests.support.trajectories import policy_trajectory
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe, TTTDSamples, TTTDSettings
 from recipes.tttd.advantages import adaptive_entropic_advantages
 from recipes.tttd.samples import TTTDGrouping
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ReportValidationError
 from reef.core.trajectory.atif import trajectory_reward
 from reef.recipe.config import RecipeConfigError
 from reef.recipe.loading import load_recipe
+from reef.recipe.stages import PipelineSpec
 from reef.samples import NoSamples
-from reef.train import PipelineContext, Trainer
+from reef.train import PipelineContext
 from reef.train.objectives import RecipeObjectives
-from reef.train.pipeline import PipelineSpec, TrainingPipeline
 from reef.train.sample2job import JobsSettings
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
@@ -144,7 +146,7 @@ def test_tttd_pipeline_section_sets_the_grid_once_for_every_stage() -> None:
         }
     )
 
-    pipeline = recipe.stages().build(PipelineContext("discovery", report_type=recipe.report_type))
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("discovery", report_type=recipe.report_type))
 
     assert isinstance(pipeline.samples, TTTDSamples)
     assert isinstance(pipeline.sample2job, TTTDJobData)
@@ -164,7 +166,7 @@ def test_tttd_pipeline_section_sets_the_grid_once_for_every_stage() -> None:
 
 @pytest.mark.unit
 def test_tttd_default_grid_is_the_paper_grid() -> None:
-    pipeline = _recipe({"data": {}}).stages().build(PipelineContext("discovery"))
+    pipeline = TrainingPipeline.of(_recipe({"data": {}}).stages(), PipelineContext("discovery"))
 
     assert isinstance(pipeline.sample2job, TTTDJobData)
     assert (pipeline.sample2job.groups_per_step, pipeline.sample2job.rollouts_per_group) == (8, 64)
@@ -190,7 +192,7 @@ def test_tttd_refuses_the_grid_in_the_recipe_config(key: str) -> None:
 def test_tttd_refuses_a_bad_stage_config_when_the_pipeline_builds(pipeline: dict, message: str) -> None:
     recipe = _recipe({"data": {}, "pipeline": pipeline})
     with pytest.raises(PluginConfigError, match=message):
-        recipe.stages().build(PipelineContext("discovery", report_type=recipe.report_type))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("discovery", report_type=recipe.report_type))
 
 
 @pytest.mark.unit

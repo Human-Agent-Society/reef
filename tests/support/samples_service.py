@@ -9,9 +9,9 @@ from __future__ import annotations
 
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.scenario import Scenario
+from reef.control.trainers.trainer import Trainer
 from reef.samples.service import SamplesWorker
 from reef.samples.staleness import ServedArtifacts
-from reef.train.trainer import Trainer
 
 
 def make_samples(owner: Scenario | Trainer, served: ServedArtifacts | None = None) -> bool:

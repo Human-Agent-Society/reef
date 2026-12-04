@@ -39,6 +39,7 @@ from reef.control.scenario.live_objects import (
     default_start,
     harness_served_model,
 )
+from reef.control.trainers import builder as trainer_builder
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginReference
 from reef.core.reports import ReportValidationError, ScoredRolloutReport, TeacherContextReport
@@ -55,14 +56,14 @@ from reef.recipe import CompositeRecipe, Recipe, RecipeConfigError, build_recipe
 from reef.recipe.config import recipe_config_from_file_layout
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.loading import weight_training_selection
+from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import TrainingCommit, trainer_builder
+from reef.train import TrainingCommit
 from reef.train.component import SavedCheckpoint, ScenarioRoot, TrainingJob
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.pipeline import PipelineSettings, PipelineSpec
 
 
 class _FileJobs(StubTrainingComponent):

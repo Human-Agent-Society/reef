@@ -13,6 +13,7 @@ import yaml
 
 reef_recipe = pytest.importorskip("reef.recipe.base", reason="requires a reef checkout")
 
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
 from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
@@ -66,7 +67,7 @@ def test_example_pipeline_section_builds_the_coral_stages():
 
     deployment = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
     stages = stage_config_in_pipeline(deployment)["pipeline"]
-    pipeline = coral_recipe({"pipeline": stages}).stages().build(PipelineContext("coral-demo"))
+    pipeline = TrainingPipeline.of(coral_recipe({"pipeline": stages}).stages(), PipelineContext("coral-demo"))
 
     assert isinstance(pipeline.samples, CoralSamples)
     assert isinstance(pipeline.samples.grouping, CoralGrouping)
@@ -80,7 +81,7 @@ def test_example_pipeline_section_builds_the_coral_stages():
 
 
 def test_default_group_size_is_four():
-    pipeline = coral_recipe({}).stages().build(PipelineContext("coral-demo"))
+    pipeline = TrainingPipeline.of(coral_recipe({}).stages(), PipelineContext("coral-demo"))
 
     assert pipeline.samples.grouping.group_size == 4
 
@@ -101,4 +102,4 @@ def test_group_size_in_the_recipe_config_is_refused(key):
 def test_bad_stage_config_is_refused_when_the_pipeline_builds(pipeline, message):
     recipe = coral_recipe({"pipeline": pipeline})
     with pytest.raises(PluginConfigError, match=message):
-        recipe.stages().build(PipelineContext("coral-demo"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("coral-demo"))
