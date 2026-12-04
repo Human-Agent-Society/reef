@@ -6,12 +6,12 @@ import argparse
 import copy
 from collections.abc import Sequence
 
-from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.loss_families import resolve_args_loss_family
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
+from reef.train.slime_backend.objectives.loss_families import resolve_args_loss_family
+from reef.train.slime_backend.objectives.score_centering import ScoreCenteringSettings, configure_score_centering
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.megatron.lora import validate_megatron_lora_args
 from reef.train.slime_backend.reef_adapters.preflight import validate_advantage_computation
-from reef.train.slime_backend.score_centering import ScoreCenteringSettings, configure_score_centering
 
 REEF_MEGATRON_INIT_PATH = "reef.train.slime_backend.reef_adapters.worker_hooks.initialize_megatron_objective"
 REEF_MODEL_PROVIDER_PATH = "reef.train.slime_backend.reef_adapters.megatron.model_provider.provide_actor_model"

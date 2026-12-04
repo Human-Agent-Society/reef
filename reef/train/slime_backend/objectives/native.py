@@ -8,7 +8,7 @@ customize the rest, for example ``--rollout-data-postprocess-path``, which sees
 the rollout data after the advantages and before the loss. A task job
 (``reef.train.slime_backend.harbor_rollouts``) differs only in its prompts and its
 generate step: a Harbor rollout gives each sample and the verifier its reward.
-``reef.train.slime_backend.loss_families`` knows this family by reference, so
+``reef.train.slime_backend.objectives.loss_families`` knows this family by reference, so
 only the training driver and the workers import the Slime code.
 """
 
@@ -20,7 +20,7 @@ from typing import Any
 
 from reef.core.job_data import JobData
 from reef.train.objectives import TrainingSignal
-from reef.train.slime_backend.algorithm import SlimeAlgorithm
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 
 #: The data source that serves a dataset job's or a task job's prompts to Slime's rollout manager.
 DATASET_SOURCE_PATH = "reef.train.slime_backend.dataset_source.ReefDatasetSource"

@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.loss_families import BUILTIN_LOSS_FAMILIES, resolve_loss_family
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
+from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_loss_family
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings
 

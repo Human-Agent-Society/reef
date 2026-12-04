@@ -22,7 +22,7 @@ from __future__ import annotations
 import math
 from argparse import Namespace
 
-from reef.train.slime_backend.algorithm import PolicyGradientWeight, SlimeAlgorithm, is_finite_number
+from reef.train.slime_backend.objectives.base import PolicyGradientWeight, SlimeAlgorithm, is_finite_number
 
 
 class ImportanceSamplingAlgorithm(SlimeAlgorithm):
@@ -31,7 +31,7 @@ class ImportanceSamplingAlgorithm(SlimeAlgorithm):
     name = "importance_sampling"
     loss_type = "custom_loss"
     advantages = "required"
-    loss = "reef.train.slime_backend.importance_sampling.objective:importance_sampling_loss"
+    loss = "reef.train.slime_backend.objectives.importance_sampling.objective:importance_sampling_loss"
 
     def validate_specific_args(self, args: Namespace, source: str) -> None:
         cap = args.tis_clip

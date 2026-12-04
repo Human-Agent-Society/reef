@@ -18,8 +18,8 @@ from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import load_recipe
 from reef.samples.context import PipelineContext
-from reef.train.slime_backend import loss_families as slime_loss_families
 from reef.train.slime_backend import objectives as slime_objectives
+from reef.train.slime_backend.objectives import loss_families as slime_loss_families
 from reef.train.tinker_backend import objectives as tinker_objectives
 
 

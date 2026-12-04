@@ -10,9 +10,9 @@ from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE, PgAlgorithm
 from tests.support.objectives import SLIME_OBJECTIVES
 from tests.support.trajectories import policy_trajectory
 
+from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.schedule import StepScheduling
-from reef.train.slime_backend.sft import SftAlgorithm
 from reef.train.slime_backend.signals import TrainingSignal
 from reef.train.types import JobData, TaskSample, trajectories
 

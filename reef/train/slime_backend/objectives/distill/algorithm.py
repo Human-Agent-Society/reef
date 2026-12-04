@@ -31,8 +31,8 @@ from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
 from reef.core.trajectories import source_record_id, trajectory_reward
-from reef.train.slime_backend.algorithm import PolicyGradientWeight, SlimeAlgorithm
-from reef.train.slime_backend.distill.teacher_engine import (
+from reef.train.slime_backend.objectives.base import PolicyGradientWeight, SlimeAlgorithm
+from reef.train.slime_backend.objectives.distill.teacher_engine import (
     ENGINE_TEACHER_BATCH_KEYS,
     TeacherEngine,
     validate_teacher_tokenizer,

@@ -16,7 +16,7 @@ from reef.core.chat_rendering import ChatTemplate, TokenizerChatTemplate
 from reef.integration.tinker.service import close_service, served_context_windows, tinker_sdk
 from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.config import TinkerServiceSettings
-from reef.train.tinker_backend.losses import MatrixInput, TinkerAlgorithm, TinkerCustomLoss, TokenRow
+from reef.train.tinker_backend.objectives.base import MatrixInput, TinkerAlgorithm, TinkerCustomLoss, TokenRow
 
 logger = logging.getLogger(__name__)
 

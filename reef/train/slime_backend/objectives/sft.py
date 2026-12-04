@@ -1,6 +1,6 @@
 """The ``sft`` loss family: Slime's ``sft_loss`` on the default policy row.
 
-``reef.train.slime_backend.loss_families`` knows this family by reference, and
+``reef.train.slime_backend.objectives.loss_families`` knows this family by reference, and
 a job names it ``sft``. The module imports no torch, so the training service
 imports it too.
 """
@@ -12,7 +12,7 @@ from typing import Any
 
 from reef.core.job_data import TrajectorySample
 from reef.core.trajectories import source_record_id, trajectory_reward
-from reef.train.slime_backend.algorithm import SlimeAlgorithm
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 
 
 class SftAlgorithm(SlimeAlgorithm):

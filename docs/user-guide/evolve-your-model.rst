@@ -222,7 +222,7 @@ each token of the reply:
    return loss, metrics
 
 Each numbered step is a function of the distillation library that SDFT shares with the other distillation recipes
-(`reef/train/slime_backend/distill/ <../../reef/train/slime_backend/distill/objective.py>`__).
+(`reef/train/slime_backend/objectives/distill/ <../../reef/train/slime_backend/objectives/distill/objective.py>`__).
 
 4. The evaluation (evaluation): every version serves
 ----------------------------------------------------

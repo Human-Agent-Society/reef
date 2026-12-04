@@ -21,11 +21,11 @@ from reef.core.training_request import TrainingRequest
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import TrainingJob
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings
-from reef.train.slime_backend.native import DATASET_SOURCE_PATH, SlimeNativeAlgorithm
+from reef.train.slime_backend.objectives.native import DATASET_SOURCE_PATH, SlimeNativeAlgorithm
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
 
 OBJECTIVE = "slime_dataset"
-FAMILY = "reef.train.slime_backend.native:SlimeNativeAlgorithm"
+FAMILY = "reef.train.slime_backend.objectives.native:SlimeNativeAlgorithm"
 
 
 class DatasetRolloutGroup(SlimeRolloutGroup):

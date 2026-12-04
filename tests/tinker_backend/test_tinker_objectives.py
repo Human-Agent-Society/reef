@@ -15,8 +15,9 @@ from recipes.tttd.recipe import TTTDRecipe
 from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.core.plugins import PluginConfigError
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
-from reef.train.tinker_backend.losses import CrossEntropyLoss, ImportanceSamplingLoss, TinkerAlgorithm
 from reef.train.tinker_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
+from reef.train.tinker_backend.objectives.base import TinkerAlgorithm
+from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, ImportanceSamplingLoss
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.schedule import StepScheduling
 from reef.train.tinker_backend.signals import TrainingSignal

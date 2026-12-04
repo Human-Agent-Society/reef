@@ -43,7 +43,7 @@ from reef.observability.wandb import release_console_writes
 from reef.storage.durable_files import read_json
 from reef.train.slime_backend.dataset import DATASET_FILE, save_root
 from reef.train.slime_backend.engine_chat import EngineChat
-from reef.train.slime_backend.native import DATASET_SOURCE_PATH, SLIME_DEFAULT_SOURCE_PATH
+from reef.train.slime_backend.objectives.native import DATASET_SOURCE_PATH, SLIME_DEFAULT_SOURCE_PATH
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.task_rollouts import (
     ROLLOUT_SCENARIO,

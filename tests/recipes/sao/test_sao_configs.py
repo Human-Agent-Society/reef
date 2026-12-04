@@ -336,7 +336,7 @@ def _parse_config(config_path: Path):
     Returns ``(args, spec, options, recipe)`` with ``args`` parsed by the real
     Slime parser and Megatron-only leftovers verified against the allowlist.
     """
-    from reef.train.slime_backend.loss_families import resolve_loss_family
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
     from reef.train.slime_backend.reef_adapters.training_job.storage import retention_options
 
     with patch.dict(os.environ, _CONFIG_ENV, clear=False):
@@ -544,7 +544,7 @@ def test_tttd_deployment_anchors_git_and_checkpoint_state_to_absolute_root() -> 
 @pytest.mark.unit
 @pytest.mark.parametrize("config_path", TRAINING_CONFIGS, ids=_config_id)
 def test_cookbook_training_config_parses_and_validates(config_path: Path) -> None:
-    from reef.train.slime_backend.loss_families import loss_family_reference
+    from reef.train.slime_backend.objectives.loss_families import loss_family_reference
     from reef.train.slime_backend.reef_adapters.preflight import (
         validate_slime_args,
         validate_training_worker_environment,
@@ -562,7 +562,9 @@ def test_cookbook_training_config_parses_and_validates(config_path: Path) -> Non
 
     # Paths are representative placeholders; tokenizer compatibility has its
     # own contract tests and is checked against real models during GPU startup.
-    with patch("reef.train.slime_backend.distill.algorithm.validate_teacher_tokenizer") as validate_tokenizers:
+    with patch(
+        "reef.train.slime_backend.objectives.distill.algorithm.validate_teacher_tokenizer"
+    ) as validate_tokenizers:
         spec.validate_backend_args(args, recipe=recipe)
     if getattr(args, "distill_teacher_url", ""):
         validate_tokenizers.assert_called_once_with(args.hf_checkpoint, args.distill_teacher_model_path)
@@ -647,7 +649,7 @@ def test_critic_steps_per_actor_defaults_to_the_paper_k() -> None:
     # The flag has no default of its own: unset means "the family's default",
     # and for SAO that is the paper's K=2 (SaoSchedule), so an unset flag
     # never silently halves the critic cadence.
-    from reef.train.slime_backend.loss_families import resolve_loss_family
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     parser = _build_slime_parser()
     args, _ = parser.parse_known_args(_REQUIRED_BASELINE)

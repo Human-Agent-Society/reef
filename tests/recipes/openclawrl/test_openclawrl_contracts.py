@@ -190,7 +190,7 @@ def test_actor_init_on_resume_needs_the_base_checkpoint(tmp_path, topk_objective
 
 
 def test_topk_preserves_external_advantages_through_slime_hook(topk_objective) -> None:
-    from reef.train.slime_backend.loss_families import resolve_objective_paths
+    from reef.train.slime_backend.objectives.loss_families import resolve_objective_paths
 
     # The driver stamps the family's reference, which a worker imports.
     args = SimpleNamespace(loss_family="openclawrl", loss_family_ref=OPENCLAWRL.loss_families["openclawrl"])
@@ -278,7 +278,7 @@ class TestOpenclawrlWireRow:
         assert rows[1][5] == [{"hint": "", "teacher_tokens": [10, 11, 12, 13, 14]}]
 
     def test_a_row_of_another_shape_is_refused(self):
-        from reef.train.slime_backend.loss_families import resolve_loss_family
+        from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
         spec = resolve_loss_family("openclawrl", OPENCLAWRL)
         # The retired 8-column row that carried the sampler's top-K: the builder refuses it at the wire boundary.
@@ -293,7 +293,7 @@ class TestOpenclawrlWireRow:
             spec.build_rollout_data(payload, payload["samples"])
 
     def test_the_payload_builder_ships_candidate_sequences(self):
-        from reef.train.slime_backend.loss_families import resolve_loss_family
+        from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
         spec = resolve_loss_family("openclawrl", OPENCLAWRL)
 

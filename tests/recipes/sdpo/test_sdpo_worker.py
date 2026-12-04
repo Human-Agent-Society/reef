@@ -27,8 +27,8 @@ from tests.support.distill_worker_cpu import (
 
 from recipes.sdpo.slime import worker
 from recipes.sdpo.slime.algorithm import SdpoAlgorithm, SdpoSettings
-from reef.train.slime_backend.distill import TEACHER_BATCH_KEYS, objective
-from reef.train.slime_backend.loss_families import resolve_objective_paths
+from reef.train.slime_backend.objectives.distill import TEACHER_BATCH_KEYS, objective
+from reef.train.slime_backend.objectives.loss_families import resolve_objective_paths
 
 TOP_K_KEYS = TEACHER_BATCH_KEYS[1:]
 

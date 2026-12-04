@@ -8,7 +8,7 @@ own options in ``training.options``.
 
 The ``slime_dataset`` algorithm belongs to Slime
 (``reef.train.slime_backend.objectives``): ``SlimeNativeAlgorithm`` of
-``reef.train.slime_backend.native``, whose loss family is ``slime``. It leaves the training signal to Slime.
+``reef.train.slime_backend.objectives.native``, whose loss family is ``slime``. It leaves the training signal to Slime.
 """
 
 from __future__ import annotations

@@ -20,8 +20,8 @@ from tests.support.trajectories import policy_trajectory
 from reef.core.trajectories import source_record_id
 from reef.train.objectives import RecipeObjectives
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
-from reef.train.slime_backend.distill import DistillAlgorithm, DistillAlgorithmSettings, settings_from_args
-from reef.train.slime_backend.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings, settings_from_args
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.types import TrajectorySample
 
 STUDENT_TOKENS = [5, 6, 7, 1, 2, 3]  # three prompt ids, three response ids
@@ -284,7 +284,7 @@ def test_the_base_registers_no_family_and_imports_no_adapters() -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module:
                 assert "reef_adapters" not in node.module, path
-                assert node.module != "reef.train.slime_backend.loss_families", path
+                assert node.module != "reef.train.slime_backend.objectives.loss_families", path
             if isinstance(node, ast.Import):
                 assert all("reef_adapters" not in alias.name for alias in node.names), path
     with pytest.raises(Exception, match="unsupported Slime loss family 'distill'"):

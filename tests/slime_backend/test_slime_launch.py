@@ -185,7 +185,7 @@ def test_the_factory_hands_the_drivers_the_reference_of_a_built_in_family(tmp_pa
         objectives={},
     )
     component_factory(runtime, MODEL, {})
-    assert created_components["settings"][0].loss_family == "reef.train.slime_backend.sft:SftAlgorithm"
+    assert created_components["settings"][0].loss_family == "reef.train.slime_backend.objectives.sft:SftAlgorithm"
 
 
 @pytest.mark.parametrize("value", [0, -1])

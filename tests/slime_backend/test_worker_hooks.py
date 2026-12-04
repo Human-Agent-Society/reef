@@ -78,7 +78,7 @@ def test_external_batch_and_step_size_hooks_are_idempotent(monkeypatch: pytest.M
         loss_function=lambda _args, batch, _count, step_size, _logits: (batch, step_size),
     )
 
-    from reef.train.slime_backend.loss_families import resolve_loss_family
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     # The forwarded keys come from the family's declaration alone: the spec
     # resolved from the stamped reference unioned with the driver-stamped
@@ -146,7 +146,7 @@ def test_metric_and_rollout_logging_hooks_keep_reef_fields_local(monkeypatch: py
         "topk_log_probs": [torch.tensor([[-0.2]])],
         "producing_artifact_ids": ["artifact-4"],
     }
-    from reef.train.slime_backend.loss_families import resolve_loss_family
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     log_args = family_args(
         "openclawrl",
@@ -344,7 +344,7 @@ def test_policy_gradient_hook_replaces_only_worker_globals(monkeypatch: pytest.M
 
 @pytest.mark.unit
 def test_score_centering_adds_to_the_family_loss_and_skips_the_critic(monkeypatch: pytest.MonkeyPatch) -> None:
-    from reef.train.slime_backend.score_centering import term
+    from reef.train.slime_backend.objectives.score_centering import term
 
     monkeypatch.setattr(
         term,

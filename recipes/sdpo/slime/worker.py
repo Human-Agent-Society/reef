@@ -17,7 +17,7 @@ the demonstration and the student did not. The loss moves the student's distribu
 compares the two distributions on the K ids that the student ranks highest, plus one bucket for the rest of the
 vocabulary. A sample whose teacher read nothing more than the student has the weight 0.
 
-Each step below is a function of ``reef.train.slime_backend.distill``, which holds the tensor-parallel details.
+Each step below is a function of ``reef.train.slime_backend.objectives.distill``, which holds the tensor-parallel details.
 The hooks write out SDPO's method: the model as its own teacher, the student's top-K ids, and the bucket for the
 rest. For a deployment that sets an option outside the method, they call the library's hooks, which train every
 setting of a distillation algorithm.
@@ -31,8 +31,8 @@ from typing import Any
 
 import torch
 
-from reef.train.slime_backend.distill import DistillAlgorithmSettings, settings_from_args
-from reef.train.slime_backend.distill.objective import (
+from reef.train.slime_backend.objectives.distill import DistillAlgorithmSettings, settings_from_args
+from reef.train.slime_backend.objectives.distill.objective import (
     batch_sample_weights,
     distill_actor_pre_train,
     distill_loss,
@@ -43,7 +43,7 @@ from reef.train.slime_backend.distill.objective import (
     top_k_divergences,
     truncated_importance_weights,
 )
-from reef.train.slime_backend.distill.teacher import compute_teacher_rows, process_teacher_weights
+from reef.train.slime_backend.objectives.distill.teacher import compute_teacher_rows, process_teacher_weights
 
 
 def outside_sdpo_method(args: Namespace, settings: DistillAlgorithmSettings) -> bool:

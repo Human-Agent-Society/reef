@@ -24,7 +24,7 @@ from reef.train import PipelineContext, Trainer
 from reef.train.objectives import RecipeObjectives
 from reef.train.pipeline import PipelineSpec, TrainingPipeline
 from reef.train.sample2job import JobsSettings
-from reef.train.slime_backend.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.types import TrajectorySample, trajectory_groups
@@ -219,7 +219,7 @@ def test_tttd_job_data_needs_the_tttd_sample_stage() -> None:
 @pytest.mark.unit
 def test_tttd_backend_contract_owns_its_dynamic_function_paths() -> None:
     pytest.importorskip("torch")
-    from reef.train.slime_backend.loss_families import resolve_objective_paths
+    from reef.train.slime_backend.objectives.loss_families import resolve_objective_paths
 
     args = SimpleNamespace(
         loss_family="tttd",

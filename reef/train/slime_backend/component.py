@@ -66,7 +66,6 @@ from reef.train.learning_rate import (
 )
 from reef.train.local_jobs import LocalJobComponent, saved_checkpoints
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
-from reef.train.slime_backend.algorithm import SlimeAlgorithm
 from reef.train.slime_backend.checkpoints import (
     START_STATE,
     SlimeRound,
@@ -77,7 +76,6 @@ from reef.train.slime_backend.checkpoints import (
 )
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings, save_root
-from reef.train.slime_backend.distill import DistillAlgorithm
 from reef.train.slime_backend.facts import SLIME_COMPONENT, SlimeFacts
 from reef.train.slime_backend.harbor_rollouts import (
     TaskJobSource,
@@ -87,8 +85,15 @@ from reef.train.slime_backend.harbor_rollouts import (
     read_task_rollout_results,
     task_job_metrics,
 )
-from reef.train.slime_backend.loss_families import UnknownLossFamilyError, loss_family_reference, resolve_loss_family
 from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
+from reef.train.slime_backend.objectives.distill import DistillAlgorithm
+from reef.train.slime_backend.objectives.loss_families import (
+    UnknownLossFamilyError,
+    loss_family_reference,
+    resolve_loss_family,
+)
+from reef.train.slime_backend.objectives.score_centering import ScoreCenteringSettings, settings_from_args
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, TrainingBatchProcessor
@@ -121,7 +126,6 @@ from reef.train.slime_backend.rollout_group import (
     serving_session,
 )
 from reef.train.slime_backend.schedule import StepScheduling
-from reef.train.slime_backend.score_centering import ScoreCenteringSettings, settings_from_args
 from reef.train.task_rollouts import HarborSettings, task_name
 
 #: The rollout a job trains and the job's optimizer steps through it, written before the workers train it.
@@ -136,7 +140,7 @@ DRIVER_LOG = "driver.log"
 DRIVER_STOP_TIMEOUT_S = 60
 #: The output of the disposal of the component's Slime serving session, in the save root.
 SERVING_LOG = "reef-serving.log"
-#: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.native``).
+#: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.objectives.native``).
 SLIME_NATIVE_FAMILY = "slime"
 #: The Slime option that starts no rollout engine, for a job that rolls nothing out.
 NO_ROLLOUT_ENGINES = "--rollout-num-gpus=0"
@@ -557,7 +561,7 @@ class SlimeJobRunner(SlimeJobs):
         rollout_data = to_slime_rollout_data(dict(payload), self.objectives)
         if self.score_centering is not None:
             # Torch, like the tensorization that follows; loaded only when the term is on.
-            from reef.train.slime_backend.score_centering.heads import attach_sampler_heads
+            from reef.train.slime_backend.objectives.score_centering.heads import attach_sampler_heads
 
             attach_sampler_heads(rollout_data, payload, self.score_centering)
         algorithm.validate_payload(rollout_data)

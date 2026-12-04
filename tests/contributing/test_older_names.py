@@ -23,7 +23,7 @@ OLDER_NAMES = [
     ("reef.samples", "Record2Sample", "Samples"),
     ("reef.train.objectives", "Algorithm", "WeightAlgorithm"),
     ("reef.train.objectives", "BackendAlgorithm", "WeightAlgorithm"),
-    ("reef.train.tinker_backend.losses", "TinkerLoss", "TinkerAlgorithm"),
+    ("reef.train.tinker_backend.objectives.base", "TinkerLoss", "TinkerAlgorithm"),
     ("reef.train.harness_backend", "Method", "HarnessAlgorithm"),
     ("reef.train.harness_backend", "MethodJob", "HarnessJob"),
     ("reef.train.harness_backend.contract", "Method", "HarnessAlgorithm"),

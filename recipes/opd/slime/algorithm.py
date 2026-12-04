@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.job_data import JobData, trajectories
-from reef.train.slime_backend.distill import DistillAlgorithm, DistillAlgorithmSettings
+from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings
 from reef.train.slime_backend.signals import TrainingSignal
 
 

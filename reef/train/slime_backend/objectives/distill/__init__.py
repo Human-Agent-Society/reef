@@ -17,7 +17,7 @@
   forward-only pass over every sample's teacher sequence.
 """
 
-from reef.train.slime_backend.distill.algorithm import (
+from reef.train.slime_backend.objectives.distill.algorithm import (
     DIVERGENCES,
     TEACHER_BATCH_KEYS,
     TEACHER_SOURCES,
