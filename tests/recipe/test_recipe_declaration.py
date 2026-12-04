@@ -199,9 +199,9 @@ def test_the_report_setting_replaces_the_declared_report_type() -> None:
     settings = {"pipeline": {"sample2job": {"config": {"job-samples": 2}}}}
     reference = "reef.core.reports:TeacherContextReport"
     assert load_recipe(DeclaredRecipe, {**settings, "report": reference}, {}).report_type is TeacherContextReport
-    with pytest.raises(RecipeConfigError, match="is not a Report class"):
+    with pytest.raises(RecipeConfigError, match="must name a class that inherits Report"):
         load_recipe(DeclaredRecipe, {**settings, "report": "reef.recipe:Recipe"}, {})
-    with pytest.raises(RecipeConfigError, match=r"package\.module:ClassName"):
+    with pytest.raises(RecipeConfigError, match=r"must be 'package\.module:ClassName'"):
         load_recipe(DeclaredRecipe, {**settings, "report": "TeacherContextReport"}, {})
 
 
