@@ -1,0 +1,75 @@
+"""Control's samples worker: it makes the samples of the trainers of the scenarios that control loaded.
+
+``LocalSampleProducers`` makes the samples of a trainer with control's loaded scenario, and then wakes the trainer's
+worker, which builds the next job from the sample store.
+"""
+
+from __future__ import annotations
+
+from reef.control.scenario.registry import ScenarioRegistry
+from reef.control.workers.training import LocalTrainingWorkers
+from reef.execution.workers import ItemFailedError
+from reef.samples.service import ProducedSamples, SampleProducers, Selection
+from reef.train.service.worker import SCENARIO_DELETED_ERROR
+
+
+class UndeletedSelection(Selection):
+    """``selection`` of a trainer of ``scenario``, whose check before each write also checks that a delete did not
+    mark the scenario (``ScenarioRegistry.was_deleted``).
+
+    Values: ``selection`` is the attempt that runs; ``registry`` reads the mark; ``scenario`` is the selection's
+    scenario. ``task_id`` is the task ID of ``selection``.
+
+    Purpose: ``LocalSampleProducers`` gives it to the trainer, so a selection that runs past a delete's mark writes
+    nothing after it: ``check_lease`` raises ``ItemFailedError`` with ``SCENARIO_DELETED_ERROR``, and the item fails
+    for good. A write that passed its check before the mark lands before control archives the storage, because
+    control waits for its samples worker to answer its ``delete`` selection, which runs after this one.
+    """
+
+    def __init__(self, selection: Selection, registry: ScenarioRegistry, scenario: str) -> None:
+        super().__init__(selection.task_id)
+        self.selection = selection
+        self.registry = registry
+        self.scenario = scenario
+
+    def progress(self, records_read: int, samples_created: int) -> None:
+        self.selection.progress(records_read, samples_created)
+
+    def check_lease(self) -> None:
+        self.selection.check_lease()
+        if self.registry.was_deleted(self.scenario):
+            raise ItemFailedError(SCENARIO_DELETED_ERROR)
+
+    def requested_by(self, trigger: str) -> bool:
+        return self.selection.requested_by(trigger)
+
+
+class LocalSampleProducers(SampleProducers):
+    """Makes samples with the trainers of the scenarios that control holds loaded.
+
+    Values: ``registry`` holds control's scenarios; ``local_workers`` runs the trainers' workers, which it wakes after
+    it stores samples.
+
+    Purpose: control's dispatcher gives it to its samples worker.
+    """
+
+    def __init__(self, registry: ScenarioRegistry, local_workers: LocalTrainingWorkers) -> None:
+        self.registry = registry
+        self.local_workers = local_workers
+
+    def produce(self, scenario: str, component: str, selection: Selection) -> ProducedSamples:
+        current = self.registry.get_loaded(scenario)
+        if current is None:
+            # Control asks again when the scenario loads; a scenario that does not exist has no samples.
+            return ProducedSamples(changed=False, background=False)
+        produced = ProducedSamples(changed=False, background=False)
+        for component_trainer in current.trainers:
+            if component_trainer.component == component and component_trainer.trainer.trains:
+                produced = current.produce_samples(component, UndeletedSelection(selection, self.registry, scenario))
+        # Only new input gives the trainer's worker something to build; a selection that brought none leaves it.
+        if produced.changed:
+            self.local_workers.wake(current)
+        return produced
+
+
+__all__ = ["LocalSampleProducers"]

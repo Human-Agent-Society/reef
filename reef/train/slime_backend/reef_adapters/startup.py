@@ -3,8 +3,9 @@
 ``prepare_slime_arguments`` runs before any placement group or GPU worker
 exists. It separates Reef's checkpoint retention options, parses the rest
 through Slime, applies the startup loss family and Reef's adjustments, and
-refuses arguments the component cannot run with. ``job_runtime_env`` is the
-Ray environment of the workers.
+refuses arguments, and a worker environment, the component cannot run with.
+``load_start_checkpoint`` points the workers at the checkpoint that a job continues, and
+``job_runtime_env`` is the Ray environment of the workers.
 """
 
 from __future__ import annotations
@@ -16,17 +17,26 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from reef.train.slime_backend.loss_families import UnknownLossFamilyError, loss_family_reference, resolve_loss_family
+from reef.execution.sandbox.task_environment import TASK_IMAGES_VARIABLE
+from reef.train.slime_backend.objectives.loss_families import (
+    UnknownLossFamilyError,
+    loss_family_reference,
+    resolve_loss_family,
+)
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.executors.config import slime_executor_class
 from reef.train.slime_backend.reef_adapters.preflight import (
     configure_critic_args_hook,
     configure_rollout_runtime,
     validate_slime_args,
+    validate_training_worker_environment,
 )
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     MEGATRON_TRACKER,
     RetentionSettings,
+    is_optimizer_state_loaded,
+    latest_megatron_iteration,
+    megatron_iteration_path,
     retention_options,
 )
 
@@ -43,8 +53,8 @@ def prepare_slime_arguments(
     dotted reference; ``recipe`` names the recipe in error messages.
     ``execution`` holds the deployment's ``execution`` and ``executors``
     sections. Raise ``RuntimeError`` for an unknown loss family, before Slime
-    parses anything, and ``ValueError`` or ``RuntimeError`` for arguments
-    the component cannot run with.
+    parses anything, and ``ValueError`` or ``RuntimeError`` for arguments,
+    or a worker environment, the component cannot run with.
     """
     try:
         spec = resolve_loss_family(loss_family)
@@ -56,7 +66,6 @@ def prepare_slime_arguments(
     configure_executors(args, execution, slime_arguments)
     validate_tracking_args(args)
     use_megatron_bridge_first_start_load(args)
-    apply_unsaved_optimizer_resume(args)
     spec.apply_driver_options(args, loss_family_config)
     stamp_loss_family_reference(args, loss_family)
     # Imported here: the argument module reaches the Megatron LoRA stack (test_dependency_boundaries).
@@ -65,6 +74,9 @@ def prepare_slime_arguments(
     configure_reef_loss_args(args)
     spec.validate_backend_args(args, recipe=recipe)
     validate_slime_args(args, spec)
+    # The workers get the Ray cluster's environment, usually this process's; each worker checks its own again
+    # (ReefMegatronTrainRayActor.init).
+    validate_training_worker_environment(args, os.environ)
     configure_critic_args_hook(args)
     configure_rollout_runtime(args)
     # Resolve the executor before any worker starts.
@@ -156,21 +168,58 @@ def use_megatron_bridge_first_start_load(args: SlimeArguments) -> None:
     args.start_rollout_id = 0
 
 
-def apply_unsaved_optimizer_resume(args: SlimeArguments) -> None:
-    """Resume a run that never saved its optimizer (``--no-save-optim``) from its weights alone."""
-    if not args.no_save_optim:
+def check_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_optimizer_state: bool | None) -> bool:
+    """Whether the workers load the optimizer state when a job continues rollout ``rollout_id``.
+
+    ``rollout_id`` is a rollout that the save root of ``args.save`` saved, or ``None`` for the startup weights.
+    ``load_optimizer_state`` is the job's parameter, which ``is_optimizer_state_loaded`` reads. Raise
+    ``ValueError`` when the workers cannot continue the rollout: retention deleted its Megatron checkpoint, the
+    job asks for an optimizer state that the checkpoint does not hold, or the save root holds a checkpoint, after
+    which only Slime's first start loads the startup weights.
+    """
+    save = Path(args.save)
+    if rollout_id is None:
+        if load_optimizer_state:
+            raise ValueError("the startup weights hold no optimizer state; set load_optimizer_state to false or null")
+        if latest_megatron_iteration(save) is not None:
+            raise ValueError(
+                "the workers load the startup weights only before the first saved rollout; train from a saved "
+                "rollout, or create the scenario again"
+            )
+        return False
+    if not megatron_iteration_path(save, rollout_id).is_dir():
+        raise ValueError(
+            f"the Megatron checkpoint of rollout {rollout_id} is no longer in {save}: checkpoint retention deleted it"
+        )
+    return is_optimizer_state_loaded(save, rollout_id, load_optimizer_state)
+
+
+def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_optimizer_state: bool | None) -> None:
+    """Make the workers load the checkpoint of rollout ``rollout_id``, as ``check_start_checkpoint`` decides.
+
+    A saved rollout loads its Megatron iteration from ``args.save`` (``--ckpt-step``), with or without its
+    optimizer state, so a job can continue any rollout that retention kept, not only the latest. The startup
+    weights, on a first start, keep what Slime's parse chose. Call it after ``prepare_checkpoint_storage``, which pins ``args.save`` to the
+    storage's Megatron root. ``ValueError``: ``check_start_checkpoint`` refuses.
+    """
+    is_loaded = check_start_checkpoint(args, rollout_id, load_optimizer_state)
+    # The critic decides from its own checkpoint with the same choice (apply_critic_checkpoint_roots).
+    args.reef_load_optimizer_state = load_optimizer_state
+    if rollout_id is None:
         return
-    load, save = args.load, args.save
-    if not (isinstance(load, str) and load.strip() and isinstance(save, str) and save.strip()):
-        return
-    if Path(load).resolve() != Path(save).resolve():
-        return
-    if (Path(load) / MEGATRON_TRACKER).is_file():
-        args.no_load_optim = True
+    args.load = args.save
+    args.ckpt_step = rollout_id
+    args.no_load_optim = not is_loaded
+    if not is_loaded:
+        logger.warning(
+            "the actor loads rollout %d's checkpoint without its optimizer state: it rebuilds the fp32 master "
+            "weights from the bf16 weights and starts Adam again",
+            rollout_id,
+        )
 
 
 def stamp_loss_family_reference(args: SlimeArguments, reference: str) -> None:
-    """Carry a dotted family reference to the workers, which start without the driver's registrations."""
+    """Carry a dotted family reference to the workers, which start without the recipe's declaration."""
     dotted = reference if ":" in reference else loss_family_reference(reference)
     if dotted is not None:
         args.loss_family_ref = dotted
@@ -178,8 +227,9 @@ def stamp_loss_family_reference(args: SlimeArguments, reference: str) -> None:
 
 #: The credentials of Harbor's cloud task environments, which Ray's actors do not inherit from this process.
 TASK_ENVIRONMENT_CREDENTIALS = ("E2B_API_KEY", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")
-#: The endpoints of a self-hosted service for the ``e2b`` task environment, which Ray's actors do not inherit either.
-TASK_ENVIRONMENT_ENDPOINTS = ("E2B_API_URL", "E2B_SANDBOX_URL", "E2B_DOMAIN")
+#: The endpoints of a self-hosted service for the ``e2b`` task environment, which Ray's actors do not inherit either,
+#: and the manifest of the prepared images of the job's tasks (``TASK_IMAGES_VARIABLE``).
+TASK_ENVIRONMENT_ENDPOINTS = ("E2B_API_URL", "E2B_SANDBOX_URL", "E2B_DOMAIN", TASK_IMAGES_VARIABLE)
 
 
 def job_runtime_env(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -194,7 +244,8 @@ def job_runtime_env(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
     non-empty credentials of a cloud task environment that this process sets.
     It also gets each ``TASK_ENVIRONMENT_ENDPOINTS`` variable that this process
     sets, with its value unchanged, even when it is empty, so the rollouts
-    reach the same E2B service as this process.
+    reach the same E2B service, and start the same prepared images, as this
+    process.
     """
     source = os.environ if environ is None else environ
     env_vars = {
@@ -209,4 +260,4 @@ def job_runtime_env(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
     return {"env_vars": env_vars}
 
 
-__all__ = ["job_runtime_env", "prepare_slime_arguments"]
+__all__ = ["check_start_checkpoint", "job_runtime_env", "load_start_checkpoint", "prepare_slime_arguments"]

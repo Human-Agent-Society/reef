@@ -10,14 +10,21 @@ from tests.support.conversations import conversation
 
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary
 from reef.core.records_types import AgentRecord, RequestType
-from reef.storage.data import MemoryDataStore, ScenarioArchivedError
-from reef.storage.item_kinds import copied_record
-from reef.storage.record_items import ItemRecordStore, evaluation_call_item, record_item, used_record, used_records
-from reef.storage.records import AppendResult, RecordConflictError
-from reef.storage.scenario import ScenarioSettings
-from reef.storage.sql_data import SQLiteDataStore
-from reef.storage.sqlite import SQLiteScenarioStorage
-from reef.storage.tasks import LocalTaskFileStore
+from reef.storage.data.item_kinds import copied_record
+from reef.storage.data.store import MemoryDataStore, ScenarioArchivedError
+from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.scenario.record_items import (
+    ItemRecordStore,
+    evaluation_call_item,
+    record_item,
+    used_record,
+    used_records,
+    used_records_named,
+)
+from reef.storage.scenario.records import AppendResult, RecordConflictError
+from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 def record(record_id: str, request_type: RequestType = RequestType.REPORT, **payload) -> AgentRecord:
@@ -162,6 +169,29 @@ def test_a_scenario_reads_and_retries_its_records_as_record_items(item_records):
     assert item_records.read("math", "missing") is None
     assert item_records.read("code", "first") is None and item_records.replay("code") == ()
     assert item_records.last_sequence("math") == item_records.read_for_audit("math", "report").sequence
+
+
+def test_a_read_of_many_records_gives_what_a_read_of_each_gives(item_records):
+    data = item_records.data
+    first_call = conversation("call-1", 1)
+    report = plain("report", "call-3")
+    for item in (first_call, conversation("call-2", 2), conversation("call-3", 3), report):
+        item_records.append(item)
+    wanted = ["call-3", "missing", "call-1", "report", "call-3"]
+    assert item_records.read_many("math", wanted) == {
+        record_id: item_records.read("math", record_id) for record_id in ("call-3", "call-1", "report")
+    }
+    assert item_records.read_many("code", wanted) == {}
+    # Scenario code uses a call and the report: it reads them with the IDs and the references of their origin.
+    data.scenario_generation("acme", "code")
+    data.update("acme", ["math/call-1", "math/report"], {"scenarios": {"code": "train"}})
+    used = used_records_named(data, "acme", "code", ["math/report", "math/call-2", "call-1", "math/call-1"])
+    assert used == {
+        "math/call-1": replace(first_call, agent_record_id="math/call-1", scenario="code"),
+        "math/report": replace(report, agent_record_id="math/report", scenario="code", references=("math/call-3",)),
+    }
+    assert used_record(data, "acme", "code", "math/call-2") is None
+    assert used_records_named(data, "acme", "math", ["math/call-1"]) == {}, "a scenario's own items are no copies"
 
 
 def test_a_batch_of_records_stores_all_or_none_and_a_repeat_is_a_retry(item_records):

@@ -20,6 +20,7 @@ from dataclasses import asdict, replace
 from http.server import ThreadingHTTPServer
 from typing import Any
 
+from reef_client.provider_protocol import MODEL_CALL_ROUTES
 from reef_client.serve import CapturedTurn, CaptureStore, ServeConfig, build_handler
 
 from reef.core.errors import InternalError
@@ -39,11 +40,6 @@ def wait_for_proxy(port: int, timeout_s: float = 5.0) -> bool:
         except OSError:
             time.sleep(0.05)
     return False
-
-
-#: The paths Reef serves inference on; a receipt rides on each. The proxy matches the path with its query, and
-#: the Anthropic SDK posts /v1/messages?beta=true under beta headers, so that form is listed.
-CAPTURE_PATHS = ("/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages?beta=true")
 
 
 class ProxyTags(MutableMapping[str, str]):
@@ -155,9 +151,10 @@ class CaptureProxy:
     Forwards to ``upstream`` with ``x-reef-scenario`` and the token, tags every
     call with ``tags`` as ``x-reef-tag-<name>`` headers, and keeps the receipts.
 
-    With ``is_unrecorded``, every call carries ``ROLLOUT_HEADER`` and is sent without streaming: Reef keeps no
-    record of it, and the captured response holds the whole training block. A streaming agent still gets a
-    stream, which the proxy makes from the complete answer.
+    Every call goes to the upstream as the agent sent it, and the agent gets the upstream's answer as it is, a
+    stream's bytes unchanged. The proxy captures a streamed answer as the answer that the stream adds up to
+    (``SSEAccumulator``), with every field that the stream carried. With ``is_unrecorded``, every call carries
+    ``ROLLOUT_HEADER``: Reef keeps no record of it.
 
     ``observer``, when set, gets each captured call as it lands (``CaptureObserver``). With ``keeps_bodies`` false,
     the captures that ``drain`` returns have no request body, and no response body when they answered 200
@@ -183,9 +180,7 @@ class CaptureProxy:
             fixed["authorization"] = f"Bearer {token}"
         if is_unrecorded:
             fixed[ROLLOUT_HEADER] = "1"
-        self.config = ServeConfig(
-            upstream=upstream, listen_port=0, capture_paths=CAPTURE_PATHS, force_non_stream=is_unrecorded
-        )
+        self.config = ServeConfig(upstream=upstream, listen_port=0, capture_paths=MODEL_CALL_ROUTES)
         #: The tag channel: the record keeps which snapshot (and which trial) answered, under ``metadata.tags``.
         self.tags: MutableMapping[str, str] = ProxyTags(self.config, fixed)
         for name, value in (tags or {}).items():
@@ -219,4 +214,4 @@ class CaptureProxy:
         return self.store.drain()
 
 
-__all__ = ["CAPTURE_PATHS", "CaptureError", "CaptureObserver", "CaptureProxy"]
+__all__ = ["CaptureError", "CaptureObserver", "CaptureProxy"]

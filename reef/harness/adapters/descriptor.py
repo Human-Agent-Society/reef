@@ -18,7 +18,8 @@ declares four things and, optionally, the checks of the agent's config files:
   model endpoint (``model_binding``).
 - ``run``: ``task``, the headless invocation (``{task}`` substituted
   per run), the variables beside the relocation ones, and optionally
-  ``skills``, the directory under the root where the agent reads the skills
+  ``stdin``, true when the agent reads the task from stdin once its
+  ``{task}`` arguments are left out (``task_on_stdin``), ``skills``, the directory under the root where the agent reads the skills
   that a Harbor task gives it, and ``mcp``, how the agent reads the MCP
   servers that a Harbor task gives it (``TaskMcpServers``); and ``layer``,
   how a person's machine runs the agent (``AdapterLayer``).
@@ -80,6 +81,10 @@ class ExecutionValidator(Plugin, ABC):
 
     @abstractmethod
     def __call__(self, files: Mapping[str, str], executor: ProgramExecutor) -> None: ...
+
+
+class RenderError(ReefError):
+    """The tree cannot be rendered for this adapter. The shared render and an adapter's render steps raise it."""
 
 
 class AdapterRenderer(Plugin):
@@ -255,6 +260,11 @@ INSTALL_KINDS = ("npm", "git", "uv")
 _INSTALL_PACKAGE_PATTERN = re.compile(r"^[@A-Za-z0-9._/-]+$")
 _INSTALL_VERSION_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 _INSTALL_REPOSITORY_PATTERN = re.compile(r"^https://[A-Za-z0-9._/-]+$")
+#: One more npm package of an npm install, as ``name@version``.
+_INSTALL_PACKAGE_SPEC_PATTERN = re.compile(r"^@?[A-Za-z0-9._/-]+@[A-Za-z0-9._-]+$")
+#: An npm install's command name, and the path of its file under the npm prefix once ``{cpu}`` is filled in.
+_INSTALL_COMMAND_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
+_INSTALL_COMMAND_PATH_PATTERN = re.compile(r"^[@A-Za-z0-9._-]+(?:/[@A-Za-z0-9._-]+)*$")
 
 
 @dataclass(frozen=True)
@@ -266,7 +276,13 @@ class InstallSpec:
     pinned ``version`` (what ``--version`` must report), and where the
     installed binary lands relative to the install prefix (``binary_path``).
     The ``git`` kind adds the ``repository`` to clone and the ``ref`` to
-    check out.
+    check out. The ``npm`` kind can add ``packages``, more npm packages as
+    ``name@version`` that the agent's npm bundle for a task container holds,
+    such as a tool that the agent runs. ``commands`` maps a command name to
+    a file under the bundle's npm prefix, where ``{cpu}`` is the container's
+    CPU as npm names it: the bundle links the command into its ``bin``, which
+    comes first on the agent's PATH (``reef.harness.harbor.agent_bundle``).
+    A package with ``bin`` entries of its own needs no ``commands``.
     """
 
     kind: str
@@ -275,6 +291,8 @@ class InstallSpec:
     binary_path: str
     repository: str = ""
     ref: str = ""
+    packages: tuple[str, ...] = ()
+    commands: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -376,6 +394,10 @@ class AdapterDescriptor:
     #: True when the ``{task}`` argv slot takes a task directory (a Harbor task) rather than an instruction, the text the
     #: model reads, so an evaluation hands the adapter task directories instead of instructions.
     takes_task_directory: bool = False
+    #: True when the agent reads the task from stdin once the argv tokens that are ``{task}`` are left out. A Harbor
+    #: run then hands the instruction through stdin: Linux refuses a command argument over 128 KiB, and an
+    #: instruction can be longer.
+    task_on_stdin: bool = False
     #: The directory under the run root where the agent reads the skills that a Harbor task gives it
     #: (``environment.skills_dir``), each as ``<name>/SKILL.md``; ``None`` when the agent reads no such directory.
     task_skills_path: str | None = None
@@ -465,8 +487,8 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
     if not isinstance(run, Mapping) or not set(run) <= {"task", "layer"}:
         raise DescriptorError(f"{where} requires 'run': its task command, and optionally its layer")
     task_run = run.get("task")
-    if not isinstance(task_run, Mapping) or not set(task_run) <= {"argv", "env", "skills", "mcp"}:
-        raise DescriptorError(f"{where} run 'task' must be an object of argv, env, skills and mcp")
+    if not isinstance(task_run, Mapping) or not set(task_run) <= {"argv", "env", "stdin", "skills", "mcp"}:
+        raise DescriptorError(f"{where} run 'task' must be an object of argv, env, stdin, skills and mcp")
     task_skills_path = None
     if task_run.get("skills") is not None:
         (task_skills_path,) = relative_paths([task_run["skills"]], f"{where} run task 'skills'")
@@ -497,6 +519,14 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
     is_root_bind_mounted = data.get("is_root_bind_mounted", False)
     if not isinstance(is_root_bind_mounted, bool):
         raise DescriptorError(f"{where} 'is_root_bind_mounted' must be a boolean")
+    argv = str_list(task_run.get("argv"), f"{where} run task 'argv'")
+    task_on_stdin = task_run.get("stdin", False)
+    if not isinstance(task_on_stdin, bool):
+        raise DescriptorError(f"{where} run task 'stdin' must be a boolean")
+    if task_on_stdin and (takes_task_directory or any("{task}" in token and token != "{task}" for token in argv)):
+        raise DescriptorError(
+            f"{where} run task 'stdin' needs an instruction in argv tokens that are '{{task}}' alone"
+        )
     renderer = AdapterRenderer
     if data.get("renderer") is not None:
         renderer = AdapterRenderer.referenced_class(
@@ -514,7 +544,7 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
     return AdapterDescriptor(
         name=name,
         binary=require_str(data, "binary", where),
-        argv=str_list(task_run.get("argv"), f"{where} run task 'argv'"),
+        argv=argv,
         env=env,
         config_targets=config_targets,
         layout=layout,
@@ -526,6 +556,7 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         install=parse_install(data.get("install"), where),
         self_isolating=self_isolating,
         takes_task_directory=takes_task_directory,
+        task_on_stdin=task_on_stdin,
         task_skills_path=task_skills_path,
         task_mcp=parse_task_mcp(task_run.get("mcp"), config_targets, where),
         host_env=dict(host_env),
@@ -689,6 +720,25 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         ref = require_str(raw, "ref", f"{where} install")
         if not _INSTALL_VERSION_PATTERN.fullmatch(ref):
             raise DescriptorError(f"{where} install 'ref' {ref!r} must match {_INSTALL_VERSION_PATTERN.pattern}")
+    packages = raw.get("packages", [])
+    commands = raw.get("commands", {})
+    if (packages or commands) and kind != "npm":
+        raise DescriptorError(f"{where} install 'packages' and 'commands' are only for the npm kind")
+    if not isinstance(packages, list) or not all(
+        isinstance(spec, str) and _INSTALL_PACKAGE_SPEC_PATTERN.fullmatch(spec) for spec in packages
+    ):
+        raise DescriptorError(f"{where} install 'packages' must be a list of npm packages as name@version")
+    if not isinstance(commands, Mapping) or not all(
+        isinstance(name, str)
+        and isinstance(path, str)
+        and _INSTALL_COMMAND_PATTERN.fullmatch(name)
+        and _INSTALL_COMMAND_PATH_PATTERN.fullmatch(path.replace("{cpu}", "x64"))
+        and ".." not in path.split("/")
+        for name, path in commands.items()
+    ):
+        raise DescriptorError(
+            f"{where} install 'commands' must map command names to relative paths under the npm prefix"
+        )
     return InstallSpec(
         kind=kind,
         package=package,
@@ -696,6 +746,8 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         binary_path=require_str(raw, "binary_path", f"{where} install"),
         repository=repository,
         ref=ref,
+        packages=tuple(packages),
+        commands=dict(commands),
     )
 
 

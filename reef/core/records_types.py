@@ -30,6 +30,8 @@ class RequestType(StrEnum):
     REPORT = "report"
 
 
+#: The request header that names the scenario of a request.
+SCENARIO_HEADER = "x-reef-scenario"
 #: The request header that marks an inference call of a rollout that Reef runs itself. The service
 #: serves the call from the scenario's snapshot as it serves any other, keeps no record of it, and returns the
 #: response with its training block. Such a rollout is not user data, so it never becomes a record.
@@ -63,6 +65,31 @@ class AgentRecord:
     def __post_init__(self) -> None:
         if self.artifact_id is not None and (not isinstance(self.artifact_id, str) or not self.artifact_id):
             raise ValueError("a record artifact_id must be a nonempty string or null")
+
+    def to_json(self) -> dict[str, Any]:
+        """This record as a JSON object, which ``from_json`` reads back."""
+        return {
+            "agent_record_id": self.agent_record_id,
+            "scenario": self.scenario,
+            "request_type": self.request_type.value,
+            "payload": dict(self.payload),
+            "created_at": self.created_at,
+            "references": list(self.references),
+            "artifact_id": self.artifact_id,
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> AgentRecord:
+        """The record that ``to_json`` wrote. ``KeyError``, ``TypeError`` or ``ValueError`` for a malformed value."""
+        return cls(
+            agent_record_id=value["agent_record_id"],
+            scenario=value["scenario"],
+            request_type=RequestType(value["request_type"]),
+            payload=dict(value["payload"]),
+            created_at=value["created_at"],
+            references=tuple(value["references"]),
+            artifact_id=value["artifact_id"],
+        )
 
     @classmethod
     def create(

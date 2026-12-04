@@ -25,7 +25,7 @@ to train model weights with Slime and SGLang, or improve an agent's harness, inc
 
 </div>
 
-**🚀 [Get started](https://reefinfra.ai/docs/getting-started/quickstart/) |
+**🚀 [Get started](docs/user-guide/use-reef.rst) |
 🗺️ [Roadmap](https://github.com/Human-Agent-Society/reef/issues/25) |
 🗓️ [Office Hours](https://github.com/Human-Agent-Society/reef/issues/818) |
 📣 [Launch post](https://x.com/ao_qu18465/status/2094867930081337730) |
@@ -40,7 +40,7 @@ to train model weights with Slime and SGLang, or improve an agent's harness, inc
 - **2026-11:** We are refactoring Reef to a control plane + workers architecture. Some recipes and examples can fail on `main` until the refactor is complete. If a recipe fails, please [open an issue](https://github.com/Human-Agent-Society/reef/issues/new/choose).
 - **2026-11:** A scenario can split its traffic across its served artifacts [#1227](https://github.com/Human-Agent-Society/reef/pull/1227), also through [Semantic Router](https://github.com/vllm-project/semantic-router) [#859](https://github.com/Human-Agent-Society/reef/pull/859). The new `python` harness adapter evolves a Python program [#1242](https://github.com/Human-Agent-Society/reef/pull/1242).
 - **2026-10:** Tinker runs as a training component [#901](https://github.com/Human-Agent-Society/reef/pull/901). Episodes and agents can run in Modal Sandboxes [#942](https://github.com/Human-Agent-Society/reef/pull/942). The artifact repository can live on Hugging Face [#1003](https://github.com/Human-Agent-Society/reef/pull/1003). New recipe: [OPD](https://reefinfra.ai/docs/user-guide/recipes/opd/) [#683](https://github.com/Human-Agent-Society/reef/pull/683).
-- **2026-09:** [`reef-infra` v0.1.0](https://github.com/Human-Agent-Society/reef/releases/tag/v0.1.0) is on PyPI. New recipes: [GEPA](https://reefinfra.ai/docs/user-guide/recipes/gepa/), [SDFT](https://reefinfra.ai/docs/user-guide/recipes/sdft/), [SDPO](https://reefinfra.ai/docs/user-guide/recipes/sdpo/) and [Meta-Harness](recipes/meta_harness/README.md). Reef serves the OpenAI Responses API at `/v1/responses` [#528](https://github.com/Human-Agent-Society/reef/pull/528).
+- **2026-09:** [`reef-infra` v0.1.0](https://github.com/Human-Agent-Society/reef/releases/tag/v0.1.0) is on PyPI. New recipes: [GEPA](recipes/gepa/README.md), [SDFT](https://reefinfra.ai/docs/user-guide/recipes/sdft/), [SDPO](https://reefinfra.ai/docs/user-guide/recipes/sdpo/) and [Meta-Harness](recipes/meta_harness/README.md). Reef serves the OpenAI Responses API at `/v1/responses` [#528](https://github.com/Human-Agent-Society/reef/pull/528).
 - **2026-08:** Reef is open source. Read the [launch post](https://x.com/ao_qu18465/status/2094867930081337730).
 
 ## 🎯 When to use Reef
@@ -70,7 +70,7 @@ Use Reef when you want your agent to keep improving simply by learning from how 
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/loop-animation-dark.svg">
-  <img src="docs/assets/loop-animation-light.svg" alt="Reef serves requests, records feedback, produces updates, and commits accepted updates to a version history." width="76%">
+  <img src="docs/assets/loop-animation-light.svg" alt="The loop of Reef: inference serves requests and records them with their feedback; sample turns reports into training samples; train makes new weights or a new harness; evaluate decides whether the new version serves." width="76%">
 </picture>
 </div>
 
@@ -79,10 +79,10 @@ modules implement each step.
 
 | Step | What happens | Where it lives |
 |---|---|---|
-| **1&nbsp;·&nbsp;Serve** | Serve agent requests and record interactions. | [`service/`](reef/service) — agent requests and interaction records<br>[`inference/`](reef/inference) — inference and artifact updates |
-| **2&nbsp;·&nbsp;Observe** | Match feedback to recorded interactions. | [`storage/records.py`](reef/storage/records.py) — stored interactions and feedback<br>[`record2sample/`](reef/record2sample) — feedback matching, eligibility, and samples |
-| **3&nbsp;·&nbsp;Grow** | Produce an update from eligible records. | [`recipe/`](reef/recipe) — recipe integration<br>[`train/`](reef/train) — the training pipeline, job data, and training jobs |
-| **4&nbsp;·&nbsp;Commit** | Apply the configured selection policy and publish accepted updates. | [`evaluation/`](reef/evaluation) — candidate evaluation<br>[`artifact/`](reef/artifact) — version history and snapshot components |
+| **1&nbsp;·&nbsp;Inference** | Serve agent requests and record each call and its feedback. | [`api/`](reef/api) — agent requests and interaction records<br>[`inference/`](reef/inference) — inference and artifact updates |
+| **2&nbsp;·&nbsp;Sample** | Turn reports and the calls they reference into training samples. | [`storage/scenario/records.py`](reef/storage/scenario/records.py) — stored interactions and feedback<br>[`samples/`](reef/samples) — feedback matching, eligibility, and samples |
+| **3&nbsp;·&nbsp;Train** | Train new weights or a new harness from the samples. | [`recipe/`](reef/recipe) — recipe integration<br>[`train/`](reef/train) — the training pipeline, job data, and training jobs |
+| **4&nbsp;·&nbsp;Evaluate** | Decide whether the new version serves, and keep every version. | [`evaluation/`](reef/evaluation) — candidate evaluation<br>[`artifact/`](reef/artifact) — version history and snapshot components |
 
 
 ## 📦 Installation
@@ -135,7 +135,7 @@ reef serve --inference.model-path Qwen/Qwen2.5-1.5B-Instruct
 
 The following example starts the SAO (arXiv:2607.07508) example deployment. Run it
 from a Reef checkout in an environment that satisfies the GPU requirements in
-[Evolve your model](https://reefinfra.ai/docs/user-guide/evolve-your-model/).
+[Evolve your model](docs/user-guide/evolve-your-model.rst).
 
 ```bash
 uv pip install -e ".[slime]" && uv pip install --no-deps --group runtime
@@ -147,7 +147,7 @@ reef serve -c recipes/sao/examples/imo_answerbench/serve.yaml \
   --inference.model-path "$MODEL_PATH" \
   --reef.port "8900"
 
-curl -f http://127.0.0.1:8900/healthz          # the service is up
+curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
 ```
 
 #### Send an inference request and report feedback
@@ -236,35 +236,31 @@ use the current version without restarting Reef.
 Evolve a coding agent's skills and rules from scored feedback, using a model
 API instead of GPUs.
 
-A harness deployment serves `reef.recipe.harness:HarnessEvolutionRecipe`. The
-recipe keeps the agent harness as a tree of text files. At each step, a method
-edits a copy of that tree from the step's traces, the evaluation runs the real
-agent on tasks with the candidate, and a candidate that wins publishes as a
-snapshot that any client can pull. The
-[harness evolution tutorial](tutorials/evolve-your-harness/README.md) runs the
-smallest full loop on pi. It needs an OpenAI-compatible endpoint, and Node.js
-and npm for pi. From your Reef checkout and activated Python environment:
+A harness recipe keeps the agent's harness as a tree of text files. At each step, the recipe's method edits a copy
+of that tree from the step's runs, the evaluation runs the real agent on tasks with the candidate, and a candidate
+that wins publishes as a version that any client can pull.
+[Evolve a harness](docs/user-guide/evolve-your-harness.rst) goes through the four classes of
+one recipe, GEPA. Its example evolves the system prompt of a pi agent on AIME problems. It needs the pi
+harness and an OpenAI API key:
 
 ```bash
-cd tutorials/evolve-your-harness
-./run.sh
+cd recipes/gepa/examples/aime
+uv pip install -e .
+REEF_PI_BINARY=/path/to/pi ./run.sh --dry-run
+export OPENAI_API_KEY=...
+REEF_PI_BINARY=/path/to/pi ./run.sh
 ```
 
-`configs/serve.yaml` names the endpoint (`inference.upstream-url`, no `/v1`
-suffix) and the model (`inference.upstream-model`). Edit them to point at your
-own provider, and set `REEF_UPSTREAM_API_KEY` if the endpoint needs a key.
-`run.sh` starts Reef on `127.0.0.1:8900`, sends the tasks through it, reports
-each score, and pulls the published tree. Each run writes `work/replay.html`
-with the snapshot chain and the files each step changed.
+The dry run checks the pi version and the pinned AIME splits, and makes no model calls. The
+[example's README](recipes/gepa/examples/aime/README.md) describes the run and its output.
 
 `GET /reef/harness` serves the published tree, rendered for the deployment's
 adapter. The files carry no endpoint, key, or model: a client writes them
 where the agent reads them and binds the agent's model to this Reef (see
-[Use a published tree](https://reefinfra.ai/docs/user-guide/evolve-your-harness/#use-a-published-tree)).
+[Connect an agent](docs/user-guide/connect-an-agent.rst)).
 Write the tree outside the project the agent works in: a session can write
 files in its project, so a tree there could change what the next session
-runs. [Evolve agent prompts, rules, and skills](https://reefinfra.ai/docs/user-guide/evolve-your-harness/)
-explains the loop and its configuration.
+runs.
 
 ## 📚 Recipes and examples
 
@@ -279,15 +275,19 @@ and trains on demonstrations or imported examples for every task type.
 The other implementations live in this repository's `recipes/` cookbook,
 selected by dotted class reference and not shipped in the Reef wheel.
 
+To write your own recipe, see
+[Write a recipe](docs/developer-guide/write-a-recipe.rst).
+[`recipes/minimal/`](recipes/minimal/) is the smallest complete recipe to start from.
+
 | Task type | Task shape | Evolves the model | Evolves the harness | Standard benchmarks |
 |---|---|---|---|---|
 | Open-ended discovery | Repeated attempts at one hard problem with a measurable objective and no known answer | [TTT-Discover](https://reefinfra.ai/docs/user-guide/recipes/tttd/), [Guidance-TTT](recipes/tttd/examples/guidance_ttt/README.md) | None yet | Measured: [TriMul](recipes/tttd/examples/guidance_ttt/results/README.md), [circle packing](recipes/tttd/examples/tttd/README.md#formal-8x64-results), [Erdős minimum overlap](recipes/tttd/examples/tttd/README.md#formal-8x64-results). |
-| Offline tasks with a known answer | Independent tasks from a fixed set, each with a reference answer | [SAO](https://reefinfra.ai/docs/user-guide/recipes/sao/), [SDFT](https://reefinfra.ai/docs/user-guide/recipes/sdft/), [SDPO](https://reefinfra.ai/docs/user-guide/recipes/sdpo/), [OPD](https://reefinfra.ai/docs/user-guide/recipes/opd/) | [GEPA](https://reefinfra.ai/docs/user-guide/recipes/gepa/), [Meta-Harness](recipes/meta_harness/README.md) | Measured: [IMOAnswerBench](recipes/sao/examples/imo_answerbench/README.md#results), [AIME 2024](recipes/opd/examples/math/README.md#results), [AIME 2025](recipes/gepa/examples/aime/README.md#the-validation-contract), [SciKnowEval](recipes/sdpo/examples/sciknoweval/README.md#results), [ToolAlpaca](recipes/sdft/examples/skill_stream/README.md#results), [Terminal-Bench](recipes/meta_harness/examples/terminal_bench/README.md#results). |
+| Offline tasks with a known answer | Independent tasks from a fixed set, each with a reference answer | [SAO](https://reefinfra.ai/docs/user-guide/recipes/sao/), [SDFT](https://reefinfra.ai/docs/user-guide/recipes/sdft/), [SDPO](https://reefinfra.ai/docs/user-guide/recipes/sdpo/), [OPD](https://reefinfra.ai/docs/user-guide/recipes/opd/) | [GEPA](recipes/gepa/README.md), [Meta-Harness](recipes/meta_harness/README.md) | Measured: [IMOAnswerBench](recipes/sao/examples/imo_answerbench/README.md#results), [AIME 2024](recipes/opd/examples/math/README.md#results), [AIME 2025](recipes/gepa/examples/aime/README.md#the-validation-contract), [SciKnowEval](recipes/sdpo/examples/sciknoweval/README.md#results), [ToolAlpaca](recipes/sdft/examples/skill_stream/README.md#results), [Terminal-Bench](recipes/meta_harness/examples/terminal_bench/README.md#results). |
 | Online learning from usage | Sessions with a user, where the interaction itself is the signal | [OpenClaw-RL](https://reefinfra.ai/docs/user-guide/recipes/openclawrl/) | [ACE](recipes/ace/README.md), [ReasoningBank](recipes/reasoning_bank/README.md) | Measured: [GSM8K with a simulated student user](recipes/openclawrl/examples/openclawrl/README.md#results). |
 
 [`recipes/basic/`](recipes/basic/) is the record-only starting stack and stays
 outside the catalog. For a small walkthrough of feedback, candidate edits, and
-publication, start with [the coding harness tutorial](tutorials/evolve-your-harness/README.md).
+publication, start with [Evolve a harness](docs/user-guide/evolve-your-harness.rst).
 Each result page documents its task, evaluation setup, measurements, and
 limitations.
 
@@ -297,23 +297,22 @@ limitations.
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <img src="docs/assets/architecture-light.svg" alt="Reef architecture: harness requests flow through a scenario to inference. Receipt-linked feedback feeds records and recipe training; artifact evaluation selects updates for versioned publication. Rejected candidates leave the current snapshot serving." width="1200">
+  <img src="docs/assets/architecture-light.svg" alt="Reef architecture: your agent calls the model through Reef inference, which records each call, and reports each run. The four classes of a recipe learn from them: the report type checks each report, the samples class turns reports and calls into samples and a job, the algorithm trains the job, and the evaluation accepts the candidate as the new version or keeps the current one serving." width="1200">
 </picture>
 </div>
 
 ## 📖 Learn more
 
-The [documentation](https://reefinfra.ai/docs/) is organized in the following order:
+Six guides cover Reef from the first call to production:
 
-- [Quickstart](https://reefinfra.ai/docs/getting-started/quickstart/): install Reef, connect a client, and inspect the version history
-- [HTTP API](https://reefinfra.ai/docs/reference/http-api/): use the HTTP API and report feedback
-- [Write a recipe](https://reefinfra.ai/docs/developer-guide/write-a-recipe/): configure how Reef processes data and produces updates
-- [Evolve your harness](https://reefinfra.ai/docs/user-guide/evolve-your-harness/): evolve a harness instead of model weights
-- [Evolve your model](https://reefinfra.ai/docs/user-guide/evolve-your-model/): configure and operate a training deployment
-- [Recipes](https://reefinfra.ai/docs/user-guide/recipes/): the catalog of cookbook
-  recipes by task type, with code, docs, example, and results for each
-- [The core loop](https://reefinfra.ai/docs/getting-started/core-loop/): The core loop of Reef
-- [Glossary](https://reefinfra.ai/docs/reference/glossary/): Explanation of the terminologies used
+1. [Use Reef](docs/user-guide/use-reef.rst): one workload through the whole loop, from a model call to a trained version that serves.
+2. [Write a recipe](docs/developer-guide/write-a-recipe.rst): define your own training method as four classes, each with a base class that says what to implement.
+3. [Evolve a model](docs/user-guide/evolve-your-model.rst): the four classes of a weight recipe, with SDFT.
+4. [Evolve a harness](docs/user-guide/evolve-your-harness.rst): the four classes of a harness recipe, with GEPA.
+5. [Connect an agent](docs/user-guide/connect-an-agent.rst): any OpenAI-compatible client, the Python client, or a coding agent such as Claude Code, Codex, OpenCode or pi.
+6. [Run Reef in production](docs/user-guide/production.rst): PostgreSQL, your GPUs or Tinker, sandboxes on E2B or Modal, and the interfaces that you can replace.
+
+To look something up, use the [recipes](https://reefinfra.ai/docs/user-guide/recipes/), the [services](https://reefinfra.ai/docs/reference/services/), the [HTTP API](https://reefinfra.ai/docs/reference/http-api/), the [configuration](https://reefinfra.ai/docs/reference/configuration/) and the [glossary](https://reefinfra.ai/docs/reference/glossary/).
 
 ## 🤝 Community & Contributing
 

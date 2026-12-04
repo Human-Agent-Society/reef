@@ -8,6 +8,7 @@ from dataclasses import dataclass, fields
 from typing import Any
 from urllib.parse import urlsplit
 
+from reef.core.config import config_option
 from reef.core.values import JsonValue
 
 #: Every control route is under this path. Any other path is an inference request for the engines.
@@ -93,18 +94,58 @@ class RemoteInferenceSettings:
       deployment resolution. Resolution fills it with ``inference.model-path``
       as the file names it, before this host downloads anything, because a
       local snapshot path means nothing on the component's host.
+    - ``shared_filesystem`` is True when every component sees the control plane's files at the same paths, as a
+      component on the control plane's host does. A full-weight load then sends the snapshot's path, and the
+      component, started with ``--shared-filesystem``, reads the files in place. False uploads the files.
 
     The values come from the ``inference.remote`` section, whose presence runs
     the engines that ``inference.backend`` names on the components. Service
     deployment validates them; the remote inference service reads them.
     """
 
-    url: str
-    control_token_env: str = DEFAULT_CONTROL_TOKEN_ENV
-    inference_token_env: str = DEFAULT_INFERENCE_TOKEN_ENV
-    startup_timeout_s: float = 3600.0
-    model_path: str | None = None
-    slot_urls: tuple[str, ...] = ()
+    url: str = config_option(
+        help="Base URL of the inference component: HTTP or HTTPS, without credentials, query or fragment."
+    )
+    control_token_env: str = config_option(
+        DEFAULT_CONTROL_TOKEN_ENV,
+        help=(
+            "Environment variable that holds the component's control token. It must differ from "
+            "inference.remote.inference-token-env."
+        ),
+    )
+    inference_token_env: str = config_option(
+        DEFAULT_INFERENCE_TOKEN_ENV,
+        help=(
+            "Environment variable that holds the component's inference token. It must differ from "
+            "inference.remote.control-token-env."
+        ),
+    )
+    startup_timeout_s: float = config_option(
+        3600.0,
+        help="Deadline of one engine start on the component, in seconds, including the model download.",
+    )
+    model_path: str | None = config_option(
+        None,
+        help=(
+            "Model that the component loads: a Hugging Face repository ID or a path on the component's host. "
+            "Unset takes inference.model-path as written."
+        ),
+    )
+    slot_urls: tuple[str, ...] = config_option(
+        (),
+        help=(
+            "Base URLs of further components, each different from inference.remote.url and from each other. "
+            "Each one serves one more full-weight checkpoint; adapter artifacts refuse it."
+        ),
+    )
+    shared_filesystem: bool = config_option(
+        False,
+        help=(
+            "Whether the components see the control plane's files at the same paths. A full-weight load then "
+            "sends the path instead of uploading the files; each component must run with --shared-filesystem. "
+            "reef serve sets it for the component that it starts on its own host."
+        ),
+    )
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "url", component_url(self.url, "inference.remote.url"))
@@ -138,6 +179,8 @@ class RemoteInferenceSettings:
             raise ValueError("inference.remote.startup-timeout-s must be a positive number")
         if self.model_path is not None and (not isinstance(self.model_path, str) or not self.model_path.strip()):
             raise ValueError("inference.remote.model-path must be a non-empty string")
+        if not isinstance(self.shared_filesystem, bool):
+            raise ValueError("inference.remote.shared-filesystem must be true or false")
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> RemoteInferenceSettings:
@@ -166,6 +209,7 @@ class RemoteInferenceSettings:
             "startup_timeout_s": self.startup_timeout_s,
             "model_path": self.model_path,
             "slot_urls": slot_urls,
+            "shared_filesystem": self.shared_filesystem,
         }
 
     def token(self, variable: str, environ: Mapping[str, str]) -> str:

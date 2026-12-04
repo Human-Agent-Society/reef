@@ -62,7 +62,7 @@ export default function Home() {
           <h1>Infrastructure for continually <em>self‑improving</em> agents</h1>
           <p className="lead">The first <strong>inference-native</strong> infrastructure for agents to learn from <strong>live traffic</strong> and continually update their <strong>weights and harness</strong>.</p>
           <div className="home-actions">
-            <Link className="primary-action" href="/docs/getting-started/quickstart">Quickstart <ArrowRight size={16} /></Link>
+            <Link className="primary-action" href="/docs/user-guide/use-reef">Use Reef <ArrowRight size={16} /></Link>
             <a className="secondary-action" href={siteConfig.repository} target="_blank" rel="noreferrer">
               <GitHubIcon size={16} /> GitHub
               {stats.stars !== null && <span className="action-stars"><Star size={13} aria-hidden="true" />{formatStars(stats.stars)}</span>}
@@ -135,9 +135,9 @@ export default function Home() {
           <div>
             <p className="section-label">Quickstart</p>
             <h2>Start a local stack</h2>
-            <p>Start a stack, send a provider-native request, grade the receipt Reef returns.</p>
+            <p>Run the whole loop on two GPUs, or put Reef in front of a hosted model.</p>
             <div className="home-actions">
-              <Link className="primary-action" href="/docs/getting-started/quickstart">Open the quickstart <ArrowRight size={16} /></Link>
+              <Link className="primary-action" href="/docs/user-guide/use-reef">Open the guide <ArrowRight size={16} /></Link>
             </div>
           </div>
           <pre className="terminal"><code>{`export REEF_TOKEN="$(openssl rand -hex 16)"

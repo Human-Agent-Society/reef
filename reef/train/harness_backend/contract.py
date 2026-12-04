@@ -1,6 +1,6 @@
 """The method contract of harness evolution: what a method implements, and what each job gives it.
 
-A method is a :class:`Method`. Each job gives it one :class:`MethodJob`:
+A method is a :class:`HarnessAlgorithm`. Each job gives it one :class:`HarnessJob`:
 the job's :class:`~reef.train.harness_backend.workspace.Workspace`, where the
 harness's components and the job's material are files, and the
 :class:`Services`, the services that Reef runs for the method: model calls, the
@@ -26,7 +26,7 @@ from reef.evaluation.harness import RunRecord
 from reef.execution.sandbox.process import ProgramExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.gateway import ModelCalls
-from reef.harness.tasks.model_binding import ModelBindings
+from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree import HarnessTree, ValidationResult
 from reef.train.harness_backend.workspace import Workspace
 
@@ -100,7 +100,7 @@ class AgentExecution:
 class Services(ABC):
     """What a method may do in one job besides editing its workspace.
 
-    Purpose: the backend makes one per job and passes it to ``Method.run``.
+    Purpose: the backend makes one per job and passes it to ``HarnessAlgorithm.run``.
     """
 
     @property
@@ -108,7 +108,9 @@ class Services(ABC):
     def models(self) -> ModelBindings:
         """The model bindings: ``served`` (the model under test) and every ``evolution.models`` entry.
 
-        Every call spends from the job's budget and lands in the job's call record.
+        Every call spends from the job's budget
+        (``evolution.max_model_calls_per_step``) and lands in the job's call
+        record (``calls.json``).
         """
 
     @property
@@ -144,7 +146,8 @@ class Services(ABC):
         A run in the history that did not fail is reused, so asking again
         costs nothing; ask for more repeats to get new samples. Raise
         ``RuntimeError`` when the deployment configured no scorer, or when the
-        call needs more runs than the job's budget has left; the whole
+        call needs more runs than the job's budget
+        (``evolution.max_runs_per_step``) has left; the whole
         call is refused. Raise ``ValueError`` when ``tree`` fails ``check``, and
         ``TypeError`` when ``tasks`` is one string. A refused call adds nothing
         to the history.
@@ -170,7 +173,7 @@ class Services(ABC):
 
 
 @dataclass(frozen=True)
-class MethodJob:
+class HarnessJob:
     """What one job gives a method.
 
     Values: ``workspace`` is the job's directories: the head tree in
@@ -178,7 +181,7 @@ class MethodJob:
     and the harness's components are files there. ``services`` are the services
     that Reef runs for the method in this job: model calls, the call record,
     the tree check, the evaluation and the coding agent.
-    Purpose: the backend makes one per job and passes it to ``Method.run``.
+    Purpose: the backend makes one per job and passes it to ``HarnessAlgorithm.run``.
     """
 
     workspace: Workspace
@@ -186,11 +189,11 @@ class MethodJob:
 
     def __post_init__(self) -> None:
         if not isinstance(self.workspace, Workspace) or not isinstance(self.services, Services):
-            raise TypeError("MethodJob needs a Workspace and Services")
+            raise TypeError("HarnessJob needs a Workspace and Services")
 
 
-class Method(ConfiguredPlugin, ABC):
-    """Base class of a harness evolution method.
+class HarnessAlgorithm(ConfiguredPlugin, ABC):
+    """The base class of a harness recipe's ``algorithm``: the method that evolves the harness tree.
 
     Values: ``runs_agent`` is True for a method that runs the deployment's
     coding agent (``Services.run_agent`` or ``Services.agent``); only such a
@@ -212,7 +215,7 @@ class Method(ConfiguredPlugin, ABC):
     runs_without_agent: ClassVar[bool] = False
 
     @abstractmethod
-    def run(self, job: MethodJob) -> None:
+    def run(self, job: HarnessJob) -> None:
         """Edit ``job.workspace.harness`` into this job's candidate, or leave it unchanged to skip the job.
 
         Say what the job did in ``output/``: ``job.workspace.write_output``
@@ -220,4 +223,8 @@ class Method(ConfiguredPlugin, ABC):
         """
 
 
-__all__ = ["AgentExecution", "AgentOutcome", "Method", "MethodJob", "Services"]
+#: The older names of ``HarnessAlgorithm`` and ``HarnessJob``.
+Method = HarnessAlgorithm
+MethodJob = HarnessJob
+
+__all__ = ["AgentExecution", "AgentOutcome", "HarnessAlgorithm", "HarnessJob", "Method", "MethodJob", "Services"]

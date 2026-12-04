@@ -3,7 +3,7 @@
 The agent's model calls go through Reef's capture proxy, so every inference is a record on the service
 and its receipt comes back here. When the verifier scores the rollout, one report goes to
 ``/reef/report``: the reward as the score, the receipts as the references, and the task's name, path
-and digest under ``metadata.task``. A recipe's reported processor turns those records into training
+and digest under ``metadata.task``. A recipe's samples class turns those records into training
 samples the way it does for any report. The agent is the caller's choice: any name Harbor knows
 (``terminus-2`` unless told otherwise) or an import path, with the served model and the proxy filled
 into the ``{model}``, ``{base_url}`` and ``{api_key}`` placeholders of its configuration. The proxy
@@ -37,8 +37,9 @@ from reef_client.client import ReefClient, ReefClientError
 from reef.core.errors import InternalError
 from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest, RolloutRunner, RolloutScore
 from reef.core.tasks import HarborTaskError, TaskSplitError, manifest_task_paths, primary_reward, read_harbor_task
+from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
-from reef.execution.sandbox.task_environment import environment_config
+from reef.execution.sandbox.task_environment import HarborEnvironmentConfig, environment_config
 from reef.harness.capture import CaptureObserver, CaptureProxy
 
 #: Terminus 2 with its model and endpoint left to the binding, the same placeholders the adapter descriptors use.
@@ -135,17 +136,24 @@ class ReefEvalLab(TaskLab):
 COMMAND_FILE = "command.json"
 
 
-def verifier_timed_out(trial_uri: str | None) -> bool:
-    """Whether Harbor's result file for a local trial records that its verifier ran past its timeout."""
+def trial_exception_type(trial_uri: str | None) -> str | None:
+    """The class name of the error that ended a local trial, as Harbor's result file records it; None for a trial
+    that ended without an error, for a trial that is not local, and for a trial with no result file."""
     if not trial_uri or not trial_uri.startswith("file://"):
-        return False
+        return None
     # The URI is percent-encoded (Path.as_uri), so a work dir with a space or a non-ASCII name needs decoding.
     result_path = Path(urllib.request.url2pathname(urllib.parse.urlparse(trial_uri).path)) / "result.json"
-    # A trial whose harbor process was killed has no result file; its rollout stays unscored.
+    # A trial whose harbor process was killed has no result file.
     if not result_path.is_file():
-        return False
+        return None
     exception = json.loads(result_path.read_text(encoding="utf-8"))["exception_info"]
-    return exception is not None and exception["exception_type"] == "VerifierTimeoutError"
+    return None if exception is None else str(exception["exception_type"])
+
+
+def verifier_timed_out(trial_uri: str | None) -> bool:
+    """Whether Harbor's result file for a local trial records that its verifier ran past its timeout. A trial with no
+    result file stays unscored."""
+    return trial_exception_type(trial_uri) == "VerifierTimeoutError"
 
 
 def agent_command_exit(trial_uri: str | None) -> str:
@@ -258,10 +266,21 @@ class RolloutTurn:
 
 @dataclass(frozen=True)
 class TaskRollout:
-    """One rollout of a task: what the verifier said and what reached Reef.
+    """One Harbor task attempt and the score available to its caller.
 
-    ``turns`` holds the answered model calls of a rollout, in call order; a rollout that reports to
-    Reef has none, because its calls are records.
+    ``task_path`` and ``name`` identify the task. ``rollout_id`` identifies the attempt, and ``trial_uri`` locates its
+    trial when Harbor returned a URI. ``rewards`` contains the verifier's original named values. The runner sets
+    ``reward`` to the finite primary value, the configured verifier timeout score, or None when neither exists.
+    Zero is a score. A training caller can clear ``reward`` and set ``error`` when a captured call invalidates the
+    attempt. The original ``rewards`` stay available even when training excludes the attempt.
+
+    ``receipts`` and ``report_agent_record_ids`` identify acknowledged calls and accepted reports. ``failed_calls``
+    counts calls the runner could not capture successfully in its recording mode. ``turns`` holds answered calls
+    in completion order when the runner keeps their bodies. Recorded rollouts keep receipts instead.
+
+    When the runner keeps turns for training, ``model_call_statuses`` holds integer HTTP statuses from 100
+    through 599 in completion order, including failed calls. It selects tool-bearing calls if any exist, otherwise
+    all calls. If the trial returned an error, the final call also counts. Other runners leave this tuple empty.
     """
 
     task_path: Path
@@ -275,12 +294,19 @@ class TaskRollout:
     report_agent_record_ids: tuple[str, ...]
     trial_uri: str | None
     turns: tuple[RolloutTurn, ...] = ()
+    model_call_statuses: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.model_call_statuses, tuple) or any(
+            not isinstance(status, int) or not 100 <= status <= 599 for status in self.model_call_statuses
+        ):
+            raise ValueError("the captured model statuses must be a tuple of HTTP statuses")
 
     @property
     def is_infrastructure_failure(self) -> bool:
-        """Whether the rollout could not run: the sandbox, the agent or the verifier failed before it scored.
+        """True exactly when the attempt has no effective score and ``error`` gives the reason.
 
-        That is a failure of the infrastructure, not of the solver.
+        A run can fail before verification, or training can reject a verifier score after a model call failed.
         """
         return self.reward is None and bool(self.error)
 
@@ -320,7 +346,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
     recorded rollout.
 
     ``builds_templates`` false makes each trial and each environment build of an ``e2b`` runner start only from
-    templates that exist (``environment_config``); a runner on another environment refuses it.
+    templates that exist (``environment_config``); a runner on another environment refuses it. ``task_images`` gives
+    each trial of an ``e2b`` runner the prepared images of its task (``TaskImages.for_task``), which only a trusted
+    caller gives; a runner on another environment refuses it.
     """
 
     def __init__(
@@ -345,6 +373,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         capture_observer: CaptureObserver | None = None,
         keeps_turns: bool = True,
         builds_templates: bool = True,
+        task_images: TaskImages | None = None,
     ) -> None:
         for label, value in (
             ("reef_url", reef_url),
@@ -362,6 +391,8 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             raise TaskRolloutError("agent_host must be a non-empty host name or address")
         if not builds_templates and environment != "e2b":
             raise TaskRolloutError(f"only an e2b runner can refuse to build templates, not a {environment!r} runner")
+        if task_images is not None and environment != "e2b":
+            raise TaskRolloutError(f"only an e2b runner starts prepared images, not a {environment!r} runner")
         self.reef_url = reef_url.rstrip("/")
         self.scenario = scenario
         self.model = model
@@ -389,6 +420,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         self.concurrency = concurrency
         self.capture_observer = capture_observer
         self.builds_templates = builds_templates
+        self.task_images = task_images
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.lab: TaskLab = lab if lab is not None else ReefEvalLab(self.work_dir / "lab")
         self.client = ReefClient(self.reef_url, token=token)
@@ -426,11 +458,12 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         sandbox create can fail for a moment while the template is fine. When the second build fails too, no rollout
         of the task runs: each comes back as an infrastructure failure with the build's error. Docker needs no build
         first: Harbor builds one Docker image at a time. Two calls that run the same task at once can still build its
-        template together.
+        template together. A task with prepared images gets no build first (``builds_environment_first``).
 
         Raise ``ValueError`` before any rollout runs when a request names another harness or model than this
-        runner's, or a record directory: Harbor keeps each trial under ``work_dir``. Raise ``TaskRolloutError``
-        before any rollout runs when a request's task directory has no ``task.toml``.
+        runner's, a record directory, or a task that ``task_images`` does not list: Harbor keeps each trial under
+        ``work_dir``. Raise ``TaskRolloutError`` before any rollout runs when a request's task directory has no
+        ``task.toml``.
         """
         for request in requests:
             if request.harness != self.harness:
@@ -441,11 +474,14 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                 raise ValueError("this runner keeps each trial under its work_dir, not in a request's record_dir")
             if not (Path(request.task) / "task.toml").is_file():
                 raise TaskRolloutError(f"{request.task} is not a Harbor task directory: no task.toml")
+            if self.task_images is not None:
+                # The lookup raises for a task that the images do not list, before any rollout or build starts.
+                self.task_images.for_task(Path(request.task))
         task_paths = [Path(request.task) for request in requests]
         builds = {
             task_path: asyncio.ensure_future(self.build_task_environment(task_path, slots))
             for task_path, count in Counter(task_paths).items()
-            if count > 1 and self.environment in REMOTE_TASK_ENVIRONMENTS
+            if count > 1 and self.builds_environment_first(task_path)
         }
 
         async def run_one(task_path: Path) -> TaskRollout:
@@ -468,16 +504,33 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
 
         return list(await asyncio.gather(*(run_one(task_path) for task_path in task_paths)))
 
+    def trial_environment(self, task_path: Path) -> HarborEnvironmentConfig:
+        """The environment config of each trial and environment build of the task at ``task_path``: the time limits
+        of this runner's agent, its template rule, and the task's prepared images (``environment_config``)."""
+        return environment_config(
+            self.environment,
+            task_path,
+            self.agent,
+            builds_templates=self.builds_templates,
+            prepared_images=() if self.task_images is None else self.task_images.for_task(task_path),
+        )
+
+    def builds_environment_first(self, task_path: Path) -> bool:
+        """Whether the rollouts of the task at ``task_path`` wait for one environment build first
+        (``build_task_environment``): on a remote environment, for a task without prepared images. A prepared image
+        needs no build, and a rollout does not wait for an optional start of its environment. A task that
+        ``task_images`` does not list builds first, and its build fails (``trial_environment``)."""
+        if self.environment not in REMOTE_TASK_ENVIRONMENTS:
+            return False
+        return self.task_images is None or not self.task_images.has_images(task_path)
+
     async def build_task_environment(self, task_path: Path, slots: asyncio.Semaphore) -> str:
         """Start and stop the task's environment, holding one of ``slots``: "", or the error of the second failed try.
 
-        The build gets the environment config of the task's rollouts, which holds the time limits of this runner's
-        agent (``environment_config``).
+        The build gets the environment config of the task's rollouts (``trial_environment``).
         """
         error = ""
-        environment = environment_config(
-            self.environment, task_path, self.agent, builds_templates=self.builds_templates
-        )
+        environment = self.trial_environment(task_path)
         for _ in range(2):
             async with slots:
                 error = await self.lab.build_environment(task_path, overrides={"environment": environment})
@@ -491,7 +544,8 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             return RolloutScore.failed()
         return RolloutScore.scored(0.0 if rollout.reward is None else rollout.reward)
 
-    async def run_async(self, task_path: Path) -> TaskRollout:
+    async def run_async(self, task_path: Path, *, inference_url: str | None = None) -> TaskRollout:
+        """Run a trial. Route its model calls to inference_url when supplied."""
         task_path = Path(task_path)
         if not (task_path / "task.toml").is_file():
             raise TaskRolloutError(f"{task_path} is not a Harbor task directory: no task.toml")
@@ -499,7 +553,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         tags = {**self.labels, "task": task_path.name, "rollout": rollout_id}
         listen_host = "0.0.0.0" if self.agent_host else "127.0.0.1"
         proxy = CaptureProxy(
-            self.reef_url,
+            inference_url if inference_url is not None else self.reef_url,
             self.scenario,
             self.token,
             tags=tags,
@@ -514,11 +568,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             agent = bound_agent(self.agent, model=self.model, base_url=base_url, api_key=PLACEHOLDER_API_KEY)
             # The environment config reads the agent's own time limits, so a cloud sandbox lives for them. They are
             # numbers, which bound_agent leaves as they are, so the task's build gets the same config.
-            overrides: dict[str, object] = {
-                "environment": environment_config(
-                    self.environment, task_path, self.agent, builds_templates=self.builds_templates
-                )
-            }
+            overrides: dict[str, object] = {"environment": self.trial_environment(task_path)}
             if self.extra_instruction_paths:
                 overrides["extra_instruction_paths"] = [str(path) for path in self.extra_instruction_paths]
             row = await self.lab.run(task_path, agent, key=rollout_id, tags=tags, overrides=overrides)
@@ -564,6 +614,15 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                 # A refused report is this rollout's failure, not the caller's: the rollout comes back unreported
                 # with the reason, and the other rollouts in flight go on.
                 error = str(exc)
+        if self.is_unrecorded and self.keeps_turns and turns:
+            tool_calls = [
+                turn for turn in turns if isinstance(turn.get("request"), Mapping) and turn["request"].get("tools")
+            ]
+            if tool_calls and row.error and tool_calls[-1] is not turns[-1]:
+                tool_calls.append(turns[-1])
+            statuses = tuple(turn["status"] for turn in (tool_calls or turns))
+        else:
+            statuses = ()
         return TaskRollout(
             task_path=task_path,
             name=task_path.name,
@@ -576,6 +635,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             report_agent_record_ids=report_ids,
             trial_uri=row.trial_uri,
             turns=answered,
+            model_call_statuses=statuses,
         )
 
     def report(
@@ -628,7 +688,7 @@ def main(argv: Sequence[str] | None = None, *, lab: TaskLab | None = None) -> in
     parser.add_argument("--manifest", type=Path, help="a split manifest written by reef.core.tasks")
     parser.add_argument("--tasks-root", type=Path, help="the directory the manifest's task names live under")
     parser.add_argument("--side", choices=("train", "eval"), default="train", help="which side of the manifest")
-    parser.add_argument("--reef-url", required=True, help="the Reef service, e.g. http://127.0.0.1:8900")
+    parser.add_argument("--reef-url", required=True, help="the Reef server, e.g. http://127.0.0.1:8900")
     parser.add_argument("--scenario", required=True, help="the scenario the records and reports belong to")
     parser.add_argument("--model", required=True, help="the served model name the agent asks for")
     parser.add_argument("--token", default=os.environ.get("REEF_TOKEN") or None, help="defaults to REEF_TOKEN")

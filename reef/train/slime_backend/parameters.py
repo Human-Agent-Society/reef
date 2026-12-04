@@ -6,11 +6,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from reef.storage.job_data import JobDataKind
+from reef.storage.data.job_data import JobDataKind
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
 from reef.train.slime_backend.dataset import DatasetSettings
-from reef.train.slime_backend.objectives import resolve_objective
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import HarborSettings
 
 
@@ -29,14 +28,16 @@ def harbor_settings(parameters: Mapping[str, Any]) -> HarborSettings:
 class SlimeJobParameters:
     """The parameters of one Slime job.
 
-    Values: ``objective`` is a non-empty name or dotted reference that ``resolve_objective`` resolves.
-    ``learning_rate_schedule`` is the schedule that the job selects, or None to keep the active one. ``scheduling``
-    is the cut of the job's data into optimizer steps, which the objective accepts. ``save_interval`` is a positive
+    Values: ``objective`` is a non-empty name or ``package.module:Name`` reference; the component resolves it
+    (``SlimeJobs.job_parameters``). ``learning_rate_schedule`` is the schedule that the job selects, or None to keep
+    the active one. ``scheduling`` is the cut of the job's data into optimizer steps. ``save_interval`` is a positive
     int: the optimizer steps between two saved checkpoints, in rollouts for a dataset job, or None for one checkpoint
     when the job ends. ``dataset`` is the prompt dataset of a dataset job, or None. ``harbor`` says how to run the
     Harbor rollouts of a task job's tasks, or is None. It reads nothing of ``objective``, which says only how the
-    samples train. Purpose: ``from_parameters`` makes it from a job's parameters; ``SlimeJobs.check_job`` and
-    ``SlimeJobRunner.run`` read it.
+    samples train. ``load_optimizer_state`` says whether the workers load the optimizer state of the checkpoint that
+    the job continues: True loads it (the checkpoint must hold it), False starts Adam again, and None loads it when
+    the checkpoint holds it (``check_start_checkpoint``). Purpose: ``from_parameters`` makes it from a job's parameters; ``SlimeJobs.job_parameters`` checks
+    the objective, and ``SlimeJobs.check_job`` and ``SlimeJobRunner.run`` read it.
     """
 
     objective: str
@@ -45,12 +46,14 @@ class SlimeJobParameters:
     save_interval: int | None
     dataset: DatasetSettings | None
     harbor: HarborSettings | None
+    load_optimizer_state: bool | None = None
 
     def __post_init__(self) -> None:
+        if self.load_optimizer_state is not None and not isinstance(self.load_optimizer_state, bool):
+            raise ValueError("load_optimizer_state must be true, false or null")
         interval = self.save_interval
         if interval is not None and (isinstance(interval, bool) or not isinstance(interval, int) or interval <= 0):
             raise ValueError("save_interval must be a positive int")
-        resolve_objective(self.objective).validate_scheduling(self.scheduling)
 
     @classmethod
     def from_parameters(cls, parameters: Mapping[str, Any]) -> SlimeJobParameters:
@@ -60,20 +63,18 @@ class SlimeJobParameters:
             raise ValueError(f"Slime jobs accept no parameters {sorted(unknown)}")
         objective = parameters.get("objective")
         if not isinstance(objective, str) or not objective.strip():
-            raise ValueError("a Slime job needs the objective parameter: a name or a 'package.module:Objective' path")
-        schedule = parameters.get("learning_rate_schedule")
-        scheduling = parameters.get("scheduling", {})
-        if not isinstance(scheduling, Mapping) or set(scheduling) - set(StepScheduling.__dataclass_fields__):
             raise ValueError(
-                "the scheduling parameter must be an object of epochs, shuffle, remainder and packing_length"
+                "a Slime job needs the objective parameter: a name or a 'package.module:WeightAlgorithm' path"
             )
+        schedule = parameters.get("learning_rate_schedule")
         return cls(
             objective,
             None if schedule is None else LearningRateSchedule.from_dict(schedule),
-            StepScheduling(**scheduling),
+            StepScheduling.from_parameter(parameters.get("scheduling", {})),
             parameters.get("save_interval"),
             DatasetSettings.from_parameters(parameters) if "dataset" in parameters else None,
             harbor_settings(parameters) if "harbor" in parameters else None,
+            parameters.get("load_optimizer_state"),
         )
 
 
@@ -138,11 +139,20 @@ def slime_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
         "objective": {
             "type": "string",
             "minLength": 1,
-            "description": "A registered Slime objective, or a 'package.module:Objective' reference.",
+            "description": (
+                "An algorithm of the recipe, a built-in one, or a 'package.module:WeightAlgorithm' reference."
+            ),
         },
         "learning_rate_schedule": LEARNING_RATE_SCHEDULE_SCHEMA,
         "scheduling": SCHEDULING_SCHEMA,
         "save_interval": {"type": ["integer", "null"], "minimum": 1},
+        "load_optimizer_state": {
+            "type": ["boolean", "null"],
+            "description": (
+                "Whether the workers load the optimizer state of the checkpoint that the job continues: true needs "
+                "a checkpoint that holds it, false starts Adam again, and null loads it when the checkpoint holds it."
+            ),
+        },
     }
     if kind == "task":
         properties["harbor"] = HARBOR_SCHEMA

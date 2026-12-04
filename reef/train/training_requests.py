@@ -1,12 +1,13 @@
 """Training requests in the training request queue, not in the record store (RFC #1054).
 
 A training request (``POST /reef/train``) is control's work, not an observed record. Each request is one item
-of the ``requests`` work queue (``reef.storage.work_queue``):
+of the ``training_requests`` work queue (``reef.storage.coordination.work_queue``):
 
 - ``id`` is the request ID: the client's ``agent_record_id``, or a new one;
 - ``scenario`` and ``serial_key`` are its scenario, so the requests of one scenario settle in the order they came;
 - ``kind`` is ``training_request_kind(scenario)``, so control takes only the items of the scenario that it settles;
-- ``payload`` is the normalized request (``normalize_training_request_payload``).
+- ``payload`` is the request without its ID (``TrainingRequest.to_json``);
+- ``result`` is ``{"consumed": true}`` once a commit consumed the request (``RequestConsumed``).
 
 A request is queued until a training commit consumes it; then control finishes its item. A commit records the
 request in its ``metrics["training_request"]``, so the history of a request outlives its queue item, which
@@ -17,13 +18,15 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
-from typing import Any, cast
+from dataclasses import dataclass, replace
+from typing import Self
 
+from reef.core.messages import EmptyMessage, Message, MessageError
 from reef.core.training_request import TrainingRequest
-from reef.storage.records import RecordConflictError
-from reef.storage.work_queue import JsonValue, NewWork, WorkConflictError, WorkItem, WorkQueue
-from reef.train.trainer import Trainer
+from reef.core.values import JsonValue
+from reef.storage.coordination.contracts import QueueContract, WorkKind
+from reef.storage.coordination.work_queue import WorkConflictError, WorkItem, WorkQueue
+from reef.storage.scenario.records import RecordConflictError
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +41,69 @@ REQUEST_CANCELLED_ERROR = "cancelled by request"
 def training_request_kind(scenario: str) -> str:
     """The work-item kind of the requests of ``scenario``."""
     return f"training_request:{scenario}"
+
+
+@dataclass(frozen=True)
+class RequestConsumed(Message):
+    """The result of a ``training_requests`` item whose request a training commit consumed.
+
+    JSON keys:
+
+    - ``consumed`` (boolean): always true. No code reads it; the item's state ``finished`` says the same.
+
+    Purpose: control's ``ScenarioTrainingRequests.settle`` stores it when it finishes the item of a consumed request;
+    no code reads it.
+    """
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {"consumed": True}
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        if value.get("consumed") is not True:
+            raise MessageError("consumed must be true")
+        return cls()
+
+
+#: The one kind of item of the training request queue: a request of one scenario.
+TRAINING_REQUEST_KIND_CONTRACT = WorkKind(
+    "training_request:{scenario}",
+    "Train once on what the person asked for; the item ID is the request ID, and the item waits until a training "
+    "commit consumes the request.",
+    TrainingRequest,
+    RequestConsumed,
+    EmptyMessage,
+)
+
+#: The training request queue: control files each ``POST /reef/train`` request and gives it to the trainers.
+TRAINING_REQUESTS_CONTRACT = QueueContract(
+    TRAINING_REQUESTS_QUEUE,
+    "The training requests that wait for a commit, in the order they came, one serial key per scenario.",
+    producers=("control",),
+    consumers=("control",),
+    kinds=(TRAINING_REQUEST_KIND_CONTRACT,),
+    metadata={
+        REQUEST_FAILURE_KEY: "A string: what the failed step of the request said, or REQUEST_CANCELLED_ERROR when a "
+        "client cancelled it. Control writes it; the trainers then consume the request with a skip row and no job, "
+        "and a job of the request that control submits later is cancelled.",
+    },
+)
+
+
+def request_of(item: WorkItem) -> TrainingRequest:
+    """The training request of the queue item ``item``, with the item ID as its ID.
+
+    Raises:
+        MessageError: ``item`` is not a training request item, or its payload is not a valid request.
+    """
+    return replace(TRAINING_REQUEST_KIND_CONTRACT.payload_of(item), id=item.id)
+
+
+def request_failure(item: WorkItem) -> str | None:
+    """What the failed step of the request ``item`` said (``metadata["failure"]``), or None while no step failed."""
+    if REQUEST_FAILURE_KEY not in item.metadata:
+        return None
+    return str(item.metadata[REQUEST_FAILURE_KEY])
 
 
 @dataclass(frozen=True)
@@ -85,24 +151,24 @@ class ScenarioTrainingRequests:
     scenario: str
     worker_id: str = "control"
 
-    def file(self, request_id: str, payload: Mapping[str, Any]) -> WorkItem:
-        """Queue the request ``request_id`` with the normalized ``payload``; return its item.
+    def file(self, request: TrainingRequest) -> WorkItem:
+        """Queue ``request`` as the item with its ID; return the item.
 
-        The same ID with the same payload returns the item that exists; with another payload it raises
+        The same ID with the same request returns the item that exists; with another request it raises
         ``RecordConflictError``, as a record with the same ID and other content does.
         """
-        work = NewWork(
+        work = TRAINING_REQUEST_KIND_CONTRACT.new_work(
             TRAINING_REQUESTS_QUEUE,
-            request_id,
+            request.id,
             self.scenario,
             training_request_kind(self.scenario),
-            cast(dict[str, JsonValue], dict(payload)),
+            request,
             serial_key=self.scenario,
         )
         try:
             return self.queue.append(work)
         except WorkConflictError as exc:
-            raise RecordConflictError(f"request {request_id!r} already has different content") from exc
+            raise RecordConflictError(f"request {request.id!r} already has different content") from exc
 
     def get(self, request_id: str) -> WorkItem | None:
         """The item of the request ``request_id`` of this scenario, in any state, or None."""
@@ -112,7 +178,7 @@ class ScenarioTrainingRequests:
     def queued(self) -> tuple[TrainingRequest, ...]:
         """The requests that no commit consumed yet, oldest first."""
         return tuple(
-            TrainingRequest.from_dict(item.payload, request_id=item.id)
+            request_of(item)
             for item in self.queue.items(
                 TRAINING_REQUESTS_QUEUE, scenario=self.scenario, kind=training_request_kind(self.scenario)
             )
@@ -130,18 +196,18 @@ class ScenarioTrainingRequests:
         request that a commit consumed does not change. Return the item as it was before the call, or None when the
         scenario has no such request."""
         item = self.get(request_id)
-        if item is not None and not item.final and REQUEST_FAILURE_KEY not in item.metadata:
+        if item is not None and not item.final and request_failure(item) is None:
             self.mark_failed(request_id, REQUEST_CANCELLED_ERROR)
         return item
 
     def failures(self) -> dict[str, str]:
         """What the failed step of each queued request said, by ID; a request whose step did not fail has none."""
         return {
-            item.id: str(item.metadata[REQUEST_FAILURE_KEY])
+            item.id: failure
             for item in self.queue.items(
                 TRAINING_REQUESTS_QUEUE, scenario=self.scenario, kind=training_request_kind(self.scenario)
             )
-            if not item.final and REQUEST_FAILURE_KEY in item.metadata
+            if not item.final and (failure := request_failure(item)) is not None
         }
 
     def settle(self, consumed: Iterable[str]) -> None:
@@ -161,30 +227,22 @@ class ScenarioTrainingRequests:
                     "scenario %r: request %s is held elsewhere; it settles later", self.scenario, request.id
                 )
                 return
-            self.queue.finish(TRAINING_REQUESTS_QUEUE, item.id, self.worker_id, {"consumed": True})
-
-    def give(self, trainers: Iterable[Trainer]) -> None:
-        """Give every trainer of ``trainers`` the queued requests that none of them consumed, and finish the items
-        of those that one consumed (``settle``). A trainer's commit, or its recovery, consumes a request."""
-        trainers = tuple(trainers)
-        queued = self.queued()
-        ids = [request.id for request in queued]
-        consumed: set[str] = set()
-        for trainer in trainers:
-            consumed |= trainer.consumed_among(ids)
-        self.settle(consumed)
-        pending = tuple(request for request in queued if request.id not in consumed)
-        failures = self.failures()
-        for trainer in trainers:
-            trainer.queue_requests(pending, failures)
+            self.queue.finish(
+                TRAINING_REQUESTS_QUEUE, item.id, self.worker_id, RequestConsumed().to_json(), claim=item
+            )
 
 
 __all__ = [
     "REQUEST_CANCELLED_ERROR",
     "REQUEST_FAILURE_KEY",
+    "TRAINING_REQUESTS_CONTRACT",
     "TRAINING_REQUESTS_QUEUE",
+    "TRAINING_REQUEST_KIND_CONTRACT",
     "RequestCancel",
+    "RequestConsumed",
     "ScenarioTrainingRequests",
     "TrainingRequestQueue",
+    "request_failure",
+    "request_of",
     "training_request_kind",
 ]

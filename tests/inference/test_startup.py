@@ -22,13 +22,19 @@ from tests.support.runtime_stubs import (
 )
 from tests.support.serving import Engines
 
+from reef.api.app import create_app
+from reef.api.inference.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import Artifact, SnapshotRef
+from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.live_objects import LiveObjects
+from reef.control.workers import serving
+from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ScenarioDeletedError
-from reef.core.served_models import ScheduledStop, ServedArtifact
-from reef.dispatcher import Dispatcher, serving
-from reef.dispatcher.serving import ServingWorker
+from reef.core.messages import MessageError
+from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
 from reef.inference.checkpoint_slots import CheckpointSlotsRuntime
+from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.interfaces import (
     FixedEngineClients,
@@ -41,13 +47,18 @@ from reef.inference.serving import FullWeightServingRuntime, OpenedEngines
 from reef.inference.startup import StartupFailedError, StartupStoppedError, redeploying, report_startup, stopping
 from reef.recipe.base import Recipe
 from reef.recipe.composite import CompositeRecipe
-from reef.scenario.live_objects import LiveObjects
-from reef.service.app import create_app
-from reef.service.inference_service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
-from reef.storage.served_models import REDEPLOY, SERVING_KIND, SERVING_QUEUE
-from reef.storage.sql_coordination import memory_coordination, open_coordination
-from reef.storage.sqlite import SQLiteScenarioStorage
-from reef.storage.work_queue import WorkLeaseLostError
+from reef.storage.coordination.served_models import (
+    INFERENCE_OWNER_QUEUE,
+    REDEPLOY,
+    REPLACED,
+    SERVE_ARTIFACT_KIND,
+    SERVING_KIND,
+    SERVING_QUEUE,
+    STOP_SERVING_KIND,
+)
+from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
+from reef.storage.sql.coordination.store import memory_coordination, open_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 STATUS = "/reef/scenarios/math/inference/status"
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hello"}]}
@@ -435,6 +446,91 @@ def test_a_standby_recovers_completed_selections_after_the_owner_stops(startup, 
 
 
 @pytest.mark.unit
+def test_a_new_owner_removes_the_routes_at_another_url_before_it_opens_its_runtime(startup, tmp_path, monkeypatch):
+    control, worker, runtime, _ = startup
+    control.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    routes = control.coordination.served_models
+    assert {served.url for served in routes.read_scenario("math").values()} == {runtime.base_url}
+    worker.stop()
+    # A restart gives the engines of the new stack another port.
+    replacement = StubInferenceRuntime("http://replacement-runtime")
+    opening, opened = threading.Event(), threading.Event()
+
+    def open_slowly():
+        opening.set()
+        assert opened.wait(10)
+
+    monkeypatch.setattr(replacement, "open", open_slowly)
+    live = live_objects(StubTrainingComponent(tmp_path / "replacement"), replacement)
+    standby = ServingWorker(TestPolicyRecipe(), live, worker.backends, control.coordination, worker_id="standby")
+    # As in production, the replica reaches a row at a URL that its runtime does not serve through a plain proxy.
+    clients = DeploymentEngineClients(replacement, provider_key=None, timeout_seconds=5)
+    inference_app = build_inference_app(routes, control.storage, clients, tokens=None)
+
+    async def run() -> None:
+        async with TestClient(TestServer(inference_app)) as client:
+            work = asyncio.create_task(asyncio.to_thread(standby.run_once))
+            try:
+                assert await asyncio.to_thread(opening.wait, 2)
+                assert (await (await client.get(STATUS)).json())["state"] == "starting"
+                waiting = await client.post("/v1/chat/completions", headers={"x-reef-scenario": "math"}, json=CHAT)
+                assert waiting.status == 503 and waiting.headers["Retry-After"] == "30"
+                assert (await waiting.json())["error"]["type"] == "inference_starting"
+                assert routes.read_scenario("math") == {}
+            finally:
+                opened.set()
+                assert await asyncio.wait_for(work, 5)
+            assert {served.url for served in routes.read_scenario("math").values()} == {replacement.base_url}
+
+    try:
+        asyncio.run(run())
+    finally:
+        opened.set()
+        standby.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("adopts", [True, False])
+def test_a_new_owner_offers_its_runtime_only_the_routes_at_its_url(startup, tmp_path, monkeypatch, adopts):
+    control, worker, runtime, _ = startup
+    control.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    routes = control.coordination.served_models
+    own = routes.read_scenario("math")["active"]
+    # The selection also has a row under its artifact ID; move that row to another URL.
+    foreign = replace(own, url="http://other-engine")
+    routes.write(ScenarioModel("math", own.artifact_id), foreign, control_lease_number=control.publisher.lease_number)
+    worker.stop()
+    replacement = StubInferenceRuntime(runtime.base_url)
+    during_open, offered, at_activation = [], [], []
+    activate = replacement.activate_checkpoint
+
+    def activate_checkpoint(artifact, *, scenario=None):
+        at_activation.append(dict(routes.read_scenario("math")))
+        return activate(artifact, scenario=scenario)
+
+    monkeypatch.setattr(replacement, "open", lambda: during_open.append(dict(routes.read_scenario("math"))))
+    monkeypatch.setattr(replacement, "adopt", lambda served: offered.append(served) or adopts)
+    monkeypatch.setattr(replacement, "activate_checkpoint", activate_checkpoint)
+    live = live_objects(StubTrainingComponent(tmp_path / "replacement"), replacement)
+    standby = ServingWorker(TestPolicyRecipe(), live, worker.backends, control.coordination, worker_id="standby")
+    try:
+        assert standby.run_once()
+    finally:
+        standby.stop()
+    # The route at another URL went before the open; the runtime got the other one after it.
+    assert during_open == [{"active": own}] and offered == [own]
+    # A route that the runtime did not take over went after the open.
+    assert at_activation == [{"active": own} if adopts else {}]
+    assert foreign in {stop.served for stop in routes.due_stops(float("inf"))}
+    items = control.coordination.work_queue.items(SERVING_QUEUE, scenario="math", kind=SERVING_KIND)
+    assert [item.metadata for item in items].count({"recovery": True}) == 1
+
+
+@pytest.mark.unit
 def test_a_fresh_owner_opens_the_runtime_before_cleanup(startup, tmp_path):
     control, worker, runtime, _ = startup
     control.create_scenario("math")
@@ -455,6 +551,24 @@ def test_a_fresh_owner_opens_the_runtime_before_cleanup(startup, tmp_path):
         assert replacement.opens == 1 and replacement.stops == [served]
     finally:
         standby.stop()
+
+
+@pytest.mark.unit
+def test_a_stop_item_whose_stop_after_is_no_number_fails_before_it_stops_an_engine(startup):
+    # A stored true once equalled the due stop's 1.0: the worker stopped the engine and then failed the item.
+    control, worker, runtime, _ = startup
+    control.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    [served] = set(control.coordination.served_models.read_scenario("math").values())
+    control.delete_scenario("math")
+    routes = control.coordination.served_models
+    routes.schedule_stop(ScheduledStop(served, 1.0), control_lease_number=control.publisher.lease_number)
+    payload = {"served": served.to_json(), "stop_after": True}
+    item = worker.queue.append(NewWork(SERVING_QUEUE, "stop:bad", "serving", STOP_SERVING_KIND, payload))
+    with pytest.raises(MessageError, match="stop_after must be a finite number"):
+        worker.run_item(item, threading.Event())
+    assert runtime.stops == []
 
 
 @pytest.mark.unit
@@ -700,10 +814,10 @@ def test_the_worker_logs_its_ownership_its_opening_and_each_activation(startup, 
     control, worker, runtime = startup[0], startup[1], startup[2]
     runtime.release.set()
     control.create_scenario("math")
-    with caplog.at_level("INFO", logger="reef.dispatcher.serving"):
+    with caplog.at_level("INFO", logger="reef.control.workers.serving"):
         assert worker.run_once()
         worker.stop()
-    messages = [record.getMessage() for record in caplog.records if record.name == "reef.dispatcher.serving"]
+    messages = [record.getMessage() for record in caplog.records if record.name == "reef.control.workers.serving"]
     assert any("holds runtime ownership" in message for message in messages)
     assert any("opened the inference runtime" in message for message in messages)
     assert any("kept 0 of 0 routes from before" in message for message in messages)
@@ -786,14 +900,14 @@ def test_a_redeploy_stops_the_held_start_and_the_next_control_round_keeps_it(sto
     held = threading.Thread(target=worker.run_once)
     held.start()
     assert runtime.entered.wait(2)
-    control.redeploy("math")
+    control.serving.redeploy("math")
     redeploy = routes.current_request("math")
     assert redeploy.id != first.id and REDEPLOY in redeploy.payload
     # The held start stops within seconds, not when the engine would have started.
     held.join(5)
     assert not held.is_alive()
     stopped = control.coordination.work_queue.read(SERVING_QUEUE, first.id)
-    assert (stopped.state, stopped.error) == ("failed", serving.REPLACED)
+    assert (stopped.state, stopped.error) == ("failed", REPLACED)
     # A control round compares the payloads without the redeploy number, so it keeps the redeploy request.
     control.publisher.run_once()
     assert routes.current_request("math").id == redeploy.id
@@ -820,6 +934,162 @@ def test_the_runtime_s_slots_start_that_many_scenarios_at_once(stoppable):
     while time.monotonic() < deadline and not all(routes.read_scenario(name) for name in ("math", "code")):
         time.sleep(0.02)
     assert all(routes.read_scenario(name) for name in ("math", "code"))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stoppable", [2], indirect=True)
+@pytest.mark.parametrize("standalone", [False, True], ids=["selection", "evaluation"])
+def test_retirement_preserves_an_endpoint_that_another_slot_serves(stoppable, monkeypatch, standalone):
+    control, worker, runtime = stoppable
+    runtime.release.set()
+    control.create_scenario("math")
+    assert worker.run_once()
+    worker.item_threads[-1].join(5)
+    routes = control.coordination.served_models
+    served = routes.read_scenario("math")["active"]
+    selection = routes.current_request("math").payload["selection"]
+    control.serving.set_served("math", {})
+    if standalone:
+        monkeypatch.setattr(runtime, "serve_artifact", lambda artifact, scenario, serving_config: served)
+        worker.queue.append(
+            NewWork(
+                SERVING_QUEUE,
+                "evaluation-candidate",
+                "math",
+                SERVE_ARTIFACT_KIND,
+                {"selection": selection, "component": "weights"},
+            )
+        )
+    else:
+        control.serving.set_served("math", {served.artifact_id: 100})
+
+    finishing = threading.Event()
+    publish = threading.Event()
+    retirement_waiting = threading.Event()
+    retired = threading.Event()
+    finish = worker.finish_item
+    wait = worker.serving_work_changed.wait
+
+    def wait_for_result(timeout=None):
+        retirement_waiting.set()
+        return wait(timeout)
+
+    def finish_item(item, result):
+        if item.kind != STOP_SERVING_KIND:
+            finishing.set()
+            assert publish.wait(15)
+        finish(item, result)
+        if item.kind == STOP_SERVING_KIND:
+            retired.set()
+
+    monkeypatch.setattr(worker, "finish_item", finish_item)
+    monkeypatch.setattr(worker.serving_work_changed, "wait", wait_for_result)
+    assert worker.run_once()
+    try:
+        assert finishing.wait(5)
+        routes.schedule_stop(ScheduledStop(served, 0), control_lease_number=control.publisher.lease_number)
+        assert worker.run_once()
+        assert retirement_waiting.wait(5)
+    finally:
+        publish.set()
+    assert retired.wait(5)
+    if standalone:
+        item = worker.queue.read(SERVING_QUEUE, "evaluation-candidate")
+        assert item.result == {"served": served.to_json()}
+    else:
+        assert routes.read_scenario("math")["active"] == served
+    assert routes.due_stops(time.time()) == ()
+    assert runtime.stops == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("lost_queue", [SERVING_QUEUE, INFERENCE_OWNER_QUEUE])
+def test_lease_loss_stops_the_start_of_a_candidate(tmp_path, monkeypatch, lost_queue):
+    # Two slots, so that each item runs on its own thread.
+    runtime = StoppableRuntime(2)
+    runtime.release.set()
+    recipe = TestPolicyRecipe()
+    live = live_objects(StubTrainingComponent(tmp_path / "checkpoints", shares_scenarios=True), runtime)
+    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    # A short lease, so that the worker finds the cancellation within the test.
+    coordination = memory_coordination(lease_seconds=0.3)
+    control = Dispatcher(
+        recipe,
+        backends,
+        live=live,
+        scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+        coordination=coordination,
+        components=frozenset({"control"}),
+        local_artifact_dir=tmp_path / "control",
+    )
+    worker = ServingWorker(
+        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+    )
+    started, stopped, release = threading.Event(), threading.Event(), threading.Event()
+
+    def serve_artifact(artifact, scenario, serving_config):
+        started.set()
+        while not stopping():
+            if release.wait(0.02):
+                return
+        stopped.set()
+        raise StartupStoppedError
+
+    try:
+        control.create_scenario("math")
+        assert worker.run_once()
+        worker.item_threads[-1].join(5)
+        monkeypatch.setattr(runtime, "serve_artifact", serve_artifact)
+        selection = coordination.served_models.current_request("math").payload["selection"]
+        payload = {"selection": selection, "component": "weights"}
+        worker.queue.append(NewWork(SERVING_QUEUE, "evaluation-candidate", "math", SERVE_ARTIFACT_KIND, payload))
+        assert worker.run_once()
+        assert started.wait(5)
+        item_id = "evaluation-candidate" if lost_queue == SERVING_QUEUE else worker.owner.item.id
+        worker.queue.cancel(lost_queue, item_id, "the claim ended")
+        assert stopped.wait(5)
+        worker.item_threads[-1].join(5)
+        item = worker.queue.read(SERVING_QUEUE, "evaluation-candidate")
+        if lost_queue == SERVING_QUEUE:
+            assert (item.state, item.error) == ("failed", "the claim ended")
+        else:
+            assert item.state != "finished"
+    finally:
+        release.set()
+        worker.stop()
+        control.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stoppable", [2], indirect=True)
+def test_one_candidate_start_serves_the_items_made_before_it(stoppable, monkeypatch):
+    control, worker, runtime = stoppable
+    runtime.release.set()
+    control.create_scenario("math")
+    assert worker.run_once()
+    worker.item_threads[-1].join(5)
+    routes = control.coordination.served_models
+    served = routes.read_scenario("math")["active"]
+    starts = []
+    monkeypatch.setattr(
+        runtime, "serve_artifact", lambda artifact, scenario, serving_config: starts.append(scenario) or served
+    )
+    payload = {"selection": routes.current_request("math").payload["selection"], "component": "weights"}
+
+    def serve(item_id):
+        assert worker.run_once()
+        worker.item_threads[-1].join(5)
+        return worker.queue.read(SERVING_QUEUE, item_id)
+
+    for item_id in ("first", "second"):
+        worker.queue.append(NewWork(SERVING_QUEUE, item_id, "math", SERVE_ARTIFACT_KIND, payload))
+    first, second = serve("first"), serve("second")
+    # The second rollout asked before the first start began, so that start serves it.
+    assert first.result == second.result == {"served": served.to_json()}
+    assert starts == ["math"]
+    worker.queue.append(NewWork(SERVING_QUEUE, "third", "math", SERVE_ARTIFACT_KIND, payload))
+    assert serve("third").result == {"served": served.to_json()}
+    assert starts == ["math", "math"]
 
 
 @pytest.mark.unit
@@ -854,7 +1124,7 @@ def stop_all_serving(control, worker, runtime):
     assert worker.run_once()
     artifact_id = control.get_or_create_scenario("math").serving_artifact_id()
     [served] = set(control.coordination.served_models.read_scenario("math").values())
-    assert control.set_served("math", {}) == {"served": {}}
+    assert control.serving.set_served("math", {}) == {"served": {}}
     return artifact_id, served
 
 
@@ -866,7 +1136,7 @@ def test_a_redeploy_of_a_scenario_that_serves_nothing_starts_no_engine(startup):
     withdrawn = routes.current_request("math")
     assert withdrawn.state == "finished" and not withdrawn.payload
 
-    control.redeploy("math")
+    control.serving.redeploy("math")
     control.publisher.run_once()
     assert routes.current_request("math").id == withdrawn.id
     # The worker has no serving work, and the runtime activated only the first start.
@@ -917,7 +1187,7 @@ def test_a_restart_of_a_scenario_that_serves_nothing_starts_no_engine(tmp_path):
         assert not restarted.get_or_create_scenario("math").serves
         restarted.publisher.run_once()
         assert not restarted_worker.run_once()
-        restarted.redeploy("math")
+        restarted.serving.redeploy("math")
         assert not restarted_worker.run_once()
         assert routes.current_request("math").id == withdrawn.id
         assert restarted_runtime.opens == 0 and restarted_runtime.activated == []
@@ -944,17 +1214,17 @@ def test_a_scenario_that_stopped_all_serving_activates_the_same_artifact_again(s
 
     # Before the stop of its endpoint is due, the engine still serves the artifact: the route comes back, and the
     # runtime loads nothing.
-    assert control.set_served("math", {artifact_id: 100}) == {"served": {artifact_id: 100}}
+    assert control.serving.set_served("math", {artifact_id: 100}) == {"served": {artifact_id: 100}}
     assert worker.run_once()
     assert routes.read_scenario("math")["active"] == served
     assert len(runtime.activated) == 1 and runtime.stops == []
 
     # After the runtime stopped the endpoint, the same artifact needs a new activation.
-    control.set_served("math", {})
+    control.serving.set_served("math", {})
     routes.schedule_stop(ScheduledStop(served, 0), control_lease_number=control.publisher.lease_number)
     assert worker.run_once()
     assert runtime.stops == [served]
-    control.set_served("math", {artifact_id: 100})
+    control.serving.set_served("math", {artifact_id: 100})
     assert worker.run_once()
     assert len(runtime.activated) == 2
     assert routes.read_scenario("math")["active"] == served
@@ -988,7 +1258,7 @@ def test_checkpoint_slots_keep_a_withdrawn_checkpoint_until_its_stop_and_then_lo
 
         # The scenario serves nothing. Its withdrawn route waits for its stop, so the release of what no route uses
         # runs and keeps the checkpoint in its slot.
-        assert control.set_served("math", {}) == {"served": {}}
+        assert control.serving.set_served("math", {}) == {"served": {}}
         assert not worker.run_once()
         assert not worker.release_due and runtime.bindings == {artifact_id: served}
 
@@ -997,7 +1267,7 @@ def test_checkpoint_slots_keep_a_withdrawn_checkpoint_until_its_stop_and_then_lo
         routes.schedule_stop(ScheduledStop(served, 0), control_lease_number=control.publisher.lease_number)
         assert worker.run_once()
         assert runtime.bindings == {} and worker.activated == {} and first.backend.events[-1] == "pause"
-        control.set_served("math", {artifact_id: 100})
+        control.serving.set_served("math", {artifact_id: 100})
         assert worker.run_once()
         restored = routes.read_scenario("math")["active"]
         assert restored == runtime.bindings[artifact_id] and restored != served and restored.url == served.url

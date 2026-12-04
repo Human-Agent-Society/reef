@@ -16,8 +16,9 @@ from typing import Any
 
 from reef.core.config import Settings, config_option
 from reef.core.errors import ConfigError
+from reef.core.evaluation import Evaluation
 from reef.core.tasks import TaskSplitError, manifest_task_paths
-from reef.evaluation.harness import EvaluationSettings
+from reef.evaluation.harness import EvaluationSettings, policy_name_of
 from reef.execution.executor.config import ExecutorSettings
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.tree import HarnessTree
@@ -32,7 +33,7 @@ class EvolutionSettings(Settings):
 
     Values: ``adapter`` names an adapter ``reef.harness.adapters.get_adapter``
     resolves. ``seed`` is the directory of the first tree, ``None`` for the
-    empty tree. ``method`` is a plugin setting that names a ``Method``.
+    empty tree. ``method`` is a plugin setting that names a ``HarnessAlgorithm``.
     ``models`` maps a name other than ``served`` to a model section (``url``,
     ``model``, ``api_key_env``); ``model_metadata`` maps a model name to its
     metadata. ``state_dir`` is the directory of every scenario's history
@@ -49,25 +50,89 @@ class EvolutionSettings(Settings):
     ``HarnessTrainingComponent`` builds itself and each backend from it.
     """
 
-    method: str | Mapping[str, Any] | None = config_option(None, help="The Method that evolves the tree.")
-    adapter: str = config_option("pi", help="The harness adapter the tree renders for.")
-    seed: str | None = config_option(None, help="The directory of the first tree; none starts empty.")
+    method: str | Mapping[str, Any] | None = config_option(
+        None,
+        help=(
+            "The HarnessAlgorithm that evolves the tree, a package.module:ClassName with its config. Required: the "
+            "training service refuses to start without it."
+        ),
+    )
+    adapter: str = config_option(
+        "pi",
+        help=(
+            "The harness adapter the tree renders for: pi, opencode, claude, codex, dsh, hermes, native, "
+            "python, or an adapter of the reef.harness_adapters entry point."
+        ),
+    )
+    seed: str | None = config_option(
+        None,
+        help=(
+            "The directory of the first tree, relative to Reef's working directory; none starts empty. "
+            "Startup refuses a tree that fails the adapter's validation, a symbolic link, and a file that"
+            " is not UTF-8 text."
+        ),
+    )
     binary: str | None = config_option(None, help="The harness binary; none installs the adapter's pinned one.")
     models: Mapping[str, Any] = config_option(
-        default_factory=dict, help="The method's own models by name: url, model and api_key_env."
+        default_factory=dict,
+        help=(
+            "The method's own models by name: url, model, optional api (openai, responses or "
+            "anthropic), timeout_s, and api_key or api_key_env. The name served is refused."
+        ),
     )
-    model_metadata: Mapping[str, Any] = config_option(default_factory=dict, help="Model metadata by model name.")
-    state_dir: str = config_option(".reef/harness", help="Each scenario's history and job records.")
-    max_steps: int = config_option(0, help="The most automatic jobs. 0 sets no limit.")
+    model_metadata: Mapping[str, Any] = config_option(
+        default_factory=dict,
+        help=(
+            "Model metadata by exact model name: context_window, a positive token count, and reasoning, a"
+            " boolean. Only the codex adapter reads it, before provider discovery."
+        ),
+    )
+    state_dir: str = config_option(
+        ".reef/harness",
+        help=(
+            "The directory of each scenario's history and job records. A relative path resolves against "
+            "the working directory of the Reef process."
+        ),
+    )
+    max_steps: int = config_option(
+        0,
+        help=(
+            "The most jobs before Reef skips automatic jobs; request, skipped and failed jobs count, and "
+            "a training request still runs. 0 sets no limit."
+        ),
+    )
     max_failure_streak: int = config_option(
         0, help="Skip automatic jobs after this many rejections in a row. 0 sets no limit."
     )
     max_model_calls_per_step: int = config_option(0, help="The most model calls of one job. 0 sets no limit.")
-    max_runs_per_step: int = config_option(0, help="The most runs a method runs in one job. 0 sets no limit.")
-    executor: str = config_option("local", help="Where tasks run: local, sandbox or e2b.")
-    sandbox: Mapping[str, Any] | None = config_option(None, help="The sandbox settings of the run executor.")
+    max_runs_per_step: int = config_option(
+        0,
+        help=(
+            "The most runs a method's services.evaluate starts in one job; reused runs and the job's own "
+            "evaluation do not count. 0 sets no limit."
+        ),
+    )
+    executor: str = config_option(
+        "local",
+        help=(
+            "Where tasks run: local, sandbox, e2b, modal, or the package.module:ClassName of another cloud sandbox "
+            "provider (a RemoteExecutor subclass)."
+        ),
+    )
+    sandbox: Mapping[str, Any] | None = config_option(
+        None,
+        help=(
+            "The sandbox settings of the run executor: egress_hosts, limits and env_from for sandbox; the"
+            " provider's options, forward_ports and env_from for a cloud sandbox."
+        ),
+    )
     agent: Mapping[str, Any] | None = config_option(
-        None, help="The coding agent a method runs: adapter, binary, sandbox and timeout_s."
+        None,
+        help=(
+            "The coding agent a method runs: adapter, binary, sandbox and timeout_s. sandbox is bwrap or "
+            "seatbelt (the host's local sandbox), none, e2b, modal or a package.module:ClassName as for executor. "
+            "Unset runs no agent, and startup refuses a method that needs one."
+        ),
     )
 
     def __post_init__(self) -> None:
@@ -130,8 +195,10 @@ class HarnessSettings:
 
     Values: ``evolution`` and ``evaluation`` are the parsed sections. ``seed`` is the first tree of a new scenario,
     the files of ``evolution.seed``. ``worker_executor`` places the run workers (``execution.evolution``).
-    ``runs_offline`` is True when the jobs roll out the imported train tasks. Every field is a value that the
-    deployment config states; the settings hold no object that runs.
+    ``runs_offline`` is True when the jobs roll out the imported train tasks. ``policy`` is the evaluation
+    class that the recipe names (``HarnessEvolutionRecipe.evaluation``), whose policy name (``policy_name_of``) is
+    ``evaluation.policy``; None is the built-in class of ``evaluation.policy``. Every other field is a value that
+    the deployment config states; the settings hold no object that runs.
     Purpose: ``HarnessEvolutionRecipe.harness_settings`` makes one from the recipe's fields, and
     ``HarnessTrainingComponent`` builds itself and the backend, the evaluator and the selection policy of each
     scenario component from it.
@@ -142,6 +209,14 @@ class HarnessSettings:
     seed: HarnessTree = field(default_factory=lambda: HarnessTree({}))
     worker_executor: ExecutorSettings = field(default_factory=ExecutorSettings)
     runs_offline: bool = False
+    policy: type[Evaluation] | None = None
+
+    def __post_init__(self) -> None:
+        if self.policy is not None and policy_name_of(self.policy) != self.evaluation.policy:
+            raise ConfigError(
+                f"the recipe's evaluation {self.policy.__name__} is a {policy_name_of(self.policy)!r} policy: "
+                f"evolution.evaluation.policy must be {policy_name_of(self.policy)}, not {self.evaluation.policy}"
+            )
 
     def task_directories(self, descriptor: AdapterDescriptor) -> bool:
         """Whether the runs play Harbor task directories rather than prompts: always for an adapter whose

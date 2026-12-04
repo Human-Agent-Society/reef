@@ -23,7 +23,9 @@ from weakref import WeakKeyDictionary
 from tests.support.strategies import resolve_method, resolve_task_scorer
 from tests.support.trajectories import recorded_trajectory
 
+from reef.api.assembly.server import with_harness_components
 from reef.artifact.artifact import ArtifactNotFoundError
+from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginReference
 from reef.evaluation.harness import EvaluationSettings, History, TaskCollector, TaskScorer
@@ -31,23 +33,21 @@ from reef.execution.executor.config import ExecutorSettings
 from reef.execution.sandbox.config import build_executor
 from reef.execution.sandbox.process import ProgramExecutor
 from reef.harness.adapters import get_adapter
-from reef.harness.tasks.model_binding import ModelBinding, ModelBindings
-from reef.harness.tasks.run import TaskResult
+from reef.harness.runs.model_binding import ModelBinding, ModelBindings
+from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.recipe import Recipe
 from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.scenario.live_objects import LiveObjects, harness_models
-from reef.service.assembly import with_harness_components
+from reef.recipe.stages import PipelineSettings
 from reef.train.backend import ArtifactTextFiles, CommittedArtifacts
-from reef.train.harness_backend import AgentExecution, Method, MethodJob, Workspace
+from reef.train.harness_backend import AgentExecution, HarnessAlgorithm, HarnessJob, Workspace
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.calls import JobCalls
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.services import JobServices
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.pipeline import PipelineSettings
 
 #: The fake pi scores itself: its session event carries the rendered rules text, so a scorer can prefer a tree whose
 #: rules hold the marker.
@@ -151,7 +151,7 @@ def harness_recipe(
         evolution=EvolutionSettings(
             **{"binary": str(make_pi_binary(tmp_path)), "state_dir": str(tmp_path / "harness"), **evolution}
         ),
-        evaluation=EvaluationSettings(tasks=tasks, **dict(evaluation or {})),
+        evaluation_settings=EvaluationSettings(tasks=tasks, **dict(evaluation or {})),
         seed=seed,
         worker_executor=ExecutorSettings() if worker_executor is None else worker_executor,
         models=dict(models or {}),
@@ -296,13 +296,13 @@ def traced(*prompts: str, clients: tuple[str | None, ...] = ()) -> tuple[Traject
     )
 
 
-class IdleMethod(Method):
+class IdleMethod(HarnessAlgorithm):
     """A method that leaves the tree unchanged, so each of its jobs skips.
 
     Purpose: ``evolution_config`` names it, for a test that builds a recipe from its config and never runs a job.
     """
 
-    def run(self, job: MethodJob) -> None:
+    def run(self, job: HarnessJob) -> None:
         return None
 
 

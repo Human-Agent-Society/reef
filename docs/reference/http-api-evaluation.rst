@@ -1,0 +1,305 @@
+HTTP API: evaluation
+====================
+
+An artifact evaluation runs a model artifact on the Harbor tasks of the scenario's ``eval`` split; what the scenario
+serves does not change. Each rollout runs one task once in a sandbox and stores its score. Its model calls are record
+items of the owner that never train and outlive record retention. The runtime needs ``serves_any_artifact`` (Tinker
+has it); a harness artifact or a scenario with a harness returns 400. Reads send ``Cache-Control: no-store``.
+
+``POST /reef/scenarios/{scenario}/evaluations``
+-----------------------------------------------
+
+Starts an evaluation.
+
+**Served by:** `control <services.rst#control>`__
+
+**Request:** JSON body; unknown keys return 400:
+
+.. container:: config
+
+   ``artifact_id`` : string : required
+       An artifact of the scenario.
+
+   ``component`` : string
+       Its component, when more than one component has an artifact kind.
+
+   ``harness`` : object : required
+       The agent: ``{"name": "terminus-2"}``; a Harbor agent configuration with ``{model}``, ``{base_url}`` and
+       ``{api_key}`` placeholders and its variables in ``env``; or ``{"item": "<id>", "env", "config"}``, a
+       ``harness_plugin`` item of the owner that installs with npm, uv or git and fits the runtime's dialect. For an
+       item, ``env`` holds shell variables without ``${`` (``REEF_CONTEXT_WINDOW``, ``REEF_MAX_OUTPUT_TOKENS`` and
+       ``REEF_AGENT_TIMEOUT_SECONDS`` set limits), and ``config`` merges into ``config/<target>.json`` but for
+       model-binding keys. An item harness cannot run tasks with MCP servers or skills, automatic evaluation or
+       activation.
+       ``model`` in place of ``harness`` is reserved for harness artifacts.
+
+   ``task_names`` : list : all
+       Distinct eval tasks; or ``collection``, a `collection <http-api-data-items.rst#collections>`__ of the owner, in
+       which a shared task runs once.
+
+   ``num_samples``, ``sample_seed`` : integer or null
+       At most ``num_samples`` tasks, ranked by the SHA-256 of ``<name>`` or ``<sample_seed>:<name>``. ``benchmark``
+       averaging first covers every benchmark. The stored ``task_names`` keep the selection.
+
+   ``rollouts_per_task`` : integer : 1
+       Rollouts of each task.
+
+   ``environment`` : string : docker
+       The Harbor environment.
+
+   ``max_concurrent_rollouts`` : integer or null
+       Rollouts at once; ``evaluation.max-sandboxes`` limits each process.
+
+   ``max_failed_fraction`` : number or null
+       Between 0 and 1: stop when more rollouts fail, checked once 10 ended (or all of a smaller run).
+
+   ``log_probs`` : boolean : false
+       Ask every agent call for token IDs and log probabilities: ``logprobs`` and ``return_token_ids``, also
+       ``return_prompt_token_ids`` on Chat Completions, and ``message.output_text.logprobs`` on Responses. The stored calls and ATIF metrics
+       keep them. The provider must support them; Anthropic refuses Reef's extensions.
+
+   ``start_id`` : string
+       An idempotency key of at most 256 characters: the same body returns the same evaluation, also after a
+       restart.
+
+**Response:** 202 with ``{evaluation_id, state, request, created_at, finished_at, policy_evaluation, mean_score,
+benchmark_scores, error}``; a repeated ``start_id`` returns it in its current state.
+
+**Errors:**
+
+- 400: an invalid field, an unknown or empty task selection or collection, a harness that does not fit, or a runtime
+  that cannot serve the artifact.
+- 409: a known ``start_id`` with another body.
+- 501: ``start_id`` on a store without keyed starts.
+
+**Example:**
+
+.. code:: bash
+
+   curl -sS http://127.0.0.1:8900/reef/scenarios/my-agent/evaluations \
+     -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/json' \
+     -d '{"artifact_id": "8f3c...", "harness": {"name": "terminus-2"}, "rollouts_per_task": 2}'
+
+.. code:: json
+
+   {"evaluation_id": "e1a2...", "state": "running", "request": {"artifact_id": "8f3c...", "...": "..."},
+    "created_at": 1767000000.0, "finished_at": null, "mean_score": null, "error": null}
+
+``GET /reef/scenarios/{scenario}/evaluation-capabilities``
+----------------------------------------------------------
+
+Says whether the store supports ``start_id``.
+
+**Served by:** `control <services.rst#control>`__
+
+**Request:** no body.
+
+**Response:** 200 with ``{evaluation_start_id}``.
+
+``GET /reef/scenarios/{scenario}/evaluations``
+----------------------------------------------
+
+Lists evaluations, newest first.
+
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+**Request:** query ``limit`` (default 50) and ``summary=true``.
+
+**Response:** 200 with ``{scenario, evaluations}``, each as the single read. With ``summary=true``, ``request`` has no
+``task_names``, ``collection`` no ``benchmarks``, ``policy_evaluation`` only ``harness``, and each row adds
+``start_id`` and ``tasks_digest``: the SHA-256 of the sorted-key compact JSON of ``[task_names, collection name,
+collection benchmarks, collection average]``. One digest means the same tasks and averaging.
+
+``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}``
+--------------------------------------------------------------
+
+Reads one evaluation.
+
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+**Request:** query ``score_levels=true`` adds score counts.
+
+**Response:** 200:
+
+.. container:: config
+
+   ``state`` : string
+       ``queued``, ``running``, ``finished`` or ``failed``.
+
+   ``request``, ``created_at``, ``finished_at`` : object, number
+       The normalized request, and Unix seconds.
+
+   ``policy_evaluation`` : object
+       ``{harness, model, scores}`` when finished.
+
+   ``mean_score``, ``benchmark_scores`` : number, list
+       The mean of the scored rollouts (a missing score does not count as 0), or of the benchmark means with
+       ``benchmark`` averaging; and each benchmark's task count and mean. With ``benchmark`` averaging,
+       ``mean_score`` is null until every benchmark has a score.
+
+   ``error`` : string or null
+       Why it failed.
+
+   ``progress`` : object or null
+       ``total``, ``ended`` (without cancelled), ``scored``, ``failed``, ``cancelled``, ``running``, ``mean_score``,
+       ``eta_seconds`` and ``benchmarks``. With ``score_levels=true``, ``score_levels`` counts ``full`` (≥ 1),
+       ``part``, ``zero`` (≤ 0), ``failed`` and ``pending``. It stays after the queue deletes the rollouts.
+
+``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts``
+-----------------------------------------------------------------------
+
+Lists the rollouts by task and repeat.
+
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+**Request:** query ``calls=false`` drops the call totals. With ``limit`` (1 to 500), also ``offset`` (default 0),
+``state`` (``all``, ``running``, ``failed``), ``benchmark`` and ``sort`` (``task``, or ``score``: lowest task mean
+first).
+
+**Response:** 200 with ``{scenario, evaluation_id, rollouts}``, plus ``total`` and ``offset`` with ``limit``, and
+``task_means`` of a filtered or score-sorted page. A rollout has its task, index, repeat, ``state`` (also
+``waiting``), attempt counts, times, ``score`` (null until it ends, ``"failed"`` when scoring failed), ``rewards``,
+``error``, and ``calls`` and ``verifier_calls`` as ``{count, failed, prompt_tokens, completion_tokens}``.
+
+A rollout waits for capacity from 30 seconds, doubling to 10 minutes, without using an attempt. A call refused with
+429 runs again up to five attempts, after ``Retry-After``, within 60 seconds and the inference timeout; a 502, 503,
+504 or an answer cut before its first byte, up to four. 5xx failures make an attempt invalid when the last call
+failed or failed calls took 5% of the time between the first and the last call.
+
+A payment or access refusal that reaches the agent fails the rollout with a null score, also when a later call
+succeeds. A rate-limit refusal fails it only when no later call of the same kind succeeds. When the agent declares
+tools, only calls with tools count; a refused last call without tools also fails a trial that ended with an error.
+The endpoint answers a 401, and a 403 that names no spending cap and no flagged input, with the code
+``access_denied``. A 403 spending cap is a payment refusal. An OpenRouter 403 for flagged input fails only the
+attempt.
+
+``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/calls``
+---------------------------------------------------------------------------------------------------
+
+Lists the model calls of a rollout without bodies, by attempt and end. An agent call appears when it ends, a verifier
+call after its attempt.
+
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+**Request:** query ``caller``: ``agent`` (default) or ``verifier``.
+
+**Response:** 200 with ``{scenario, evaluation_id, task_index, repeat, calls}``. A call has ``attempt`` (from 1),
+``index`` (from 0 per caller and attempt), ``label`` (a verifier's), ``path``, ``status``, ``started_at``,
+``duration_s``, ``tool_calls``, and the provider's ``prompt_tokens`` (with cache tokens on Messages),
+``completion_tokens`` and ``finish_reason`` (``incomplete_details.reason`` or ``status`` on Responses), null when
+absent.
+
+**Errors:**
+
+- 400: another ``caller``, or a path number that is not an integer.
+
+``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/calls/{attempt}/{index}``
+---------------------------------------------------------------------------------------------------------------------
+
+Reads one call with its bodies.
+
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+**Request:** query ``caller``.
+
+**Response:** 200 with the list fields, ``request`` and ``response``: the JSON bodies, also of errors; null when not
+JSON or not kept.
+
+**Errors:**
+
+- 404: an unknown call, or no data store.
+
+``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/trajectories``
+----------------------------------------------------------------------------------------------------------
+
+Builds the ATIF trajectories of a rollout from its status-200 calls. A call continues a conversation when its
+messages start with all messages of an earlier call; replaced retries drop out.
+
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+**Request:** query ``caller``: ``agent`` (default) or ``verifier``.
+
+**Response:** 200 with ``{scenario, evaluation_id, task_index, repeat, trajectories}`` by attempt and conversation;
+empty when the queue no longer holds the rollout. Each trajectory has ``extra.reef``:
+
+.. container:: config
+
+   ``records`` : list
+       Per call, ``agent_record_id``, ``created_at``, ``artifact_id`` (null) and ``payload`` without the
+       conversation, tools and response, which the steps hold.
+
+   ``reward`` : number or null
+       The score, on each scored conversation of the last attempt. With several conversations, a single-turn call
+       without tools, such as a title, gets none.
+
+   ``evaluation`` : object
+       ``{evaluation_id, task, task_index, repeat, attempt, caller, conversation, scored}``. ``scored`` is true
+       exactly when the conversation carries a numeric reward, including zero; a failed score gives
+       ``scored: false``. A verifier trajectory has ``file`` in place of ``conversation``, no reward, and
+       ``scored: false``.
+
+**Errors:**
+
+- 400: another ``caller``.
+
+``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/trajectories``
+---------------------------------------------------------------------------
+
+Streams the agent trajectories of the evaluation as ``application/x-ndjson``, by task and repeat. The file can
+become `trajectory items <http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__.
+
+**Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+**Request:** query ``attempts=all`` for every attempt; default the last of each rollout.
+
+**Response:** 200 with the stream, without the rollouts that the queue no longer holds.
+
+**Errors:**
+
+- 400: another ``attempts``.
+
+``POST /reef/scenarios/{scenario}/evaluations/{evaluation_id}/cancel``
+----------------------------------------------------------------------
+
+Stops the unfinished rollouts and their sandboxes with ``cancelled by request``. An ended evaluation stays.
+
+**Served by:** `control <services.rst#control>`__
+
+**Request:** no body.
+
+**Response:** 200 with the evaluation.
+
+``POST /reef/scenarios/{scenario}/evaluations/{evaluation_id}/retry``
+---------------------------------------------------------------------
+
+Runs the failed, unscored rollouts again; earlier calls and attempt counts stay. At the end, the activation rule
+applies. After ``max_failed_fraction`` stopped an evaluation, retry, then resume.
+
+**Served by:** `control <services.rst#control>`__
+
+**Request:** optional JSON body ``{"max_concurrent_rollouts": <n or null>}``; without it the limit stays, null
+removes it.
+
+**Response:** 202 with the ``running`` evaluation.
+
+**Errors:**
+
+- 400: another key or value.
+- 409: no failed rollout, or the rollouts expired.
+
+``POST /reef/scenarios/{scenario}/evaluations/{evaluation_id}/resume``
+----------------------------------------------------------------------
+
+Runs the cancelled, early-stopped and never-started rollouts, as retry does. Work that a restart lost counts as
+failed, not resumed.
+
+**Served by:** `control <services.rst#control>`__
+
+**Request:** as for retry.
+
+**Response:** 202 with the ``running`` evaluation.
+
+**Errors:**
+
+- 400: another key or value.
+- 409: no such rollout, or the rollouts expired.

@@ -7,14 +7,16 @@ the weights that the job trains and returns the training capture. Each rollout t
 (``rollout_sample``). Reef's serving takes no part.
 
 Tinker runs ``rollouts_per_task`` rollouts of each task before it trains (``run_train_tasks``), and answers on its
-sampler (``reef.train.tinker_backend.rollout``). On Slime, each rollout is one generate step of Slime's own training
-loop (``reef.train.slime_backend.harbor_rollouts``).
+sampler (``reef.train.tinker_backend.rollouts``). On Slime, each rollout is one generate step of Slime's own training
+loop (``reef.train.slime_backend.rollouts``).
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
+import os
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
@@ -23,13 +25,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from reef_client.sse import synthesize_sse_events
+
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import inference_aborted
 from reef.core.evaluation import RolloutRequest, RolloutScores
 from reef.core.job_data import TaskSample, TrajectorySample
+from reef.execution.sandbox.task_environment import task_images_from_environ
 from reef.harness.harbor.rollouts import TaskLab, TaskRollout, TaskRolloutRunner
-from reef.record2sample.assembly import SampleAssembly, SampleAssemblySettings
-from reef.record2sample.samples import recorded_training
+from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
+from reef.samples.samples import recorded_training
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +64,7 @@ class HarborSettings:
     environment: str = "docker"
     agent_host: str | None = None
     concurrency: int = 2
-    verifier_timeout_reward: float | None = 0.0
+    verifier_timeout_reward: float | None = None
     scaffold_tolerance: int = 8
 
     def __post_init__(self) -> None:
@@ -76,8 +81,10 @@ class HarborSettings:
         if self.agent_host is not None and (not isinstance(self.agent_host, str) or not self.agent_host):
             raise ValueError("agent_host must be a non-empty host or None")
         reward = self.verifier_timeout_reward
-        if reward is not None and (isinstance(reward, bool) or not isinstance(reward, (int, float))):
-            raise ValueError("verifier_timeout_reward must be a number or None")
+        if reward is not None and (
+            isinstance(reward, bool) or not isinstance(reward, (int, float)) or not math.isfinite(reward)
+        ):
+            raise ValueError("verifier_timeout_reward must be a finite number or None")
 
 
 @dataclass(frozen=True)
@@ -222,7 +229,10 @@ class RolloutChat(ABC):
 class ChatEndpoint:
     """An HTTP endpoint on loopback that answers every POST with one ``RolloutChat``, for the rollouts of one job.
 
-    A request that is not JSON gets 400. The server runs on its own threads, so an agent that blocks the
+    A call that asks for a stream (``"stream": true``) and is answered gets the answer as a Chat Completions stream
+    that carries every field of it, the ``training`` capture too (``synthesize_sse_events``): the chat answers
+    whole, so this endpoint makes the stream, and the rollout's proxy passes it on unchanged and captures the
+    answer that it adds up to. A request that is not JSON gets 400. The server runs on its own threads, so an agent that blocks the
     rollout's event loop cannot block it. Use it as a context manager: it binds its loopback port and sets
     ``url`` when it is entered, and closes the port when it exits.
     """
@@ -242,7 +252,19 @@ class ChatEndpoint:
                 except json.JSONDecodeError as exc:
                     self.reply(400, {"error": {"message": f"the request is not JSON: {exc}"}})
                     return
-                self.reply(*chat.answer(self.path, payload))
+                status, body = chat.answer(self.path, payload)
+                if status == 200 and isinstance(payload, Mapping) and payload.get("stream") is True:
+                    self.stream(body)
+                else:
+                    self.reply(status, body)
+
+            def stream(self, body: Mapping[str, Any]) -> None:
+                data = "".join(synthesize_sse_events(dict(body), include_usage=True)).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
 
             def reply(self, status: int, body: Mapping[str, Any]) -> None:
                 data = json.dumps(body).encode()
@@ -275,13 +297,38 @@ def task_name(task: TaskSample) -> str:
     return task.task_path.name
 
 
+def training_rollout(rollout: TaskRollout) -> TaskRollout:
+    """``rollout`` as training reads it, with ``reward`` None when training must not use its score.
+
+    The reward becomes None, and ``error`` keeps its reason or gets one, when a status of ``model_call_statuses`` is
+    401 or 402, when the last of them is 403, 429 or 5xx, or when a turn's response reports an engine abort
+    (``inference_aborted``). A rollout that has no reward and no error gets the error that the verifier gave no
+    score. Every other rollout comes back unchanged; ``rewards`` never changes.
+    """
+    statuses = rollout.model_call_statuses
+    for status in reversed(statuses):
+        if status in (401, 402):
+            return replace(
+                rollout, reward=None, error=rollout.error or f"the model provider refused a call with HTTP {status}"
+            )
+    if statuses and (statuses[-1] in (403, 429) or statuses[-1] >= 500):
+        return replace(
+            rollout, reward=None, error=rollout.error or f"the final model call returned HTTP {statuses[-1]}"
+        )
+    if any(inference_aborted(turn.response) for turn in rollout.turns):
+        return replace(rollout, reward=None, error=rollout.error or "the model aborted a response")
+    if rollout.reward is None and not rollout.error:
+        return replace(rollout, error="the verifier returned no finite primary reward")
+    return rollout
+
+
 def rollout_sample(rollout: TaskRollout, group: str, assembly: SampleAssembly, start: str) -> TrajectorySample | None:
     """The sample of one rollout in ``group``, or None when it has no calls, an aborted call, or does not assemble.
 
     Each call sampled the weights ``start``, so each turn's record names ``start`` as its ``artifact_id``: the
-    turns of one rollout are one policy. A rollout that ran without a reward scores 0.
+    turns of one rollout are one policy. A rollout without a reward produces no sample.
     """
-    if not rollout.turns or any(inference_aborted(turn.response) for turn in rollout.turns):
+    if rollout.reward is None or not rollout.turns or any(inference_aborted(turn.response) for turn in rollout.turns):
         return None
     inferences = tuple(
         AgentRecord.create(
@@ -293,7 +340,7 @@ def rollout_sample(rollout: TaskRollout, group: str, assembly: SampleAssembly, s
         for turn in rollout.turns
     )
     try:
-        sample = assembly.assemble(inferences, rollout.reward or 0.0, source_id=rollout.rollout_id)
+        sample = assembly.assemble(inferences, rollout.reward, source_id=rollout.rollout_id)
     except ValueError:
         logger.warning("rollout %s of task %s does not assemble into a sample", rollout.rollout_id, group)
         return None
@@ -329,9 +376,12 @@ def run_train_tasks(
     the job's ``start``, the weights that ``chat`` samples; each sample names it as its ``artifact_id``.
     ``lab`` runs each rollout; None is reef-eval's Harbor lab under ``work_dir``. ``max_tokens`` is the most tokens a
     sample's targets, every token but the first, may have, or None for no bound: a longer sample is left out before
-    its task's group forms. The result counts the tokens of each rollout that ran (``RolloutTokens``).
+    its task's group forms. The result counts the tokens of each rollout that ran (``RolloutTokens``). The rollouts
+    start the prepared images that the deployment names for the tasks, when it names them
+    (``task_images_from_environ``).
     """
     assembly = rollout_assembly(settings)
+    task_images = task_images_from_environ(settings.environment, os.environ)
     with ChatEndpoint(chat) as endpoint:
         runner = TaskRolloutRunner(
             reef_url=endpoint.url,
@@ -347,14 +397,16 @@ def run_train_tasks(
             lab=lab,
             concurrency=settings.concurrency,
             model_adapter=model_adapter,
+            task_images=task_images,
         )
-        rollouts = runner.run_rollouts(
+        completed = runner.run_rollouts(
             [
                 RolloutRequest(runner.harness, runner.policy_model, str(task.task_path))
                 for task in tasks
                 for _ in range(settings.rollouts_per_task)
             ]
         )
+    rollouts = [training_rollout(rollout) for rollout in completed]
     samples: list[TrajectorySample] = []
     tokens: list[RolloutTokens] = []
     left_out = 0

@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import ClassVar, Self
 
 from reef.core.errors import InternalError, ReefError
+from reef.execution import owner_guard
 from reef.execution.processes import (
     CURRENT_PROCESS_SCOPE,
     ProcessRequest,
@@ -67,6 +68,27 @@ PROCESS_OWNER: ContextVar[ProcessOwner | None] = ContextVar("sandbox_process_own
 
 class SandboxUnavailableError(ReefError):
     """A deployment requires the sandbox executor but it cannot isolate."""
+
+
+class SandboxCapacityError(ReefError):
+    """A sandbox service refused a new sandbox for want of capacity now. On E2B: no node or no memory for it (HTTP
+    503), too many requests (HTTP 429), or no placement before a gateway or the client stopped waiting (HTTP 504, or a
+    request timeout). On Modal: its ``ResourceExhaustedError`` when it creates the sandbox. A later try can pass, so
+    a rollout of an evaluation waits in the queue and tries again (``ItemDeferredError``)."""
+
+
+class SandboxRequestError(ReefError):
+    """A sandbox service answered that the request of a new sandbox is bad, such as a size that it does not support:
+    HTTP 400 on E2B, ``InvalidError`` on Modal when it creates the sandbox. The same request fails again. The message
+    holds the service's reason."""
+
+
+#: The class names of the errors that say that a sandbox service has no capacity now: ``SandboxCapacityError`` and
+#: its subclasses. A trial keeps only the class name of the error that ended it, so an evaluation reads these.
+SANDBOX_CAPACITY_ERRORS = frozenset({"SandboxCapacityError", "TransientStartError"})
+#: The class names of the errors that say that a sandbox service refused the sandbox's request as invalid
+#: (``SandboxRequestError``), which an evaluation reads in the same way.
+SANDBOX_REQUEST_ERRORS = frozenset({"SandboxRequestError"})
 
 
 @dataclass(frozen=True)
@@ -210,7 +232,7 @@ def run_process(
         if shutil.which(executable, path=env.get("PATH", "")) is None:
             raise ProgramLaunchError(f"harness binary {command[0]!r} not found or not executable")
         read_fd, write_fd = os.pipe()
-        command = [sys.executable, str(Path(__file__).with_name("lease.py")), str(read_fd), *command]
+        command = [sys.executable, str(owner_guard.SCRIPT), str(read_fd), "--", *command]
     owner = PROCESS_OWNER.get() if new_session else None
     scope = owner.scope if owner is not None else ProcessScope()
     job_scope = CURRENT_PROCESS_SCOPE.get()

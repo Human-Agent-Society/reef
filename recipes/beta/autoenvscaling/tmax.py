@@ -46,7 +46,7 @@ from pathlib import Path, PurePosixPath
 
 from reef.core.tasks import HarborTask, HarborTaskError, write_harbor_task
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
-from reef.record2sample.generator.designer import checked_harbor_files
+from reef.samples.generator.designer import checked_harbor_files
 
 #: The verifier of a converted task: the fraction of its tests that pass.
 VERIFIER = Path(__file__).with_name("tmax_verifier.sh")
@@ -69,7 +69,7 @@ FIXTURE_PARTS = 3
 FIXTURE_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 #: The start that each part of a reply's file name needs.
 FIXTURE_START = re.compile(r"\.?[A-Za-z0-9_]")
-#: Upstream's budgets: the build and the verifier stay inside the generator service's bound on one oracle trial.
+#: Upstream's budgets: the build and the verifier stay inside the generator's bound on one oracle trial.
 TASK_CONFIG: dict[str, dict[str, object]] = {
     "agent": {"timeout_sec": 1200},
     "verifier": {"timeout_sec": 600},

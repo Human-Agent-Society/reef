@@ -1,41 +1,61 @@
-"""TTT-Discover backend recipe."""
+"""The TTT-Discover recipe: Learning to Discover at Test Time (arXiv:2601.16175) on Reef.
+
+A harness searches for a better solution of one problem, and the served model trains while it searches. One
+step of the search is a grid of rollouts: ``groups_per_step`` comparison groups of ``rollouts_per_group`` sibling
+rollouts. When the grid is complete, one optimizer step trains on it, and the next grid runs on the new weights.
+
+The recipe class names one class for each step of the loop, by the service that runs it. Read the files in
+this order to follow one report to one optimizer step:
+
+1. ``report.py`` — a report is one rollout's score and its place in the grid.
+2. ``samples.py`` — a rollout becomes one sample; the samples of a step wait until the grid is complete.
+3. ``jobs.py`` — one complete step is the data of one job, without its constant-reward groups.
+4. ``advantages.py`` — the adaptive-entropic advantage of each rollout, from the rewards of its group.
+5. ``slime/algorithm.py`` and ``tinker.py`` — ``prepare_job`` computes the advantages once for each job.
+6. ``slime/worker.py`` — the KL penalty to the frozen base model, and the importance-sampling loss. On Tinker,
+   ``tinker.py`` shapes the same advantages for Tinker's built-in loss.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
 
-from recipes.tttd.processor import TTTDJobData, TTTDSamples
+from recipes.tttd.jobs import TTTDJobData
 from recipes.tttd.report import TTTDGroupedRolloutReport
-from reef.core.reports import ReportBase
+from recipes.tttd.samples import TTTDSamples
+from recipes.tttd.slime.algorithm import TttdAlgorithm
+from recipes.tttd.tinker import TttdTinkerAlgorithm
+from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
-from reef.storage.samples import SAMPLE_KINDS, SampleKind
-from reef.train.pipeline import PipelineSpec
 
 
 @dataclass(frozen=True, kw_only=True)
 class TTTDRecipe(WeightTrainingRecipe):
-    """TTT-Discover: one complete step grid, one optimizer step, on the adaptive-entropic objective.
+    """TTT-Discover: one complete grid of rollouts, one optimizer step, on the ``tttd`` algorithm.
 
-    The recipe binds the objective, the step schedule, and the report
-    contract. Its stages are ``TTTDSamples`` and ``TTTDJobData``. The
-    deployment writes the step grid in ``pipeline.record2sample.config``;
-    ``TTTDJobData`` reads it from ``TTTDSamples``.
+    Values: the fields of ``WeightTrainingRecipe``; ``name`` is ``tttd``.
+    Purpose: a deployment selects it as ``recipes.tttd.recipe:TTTDRecipe``. A client reports each rollout with its
+    score and its place in the step's grid. Each complete step becomes the data of one job, and each job trains
+    the ``tttd`` algorithm on it, with Slime or with Tinker. A deployment sets the grid under ``recipe.samples``
+    (``TTTDSettings``) and the size of a job under ``recipe.jobs``. On Slime it sets ``kl-coef`` in
+    ``training.options``.
     """
 
     name: str = "tttd"
 
-    @property
-    def report_type(self) -> type[ReportBase]:
-        # One rollout addressed into its exact step grid; the record-to-sample
-        # stage adds the check against the scenario's grid.
-        return TTTDGroupedRolloutReport
-
-    @classmethod
-    def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
-        return {kind: {"objective": "tttd"} for kind in SAMPLE_KINDS}
-
-    @classmethod
-    def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(record2sample=TTTDSamples, sample2job=TTTDJobData)
+    # control: what a report holds. One rollout's score, its step, and its group and rollout numbers in the grid
+    # of the step.
+    report = TTTDGroupedRolloutReport
+    # samples: what a report becomes. TTTDSamples.make_sample makes the rollout one sample. The samples of a step
+    # become ready together, when every slot of the grid has a report.
+    samples = TTTDSamples
+    # samples, the data of one job: TTTDJobData lays one complete step out as its groups, and leaves out each
+    # group whose rollouts all have the same reward. Each group is one comparison set.
+    jobs = TTTDJobData
+    # training: one class for each backend. Once for each job, prepare_job computes the adaptive-entropic
+    # advantage of each rollout from its whole comparison set. At each optimizer step, the loss is the
+    # importance-sampling loss on those advantages, with a KL penalty to the frozen base model: TttdAlgorithm's
+    # worker module computes it on Slime's GPU workers, and TttdTinkerAlgorithm shapes it for Tinker's built-in loss.
+    algorithm = (TttdAlgorithm, TttdTinkerAlgorithm)
+    # evaluation: every new version serves at once. The deployment's activation section can name another rule.
+    evaluation = AlwaysActivate
