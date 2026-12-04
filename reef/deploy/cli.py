@@ -264,8 +264,8 @@ def build_serve_parser(
         default=None,
         choices=SERVICE_NAMES,
         help=(
-            "Run one service of the deployment in this process, on the shared store: control, inference, samples, "
-            "training, evaluation, data or harness. Without it, one process runs all of them."
+            "Run one service of the deployment in this process, on the shared store: control, inference, training, "
+            "evaluation, data or harness. Without it, one process runs all of them."
         ),
     )
     # The older name of ``--service``. It gives the same value, and the help does not show it.

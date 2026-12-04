@@ -815,7 +815,7 @@ def replaying_trainer(
     **config: object,
 ) -> tuple[Trainer, ScenarioStore]:
     """A trainer of scenario ``tasks`` that reads the records of the scenario session under ``tmp_path``, or
-    ``records``, as the samples service runs it, with the generated-task stage of ``config``; ``worker`` runs the
+    ``records``, as the samples worker runs it, with the generated-task stage of ``config``; ``worker`` runs the
     rounds. A second call with the same ``tmp_path`` is a restart."""
     scenario_store, samples = scenario_session(tmp_path)
     sample_settings, batch_settings = stage_settings(
@@ -1459,7 +1459,7 @@ def test_a_job_end_saves_the_results_of_its_own_tasks_and_leaves_the_tasks_of_th
     p, _ = rounds(tmp_path, task_generator, rounds=1)
     looked(p)
     assert submit_job(p) == ["harbor-00000-000", "harbor-00000-001"]
-    # The trainer submits the next job before the samples service reads the first job's end.
+    # The trainer submits the next job before the samples worker reads the first job's end.
     assert p.ready(BATCH_SIZE) and submit_job(p) == ["harbor-00000-002", "harbor-00000-003"]
     p.job_ended(finished_job("job-1", {"harbor-00000-000": (1.0, 0.0), "harbor-00000-001": ()}))
     store = p.stage.task_store

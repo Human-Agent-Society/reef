@@ -1,6 +1,6 @@
 """Samples: the generated-task stage, which starts each round of task generation and hands out its train tasks.
 
-The samples service feeds ``GeneratedTaskSamples`` the records, the time (``advance``) and the end of each job
+Control's samples worker feeds ``GeneratedTaskSamples`` the records, the time (``advance``) and the end of each job
 (``job_ended``). When a round is due, the stage makes a ``TaskGenerationRound`` and runs it as one generation job on
 a private worker, off the trainer's thread. The job generates the tasks, validates them, and publishes each valid
 task with its train/eval split in the scenario's task store (``generation.py``).

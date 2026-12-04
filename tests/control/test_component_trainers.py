@@ -44,7 +44,7 @@ from tests.support.component_trainers import (
 from tests.support.polling import became_true
 from tests.support.records import memory_records, report
 from tests.support.runtime_stubs import StubInferenceRuntime, harness_live_objects, job_sized_stages
-from tests.support.samples_service import make_samples
+from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trajectories import policy_trajectory
@@ -230,7 +230,7 @@ def append_commit(
     checkpoint_metrics: Mapping[str, Any] | None = None,
     make: bool = True,
 ) -> list[tuple[str, ...]] | None:
-    """Make the samples of the new records, as the samples service does, then commit ``component``'s next job: its
+    """Make the samples of the new records, as the samples worker does, then commit ``component``'s next job: its
     submission, and for a component whose job ends in ``submit`` (``ComponentJobs``) its checkpoint and its end too;
     the sources of its batch, or None when nothing was ready. ``checkpoint_metrics`` join the checkpoint's commit;
     ``make`` False trains the samples that are stored already."""
@@ -1190,7 +1190,7 @@ def test_the_samples_service_of_another_process_follows_the_commits_of_control(d
         assert append_commit(control, WEIGHTS, make=False) == [("i1", "r1")]
         assert {"i1", "r1"} <= submission(control, WEIGHTS).consumed_ids
         assert control_stage.releasable_record_ids() == frozenset()
-        assert ended == [], "the stage reads a job's end in the samples service's step"
+        assert ended == [], "the stage reads a job's end in the samples worker's step"
 
         samples_process.produce_samples(WEIGHTS)
         assert ended == ["finished"]
@@ -1226,7 +1226,7 @@ def test_a_weights_step_marks_the_older_weights_samples_stale_and_the_harness_st
     dispatchers: _Dispatchers,
 ) -> None:
     """Weights and harness train from one stream of records. The weights stage is on-policy; the harness stage reads
-    traces, which never go stale. Once a weights step activates new weights, the samples service marks the weights'
+    traces, which never go stale. Once a weights step activates new weights, the samples worker marks the weights'
     sample of a row that the old weights answered stale, and the harness still trains that row."""
     weights = WeightsRecipe(pipeline_stages=component_stages(record2sample_config={}))
     harness = harness_recipe(job_sized_stages(PipelineSpec(TraceSamples, TraceJobData)))
@@ -1252,15 +1252,11 @@ def on_policy_weights(
     dispatchers: _Dispatchers, *, max_artifact_lag: int = 0, **options: Any
 ) -> tuple[Dispatcher, Scenario]:
     """A dispatcher whose weights trainer accepts ``max_artifact_lag`` (0: on-policy) and that runs no samples
-    service: the test makes the samples. Its scenario serves, and holds no row yet."""
+    worker: the test makes the samples. Its scenario serves, and holds no row yet."""
     config = {"max_artifact_lag": max_artifact_lag}
     weights = WeightsRecipe(pipeline_stages=component_stages(record2sample_config=config))
-    dispatcher, _ = dispatchers.open(
-        recipe=two_trainer_recipe(weights=weights),
-        hold_local_cycles=True,
-        components=frozenset(SERVICE_NAMES) - {"samples"},
-        **options,
-    )
+    dispatcher, _ = dispatchers.open(recipe=two_trainer_recipe(weights=weights), hold_local_cycles=True, **options)
+    without_samples_worker(dispatcher)
     scenario = _scenario(dispatcher)
     wait_for_serving(dispatcher, "agent")
     return dispatcher, scenario
@@ -1269,7 +1265,7 @@ def on_policy_weights(
 @pytest.mark.unit
 def test_a_rollback_to_an_artifact_judged_before_waits_for_a_new_judgment(dispatchers: _Dispatchers) -> None:
     """A serves; a weights step activates B; row 2, answered by B, is judged fresh. An activation of A makes the
-    history A, B, A: row 2 is one artifact behind. No automatic job takes it before the samples service judges the
+    history A, B, A: row 2 is one artifact behind. No automatic job takes it before the samples worker judges the
     new history, and that judgment marks it stale."""
     dispatcher, scenario = on_policy_weights(dispatchers)
     root = scenario.serving_artifact_id()
@@ -1293,7 +1289,7 @@ def test_a_rollback_to_an_artifact_judged_before_waits_for_a_new_judgment(dispat
 @pytest.mark.unit
 def test_a_stricter_staleness_rule_judges_the_stored_samples_again(dispatchers: _Dispatchers) -> None:
     """Rows 1 and 2 are answered by A; a weights step on row 1 activates B. With a lag of 1, row 2 still trains.
-    A scenario config with a lag of 0 is a new rule at the same served commit: the samples service judges again
+    A scenario config with a lag of 0 is a new rule at the same served commit: the samples worker judges again
     and marks row 2 stale, and no automatic job takes it before that."""
     dispatcher, scenario = on_policy_weights(dispatchers, max_artifact_lag=1)
     _append_records(scenario, 1, 2)
@@ -1334,39 +1330,6 @@ def test_a_new_pipeline_judges_the_stored_samples_once_under_the_same_config(
     make_samples(upgraded)
     assert [stored.stale for stored in pipeline.store.read([row_two])] == [True]
     assert checked_commit(upgraded, WEIGHTS) is None
-
-
-@pytest.mark.unit
-def test_a_samples_service_in_its_own_process_judges_control_activations(dispatchers: _Dispatchers) -> None:
-    """Control and a samples-only process share the storage. After a weights commit in control activates new
-    weights, the samples process judges the new history without a reload, and control's next automatic job runs."""
-    repository = _repository(dispatchers.tmp_path)
-    control, scenario = on_policy_weights(dispatchers, backend_factory=repository)
-    # The two processes read one deployment, so their stages have one config and one staleness rule.
-    weights = WeightsRecipe(pipeline_stages=component_stages(record2sample_config={"max_artifact_lag": 0}))
-    dispatchers.open(
-        recipe=two_trainer_recipe(weights=weights),
-        hold_local_cycles=True,
-        components=frozenset({"samples"}),
-        backend_factory=repository,
-    )
-    pipeline = scenario.trainer_for(WEIGHTS).pipeline
-
-    def append_and_select(step: int) -> None:
-        # Ask for the selection of the new records, as control does for accepted records, and wait for its end.
-        _append_records(scenario, step)
-        control.request_samples(scenario, "records")
-        assert became_true(lambda: all(item.final for item in control.queue.items(SAMPLES_QUEUE, scenario="agent")))
-
-    root = scenario.serving_artifact_id()
-    append_and_select(1)
-    assert append_commit(scenario, WEIGHTS, make=False) == [("i1", "r1")]
-    assert scenario.serving_artifact_id() != root
-    # The test commits directly. Notify control as its local worker does after a commit.
-    control.scenario_committed(scenario)
-    assert became_true(lambda: pipeline.judged(scenario.served_artifacts())), "the new activation was not judged"
-    append_and_select(2)
-    assert append_commit(scenario, WEIGHTS, make=False) == [("i2", "r2")]
 
 
 @pytest.mark.unit
@@ -1837,7 +1800,7 @@ def test_a_manual_weights_trainer_submits_the_samples_that_its_request_names(
     scenario.set_training_mode("manual")
     _append_records(scenario, 1)
     make_samples(scenario)
-    # The samples service stores the step's sample, but without a training request nothing trains.
+    # The samples worker stores the step's sample, but without a training request nothing trains.
     assert scenario.next_commit(WEIGHTS) is None
     trainer = scenario.trainer_for(WEIGHTS)
     held = tuple(stored.sample_id for stored in trainer.pipeline.store.page())
@@ -2094,7 +2057,7 @@ def test_a_job_that_waits_for_its_check_holds_nothing_of_the_scenario(
     scenario.train_from(root, WEIGHTS)
     assert scenario.store.history()[-1].operation == "train_from"
     assert all(record.training_job_id is None for record in scenario.store.history())
-    # The job now starts from another start, so it is another job with a check of its own. The samples service
+    # The job now starts from another start, so it is another job with a check of its own. The samples worker
     # judges the samples against the activation first, as it does after each commit.
     make_samples(scenario)
     assert scenario.next_commit(WEIGHTS) is None

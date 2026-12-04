@@ -182,13 +182,13 @@ def split(
     components: tuple[TrainingComponent, ...],
     *,
     inference_apart: bool = False,
-    samples_apart: bool = False,
+    data_apart: bool = False,
     harness_apart: bool = False,
     services: dict[str, Dispatcher] | None = None,
 ) -> Iterator[Dispatcher]:
     """Control over ``recipe`` with the facts of ``live`` and no training component, while the training service
     runs ``components`` from the same queue. The control process also runs the other services. With
-    ``inference_apart``, ``samples_apart`` or ``harness_apart``, that service is a dispatcher of its own, with its
+    ``inference_apart``, ``data_apart`` or ``harness_apart``, that service is a dispatcher of its own, with its
     own directory ``tmp_path / <service>``; with ``inference_apart`` it has its own runtime, so the weights that it
     loads are not under control's. ``services`` gets each dispatcher that runs apart, by its service name."""
     storage = data_storage(tmp_path / "records")
@@ -196,7 +196,7 @@ def split(
     coordination = open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None)
     names = {
         name
-        for name, apart in (("inference", inference_apart), ("samples", samples_apart), ("harness", harness_apart))
+        for name, apart in (("inference", inference_apart), ("data", data_apart), ("harness", harness_apart))
         if apart
     }
     control = Dispatcher(
@@ -497,12 +497,12 @@ def scenario_files(directory: Path, scenario: str) -> list[str]:
 
 
 #: The directory of each service of ``split``, and the records of the shared storage.
-SERVICE_DIRECTORIES = ("control", "training", "samples", "inference", "harness", "records")
+SERVICE_DIRECTORIES = ("control", "training", "data", "inference", "harness", "records")
 
 
 @pytest.mark.integration
 def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_path: Path, real_lfs: None) -> None:
-    """Control, the samples service and the training service run apart. A delete only marks the scenario; control's
+    """Control, the data service and the training service run apart. A delete only marks the scenario; control's
     sweep then removes the rest, each service what it owns, and nothing of the scenario stays in a service's
     directory, the artifact store or the queues."""
     for service in ("control", "training"):
@@ -517,7 +517,7 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         recipe,
         control_live,
         (component,),
-        samples_apart=True,
+        data_apart=True,
         inference_apart=True,
         harness_apart=True,
         services=services,
@@ -535,7 +535,7 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         # The mark alone: the scenario is gone for every caller before any cleanup.
         assert not control.has_scenario("demo")
         control.sweeper.sweep()
-        # Each service ends the items of its cleanup: the training service's archive, the samples service's drop.
+        # Each service ends the items of its cleanup: the training service's archive, the samples worker's drop.
         queues = (JOBS_QUEUE, CHECKS_QUEUE, SAMPLES_QUEUE, DELETES_QUEUE)
         wait_until(
             lambda: all(item.final for queue in queues for item in control.queue.items(queue, scenario="demo")),
@@ -715,11 +715,11 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
     )
     try:
         assert control.get_or_create_scenario("demo") is not None
-        # The samples service made the scenario local in an earlier run, then stopped.
-        earlier = git_backends(tmp_path / "samples")
+        # The data service made the scenario local in an earlier run, then stopped.
+        earlier = git_backends(tmp_path / "data")
         backend = earlier("demo")
         backend.materialize(backend.current())
-        assert scenario_files(tmp_path / "samples", "demo")
+        assert scenario_files(tmp_path / "data", "demo")
         control.delete_scenario("demo")
         control.sweeper.sweep()
         control.queue.delete_final(finished_before=time.time() + 1)
@@ -728,20 +728,20 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
         service_storage = data_storage(tmp_path / "records")
         service = Dispatcher(
             recipe,
-            git_backends(tmp_path / "samples"),
+            git_backends(tmp_path / "data"),
             live=LiveObjects(data_store=service_storage.data),
             scenario_storage=service_storage,
             record_storage=service_storage.inner,
             coordination=open_coordination(
                 "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
             ),
-            components=frozenset({"samples"}),
+            components=frozenset({"data"}),
         )
         try:
             wait_until(
-                lambda: not scenario_files(tmp_path / "samples", "demo"),
+                lambda: not scenario_files(tmp_path / "data", "demo"),
                 "the service kept its copies of the deleted scenario",
-                lambda: scenario_files(tmp_path / "samples", "demo"),
+                lambda: scenario_files(tmp_path / "data", "demo"),
             )
         finally:
             service.close()

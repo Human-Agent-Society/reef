@@ -182,7 +182,7 @@ class GEPA(HarnessAlgorithm):
             reason = "the served tree holds no evolvable file"
             return self.finish(workspace, archive, reason, {"skipped": reason})
         component = archive.next_component(parent, keys)
-        # The feedback text of a record is computed from one run alone. That is the concern of the samples service;
+        # The feedback text of a record is computed from one run alone. That is the concern of the samples class;
         # ``feedback.py`` says why the training service computes it.
         prompt = render_prompt(parent_texts[component], reflective_dataset(minibatch, self.feedback))
         reflection = services.models.get(settings.reflection_model, services.models.served)

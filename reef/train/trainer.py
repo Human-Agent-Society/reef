@@ -576,14 +576,14 @@ class Trainer:
         (``TrainingPipeline.mark_stale``; nothing is stale without it), then push every record that arrived since the last
         call into the pipeline and make samples of the formed record sets, which are judged as they are stored.
         Return whether the trainer received new input (samples, requests, or a new judgment), whether background
-        work of the pipeline still runs, and when a set that waits for time alone is due, so the samples service comes
+        work of the pipeline still runs, and when a set that waits for time alone is due, so control's samples worker comes
         back. ``selection`` gets the counts so far after each page of records and after the stage runs, and names the
         task in the samples that the step stores."""
         with self._lock:
             if not self.trains:
                 return ProducedSamples(changed=False, background=False)
             self.read_job_end(JobLoopState.from_dict(self._state))
-            # Another samples process can have stored the samples of later records since this trainer loaded;
+            # A former control process can have stored the samples of later records before this trainer loaded;
             # the records that stored samples consumed never form a record set again.
             self.consumed_record_ids.update(self._pipeline.store.consumed_record_ids())
             before_records = self._data_offset + self._used_read
@@ -599,7 +599,7 @@ class Trainer:
             # Each write of the step checks first that the selection's worker still holds it.
             self._pipeline.selection = selection
             try:
-                # The samples service judges the stored samples first, so that the samples that this step stores are
+                # Control's samples worker judges the stored samples first, so that the samples that this step stores are
                 # judged against the same artifacts when they are stored.
                 judged = self._pipeline.mark_stale(ServedArtifacts() if served is None else served)
                 self._pipeline.selection_task = None if selection is None else selection.task_id
@@ -628,9 +628,9 @@ class Trainer:
 
     def read_commits(self, records: Iterable[CommitRecord]) -> None:
         """Read ``records``, this trainer's newer training commits in commit number order: give the pipeline each job end that
-        it has not read, and hold the record IDs that they name. The samples service calls it
-        (``Scenario.produce_samples``), also when control runs in another process and this trainer's own state stays
-        behind."""
+        it has not read, and hold the record IDs that they name. Control's samples worker calls it
+        (``Scenario.produce_samples``), so the trainer also reads a commit of its component that it did not settle
+        itself."""
         with self._lock:
             for record in records:
                 self.read_job_end(JobLoopState.from_dict(record.algorithm_state or {}))
@@ -817,7 +817,7 @@ class Trainer:
         lock."""
         if self.pending_commit is not None:
             return self.pending_commit.data
-        # The samples service makes the samples (``produce_samples``); the cycle only reads the sample store.
+        # Control's samples worker makes the samples (``produce_samples``); the cycle only reads the sample store.
         # Without a sample count the pipeline starts no automatic job (``TrainingPipeline.holds_job_data``).
         sample_count = self.job_samples if automatic_jobs else None
         if not (self.trains and self._pipeline.ready(sample_count)):

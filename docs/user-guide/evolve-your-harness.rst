@@ -75,7 +75,7 @@ Reef calls the classes in this order. The names are short for the real ones:
    # control, for each report of a run
    report = ScoredRolloutReport.from_dict(body)                 # 1. report
 
-   # samples service, for each stored report
+   # control, for each stored report
    trace = TraceSamples.make_sample(context)                    # 2. samples
 
    # control, when minibatch_size traces wait
@@ -105,13 +105,13 @@ GEPA learns from runs of the served tree on training tasks. A client pulls the t
 Reef, and reports the run with its score. The report names the model calls of the run in ``references``. Control
 refuses a report without a score.
 
-2. The samples (samples service)
---------------------------------
+2. The samples (control)
+------------------------
 
 **Class:** ``TraceSamples`` (`traces.py <../../reef/samples/traces.py>`__), a class that Reef has.
 
 **Implements:** ``make_sample(context)``
-(`definition <../developer-guide/write-a-recipe.rst#the-samples-samples-service>`__).
+(`definition <../developer-guide/write-a-recipe.rst#the-samples-control>`__).
 
 GEPA needs each run as one example of a minibatch. ``TraceSamples`` makes one sample of each report: the calls
 that the report references, as Reef served them, with the reported score. The method reads the sample as a trace:

@@ -6,7 +6,7 @@ of the loop it calls a class of the recipe. So a recipe is four classes, one for
 has a base class, and the base class says what you implement:
 
 .. figure:: ../assets/recipe-by-service-light.svg
-   :alt: The four classes that a recipe names, at their steps of the loop. Inference stores the call: nothing to write. Control checks each report with the class report. The samples service calls make_sample of the class samples. Control makes a job from the samples that wait with the jobs class of the samples: by default the samples as they come. The training service calls the class algorithm: prepare_job and then its loss for a weight recipe, run for a harness recipe. Control commits a version: nothing to write. Reef calls accepts of the class evaluation, which decides whether the version serves. Inference serves it: nothing to write.
+   :alt: The four classes that a recipe names, at their steps of the loop. Inference stores the call: nothing to write. Control checks each report with the class report. Control calls make_sample of the class samples. Control makes a job from the samples that wait with the jobs class of the samples: by default the samples as they come. The training service calls the class algorithm: prepare_job and then its loss for a weight recipe, run for a harness recipe. Control commits a version: nothing to write. Reef calls accepts of the class evaluation, which decides whether the version serves. Inference serves it: nothing to write.
 
 .. list-table::
    :header-rows: 1
@@ -52,7 +52,7 @@ The recipe class names the four classes. This is the whole ``minimal`` recipe
 
    # control: what a report holds. Control refuses a report that this type does not parse.
    report = RunReport
-   # samples: what a report becomes. The samples service calls PassedRuns.make_sample once for each report.
+   # samples: what a report becomes. Control calls PassedRuns.make_sample once for each report.
    samples = PassedRuns
    # training: the built-in sft algorithm. Every job trains, with cross-entropy on each reply of the model.
    algorithm = "sft"
@@ -73,7 +73,7 @@ The loop calls the classes in this order. The names are short for the real ones:
    report = recipe.report.from_dict(body)                  # 1. report
    store(report)
 
-   # samples service, for each stored report
+   # control, for each stored report
    sample = recipe.samples.make_sample(context)            # 2. samples
    store(sample)
 
@@ -143,8 +143,8 @@ A report that does not parse gets 400, and the message names the field: ``score 
 that names no ``report``, control checks only what it checks for every report: a score is a finite number, and the
 references name stored calls.
 
-2. The samples (samples service)
---------------------------------
+2. The samples (control)
+------------------------
 
 The samples class turns one report, with the model calls of its runs, into one training sample.
 
@@ -156,7 +156,7 @@ The samples class turns one report, with the model calls of its runs, into one t
    * - Base class
      - ``ReportSamples`` (`reports.py <../../reef/samples/reports.py>`__)
    * - Reef calls it
-     - In the samples service, once for each report, when the report and its calls are stored
+     - In control, once for each report, when the report and its calls are stored
    * - You implement
      - ``make_sample(context)``
    * - Input

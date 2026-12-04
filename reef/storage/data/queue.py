@@ -346,7 +346,7 @@ DATA_CONTRACT = QueueContract(
 DATA_SYNC_KIND_CONTRACT = WorkKind(
     DATA_SYNC_KIND,
     "Sync the item's scenario, when it is loaded and has the owner, with the owner's items: wake its trainers and "
-    "its samples service.",
+    "ask control's samples worker for a selection.",
     DataSyncRequest,
     EmptyMessage,
     EmptyMessage,

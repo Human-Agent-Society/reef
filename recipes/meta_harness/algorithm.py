@@ -130,7 +130,7 @@ class MetaHarness(HarnessAlgorithm):
 
         # 3. Write the search state that the proposer reads: each member with its files and scores, excerpts of
         #    the records of their runs, the latest refused replies, and the text of the job's training request as
-        #    the instruction. What a prompt shows of the runs is the concern of the samples service; the reason
+        #    the instruction. What a prompt shows of the runs is the concern of the samples class; the reason
         #    it stays here is in recipes/meta_harness/excerpts.py.
         task_ids = {task: f"t{number}" for number, task in enumerate(tasks, start=1)}
         search_state: dict[str, Any] = {

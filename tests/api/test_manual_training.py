@@ -860,7 +860,7 @@ def test_a_failed_request_is_skipped_alone_and_its_units_wait_for_the_next_reque
             for record in current.store.history()
             if record.metrics is not None and "training_request" in record.metrics
         )
-        # The skip row consumed the request and no sample. The samples service reads the exchange's records
+        # The skip row consumed the request and no sample. The samples worker reads the exchange's records
         # on its own; when it stored their sample before the skip, the skip consumes those records too.
         assert "poison" in skip.consumed_ids
         assert skip.consumed_ids <= {"poison", "a", "report-a"}

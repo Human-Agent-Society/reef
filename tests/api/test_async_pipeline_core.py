@@ -450,13 +450,13 @@ def test_periodic_metrics_report_backlog_during_training_without_status_reads(st
     started, release = _hold_job_submission(monkeypatch)
     _submit_pair(dispatcher)
     assert started.wait(_ASYNC_WAIT_TIMEOUT_S)
-    # The samples service has not read the second pair yet: hold it, so that the pair's two records are the backlog.
+    # The samples worker has not read the second pair yet: hold it, so that the pair's two records are the backlog.
     samples_release = Event()
     produce_samples = Trainer.produce_samples
 
     def held_samples(self: Trainer, selection=None, served=None) -> bool:
         if not samples_release.wait(_ASYNC_WAIT_TIMEOUT_S):
-            raise TimeoutError("test did not release the held samples service")
+            raise TimeoutError("test did not release the held samples worker")
         return produce_samples(self, selection, served)
 
     monkeypatch.setattr(Trainer, "produce_samples", held_samples)

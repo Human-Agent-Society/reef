@@ -37,7 +37,7 @@ from tests.support.component_trainers import (
     two_trainer_recipe,
 )
 from tests.support.records import report, token_inference
-from tests.support.samples_service import make_samples
+from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trajectories import policy_trajectory
@@ -49,7 +49,6 @@ from reef.core import AgentRecord, RequestType
 from reef.core.reports import Report
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
-from reef.execution.workers import SERVICE_NAMES
 from reef.samples import GroupDecision, JudgedSamples, RecordJudging, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts, lags_behind
@@ -187,10 +186,9 @@ def composite_dispatcher(
         recipe=recipe,
         # Loading a scenario wakes its workers: held, they leave every step to the test.
         hold_local_cycles=True,
-        # No samples worker: only the test makes samples, in ``step``.
-        components=frozenset(SERVICE_NAMES) - {"samples"},
     )
-    return dispatcher
+    # No samples worker: only the test makes samples, in ``step``.
+    return without_samples_worker(dispatcher)
 
 
 def opened_scenario(dispatcher: Dispatcher) -> Scenario:
@@ -209,7 +207,7 @@ agent_report = partial(report, scenario="agent")
 
 
 def step(scenario, component: str) -> list[tuple[str, ...]] | None:
-    # The samples service makes the samples of the rows appended since the last step, as its worker would.
+    # The samples worker makes the samples of the rows appended since the last step, as its worker would.
     make_samples(scenario)
     result = checked_commit(scenario, component)
     if result is None:

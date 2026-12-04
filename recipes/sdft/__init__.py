@@ -3,7 +3,7 @@
 - ``recipe`` — ``SDFTRecipe``: the class of each step of the loop. Its report type is the shared
   :class:`reef.core.reports.TeacherContextReport`: a model call's receipt and the demonstration as its
   ``teacher_context``.
-- ``samples`` — the samples service: ``SDFTSamples`` makes the student's call the sample and adds the teacher's
+- ``samples`` — control: ``SDFTSamples`` makes the student's call the sample and adds the teacher's
   request, which is the student's request with the demonstration block.
 - ``slime`` — the training service and its GPU workers: ``SdftAlgorithm`` (every job trains; the settings and
   the row of a sample), and the worker module with the self-teacher's pass and the KL loss.

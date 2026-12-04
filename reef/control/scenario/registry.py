@@ -64,7 +64,7 @@ class ScenarioLifecycle(ABC):
     @abstractmethod
     def scenario_reloaded(self, instance: Scenario) -> None:
         """React to ``instance``, which a reload built from durable state after a failure. It holds only the
-        progress of the commit history, so the records after it need the samples service again."""
+        progress of the commit history, so the records after it need control's samples worker again."""
 
     @abstractmethod
     def scenario_committed(self, instance: Scenario) -> None:
@@ -464,7 +464,7 @@ class ScenarioRegistry:
 
         Accepts and inference reach the new instance at once; the replaced
         instance goes to the lifecycle's ``close_replaced``. The new instance
-        goes to ``scenario_reloaded``, so its trainers ask the samples service
+        goes to ``scenario_reloaded``, so its trainers ask control's samples worker
         for the records after their recovered progress.
         """
         with self.lock_for(scenario):

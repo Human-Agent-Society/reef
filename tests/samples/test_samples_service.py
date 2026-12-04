@@ -1,4 +1,4 @@
-"""The samples service: record selections through the samples queue, and the worker that makes the samples."""
+"""The samples worker: record selections through the samples queue, and the worker that makes the samples."""
 
 from __future__ import annotations
 

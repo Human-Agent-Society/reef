@@ -7,7 +7,7 @@
 - ``watcher`` — CORAL's on-disk attempt records, reported exactly once each.
 - ``recipe`` — ``CoralRecipe``: the class of each step of the loop. Its algorithm is TTT-Discover's
   (``recipes.tttd``).
-- ``samples`` — the samples service: ``CoralSamples`` makes each scored attempt one sample and holds the
+- ``samples`` — control: ``CoralSamples`` makes each scored attempt one sample and holds the
   siblings of one parent commit until the group is complete.
 - ``jobs`` — control: ``CoralJobData`` makes the data of one job from complete sibling groups.
 - ``bundle`` — the run's result bundle, derived from journal + reports.

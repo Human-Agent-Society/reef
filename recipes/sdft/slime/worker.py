@@ -5,7 +5,7 @@ when it starts. Before a worker trains the samples of a job, it calls ``sdft_act
 samples. It then calls ``sdft_loss`` for each micro-batch of each optimizer step, with the logits of the training
 forward pass.
 
-A sample holds two token sequences. The samples service gives their requests (``samples.py``), and the training
+A sample holds two token sequences. Control gives their requests (``samples.py``), and the training
 service renders them:
 
 - the student's sequence: the request, then the student's reply;

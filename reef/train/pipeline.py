@@ -35,7 +35,7 @@ A samples class can also make samples from no record set, such as the
 generated-task recipe's tasks (``SampleStage.made_samples``). The pipeline
 stores them like the samples of a unit, and they train like any other sample. The stage reads each job's end (``SampleStage.job_ended``).
 
-The samples service decides which stored samples are stale (``mark_stale``, with the
+Control's samples worker decides which stored samples are stale (``mark_stale``, with the
 stage's ``Samples.is_stale``) and marks them in the store. The automatic
 jobs leave a marked sample out; the pipeline runs no staleness check of its own.
 """
@@ -142,7 +142,7 @@ class PipelineSettings:
         Jobs.referenced_class(self.sample2job)
         if {"max_staleness", "max-staleness"} & set(self.samples.config):
             raise PluginConfigError(
-                "recipe.samples.max_staleness was removed: the samples service asks the "
+                "recipe.samples.max_staleness was removed: control's samples worker asks the "
                 "samples class which samples are stale. Remove the key from the deployment file, or from a "
                 "scenario's samples_config with POST /reef/scenarios/{scenario}/update. On-policy stages train "
                 "only data of the served artifact; an SAO stage takes its lag bound as max_artifact_lag."
@@ -336,7 +336,7 @@ class TrainingPipeline:
         self.trained_sample_ids: set[str] = set()
         #: The ended records of the stage that this pipeline stored and no commit named yet.
         self.stored_ended_record_ids: set[str] = set()
-        #: The artifacts that the scenario served, as the samples service's last judgment read them: a sample that
+        #: The artifacts that the scenario served, as control's samples worker's last judgment read them: a sample that
         #: the stage finds stale against them is stored with the stale mark.
         self.served = ServedArtifacts()
         self.set_training_mode(context.training_mode)
@@ -551,7 +551,7 @@ class TrainingPipeline:
         self.stage.job_ended(outcome)
 
     def mark_stale(self, served: ServedArtifacts) -> bool:
-        """The samples service's staleness check against ``served``; return whether it judged anew.
+        """Control's samples worker's staleness check against ``served``; return whether it judged anew.
 
         A judgment holds for one served commit (``served.commit_number``) under one rule (``staleness_rule``). It does
         nothing when ``served`` names no artifact, or when this pipeline judged once and the samples were judged at
@@ -614,9 +614,9 @@ class TrainingPipeline:
             self.store.mark_stale(stale)
 
     def judged(self, served: ServedArtifacts) -> bool:
-        """Whether the samples service judged this trainer's samples at ``served.commit_number`` or later under this
+        """Whether control's samples worker judged this trainer's samples at ``served.commit_number`` or later under this
         pipeline's rule: always for a scenario that serves no artifact. An automatic job waits for it, so that it
-        takes no sample that the samples service would mark stale. A commit number never recurs, so a rollback to an
+        takes no sample that control's samples worker would mark stale. A commit number never recurs, so a rollback to an
         artifact judged before is a new judgment, and so is a new rule."""
         return not served.artifact_ids or self.store.judged_commit(self.staleness_rule) >= served.commit_number
 
@@ -702,7 +702,7 @@ class TrainingPipeline:
 
         The candidates are the held samples that no job data reserved, of a kind that the recipe gives job parameters
         (``PipelineContext.job_parameters``; every kind for a trainer without a job loop), and of the kind of the
-        first of them. The held samples carry no stale mark of the samples service (``read_store``, ``ready``). The
+        first of them. The held samples carry no stale mark of control's samples worker (``read_store``, ``ready``). The
         job takes the first ``buffer_size`` candidates, or all of them without a ``buffer_size``, and the other
         candidates of every group that those touch, so a group trains whole.
         """
@@ -803,7 +803,7 @@ class TrainingPipeline:
         )
 
     def advance(self) -> None:
-        """Read the samples stored since the last call; the samples service makes them (``produce``).
+        """Read the samples stored since the last call; control's samples worker makes them (``produce``).
 
         Call it on the same serialized path as other pipeline operations; it starts no new thread.
         """
@@ -814,7 +814,7 @@ class TrainingPipeline:
         return whether the trainer received new input since the last call: a sample stored here or by ``push`` when
         a record completed a set, or a training request that ``push`` read.
 
-        The samples service calls it (``Trainer.produce_samples``); ``advance`` only reads the sample store.
+        Control's samples worker calls it (``Trainer.produce_samples``); ``advance`` only reads the sample store.
         """
         # Background work, such as judgments or finished rounds, forms sets or makes samples without a new record.
         self.stage.advance(time.monotonic())
@@ -842,7 +842,7 @@ class TrainingPipeline:
     def ready(self, sample_count: int | None) -> bool:
         """Advance the pipeline and check readiness (``holds_job_data``).
 
-        A held sample that left the scenario, left its ``train`` split, or that the samples service marked stale since
+        A held sample that left the scenario, left its ``train`` split, or that control's samples worker marked stale since
         the pipeline read it, leaves the next automatic job.
         """
         self.advance()

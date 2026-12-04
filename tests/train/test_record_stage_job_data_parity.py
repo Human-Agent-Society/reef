@@ -1,7 +1,7 @@
 """Batch goldens of the samples and jobs classes (RFC #765).
 
 Each stream appends records to a record store, makes their samples as the
-samples service does, and drives a ``Trainer`` through reserve, execute,
+samples worker does, and drives a ``Trainer`` through reserve, execute,
 prepare-commit, and commit, as the dispatcher does. For each
 committed batch, the test saves the batch ID, a stable digest of each item, and
 the record IDs that the commit consumed and released.
@@ -69,7 +69,7 @@ RELOAD = "reload"
 
 @dataclass(frozen=True)
 class Serve:
-    """The scenario serves ``artifact_id`` from this step on; the samples service judges the samples against it."""
+    """The scenario serves ``artifact_id`` from this step on; the samples worker judges the samples against it."""
 
     artifact_id: str
 
@@ -170,7 +170,7 @@ class StreamRun:
         return rebuilt
 
     def drain(self, trainer: Trainer) -> None:
-        """Make the samples of the new records, as the samples service does, then commit every batch the trainer can
+        """Make the samples of the new records, as the samples worker does, then commit every batch the trainer can
         reserve now."""
         while True:
             self.training_requests.give([trainer])
