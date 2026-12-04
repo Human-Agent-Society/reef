@@ -114,7 +114,11 @@ subpackage, or change what a package does:
 2. Redraw the diagram:
    `.venv/bin/python .github/scripts/check_codebase_structure.py --write`.
 3. Run `pytest tests/contributing/test_codebase_structure.py`. It fails if a package or a subpackage is missing from
-   this page, if a module imports from a higher layer, or if the diagram is out of date.
+   this page, if a module imports from a higher layer, or if the diagram is out of date. It also checks that parts
+   of the same kind keep one layout:
+   - the samples, training and evaluation services define their queues in `<package>/service/worker.py`;
+   - `storage/sql/` has one subpackage for each storage package;
+   - every serving engine under `inference/` has the same module for each role.
 
 To move a package to another layer, move its line to that layer and fix the imports that the new layer does not allow.
 To add a recipe, a backend, a runtime or an adapter, see
