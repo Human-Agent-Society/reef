@@ -201,7 +201,7 @@ def test_the_report_setting_replaces_the_declared_report_type() -> None:
     assert load_recipe(DeclaredRecipe, {**settings, "report": reference}, {}).report_type is TeacherContextReport
     with pytest.raises(RecipeConfigError, match="is not a Report class"):
         load_recipe(DeclaredRecipe, {**settings, "report": "reef.recipe:Recipe"}, {})
-    with pytest.raises(RecipeConfigError, match="package.module:ClassName"):
+    with pytest.raises(RecipeConfigError, match=r"package\.module:ClassName"):
         load_recipe(DeclaredRecipe, {**settings, "report": "TeacherContextReport"}, {})
 
 
