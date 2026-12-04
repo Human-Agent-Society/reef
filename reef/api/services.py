@@ -60,7 +60,7 @@ from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.observer import ObservedScenarioStorage
-from reef.train.job_queue import TrainingCheckWorker, TrainingJobWorker
+from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 
 
 class ServiceApp(ABC):
@@ -197,7 +197,7 @@ class TrainingApp(ServiceApp):
     Purpose: ``build_service_app("training", ...)`` is the only process of a split deployment that builds a
     training component. It opens no scenario store. It opens the data store, which keeps the data directory of
     each job, and the artifact store, from which it reads the snapshot that a job starts from
-    (``reef.train.job_queue.resolved_job``).
+    (``reef.train.service.worker.resolved_job``).
     """
 
     def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:

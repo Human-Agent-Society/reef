@@ -31,9 +31,12 @@ from reef.core.evaluation import FAILED, EvaluationCall, EvaluationTrajectory, P
 from reef.core.messages import MessageError
 from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import SnapshotRef
-from reef.evaluation import artifact_endpoint, rollout_worker
-from reef.evaluation.artifact_endpoint import CandidateArtifacts
-from reef.evaluation.rollout_worker import (
+from reef.evaluation.service import artifact_endpoint
+from reef.evaluation.service import worker as service_worker
+from reef.evaluation.service.artifact_endpoint import CandidateArtifacts
+from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
+from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
+from reef.evaluation.service.worker import (
     AGENT_CALLS_METADATA,
     AGENT_TIMEOUT_ENV,
     AGENT_TIMEOUT_MULTIPLIER_ENV,
@@ -70,8 +73,6 @@ from reef.evaluation.rollout_worker import (
     template_item_id,
     verifier_output,
 )
-from reef.evaluation.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
-from reef.evaluation.trials import EvaluationTrial, TrialObserver
 from reef.execution.sandbox.agentenv.build import AgentEnvBuildError
 from reef.execution.sandbox.task_environment import environment_config
 from reef.execution.workers import ItemDeferredError, ItemFailedError, ServiceWorkers, WorkerStoppedError
@@ -108,7 +109,7 @@ def rollout(repeat: int = 0) -> EvaluationRollout:
 
 
 def test_each_rollout_opens_its_candidate_with_its_own_session_key(monkeypatch) -> None:
-    from reef.evaluation import rollout_worker
+    from reef.evaluation.service import worker as service_worker
 
     opened = []
 
@@ -123,7 +124,7 @@ def test_each_rollout_opens_its_candidate_with_its_own_session_key(monkeypatch) 
         def __exit__(self, *exc: object) -> None:
             return None
 
-    monkeypatch.setattr(rollout_worker, "ArtifactEndpoint", RecordedEndpoint)
+    monkeypatch.setattr(service_worker, "ArtifactEndpoint", RecordedEndpoint)
     artifacts = candidate_artifacts()
     artifacts.candidate.return_value = (Mock(), Mock())
     endpoints = LocalCandidateEndpoints(artifacts)
@@ -736,7 +737,7 @@ def test_a_rollout_ends_before_the_store_keeps_its_calls_and_the_stop_waits_for_
     calls.close()
     assert (pending.count, endpoints.calls) == (3, []), "close does not wait for a slow store"
     # Above the limit, the next rollout that ends waits until the store catches up.
-    monkeypatch.setattr(rollout_worker, "MAX_PENDING_CALLS", 1)
+    monkeypatch.setattr(service_worker, "MAX_PENDING_CALLS", 1)
     other = RolloutCalls(endpoints, rollout(1), 1, pending)
     other.call_captured(turn("/v1/chat/completions", 200, None))
     closing = threading.Thread(target=other.close)
@@ -1294,7 +1295,7 @@ def test_the_verifier_output_keeps_valid_calls_and_trajectories_and_skips_the_re
     (judge / "trajectory-b.json").write_text(json.dumps(ATIF))
     (judge / "trajectory-a.json").write_text('{"schema_version": "ATIF-v1.4"}')
     (judge / "trajectory-c.json").symlink_to(tmp_path / "secret.json")
-    monkeypatch.setattr("reef.evaluation.rollout_worker.MAX_VERIFIER_CALLS", 2)
+    monkeypatch.setattr("reef.evaluation.service.worker.MAX_VERIFIER_CALLS", 2)
 
     calls, trajectories, skipped = verifier_output(tmp_path, rollout(), 2)
 
@@ -1315,7 +1316,7 @@ def test_the_verifier_output_skips_a_file_over_the_byte_limit(tmp_path, monkeypa
     judge.mkdir(parents=True)
     (judge / "calls.jsonl").write_text(judge_call())
     (judge / "trajectory.json").write_text(json.dumps(ATIF))
-    monkeypatch.setattr("reef.evaluation.rollout_worker.MAX_VERIFIER_BYTES", len(judge_call()) + 10)
+    monkeypatch.setattr("reef.evaluation.service.worker.MAX_VERIFIER_BYTES", len(judge_call()) + 10)
     calls, trajectories, skipped = verifier_output(tmp_path, rollout(), 1)
     assert (len(calls), trajectories, skipped) == (1, [], 1)
 
@@ -1336,7 +1337,7 @@ def test_a_verifier_output_that_cannot_be_kept_is_logged_and_changes_nothing(tmp
 @pytest.mark.unit
 @pytest.mark.parametrize(("event", "error"), [("lease_lost", WorkLeaseLostError), ("stopped", WorkerStoppedError)])
 def test_a_running_trial_is_cancelled_once_the_worker_loses_the_rollout_or_stops(monkeypatch, event, error):
-    monkeypatch.setattr("reef.evaluation.rollout_worker.LEASE_CHECK_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
     cancelled = threading.Event()
 
     async def endless_trial():
@@ -1419,7 +1420,7 @@ def test_a_template_item_waits_again_for_a_template_that_found_no_free_builder(m
 )
 def test_a_template_item_fails_as_retryable_when_its_template_is_not_ready(monkeypatch, tmp_path, outcome, message):
     pytest.importorskip("e2b")
-    monkeypatch.setattr("reef.evaluation.rollout_worker.TEMPLATE_WAIT_S", 0.0)
+    monkeypatch.setattr("reef.evaluation.service.worker.TEMPLATE_WAIT_S", 0.0)
     monkeypatch.setattr("reef.execution.sandbox.e2b.build_task_template", TemplateBuilds(outcome))
     queue = memory_coordination().work_queue
     value = e2b_rollout()
@@ -2061,7 +2062,7 @@ def add_rollout(queue: WorkQueue, value: EvaluationRollout) -> None:
 def test_a_stopping_worker_requeues_or_finishes_the_rollouts_that_it_runs(
     tmp_path, monkeypatch, on_stop, finish_timeout_s, state, error
 ):
-    monkeypatch.setattr("reef.evaluation.rollout_worker.LEASE_CHECK_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
     queue = memory_coordination().work_queue
     value = held_rollout(2, "add")
     add_rollout(queue, value)
@@ -2116,7 +2117,7 @@ class GatedCutoffWorker(ServedWorker):
 def test_a_stopping_worker_keeps_the_rollout_that_finishes_in_time_and_gives_back_the_one_that_runs_at_the_cutoff(
     tmp_path, monkeypatch
 ):
-    monkeypatch.setattr("reef.evaluation.rollout_worker.LEASE_CHECK_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
     # Each rollout has one attempt: a stop that counted as an attempt would leave it none.
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 1})
     in_time, at_cutoff, fresh = held_rollout(0, "in-time"), held_rollout(1, "at-cutoff"), held_rollout(2, "fresh")
@@ -2213,7 +2214,7 @@ class SlowCancelBuilder(TaskTemplateBuilder):
 
 @pytest.mark.unit
 def test_the_cutoff_of_the_rollouts_does_not_wait_for_the_stop_of_the_template_worker(tmp_path, monkeypatch):
-    monkeypatch.setattr("reef.evaluation.rollout_worker.LEASE_CHECK_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
     queue = memory_coordination().work_queue
     value = held_rollout(2, "add")
     add_rollout(queue, value)

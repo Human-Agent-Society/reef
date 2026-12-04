@@ -56,7 +56,7 @@ from reef.core.training_request import TrainingRequest
 from reef.deploy.cli import build_serve_parser
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.service_config import service_config_from_mapping
-from reef.evaluation.rollout_worker import EvaluationRolloutWorker, TaskTemplateWorker
+from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
 from reef.inference.serving import AdapterServingRuntime
 from reef.recipe import CompositeRecipe, Recipe
@@ -70,8 +70,8 @@ from reef.storage.sql.coordination import memory_coordination, open_coordination
 from reef.storage.sql.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobCheckPendingError, SnapshotStart, TrainingArtifactLayout, TrainingJob
 from reef.train.harness_backend.component import HarnessTrainingComponent
-from reef.train.job_queue import JOBS_QUEUE, JobQueueComponent, TrainingJobWorker
 from reef.train.jobs import JobLoopState
+from reef.train.service.worker import JOBS_QUEUE, JobQueueComponent, TrainingJobWorker
 from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.launch import TinkerComponentFactory
 from reef.train.training_requests import TrainingRequestQueue

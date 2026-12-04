@@ -5,7 +5,7 @@ of its policy configured (RFC #959). A scenario can also hold settings that Reef
 when a commit publishes a checkpoint as a new artifact, Reef queues its evaluation. ``ArtifactEvaluations``
 checks each request against the scenario and stores it in the scenario's evaluation store. It adds one
 ``evaluation_rollout`` item for each rollout to the ``evaluations`` work queue, where the evaluation service's
-workers run them (``reef.evaluation.rollout_worker``). With ``max_concurrent_rollouts``, it keeps at most that many
+workers run them (``reef.evaluation.service.worker``). With ``max_concurrent_rollouts``, it keeps at most that many
 rollouts that are not final in the queue, and adds the next ones as rollouts end (RFC #1276). A retry runs the
 rollouts that failed again, and a resume runs the rollouts that a cancel or a stop ended or that never started; both
 keep the same limit. With
@@ -68,7 +68,7 @@ from reef.core.trajectories import TrajectoryBuilder
 from reef.core.trajectory_index import RequestValues, TrajectoryIndex
 from reef.core.values import deep_merge
 from reef.evaluation.activation import EvaluatedActivation
-from reef.evaluation.rollout_worker import (
+from reef.evaluation.service.worker import (
     EVALUATION_ROLLOUT_KIND,
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,

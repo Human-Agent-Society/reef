@@ -12,7 +12,7 @@ from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.execution.workers import ItemFailedError
 from reef.samples.service import ProducedSamples, SampleProducers, Selection
-from reef.train.job_queue import SCENARIO_DELETED_ERROR
+from reef.train.service.worker import SCENARIO_DELETED_ERROR
 
 
 class UndeletedSelection(Selection):

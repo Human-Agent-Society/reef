@@ -24,7 +24,7 @@ from reef.samples.service import SamplesWorker
 from reef.storage.sql.coordination import memory_coordination
 from reef.storage.sql.sqlite import SQLiteScenarioStorage
 from reef.train.component import SavedCheckpoint, TrainingJob
-from reef.train.job_queue import TrainingCheckWorker, TrainingJobWorker
+from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.types import TrainingCommit
 
 

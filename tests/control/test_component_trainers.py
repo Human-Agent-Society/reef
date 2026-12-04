@@ -83,7 +83,10 @@ from reef.storage.scenario.commits import (
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.train import ComponentTrainer, Trainer
 from reef.train.component import JobStatus, SnapshotStart, TrainingJob
-from reef.train.job_queue import (
+from reef.train.jobs import JobLoopState
+from reef.train.pipeline import PipelineSpec, TrainingPipeline
+from reef.train.sample2job.traces import TraceJobData
+from reef.train.service.worker import (
     CHECKS_QUEUE,
     JOBS_QUEUE,
     SCENARIO_DELETED_ERROR,
@@ -91,9 +94,6 @@ from reef.train.job_queue import (
     TrainingJobWorker,
     job_records_content,
 )
-from reef.train.jobs import JobLoopState
-from reef.train.pipeline import PipelineSpec, TrainingPipeline
-from reef.train.sample2job.traces import TraceJobData
 from reef.train.types import JobData, Sample
 
 

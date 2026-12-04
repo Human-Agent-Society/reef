@@ -56,7 +56,7 @@ from reef.recipe.composite import CompositeRecipe
 from reef.samples.service.worker import SAMPLES_QUEUE
 from reef.storage.sql.coordination import open_coordination
 from reef.train.component import SavedCheckpoint, TrainingComponent, TrainingJob
-from reef.train.job_queue import (
+from reef.train.service.worker import (
     CHECKS_QUEUE,
     JOBS_QUEUE,
     TrainingCheckWorker,

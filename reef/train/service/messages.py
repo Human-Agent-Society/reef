@@ -1,10 +1,10 @@
-"""The messages of the ``jobs`` and ``training_checks`` queues (``reef.train.job_queue``).
+"""The messages of the ``jobs`` and ``training_checks`` queues (``reef.train.service.worker``).
 
 Control adds a training job to the ``jobs`` queue as a ``JobPayload``. The training worker records each checkpoint
 that it stored as a ``StoredCheckpoint`` progress entry, and ends the item with a ``JobResult``. Control asks the
 training service a question through the ``training_checks`` queue with a ``CheckPayload``, which holds one of
 ``JobCheckPayload``, ``ArtifactCheckPayload`` and ``ArchiveCheckPayload``; the JSON key ``check`` names which. The
-check worker answers with a ``CheckResult``. ``reef.train.job_queue`` states both queues (``JOBS_CONTRACT``,
+check worker answers with a ``CheckResult``. ``reef.train.service.worker`` states both queues (``JOBS_CONTRACT``,
 ``CHECKS_CONTRACT``).
 """
 

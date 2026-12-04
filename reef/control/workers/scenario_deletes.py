@@ -28,7 +28,7 @@ from reef.samples.service import RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE, 
 from reef.storage.coordination.contracts import QueueContract, WorkKind
 from reef.storage.coordination.work_queue import JsonValue, LeaseExtender, WorkLeaseLostError, WorkQueue
 from reef.train.component import TrainingComponent
-from reef.train.job_queue import CHECKS_QUEUE, archive_item_id, cancel_scenario_jobs
+from reef.train.service.worker import CHECKS_QUEUE, archive_item_id, cancel_scenario_jobs
 
 logger = logging.getLogger(__name__)
 

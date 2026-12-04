@@ -34,8 +34,8 @@ from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import clip_record_value
 from reef.train.harness_backend.backend import JobProgress
 from reef.train.harness_backend.records import read_job_records
-from reef.train.job_queue import job_records_content
 from reef.train.jobs import TRAINING_JOB_KEY, JobLoopState
+from reef.train.service.worker import job_records_content
 from reef.train.trainer import Trainer
 from reef.train.training_requests import request_of
 

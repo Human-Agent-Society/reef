@@ -30,9 +30,9 @@ from reef.samples import ReportSamples
 from reef.storage.sql.coordination import memory_coordination
 from reef.storage.sql.sqlite import SQLiteScenarioStorage
 from reef.train import JobData
-from reef.train.job_queue import TrainingJobWorker
 from reef.train.pipeline import PipelineSpec
 from reef.train.sample2job import Jobs, JobsSettings
+from reef.train.service.worker import TrainingJobWorker
 
 HEADERS = {"x-reef-scenario": "s", "Authorization": "Bearer import-test-token"}
 

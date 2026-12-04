@@ -65,7 +65,8 @@ from reef.core.snapshot import SnapshotRef
 from reef.core.tasks import write_harbor_task
 from reef.core.trajectories import CONVERSATION_FIELDS
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate, activation_reference
-from reef.evaluation.rollout_worker import (
+from reef.evaluation.service.task_templates import TaskTemplateBuilder
+from reef.evaluation.service.worker import (
     AGENT_CALLS_METADATA,
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
@@ -78,7 +79,6 @@ from reef.evaluation.rollout_worker import (
     rollout_of,
     template_item_id,
 )
-from reef.evaluation.task_templates import TaskTemplateBuilder
 from reef.execution.sandbox.task_environment import HARBOR_MODAL_ENVIRONMENT
 from reef.harness.adapters import get_adapter
 from reef.harness.harbor.agent import TreeAgent

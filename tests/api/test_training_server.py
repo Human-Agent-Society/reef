@@ -33,7 +33,7 @@ from reef.storage.sql.coordination import memory_coordination
 from reef.storage.sql.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobStatus, TrainingJob
 from reef.train.harness_backend.component import HarnessTrainingComponent
-from reef.train.job_queue import JobQueueComponent
+from reef.train.service.worker import JobQueueComponent
 
 OPENCLAWRL_RECIPE = "recipes.openclawrl.recipe:OpenClawRLRecipe"
 SAO_RECIPE = "recipes.sao.recipe:SAORecipe"

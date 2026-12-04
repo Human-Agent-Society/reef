@@ -22,7 +22,7 @@ from reef.observability import ExperimentLogger, ExperimentTracker
 from reef.storage.sql.coordination import memory_coordination
 from reef.storage.sql.sqlite import SQLiteScenarioStorage
 from reef.train.component import SavedCheckpoint, TrainingJob
-from reef.train.job_queue import JobQueueComponent
+from reef.train.service.worker import JobQueueComponent
 from reef.train.trainer import Trainer
 
 _ASYNC_WAIT_TIMEOUT_S = 10.0

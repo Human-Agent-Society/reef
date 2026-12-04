@@ -1434,7 +1434,7 @@ contract.
      - ``evaluation.task-template-builder``
      - ``TaskTemplateBuilder``
      - The evaluation service, for each task of an ``e2b`` evaluation
-     - `task_templates.py <../../reef/evaluation/task_templates.py>`__
+     - `task_templates.py <../../reef/evaluation/service/task_templates.py>`__
    * - Scenario admission
      - ``reef.scenario-admission``
      - ``ScenarioAdmission``
