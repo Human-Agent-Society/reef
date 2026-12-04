@@ -23,13 +23,13 @@ def modified(selection: ModuleType, path: str) -> object:
 def test_changes_outside_the_package_and_its_inputs_skip_the_contracts(selection: ModuleType) -> None:
     changes = [modified(selection, path) for path in ("tests/api/test_scenario_api.py", "docs/index.rst")]
     changes.append(selection.ChangedPath("A", "recipes/sao/notes.md", "recipes/sao/notes.md"))
-    assert selection.wheel_suite(changes, {}) == selection.Selection(full=False, reasons=())
+    assert selection.wheel_suite(changes, {}, frozenset()) == selection.Selection(full=False, reasons=())
 
 
 def test_a_module_edit_with_known_imports_skips_the_contracts(selection: ModuleType) -> None:
     head = BASE_MODULE.replace("json.loads(text)", "json.loads(text.strip())") + "import os\n"
     result = selection.wheel_suite(
-        [modified(selection, "reef/core/example.py")], {"reef/core/example.py": (BASE_MODULE, head)}
+        [modified(selection, "reef/core/example.py")], {"reef/core/example.py": (BASE_MODULE, head)}, frozenset()
     )
     assert result.full is False
 
@@ -52,7 +52,7 @@ def test_a_module_edit_with_known_imports_skips_the_contracts(selection: ModuleT
 def test_changes_to_the_shipped_files_or_packaging_run_every_contract(
     selection: ModuleType, status: str, path: str, previous_path: str
 ) -> None:
-    result = selection.wheel_suite([selection.ChangedPath(status, path, previous_path)], {})
+    result = selection.wheel_suite([selection.ChangedPath(status, path, previous_path)], {}, frozenset())
     assert result.full is True
     assert len(result.reasons) == 1
 
@@ -71,15 +71,43 @@ def test_a_module_edit_that_can_need_more_than_the_source_tree_runs_every_contra
     selection: ModuleType, added: str
 ) -> None:
     result = selection.wheel_suite(
-        [modified(selection, "reef/core/example.py")], {"reef/core/example.py": (BASE_MODULE, BASE_MODULE + added)}
+        [modified(selection, "reef/core/example.py")],
+        {"reef/core/example.py": (BASE_MODULE, BASE_MODULE + added)},
+        frozenset(),
     )
     assert result.full is True
 
 
+LISTED = "tests/core/test_listed.py"
+
+
+@pytest.mark.parametrize(
+    ("status", "path", "base", "head", "full"),
+    [
+        ("M", LISTED, BASE_MODULE, BASE_MODULE + "import numpy\n", True),
+        ("M", LISTED, BASE_MODULE, BASE_MODULE + "from tests.support import records\n", False),
+        ("M", LISTED, BASE_MODULE, BASE_MODULE + "CONFIG = Path.cwd() / 'reef.yaml'\n", True),
+        ("A", "tests/support/new_helper.py", "", "import yaml\n", True),
+        ("A", "recipes/sao/new_step.py", "", "from recipes.sao import steps\nimport json\n", False),
+        ("M", "tests/api/conftest.py", BASE_MODULE, BASE_MODULE + "import openai\n", True),
+        ("M", "tests/api/test_not_listed.py", BASE_MODULE, BASE_MODULE + "import numpy\n", False),
+    ],
+)
+def test_code_that_the_contracts_run_selects_them_when_it_can_need_more_than_their_packages(
+    selection: ModuleType, status: str, path: str, base: str, head: str, full: bool
+) -> None:
+    """The contracts run without Reef's dev extra, from outside the checkout."""
+    change = selection.ChangedPath(status, path, path)
+    sources = {path: (base, head)} if selection.needs_sources(change, frozenset({LISTED})) else {}
+    assert selection.wheel_suite([change], sources, frozenset({LISTED})).full is full
+
+
 def test_an_unreadable_or_unparsable_module_runs_every_contract(selection: ModuleType) -> None:
-    missing = selection.wheel_suite([modified(selection, "reef/core/example.py")], {})
+    missing = selection.wheel_suite([modified(selection, "reef/core/example.py")], {}, frozenset())
     broken = selection.wheel_suite(
-        [modified(selection, "reef/core/example.py")], {"reef/core/example.py": (BASE_MODULE, "def broken(:\n")}
+        [modified(selection, "reef/core/example.py")],
+        {"reef/core/example.py": (BASE_MODULE, "def broken(:\n")},
+        frozenset(),
     )
     assert missing.full is True
     assert broken.full is True

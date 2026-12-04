@@ -9,6 +9,10 @@ three faults that the source suite cannot find:
 - the code imports a module that the wheel does not declare as a dependency;
 - the code reads a path outside the installed package.
 
+The contracts also run with fewer packages installed than the source suite: the wheel and the test tools, without
+Reef's ``dev`` extra. So a test module, a test helper or a recipe that the contracts run can fail there when it
+imports a new third-party module, or reads a path relative to the working directory.
+
 A pull request can cause one of these faults only through the changes that ``wheel_suite`` lists. For any other
 change, the source suite runs the same tests on the same code. When the script cannot read the changes, it selects
 the full suite.
@@ -34,10 +38,15 @@ PACKAGING_INPUT = re.compile(
 #: Added code that names one of these can read a file location or a package resource.
 FILE_ACCESS = re.compile(
     r"__file__|importlib\.resources|importlib\.metadata|importlib\.util|pkgutil|pkg_resources|entry_points"
-    r"|PROJECT_ROOT|sys\.path|site-packages"
+    r"|PROJECT_ROOT|sys\.path|site-packages|Path\.cwd|os\.getcwd|chdir"
 )
 #: Imports of these top-level modules come from the wheel itself or from its declared protocol client.
 FIRST_PARTY = frozenset({"reef", "reef_client"})
+#: The contracts run from a directory that links ``tests`` and ``recipes`` of the checkout, so their code imports
+#: these top-level modules too.
+CONTRACT_FIRST_PARTY = FIRST_PARTY | {"tests", "recipes"}
+#: The list of the test modules that the contracts run.
+CONTRACT_LIST = "tests/packaging/wheel-tests.txt"
 STATUSES = frozenset("ACDMRTU")
 
 
@@ -90,16 +99,18 @@ def top_level_imports(source: str) -> set[str]:
     return names
 
 
-def python_change_reasons(path: str, base_source: str, head_source: str) -> list[str]:
-    """The reasons that a modified module ``path`` under ``reef/`` needs the full suite: a new import outside the
-    standard library and the first-party packages, an added line that names a file location or a package resource,
-    or a version that does not parse."""
+def python_change_reasons(
+    path: str, base_source: str, head_source: str, first_party: frozenset[str] = FIRST_PARTY
+) -> list[str]:
+    """The reasons that a changed module ``path`` needs the full suite: a new import outside the standard library and
+    ``first_party``, an added line that names a file location, a package resource or the working directory, or a
+    version that does not parse. ``base_source`` is empty for a module that the change adds."""
     try:
         new_imports = top_level_imports(head_source) - top_level_imports(base_source)
     except SyntaxError:
         return [f"{path}: a version does not parse"]
     reasons = [
-        f"{path}: imports {name}" for name in sorted(new_imports - FIRST_PARTY) if name not in sys.stdlib_module_names
+        f"{path}: imports {name}" for name in sorted(new_imports - first_party) if name not in sys.stdlib_module_names
     ]
     added = [
         line[1:]
@@ -111,13 +122,35 @@ def python_change_reasons(path: str, base_source: str, head_source: str) -> list
     return reasons
 
 
-def wheel_suite(changes: Iterable[ChangedPath], sources: Mapping[str, tuple[str, str]]) -> Selection:
-    """Select the full suite when a change can make the wheel differ from the source tree.
+def runs_in_contracts(path: str, contract_modules: frozenset[str]) -> bool:
+    """Whether the contracts run the Python file ``path`` of the checkout: a listed test module, a test helper, a
+    ``conftest.py`` of the tests, or a recipe."""
+    return path.endswith(".py") and (
+        path in contract_modules
+        or path.startswith(("tests/support/", "recipes/"))
+        or (path.startswith("tests/") and path.endswith("/conftest.py"))
+    )
+
+
+def needs_sources(change: ChangedPath, contract_modules: frozenset[str]) -> bool:
+    """Whether ``wheel_suite`` reads the base and head source of ``change``."""
+    if change.path.startswith("reef/"):
+        return change.status == "M" and change.path.endswith(".py")
+    return change.status != "D" and runs_in_contracts(change.path, contract_modules)
+
+
+def wheel_suite(
+    changes: Iterable[ChangedPath], sources: Mapping[str, tuple[str, str]], contract_modules: frozenset[str]
+) -> Selection:
+    """Select the full suite when a change can make the wheel differ from the source tree, or can make code that the
+    contracts run fail with the packages of the contracts only.
 
     Args:
         changes: every path that the pull request changes.
-        sources: for each modified Python module under ``reef/``, its base and head source. A module that ``changes``
-            names and ``sources`` lacks selects the full suite.
+        sources: for each change for which ``needs_sources`` is true, the base and head source of its file, with an
+            empty base for a file that the change adds. A change that needs its sources and that ``sources`` lacks
+            selects the full suite.
+        contract_modules: the test modules that ``CONTRACT_LIST`` names.
     """
     reasons = []
     for change in changes:
@@ -125,7 +158,12 @@ def wheel_suite(changes: Iterable[ChangedPath], sources: Mapping[str, tuple[str,
         if any(PACKAGING_INPUT.match(path) for path in paths):
             reasons.append(f"{change.path}: a packaging input")
         elif not any(path.startswith("reef/") for path in paths):
-            continue
+            if not needs_sources(change, contract_modules):
+                continue
+            if change.path not in sources:
+                reasons.append(f"{change.path}: its source could not be read")
+            else:
+                reasons.extend(python_change_reasons(change.path, *sources[change.path], CONTRACT_FIRST_PARTY))
         elif change.status != "M":
             reasons.append(f"{change.path}: status {change.status} changes the files under reef/")
         elif not change.path.endswith(".py"):
@@ -164,6 +202,11 @@ def file_at(revision: str, path: str) -> str:
     return subprocess.run(["git", "show", f"{revision}:{path}"], check=True, capture_output=True, text=True).stdout
 
 
+def base_source(base: str, change: ChangedPath) -> str:
+    """The source of ``change`` at ``base``: empty for an added file, the previous file for a rename or a copy."""
+    return "" if change.status == "A" else file_at(base, change.previous_path)
+
+
 def main(arguments: list[str]) -> int:
     if len(arguments) != 1:
         print("usage: select_wheel_suite.py BASE_SHA", file=sys.stderr)
@@ -171,12 +214,13 @@ def main(arguments: list[str]) -> int:
     base = arguments[0]
     try:
         changes = changed_paths(base)
+        contract_modules = frozenset(file_at("HEAD", CONTRACT_LIST).split())
         sources = {
-            change.path: (file_at(base, change.path), file_at("HEAD", change.path))
+            change.path: (base_source(base, change), file_at("HEAD", change.path))
             for change in changes
-            if change.status == "M" and change.path.startswith("reef/") and change.path.endswith(".py")
+            if needs_sources(change, contract_modules)
         }
-        selection = wheel_suite(changes, sources)
+        selection = wheel_suite(changes, sources, contract_modules)
     except (subprocess.CalledProcessError, UnicodeDecodeError, ValueError) as error:
         selection = Selection(full=True, reasons=(f"the changes could not be read: {error}",))
     if selection.full:
