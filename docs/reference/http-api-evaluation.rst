@@ -134,7 +134,8 @@ Reads one evaluation.
 
    ``mean_score``, ``benchmark_scores`` : number, list
        The mean of the scored rollouts (a missing score does not count as 0), or of the benchmark means with
-       ``benchmark`` averaging; and each benchmark's task count and mean.
+       ``benchmark`` averaging; and each benchmark's task count and mean. With ``benchmark`` averaging,
+       ``mean_score`` is null until every benchmark has a score.
 
    ``error`` : string or null
        Why it failed.
