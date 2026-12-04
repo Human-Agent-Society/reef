@@ -1583,7 +1583,7 @@ def test_a_template_item_waits_again_for_a_template_that_found_no_free_builder(m
 )
 def test_a_template_item_fails_as_retryable_when_its_template_is_not_ready(monkeypatch, tmp_path, outcome, message):
     pytest.importorskip("e2b")
-    monkeypatch.setattr("reef.evaluation.service.worker.TEMPLATE_WAIT_S", 0.0)
+    monkeypatch.setattr("reef.evaluation.service.worker.TEMPLATE_WAIT_S", 0.02)
     monkeypatch.setattr("reef.execution.sandbox.e2b.build_task_template", TemplateBuilds(outcome))
     queue = memory_coordination().work_queue
     value = e2b_rollout()
@@ -1595,6 +1595,68 @@ def test_a_template_item_fails_as_retryable_when_its_template_is_not_ready(monke
     assert item.state == "queued" and message in str(item.error)
 
 
+#: The ways in which a ``DeadlineBuilder`` outlives the deadline of a template attempt.
+DEADLINE_BEHAVIORS = ("waiting", "late_result", "busy")
+
+
+class DeadlineBuilder(TaskTemplateBuilder):
+    """A ``TaskTemplateBuilder`` that tests the deadline of one template attempt: it outlives a short deadline in the
+    way that ``behavior`` names.
+
+    Values: ``behavior`` is one of ``DEADLINE_BEHAVIORS``. ``calls`` lists the task name of each ``build`` call, in
+    call order; it starts empty. ``cancelled`` is set exactly when a ``build`` call received cancellation; it starts
+    clear.
+    Operations: ``build(scenario, task_name, task_directory)`` first appends ``task_name`` to ``calls``. Then:
+
+    - ``busy``: the first call raises ``TimeoutError`` (no free builder); each later call returns None at once.
+    - ``waiting``: the call sleeps 0.1 s and returns None. On cancellation it sets ``cancelled`` and raises
+      ``CancelledError`` again.
+    - ``late_result``: as ``waiting``, but on cancellation it sets ``cancelled`` and returns None. The worker must
+      not take this return as a ready template.
+
+    The constructor raises ``ValueError`` for another ``behavior``.
+    Purpose: ``test_a_template_attempt_stops_at_its_deadline`` gives it to a ``TaskTemplateWorker`` and reads
+    ``calls`` and ``cancelled``.
+    """
+
+    def __init__(self, behavior: str) -> None:
+        if behavior not in DEADLINE_BEHAVIORS:
+            raise ValueError(f"behavior must be one of {DEADLINE_BEHAVIORS}, not {behavior!r}")
+        self.behavior = behavior
+        self.calls: list[str] = []
+        self.cancelled = threading.Event()
+
+    async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
+        self.calls.append(task_name)
+        if self.behavior == "busy":
+            if len(self.calls) == 1:
+                raise TimeoutError("builder busy")
+            return
+        try:
+            await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            if self.behavior == "waiting":
+                raise
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("behavior", DEADLINE_BEHAVIORS)
+def test_a_template_attempt_stops_at_its_deadline(monkeypatch, tmp_path, behavior):
+    monkeypatch.setattr("reef.evaluation.service.worker.TEMPLATE_WAIT_S", 0.02)
+    builder = DeadlineBuilder(behavior)
+    queue = memory_coordination().work_queue
+    value = e2b_rollout()
+    item_id = template_item_id(value.evaluation_id, value.task_index)
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
+    worker = TaskTemplateWorker(queue, OpenEndpoints(tmp_path), builder, worker_id="w")
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, item_id)
+    assert (item.state, item.attempt_count, builder.calls) == ("queued", 1, [value.task_name])
+    assert "was not ready" in str(item.error)
+    assert builder.cancelled.is_set() == (behavior != "busy")
+
+
 class RecordedBuilder(TaskTemplateBuilder):
     """A ``TaskTemplateBuilder`` that keeps the arguments of each build in ``builds`` and builds nothing."""
 
@@ -1603,6 +1665,29 @@ class RecordedBuilder(TaskTemplateBuilder):
 
     async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
         self.builds.append((scenario, task_name, task_directory))
+
+
+@pytest.mark.unit
+def test_an_expired_task_lookup_starts_no_template_build(tmp_path, monkeypatch):
+    monkeypatch.setattr("reef.evaluation.service.worker.TEMPLATE_WAIT_S", 0.02)
+    endpoints = OpenEndpoints(tmp_path)
+    resolve = endpoints.task_version
+
+    def slow_lookup(rollout):
+        time.sleep(0.05)
+        return resolve(rollout)
+
+    monkeypatch.setattr(endpoints, "task_version", slow_lookup)
+    queue = memory_coordination().work_queue
+    value = e2b_rollout()
+    item_id = template_item_id(value.evaluation_id, value.task_index)
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
+    builder = RecordedBuilder()
+    worker = TaskTemplateWorker(queue, endpoints, builder, worker_id="w")
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, item_id)
+    assert item.state == "queued" and "was not ready" in str(item.error)
+    assert builder.builds == []
 
 
 @pytest.mark.unit
