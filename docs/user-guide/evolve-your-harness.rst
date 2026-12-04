@@ -325,10 +325,17 @@ records the numbers of complete and dropped pairs (`policy.py <../../reef/evalua
        for mine, theirs in pair_rollouts(candidate_scores, current_scores)
        if not mine.is_failed and not theirs.is_failed
    ]
-   ...
+   paired = len(complete_pairs)
+   dropped = len(candidate_scores.tasks) * candidate_scores.count - paired
+   metrics.update({"paired": paired, "dropped": dropped})
    candidate_mean = mean_score(mine for mine, _ in complete_pairs)
    current_mean = mean_score(theirs for _, theirs in complete_pairs)
-   ...
+
+When both means exist, it keeps the child when its mean exceeds the served tree's by more than ``min_margin``:
+
+.. code:: python
+
+   metrics.update({"candidate_mean": candidate_mean, "current_mean": current_mean})
    selected = candidate_mean - current_mean > self.min_margin
 
 A run that completes without an answer scores 0 and is not a failed run.
