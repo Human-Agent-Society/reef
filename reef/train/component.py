@@ -15,7 +15,7 @@ of a training deployment (``build_training_component``). The same factory states
 run the component reads them, and a new scenario's root snapshot holds the default start that they write.
 
 Only the training service builds the component. Control holds the facts and the jobs queue
-(``reef.train.job_queue``): it names the snapshot that a job starts from (``SnapshotStart``), and the training
+(``reef.train.service.worker``): it names the snapshot that a job starts from (``SnapshotStart``), and the training
 service makes the component's start of it when it takes the job.
 """
 
@@ -67,8 +67,8 @@ class SnapshotStart:
     ``from_text(text)`` is None for a text without the prefix, which is a component's own start, and raises
     ``ValueError`` for a text with the prefix that ``to_text`` did not write.
 
-    Purpose: control's ``reef.train.job_queue.JobQueueComponent`` makes the text as the start of a job. The
-    training service reads it when it takes the job (``reef.train.job_queue.resolved_job``): it gives the job's
+    Purpose: control's ``reef.train.service.worker.JobQueueComponent`` makes the text as the start of a job. The
+    training service reads it when it takes the job (``reef.train.service.worker.resolved_job``): it gives the job's
     component of the snapshot to ``TrainingComponent.root_start`` (with ``root``) or ``import_start``.
     """
 
@@ -366,7 +366,7 @@ class TrainingBackendFacts(ABC):
 
     Purpose: control builds no training component. The scenario factory writes the root snapshot of a new scenario
     from ``default_start`` and checks an item root with ``check_root_start`` (``reef.control.scenario.live_objects``).
-    Control's view of the jobs queue (``reef.train.job_queue.JobQueueComponent``) answers a trainer from the facts
+    Control's view of the jobs queue (``reef.train.service.worker.JobQueueComponent``) answers a trainer from the facts
     and asks the training service for the rest. The inference service reads ``artifact_format``.
     """
 
@@ -440,7 +440,7 @@ class TrainingBackendFacts(ABC):
         ``check_root_start`` and ``check_import_start`` read; None when they read the whole component.
 
         Control makes local only these files of a start before it calls the two checks
-        (``ScenarioRoot.files``, ``reef.train.job_queue.JobQueueComponent``), so a check of weights fetches no
+        (``ScenarioRoot.files``, ``reef.train.service.worker.JobQueueComponent``), so a check of weights fetches no
         weight file. A named file that the component does not have is missing from the directory, as it would be
         from a whole copy. An empty tuple means that the checks read no file.
         """
@@ -599,7 +599,7 @@ class TrainingComponent(ABC):
         """Raise ``ValueError`` for a job this component cannot train. The default accepts every job.
 
         The training service calls it for control before control adds the job to the jobs queue
-        (``reef.train.job_queue.TrainingCheckWorker``), so a refused job never waits in the queue and consumes no
+        (``reef.train.service.worker.TrainingCheckWorker``), so a refused job never waits in the queue and consumes no
         sample. ``submit`` checks the job again. A component that cannot roll out tasks refuses a job of
         ``TaskSample`` values here.
         """
@@ -690,7 +690,7 @@ class TrainingComponent(ABC):
         kept none, the default.
 
         The training worker stores the directory in the artifact store of the job's scenario when the job ends
-        (``reef.train.job_queue.job_records_content``), where control reads it for its pages.
+        (``reef.train.service.worker.job_records_content``), where control reads it for its pages.
         """
         return None
 

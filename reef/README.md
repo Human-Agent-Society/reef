@@ -49,12 +49,14 @@ The features: training methods, training, evaluation, serving and agents.
   - `service/`: the samples service.
   - `generator/`: the generator, a process that `reef serve` starts beside the services. It writes Harbor tasks, checks them and runs them.
 - **`train/`**: runs training. It builds the data of each job and sends it to a backend.
+  - `service/`: the training service.
   - `sample2job/`: puts samples together into the data of one training job.
   - `slime_backend/`: trains weights with Slime.
   - `tinker_backend/`: trains LoRA weights on Tinker.
   - `harness_backend/`: evolves a harness.
   - `types/`: data types for the result and the commit of a job.
 - **`evaluation/`**: scores candidate versions and decides which version serves.
+  - `service/`: the evaluation service.
   - `harness/`: scores harness candidates and keeps their scores.
 - **`inference/`**: serves model requests with the published weights.
   - `sglang/`: runs SGLang engines.

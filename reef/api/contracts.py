@@ -23,13 +23,13 @@ from dataclasses import dataclass
 from reef.control.operations.harness_imports import HARNESS_SYNC_CONTRACT
 from reef.control.workers.scenario_deletes import SCENARIO_DELETES_CONTRACT
 from reef.core.values import require_text
-from reef.evaluation.rollout_worker import EVALUATIONS_CONTRACT
+from reef.evaluation.service.worker import EVALUATIONS_CONTRACT
 from reef.execution.workers import SERVICE_NAMES
 from reef.samples.service.worker import SAMPLES_CONTRACT
 from reef.storage.coordination.contracts import QueueContract
 from reef.storage.coordination.served_models import INFERENCE_OWNER_CONTRACT, SERVING_CONTRACT
 from reef.storage.data.queue import DATA_CONTRACT, DATA_SYNC_CONTRACT
-from reef.train.job_queue import CHECKS_CONTRACT, JOBS_CONTRACT
+from reef.train.service.worker import CHECKS_CONTRACT, JOBS_CONTRACT
 from reef.train.training_requests import TRAINING_REQUESTS_CONTRACT
 
 

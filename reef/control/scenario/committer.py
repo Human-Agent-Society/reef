@@ -935,7 +935,7 @@ class ScenarioCommitter:
         content = publication.artifact.content
         if content is not None:
             # The snapshot keeps the files. Content that stays is removed with its job's item
-            # (``reef.train.job_queue.discard_ended_content``), so a failure here loses nothing.
+            # (``reef.train.service.worker.discard_ended_content``), so a failure here loses nothing.
             try:
                 artifacts.repository.backend.discard_content(content)
             except ArtifactError:
@@ -1094,7 +1094,7 @@ class ScenarioCommitter:
 
         A flat scenario stages the content as the snapshot. A scenario of several components binds ``component``
         to the content (``stage_stored_combination``). No check runs here: the training service admitted the
-        checkpoint before it stored it (``reef.train.job_queue.TrainingJobWorker``).
+        checkpoint before it stored it (``reef.train.service.worker.TrainingJobWorker``).
         """
         if self._binding.components.single:
             return self._artifacts.stage(next_commit_number, content, parent=checkpoint)

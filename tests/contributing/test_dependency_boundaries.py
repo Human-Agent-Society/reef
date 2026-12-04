@@ -671,7 +671,7 @@ def test_only_the_training_service_builds_a_training_component() -> None:
     ]
     assert guarded == ["runs_training", "runs_training"]
     # Control's view of a backend holds its facts: it has no component to call.
-    from reef.train.job_queue import JobQueueComponent
+    from reef.train.service.worker import JobQueueComponent
 
     assert list(inspect.signature(JobQueueComponent).parameters)[:2] == ["facts", "queue"]
 

@@ -44,7 +44,7 @@ from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity
 from reef.core.trajectories import has_image_content
 from reef.core.values import deep_merge
-from reef.evaluation.artifact_endpoint import CandidateArtifacts
+from reef.evaluation.service.artifact_endpoint import CandidateArtifacts
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.inference.interfaces import InferenceRuntime
 from reef.observability import ExperimentTracker, NullExperimentTracker
@@ -63,15 +63,6 @@ from reef.storage.scenario.record_items import evaluation_call_item, evaluation_
 from reef.storage.scenario.records import RecordRetention
 from reef.storage.scenario.samples import ListedSample, StoredSample
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
-from reef.train.job_queue import (
-    JobExperimentRecorder,
-    JobQueueComponent,
-    TrainingCheckWorker,
-    TrainingJobWorker,
-    cancel_request_jobs,
-    cancel_scenario_job,
-    unended_jobs,
-)
 from reef.train.manager import (
     MANAGER_REQUEST_PREFIX,
     MANAGER_SESSION,
@@ -83,7 +74,16 @@ from reef.train.manager import (
     TrainFrom,
     TrainingManager,
 )
-from reef.train.messages import JobRequestSummary
+from reef.train.service.messages import JobRequestSummary
+from reef.train.service.worker import (
+    JobExperimentRecorder,
+    JobQueueComponent,
+    TrainingCheckWorker,
+    TrainingJobWorker,
+    cancel_request_jobs,
+    cancel_scenario_job,
+    unended_jobs,
+)
 from reef.train.training_requests import RequestCancel, TrainingRequestQueue
 
 logger = logging.getLogger(__name__)

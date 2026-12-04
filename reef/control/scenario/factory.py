@@ -250,7 +250,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
 
     - A ``HarnessEvolutionRecipe`` submits each step as a job of ``live.harness_component``.
     - A ``WeightTrainingRecipe`` submits jobs to ``live.training_component``, with its ``parameters_by_kind``.
-      In a dispatcher's ``live``, both are the jobs queue's views (``reef.train.job_queue.JobQueueComponent``).
+      In a dispatcher's ``live``, both are the jobs queue's views (``reef.train.service.worker.JobQueueComponent``).
     - Any other recipe only reads records.
 
     The trainer writes the data of each job to ``live.data_store``.

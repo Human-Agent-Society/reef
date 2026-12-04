@@ -421,7 +421,7 @@ class WorkQueue(ABC):
         when it does not exist.
 
         A reader of the item uses it to record a fact about the work that it learns after the item exists, such as
-        the experiment run that records a training job (``reef.train.job_queue``). If ``lease`` specifies a worker ID
+        the experiment run that records a training job (``reef.train.service.worker``). If ``lease`` specifies a worker ID
         and attempt count, raise ``WorkLeaseLostError`` unless that attempt holds the item. The state, payload,
         progress, result, error and times do not change. When ``metadata[name]`` already equals
         ``value``, nothing changes; otherwise the change gets the next change sequence. ``name`` is a non-empty

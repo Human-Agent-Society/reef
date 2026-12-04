@@ -10,7 +10,7 @@ from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 
 from reef.observability import ExperimentRun
-from reef.train.job_queue import scenario_jobs
+from reef.train.service.worker import scenario_jobs
 
 
 class RunRecordingTracker(RecordingExperimentTracker):

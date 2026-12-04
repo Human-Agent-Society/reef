@@ -20,9 +20,9 @@ from reef.artifact.sources import ArtifactSourceReader
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.core.config import ConfigArgument, config_arguments, config_metadata, config_option
-from reef.evaluation.rollout_worker import ON_STOP_CHOICES, check_finish_timeout
-from reef.evaluation.task_templates import TaskTemplateBuilder
-from reef.evaluation.trials import TrialObserver
+from reef.evaluation.service.task_templates import TaskTemplateBuilder
+from reef.evaluation.service.trials import TrialObserver
+from reef.evaluation.service.worker import ON_STOP_CHOICES, check_finish_timeout
 from reef.routing.settings import RoutedServiceSettings, RoutingDeploymentSettings
 from reef.storage.data.segments import SegmentStore
 from reef.storage.data.store import JOB_DIRECTORY_TTL_SECONDS, DataStore
@@ -391,7 +391,7 @@ class ServiceSettings:
         ),
     )
     #: What a stopping process of the evaluation service does with the rollouts that it runs (``ON_STOP_CHOICES`` of
-    #: ``reef.evaluation.rollout_worker``): ``requeue`` gives them back to the queue at once, ``finish`` finishes them.
+    #: ``reef.evaluation.service.worker``): ``requeue`` gives them back to the queue at once, ``finish`` finishes them.
     evaluation_on_stop: str = config_option(
         "requeue",
         public_path=("evaluation", "on_stop"),

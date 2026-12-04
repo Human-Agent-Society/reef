@@ -44,9 +44,9 @@ from reef.control.scenario.live_objects import (
     harness_models,
 )
 from reef.control.workers.served_models import wait_for_control_lease
-from reef.evaluation.rollout_worker import EvaluationRolloutWorker, LocalCandidateEndpoints, TaskTemplateWorker
-from reef.evaluation.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
-from reef.evaluation.trials import TrialObserver
+from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
+from reef.evaluation.service.trials import TrialObserver
+from reef.evaluation.service.worker import EvaluationRolloutWorker, LocalCandidateEndpoints, TaskTemplateWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceSet
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
@@ -131,7 +131,7 @@ def connect_weight_objects(
     settings and the facts' ``artifact_format`` (``reef.api.serving``). With ``runs_training``, the
     process is a training service, and the result also holds the training component, built for the recipe's
     ``default_parameters`` and the ``objectives`` that it provides. No other process builds it: control reads the facts and asks the training service
-    through the jobs queue (``reef.train.job_queue``).
+    through the jobs queue (``reef.train.service.worker``).
     """
     backend = training_deployment_for(settings.training_backend)
     config = backend.component_config(asdict(settings), default_parameters=default_parameters, objectives=objectives)

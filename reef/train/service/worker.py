@@ -13,7 +13,7 @@ What only the component can answer, control asks through the ``training_checks``
 ``TrainingCheckWorker`` answers in the training service. An item of that queue:
 
 - ``kind`` is ``training_check:<component name>``;
-- ``payload`` is a ``CheckPayload`` (``reef.train.messages``): a ``JobCheckPayload`` for
+- ``payload`` is a ``CheckPayload`` (``reef.train.service.messages``): a ``JobCheckPayload`` for
   ``TrainingComponent.check_job``, an ``ArtifactCheckPayload`` for ``TrainingComponent.check_remote_artifact``, or
   an ``ArchiveCheckPayload`` for ``TrainingComponent.archive_scenario`` of the item's scenario, which control adds
   when it deletes the scenario and whose answer nobody reads;
@@ -120,7 +120,7 @@ from reef.train.component import (
     TrainingComponent,
     TrainingJob,
 )
-from reef.train.messages import (
+from reef.train.service.messages import (
     ArchiveCheckPayload,
     ArtifactCheckPayload,
     CheckPayload,

@@ -12,7 +12,7 @@ from reef.control.workers.samples import LocalSampleProducers
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary
 from reef.core.records_types import AgentRecord, RequestType
 from reef.samples.service import SamplesWorker
-from reef.train.job_queue import TrainingCheckWorker
+from reef.train.service.worker import TrainingCheckWorker
 
 
 def report(record_id: str) -> AgentRecord:

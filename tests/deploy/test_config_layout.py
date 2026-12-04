@@ -519,7 +519,7 @@ def test_the_evaluation_section_names_a_task_template_builder_plugin() -> None:
         service_config_from_mapping(translate_layout({"reef": {"token": "t"}})).evaluation_task_template_builder
         is None
     )
-    builder = "reef.evaluation.task_templates:DockerfileTemplateBuilder"
+    builder = "reef.evaluation.service.task_templates:DockerfileTemplateBuilder"
     resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"task_template_builder": builder}})
     assert service_config_from_mapping(resolved).evaluation_task_template_builder == builder
 

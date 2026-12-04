@@ -53,7 +53,10 @@ from reef.train.component import (
     SnapshotStart,
     TrainingJob,
 )
-from reef.train.job_queue import (
+from reef.train.jobs import JobLoop, JobLoopState, RunningJob
+from reef.train.local_jobs import LocalJobComponent
+from reef.train.service.messages import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
+from reef.train.service.worker import (
     CHECKS_QUEUE,
     JOB_CANCELLED_ERROR,
     JOBS_QUEUE,
@@ -74,9 +77,6 @@ from reef.train.job_queue import (
     resolved_job,
     scenario_jobs,
 )
-from reef.train.jobs import JobLoop, JobLoopState, RunningJob
-from reef.train.local_jobs import LocalJobComponent
-from reef.train.messages import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
 from reef.train.training_requests import REQUEST_CANCELLED_ERROR, ScenarioTrainingRequests
 
 WAIT_SECONDS = 10.0

@@ -1,7 +1,7 @@
 """The builder of the sandbox templates of a task, which an evaluation on e2b calls before it adds the task's rollouts.
 
 The evaluation service gives each task of an evaluation on e2b one template item (``TaskTemplateWorker`` of
-``reef.evaluation.rollout_worker``). The item calls the deployment's ``TaskTemplateBuilder``, which the setting
+``reef.evaluation.service.worker``). The item calls the deployment's ``TaskTemplateBuilder``, which the setting
 ``evaluation.task_template_builder`` names. Without the setting, ``DockerfileTemplateBuilder`` builds the templates from
 the task's Dockerfiles, as a trial would. A deployment that keeps task images elsewhere, such as in a registry, names
 its own builder, so that the templates come from those images. A builder can select an image by the owner of the
