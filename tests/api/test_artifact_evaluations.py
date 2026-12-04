@@ -95,8 +95,8 @@ from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import EvaluationStore, StoredEvaluation
 from reef.storage.scenario.observer import ObservedScenarioStorage
 from reef.storage.scenario.record_items import evaluation_call_item
-from reef.storage.sql.evaluations import SQLEvaluationStore
-from reef.storage.sql.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
+from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 
 TOKEN = "artifact-evaluation-test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}

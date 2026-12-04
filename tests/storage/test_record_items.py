@@ -23,8 +23,8 @@ from reef.storage.scenario.record_items import (
 )
 from reef.storage.scenario.records import AppendResult, RecordConflictError
 from reef.storage.scenario.store import ScenarioSettings
-from reef.storage.sql.data import SQLiteDataStore
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 def record(record_id: str, request_type: RequestType = RequestType.REPORT, **payload) -> AgentRecord:

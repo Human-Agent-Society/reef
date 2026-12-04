@@ -44,7 +44,7 @@ from reef.recipe import Recipe
 from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
 from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
-from reef.storage.sql.coordination import memory_coordination
+from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import (
     JobCheckPendingError,
     JobStatus,

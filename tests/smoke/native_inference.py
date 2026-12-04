@@ -118,8 +118,8 @@ from reef.routing.manifest import (
 )
 from reef.routing.preview import PreviewSettings
 from reef.storage.coordination.store import Coordination
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 PROFILES = ("features", "routing", "recovery", "lifecycle")
 ENGINES = ("sglang", "vllm")

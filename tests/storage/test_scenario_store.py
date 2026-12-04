@@ -23,8 +23,8 @@ from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.store import ScenarioStoreConflictError
-from reef.storage.sql.postgres import PostgresScenarioStorage
-from reef.storage.sql.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
+from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 
 
 def record(record_id: str, *, scenario: str = "math") -> AgentRecord:
@@ -448,7 +448,7 @@ def test_an_archive_skips_a_wal_file_that_sqlite_removed_while_it_moved_the_file
     commit."""
     import sqlite3
 
-    import reef.storage.sql.sqlite as sqlite_module
+    import reef.storage.sql.scenario.sqlite as sqlite_module
 
     factory = SQLiteScenarioStorage(tmp_path)
     reader = factory.open("math")
@@ -496,7 +496,7 @@ def test_sqlite_storage_does_not_require_posix_locks(tmp_path):
 
         sys.modules['fcntl'] = None
         import reef
-        from reef.storage.sql.sqlite import SQLiteScenarioStorage
+        from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
         with closing(SQLiteScenarioStorage()) as factory:
             with closing(factory.open('math')) as store:

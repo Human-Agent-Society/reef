@@ -131,13 +131,11 @@ from reef.storage.data.store import (
 )
 from reef.storage.data.task_collections import TaskCollection
 from reef.storage.data.tasks import TaskFileStore
-from reef.storage.sql.records import (
+from reef.storage.sql.data.trajectory_nodes import (
     SEGMENT_COLUMNS,
     EvictionSizes,
     NewNode,
-    ScopedTable,
     TrajectoryNodes,
-    batches,
     node_call_json,
     node_line,
     row_line,
@@ -145,6 +143,7 @@ from reef.storage.sql.records import (
 )
 from reef.storage.sql.schema_upgrades import SchemaStep, upgrade_schema
 from reef.storage.sql.setup import enable_wal, postgres_url, prefix_range, validate_postgres_schema
+from reef.storage.sql.tables import ScopedTable, batches
 
 #: The content bytes that an owner's rows hold before ``maintain`` moves them into one segment.
 PACK_BYTES = 64 * 2**20

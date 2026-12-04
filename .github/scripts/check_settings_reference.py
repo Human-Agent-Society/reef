@@ -43,8 +43,8 @@ from reef.samples.distill import DistillSamplesSettings
 from reef.samples.generated_tasks.samples import GeneratedTaskSettings
 from reef.samples.sft import SFTSettings
 from reef.samples.trajectories import TrajectorySettings
-from reef.storage.sql.data import PostgresDataStoreSettings
-from reef.storage.sql.postgres import PostgresStorageSettings
+from reef.storage.sql.data.store import PostgresDataStoreSettings
+from reef.storage.sql.scenario.postgres import PostgresStorageSettings
 from reef.train.harness_backend.agent.method import AgentMethodSettings
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.sample2job.base import JobsSettings

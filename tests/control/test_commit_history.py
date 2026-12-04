@@ -38,8 +38,8 @@ from reef.core.trajectories import source_record_id
 from reef.storage.scenario.commit_history import CommitHistoryError, CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord, active_snapshot
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 from reef.train import TrainingCommit
 from reef.train.component import SavedCheckpoint, SnapshotStart, TrainingJob
 from reef.train.jobs import JobLoopState

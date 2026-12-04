@@ -7,7 +7,7 @@ one owner only. Training state, such as train counts, is not data and stays in t
 storage.
 
 This module defines the item values, the metadata rules, the ``DataStore`` plugin base and an in-memory store.
-``reef.storage.sql.data`` implements the store in a SQL database.
+``reef.storage.sql.data.store`` implements the store in a SQL database.
 """
 
 from __future__ import annotations

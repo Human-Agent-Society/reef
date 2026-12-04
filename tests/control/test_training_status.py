@@ -34,8 +34,8 @@ from reef.recipe import CompositeRecipe, Recipe
 from reef.samples import NoSamples, NoStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import stage_item_id
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.jobs import JobLoop, JobLoopState, RunningJob
 from reef.train.pipeline import PipelineSpec
 from reef.train.types import Sample

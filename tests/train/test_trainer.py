@@ -43,9 +43,9 @@ from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.data import SQLiteDataStore
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import ComponentTrainer, PipelineContext, Trainer, TrainingPipeline
 from reef.train.component import ScenarioRoot
 from reef.train.jobs import JobLoop, JobLoopState

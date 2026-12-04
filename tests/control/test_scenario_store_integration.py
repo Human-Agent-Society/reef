@@ -26,9 +26,9 @@ from reef.storage.scenario.evaluations import EvaluationStore
 from reef.storage.scenario.records import RecordRetention, RecordStore
 from reef.storage.scenario.samples import TrainingState
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.data import SQLiteDataStore
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.pipeline import PipelineSpec
 from reef.train.trainer import Trainer
 from reef.train.types import TrainingCommit

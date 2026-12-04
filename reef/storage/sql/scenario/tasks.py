@@ -30,7 +30,7 @@ from reef.storage.data.tasks import (
     TaskStore,
     TaskStoreError,
 )
-from reef.storage.sql.records import SQLScenarioDatabase
+from reef.storage.sql.scenario.database import SQLScenarioDatabase
 
 
 @dataclass(frozen=True)

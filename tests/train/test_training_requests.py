@@ -12,7 +12,7 @@ from reef.core.training_request import TrainingRequest
 from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.scenario.records import RecordConflictError
-from reef.storage.sql.coordination import memory_coordination
+from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.jobs import JobLoop
 from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import Jobs

@@ -21,8 +21,8 @@ from reef.storage.data.segments import (
 from reef.storage.data.store import NewItem
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import record_item
-from reef.storage.sql import data as sql_data
-from reef.storage.sql.data import PostgresDataStore, SQLiteDataStore
+from reef.storage.sql.data import store as sql_data
+from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 
 ATIF = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}}
 

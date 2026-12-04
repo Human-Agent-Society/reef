@@ -174,7 +174,7 @@ class Dispatcher(
 
         ``coordination`` and ``workers``: the coordination store and the background workers of the services
         that this process runs. A process that runs every service and keeps no state across restarts, such as an
-        embedded dispatcher, gives it ``reef.storage.sql.coordination.memory_coordination()``.
+        embedded dispatcher, gives it ``reef.storage.sql.coordination.store.memory_coordination()``.
 
         The data store keeps the data directory of each training job (``reef.storage.data.job_data``): control writes
         it, and the training service opens it. Without a data store, a ``MemoryDataStore`` keeps them.

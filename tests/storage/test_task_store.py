@@ -34,8 +34,8 @@ from reef.storage.data.tasks import (
     task_file_order,
     task_limit_errors,
 )
-from reef.storage.sql.postgres import PostgresScenarioStorage
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 def generated(name: str, *, instruction: str = "", sources: tuple[str, ...] = ("record-1",)) -> HarborTask:
@@ -498,7 +498,11 @@ def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_roo
 
 @pytest.mark.parametrize(
     "backend",
-    ["unknown", "reef.storage.data.tasks:TaskFileStore", {"module": "reef.storage.sql.sqlite:SQLiteScenarioStorage"}],
+    [
+        "unknown",
+        "reef.storage.data.tasks:TaskFileStore",
+        {"module": "reef.storage.sql.scenario.sqlite:SQLiteScenarioStorage"},
+    ],
 )
 def test_the_deployment_rejects_an_invalid_task_file_backend(backend):
     with pytest.raises(ValueError, match="task_file_backend"):

@@ -27,8 +27,8 @@ from reef.inference.interfaces import InferenceHandler
 from reef.recipe import Recipe
 from reef.recipe.base import WeightTrainingRecipe
 from reef.samples import ReportSamples
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import JobData
 from reef.train.pipeline import PipelineSpec
 from reef.train.sample2job import Jobs, JobsSettings

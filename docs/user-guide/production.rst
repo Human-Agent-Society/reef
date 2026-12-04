@@ -210,7 +210,7 @@ schemas still share ``reef_data``. To isolate one:
 
    storage:
      data-store:
-       module: reef.storage.sql.data:PostgresDataStore
+       module: reef.storage.sql.data.store:PostgresDataStore
        config:
          database_url: ${REEF_DATA_DATABASE_URL}
          schema: reef_data_acme

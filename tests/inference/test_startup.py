@@ -56,8 +56,8 @@ from reef.storage.coordination.served_models import (
     STOP_SERVING_KIND,
 )
 from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
-from reef.storage.sql.coordination import memory_coordination, open_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination, open_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 STATUS = "/reef/scenarios/math/inference/status"
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hello"}]}
