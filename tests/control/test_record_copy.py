@@ -136,17 +136,17 @@ def test_the_calls_of_an_evaluation_read_the_scenarios_generation_once_and_again
 
         monkeypatch.setattr(data, "scenario_generation", counted)
         for index in range(3):
-            dispatcher.add_evaluation_call("t", "e1", "a1", evaluation_call(index))
+            dispatcher.candidates.add_evaluation_call("t", "e1", "a1", evaluation_call(index))
         assert reads == ["t"]
         assert len(data.query("s", kind="record")) == 3
         # The end of the generation refuses the next call once; the call is kept in the new generation.
         data.delete_scenario("s", "t")
-        dispatcher.add_evaluation_call("t", "e1", "a1", evaluation_call(3))
+        dispatcher.candidates.add_evaluation_call("t", "e1", "a1", evaluation_call(3))
         assert reads == ["t", "t"]
         assert "t/e1:0:0:1:3" in {item.item_id for item in data.query("s", kind="record")}
         # A scenario with its default owner can still take another, so each call reads its data again.
-        dispatcher.add_evaluation_call("s", "e2", "a1", evaluation_call(0))
-        dispatcher.add_evaluation_call("s", "e2", "a1", evaluation_call(1))
+        dispatcher.candidates.add_evaluation_call("s", "e2", "a1", evaluation_call(0))
+        dispatcher.candidates.add_evaluation_call("s", "e2", "a1", evaluation_call(1))
         assert reads == ["t", "t", "s", "s"]
     finally:
         dispatcher.close()

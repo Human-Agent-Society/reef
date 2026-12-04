@@ -863,7 +863,7 @@ class ArtifactEvaluations:
         """
         with self.dispatcher.locked_scenario(scenario) as current:
             request, _artifact, model, api = self.checked(current, artifact_id, settings)
-            owner = self.dispatcher.task_owner(scenario) if request.environment == "e2b" else None
+            owner = self.dispatcher.candidates.task_owner(scenario) if request.environment == "e2b" else None
             selection = {**current.artifact_selection().to_dict(), request.component: request.artifact_id}
             samples = self.dispatcher.storage.sample_store(scenario, current.store)
             # The listing reads no task files: the eval split can hold many more tasks than the evaluation runs.

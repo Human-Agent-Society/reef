@@ -26,7 +26,7 @@ from sqlalchemy.exc import OperationalError
 from tests.support.polling import wait_until
 
 from reef.artifact.artifact import Artifact
-from reef.control.dispatcher import Dispatcher
+from reef.control.candidates import ScenarioCandidates
 from reef.core.errors import ReefError, UpstreamLimit
 from reef.core.evaluation import FAILED, EvaluationCall, EvaluationTrajectory, PolicyModel, RolloutScore
 from reef.core.messages import MessageError
@@ -162,12 +162,12 @@ def test_the_default_endpoints_hold_the_task_directory_in_its_task_file_store(tm
         pass
 
 
-def test_the_dispatcher_holds_a_task_directory_in_the_deployments_task_file_store(tmp_path) -> None:
+def test_the_scenario_candidates_hold_a_task_directory_in_the_deployments_task_file_store(tmp_path) -> None:
     store = Mock()
-    dispatcher = Mock(data_store=Mock(task_files=store))
-    assert Dispatcher.hold_task(dispatcher, tmp_path) is store.hold.return_value
+    candidates = Mock(data_store=Mock(task_files=store))
+    assert ScenarioCandidates.hold_task(candidates, tmp_path) is store.hold.return_value
     store.hold.assert_called_once_with(tmp_path)
-    with Dispatcher.hold_task(Mock(data_store=None), tmp_path):
+    with ScenarioCandidates.hold_task(Mock(data_store=None), tmp_path):
         pass
     with LocalTaskFileStore(tmp_path / "files").hold(tmp_path):
         pass

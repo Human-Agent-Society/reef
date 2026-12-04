@@ -582,7 +582,7 @@ class EvaluationResults:
         """Activate the evaluated artifact, waiting while a training result waits for its commit."""
         for attempt in range(ACTIVATION_ATTEMPTS):
             try:
-                self.dispatcher.activate(scenario, request.artifact_id, request.component)
+                self.dispatcher.serving.activate(scenario, request.artifact_id, request.component)
                 return
             except CommitPendingError:
                 time.sleep(ACTIVATION_RETRY_SECONDS * (attempt + 1))

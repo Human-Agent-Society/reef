@@ -621,7 +621,7 @@ def test_an_activated_step_reads_selected_and_adds_no_row(tmp_path: Path) -> Non
     try:
         scenario = dispatcher.get_or_create_scenario(SCENARIO)
         artifact_id = list(reversed(catalog(scenario)))[4]["artifact_id"]
-        assert dispatcher.activate(SCENARIO, artifact_id).artifact_id == artifact_id
+        assert dispatcher.serving.activate(SCENARIO, artifact_id).artifact_id == artifact_id
         rows = list(reversed(catalog(scenario)))
         assert len(rows) == 5 and rows[4]["active"] is True and rows[1]["active"] is False
         assert result_of(rows[4]) == "selected"
