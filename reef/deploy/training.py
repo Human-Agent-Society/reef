@@ -5,12 +5,12 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from typing import Any
 
-from reef.api.serving import ENGINES, NONE, prepare_engine_serving, serving_mode
-from reef.api.settings import ServiceSettings
-from reef.api.training import training_deployment_for
-from reef.deploy.config_utils import DeployConfigError, config_value
-from reef.deploy.inference import http_service, local_inference_component
-from reef.deploy.service_config import service_config_from_mapping
+from reef.api.assembly.serving import ENGINES, NONE, prepare_engine_serving, serving_mode
+from reef.config.loading import DeployConfigError, config_value
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
+from reef.config.training import training_deployment_for
+from reef.deploy.inference import local_inference_component, reef_server_process
 from reef.inference.remote.config import RemoteInferenceSettings
 from reef.recipe.composite import CompositeRecipe
 from reef.recipe.registry import recipe_class_for
@@ -69,7 +69,7 @@ def validate_no_inference(settings: ServiceSettings) -> None:
         )
 
 
-def assemble_training_services(config: dict[str, Any]) -> None:
+def assemble_training_processes(config: dict[str, Any]) -> None:
     """Validate common inputs, place the serving engines, and let the integration add its own processes.
 
     Serving follows the ``inference`` section (``serving_mode``): Reef's
@@ -84,6 +84,11 @@ def assemble_training_services(config: dict[str, Any]) -> None:
         validate_no_inference(settings)
     if settings.teacher_model_path and not backend.supports_teacher_engine:
         raise DeployConfigError("selected training backend does not support a teacher engine")
+    if settings.algorithm_options and not backend.takes_algorithm_options:
+        raise DeployConfigError(
+            f"training.backend {settings.training_backend} takes no recipe.algorithm options; set the algorithm's "
+            "options in training.options"
+        )
     model = config_value(config, "reef", "model_path")
     if not isinstance(model, str) or not model:
         raise DeployConfigError("weight training requires --inference.model-path")
@@ -120,16 +125,16 @@ def assemble_training_services(config: dict[str, Any]) -> None:
             remote = replace(remote, model_path=settings.model_path)
         config["reef"]["inference_remote"] = remote.to_dict()
         settings = service_config_from_mapping(config)
-        # The HTTP service starts the engines before it serves its first request.
+        # The Reef server starts the engines before it serves its first request.
         config["ready_timeout"] = max(int(config.get("ready_timeout", 30)), int(settings.training_ready_timeout))
     config["reef"]["training_backend"] = settings.training_backend or "slime"
     dependencies = backend.prepare(config, asdict(settings))
     if component is not None:
         dependencies = (component, *dependencies)
-    http = http_service(config, service_config_from_mapping(config))
+    http = reef_server_process(config, service_config_from_mapping(config))
     environment = backend.http_environment(asdict(settings))
     if environment:
         http["env"] = {**http.get("env", {}), **environment}
     if dependencies:
         http["depends_on"] = [process["name"] for process in dependencies]
-    config["services"] = [*dependencies, http]
+    config["processes"] = [*dependencies, http]

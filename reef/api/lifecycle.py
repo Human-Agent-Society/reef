@@ -37,8 +37,8 @@ from typing import TypeVar, cast
 from aiohttp import web
 from aiohttp.typedefs import Middleware
 
+from reef.routing.managed.reef_lifecycle_client import CANDIDATE_CHECK_PATH, MAX_SOCKET_PATH_BYTES, LifecycleStatus
 from reef.routing.manifest import RoutingAdapter, RoutingRequestError, finite_positive_seconds, is_router_config_hash
-from reef.routing.reef_lifecycle_client import CANDIDATE_CHECK_PATH, MAX_SOCKET_PATH_BYTES, LifecycleStatus
 
 WriteResult = TypeVar("WriteResult")
 logger = logging.getLogger(__name__)
@@ -591,7 +591,7 @@ def create_acceptance_middleware(acceptance: RequestAcceptance) -> Middleware:
             return await handler(request)
         # Admission and the routing policy are fixed together, before any body byte is awaited: the upload
         # counts toward the drain, and a policy published meanwhile cannot change what this request uses.
-        # The body itself is read once, with its deadline, by the route (routes/payload.py).
+        # The body itself is read once, with its deadline, by the route (``reef/api/payload.py``).
         routing = None if acceptance.publisher is None else acceptance.publisher.current()
         task = acceptance.register(
             selects_route=routing is not None and resource is not None and resource.canonical == "/v1/chat/completions"

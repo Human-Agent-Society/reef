@@ -19,7 +19,7 @@ import openai
 import pytest
 import yaml
 
-from tests.contributing.test_example_entrypoints import EXAMPLE_DIRS, _load_harness
+from tests.support.example_entrypoints import EXAMPLE_DIRS, load_harness
 
 EXAMPLE_DIR = EXAMPLE_DIRS["ceobench"]
 SCORE_PATH = EXAMPLE_DIR / "harbor" / "tests" / "score.py"
@@ -28,7 +28,7 @@ PACKAGE = "_reef_ceobench_example_harness"
 
 
 def load_modules(monkeypatch):
-    agent, report = _load_harness(monkeypatch, "ceobench")
+    agent, report = load_harness(monkeypatch, "ceobench")
     return SimpleNamespace(
         agent=agent,
         report=report,

@@ -9,7 +9,7 @@ import pytest
 import yaml
 from tests.support.config_helpers import deployment_layout
 
-from reef.deploy.execution import validate_services
+from reef.deploy.execution import validate_processes
 from reef.deploy.orchestrator import _Stack
 from reef.execution.executor.ray import RayExecutor
 
@@ -48,7 +48,7 @@ def test_local_training_controllers_leave_all_model_gpus_available(tmp_path, mon
         if external:
             cluster.add_node(num_cpus=capacity + 2, num_gpus=capacity, include_dashboard=False)
             monkeypatch.setenv("RAY_ADDRESS", cluster.address)
-        for service in config["services"]:
+        for service in config["processes"]:
             output = tmp_path / f"{service['name']}.json"
             # The Slime driver joins the supplied runtime and reserves its
             # complete model group. These are logical GPUs, not model kernels.
@@ -66,7 +66,7 @@ def test_local_training_controllers_leave_all_model_gpus_available(tmp_path, mon
                 f"Path({str(output)!r}).write_text(json.dumps(os.environ['RAY_ADDRESS'])); time.sleep(120)"
             )
             service.update(command=[sys.executable, "-c", body], ready=f"test -f {output}", ready_timeout=60)
-        stack = _Stack(config, validate_services(config, "test.yaml"), tmp_path, 60, tmp_path / "input.yaml")
+        stack = _Stack(config, validate_processes(config, "test.yaml"), tmp_path, 60, tmp_path / "input.yaml")
         stack.start()
         driver = json.loads((tmp_path / "slime-driver.json").read_text())
         address = stack.config["reef"]["ray_address"]

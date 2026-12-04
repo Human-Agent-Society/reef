@@ -1,23 +1,67 @@
 Recipe configuration
 ====================
 
-Put recipe fields under ``recipe.config``. Unknown fields fail validation.
+The ``recipe`` section selects the recipe with ``implementation`` (see below) and holds every setting of the recipe.
+Unknown fields fail validation.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Key
+     - What it holds
+     - Where the recipe declares the keys
+   * - ``config``
+     - The recipe's fields, such as ``training-mode``.
+     - The recipe class's ``config_field`` fields.
+   * - ``samples``
+     - The settings of the recipe's class ``samples``, such as ``min-score`` of the ``minimal`` recipe.
+     - The class's ``settings_type``.
+   * - ``jobs``
+     - The settings of the recipe's class ``jobs``. ``job-samples`` is the job size.
+     - The class's ``settings_type``.
+   * - ``algorithm``
+     - The options of the recipe's algorithm. Slime only.
+     - The algorithm class's settings.
+   * - ``report``
+     - The report type, a ``package.module:ClassName`` of a ``Report`` class. Omit it to keep the recipe's own.
+     - The recipe class's ``report``.
+
+.. code:: yaml
+
+   recipe:
+     implementation: recipes.sdft.recipe:SDFTRecipe
+     samples:
+       max-teacher-tokens: 8192
+     jobs:
+       job-samples: 4
+     algorithm:
+       divergence: forward
+
+Each key names the recipe's attribute that it configures (`Write a recipe <../developer-guide/write-a-recipe.rst>`__).
+On Slime, each ``algorithm`` option ``name`` is the flag ``--<algorithm>-<name>`` of the recipe's
+`algorithm <../developer-guide/write-an-algorithm.rst>`__, here ``--sdft-divergence``.
+Reef also sets ``training.options.loss-type`` to the algorithm's. Set a flag in one section only: a flag in both
+fails the deployment. The Tinker and Spindle backends take no ``algorithm`` options.
+A file with the older key ``objective`` still loads.
+
+A command line override uses the same names, such as ``--recipe.jobs.job-samples 8``.
+
 Choose a ``recipe.implementation``:
 
 - ``recipe`` (default) records requests and reports without training.
 - A class such as ``my_pkg.method:MyRecipe`` loads from an installed package or a parent of the config directory. Existing ``PYTHONPATH`` entries take priority.
 - A bare name loads a preset from ``$REEF_RECIPE_CONFIG_DIR/<name>.yaml``. Presets contain literal deployment YAML. They can select the default recipe or a class that does not train weights.
 
-Only dotted classes accept top-level ``pipeline`` and ``activation`` sections.
-The service validates these sections and ``recipe.config.training-mode`` at startup. ``--print-config`` skips this validation.
-For backend job parameters see `Training parameters <../developer-guide/recipe-training-service.rst#parameters-that-slime-and-tinker-take>`__.
+Only dotted classes accept ``samples``, ``jobs``, ``report`` and the top-level ``pipeline`` and ``activation`` sections.
+The Reef server validates these settings and ``recipe.config.training-mode`` at startup. ``--print-config`` skips this validation.
+For backend job parameters see `Job parameters <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__.
 
 Composite recipes
 -----------------
 
 Use ``reef.recipe.composite:CompositeRecipe`` for two or more components in one scenario.
 Each entry in ``recipe.config.components`` needs an ``implementation`` and ``config``.
-Put its ``pipeline`` inside that component's config.
+Put its ``pipeline`` inside that component's config, and its ``report`` beside its ``implementation``.
 
 All components share a model and training mode. At most one can train weights and one can evolve a harness.
 Set ``training.backend`` if a component trains weights. Otherwise set ``inference.upstream-model`` and omit ``training``.
@@ -25,8 +69,13 @@ Set ``training.backend`` if a component trains weights. Otherwise set ``inferenc
 The ``activation`` section
 --------------------------
 
-By default, ``always`` activates new training artifacts. Use ``never`` to keep them inactive.
-A scenario can override the rule through `scenario updates <http-api-scenarios.rst#scenario-updates>`__.
+Without this section, the ``evaluation`` class of a weight recipe, an ``Evaluation``, decides whether a new artifact activates
+(`Write a recipe <../developer-guide/write-a-recipe.rst#the-evaluation-evaluation>`__). Its default is ``always``.
+The section names another rule in its place. Use ``never`` to keep new artifacts inactive.
+A scenario can override the rule through `scenario updates <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
+The resolved configuration that ``--print-config`` shows always has this section. For a weight recipe whose
+``evaluation`` is no rule itself, it names
+``reef.evaluation.activation:EvaluationActivation`` with ``config: {evaluation: <package.module:ClassName>}``.
 
 .. code:: yaml
 
@@ -34,7 +83,7 @@ A scenario can override the rule through `scenario updates <http-api-scenarios.r
      module: evaluated
      config: {min_mean_score: 0.8}
 
-``evaluated`` requires a minimum mean score and `automatic evaluation <http-api-evaluation.rst#automatic-evaluation>`__.
+``evaluated`` requires a minimum mean score and `automatic evaluation <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
 Without a scenario evaluation, Reef logs a warning and leaves new artifacts inactive.
 For ``always``, use ``review_kinds`` to require manual activation for selected harness part kinds supported by the adapter.
 ``never`` takes no config. A custom ``ActivationRule`` receives the config in ``from_config``. Use underscores in config keys.
@@ -42,9 +91,13 @@ For ``always``, use ``review_kinds`` to require manual activation for selected h
 The ``pipeline`` section
 ------------------------
 
-Omit ``pipeline`` to use the recipe's stages. To override one, set ``pipeline.record2sample`` or ``pipeline.sample2job``.
-Each accepts ``config`` and an optional ``module`` naming the stage's class.
+Omit ``pipeline`` to use the recipe's classes. To replace the samples class or the jobs class of the recipe, set
+``pipeline.samples.module`` or ``pipeline.jobs.module`` to a ``package.module:ClassName``. Their settings stay in
+``recipe.samples`` or ``recipe.jobs``. The older keys ``record2sample`` and ``sample2job`` still load.
+In the resolved configuration that ``--print-config`` shows, each stage names its class, and ``report`` names the
+report type: the recipe's own when the file names none. For a recipe that trains weights, ``training.objectives`` names the
+recipe's algorithm classes by training backend. Set ``training.objectives`` to replace them.
 
-See `job size <../developer-guide/recipe-control-service.rst#job-size>`__,
-`staleness <../developer-guide/recipe-samples-service.rst#staleness>`__ and
-`per-scenario overrides <http-api-scenarios.rst#record-to-sample-config>`__.
+See `job size <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__,
+`staleness <../developer-guide/write-a-recipe.rst#the-samples-control>`__ and
+`per-scenario overrides <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.

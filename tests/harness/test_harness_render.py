@@ -22,7 +22,7 @@ from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
 from reef.harness.adapters.descriptor import AdapterDescriptor, AdapterRenderer, DescriptorError, load_descriptor
 from reef.harness.adapters.hermes.render import DEFAULT_IDENTITY
 from reef.harness.adapters.opencode.render import read_frontmatter
-from reef.harness.tasks.model_binding import ModelBinding, ModelBindingError
+from reef.harness.runs.model_binding import ModelBinding, ModelBindingError
 from reef.harness.tree import HarnessTree, RenderError, render_tree, validate_tree
 
 GOLDENS = Path(__file__).parent / "data" / "harness_goldens"
@@ -1173,6 +1173,33 @@ def test_an_agent_that_reads_its_task_from_stdin_has_the_task_in_tokens_of_its_o
     data["run"]["task"] = {**data["run"]["task"], **task}
     with pytest.raises(DescriptorError, match=message):
         load_descriptor(write_descriptor(tmp_path, data))
+
+
+@pytest.mark.parametrize(
+    ("adapter", "install", "message"),
+    [
+        ("opencode", {"packages": ["@vscode/ripgrep"]}, "'packages' must be a list of npm packages as name@version"),
+        ("opencode", {"packages": "tool@1"}, "'packages' must be a list of npm packages as name@version"),
+        ("opencode", {"commands": {"rg": "/usr/bin/rg"}}, "'commands' must map command names to relative paths"),
+        ("opencode", {"commands": {"rg": "lib/../../rg"}}, "'commands' must map command names to relative paths"),
+        ("opencode", {"commands": {"r g": "lib/rg"}}, "'commands' must map command names to relative paths"),
+        ("hermes", {"packages": ["tool@1"]}, "'packages' and 'commands' are only for the npm kind"),
+    ],
+)
+def test_an_npm_install_alone_adds_packages_and_commands(tmp_path, adapter: str, install, message: str) -> None:
+    data = descriptor_data(adapter)
+    data["install"] = {**data["install"], **install}
+    with pytest.raises(DescriptorError, match=message):
+        load_descriptor(write_descriptor(tmp_path, data))
+
+
+def test_opencodes_install_adds_rg_from_the_static_build_of_the_containers_cpu() -> None:
+    # Its skill, glob and grep tools run rg and download it when the PATH has none. claude and codex ship their own.
+    install = get_adapter("opencode").install
+    assert install is not None and install.packages == ("@vscode/ripgrep@1.18.0",)
+    assert install.commands == {
+        "rg": "lib/node_modules/@vscode/ripgrep/node_modules/@vscode/ripgrep-linux-{cpu}/bin/rg"
+    }
 
 
 def test_opencode_alone_of_the_bundled_adapters_reads_its_task_from_stdin() -> None:

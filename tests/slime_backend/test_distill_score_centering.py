@@ -2,61 +2,23 @@
 
 from __future__ import annotations
 
-import sys
 from argparse import Namespace
-from types import ModuleType, SimpleNamespace
 
 import pytest
 
 torch = pytest.importorskip("torch")
 
-from recipes.sdft.slime import SdftAlgorithm, SdftSettings
-from reef.train.slime_backend.distill.objective import distill_loss
-from reef.train.slime_backend.score_centering import TOPK_INDICES_KEY, TOPK_LOG_PROBS_KEY
+from tests.support.distill_cpu import install_cpu_batch_adapters
+
+from recipes.sdft.slime.algorithm import SdftAlgorithm, SdftSettings
+from reef.train.slime_backend.objectives.distill.objective import distill_loss
+from reef.train.slime_backend.objectives.score_centering import TOPK_INDICES_KEY, TOPK_LOG_PROBS_KEY
 
 
 @pytest.fixture
 def cpu_batch_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the real loss and vocabulary math; replace GPU runtime batch extraction."""
-
-    def _responses(logits, *, args, unconcat_tokens, total_lengths, response_lengths):
-        rows = logits.split(response_lengths)
-        return [
-            (row, tokens[-length:])
-            for row, tokens, length in zip(rows, unconcat_tokens, response_lengths, strict=True)
-        ]
-
-    def _log_probs(logits, *, with_entropy, **options):
-        values = [
-            torch.log_softmax(rows, -1).gather(-1, tokens[:, None])[:, 0]
-            for rows, tokens in _responses(logits, **options)
-        ]
-        return None, {"log_probs": values}
-
-    def _reducer(total_lengths, response_lengths, loss_masks, packed, calculate_per_token_loss):
-        def _reduce(values):
-            return sum(
-                (part * mask).sum() / mask.sum().clamp_min(1)
-                for part, mask in zip(values.split(response_lengths), loss_masks, strict=True)
-            )
-
-        return _reduce
-
-    megatron = ModuleType("megatron")
-    core = ModuleType("megatron.core")
-    core.mpu = SimpleNamespace(
-        get_context_parallel_world_size=lambda: 1,
-        get_tensor_model_parallel_group=lambda: None,
-    )
-    monkeypatch.setitem(sys.modules, "megatron", megatron)
-    monkeypatch.setitem(sys.modules, "megatron.core", core)
-    loss_module = ModuleType("slime.backends.megatron_utils.loss")
-    loss_module.get_responses = _responses
-    loss_module.get_log_probs_and_entropy = _log_probs
-    monkeypatch.setitem(sys.modules, loss_module.__name__, loss_module)
-    cp_module = ModuleType("slime.backends.megatron_utils.cp_utils")
-    cp_module.get_sum_of_sample_mean = _reducer
-    monkeypatch.setitem(sys.modules, cp_module.__name__, cp_module)
+    install_cpu_batch_adapters(monkeypatch)
 
 
 @pytest.mark.unit
@@ -161,7 +123,7 @@ def test_opd_loss_matches_full_vocabulary_centered_gradient(
 
     if cap > 0:
         without_sampler = {key: value for key, value in batch.items() if key != "rollout_log_probs"}
-        with pytest.raises(ValueError, match="requires sampler log-probs"):
+        with pytest.raises(ValueError, match="requires the sampler's log-probabilities"):
             distill_loss(args, without_sampler, logits, reduce)
 
     args.score_centering = False
