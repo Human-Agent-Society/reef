@@ -16,15 +16,15 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from reef.api.inference_service import RECORD_HEADER, InferenceReplica, ServedModelsCache, add_inference_routes
+from reef.api.inference.service import RECORD_HEADER, InferenceReplica, ServedModelsCache, add_inference_routes
 from reef.artifact.artifact import Artifact
 from reef.core import RequestType
-from reef.core.chat_rendering import trained_turns
 from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
-from reef.core.trajectories import make_trajectory
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.rendering import trained_turns
 from reef.inference.interfaces import FixedEngineClients, InferenceHandler, InferenceStream
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 SCENARIO = "reef-sampling"
 COMPLETION = {"choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}

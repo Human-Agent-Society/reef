@@ -15,9 +15,9 @@ from pathlib import Path
 
 import pytest
 
+from reef.config.loading import recipe_source_root
 from reef.deploy import orchestrator
-from reef.deploy.config_utils import recipe_source_root
-from reef.deploy.execution import service_executor_config
+from reef.deploy.execution import process_executor_config
 from reef.deploy.orchestrator import _run_orchestrator
 from reef.deploy.process import ProcessWorker
 
@@ -80,11 +80,11 @@ def test_source_root_is_appended_to_pythonpath_once(
     stack = ProcessWorker({}, [{"name": "reef"}], tmp_path / "stack", 60, config_path, source_root=root)
     service = {"name": "reef", "env": service_env}
 
-    env = stack._service_env(service)
+    env = stack._process_env(service)
 
     assert env["PYTHONPATH"].split(os.pathsep) == [str(root) if path == "<root>" else path for path in expected]
     monkeypatch.setenv("PYTHONPATH", env["PYTHONPATH"])
-    assert stack._service_env(service)["PYTHONPATH"] == env["PYTHONPATH"]
+    assert stack._process_env(service)["PYTHONPATH"] == env["PYTHONPATH"]
 
 
 @pytest.mark.unit
@@ -92,12 +92,12 @@ def test_without_a_source_root_pythonpath_is_untouched(tmp_path: Path, monkeypat
     monkeypatch.delenv("PYTHONPATH", raising=False)
     stack = ProcessWorker({}, [{"name": "reef"}], tmp_path / "stack", 60, tmp_path / "serve.yaml")
 
-    assert "PYTHONPATH" not in stack._service_env({"name": "reef"})
+    assert "PYTHONPATH" not in stack._process_env({"name": "reef"})
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("backend", ["uni", "mp"])
-def test_a_service_imports_the_recipe_package_beside_the_config(tmp_path: Path, monkeypatch, backend: str) -> None:
+def test_a_process_imports_the_recipe_package_beside_the_config(tmp_path: Path, monkeypatch, backend: str) -> None:
     """End to end: a service started from an example directory imports the
     cookbook package without the launcher exporting ``PYTHONPATH``."""
     root, config_path = _checkout(tmp_path, package="probe_recipes")
@@ -114,7 +114,7 @@ def test_a_service_imports_the_recipe_package_beside_the_config(tmp_path: Path, 
         "  upstream-model: demo\n"
     )
     probe_service = {"name": "probe", "executor": backend, "command": [sys.executable, "-c", probe, str(marker)]}
-    monkeypatch.setattr(orchestrator, "validate_services", lambda config, path: [probe_service])
+    monkeypatch.setattr(orchestrator, "validate_processes", lambda config, path: [probe_service])
     # The watchdog notices the probe's exit on its next check; a short interval ends the run at once.
     monkeypatch.setattr(orchestrator, "_WATCHDOG_INTERVAL", 0.05)
     monkeypatch.delenv("PYTHONPATH", raising=False)
@@ -136,14 +136,14 @@ def test_a_service_imports_the_recipe_package_beside_the_config(tmp_path: Path, 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("backend", ["uni", "mp", "ray"])
-def test_executor_passes_source_root_to_service_worker(tmp_path: Path, monkeypatch, backend: str) -> None:
+def test_executor_passes_source_root_to_process_worker(tmp_path: Path, monkeypatch, backend: str) -> None:
     root, config_path = _checkout(tmp_path)
     monkeypatch.setenv("PYTHONPATH", "/root/Megatron-LM")
     service = {"name": "reef", "executor": backend}
-    config = service_executor_config({}, service, tmp_path / "stack", 60, config_path, source_root=root)
+    config = process_executor_config({}, service, tmp_path / "stack", 60, config_path, source_root=root)
     spec = config.workers[0]
     worker = spec.worker_cls(*spec.args, **spec.kwargs)
     try:
-        assert worker._service_env(service)["PYTHONPATH"].split(os.pathsep) == ["/root/Megatron-LM", str(root)]
+        assert worker._process_env(service)["PYTHONPATH"].split(os.pathsep) == ["/root/Megatron-LM", str(root)]
     finally:
         worker.shutdown(grace=0)

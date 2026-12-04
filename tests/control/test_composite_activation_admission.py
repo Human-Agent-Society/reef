@@ -23,7 +23,7 @@ from tests.support.component_trainers import (
     wait_for_job_check,
 )
 from tests.support.runtime_stubs import StubInferenceRuntime
-from tests.support.samples_service import make_samples
+from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
 
 from reef.artifact.components import ArtifactLayout, ComponentSpec, ScenarioComponents, TextFileTree
@@ -34,7 +34,6 @@ from reef.control.scenario import Scenario
 from reef.control.training_errors import local_error_source
 from reef.core.errors import CommitPendingError, ReefError, TrainingStartRefusedError
 from reef.evaluation.harness import EvaluationSettings
-from reef.execution.workers import SERVICE_NAMES
 from reef.recipe import CompositeRecipe
 from reef.train.harness_backend.settings import EvolutionSettings
 
@@ -57,10 +56,9 @@ def _dispatcher(
         backends=backends,
         # Loading a scenario wakes its workers: held, they leave every step to the test.
         hold_local_cycles=True,
-        # No samples worker: the test makes the samples and commits each step itself.
-        components=frozenset(SERVICE_NAMES) - {"samples"},
     )
-    return dispatcher
+    # No samples worker: the test makes the samples and commits each step itself.
+    return without_samples_worker(dispatcher)
 
 
 def _runtime(dispatcher: Dispatcher) -> StubInferenceRuntime:
@@ -257,8 +255,8 @@ def test_activation_and_a_new_start_wait_while_the_weight_trainer_has_a_prepared
         tmp_path,
         training=WeightsJobComponent(tmp_path / "checkpoints"),
         hold_local_cycles=True,
-        components=frozenset(SERVICE_NAMES) - {"samples"},
     )
+    without_samples_worker(dispatcher)
     try:
         scenario = two_trainer_scenario(dispatcher, 1, 2)
         make_samples(scenario)
@@ -316,7 +314,9 @@ class _ImportingHarnessRecipe(TextHarnessRecipe):
 def importing_recipe() -> CompositeRecipe:
     """The two trainer recipe whose harness takes imports; its weights take none."""
     harness = _ImportingHarnessRecipe(
-        evolution=EvolutionSettings(), evaluation=EvaluationSettings(policy="none"), start=seeded_start(HARNESS)
+        evolution=EvolutionSettings(),
+        evaluation_settings=EvaluationSettings(policy="none"),
+        start=seeded_start(HARNESS),
     )
     return two_trainer_recipe(harness=harness)
 

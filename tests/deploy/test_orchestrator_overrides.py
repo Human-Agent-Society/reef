@@ -96,7 +96,7 @@ def test_cli_exits_with_status_2_on_unknown_short_option(capsys: pytest.CaptureF
     assert excinfo.value.code == 2
 
 
-def test_cli_exits_with_status_2_before_starting_services_for_an_invalid_path(tmp_path, capsys) -> None:
+def test_cli_exits_with_status_2_before_starting_processes_for_an_invalid_path(tmp_path, capsys) -> None:
     from reef.cli import main as cli_main
 
     config_path = tmp_path / "reef.yaml"

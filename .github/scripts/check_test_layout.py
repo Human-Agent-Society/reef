@@ -29,6 +29,7 @@ TEST_DIRECTORIES = {
     "control",
     "slime_backend",
     "smoke",
+    "spindle_backend",
     "storage",
     "samples",
     "tinker_backend",

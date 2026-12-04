@@ -18,7 +18,7 @@ from reef.observability.base import (
 from reef.observability.commits import CommitExperimentObserver, ExperimentReportQueue
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.observer import ObservedScenarioStore, RecordObserver
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 class RecordingTracker(ExperimentTracker):

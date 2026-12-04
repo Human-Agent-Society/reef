@@ -197,8 +197,8 @@ focused commands and dependency details.
 
 ## Understand the codebase
 
-Use the [codebase structure map](https://reefinfra.ai/docs/contributing/codebase-structure/) to
-decide which package owns a change. Each package's `__init__` docstring states
+Use the codebase map, [`reef/README.md`](reef/README.md), to decide which
+package owns a change. Each package's `__init__` docstring states
 the invariants inside its area; the map is the repository-wide routing guide.
 
 When adding a recipe, training integration, runtime, component, artifact type,

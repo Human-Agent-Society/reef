@@ -15,8 +15,8 @@ from typing import Any
 from aiohttp import web
 
 from reef.api.auth import add_signed_download, signed_download_url
+from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
-from reef.api.routes.payload import read_object
 from reef.control.operations.collections import (
     HOLD_ROUTES,
     add_to_scenario,

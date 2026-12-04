@@ -69,7 +69,7 @@ FIXTURE_PARTS = 3
 FIXTURE_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 #: The start that each part of a reply's file name needs.
 FIXTURE_START = re.compile(r"\.?[A-Za-z0-9_]")
-#: Upstream's budgets: the build and the verifier stay inside the generator service's bound on one oracle trial.
+#: Upstream's budgets: the build and the verifier stay inside the generator's bound on one oracle trial.
 TASK_CONFIG: dict[str, dict[str, object]] = {
     "agent": {"timeout_sec": 1200},
     "verifier": {"timeout_sec": 600},

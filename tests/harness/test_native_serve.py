@@ -15,250 +15,48 @@ import signal
 import socket
 import subprocess
 import sys
-import threading
 import time
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from tests.support.harness_render import native_hook, native_json, native_tool
+from tests.support.native_serve import (
+    NATIVE,
+    SCENARIO,
+    SEED_EDGES,
+    SEED_STAGES,
+    FakeReef,
+    HeadMove,
+    Lines,
+    logged_events,
+    main_graph,
+    model_reply,
+    pulled_tree,
+    run_turn,
+    running,
+    session_file,
+    tool_call,
+    tool_files,
+    typed,
+)
 from tests.support.polling import wait_until
 
-from reef.harness.adapters import get_adapter
 from reef.harness.capture import CaptureProxy
 from reef.harness.runners.native import serve
 from reef.harness.runners.native.artifact_client import ArtifactClient, ArtifactClientError, HeadWatch
 from reef.harness.runners.native.serve import HARNESS_SNAPSHOT_FILE, ServeError, Server
-from reef.harness.tree import HarnessTree, render_tree, validate_tree
+from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import NATIVE_RESERVED_TOOL_NAMES
 
-SCENARIO = "serve-demo"
-NATIVE = get_adapter("native")
 RULES = {"rules.md": "Be brief."}
 
 
-def tool_files(name: str, body: str = "    return 'ok'") -> dict[str, str]:
-    """The file of a tool that takes no arguments and runs ``body``."""
-    return native_tool(
-        name,
-        f"def run(args, workdir):\n{body}\n",
-        description=f"the {name} tool",
-        parameters={"type": "object", "properties": {}},
-    )
-
-
-def main_graph(stages: dict[str, Any], edges: list[dict[str, str]], start: str = "think") -> dict[str, str]:
-    return native_json("graphs", {"name": "main", "start": start, "max_steps": 8, "stages": stages, "edges": edges})
-
-
-SEED_STAGES: dict[str, Any] = {
-    "think": {"kind": "model"},
-    "act": {"kind": "tools"},
-    "done": {"kind": "end", "reason": "completed"},
-}
-SEED_EDGES = [
-    {"from": "think", "when": "tool_calls", "to": "act"},
-    {"from": "think", "when": "text", "to": "done"},
-    {"from": "act", "when": "done", "to": "think"},
-]
-
-
-def model_reply(content: str | None = None, tool_calls: list[dict] | None = None) -> dict[str, Any]:
-    message: dict[str, Any] = {"role": "assistant", "content": content}
-    if tool_calls:
-        message["tool_calls"] = tool_calls
-    return message
-
-
-def tool_call(name: str, arguments: dict[str, Any], call_id: str) -> dict[str, Any]:
-    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
-
-
-@dataclass(frozen=True)
-class _HeadMove:
-    """What the next model call does: publish ``tree`` as the new head of ``r1``, and have ``server`` poll for it."""
-
-    artifact_id: str
-    tree: Mapping[str, str]
-    server: Any
-
-    def apply(self, reef: _FakeReef) -> None:
-        reef.head_move = None
-        reef.publish(self.artifact_id, dict(self.tree), parent="r1")
-        self.server._watch.poll_once()
-
-
-class _FakeReef(ThreadingHTTPServer):
-    """The model, the snapshot catalog, and one source tree per snapshot."""
-
-    def __init__(self) -> None:
-        super().__init__(("127.0.0.1", 0), _Handler)
-        self.snapshots: dict[str, dict[str, Any]] = {}
-        self.order: list[str] = []
-        self.head = ""
-        self.replies: list[dict[str, Any]] = []
-        self.head_move: _HeadMove | None = None
-        self.requests: list[dict[str, Any]] = []
-        self.fail_artifacts = False
-        self.delay_s = 0.0
-        self.hang_manifest_s = 0.0  # the next manifest read sleeps this long once, as behind a step's lock
-        self.polls = 0
-        threading.Thread(target=self.serve_forever, daemon=True).start()
-
-    @property
-    def base_url(self) -> str:
-        return f"http://127.0.0.1:{self.server_address[1]}"
-
-    def publish(
-        self, artifact_id: str, files: Mapping[str, str], parent: str | None = None, **evaluation_metrics: Any
-    ) -> None:
-        self.snapshots[artifact_id] = {
-            "artifact_id": artifact_id,
-            "parent_artifact_id": parent,
-            "operation": "training",
-            "files": dict(files),
-            "metrics": {"wins": 1, **evaluation_metrics},
-        }
-        self.order.append(artifact_id)
-        self.head = artifact_id
-
-    def close(self) -> None:
-        self.shutdown()
-        self.server_close()
-
-
-class _Handler(BaseHTTPRequestHandler):
-    def _json(self, status: int, payload: Any, **headers: str) -> None:
-        body = json.dumps(payload).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        for name, value in headers.items():
-            self.send_header(name.replace("_", "-"), value)
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self) -> None:
-        reef: _FakeReef = self.server  # type: ignore[assignment]
-        split = urlsplit(self.path)
-        if split.path == "/reef/harness/artifacts":
-            reef.polls += 1
-            if reef.fail_artifacts:
-                self._json(500, {"error": {"message": "catalog down"}})
-                return
-            rows = [{k: v for k, v in reef.snapshots[rid].items() if k != "files"} for rid in reef.order]
-            for row in rows:
-                # Every snapshot here was published to serve, so each one was activated when it was made.
-                row["active"] = row["artifact_id"] == reef.head
-                row["activated"] = True
-            self._json(200, {"scenario": SCENARIO, "artifacts": rows})
-        elif split.path == "/reef/harness":
-            if reef.hang_manifest_s:
-                hang, reef.hang_manifest_s = reef.hang_manifest_s, 0.0
-                time.sleep(hang)
-            query = parse_qs(split.query)
-            artifact_id = query.get("artifact_id", [reef.head])[0]
-            row = reef.snapshots.get(artifact_id)
-            if row is None:
-                self._json(404, {"error": {"message": f"unknown snapshot {artifact_id}"}})
-                return
-            manifest = {k: v for k, v in row.items() if k not in ("metrics", "operation")}
-            if query.get("form", ["rendered"])[0] != "source":
-                # As Reef serves it: the snapshot rendered for the adapter; the serve process asks for the source.
-                manifest["files"] = render_tree(HarnessTree(row["files"]), NATIVE)
-            manifest["evaluation"] = row["metrics"]
-            self._json(200, manifest, x_reef_artifact_id=artifact_id)
-        else:
-            self._json(404, {"error": {"message": "no route"}})
-
-    def do_POST(self) -> None:
-        reef: _FakeReef = self.server  # type: ignore[assignment]
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
-        if self.path.startswith("/v1/chat/completions"):
-            reef.requests.append({"headers": {k.lower(): v for k, v in self.headers.items()}, "body": body})
-            if reef.delay_s:
-                time.sleep(reef.delay_s)
-            message = reef.replies.pop(0) if reef.replies else model_reply("done")
-            if reef.head_move is not None:
-                reef.head_move.apply(reef)
-            self._json(
-                200,
-                {"choices": [{"message": message}]},
-                x_reef_agent_record_id=f"r-{len(reef.requests)}",
-            )
-        else:
-            self._json(404, {"error": {"message": "no route"}})
-
-    def log_message(self, *args: Any) -> None:
-        pass
-
-
 @pytest.fixture
-def reef() -> Iterator[_FakeReef]:
-    with contextlib.closing(_FakeReef()) as server:
+def reef() -> Iterator[FakeReef]:
+    with contextlib.closing(FakeReef()) as server:
         yield server
-
-
-def pulled_tree(tmp_path: Path, reef: _FakeReef, artifact_id: str) -> Path:
-    """The pulled tree: the model binding at the fake reef and the snapshot file naming ``artifact_id``.
-
-    No source tree is stored yet, so the process fetches the snapshot's source tree at boot.
-    """
-    dest = tmp_path / "reef-harness"
-    (dest / "native").mkdir(parents=True)
-    (dest / "native" / "models.json").write_text(
-        json.dumps({"api": "openai", "base_url": reef.base_url, "api_key": "tok", "model": "fake"}) + "\n",
-        encoding="utf-8",
-    )
-    (dest / HARNESS_SNAPSHOT_FILE).write_text(json.dumps({"artifact_id": artifact_id}) + "\n", encoding="utf-8")
-    return dest
-
-
-@contextlib.contextmanager
-def running(dest: Path, **options: Any) -> Iterator[Server]:
-    server = Server(dest, scenario=SCENARIO, poll_interval_s=options.pop("poll_interval_s", 60.0), **options)
-    server.start()
-    try:
-        yield server
-    finally:
-        server.stop()
-
-
-def logged_events(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
-        return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-
-
-def typed(events: list[dict[str, Any]], type_: str) -> list[dict[str, Any]]:
-    return [event["data"] for event in events if event["type"] == type_]
-
-
-class _Lines(serve.EventSink):
-    def __init__(self) -> None:
-        self.lines: list[str] = []
-
-    def send(self, line: str) -> None:
-        self.lines.append(line)
-
-
-def run_turn(
-    server: Server, prompt: str, session: str | None = None, workdir: Path | None = None
-) -> tuple[dict, list[dict]]:
-    """One turn over the socket: the result and the events that streamed on the way."""
-    sink = _Lines()
-    payload = {"turn": {"prompt": prompt, "session": session, "workdir": str(workdir or server.dest)}}
-    reply = serve.request(server.socket_path, payload, sink)
-    assert reply["type"] == "turn/result", reply
-    return reply["data"], [json.loads(line) for line in sink.lines]
-
-
-def session_file(server: Server, session: str) -> Path:
-    return server.sessions_dir / session / "session.jsonl"
 
 
 def mounted_tools(server: Server) -> list[str]:
@@ -269,7 +67,7 @@ def mounted_tools(server: Server) -> list[str]:
 # -- sessions and turns ------------------------------------------------------------------------------------
 
 
-def test_two_turns_in_one_session_keep_the_messages_and_number_the_turns(tmp_path: Path, reef: _FakeReef) -> None:
+def test_two_turns_in_one_session_keep_the_messages_and_number_the_turns(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout", "    return 'LOUD'")})
     reef.replies = [
         model_reply("hi"),
@@ -318,7 +116,7 @@ def test_two_turns_in_one_session_keep_the_messages_and_number_the_turns(tmp_pat
 
 
 def test_a_poll_during_a_turn_moves_the_head_and_the_mount_lands_between_two_steps(
-    tmp_path: Path, reef: _FakeReef
+    tmp_path: Path, reef: FakeReef
 ) -> None:
     reef.publish("r1", {**RULES, **tool_files("whisper", "    return 'quiet'")})
     reef.replies = [
@@ -331,7 +129,7 @@ def test_a_poll_during_a_turn_moves_the_head_and_the_mount_lands_between_two_ste
     with running(dest) as server:
         # The head moves during the first model call, and a poll finds it before the answer returns.
         wait_until(lambda: reef.polls >= 1, timeout_seconds=5)
-        reef.head_move = _HeadMove("r2", r2, server)
+        reef.head_move = HeadMove("r2", r2, server)
         result, _ = run_turn(server, "shout")
         assert result["exit"] == 0 and server.status()["artifact_id"] == "r2"
         assert sorted(server.host.tools) == ["shout", "whisper"]
@@ -352,7 +150,7 @@ def test_a_poll_during_a_turn_moves_the_head_and_the_mount_lands_between_two_ste
     assert HarnessTree.read(dest / serve.SOURCE_DIR) == HarnessTree(r2)
 
 
-def test_a_restart_boots_from_the_stored_source_tree_without_asking_reef(tmp_path: Path, reef: _FakeReef) -> None:
+def test_a_restart_boots_from_the_stored_source_tree_without_asking_reef(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
     dest = pulled_tree(tmp_path, reef, "r1")
     with running(dest) as server:
@@ -370,7 +168,7 @@ def test_a_restart_boots_from_the_stored_source_tree_without_asking_reef(tmp_pat
 
 
 def test_the_poll_mounts_a_new_head_at_the_turn_boundary_and_the_next_turn_runs_the_new_graph(
-    tmp_path: Path, reef: _FakeReef
+    tmp_path: Path, reef: FakeReef
 ) -> None:
     reef.publish("r1", main_graph(SEED_STAGES, SEED_EDGES))
     reef.replies = [model_reply("one"), model_reply("two")]
@@ -394,7 +192,7 @@ def test_the_poll_mounts_a_new_head_at_the_turn_boundary_and_the_next_turn_runs_
     assert reef.requests[1]["body"]["messages"][-1]["content"] == "Hello from r2."
 
 
-def test_a_failed_mount_keeps_the_previous_tree_serving(tmp_path: Path, reef: _FakeReef) -> None:
+def test_a_failed_mount_keeps_the_previous_tree_serving(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", {**tool_files("good"), **tool_files("spare")})
     reef.replies = [model_reply(tool_calls=[tool_call("good", {}, "c1")]), model_reply("fine")]
     dest = pulled_tree(tmp_path, reef, "r1")
@@ -421,7 +219,7 @@ def test_a_failed_mount_keeps_the_previous_tree_serving(tmp_path: Path, reef: _F
     assert reef.requests[0]["headers"]["x-reef-tag-artifact_id"] == "r1"
 
 
-def test_follow_pinned_announces_the_head_and_the_mount_control_applies_it(tmp_path: Path, reef: _FakeReef) -> None:
+def test_follow_pinned_announces_the_head_and_the_mount_control_applies_it(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", tool_files("one"))
     dest = pulled_tree(tmp_path, reef, "r1")
     with running(dest, follow="pinned", poll_interval_s=0.1) as server:
@@ -440,7 +238,7 @@ def test_follow_pinned_announces_the_head_and_the_mount_control_applies_it(tmp_p
     assert [m["artifact_id"] for m in typed(logged_events(log), "harness/mount")] == ["r1", "r2"]
 
 
-def test_a_poll_failure_is_logged_with_backoff_and_the_process_keeps_serving(tmp_path: Path, reef: _FakeReef) -> None:
+def test_a_poll_failure_is_logged_with_backoff_and_the_process_keeps_serving(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", tool_files("one"))
     reef.replies = [model_reply("served")]
     reef.fail_artifacts = True
@@ -496,7 +294,7 @@ def test_a_poll_that_times_out_retries_at_the_interval_and_a_reef_that_is_down_b
     assert [event["retry_in_s"] for event in events] == [0.01, 0.01, 0.01, 0.01, 0.02]
 
 
-def test_a_manifest_fetch_that_times_out_is_retried_by_the_next_poll(tmp_path: Path, reef: _FakeReef) -> None:
+def test_a_manifest_fetch_that_times_out_is_retried_by_the_next_poll(tmp_path: Path, reef: FakeReef) -> None:
     """The head moved, the poll saw it, and the manifest read then waited behind the next step's lock: the mount
     fails on the timeout, and the next poll that names the head announces it again instead of leaving it."""
     reef.publish("r1", tool_files("one"))
@@ -534,7 +332,7 @@ def test_an_artifact_request_that_times_out_is_marked_busy_and_a_refused_one_is_
             listener.close()
 
 
-def test_the_turn_timeout_ends_the_turn_before_the_next_step(tmp_path: Path, reef: _FakeReef) -> None:
+def test_the_turn_timeout_ends_the_turn_before_the_next_step(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", tool_files("slow"))
     reef.replies = [model_reply(tool_calls=[tool_call("slow", {}, "c1")]), model_reply("never")]
     reef.delay_s = 0.15
@@ -546,7 +344,7 @@ def test_the_turn_timeout_ends_the_turn_before_the_next_step(tmp_path: Path, ree
 
 
 def test_a_malformed_request_answers_an_error_and_the_socket_path_falls_back_to_tmp(
-    tmp_path: Path, reef: _FakeReef
+    tmp_path: Path, reef: FakeReef
 ) -> None:
     reef.publish("r1", {})
     dest = pulled_tree(tmp_path, reef, "r1")
@@ -596,7 +394,7 @@ def launcher(tmp_path: Path) -> Path:
     return path
 
 
-def test_the_serve_status_turn_and_mount_subcommands_run_end_to_end(tmp_path: Path, reef: _FakeReef) -> None:
+def test_the_serve_status_turn_and_mount_subcommands_run_end_to_end(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout", "    return 'LOUD'")})
     reef.replies = [
         model_reply("hello"),
@@ -671,7 +469,7 @@ def test_the_serve_status_turn_and_mount_subcommands_run_end_to_end(tmp_path: Pa
 WHISPER = tool_files("whisper", "    return 'quiet'")
 
 
-def test_a_trial_mount_tags_its_calls_and_is_unmounted_at_turn_end(tmp_path: Path, reef: _FakeReef) -> None:
+def test_a_trial_mount_tags_its_calls_and_is_unmounted_at_turn_end(tmp_path: Path, reef: FakeReef) -> None:
     served = {**RULES, **tool_files("shout", "    return 'LOUD'")}
     reef.publish("r1", served)
     reef.replies = [
@@ -707,7 +505,7 @@ def test_a_trial_mount_tags_its_calls_and_is_unmounted_at_turn_end(tmp_path: Pat
     assert HarnessTree.read(dest / serve.SOURCE_DIR) == HarnessTree(served)
 
 
-def test_a_turns_receipts_leave_out_the_calls_a_trial_made(tmp_path: Path, reef: _FakeReef) -> None:
+def test_a_turns_receipts_leave_out_the_calls_a_trial_made(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout", "    return 'LOUD'")})
     reef.replies = [
         model_reply(tool_calls=[tool_call("harness_try", {"patch": WHISPER}, "c1")]),
@@ -720,7 +518,7 @@ def test_a_turns_receipts_leave_out_the_calls_a_trial_made(tmp_path: Path, reef:
 
 
 def test_a_trial_that_fails_validation_or_load_is_refused_and_the_served_tree_stays(
-    tmp_path: Path, reef: _FakeReef
+    tmp_path: Path, reef: FakeReef
 ) -> None:
     reef.publish("r1", tool_files("shout", "    return 'LOUD'"))
     off_layout = {"native/tools/shout.md": "not a tool"}
@@ -759,7 +557,7 @@ def test_a_trial_that_fails_validation_or_load_is_refused_and_the_served_tree_st
     assert [r["headers"].get("x-reef-tag-trial") for r in reef.requests] == [None] * 7
 
 
-def test_harness_inspect_reads_the_tree_the_graphs_the_results_and_the_status(tmp_path: Path, reef: _FakeReef) -> None:
+def test_harness_inspect_reads_the_tree_the_graphs_the_results_and_the_status(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r0", tool_files("shout"))
     rejected = [{"step": 2, "patch": {"skills/x/SKILL.md": "# x"}, "reason": "lost"}]
     served = {**tool_files("shout"), **main_graph(SEED_STAGES, SEED_EDGES)}
@@ -794,7 +592,7 @@ def test_harness_inspect_reads_the_tree_the_graphs_the_results_and_the_status(tm
     assert nope["error"]["code"] == "TOOL_FAILED" and "what must be one of" in nope["content"]
 
 
-def test_a_tree_tool_with_a_self_tools_name_does_not_mount(tmp_path: Path, reef: _FakeReef) -> None:
+def test_a_tree_tool_with_a_self_tools_name_does_not_mount(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", tool_files("shout"))
     dest = pulled_tree(tmp_path, reef, "r1")
     with running(dest, self_tools=True, poll_interval_s=0.1) as server:
@@ -822,7 +620,7 @@ def test_validation_refuses_a_tree_tool_with_a_self_tools_name() -> None:
 # -- the pieces on their own -------------------------------------------------------------------------------
 
 
-def test_the_capture_proxy_tags_calls_live_and_drains_each_capture_with_its_tags(reef: _FakeReef) -> None:
+def test_the_capture_proxy_tags_calls_live_and_drains_each_capture_with_its_tags(reef: FakeReef) -> None:
     import urllib.request
 
     reef.publish("r1", {})
@@ -856,7 +654,7 @@ def test_the_capture_proxy_tags_calls_live_and_drains_each_capture_with_its_tags
     assert second == [("r-3", {"artifact_id": "r1"})]
 
 
-def test_a_mount_that_orphans_the_pinned_graph_closes_the_turn_with_an_error(tmp_path: Path, reef: _FakeReef) -> None:
+def test_a_mount_that_orphans_the_pinned_graph_closes_the_turn_with_an_error(tmp_path: Path, reef: FakeReef) -> None:
     helper = native_json("agents", {"name": "helper", "prompt": "You help.", "max_steps": 1})
     stages = {
         "think": {"kind": "model"},
@@ -884,7 +682,7 @@ def test_a_mount_that_orphans_the_pinned_graph_closes_the_turn_with_an_error(tmp
     with running(dest) as server:
         wait_until(lambda: reef.polls >= 1, timeout_seconds=5)
         tree = {**tool_files("shout", "    return 'LOUD'"), **main_graph(SEED_STAGES, SEED_EDGES)}
-        reef.head_move = _HeadMove("r2", tree, server)
+        reef.head_move = HeadMove("r2", tree, server)
         result, streamed = run_turn(server, "go")
         assert result["exit"] == 1 and result["text"] == ""
         ended = typed(streamed, "turn/end")[-1]
@@ -898,7 +696,7 @@ def test_a_mount_that_orphans_the_pinned_graph_closes_the_turn_with_an_error(tmp
 
 
 def test_a_failed_mount_keeps_the_current_host_without_importing_it_again(
-    tmp_path: Path, reef: _FakeReef, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, reef: FakeReef, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     marker = tmp_path / "once.marker"
     monkeypatch.setenv("ONCE_MARKER", str(marker))
@@ -927,7 +725,7 @@ def test_a_failed_mount_keeps_the_current_host_without_importing_it_again(
         assert [hook.name for hook in server.host.hooks["pre_step"]] == ["once"] and marker.exists()
 
 
-def test_a_session_from_a_previous_process_is_not_silently_resumed(tmp_path: Path, reef: _FakeReef) -> None:
+def test_a_session_from_a_previous_process_is_not_silently_resumed(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", main_graph(SEED_STAGES, SEED_EDGES))
     dest = pulled_tree(tmp_path, reef, "r1")
     reef.replies = [model_reply("first")]
@@ -937,7 +735,7 @@ def test_a_session_from_a_previous_process_is_not_silently_resumed(tmp_path: Pat
     reef.replies = [model_reply("second")]
     with running(dest) as server:
         payload = {"turn": {"prompt": "two", "session": "abc123", "workdir": str(dest)}}
-        reply = serve.request(server.socket_path, payload, _Lines())
+        reply = serve.request(server.socket_path, payload, Lines())
         assert reply["type"] == "error" and "predates this process" in reply["data"]["message"]
         fresh, _ = run_turn(server, "two")
         assert fresh["turn"] == 1 and fresh["session"] != "abc123"
@@ -964,7 +762,7 @@ def test_the_artifact_client_poll_reads_the_active_row() -> None:
 
 
 def test_the_self_tools_run_in_process_when_the_environment_names_bwrap(
-    tmp_path: Path, reef: _FakeReef, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, reef: FakeReef, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake = tmp_path / "fakebin"
     fake.mkdir()
@@ -987,7 +785,7 @@ def test_the_self_tools_run_in_process_when_the_environment_names_bwrap(
 
 
 def test_a_legacy_install_resolves_its_snapshot_before_writing_artifact_metadata(
-    tmp_path: Path, reef: _FakeReef
+    tmp_path: Path, reef: FakeReef
 ) -> None:
     reef.publish("artifact:harness", {**RULES, **tool_files("shout")})
     reef.snapshots["storage:old"] = reef.snapshots["artifact:harness"]

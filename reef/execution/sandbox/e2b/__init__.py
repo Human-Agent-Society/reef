@@ -18,15 +18,16 @@ from reef.execution.sandbox.e2b.trial import (
     build_task_main_image,
     build_task_template,
     dockerfile_with_copy_modes,
+    task_template_alias,
 )
 
+CAPACITY_WAIT_SHARE = trial.CAPACITY_WAIT_SHARE
 SANDBOX_MAX_TIMEOUT_S = executor.SANDBOX_MAX_TIMEOUT_S
 SANDBOX_RENEW_MARGIN_S = executor.SANDBOX_RENEW_MARGIN_S
 SYSTEMD_TMP_CLEANUP_WAIT = trial.SYSTEMD_TMP_CLEANUP_WAIT
 SYSTEMD_TMP_CLEANUP_WAIT_SECONDS = trial.SYSTEMD_TMP_CLEANUP_WAIT_SECONDS
 VERIFIER_CAPACITY_FIRST_PAUSE_SECONDS = trial.VERIFIER_CAPACITY_FIRST_PAUSE_SECONDS
 VERIFIER_CAPACITY_MAX_PAUSE_SECONDS = trial.VERIFIER_CAPACITY_MAX_PAUSE_SECONDS
-VERIFIER_CAPACITY_WAIT_SHARE = trial.VERIFIER_CAPACITY_WAIT_SHARE
 VERIFIER_SESSION_MARKER = trial.VERIFIER_SESSION_MARKER
 
 # Trials look these functions up here so callers can supply their own build and startup operations.
@@ -48,5 +49,6 @@ __all__ = [
     "build_task_template",
     "dockerfile_with_copy_modes",
     "ensure_template",
+    "task_template_alias",
     "template_alias",
 ]

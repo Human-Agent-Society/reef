@@ -220,7 +220,7 @@ class LocalTrainingWorkers:
         current = self.registry.get_optional(scenario)
         if current is None:
             # Deleted while a cycle was in flight: the cycle ends without
-            # a commit and without an error, as documented in http-api.rst.
+            # a commit and without an error, as documented in docs/reference/http-api-scenarios.rst.
             return False
         if not current.trainer_for(component).trains:
             raise RuntimeContractError(f"scenario {scenario!r} component {component!r} does not train")

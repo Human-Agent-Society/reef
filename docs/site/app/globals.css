@@ -475,7 +475,7 @@ html[data-theme="dark"] .fig-diagram .fig-dark { display: block; }
 }
 
 @media (max-width: 720px) {
-  .markdown-body .mermaid-diagram svg { min-width: 600px; }
+  .markdown-body .mermaid-diagram svg[aria-roledescription="sequence"] { min-width: 600px; }
   .markdown-body .mermaid-diagram { background: linear-gradient(90deg, var(--card) 45%, transparent) left center / 32px 100% no-repeat local, linear-gradient(270deg, var(--card) 45%, transparent) right center / 32px 100% no-repeat local, radial-gradient(farthest-side at 0 50%, color-mix(in srgb, var(--foreground) 28%, transparent), transparent) left center / 14px 100% no-repeat scroll, radial-gradient(farthest-side at 100% 50%, color-mix(in srgb, var(--foreground) 28%, transparent), transparent) right center / 14px 100% no-repeat scroll, var(--card); }
   .fig-flow-track { flex-direction: column; align-items: stretch; }
   .fig-flow-track .fig-arrow-next { transform: rotate(90deg); }
