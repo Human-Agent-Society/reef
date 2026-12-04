@@ -1,9 +1,10 @@
 """The generated-task stages moved: ``GeneratedTaskSamples`` and ``GeneratedTaskSettings`` to
-``reef.recipe.generated_tasks.samples``, ``GenerationRunner`` and the generation jobs to
-``reef.recipe.generated_tasks.generation``, ``GeneratedTaskJobData`` to ``reef.recipe.generated_tasks.jobs``. This
+``reef.samples.generated_tasks.samples``, ``GenerationRunner`` and the generation jobs to
+``reef.samples.generated_tasks.generation``, ``GeneratedTaskJobData`` to ``reef.recipe.generated_tasks.jobs``. This
 module keeps the old path importable."""
 
-from reef.recipe.generated_tasks.generation import (
+from reef.recipe.generated_tasks.jobs import DEFAULT_BUFFER_SIZE, GeneratedTaskJobData
+from reef.samples.generated_tasks.generation import (
     DELIVERY_RECEIPT,
     DeliveryJob,
     DeliveryOutcome,
@@ -20,8 +21,7 @@ from reef.recipe.generated_tasks.generation import (
     task_counts,
     task_results,
 )
-from reef.recipe.generated_tasks.jobs import DEFAULT_BUFFER_SIZE, GeneratedTaskJobData
-from reef.recipe.generated_tasks.samples import (
+from reef.samples.generated_tasks.samples import (
     DEFAULT_EVAL_FRACTION,
     DEFAULT_GENERATION_ATTEMPTS,
     DEFAULT_GENERATION_DEADLINE_SECONDS,

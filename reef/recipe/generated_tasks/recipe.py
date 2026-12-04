@@ -18,7 +18,7 @@ from reef.core.reports import ScoredRolloutReport
 from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.generated_tasks.jobs import GeneratedTaskJobData
-from reef.recipe.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -38,10 +38,10 @@ from reef.inference.tinker import TinkerInferenceSettings
 from reef.observability.tracing import TracingSettings
 from reef.observability.wandb import WandbSettings
 from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.generated_tasks.samples import GeneratedTaskSettings
-from reef.recipe.sft.samples import SFTSettings
 from reef.routing.settings import RoutingDeploymentSettings
 from reef.samples.distill import DistillSamplesSettings
+from reef.samples.generated_tasks.samples import GeneratedTaskSettings
+from reef.samples.sft import SFTSettings
 from reef.samples.trajectories import TrajectorySettings
 from reef.storage.sql.data import PostgresDataStoreSettings
 from reef.storage.sql.postgres import PostgresStorageSettings

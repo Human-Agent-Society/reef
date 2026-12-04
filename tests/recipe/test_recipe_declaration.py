@@ -342,13 +342,19 @@ def test_a_stage_refuses_a_setting_that_its_settings_type_does_not_have() -> Non
 @pytest.mark.parametrize(
     ("base", "old_reference", "new_reference"),
     [
-        (Samples, "reef.recipe.sft.stages:SFTSamples", "reef.recipe.sft.samples:SFTSamples"),
+        (Samples, "reef.recipe.sft.stages:SFTSamples", "reef.samples.sft:SFTSamples"),
+        (Samples, "reef.recipe.sft.samples:SFTSamples", "reef.samples.sft:SFTSamples"),
         (Jobs, "reef.recipe.sft.stages:SFTJobData", "reef.recipe.sft.jobs:SFTJobData"),
         (Jobs, "reef.recipe.dataset.stages:DatasetJobData", "reef.recipe.dataset.jobs:DatasetJobData"),
         (
             Samples,
             "reef.recipe.generated_tasks.stages:GeneratedTaskSamples",
+            "reef.samples.generated_tasks.samples:GeneratedTaskSamples",
+        ),
+        (
+            Samples,
             "reef.recipe.generated_tasks.samples:GeneratedTaskSamples",
+            "reef.samples.generated_tasks.samples:GeneratedTaskSamples",
         ),
         (
             Jobs,

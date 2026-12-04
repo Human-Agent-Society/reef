@@ -45,8 +45,8 @@ from reef.execution.sandbox.process import (
     SandboxProgram,
 )
 from reef.harness.harbor.rollouts import TaskRollout
-from reef.recipe.generated_tasks.generator import GeneratedTaskResult, RejectedTask, RolledOutTask
-from reef.recipe.generated_tasks.samples import StoredGeneratorState
+from reef.samples.generated_tasks.generator import GeneratedTaskResult, RejectedTask, RolledOutTask
+from reef.samples.generated_tasks.samples import StoredGeneratorState
 from reef.samples.generator import GeneratorError, WrittenTask
 from reef.samples.generator.inputs import TaskGenerationRequest
 

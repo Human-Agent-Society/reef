@@ -42,8 +42,11 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.generated_tasks import GeneratedTaskJobData, GeneratedTaskRecipe, GeneratedTaskStage
-from reef.recipe.generated_tasks.generation import DeliveryJob, GenerationJob, GenerationOutcome
-from reef.recipe.generated_tasks.generator import (
+from reef.recipe.loading import load_recipe
+from reef.samples import NoSamples, NoStage, RecordSet, SampleResult, Samples, SampleStage
+from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.generation import DeliveryJob, GenerationJob, GenerationOutcome
+from reef.samples.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
     HeldOutTask,
@@ -51,12 +54,9 @@ from reef.recipe.generated_tasks.generator import (
     RolledOutTask,
     TaskValidationResult,
 )
-from reef.recipe.generated_tasks.results import TaskRolloutResult, delivered_generations, rollout_results
-from reef.recipe.generated_tasks.samples import GeneratedTaskSamples, StoredGeneratorState
-from reef.recipe.generated_tasks.training import train_task_names
-from reef.recipe.loading import load_recipe
-from reef.samples import NoSamples, NoStage, RecordSet, SampleResult, Samples, SampleStage
-from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.results import TaskRolloutResult, delivered_generations, rollout_results
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, StoredGeneratorState
+from reef.samples.generated_tasks.training import train_task_names
 from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskStorage

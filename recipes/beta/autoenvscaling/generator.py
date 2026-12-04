@@ -100,7 +100,7 @@ from reef.core.values import require_integer
 from reef.execution.sandbox.config import remote_executor
 from reef.execution.sandbox.process import SandboxUnavailableError
 from reef.execution.sandbox.remote import RemoteExecutor
-from reef.recipe.generated_tasks.generator import (
+from reef.samples.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
     GeneratorState,

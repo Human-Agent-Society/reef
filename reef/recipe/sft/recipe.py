@@ -20,7 +20,7 @@ from reef.core.reports import TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.sft.jobs import SFTJobData
-from reef.recipe.sft.samples import SFTSamples
+from reef.samples.sft import SFTSamples
 
 
 @dataclass(frozen=True, kw_only=True)

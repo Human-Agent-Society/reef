@@ -608,7 +608,7 @@ Less common parts of a recipe
   ``Recipe.build_components(scenario)``. It returns a ``ComponentSpec`` for each named part of a version
   (`components.py <../../reef/artifact/components.py>`__).
 - **A task generator.** The recipe ``reef.recipe.generated_tasks:GeneratedTaskRecipe`` trains on tasks that a
-  ``TaskGenerator`` makes (`generator.py <../../reef/recipe/generated_tasks/generator.py>`__;
+  ``TaskGenerator`` makes (`generator.py <../../reef/samples/generated_tasks/generator.py>`__;
   `Generated tasks <../reference/configuration-generated-tasks.rst>`__).
   `SPADE <../../recipes/beta/spade/README.md>`__ is an example.
 - **A method without a recipe class.** A deployment selects ``reef.recipe.harness:HarnessEvolutionRecipe`` and
