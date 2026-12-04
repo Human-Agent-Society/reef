@@ -24,7 +24,7 @@ from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceStream
 from reef.observability.operations import OperationMeasurement, OperationMetrics
 from reef.routing.manifest import RoutingAdapter, RoutingDecision, RoutingScenario
-from reef.routing.preview import RoutingPreviewClient
+from reef.routing.selection import TargetSelector
 
 WriteResult = TypeVar("WriteResult")
 
@@ -145,20 +145,20 @@ class DispatcherRecords(RoutedRecords):
 class RoutedInference:
     """Routed calls of a record-only deployment.
 
-    ``records`` owns Scenario records. Pins resolve locally; automatic requests use the preview client.
-    ``writes`` tracks submitted writes across cancellation when it is given. The retry policy bounds aborted
-    buffered calls.
+    ``records`` owns Scenario records. Pins resolve locally; the ``TargetSelector`` picks the target of
+    automatic requests. ``writes`` tracks submitted writes across cancellation when it is given. The retry
+    policy bounds aborted buffered calls.
     """
 
     def __init__(
         self,
         records: RoutedRecords,
-        preview: RoutingPreviewClient | None,
+        selector: TargetSelector | None,
         retry: InferenceRetryPolicy,
         writes: PendingWrites | None,
     ) -> None:
         self.records = records
-        self.preview = preview
+        self.selector = selector
         self.retry = retry
         self.writes = writes
 
@@ -171,13 +171,13 @@ class RoutedInference:
     async def select_route(
         self, routing: RoutingAdapter, scenario: RoutingScenario, payload: Mapping[str, object]
     ) -> RoutingDecision:
-        """Resolve a pin locally or make one preview against the request's captured routing policy."""
+        """Resolve a pin locally, or ask the selector once under the request's captured routing policy."""
         decision = routing.explicit_decision(scenario, payload)
         if decision is not None:
             return decision
-        if self.preview is None:
-            raise RuntimeError("routing has no Semantic Router preview client")
-        return await self.preview.select(routing, scenario, payload)
+        if self.selector is None:
+            raise RuntimeError("routing has no target selector")
+        return await self.selector.select(routing, scenario, payload)
 
     async def scenario(
         self, headers: Mapping[str, str], decision: RoutingDecision

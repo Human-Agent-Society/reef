@@ -1,7 +1,8 @@
 """The Semantic Router integration: a scenario's requests go to external models that a router selects.
 
 ``manifest`` reads and checks the routing manifest of a deployment, and validates each request against it before
-scenario resolution. ``preview`` asks the router which target an automatic request selects. The other modules
+scenario resolution. ``selection`` defines ``TargetSelector``, which picks the target of an automatic request.
+``preview`` is its implementation: it asks the Semantic Router which target the request selects. The other modules
 manage the Semantic Router of a managed deployment:
 
     settings: Validated settings of the router, and the settings of the Reef server that its controller reads.

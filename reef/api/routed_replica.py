@@ -30,6 +30,7 @@ from reef.routing.manifest import RoutingAdapter, RoutingRequestError, RoutingSn
 from reef.routing.policy import RouterManagementClient, RouterPolicyError
 from reef.routing.preview import PreviewSettings, RoutingPreviewClient
 from reef.routing.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV
+from reef.routing.selection import TargetSelector
 from reef.storage.scenario.store import ScenarioStorage
 
 logger = logging.getLogger(__name__)
@@ -68,20 +69,20 @@ class ReplicaRouter:
     ``check`` last verified, or None before the first success. ``ready`` is true exactly when the last ``check``
     succeeded. Purpose: ``add_replica_routing`` makes it; its middleware and ``/readyz`` read it.
 
-    ``check`` accepts a new runtime hash only after every enabled target and one preview per Scenario pass, so a router
-    restart does not need a new replica.
+    ``check`` accepts a new runtime hash only after every enabled target and one selection per Scenario pass,
+    so a router restart does not need a new replica.
     """
 
     def __init__(
         self,
         routing: RoutingAdapter,
         routed: RoutedInference,
-        preview: RoutingPreviewClient,
+        selector: TargetSelector,
         management: RouterManagementClient,
     ) -> None:
         self.routing = routing
         self.routed = routed
-        self.preview = preview
+        self.selector = selector
         self.management = management
         self.ready = False
 
@@ -106,7 +107,7 @@ class ReplicaRouter:
             if runtime_hash is not None and runtime_hash != self.routing.router_config_hash:
                 candidate = replace(self.routing, router_config_hash=runtime_hash)
                 await candidate.check_ready()
-                await self.preview.check_ready(candidate)
+                await self.selector.check_ready(candidate)
                 self.routing = candidate
                 logger.info("routing uses router runtime %s", runtime_hash)
         except (RouterPolicyError, RoutingRequestError) as exc:
@@ -158,7 +159,7 @@ def add_replica_routing(
     routing = RoutingAdapter.from_snapshot(
         snapshot, router_config_hash=None, credential_environment=environment, timeout_s=settings.inference_timeout_s
     )
-    preview = RoutingPreviewClient(
+    selector = RoutingPreviewClient(
         PreviewSettings(
             f"http://127.0.0.1:{policy.sr_management_port}",
             environment[SELECTION_TOKEN_ENV],
@@ -173,8 +174,8 @@ def add_replica_routing(
     )
     router = ReplicaRouter(
         routing,
-        RoutedInference(records, preview, retry, writes),
-        preview,
+        RoutedInference(records, selector, retry, writes),
+        selector,
         RouterManagementClient(policy.sr_management_port, environment[MANAGEMENT_TOKEN_ENV]),
     )
     for_codex = harness_adapter(recipe) == "codex"
@@ -194,7 +195,7 @@ def add_replica_routing(
         return web.json_response({"ready": router.ready}, status=200 if router.ready else 503)
 
     async def run_router_checks(app: web.Application) -> AsyncIterator[None]:
-        await preview.start()
+        await selector.start()
         watch = asyncio.create_task(router.watch())
         try:
             yield
@@ -204,7 +205,7 @@ def add_replica_routing(
             # All requests have ended, so a write that has not finished is the last write of a cancelled request.
             if not await writes.wait(policy.finalization_timeout_seconds):
                 logger.error("routed record writes did not finish; %d are still pending", len(writes.tasks))
-            await preview.close()
+            await selector.close()
 
     # After authentication and error translation, so a routed request gets both.
     app.middlewares.append(route_manifest_scenarios)
