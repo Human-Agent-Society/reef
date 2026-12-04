@@ -159,7 +159,6 @@ tests/api/test_request_page.py
 tests/api/test_routes_off_loop.py
 tests/api/test_runtime_ownership.py
 tests/api/test_scenario_api.py
-tests/api/test_service_guard.py
 tests/api/test_step_record_history.py
 tests/api/test_train_admission.py
 tests/api/test_training_backends.py

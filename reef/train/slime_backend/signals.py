@@ -3,7 +3,7 @@
 ``TrainingSignal`` is the result of ``prepare_job``, the type that every backend shares
 (``reef.train.objectives``). ``PreparedJob`` is that result as Slime's payload. How the component cuts the job data
 into optimizer steps is part of neither: the component reads it from its job
-parameters (``reef.train.slime_backend.schedule.StepScheduling``).
+parameters (``reef.train.step_scheduling.StepScheduling``).
 """
 
 from __future__ import annotations

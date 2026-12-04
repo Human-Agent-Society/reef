@@ -10,7 +10,7 @@ import urllib.request
 import pytest
 from tests.support.job_data import job_data_ref
 from tests.support.objectives import TINKER_OBJECTIVES
-from tests.tinker_backend.test_spindle_full import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient
+from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient
 
 from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.core.errors import DeployConfigError
@@ -19,6 +19,7 @@ from reef.core.job_data import JobData, TaskSample, TrajectorySample
 from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.train.component import TrainingJob
 from reef.train.objectives import RecipeObjectives
+from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import ChatEndpoint, RolloutTokens, TaskJobRollouts
 from reef.train.tinker_backend import component as component_module
 from reef.train.tinker_backend.full import SpindleFullTrainingComponent
@@ -32,7 +33,6 @@ from reef.train.tinker_backend.objectives.losses import (
 )
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.rollouts import SamplerChat
-from reef.train.tinker_backend.schedule import StepScheduling
 from reef.train.tinker_backend.settings import ScoreCentering, SpindleFullSettings
 from reef.train.tinker_backend.signals import TrainingSignal
 

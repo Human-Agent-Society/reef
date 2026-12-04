@@ -125,7 +125,7 @@ from reef.train.slime_backend.rollouts import (
     read_task_rollout_results,
     task_job_metrics,
 )
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import HarborSettings, task_name
 
 #: The rollout a job trains and the job's optimizer steps through it, written before the workers train it.

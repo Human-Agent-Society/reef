@@ -8,7 +8,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from tests.slime_backend.test_score_centering import sao_args
+from tests.support.slime_launch import sao_args
 
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm

@@ -83,6 +83,10 @@ class ExecutionValidator(Plugin, ABC):
     def __call__(self, files: Mapping[str, str], executor: ProgramExecutor) -> None: ...
 
 
+class RenderError(ReefError):
+    """The tree cannot be rendered for this adapter. The shared render and an adapter's render steps raise it."""
+
+
 class AdapterRenderer(Plugin):
     """An adapter's own render steps, each given only the files of its concern.
 

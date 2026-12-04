@@ -23,7 +23,7 @@ from reef.core.trajectory.atif import (
 )
 from reef.inference.interfaces import InferenceStream
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData, TaskSample, TrajectorySample, trajectories, trajectory_groups
 
 

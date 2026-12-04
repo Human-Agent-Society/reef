@@ -9,7 +9,7 @@ from typing import Any
 from reef.storage.data.job_data import JobDataKind
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
 from reef.train.slime_backend.dataset import DatasetSettings
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import HarborSettings
 
 
@@ -67,15 +67,10 @@ class SlimeJobParameters:
                 "a Slime job needs the objective parameter: a name or a 'package.module:WeightAlgorithm' path"
             )
         schedule = parameters.get("learning_rate_schedule")
-        scheduling = parameters.get("scheduling", {})
-        if not isinstance(scheduling, Mapping) or set(scheduling) - set(StepScheduling.__dataclass_fields__):
-            raise ValueError(
-                "the scheduling parameter must be an object of epochs, shuffle, remainder and packing_length"
-            )
         return cls(
             objective,
             None if schedule is None else LearningRateSchedule.from_dict(schedule),
-            StepScheduling(**scheduling),
+            StepScheduling.from_parameter(parameters.get("scheduling", {})),
             parameters.get("save_interval"),
             DatasetSettings.from_parameters(parameters) if "dataset" in parameters else None,
             harbor_settings(parameters) if "harbor" in parameters else None,

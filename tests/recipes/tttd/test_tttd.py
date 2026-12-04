@@ -28,7 +28,7 @@ from reef.train.objectives import RecipeObjectives
 from reef.train.sample2job import JobsSettings
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import TrajectorySample, trajectory_groups
 
 #: The objectives and loss families that the TTT-Discover recipe provides on Slime.

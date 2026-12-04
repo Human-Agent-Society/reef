@@ -14,6 +14,7 @@ from aiohttp import web
 
 from reef.api.auth import normalize_tokens
 from reef.api.cors import configure_browser_access
+from reef.api.inference.routed_chat import register_routed_chat
 from reef.api.inference.service import deployment_replica
 from reef.api.lifecycle import (
     LifecycleSettings,
@@ -29,7 +30,6 @@ from reef.api.request_handling import InferenceRetryPolicy, RequestHandling
 from reef.api.routes import register_data_service_routes, register_routes
 from reef.api.routes.harness import register_harness_routes
 from reef.api.routes.records import register_record_routes
-from reef.api.routes.routed_chat import register_routed_chat
 from reef.api.web import service_application
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher

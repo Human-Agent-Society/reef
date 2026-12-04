@@ -36,8 +36,8 @@ from reef.train.objectives import RecipeObjectives, declared_algorithms
 from reef.train.sample2job import DistillJobData, Jobs, JobsSettings, NoJobData
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
-from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.slime_backend.signals import TrainingSignal as SlimeSignal
+from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.objectives.base import TinkerAlgorithm
 
 

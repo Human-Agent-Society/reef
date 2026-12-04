@@ -9,8 +9,8 @@ from typing import Any, Self
 
 from reef.storage.data.job_data import JobDataKind
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
+from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import RolloutSettings
-from reef.train.tinker_backend.schedule import StepScheduling
 from reef.train.tinker_backend.settings import TinkerServiceSettings
 
 
@@ -113,15 +113,10 @@ class TinkerJobParameters:
                 "a Tinker job needs the objective parameter: a name or a 'package.module:WeightAlgorithm' path"
             )
         schedule = parameters.get("learning_rate_schedule")
-        scheduling = parameters.get("scheduling", {})
-        if not isinstance(scheduling, Mapping) or set(scheduling) - set(StepScheduling.__dataclass_fields__):
-            raise ValueError(
-                "the scheduling parameter must be an object of epochs, shuffle, remainder and packing_length"
-            )
         return cls(
             objective,
             None if schedule is None else LearningRateSchedule.from_dict(schedule),
-            StepScheduling(**scheduling),
+            StepScheduling.from_parameter(parameters.get("scheduling", {})),
             parameters.get("batch_size", config.batch_size),
             parameters.get("learning_rate", config.learning_rate),
             parameters.get("kl_coef", config.kl_coef),

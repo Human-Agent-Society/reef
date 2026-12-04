@@ -13,6 +13,7 @@ import pytest
 import yaml
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, live_objects
+from tests.support.staged_recipe import StagedRecipe
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import recipe_trainer
 
@@ -48,22 +49,6 @@ class ConfiguredRecipe(WeightTrainingRecipe):
     @classmethod
     def default_parameters(cls):
         return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}
-
-
-@dataclass(frozen=True)
-class StagedRecipe(WeightTrainingRecipe):
-    """A recipe that declares its stages; their config comes from the pipeline section."""
-
-    _: KW_ONLY
-    name: str = "staged"
-
-    @classmethod
-    def default_parameters(cls):
-        return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}
-
-    @classmethod
-    def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(samples=ThresholdSamples, sample2job=ThresholdJobData)
 
 
 @pytest.mark.unit

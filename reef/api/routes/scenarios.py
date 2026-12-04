@@ -5,8 +5,8 @@ import asyncio
 from aiohttp import web
 
 from reef.api.inference.service import TrafficWeights
+from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
-from reef.api.routes.payload import read_object
 from reef.api.wire import contract_with_older_keys
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports

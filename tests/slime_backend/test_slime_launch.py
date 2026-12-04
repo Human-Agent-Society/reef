@@ -2,45 +2,16 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 from tests.support.runtime_stubs import StubTrainingComponent
+from tests.support.slime_launch import MODEL, SAO, SAO_OBJECTIVES, deployment_config, settings_of
 
-from recipes.sao.recipe import SAORecipe
 from reef.api.assembly.serving import serving_runtime_config
 from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat
-from reef.deploy.orchestrator import resolve_deployment_config
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend.launch import SlimeDeployment, component_factory, slime_arguments
-
-SAO = {"trajectory": {"objective": "sao"}}
-#: The objectives that the SAO recipe provides, by backend.
-SAO_OBJECTIVES = SAORecipe.objectives
-
-MODEL = "/models/demo"
-
-
-def deployment_config(tmp_path: Path, *, inference: dict | None = None, training: dict | None = None) -> dict:
-    """The resolved configuration of a Slime deployment of SAO."""
-    raw = {
-        "recipe": {"implementation": "recipes.sao.recipe:SAORecipe"},
-        "inference": {"model-path": MODEL, "num-gpus": 2, **(inference or {})},
-        "training": {
-            "backend": "slime",
-            "ray-address": "ray://head:10001",
-            "options": {"global-batch-size": 4, "lr": 1e-6},
-            **(training or {}),
-        },
-    }
-    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
-    return config
-
-
-def settings_of(config: dict) -> dict:
-    return service_config_from_mapping(config).__dict__
 
 
 def test_native_training_options_become_slime_flags_unread():

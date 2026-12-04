@@ -13,6 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from tests.support.harness_stages import harness_stages
 from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import task_for
 
@@ -23,8 +24,6 @@ from reef.core.job_data import TaskSample
 from reef.core.reports import ReportValidationError
 from reef.core.tasks import write_harbor_task
 from reef.core.trajectory.atif import recorded_payload, recorded_payloads, source_record_id
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
 from reef.samples.traces import InferenceSamples, TraceSamples
 from reef.storage.data.store import NewItem
@@ -52,46 +51,6 @@ def _report(agent_record_id: str, score: object, references: list[str], feedback
         request_type=RequestType.REPORT,
         payload=payload,
         agent_record_id=agent_record_id,
-    )
-
-
-#: The ``pipeline`` section that evolves on recorded inference traffic alone, without reports.
-INFERENCE_STAGES = {
-    "record2sample": {"module": "reef.samples.traces:InferenceSamples"},
-}
-
-
-def harness_stages(
-    *, inference: bool = False, buffer_size: int | None = None, job_samples: int | None = None
-) -> PipelineSettings:
-    """The harness evolution stages as a deployment's ``pipeline`` section configures them."""
-    section: dict = dict(INFERENCE_STAGES) if inference else {}
-    sizes = {"buffer_size": buffer_size, "job_samples": job_samples}
-    stage_config = {key: value for key, value in sizes.items() if value is not None}
-    if stage_config:
-        section["sample2job"] = {"config": stage_config}
-    return PipelineSettings.from_setting(section, spec=HarnessEvolutionRecipe.pipeline_spec(), environ={})
-
-
-def reports_pipeline(
-    context: PipelineContext, buffer_size: int | None = None, job_samples: int | None = None
-) -> TrainingPipeline:
-    """Harness traces from reported scores: the default stages, built directly."""
-    return TrainingPipeline(
-        context,
-        samples=TraceSamples(context),
-        sample2job=TraceJobData(context, buffer_size, job_samples),
-    )
-
-
-def records_pipeline(
-    context: PipelineContext, buffer_size: int | None = None, job_samples: int | None = None
-) -> TrainingPipeline:
-    """Harness traces from recorded inference traffic, unscored: the inference stages, built directly."""
-    return TrainingPipeline(
-        context,
-        samples=InferenceSamples(),
-        sample2job=TraceJobData(context, buffer_size, job_samples),
     )
 
 

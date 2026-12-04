@@ -10,10 +10,13 @@ The GPU stack is reached by full path so importing ``reef.train`` itself stays l
 Each training component owns, in its own package, its job parameters, its
 algorithm base class and built-in algorithms, and how the component cuts the
 data into optimizer steps (``schedule``). The Slime and Tinker packages share
-only ``reef.train.objectives``: the base class ``WeightAlgorithm``, what its
-``prepare_job`` returns (``TrainingSignal``), the form of a recipe's
+two modules. ``reef.train.objectives`` holds the base class ``WeightAlgorithm``,
+what its ``prepare_job`` returns (``TrainingSignal``), the form of a recipe's
 declaration (``RecipeObjectives``) and the resolution of a job's algorithm by
-name (``resolve_algorithm``).
+name (``resolve_algorithm``). ``reef.train.step_scheduling`` holds a job's
+``StepScheduling`` and the parts of a schedule that do not depend on the
+backend: the rollouts of the data, their packing by tokens, and the shuffle
+seed.
 A harness step runs the recipe's candidate evaluation (``reef.evaluation``)
 inside its job, between prepare and settle.
 
