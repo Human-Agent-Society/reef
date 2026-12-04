@@ -162,7 +162,7 @@ def native_args(**overrides: Any) -> Namespace:
 def test_native_job_options_reject_a_critic(estimator, use_critic) -> None:
     args = native_args(advantage_estimator=estimator, use_critic=use_critic)
     with pytest.raises(RuntimeError, match=r"cannot train a critic.*--advantage-estimator grpo"):
-        SlimeNativeAlgorithm().validate_backend_args(args, recipe="dataset")
+        SlimeNativeAlgorithm().validate_backend_args(args)
 
 
 @pytest.mark.unit
