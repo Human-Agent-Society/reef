@@ -36,6 +36,7 @@ from reef.control.operations.artifact_evaluations import (
     ArtifactEvaluations,
     NewArtifact,
     NewArtifacts,
+    RetrySelectionConflictError,
 )
 from reef.control.operations.data import DataAccess
 from reef.control.operations.evaluation_results import (
@@ -88,7 +89,7 @@ from reef.storage.coordination.work_queue import NewWork, WorkItem
 from reef.storage.data.store import NewItem
 from reef.storage.data.tasks import files_digest
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.evaluations import EvaluationStore, StoredEvaluation
+from reef.storage.scenario.evaluations import EvaluationStateConflictError, EvaluationStore, StoredEvaluation
 from reef.storage.scenario.observer import ObservedScenarioStorage
 from reef.storage.scenario.record_items import evaluation_call_item
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
@@ -1857,6 +1858,51 @@ def test_retry_expected_attempts_keeps_peers_and_does_not_repeat_later_failures(
             with pytest.raises(ValueError):
                 evaluations.retry("s", evaluation_id, expected_attempts={"other-evaluation:0:0": 1})
             assert queue.items(EVALUATIONS_QUEUE, scenario="s") == before
+
+    asyncio.run(run())
+
+
+def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
+    evaluations = ArtifactEvaluations(dispatcher)
+    queue = dispatcher.queue
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            accepted = evaluations.start(
+                "s", {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
+            )
+            evaluation_id = accepted.evaluation_id
+            first = queue.take(EVALUATIONS_QUEUE, "first", [EVALUATION_ROLLOUT_KIND])
+            queue.fail(EVALUATIONS_QUEUE, first.id, "first", "provider unavailable", retryable=False)
+            expected = {first.id: first.attempt_count}
+            evaluations.results.settle("s", evaluation_id)
+            peer = queue.take(EVALUATIONS_QUEUE, "peer", [EVALUATION_ROLLOUT_KIND])
+            evaluations.results.settle("s", evaluation_id)
+            queue.delete_final(finished_before=time.time() + 1)
+            before = evaluations.get("s", evaluation_id)
+            assert before.state == "running"
+            with pytest.raises(RetrySelectionConflictError):
+                evaluations.retry("s", evaluation_id, {"max_concurrent_rollouts": 2}, expected_attempts=expected)
+            # Bad selections stay plain value errors: an ID out of the evaluation's range, a count above the stored
+            # count, and a count of 0 for a rollout that the queue does not hold.
+            for selection in (
+                {rollout_item_id(evaluation_id, 0, 1): 1},
+                {peer.id: peer.attempt_count + 1},
+                {first.id: 0},
+            ):
+                with pytest.raises(ValueError) as refusal:
+                    evaluations.retry("s", evaluation_id, expected_attempts=selection)
+                assert not isinstance(refusal.value, EvaluationStateConflictError)
+            assert evaluations.get("s", evaluation_id) == before
+            assert queue.read(EVALUATIONS_QUEUE, first.id) is None
+            assert queue.read(EVALUATIONS_QUEUE, peer.id) == peer
+            # A scored attempt is not a failed one.
+            queue.finish(EVALUATIONS_QUEUE, peer.id, "peer", {"score": 1.0})
+            with pytest.raises(ValueError) as refusal:
+                evaluations.retry("s", evaluation_id, expected_attempts={peer.id: peer.attempt_count})
+            assert not isinstance(refusal.value, EvaluationStateConflictError)
 
     asyncio.run(run())
 

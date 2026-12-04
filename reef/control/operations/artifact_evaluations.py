@@ -282,6 +282,22 @@ def evaluation_summary(view: Mapping[str, object]) -> dict[str, object]:
     }
 
 
+class RetrySelectionConflictError(EvaluationStateConflictError, ValueError):
+    """A retry selection that the queue no longer matches.
+
+    Values: an error belongs to the type if and only if ``ArtifactEvaluations.retry`` raised it for an
+    ``expected_attempts`` mapping in which each ID is a rollout ID of the evaluation (``rollout_item_id`` with a
+    task index and a repeat in the evaluation's range), that passes the other input checks of ``retry``, and in which
+    at least one ID with a count of 1 or more names a rollout that the queue no longer holds. Retention deleted that
+    rollout after the caller read it. The error adds no field to its base classes.
+    Purpose: ``retry`` raises it before any change, so the evaluation and its queue items stay as they were. A caller
+    reads it as a conflict with the current state: it reads the rollouts again and makes a new selection. It is also
+    a ``ValueError``, so that a caller that catches the errors of a bad selection still catches it. A selected count
+    below the stored count, or equal to the count of an unended attempt, is a replay, not a conflict: ``retry``
+    accepts it and leaves that rollout unchanged.
+    """
+
+
 class ArtifactEvaluations:
     """Accepts, queues and reads the artifact evaluations of a service's scenarios.
 
@@ -465,7 +481,11 @@ class ArtifactEvaluations:
         ``expected_attempts`` optionally maps rollout IDs to their attempt counts when the caller selected them.
         Only those failed attempts run again. Replays leave queued, running, waiting, and later attempts unchanged.
         Each ID must belong to this evaluation. Each count must be a non-negative int and cannot exceed its stored count.
-        The mapping must not be empty. These checks precede every change.
+        The mapping must not be empty. These checks precede every change. ``ValueError`` for an ID that is not a
+        rollout of this evaluation, a count above the stored count, a count of 0 for a rollout that the queue does not
+        hold, or an ended attempt that did not fail.
+        ``RetrySelectionConflictError`` when the queue no longer holds a selected rollout with a count of 1 or more:
+        retention deleted it after the caller read it.
 
         ``EvaluationStateConflictError`` for an unbounded retry with no failed rollout. ``run_again`` gives the rest.
         """
@@ -605,13 +625,32 @@ class ArtifactEvaluations:
                 if expected_attempts is not None:
                     by_id = {item.id: item for item in items}
                     failed_ids = {item.id for item in again}
+                    rollout_ids = {
+                        rollout_item_id(evaluation_id, *divmod(position, per_task)) for position in range(total)
+                    }
+                    # A selected rollout that the queue no longer holds is checked after these input errors.
                     if any(
-                        key not in by_id
-                        or by_id[key].attempt_count < count
-                        or (by_id[key].attempt_count == count and rollout_ended(by_id[key]) and key not in failed_ids)
+                        key not in rollout_ids
+                        or (key not in by_id and count == 0)
+                        or (
+                            key in by_id
+                            and (
+                                by_id[key].attempt_count < count
+                                or (
+                                    by_id[key].attempt_count == count
+                                    and rollout_ended(by_id[key])
+                                    and key not in failed_ids
+                                )
+                            )
+                        )
                         for key, count in expected_attempts.items()
                     ):
                         raise ValueError("the expected attempts must belong to failed rollouts of this evaluation")
+                    deleted = sorted(key for key, count in expected_attempts.items() if key not in by_id and count > 0)
+                    if deleted:
+                        raise RetrySelectionConflictError(
+                            f"evaluation {evaluation_id!r}: Reef no longer keeps the selected rollouts {deleted}"
+                        )
                     again = [item for item in again if expected_attempts.get(item.id) == item.attempt_count]
                     if not again:
                         self.results.settle_changed(scenario, evaluation_id)
