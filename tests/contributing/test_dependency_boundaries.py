@@ -553,6 +553,7 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
         "execution/sandbox": (
             "reef.core",
             "reef.execution.lifecycle",
+            "reef.execution.owner_guard",
             "reef.execution.processes",
             "reef.execution.sandbox",
         ),

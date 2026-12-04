@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import ClassVar, Self
 
 from reef.core.errors import InternalError, ReefError
+from reef.execution import owner_guard
 from reef.execution.processes import (
     CURRENT_PROCESS_SCOPE,
     ProcessRequest,
@@ -231,7 +232,7 @@ def run_process(
         if shutil.which(executable, path=env.get("PATH", "")) is None:
             raise ProgramLaunchError(f"harness binary {command[0]!r} not found or not executable")
         read_fd, write_fd = os.pipe()
-        command = [sys.executable, str(Path(__file__).with_name("lease.py")), str(read_fd), *command]
+        command = [sys.executable, str(owner_guard.SCRIPT), str(read_fd), "--", *command]
     owner = PROCESS_OWNER.get() if new_session else None
     scope = owner.scope if owner is not None else ProcessScope()
     job_scope = CURRENT_PROCESS_SCOPE.get()

@@ -25,6 +25,7 @@ from pathlib import Path
 import yaml
 
 from reef.core.errors import InternalError
+from reef.execution import owner_guard
 from reef.routing.managed.registry import DeploymentOwnership, RoutingOwnershipError
 from reef.storage.durable_files import fsync_dir
 
@@ -241,7 +242,7 @@ class GuardedCommand:
     number. Both are checked before any pipe or process exists. If the guard cannot be spawned, both ends
     of the owner pipe are closed before the error propagates. ``output`` is None, or an open file descriptor
     that receives the CLI's stdout and stderr instead of pipes; the caller keeps and closes it.
-    State: ``process`` is the guard (``command_runner.py``), leader of a new process group that also holds
+    State: ``process`` is the guard (``reef.execution.owner_guard``), leader of a new process group that also holds
     the CLI and its descendants. ``owner_descriptor`` is the write end of the guard's owner pipe while this
     object holds it, and None once released. ``release_owner`` closes it at most once, from any thread, and
     makes the guard stop the group; ``close`` also waits for the guard and kills the group if the guard does
@@ -286,9 +287,14 @@ class GuardedCommand:
             self.process = subprocess.Popen(
                 [
                     sys.executable,
-                    str(Path(__file__).with_name("command_runner.py")),
+                    str(owner_guard.SCRIPT),
                     str(read_descriptor),
+                    "--timeout-seconds",
                     str(timeout_seconds),
+                    "--grace-seconds",
+                    "2",
+                    "--stop-on-signal",
+                    "--",
                     *command,
                 ],
                 stdin=subprocess.DEVNULL,
