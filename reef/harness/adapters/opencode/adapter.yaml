@@ -125,6 +125,9 @@ run:
   layer:
     env:
       OPENCODE_CONFIG: "{root}/opencode/opencode.json"
+      # Before a session loads Reef's plugin, opencode installs @opencode-ai/plugin into the person's config
+      # directory with npm, and npm's audit of that install can take a minute.
+      npm_config_audit: "false"
     register:
       - ["plugin", "-g", "{root}/plugin"]
 # The config files the agent reads, with the defaults Reef merges first and the checks the merged
