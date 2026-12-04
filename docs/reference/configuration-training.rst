@@ -13,7 +13,7 @@ Malformed options fail startup. Worker-specific errors fail the first job.
 - ``hf-checkpoint`` must match ``inference.model-path``. Explicit architecture flags override the model's Hugging Face config.
 - ``actor-num-nodes`` and ``actor-num-gpus-per-node`` allocate training GPUs. ``num-gpus-per-node`` gives each node's physical GPU count.
 - ``rollout-num-gpus``, ``colocate``, ``sglang-*`` and ``router-*`` configure Slime's rollout engines. Configure serving engines under ``inference.options``.
-- With ``colocate``, ``offload``, ``offload-train`` or ``advantage-estimator: ppo``, the workers keep no CPU copy of their buffers while they sleep, so Reef refuses expandable segments (``expandable_segments:True`` in ``PYTORCH_CUDA_ALLOC_CONF`` or ``PYTORCH_ALLOC_CONF``, or ``SLIME_ENABLE_EXPANDABLE_SEGMENTS=1``): their optimizer step can then write zeros into the weights. A critic enabled with ``use-critic`` is not refused.
+- With ``colocate``, ``offload``, ``offload-train`` or ``advantage-estimator: ppo``, the workers keep no CPU copy of their buffers while they sleep, so Reef refuses expandable segments (``expandable_segments:True`` in ``PYTORCH_CUDA_ALLOC_CONF`` or ``PYTORCH_ALLOC_CONF``, or ``SLIME_ENABLE_EXPANDABLE_SEGMENTS=1``): their optimizer step can then write zeros into the weights. The allocator check permits ``use-critic`` alone. Native task and dataset jobs also check the critic options below.
 - For multi-node training, use a checkpoint directory readable by the training host. See `checkpoint cadence <../user-guide/operate.rst#set-the-checkpoint-cadence>`__.
 
 For sample jobs, Slime checks every unstarted optimizer step against the workers' data-parallel and virtual pipeline layout before training.
@@ -59,6 +59,7 @@ Use these training and recipe options:
 
 - Set ``rollout-num-gpus`` for separate GPUs or ``colocate`` to share training GPUs. LoRA actors cannot use rollout engines.
 - Use the built-in algorithm ``slime_dataset`` for the deployment's jobs. It accepts task and dataset jobs.
+  Both require an estimator without a critic, such as ``grpo``. They refuse ``advantage-estimator: ppo`` and ``use-critic``.
 - Each job runs ``ceil(tasks / rollout-batch-size)`` rollout iterations. The last batch repeats tasks to fill it. ``save_interval`` counts iterations.
 - Engines accept system, user and assistant text only. Slime supplies temperature, top-p, top-k, stop conditions and the trial seed.
   Trial settings override matching agent options. The smallest agent, trial or job response-token limit applies.
