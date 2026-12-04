@@ -9,14 +9,14 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 
+from reef.config.loading import load_config
+from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError
-from reef.deploy.config_utils import load_config
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
-from reef.routing.containers import ContainerCommandError, DockerComposeRuntime
-from reef.routing.deployment_controller import RoutingDeploymentController
-from reef.routing.registry import DeploymentRegistry, RoutingOwnershipError
-from reef.routing.renderer import render_external
+from reef.routing.managed.containers import ContainerCommandError, DockerComposeRuntime
+from reef.routing.managed.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.registry import DeploymentRegistry, RoutingOwnershipError
+from reef.routing.managed.renderer import render_external
 
 
 def main(argv: Sequence[str] | None = None) -> None:

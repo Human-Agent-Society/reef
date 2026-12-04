@@ -38,9 +38,10 @@ from reef.control.operations.data_service import DataImport
 from reef.core.job_data import JobData
 from reef.core.tasks import write_harbor_task
 from reef.storage.coordination.work_queue import NewWork
-from reef.storage.data.queue import DATA_IMPORT_KIND, DATA_QUEUE
+from reef.storage.data.queue import DATA_IMPORT_KIND, DATA_QUEUE, ItemCount
 from reef.train.component import TrainingJob
-from reef.train.job_queue import JOB_CANCELLED_ERROR, JOBS_QUEUE, job_kind, job_payload
+from reef.train.service.messages import JobPayload
+from reef.train.service.worker import JOB_CANCELLED_ERROR, JOBS_QUEUE, job_kind
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 DATA = "/reef/namespaces/acme/data"
@@ -51,7 +52,7 @@ def queued_job(job_id: str, scenario: str) -> NewWork:
     job = TrainingJob(
         job_id, "tinker", "tinker:base", job_data_ref(JobData(f"{scenario}:data:1")), {"lr": 1e-5}, scenario=scenario
     )
-    return NewWork(JOBS_QUEUE, job_id, scenario, job_kind("tinker"), job_payload(job), serial_key=scenario)
+    return NewWork(JOBS_QUEUE, job_id, scenario, job_kind("tinker"), JobPayload.of(job).to_json(), serial_key=scenario)
 
 
 def served(dispatcher: Dispatcher, check) -> None:
@@ -132,6 +133,9 @@ def test_an_import_from_a_uri_stores_tasks_and_trajectories_and_an_export_writes
         assert dispatcher.queue.read(DATA_QUEUE, missing_id).attempt_count == 1
         refused = await client.post(f"{DATA}/imports", headers=AUTH, json={"uri": "x", "metadata": {"kind": "task"}})
         assert refused.status == 400
+        # An export's scenario is a string or null: another value is refused before the export is queued.
+        refused = await client.post(f"{DATA}/exports", headers=AUTH, json={"uri": exported.as_uri(), "scenario": 5})
+        assert refused.status == 400 and "scenario is a string or null" in await refused.text()
 
     served(dispatcher, check)
 
@@ -209,7 +213,7 @@ def test_a_retried_trajectory_import_stores_and_reports_nothing_twice(
         dispatcher.queue.append(NewWork(DATA_QUEUE, "import-1", "acme", DATA_IMPORT_KIND, payload))
         for worker_id in ("w1", "w2"):
             item = dispatcher.queue.take(DATA_QUEUE, worker_id, [DATA_IMPORT_KIND])
-            assert item is not None and job.run(item) == {"items": 5}
+            assert item is not None and job.run(item) == ItemCount(5)
             dispatcher.queue.give_back(DATA_QUEUE, item.id, worker_id)
         progress = dispatcher.queue.read(DATA_QUEUE, "import-1").progress
         assert [entry["items"] for entry in progress] == [2, 4, 5]

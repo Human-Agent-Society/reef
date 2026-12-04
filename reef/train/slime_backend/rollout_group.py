@@ -1,7 +1,7 @@
 """Slime's own rollout group: the SGLang engines of Slime's serving session, for the component's rollout jobs.
 
 The engines belong to the training component, not to Reef's serving: they answer only the rollouts of a dataset job
-or a task job (``reef.train.slime_backend.harbor_rollouts``), at the weights that the job trains. Slime starts, syncs
+or a task job (``reef.train.slime_backend.rollouts``), at the weights that the job trains. Slime starts, syncs
 and offloads them as in its own training loop. With ``--colocate`` they share the training GPUs, and Slime moves
 the GPU memory between the engines and the training workers; otherwise they run on GPUs of their own.
 

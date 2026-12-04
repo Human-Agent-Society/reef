@@ -14,7 +14,7 @@ from reef.api.request_handling import RequestHandling
 from reef.api.routes.data import download_seconds
 from reef.control.operations.scenario_files import artifact_file, artifact_files
 from reef.core.errors import ScenarioNotFoundError
-from reef.train.job_queue import scenario_jobs
+from reef.train.service.worker import scenario_jobs
 
 
 def register_scenario_file_routes(app: web.Application, *, request_handling: RequestHandling) -> None:

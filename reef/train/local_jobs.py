@@ -11,15 +11,19 @@ job that has not ended. A subclass trains one job in :meth:`run`.
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
 import threading
+import uuid
 from abc import abstractmethod
 from collections import deque
 from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from reef.storage.data.job_data import JobDataRef, LocalJobData
-from reef.storage.durable_files import read_json, write_json
+from reef.storage.durable_files import fsync_dir, read_json, write_json
 from reef.train.component import JobStatus, SavedCheckpoint, TrainingComponent, TrainingJob
 
 logger = logging.getLogger(__name__)
@@ -30,6 +34,18 @@ JOB_FILE = "job.json"
 RESULT_FILE = "result.json"
 #: The checkpoints a job saved so far, in step order.
 CHECKPOINTS_FILE = "checkpoints.json"
+
+
+def saved_checkpoints(directory: Path) -> tuple[SavedCheckpoint, ...]:
+    """The checkpoints that the job in ``directory`` saved so far (``LocalJobComponent.save_checkpoint``); none for
+    a directory that does not exist yet."""
+    value = read_json(directory / CHECKPOINTS_FILE)
+    if value is None:
+        return ()
+    return tuple(
+        SavedCheckpoint(entry["step"], entry["path"], entry["artifact_path"], entry["metrics"])
+        for entry in value["checkpoints"]
+    )
 
 
 def submitted_job(job_id: str, backend: str, submitted: Mapping[str, Any]) -> TrainingJob:
@@ -58,10 +74,11 @@ class LocalJobComponent(TrainingComponent):
     ``path`` and the local ``task_paths`` of its tasks), ``checkpoints.json`` (the checkpoints
     saved so far, each ``{"step", "path", "artifact_path", "metrics"}``) and,
     once the job ended, ``result.json`` (``{"state", "metrics", "error"?}``).
+    ``jobs_root/.run-scope`` holds the ``run_scope`` of the directory, a UUID that the first reader writes.
     A job's metrics and its checkpoints' metrics must encode as JSON. The job
     thread writes a job's last checkpoint before its result, so a job with a
     result has its complete checkpoint list. The process that runs the jobs
-    calls :meth:`start_jobs` (``reef.train.job_queue.TrainingJobWorker.start``);
+    calls :meth:`start_jobs` (``reef.train.service.worker.TrainingJobWorker.start``);
     until then no job runs.
     """
 
@@ -74,6 +91,24 @@ class LocalJobComponent(TrainingComponent):
         self.job_thread: threading.Thread | None = None
         #: The threads of the jobs that a component with ``concurrent_jobs`` runs beside its job thread.
         self.concurrent_threads: list[threading.Thread] = []
+
+    @property
+    def run_scope(self) -> str:
+        """The UUID of the directory that holds this component's job and cancellation files.
+
+        Workers that mount the same jobs directory read the same value, including across hosts and restarts.
+        The first hard link publishes a complete value even when two processes open the directory together.
+        """
+        marker = self.jobs_root / ".run-scope"
+        if not marker.exists():
+            with tempfile.NamedTemporaryFile(dir=self.jobs_root, mode="w", encoding="ascii") as candidate:
+                candidate.write(uuid.uuid4().hex)
+                candidate.flush()
+                os.fsync(candidate.fileno())
+                with suppress(FileExistsError):
+                    os.link(candidate.name, marker)
+                fsync_dir(self.jobs_root)
+        return uuid.UUID(marker.read_text(encoding="ascii")).hex
 
     def start_jobs(self) -> None:
         """Run the jobs that have not ended, in submission order: those a previous process left and those submitted.
@@ -121,13 +156,7 @@ class LocalJobComponent(TrainingComponent):
 
     def saved(self, directory: Path) -> tuple[SavedCheckpoint, ...]:
         """The checkpoints the job in ``directory`` saved so far."""
-        value = read_json(directory / CHECKPOINTS_FILE)
-        if value is None:
-            return ()
-        return tuple(
-            SavedCheckpoint(entry["step"], entry["path"], entry["artifact_path"], entry["metrics"])
-            for entry in value["checkpoints"]
-        )
+        return saved_checkpoints(directory)
 
     def save_checkpoint(self, directory: Path, checkpoint: SavedCheckpoint) -> None:
         """Record a complete checkpoint: once this returns, ``status`` reports it.

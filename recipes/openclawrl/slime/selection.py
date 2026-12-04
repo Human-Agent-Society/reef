@@ -1,4 +1,4 @@
-"""Select the teacher top-K tensors that OpenClaw-RL's loss consumes.
+"""GPU workers: select the teacher top-K tensors that OpenClaw-RL's loss consumes.
 
 The overlap, argmax, and gather operations follow upstream
 hint_opd_select_loss.py. Candidate selection does not compute loss or assemble metrics.

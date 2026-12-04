@@ -32,6 +32,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from reef.core.messages import EmptyMessage
 from reef.storage.coordination.work_queue import WorkItem, WorkQueue
 from reef.storage.data.item_kinds import check_artifact_content
 from reef.storage.data.queue import ARTIFACT_COPY_KIND, DATA_QUEUE
@@ -73,7 +74,9 @@ def artifact_copy_key(scenario: str) -> str:
 
 def request_artifact_copy(queue: WorkQueue, scenario: str) -> WorkItem:
     """Ask the data service to copy the artifacts of ``scenario``; return the item that will copy them."""
-    return queue.request(DATA_QUEUE, scenario, ARTIFACT_COPY_KIND, artifact_copy_key(scenario), {})
+    return queue.request(
+        DATA_QUEUE, scenario, ARTIFACT_COPY_KIND, artifact_copy_key(scenario), EmptyMessage().to_json()
+    )
 
 
 __all__ = [

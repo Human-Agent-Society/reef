@@ -5,9 +5,9 @@ A thinking chat template has the model write its reasoning between ``<think>`` a
 A template that ends the generation prompt with ``<think>`` leaves only the closing tag to the sample
 (``is_reasoning_pre_opened``). ``split_reasoning`` splits a whole reply, and ``ReasoningStreamSplitter`` splits a
 reply while it streams, so that an OpenAI chat answer carries the reasoning in ``reasoning_content`` and not in
-``content``. The token-native chat handlers (``reef.inference.chat``) and Tinker's chat (``reef.tinker.sampling``)
-both split with this module. It is in ``reef.core`` because ``reef.tinker`` serves training too, and training never
-imports ``reef.inference``.
+``content``. The token-native chat handlers (``reef.inference.chat``) and Tinker's chat
+(``reef.integration.tinker.sampling``) both split with this module. It is in ``reef.core`` because
+``reef.integration.tinker`` serves training too, and training never imports ``reef.inference``.
 """
 
 from __future__ import annotations

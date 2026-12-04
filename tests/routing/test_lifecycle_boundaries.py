@@ -18,13 +18,13 @@ from tests.routing.routing_fakes import ControllerCase, FakeControl, FakeRuntime
 
 from reef.api.app import create_app
 from reef.api.lifecycle import REQUEST_ACCEPTANCE
-from reef.api.settings import ServiceSettings
+from reef.config.settings import ServiceSettings
 from reef.deploy import orchestrator
-from reef.routing.containers import ContainerEvent
-from reef.routing.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
-from reef.routing.reef_lifecycle_client import LifecycleStatus, RoutingControlError
-from reef.routing.registry import DeploymentOwnership
-from reef.routing.settings import RoutingDeploymentSettings
+from reef.routing.managed.containers import ContainerEvent
+from reef.routing.managed.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
+from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingControlError
+from reef.routing.managed.registry import DeploymentOwnership
+from reef.routing.managed.settings import RoutingDeploymentSettings
 
 pytestmark = pytest.mark.unit
 
@@ -159,7 +159,7 @@ def test_startup_stop_joins_slow_create_before_cleanup_and_second_signal_is_forc
             released.set()
 
     class RoutingOnlyStack(orchestrator._Stack):
-        """The real stack with its routing controller but no native services."""
+        """The real stack with its routing controller but no processes."""
 
         def __init__(
             self,
