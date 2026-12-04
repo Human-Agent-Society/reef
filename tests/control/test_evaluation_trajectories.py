@@ -97,32 +97,6 @@ def test_the_calls_of_each_attempt_stitch_into_one_trajectory_and_the_scored_att
     ]
 
 
-class Messages(list):
-    """A request's message list that a weak reference can follow."""
-
-
-class CountedCalls(Sequence[EvaluationCall]):
-    """Calls whose bodies are made each time they are asked for, as ``StoredCalls`` reads them, with the most
-    request message lists that were alive at once: what a reader of a rollout keeps of its calls."""
-
-    def __init__(self, calls: list[EvaluationCall]) -> None:
-        self.calls, self.live, self.most = calls, 0, 0
-
-    def __len__(self) -> int:
-        return len(self.calls)
-
-    def __getitem__(self, index):
-        call = self.calls[index]
-        messages = Messages(call.request["messages"])
-        self.live += 1
-        self.most = max(self.most, self.live)
-        weakref.finalize(messages, self.release)
-        return replace(call, request={**call.request, "messages": messages})
-
-    def release(self) -> None:
-        self.live -= 1
-
-
 @pytest.mark.unit
 @pytest.mark.parametrize(("score", "reward", "scored"), [("failed", None, False), (0.0, 0.0, True)])
 def test_only_a_rollout_with_a_number_score_has_scored_trajectories(
@@ -152,6 +126,32 @@ def test_only_a_rollout_with_a_number_score_has_scored_trajectories(
         (trajectory["extra"]["reef"]["reward"], trajectory["extra"]["reef"]["evaluation"]["scored"])
         for trajectory in trajectories
     ] == [(reward, scored), (reward, scored)]
+
+
+class Messages(list):
+    """A request's message list that a weak reference can follow."""
+
+
+class CountedCalls(Sequence[EvaluationCall]):
+    """Calls whose bodies are made each time they are asked for, as ``StoredCalls`` reads them, with the most
+    request message lists that were alive at once: what a reader of a rollout keeps of its calls."""
+
+    def __init__(self, calls: list[EvaluationCall]) -> None:
+        self.calls, self.live, self.most = calls, 0, 0
+
+    def __len__(self) -> int:
+        return len(self.calls)
+
+    def __getitem__(self, index):
+        call = self.calls[index]
+        messages = Messages(call.request["messages"])
+        self.live += 1
+        self.most = max(self.most, self.live)
+        weakref.finalize(messages, self.release)
+        return replace(call, request={**call.request, "messages": messages})
+
+    def release(self) -> None:
+        self.live -= 1
 
 
 @pytest.mark.unit
