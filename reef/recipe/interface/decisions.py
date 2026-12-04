@@ -50,22 +50,73 @@ class RecipeDecision(ABC):
 
 
 @dataclass(frozen=True)
-class MakeSamples(RecipeDecision):
-    """The records ``record_ids`` become the samples ``samples``, which train together; the records are consumed.
+class SampleSet:
+    """The samples of one record set: a group of records whose samples a recipe makes together.
 
-    Values: ``record_ids`` is a non-empty tuple of distinct record IDs. ``samples`` is a tuple of ``Sample``, empty
-    when the records make no sample. Control stores the samples and marks the records consumed.
+    Values: ``set_id`` is the set's non-empty ID, the ID of one of its records. ``samples`` is a tuple of
+    ``Sample``. Control names sample ``i`` of the set ``<set_id>:<i>``, prefixed with the trainer's component when
+    the scenario has several. Purpose: a ``MakeSamples`` decision holds one or more.
+    """
+
+    set_id: str
+    samples: tuple[Sample, ...]
+
+    def __post_init__(self) -> None:
+        check_name(self.set_id, "set_id")
+
+    def to_json(self) -> dict[str, Any]:
+        """This set as a JSON object, which ``from_json`` reads back."""
+        return {"set_id": self.set_id, "samples": [sample_to_dict(sample) for sample in self.samples]}
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> SampleSet:
+        """The set that ``to_json`` wrote. ``KeyError``, ``TypeError`` or ``ValueError`` for a malformed value."""
+        return cls(value["set_id"], tuple(sample_from_dict(sample) for sample in value["samples"]))
+
+
+@dataclass(frozen=True)
+class MakeSamples(RecipeDecision):
+    """The records ``record_ids`` become the samples of ``sets``, which train together; the records are consumed.
+
+    Values: ``record_ids`` is a non-empty tuple of distinct record IDs. ``sets`` is a non-empty tuple of
+    ``SampleSet`` with distinct IDs. When the sets hold more than one sample, the samples form one group, named
+    after the first set. ``stale`` is true when the recipe finds the samples stale against the served artifacts;
+    control stores them with the stale mark. Control stores the samples and marks the records consumed.
     """
 
     kind: ClassVar[str] = "make_samples"
     record_ids: tuple[str, ...]
-    samples: tuple[Sample, ...]
+    sets: tuple[SampleSet, ...]
+    stale: bool = False
 
     def __post_init__(self) -> None:
         check_ids(self.record_ids, "record_ids")
+        check_ids(tuple(sample_set.set_id for sample_set in self.sets), "the IDs of sets")
 
     def fields_json(self) -> dict[str, Any]:
-        return {"record_ids": list(self.record_ids), "samples": [sample_to_dict(sample) for sample in self.samples]}
+        return {
+            "record_ids": list(self.record_ids),
+            "sets": [sample_set.to_json() for sample_set in self.sets],
+            "stale": self.stale,
+        }
+
+
+@dataclass(frozen=True)
+class MakeNamedSample(RecipeDecision):
+    """The recipe made the sample ``sample`` from no record set, such as a generated task, under the non-empty
+    ``name``; it trains by itself. Control names it ``name``, prefixed as ``SampleSet`` samples are. ``stale`` is as
+    in ``MakeSamples``."""
+
+    kind: ClassVar[str] = "make_named_sample"
+    name: str
+    sample: Sample
+    stale: bool = False
+
+    def __post_init__(self) -> None:
+        check_name(self.name, "name")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"name": self.name, "sample": sample_to_dict(self.sample), "stale": self.stale}
 
 
 @dataclass(frozen=True)
@@ -228,7 +279,11 @@ def decision_from_json(value: Mapping[str, Any]) -> RecipeDecision:
     """
     kind = value["kind"]
     if kind == MakeSamples.kind:
-        return MakeSamples(tuple(value["record_ids"]), tuple(sample_from_dict(sample) for sample in value["samples"]))
+        return MakeSamples(
+            tuple(value["record_ids"]), tuple(SampleSet.from_json(entry) for entry in value["sets"]), value["stale"]
+        )
+    if kind == MakeNamedSample.kind:
+        return MakeNamedSample(value["name"], sample_from_dict(value["sample"]), value["stale"])
     if kind == SkipRecords.kind:
         return SkipRecords(tuple(value["record_ids"]), value["reason"])
     if kind == MarkStale.kind:

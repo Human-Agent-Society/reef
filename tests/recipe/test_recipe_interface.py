@@ -24,11 +24,13 @@ from reef.recipe.interface import (
     JobPlanEntry,
     KeepInactive,
     LogMetrics,
+    MakeNamedSample,
     MakeSamples,
     MarkStale,
     PutState,
     RecordArrived,
     SamplePatch,
+    SampleSet,
     ServedChanged,
     SkipRecords,
     StartJob,
@@ -76,8 +78,9 @@ EVENTS = [
     CallFinished("call-9", error="the model refused the request"),
 ]
 DECISIONS = [
-    MakeSamples(("call-1", "report-1"), (recorded_trajectory("call-1", {}, 1.0),)),
-    MakeSamples(("report-2",), ()),
+    MakeSamples(("call-1", "report-1"), (SampleSet("report-1", (recorded_trajectory("call-1", {}, 1.0),)),)),
+    MakeSamples(("report-2",), (SampleSet("report-2", ()),), stale=True),
+    MakeNamedSample("task-7", recorded_trajectory("call-1", {}, 0.0)),
     SkipRecords(("report-3",), "no score"),
     MarkStale(("sample-1",)),
     StartJob(PLAN, {"objective": "sft"}, request_id="request-1"),
@@ -126,8 +129,9 @@ def test_a_job_plan_names_each_sample_once_and_its_teachers_among_them():
 @pytest.mark.parametrize(
     ("build", "message"),
     [
-        (lambda: MakeSamples((), ()), "record_ids is a non-empty tuple"),
-        (lambda: MakeSamples(("a", "a"), ()), "distinct"),
+        (lambda: MakeSamples((), (SampleSet("a", ()),)), "record_ids is a non-empty tuple"),
+        (lambda: MakeSamples(("a", "a"), (SampleSet("a", ()),)), "distinct"),
+        (lambda: MakeSamples(("a",), ()), "the IDs of sets is a non-empty tuple"),
         (lambda: SkipRecords(("a",), ""), "reason is a non-empty string"),
         (lambda: CallFinished("call-1"), "a result or an error"),
         (lambda: CallFinished("call-1", result={}, error="no"), "a result or an error"),

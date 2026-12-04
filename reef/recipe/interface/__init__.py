@@ -7,8 +7,8 @@ recipe in control's process.
 
 - ``events``: ``RecipeEvent`` and its kinds: a record, time, the served artifacts, a job's end, a made or evaluated
   artifact, a training request, a finished call.
-- ``decisions``: ``RecipeDecision`` and its kinds: samples of records, skipped records, stale samples, a job, an
-  activation, a model call, a generation round, the recipe's state, metrics.
+- ``decisions``: ``RecipeDecision`` and its kinds: samples of record sets, a named sample, skipped records, stale
+  samples, a job, an activation, a model call, a generation round, the recipe's state, metrics.
 - ``plan``: ``JobPlan``, the samples of a job by ID, with their groups and patches. Control writes the job's data.
 - ``algorithm``: ``RecipeAlgorithm``, the recipe's side, and ``ControlQueries``, the reads that control answers.
 """
@@ -20,10 +20,12 @@ from reef.recipe.interface.decisions import (
     GenerateTasks,
     KeepInactive,
     LogMetrics,
+    MakeNamedSample,
     MakeSamples,
     MarkStale,
     PutState,
     RecipeDecision,
+    SampleSet,
     SkipRecords,
     StartJob,
     decision_from_json,
@@ -55,6 +57,7 @@ __all__ = [
     "JobPlanEntry",
     "KeepInactive",
     "LogMetrics",
+    "MakeNamedSample",
     "MakeSamples",
     "MarkStale",
     "PutState",
@@ -63,6 +66,7 @@ __all__ = [
     "RecipeEvent",
     "RecordArrived",
     "SamplePatch",
+    "SampleSet",
     "ServedChanged",
     "SkipRecords",
     "StartJob",
