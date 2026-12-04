@@ -274,6 +274,15 @@ class DistillAlgorithm(SlimeAlgorithm):
     same positions, from the training forward over the plain request, against
     it. The family's settings travel on ``args`` under ``distill_*`` names,
     whatever the recipe's flag prefix, so the hooks read one contract.
+
+    ``teacher`` is the ``TeacherEngine`` that scores the samples in the driver, or None when the actor scores
+    them. ``bind`` sets it from the job's teacher settings.
+
+    ``validate_specific_args(args, source)`` returns None when the parsed Slime options are valid. ``source``
+    names the caller in the errors. It raises ``RuntimeError`` unless a rollout has one optimizer step (None
+    or 0 selects one), unless per-token loss (``--calculate-per-token-loss``) skips no response tokens, and
+    unless student-selected top-K has zero attention and hidden dropout. It raises ``ValueError`` for invalid
+    ``distill_*`` settings, and for a teacher engine without rollout temperature 1 or a matching tokenizer.
     """
 
     loss_type = "custom_loss"
@@ -316,17 +325,24 @@ class DistillAlgorithm(SlimeAlgorithm):
                 f"{source} requires --num-steps-per-rollout=1: the teacher's distributions are computed once "
                 "before the step"
             )
-        # The student's top-K ids come from a forward-only pass before the
-        # step; the training forward must put the same distribution at them,
-        # so dropout would let the loss compare the teacher against ids the
-        # trained student never ranked highest.
         settings = settings_from_args(args)
+        # Slime's per-token loss divides by the tokens of the batch's own loss masks, which still count the
+        # skipped tokens, so the skip would scale the loss down instead of leaving the tokens out.
+        if settings.skip_response_tokens and args.calculate_per_token_loss:
+            raise RuntimeError(
+                f"{source} cannot combine per-token loss with skipped response tokens. "
+                "Set the skip count to zero or disable --calculate-per-token-loss."
+            )
         if settings.teacher_url:
             if args.rollout_temperature != 1.0:
                 raise ValueError(
                     "a teacher engine requires --rollout-temperature 1: SGLang's input log-probs are untempered"
                 )
             validate_teacher_tokenizer(args.hf_checkpoint, settings.teacher_model_path)
+        # The student's top-K ids come from a forward-only pass before the
+        # step; the training forward must put the same distribution at them,
+        # so dropout would let the loss compare the teacher against ids the
+        # trained student never ranked highest.
         student_selects = not settings.exact and settings.top_k_source == "student"
         if student_selects and (args.attention_dropout != 0 or args.hidden_dropout != 0):
             raise RuntimeError(

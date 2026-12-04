@@ -132,7 +132,8 @@ def sdpo_loss(
     sample_weights = batch_sample_weights(batch)
 
     # 5. Truncated importance weights: min(p / q, ``importance_sampling_cap``) for each sampled token, where p is
-    #    its probability under the trained weights and q under the weights that the job started with. At SDPO's
+    #    its probability under the trained weights. q is its probability under the sampler when every sample
+    #    records the sampler's log-probabilities, else under the weights that the job started with. At SDPO's
     #    ``token`` level each token has its own weight. A cap of 0 gives no weights.
     importance_weights, metrics = truncated_importance_weights(
         args,

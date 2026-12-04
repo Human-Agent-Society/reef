@@ -476,15 +476,18 @@ def truncated_importance_weights(
 ) -> tuple[list[torch.Tensor] | None, dict[str, torch.Tensor]]:
     """Per sample, the truncated importance weight ``min(p / q, cap)`` of its response, and the weights' metrics.
 
-    ``p`` is the probability that the current weights give a sampled token. ``q`` is its probability under the
-    weights of the job's start: ``batch["log_probs"]`` when the actor computed it, else this step's own values.
+    ``p`` is the probability that the current weights give a sampled token. ``q`` is the probability of the
+    sampler that generated the token: ``batch["rollout_log_probs"]`` when every sample of the batch records it.
+    Otherwise ``q`` is the probability under the weights of the job's start: ``batch["log_probs"]`` when the actor
+    computed it, else this step's own values, which give a weight of 1.
     At the ``token`` level a sample's weight is ``[R]``, one value for each token
     (:func:`token_importance_weights`). At the ``sequence`` level it is one number, the mean over the tokens
     that ``loss_masks`` keeps (:func:`sequence_importance_weight`). The weights carry no gradient.
 
     Returns ``(weights, metrics)``. A ``cap`` of 0 turns the correction off: the value is ``(None, {})``.
     Each metric is a sum of per-sample means, as ``sum_of_sample_mean`` gives it: the weight, the log-probability
-    of the sampled tokens now and at the job's start, and the absolute difference of the two.
+    of the sampled tokens now and under ``q``, and the absolute difference of the two. A sequence weight counts
+    at each token of its sample, so a per-token reduction weights it by the sample's token count.
     """
     from slime.backends.megatron_utils.loss import get_log_probs_and_entropy
 
@@ -499,9 +502,14 @@ def truncated_importance_weights(
             response_lengths=batch["response_lengths"],
             with_entropy=False,
         )
-        # The old-policy log-probabilities of the weights of the job's start: the actor's when it computed them,
-        # else this step's own, which are the same, as a distill family trains one optimizer step per rollout.
-        rollout_log_probs = batch.get("log_probs") or [values.detach() for values in outputs["log_probs"]]
+        sampler_log_probs = batch.get("rollout_log_probs")
+        if sampler_log_probs:
+            # The sampler's own log-probabilities: the weight corrects the difference between sampler and trainer.
+            rollout_log_probs = sampler_log_probs
+        else:
+            # The weights of the job's start: the actor's values when it computed them, else this step's own,
+            # which are the same, as a distill family trains one optimizer step per rollout.
+            rollout_log_probs = batch.get("log_probs") or [values.detach() for values in outputs["log_probs"]]
         if level == "token":
             # This is the correction's own f(p / q) = min(p / q, cap); the clamp on the log ratio only
             # moves ratios below about 2e-9, where the weight is negligible and exp would underflow.
@@ -523,8 +531,12 @@ def truncated_importance_weights(
     if level == "token":
         metrics["distill_is_weight"] = sum_of_sample_mean(torch.cat(weights))
     else:
-        metrics["distill_is_weight"] = torch.stack(weights).sum()
-    # How far the policy moved from the job's start on the trained tokens.
+        metrics["distill_is_weight"] = sum_of_sample_mean(
+            torch.cat(
+                [weight.expand_as(student) for weight, student in zip(weights, outputs["log_probs"], strict=True)]
+            )
+        )
+    # How far the trainer's probabilities are from ``q`` on the trained tokens.
     metrics["distill_student_log_prob"] = sum_of_sample_mean(student_log_probs)
     metrics["distill_rollout_log_prob"] = sum_of_sample_mean(engine_log_probs)
     metrics["distill_log_prob_abs_diff"] = sum_of_sample_mean((student_log_probs - engine_log_probs).abs())
@@ -604,13 +616,18 @@ def loss_metrics(
     """The metrics of every distillation step: ``loss``, ``distill_divergence`` and ``distill_sample_weight``.
 
     ``distill_divergence`` is the sum of the per-sample mean divergences without any weight, so it describes
-    every sample that the step saw. ``distill_sample_weight`` is the sum of the sample weights.
+    every sample that the step saw. ``distill_sample_weight`` is the sum of the sample weights, reduced as the
+    divergence is: a per-token reduction weights each sample by its token count.
     """
     divergence = torch.cat(divergences, dim=0)
+    sample_weight_rows = [
+        torch.full_like(sample, float(value), dtype=torch.float32)
+        for sample, value in zip(divergences, sample_weights, strict=True)
+    ]
     return {
         "loss": loss.detach().clone(),
         "distill_divergence": sum_of_sample_mean(divergence.detach()),
-        "distill_sample_weight": divergence.new_tensor([float(value) for value in sample_weights]).sum(),
+        "distill_sample_weight": sum_of_sample_mean(torch.cat(sample_weight_rows, dim=0)),
     }
 
 
@@ -635,6 +652,9 @@ def distill_loss(
     student_rows = student_response_rows(args, batch, logits)
     settings = settings_from_args(args)
     centering_settings = centering_settings_from_args(args)
+    if centering_settings is not None and settings.importance_sampling_cap > 0 and not batch.get("rollout_log_probs"):
+        # Score centering reads the sampler's distribution, so the importance weight must use the same sampler.
+        raise ValueError("score centering with importance sampling requires the sampler's log-probabilities")
     if settings.exact:
         divergences = full_vocabulary_divergences(
             args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
