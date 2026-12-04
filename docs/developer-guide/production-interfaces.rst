@@ -505,7 +505,7 @@ factory builds (`reef/train/component.py <../../reef/train/component.py>`__).
      - Yes
      - ``reef serve`` reads the deployment file, before it starts a process
      - The processes that the Reef server depends on; an empty tuple for a backend that runs in the Reef process
-   * - ``TrainingDeployment.component_config(settings, *, default_parameters, objectives)``
+   * - ``TrainingDeployment.component_config(settings, *, objectives)``
      - Yes
      - A Reef process builds the component or reads its facts
      - The config of the component. Its ``type`` is the reference of the factory. ``objectives`` holds the

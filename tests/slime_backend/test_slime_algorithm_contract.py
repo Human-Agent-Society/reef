@@ -23,7 +23,6 @@ from reef.train.slime_backend.objectives.loss_families import (
     UnknownLossFamilyError,
     family_of_reference,
     loss_family_reference,
-    reset_objective_paths,
     resolve_loss_family,
     resolve_objective_paths,
 )
@@ -669,10 +668,6 @@ def test_a_worker_sets_the_path_of_each_function_that_the_class_names(write_modu
     assert args.reef_actor_pre_train_hook_path == "toy_named_functions.toy_objective_actor_pre_train"
     # A function that the class does not name leaves its argument unset.
     assert not hasattr(args, "custom_advantage_function_path")
-
-    # A job of another family clears the paths of the five kinds of worker function.
-    reset_objective_paths(args)
-    assert [vars(args)[argument] for argument in WORKER_FUNCTION_ARGUMENTS.values()] == [None] * 5
 
 
 @pytest.mark.unit

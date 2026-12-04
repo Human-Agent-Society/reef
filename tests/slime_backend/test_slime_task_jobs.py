@@ -402,7 +402,7 @@ class ElsewhereObjective(SlimeAlgorithm):
 
 @pytest.mark.unit
 def test_a_job_names_an_objective_whose_loss_family_slime_trains(tmp_path) -> None:
-    stack = Stack(tmp_path)
+    stack = Stack(tmp_path, loss_family="importance_sampling")
     try:
         # A provided method's family, importance_sampling, is Slime's too. It trains trajectories.
         stack.component.check_job(

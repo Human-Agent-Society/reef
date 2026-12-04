@@ -23,7 +23,6 @@ from reef.core.config import config_arguments, parse_config_values
 from reef.core.errors import DeployConfigError
 from reef.core.weight_layout import ArtifactFormat
 from reef.execution.executor.arguments import normalize_native_options
-from reef.storage.data.job_data import JobDataKind
 from reef.train.component import TrainingBackendFacts, TrainingComponent, TrainingComponentFactory
 from reef.train.deployment import EngineWeights, InProcessTrainingDeployment
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
@@ -55,13 +54,9 @@ class TinkerObjectivesDeployment(InProcessTrainingDeployment):
     """An in-process deployment whose component config also holds the recipe's Tinker objectives."""
 
     def component_config(
-        self,
-        settings: Mapping[str, Any],
-        *,
-        default_parameters: Mapping[JobDataKind, Mapping[str, Any]],
-        objectives: Mapping[str, RecipeObjectives],
+        self, settings: Mapping[str, Any], *, objectives: Mapping[str, RecipeObjectives]
     ) -> dict[str, Any]:
-        config = super().component_config(settings, default_parameters=default_parameters, objectives=objectives)
+        config = super().component_config(settings, objectives=objectives)
         if OBJECTIVES_CONFIG_KEY in config:
             raise DeployConfigError(f"training.options cannot set {OBJECTIVES_CONFIG_KEY}: the recipe declares them")
         return {**config, OBJECTIVES_CONFIG_KEY: objectives.get(OBJECTIVES_KEY, NO_RECIPE_OBJECTIVES).to_json()}

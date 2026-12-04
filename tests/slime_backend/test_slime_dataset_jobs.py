@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from argparse import Namespace
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -285,8 +286,10 @@ def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -
         stack.component.close()
     stack = Stack(tmp_path / "sft")
     try:
+        # A dataset job's objective names the family that Slime trains.
+        job = dataset_job(stack, "job-0")
         with pytest.raises(ValueError, match="needs the 'slime' loss family"):
-            stack.component.submit(dataset_job(stack, "job-0"))
+            stack.component.submit(replace(job, parameters={**job.parameters, "objective": "sft"}))
     finally:
         stack.component.close()
 

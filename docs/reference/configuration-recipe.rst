@@ -38,10 +38,10 @@ Unknown fields fail validation.
        divergence: forward
 
 Each key names the recipe's attribute that it configures (`Write a recipe <../developer-guide/write-a-recipe.rst>`__).
-On Slime, each ``algorithm`` option ``name`` is the flag ``--<algorithm>-<name>`` of the recipe's
-`algorithm <../developer-guide/write-an-algorithm.rst>`__, here ``--sdft-divergence``.
-Reef also sets ``training.options.loss-type`` to the algorithm's. Set a flag in one section only: a flag in both
-fails the deployment. The Tinker and Spindle backends take no ``algorithm`` options.
+On Slime, each ``algorithm`` option ``name`` is the flag ``--<algorithm>-<name>`` of the
+`algorithm <../developer-guide/write-an-algorithm.rst>`__ that a training job names, here ``--sdft-divergence``.
+Reef also sets ``training.options.loss-type`` to that algorithm's. Set a flag in one section only: a job whose
+flag is in both sections fails its check. The Tinker and Spindle backends take no ``algorithm`` options.
 A file with the older key ``objective`` still loads.
 
 A command line override uses the same names, such as ``--recipe.jobs.job-samples 8``.

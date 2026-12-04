@@ -231,7 +231,7 @@ def build(config, monkeypatch, engines):
     # The deployment names the test's algorithm in training.objectives, in place of the recipe's.
     config = {**config, "reef": {**config["reef"], "training_objectives": {"tinker": OBJECTIVES["tinker"].to_json()}}}
     component, inference = connect_training_objects(
-        service_config_from_mapping(config), model_path="Qwen/Qwen3-8B", default_parameters={}, objectives={}
+        service_config_from_mapping(config), model_path="Qwen/Qwen3-8B", objectives={}
     )
     # The test runs the jobs in this process, as the training service does.
     component.start_jobs()
@@ -401,9 +401,7 @@ def test_engines_serve_tinker_adapters_only_on_an_engine_that_loads_them(tmp_pat
     raw["inference"]["num-gpus"] = 1
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     with pytest.raises(RuntimeConfigError, match="vllm serves full weights only"):
-        connect_training_objects(
-            service_config_from_mapping(config), model_path="Qwen/Qwen3-8B", default_parameters={}
-        )
+        connect_training_objects(service_config_from_mapping(config), model_path="Qwen/Qwen3-8B")
 
 
 def test_tinker_samples_in_process_without_engines(tmp_path):

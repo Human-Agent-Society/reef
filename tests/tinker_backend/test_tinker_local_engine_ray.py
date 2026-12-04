@@ -292,7 +292,6 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     component, inference = connect_training_objects(
         service_config_from_mapping(config),
         model_path=MODEL,
-        default_parameters={},
         objectives=TTTDRecipe.objectives,
     )
     dispatcher = None

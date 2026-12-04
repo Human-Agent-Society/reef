@@ -283,7 +283,7 @@ def test_training_recipe_resolves_fields_once_before_connecting(extension, monke
         resolved.append(values)
         return values
 
-    def connect(settings, *, model_path, default_parameters, objectives, runs_training):
+    def connect(settings, *, model_path, objectives, runs_training):
         assert len(resolved) == 1
         assert model_path == "model"
         return LiveObjects(runtime=StubInferenceRuntime(), training_facts=LocalFacts())

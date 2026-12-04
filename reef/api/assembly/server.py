@@ -62,7 +62,6 @@ from reef.recipe.registry import recipe_class_for
 from reef.routing.manifest import RoutingAdapter
 from reef.routing.preview import PreviewSettings
 from reef.storage.coordination.store import Coordination, instance_id
-from reef.storage.data.job_data import JobDataKind
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore
@@ -120,7 +119,6 @@ def connect_weight_objects(
     settings: ServiceSettings,
     *,
     model_path: str,
-    default_parameters: Mapping[JobDataKind, Mapping[str, Any]],
     objectives: Mapping[str, RecipeObjectives],
     runs_training: bool,
 ) -> LiveObjects:
@@ -129,8 +127,8 @@ def connect_weight_objects(
     The result holds the facts of the selected training backend, which come from the component config alone
     (``training_backend_facts``), and the serving runtime, which comes from the deployment's ``inference``
     settings and the facts' ``artifact_format`` (``reef.api.assembly.serving``). With ``runs_training``, the
-    process is a training service, and the result also holds the training component, built for the recipe's
-    ``default_parameters`` and the ``objectives`` that it provides. No other process builds it: control reads the facts and asks the training service
+    process is a training service, and the result also holds the training component, built for the ``objectives``
+    that the recipe provides. No other process builds it: control reads the facts and asks the training service
     through the jobs queue (``reef.train.service.worker``). The deployment's ``training.objectives``
     (``ServiceSettings.training_objectives``) replace ``objectives`` when it sets them. ``ValueError``: a backend's
     entry of ``training.objectives`` is not a ``RecipeObjectives`` JSON object.
@@ -142,7 +140,7 @@ def connect_weight_objects(
                 raise ValueError(f"training.objectives.{name} must be an object with objectives and loss_families")
             objectives[name] = RecipeObjectives.from_json(value)
     backend = training_deployment_for(settings.training_backend)
-    config = backend.component_config(asdict(settings), default_parameters=default_parameters, objectives=objectives)
+    config = backend.component_config(asdict(settings), objectives=objectives)
     facts = training_backend_facts(config, model_path=model_path)
     component = build_training_component(config, model_path=model_path) if runs_training else None
     try:
@@ -207,7 +205,6 @@ def _training_recipe(
     live = connect_weight_objects(
         settings,
         model_path=recipe_config["model"]["path"],
-        default_parameters=recipe_type.configured_parameters(resolved_recipe_data.get("job_parameters")),
         objectives=recipe_type.objectives,
         runs_training=runs_training,
     )
@@ -229,7 +226,6 @@ def composed_training_recipe(
     recipe_type: type[Recipe],
     config: dict[str, Any],
     weight_type: type[WeightTrainingRecipe],
-    weight_config: Mapping[str, Any],
     settings: ServiceSettings,
     env: Mapping[str, str],
     *,
@@ -256,7 +252,6 @@ def composed_training_recipe(
     live = connect_weight_objects(
         settings,
         model_path=model_path,
-        default_parameters=weight_type.configured_parameters(weight_config.get("job_parameters")),
         objectives=weight_type.objectives,
         runs_training=runs_training,
     )
@@ -408,8 +403,9 @@ def _load_deployment(
         recipe_type = recipe_class_for(selected)
         weight_training = None if recipe_type is None else weight_training_selection(recipe_type, config)
         if weight_training is not None and recipe_type is not None:
+            weight_type, _ = weight_training
             return composed_training_recipe(
-                selected, recipe_type, config, *weight_training, settings, env, runs_training=runs_training
+                selected, recipe_type, config, weight_type, settings, env, runs_training=runs_training
             )
         if settings.pipeline_settings is not None:
             config["pipeline"] = dict(settings.pipeline_settings)

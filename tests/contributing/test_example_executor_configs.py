@@ -40,10 +40,8 @@ def slime_flags(config):
     """The ``--name=value`` arguments the Reef server gives Slime for a resolved example."""
     settings = asdict(service_config_from_mapping(config))
     recipe = recipe_class_for(settings["recipe"])
-    runtime = SlimeDeployment().component_config(
-        settings, default_parameters=recipe.default_parameters(), objectives=recipe.objectives
-    )
-    arguments = slime_arguments(runtime["settings"], loss_family="", environ={})
+    runtime = SlimeDeployment().component_config(settings, objectives=recipe.objectives)
+    arguments = slime_arguments(runtime["settings"])
     return dict(argument.removeprefix("--").split("=", 1) for argument in arguments if "=" in argument)
 
 
