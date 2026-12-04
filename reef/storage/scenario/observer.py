@@ -80,6 +80,9 @@ class ObservedRecordStore(RecordStore):
     def read(self, scenario: str, agent_record_id: str) -> AgentRecord | None:
         return self._inner.read(scenario, agent_record_id)
 
+    def read_many(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, AgentRecord]:
+        return self._inner.read_many(scenario, agent_record_ids)
+
     def replay(self, scenario: str, *, offset: int = 0, limit: int | None = None) -> tuple[AgentRecord, ...]:
         return self._inner.replay(scenario, offset=offset, limit=limit)
 

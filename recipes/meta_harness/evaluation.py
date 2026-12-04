@@ -1,0 +1,31 @@
+"""Evaluation: whether a Meta-Harness job keeps its proposed tree, by the mean score on the evaluation tasks.
+
+The evaluation scores the proposed tree and the head tree on the same tasks and repeats. The history keeps every
+run, and the evaluation reuses a run that did not fail. So the head tree's scores are the scores that it was
+measured at when it was a candidate, and a new tree must beat that mean, as upstream's frontier does.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import ClassVar
+
+from reef.evaluation.harness import ComparePolicy
+
+
+class KeepHigherMean(ComparePolicy):
+    """Keep a proposed tree whose mean score is above the head tree's mean score.
+
+    Values: the fields of ``ComparePolicy``. ``statistic`` is ``mean`` unless the deployment sets
+    ``evolution.evaluation.statistic``, and ``min_margin`` is the deployment's, 0 by default.
+    Operations: ``decide`` is ``ComparePolicy.decide``. With ``mean`` it selects exactly when both trees have a
+    mean over their runs that did not fail, and the candidate's mean exceeds the head's by more than
+    ``min_margin``. An equal mean keeps the head tree.
+    Purpose: ``MetaHarnessRecipe.evaluation`` names it. The search compares candidates of different jobs by their
+    means on the same tasks (``Member.mean_score``), so the decision uses the same statistic.
+    """
+
+    setting_defaults: ClassVar[Mapping[str, str]] = {"statistic": "mean"}
+
+
+__all__ = ["KeepHigherMean"]

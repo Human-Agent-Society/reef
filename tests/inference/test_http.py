@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
+import zlib
 from collections.abc import Awaitable, Callable
 from email.utils import formatdate
 
@@ -104,6 +106,29 @@ def test_a_returned_stream_owns_its_session_until_it_is_closed(monkeypatch: pyte
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("encoding", ["gzip", "deflate"])
+def test_a_compressed_error_body_of_a_stream_reaches_the_caller_as_its_text(encoding: str) -> None:
+    # A stream's session reads the provider's bytes as they are, so its error body was compressed text.
+    message = b'{"error": {"message": "The input (60010 tokens) is longer than the model\'s context length (65536)"}}'
+    compressed = gzip.compress(message) if encoding == "gzip" else zlib.compress(message)
+
+    async def refuse(request: web.Request) -> web.Response:
+        await request.read()
+        return web.Response(
+            status=400, body=compressed, headers={"Content-Encoding": encoding, "Content-Type": "application/json"}
+        )
+
+    async def run() -> UpstreamStatusError:
+        async with provider(CHAT_PATH, refuse) as server:
+            handler = HttpInferenceHandler(str(server.make_url("")), timeout_s=5)
+            with pytest.raises(UpstreamStatusError) as caught:
+                await handler.inference_stream(ARTIFACT, CHAT_PATH, {"stream": True})
+            return caught.value
+
+    error = asyncio.run(run())
+    assert error.status == 400 and "longer than the model's context length (65536)" in str(error)
+
+
 @pytest.mark.parametrize(
     ("body", "content_type"),
     [
@@ -125,7 +150,7 @@ def test_a_successful_status_with_an_unusable_body_is_a_provider_failure(body: b
             with pytest.raises(UpstreamStatusError) as error:
                 await handler.inference(ARTIFACT, CHAT_PATH, {"model": "student"})
             # 502: the provider failed on its own account, so the caller's request is not blamed.
-            assert error.value.status == 502
+            assert error.value.status == 502 and error.value.is_unusable_answer
 
     asyncio.run(run())
 

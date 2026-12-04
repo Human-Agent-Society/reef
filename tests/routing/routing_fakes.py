@@ -21,9 +21,9 @@ from pathlib import Path
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from reef.api.settings import ServiceSettings
+from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
-from reef.routing.containers import (
+from reef.routing.managed.containers import (
     ContainerCommandError,
     ContainerEvent,
     ContainerEventStream,
@@ -31,15 +31,16 @@ from reef.routing.containers import (
     ContainerRuntime,
     ContainerState,
 )
-from reef.routing.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.policy import RouterManagementClient, RouterPolicyError, RouterRuntime, document_etag
+from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, ReefLifecycleClient, RoutingControlError
+from reef.routing.managed.registry import DeploymentOwnership
+from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import DEFAULT_RULE, ENTRYPOINT_PREFIX, RoutingAdapter, RoutingRule, RoutingSnapshot
-from reef.routing.policy import RouterManagementClient, RouterPolicyError, RouterRuntime, document_etag
-from reef.routing.preview import EXPECTED_HASH_HEADER, READINESS_TEXT, RETURNED_HASH_HEADER, PreviewSettings
-from reef.routing.reef_lifecycle_client import LifecycleStatus, ReefLifecycleClient, RoutingControlError
-from reef.routing.registry import DeploymentOwnership
-from reef.routing.settings import RoutingDeploymentSettings
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.routing.preview import EXPECTED_HASH_HEADER, RETURNED_HASH_HEADER, PreviewSettings
+from reef.routing.selection import READINESS_TEXT
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 ROUTER_HASH = "1" * 64
 RUNTIME_HASH = "6" * 64

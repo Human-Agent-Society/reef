@@ -20,7 +20,8 @@ from typing import Any
 
 from reef.execution.executor.placement import GpuBundles
 from reef.inference.engine_control import EngineExecutor
-from reef.inference.process import retire_engines
+from reef.inference.engine_worker import EngineSlots, EngineWorker, gathered
+from reef.inference.recovery import InferenceControl
 from reef.inference.sglang.chat import SGLANG_GENERATE_PATH
 from reef.inference.sglang.config import SGLangSettings
 
@@ -88,88 +89,58 @@ class StubEngine:
             return {"error": {"message": f"the engine holds no adapter {selected!r}"}}
         return {"text": weights, "meta_info": {"finish_reason": {"type": "stop"}, "weight_version": self.version}}
 
+    def pause_generation(self, mode: str) -> dict[str, Any]:
+        """Nothing to stop: the worker refuses generation while paused, so the engine only acknowledges."""
+        return {"success": True, "mode": mode}
+
+    def continue_generation(self) -> dict[str, Any]:
+        return {"success": True}
+
     def shutdown(self) -> None:
         """Nothing to stop: the engine holds no process. ``retire_engines`` calls this, then kills the actor."""
 
 
-class StubEngineWorker:
-    """The serving worker of the stub engines: the control operations that ``SGLangWorker`` offers.
+class StubEngineWorker(EngineWorker):
+    """The serving worker of the stub engines: Reef's ``EngineWorker`` over ``StubEngine`` actors.
 
-    Values: ``config`` is the deployment's ``SGLangSettings``. ``engines`` holds the live ``StubEngine`` actors:
-    ``config.engine_count`` of them after startup and after a recovery, and none after a termination or a shutdown.
-    ``paused`` is True from a pause or a termination until the next resume. ``server`` answers at ``inference_url``
-    until the shutdown.
+    Values: ``config`` is the deployment's ``SGLangSettings``. ``slots`` holds one ``StubEngine`` actor per engine
+    of ``config.engine_count``, or None for a retired engine. ``server`` answers at ``inference_url`` until the
+    shutdown, and stands in for the router. ``control.paused`` is True from a pause or a termination until the next
+    resume.
     Purpose: ``StubEngineExecutor`` makes one inside Reef's inference control actor, which forwards each control
-    operation to it.
+    operation to it. Every control operation except the full weight load runs the shared ``EngineWorker`` code.
     """
 
     def __init__(self, config: SGLangSettings, pg: GpuBundles) -> None:
         if len(pg.bundle_indices) != config.num_gpus:
             raise ValueError("the stub engine expects one reserved bundle per inference GPU")
         self.config = config
-        self.engines = [self.start_engine() for _ in range(config.engine_count)]
-        self.paused = False
+        self.slots: list[Any] = [None] * config.engine_count
         self.server = StubGenerateServer(self)
+        super().__init__("stub", config.pause_mode)
+
+    def start_engines(self) -> None:
+        self.relaunch_dead_engines()
         threading.Thread(target=self.server.serve_forever, name="stub-engine-generate", daemon=True).start()
 
-    def start_engine(self) -> Any:
+    @property
+    def all_engines(self) -> list[Any]:
+        return self.slots
+
+    def relaunch_dead_engines(self) -> None:
         import ray
 
-        # The stand-in takes no resource of the reservation, so an engine never waits for a CPU.
-        return ray.remote(num_cpus=0)(StubEngine).remote(self.config.model_path)
-
-    def check_health(self) -> None:
-        """Raise if an engine actor does not answer."""
-        import ray
-
-        ray.get([engine.get_runtime_load_id.remote() for engine in self.engines], timeout=30)
+        for index, engine in enumerate(self.slots):
+            if engine is None:
+                # The stand-in takes no resource of the reservation, so an engine never waits for a CPU.
+                self.slots[index] = ray.remote(num_cpus=0)(StubEngine).remote(self.config.model_path)
 
     def inference_url(self) -> str:
         return f"http://127.0.0.1:{self.server.server_port}"
 
-    def get_runtime_load_ids(self) -> list[str]:
-        import ray
-
-        return ray.get([engine.get_runtime_load_id.remote() for engine in self.engines])
-
-    def updatable_engines(self) -> list[Any]:
-        return self.engines
-
-    def pause_generation_for_update(self) -> None:
-        self.paused = True
-
-    def continue_generation_after_update(self) -> None:
-        self.paused = False
-
-    def terminate_updatable_engines(self) -> int:
-        count = len(self.engines)
-        retire_engines(self.engines)
-        self.engines = []
-        self.paused = True
-        return count
-
-    def recover_updatable_engines(self) -> int:
-        missing = self.config.engine_count - len(self.engines)
-        self.engines = [*self.engines, *(self.start_engine() for _ in range(missing))]
-        return missing
-
-    def load_adapter_from_disk(self, lora_name: str, lora_path: str, runtime_load_id: str | None = None) -> None:
-        """Load one adapter directory into every engine, then give every engine ``runtime_load_id``."""
-        import ray
-
-        if not self.engines:
-            raise RuntimeError("no stub engine runs that can load an adapter")
-        results = ray.get(
-            [
-                engine.load_lora_adapter_from_disk.remote(lora_name=lora_name, lora_path=lora_path)
-                for engine in self.engines
-            ]
-        )
-        for result in results:
-            if result.get("success") is not True:
-                raise RuntimeError(f"stub engine refused adapter {lora_name!r}: {result}")
-        if runtime_load_id is not None:
-            ray.get([engine.set_runtime_load_id.remote(runtime_load_id) for engine in self.engines])
+    def stop_router(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
 
     def load_weights_from_disk(self, model_path: str, runtime_load_id: str | None = None) -> None:
         """Refuse: the stand-in serves adapters on one base model and replaces no full weights."""
@@ -182,21 +153,13 @@ class StubEngineWorker:
         generation is paused or no engine runs, because Reef's receiver forwards requests only to resumed engines.
         It is 500 when the engines disagree: they then do not hold the same weights under the selected name.
         """
-        import ray
-
         engines = self.engines
-        if self.paused or not engines:
+        if self.control.paused or not engines:
             return 503, {"error": {"message": "the stub engines do not generate now"}}
-        answers = ray.get([engine.generate.remote(dict(payload)) for engine in engines], timeout=30)
+        answers = gathered((engine.generate.remote(dict(payload)) for engine in engines), timeout_seconds=30)
         if any(answer != answers[0] for answer in answers):
             return 500, {"error": {"message": f"the stub engines disagree: {answers}"}}
         return (400 if "error" in answers[0] else 200), answers[0]
-
-    def shutdown(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        retire_engines(self.engines)
-        self.engines = []
 
 
 class StubEngineExecutor(EngineExecutor):
@@ -248,3 +211,19 @@ class StubGenerateHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
+
+
+def bare_worker(worker_class: type[EngineWorker], engine_name: str, pause_mode: str, **attributes: Any) -> Any:
+    """A worker of ``worker_class`` that launched no engine, with ``attributes`` set on it.
+
+    The worker is open and unpaused. A unit test sets the attributes that its subclass reads, such as ``cluster``
+    for ``SGLangWorker`` or ``group`` for ``VLLMWorker``, to stand-ins for the launched engines.
+    """
+    worker = worker_class.__new__(worker_class)
+    worker.engine_name = engine_name
+    worker.pause_mode = pause_mode
+    worker.closed = False
+    for name, value in attributes.items():
+        setattr(worker, name, value)
+    worker.control = InferenceControl(EngineSlots(worker))
+    return worker

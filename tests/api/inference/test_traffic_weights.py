@@ -14,7 +14,7 @@ from tests.api.inference.served_artifacts import ArtifactEcho, two_artifacts
 from tests.support.serving import wait_for_serving
 
 from reef.api.app import create_app
-from reef.api.inference_service import (
+from reef.api.inference.service import (
     ARTIFACT_HEADER,
     BUCKET_COUNT,
     RECORD_HEADER,
@@ -27,8 +27,8 @@ from reef.core.records_types import AgentRecord
 from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.interfaces import FixedEngineClients, full_weight_name
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 HEADERS = {"x-reef-scenario": "math"}
 #: The model name of each row of the retry tests, by (engine, artifact): the full-weight name of the runtime load that

@@ -139,8 +139,8 @@ def test_a_request_needs_a_request_mode_and_commits_through_the_train_route(tmp_
 
 def test_training_request_parses_requires_and_names_the_first_bad_item() -> None:
     base = {"text": "text me when you are blocked", "session": "s", "artifact_id": "r"}
-    plain = TrainingRequest.from_dict(base)
-    assert plain.requires == () and plain.to_dict() == {**base, "requires": []}
+    plain = TrainingRequest.from_json(base)
+    assert plain.requires == () and plain.to_json() == {**base, "requires": []}
     items = [
         {"name": "TWILIO_SID", "kind": "env", "check": "TWILIO_SID"},
         {"name": "notify", "kind": "permission", "check": "osascript -e 'display notification \"x\"'"},
@@ -149,22 +149,22 @@ def test_training_request_parses_requires_and_names_the_first_bad_item() -> None
         {"name": "REEF_AWAY_PHONE", "kind": "env", "prompt": "  The phone number to text, with the country code "},
         {"name": "REEF_SMS_FROM", "kind": "env", "prompt": "   "},
     ]
-    request = TrainingRequest.from_dict({**base, "requires": items})
-    assert request.to_dict()["requires"] == [
+    request = TrainingRequest.from_json({**base, "requires": items})
+    assert request.to_json()["requires"] == [
         {"name": "TWILIO_SID", "kind": "env", "check": "TWILIO_SID"},
         {"name": "notify", "kind": "permission", "check": "osascript -e 'display notification \"x\"'"},
         {"name": "twilio", "kind": "service"},
         {"name": "REEF_AWAY_PHONE", "kind": "env", "prompt": "The phone number to text, with the country code"},
         {"name": "REEF_SMS_FROM", "kind": "env"},
     ]
-    longest = TrainingRequest.from_dict({**base, "requires": [{"name": "x", "kind": "env", "prompt": "p" * 200}]})
+    longest = TrainingRequest.from_json({**base, "requires": [{"name": "x", "kind": "env", "prompt": "p" * 200}]})
     assert longest.requires[0]["prompt"] == "p" * 200
     # The id a record fills in leaves the list as parsed.
-    assert dataclasses.replace(request, id="ask-1").to_dict() == request.to_dict()
-    assert TrainingRequest.from_dict({**base, "requires": [{"name": "x", "kind": "env", "extra": 1}]}).requires == (
+    assert dataclasses.replace(request, id="ask-1").to_json() == request.to_json()
+    assert TrainingRequest.from_json({**base, "requires": [{"name": "x", "kind": "env", "extra": 1}]}).requires == (
         {"name": "x", "kind": "env"},
     )
-    assert TrainingRequest.from_dict({**base, "requires": None}).requires == ()
+    assert TrainingRequest.from_json({**base, "requires": None}).requires == ()
     for requires, message in (
         ("TWILIO_SID", "requires must be a list"),
         (["TWILIO_SID"], r"requires\[0\] must be an object"),
@@ -179,7 +179,7 @@ def test_training_request_parses_requires_and_names_the_first_bad_item() -> None
         ([{"name": f"n{i}", "kind": "env"} for i in range(9)], "requires must have at most 8 items"),
     ):
         with pytest.raises(ValueError, match=message):
-            TrainingRequest.from_dict({**base, "requires": requires})
+            TrainingRequest.from_json({**base, "requires": requires})
 
 
 def test_an_env_item_names_a_shell_identifier_in_its_check_else_its_name() -> None:
@@ -187,16 +187,16 @@ def test_an_env_item_names_a_shell_identifier_in_its_check_else_its_name() -> No
     name, is a shell identifier; the other kinds keep a command as their check."""
     base = {"text": "text me when you are blocked", "session": "s", "artifact_id": "r"}
     named = [{"name": "twilio.sid", "kind": "env", "check": "TWILIO_SID"}, {"name": "SMTP2", "kind": "env"}]
-    assert TrainingRequest.from_dict({**base, "requires": named}).to_dict()["requires"] == named
+    assert TrainingRequest.from_json({**base, "requires": named}).to_json()["requires"] == named
     for requires, message in (
         ([{"name": "smtp-host", "kind": "env"}], r"requires\[0\]\.name must be a variable name matching"),
         ([{"name": "smtp", "kind": "env", "check": "echo $SMTP"}], r"requires\[0\]\.check must be a variable name"),
         ([{"name": "ok", "kind": "env"}, {"name": "x", "kind": "env", "check": "1ABC"}], r"requires\[1\]\.check must"),
     ):
         with pytest.raises(ValueError, match=message):
-            TrainingRequest.from_dict({**base, "requires": requires})
+            TrainingRequest.from_json({**base, "requires": requires})
     command = [{"name": "smtp-host", "kind": "service", "check": "echo $SMTP"}]
-    assert TrainingRequest.from_dict({**base, "requires": command}).to_dict()["requires"] == command
+    assert TrainingRequest.from_json({**base, "requires": command}).to_json()["requires"] == command
 
 
 def test_the_route_stores_requires_and_refuses_a_credential_or_directive_shaped_item(tmp_path: Path) -> None:
@@ -473,7 +473,7 @@ def test_the_step_row_keeps_the_backends_training_request_and_fills_a_step_that_
             root=seed_root(recipe),
         )
         try:
-            trainer.queue_requests([TrainingRequest.from_dict(payload, request_id="ask-1")])
+            trainer.queue_requests([TrainingRequest.from_json(payload, request_id="ask-1")])
             make_samples(trainer)
             result = drive_trainer_job(trainer)
             assert result is not None
@@ -664,17 +664,17 @@ def test_a_request_carries_the_clients_machine_and_drops_what_does_not_fit() -> 
         "commands": {"afplay": True, "ffplay": False},
         "hostname": "not asked for",
     }
-    request = TrainingRequest.from_dict({"text": "speak", "session": "s", "artifact_id": "r", "client": report})
+    request = TrainingRequest.from_json({"text": "speak", "session": "s", "artifact_id": "r", "client": report})
     assert request.client == {k: v for k, v in report.items() if k != "hostname"}
-    assert request.to_dict()["client"] == request.client
+    assert request.to_json()["client"] == request.client
     # Advisory data never refuses a request: what does not fit is dropped, and none is none.
     odd = {"platform": "linux", "release": "#1 SMP; rm -rf", "commands": {"ok": True, "bad name": True, "x": "yes"}}
-    assert TrainingRequest.from_dict({"text": "t", "session": "s", "artifact_id": "r", "client": odd}).client == {
+    assert TrainingRequest.from_json({"text": "t", "session": "s", "artifact_id": "r", "client": odd}).client == {
         "platform": "linux",
         "commands": {"ok": True},
     }
-    plain = TrainingRequest.from_dict({"text": "t", "session": "s", "artifact_id": "r", "client": "darwin"})
-    assert plain.client == {} and "client" not in plain.to_dict()
+    plain = TrainingRequest.from_json({"text": "t", "session": "s", "artifact_id": "r", "client": "darwin"})
+    assert plain.client == {} and "client" not in plain.to_json()
 
 
 def test_a_binary_item_names_the_program_and_its_check_stays_optional() -> None:

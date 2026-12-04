@@ -5,7 +5,7 @@ next request with the updated weights? This example checks that loop over two
 on-policy distillation (OPD) updates. It uses a separate frozen teacher for scoring
 and for two short chat requests.
 
-The routed Reef service runs the base record-only recipe. For each student request,
+The routed Reef server runs the base record-only recipe. For each student request,
 the example adapter calls the native [OPD service](../../../recipes/opd/examples/math/README.md)
 and includes its receipt in the response. The driver checks the routing record and
 reports the **native student receipt** for training. A teacher chat goes directly
@@ -18,7 +18,7 @@ Use a Linux host with Docker Compose and Buildx, and the
 builds the [pinned Semantic Router image](../README.md#1-the-semantic-router-image);
 later starts reuse it. The small profile
 uses eight GPUs: four single-GPU student serving replicas, two GPUs for the teacher,
-and two for the student trainer. The native service and routing frontend must be
+and two for the student trainer. The native Reef server and routing frontend must be
 able to reach each other on loopback.
 
 From the repository root, prepare the model directories, four DeepMath prompts,
@@ -37,7 +37,7 @@ python recipes/opd/examples/math/prepare.py --tokenizer "$OPD_MODEL_PATH" --prom
 bash tutorials/semantic-router/opd/serve-native.sh
 ```
 
-Keep the native service running. In a second shell on the same host, activate the
+Keep the native Reef server running. In a second shell on the same host, activate the
 Reef environment, export the same `REEF_TOKEN`, and wait for
 `curl -fsS http://127.0.0.1:8900/healthz` to succeed, then run:
 

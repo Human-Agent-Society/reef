@@ -111,7 +111,7 @@ for a skill, `plugin/rules.md` for the rules, and so on) to its text.
 `requires` lists what the snapshot needs on your machine, each item with a
 `prompt` that says what to provide. The files carry no endpoint, key, or model: a client writes
 them where pi reads them and binds pi's model to this Reef, as
-[Use a published tree](../../../../docs/user-guide/evolve-your-harness.rst#use-a-published-tree)
+[Use a published tree](../../../../docs/user-guide/connect-an-agent.rst#a-coding-agent)
 describes. Reef ships no packaged pi client; the scripted demos below include
 one.
 

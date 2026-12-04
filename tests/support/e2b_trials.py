@@ -33,12 +33,14 @@ def harbor_e2b_environments(
     tmp_path: Path,
     agent: dict[str, object] | None = None,
     dockerfile: str = "FROM python:3.12-slim\nWORKDIR /app\n",
+    task_name: str = "task",
 ) -> dict[str, object]:
     """Reef's E2B environment and Harbor's, made by Harbor's factory for one task as a trial makes them.
 
     ``reef`` has the config of ``environment_config`` for the Harbor agent config ``agent``; ``harbor`` has the same
     config without its ``import_path``, which is Harbor's own class. Both have the same session, trial environment and
-    network allowlist. The task's environment has ``dockerfile`` and a file ``tool``.
+    network allowlist. The task's environment has ``dockerfile`` and a file ``tool``. ``task_name`` is the task's
+    directory below ``tmp_path``, which is also the name of its environments.
     """
     from harbor.environments.factory import EnvironmentFactory
     from harbor.models.task.config import NetworkMode, NetworkPolicy
@@ -46,7 +48,7 @@ def harbor_e2b_environments(
     from harbor.models.trial.config import EnvironmentConfig
     from harbor.models.trial.paths import TrialPaths
 
-    task_path = tmp_path / "task"
+    task_path = tmp_path / task_name
     (task_path / "environment").mkdir(parents=True)
     (task_path / "environment" / "Dockerfile").write_text(dockerfile)
     (task_path / "environment" / "tool").write_text("#!/bin/sh\n")
