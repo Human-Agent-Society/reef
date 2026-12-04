@@ -61,6 +61,7 @@ The features: training methods, training, evaluation, serving and agents.
   - `sample2job/`: puts samples together into the data of one training job.
   - `slime_backend/`: trains weights with Slime.
   - `tinker_backend/`: trains LoRA weights on Tinker.
+  - `spindle_backend/`: trains all the weights on Spindle, with Tinker's job loop.
   - `harness_backend/`: evolves a harness.
   - `types/`: data types for the result and the commit of a job.
 - **`evaluation/`**: scores candidate versions and decides which version serves.
