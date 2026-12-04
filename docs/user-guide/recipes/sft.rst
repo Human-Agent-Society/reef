@@ -71,4 +71,4 @@ No measured results.
 Code
 ----
 
-`reef/recipe/sft/ <../../../reef/recipe/sft/recipe.py>`__ and `tests/recipe/test_sft_recipe.py <../../../tests/recipe/test_sft_recipe.py>`__.
+`reef/recipe/sft.py <../../../reef/recipe/sft.py>`__ and `tests/recipe/test_sft_recipe.py <../../../tests/recipe/test_sft_recipe.py>`__.

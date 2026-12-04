@@ -463,7 +463,7 @@ def test_free_loopback_port_skips_the_reserved_port(monkeypatch):
 def test_no_local_inference_component_without_local_engines(tmp_path, change):
     raw = {**training_config(), **change}
     if "backend" in change["inference"]:
-        raw["recipe"]["implementation"] = "reef.recipe.sft.recipe:SFTRecipe"
+        raw["recipe"]["implementation"] = "reef.recipe.sft:SFTRecipe"
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert [service["name"] for service in config["processes"]] == ["reef"]
     assert not config["processes"][0].get("depends_on")
@@ -589,7 +589,7 @@ def test_vllm_serving_engines_get_their_options_and_slime_gets_no_engine_flags(t
 
 def test_a_deployment_without_an_inference_engine_trains_on_every_gpu(tmp_path):
     overrides = {
-        "recipe.implementation": "reef.recipe.sft.recipe:SFTRecipe",
+        "recipe.implementation": "reef.recipe.sft:SFTRecipe",
         "inference.model-path": "/models/demo",
         "inference.backend": "none",
         "training.options.actor-num-gpus-per-node": "8",
@@ -615,7 +615,7 @@ def test_a_deployment_without_an_inference_engine_refuses_a_composite_recipe(tmp
             "implementation": "reef.recipe.composite:CompositeRecipe",
             "config": {
                 "components": {
-                    "weights": {"implementation": "reef.recipe.sft.recipe:SFTRecipe"},
+                    "weights": {"implementation": "reef.recipe.sft:SFTRecipe"},
                     "records": {"implementation": "recipe"},
                 }
             },

@@ -27,7 +27,7 @@ from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, Eval
 from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
 from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
-from reef.samples import GroupDecision, NoSamples, ReportContext, ReportGrouping, ReportSamples, Samples, SkippedReport
+from reef.samples import GroupDecision, NoSamples, ReportContext, ReportGrouping, ReportSamples, SkippedReport
 from reef.samples.context import PipelineContext
 from reef.testing import OfflinePipeline
 from reef.train.objectives import RecipeObjectives, declared_algorithms
@@ -336,21 +336,6 @@ def test_a_stage_refuses_a_setting_that_its_settings_type_does_not_have() -> Non
     recipe = load_recipe(DeclaredRecipe, {"pipeline": {"record2sample": {"config": {"minimum": 1}}}}, {})
     with pytest.raises(PluginConfigError, match="minimum"):
         OfflinePipeline(recipe)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("base", "old_reference", "new_reference"),
-    [
-        (Jobs, "reef.recipe.dataset.stages:DatasetJobData", "reef.recipe.dataset.jobs:DatasetJobData"),
-    ],
-)
-def test_a_deployment_file_can_name_a_built_in_stage_by_its_old_path(
-    base: type[Samples] | type[Jobs], old_reference: str, new_reference: str
-) -> None:
-    old_class = base.resolve_class(old_reference, setting="pipeline")
-    assert old_class is base.resolve_class(new_reference, setting="pipeline")
-    assert f"{old_class.__module__}:{old_class.__name__}" == new_reference
 
 
 def test_a_recipe_without_declarations_makes_no_sample_and_names_no_algorithm() -> None:

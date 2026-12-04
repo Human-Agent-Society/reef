@@ -41,7 +41,7 @@ from reef.execution.jobs import SupportsReceipt
 from reef.inference.http import InferenceProxyRuntime
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.errors import RecipeConfigError
-from reef.recipe.generated_tasks import GeneratedTaskJobData, GeneratedTaskRecipe
+from reef.recipe.generated_tasks import GeneratedTaskRecipe
 from reef.recipe.loading import load_recipe
 from reef.samples import NoSamples, NoStage, RecordSet, SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
@@ -70,6 +70,7 @@ from reef.train import Trainer
 from reef.train.component import TrainingComponent
 from reef.train.jobs import JobLoop
 from reef.train.pipeline import TrainingPipeline
+from reef.train.sample2job.generated_tasks import GeneratedTaskJobData
 
 MODULE = "tests.recipe.test_generated_tasks"
 #: The module of the scripted generator that a pipeline section names.
@@ -1144,7 +1145,7 @@ def test_the_pipeline_section_configures_the_stages_and_builds_the_generator_onc
                 },
             },
             "sample2job": {
-                "module": "reef.recipe.generated_tasks:GeneratedTaskJobData",
+                "module": "reef.train.sample2job.generated_tasks:GeneratedTaskJobData",
                 "config": {"buffer_size": 2},
             },
         },
@@ -1192,7 +1193,10 @@ def test_a_generator_without_the_task_storage_of_a_scenario_session_is_refused()
 @pytest.mark.parametrize(
     ("pipeline", "message"),
     [
-        ({"record2sample": {"module": "reef.recipe.generated_tasks:GeneratedTaskJobData"}}, "inherits Samples"),
+        (
+            {"record2sample": {"module": "reef.train.sample2job.generated_tasks:GeneratedTaskJobData"}},
+            "inherits Samples",
+        ),
         ({"record2samples": {"module": "reef.samples.generated_tasks:GeneratedTaskSamples"}}, "unknown key"),
     ],
 )
@@ -1225,7 +1229,10 @@ def test_a_generator_setting_that_names_no_usable_generator_is_refused(generator
 
 
 def test_the_rollout_settings_of_a_task_job_are_no_sample2job_config() -> None:
-    sample2job = {"module": "reef.recipe.generated_tasks:GeneratedTaskJobData", "config": {"rollouts_per_task": 4}}
+    sample2job = {
+        "module": "reef.train.sample2job.generated_tasks:GeneratedTaskJobData",
+        "config": {"rollouts_per_task": 4},
+    }
     recipe = generated_pipeline_recipe({}, {"sample2job": sample2job})
     with pytest.raises(PluginConfigError, match="unknown config fields: rollouts_per_task"):
         recipe.stages().build(PipelineContext("one"))

@@ -40,10 +40,8 @@ Manages the scenarios and runs their training in the background.
 
 The features: training methods, training, evaluation, serving and agents.
 
-- **`recipe/`**: defines a training method (a recipe) and loads it.
-  - `dataset/`: built-in recipe that trains with Slime on a prompt dataset.
-  - `generated_tasks/`: built-in recipe that trains on generated tasks; its samples class is in `samples/`.
-  - `sft/`: built-in recipe for supervised fine-tuning; its samples class is in `samples/`.
+- **`recipe/`**: defines a training method (a recipe) and loads it. The built-in recipes are the modules `sft`,
+  `dataset` and `generated_tasks`.
 - **`samples/`**: picks the records to train on and turns them into samples: the samples class that a recipe
   writes, and the stage that Reef runs around it.
   - `service/`: the samples service.

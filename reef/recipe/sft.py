@@ -1,12 +1,15 @@
-"""The SFT recipe: supervised fine-tuning of the served model on target responses.
+"""The built-in supervised fine-tuning (SFT) recipe: train the served model on target responses.
 
-The recipe class names one class for each step of the loop, by the service that runs it. Read the files in this
-order to follow one report to one job:
+A deployment selects the recipe as ``reef.recipe.sft:SFTRecipe``. Its ``pipeline`` section configures the two
+stages. Follow one report to one job in this order:
 
-1. ``samples.py`` — the report's recorded request and its target response become one sample.
-2. ``jobs.py`` — a job holds its samples as they come, uploaded trajectories and imported train tasks too.
+1. ``reef.samples.sft`` — the report's recorded request and its target response become one sample.
+2. ``reef.train.sample2job.sft`` — a job holds its samples as they come, uploaded trajectories and imported train
+   tasks too.
 
-The ``sft`` algorithm is built in: each training backend that supports it has its own.
+The ``sft`` algorithm belongs to each training backend that supports it
+(``reef.train.slime_backend.objectives``, ``reef.train.tinker_backend.objectives``).
+Another recipe can select it for a job with the job parameter ``objective``.
 """
 
 from __future__ import annotations
@@ -19,8 +22,8 @@ from reef.core.job_data import SampleKind
 from reef.core.reports import TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.sft.jobs import SFTJobData
 from reef.samples.sft import SFTSamples
+from reef.train.sample2job.sft import SFTJobData
 
 
 @dataclass(frozen=True, kw_only=True)

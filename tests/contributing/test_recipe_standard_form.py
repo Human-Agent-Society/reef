@@ -28,7 +28,7 @@ RECIPE_MODULES = sorted(
 REPLACED_HOOKS = ("report_type", "pipeline_spec", "default_parameters")
 ALLOWED_OVERRIDES = {
     # SFT names its algorithm for trajectory jobs only: a task job takes its parameters from its request.
-    "reef.recipe.sft.recipe:SFTRecipe": {"default_parameters"},
+    "reef.recipe.sft:SFTRecipe": {"default_parameters"},
 }
 
 
