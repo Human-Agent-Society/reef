@@ -310,8 +310,8 @@ def test_a_weight_scenario_trains_serves_and_is_deleted_with_no_weight_byte_in_c
         assert status["last_training_commit"]["metrics"]["training_job"]["event"] == "finished"
         trained = scenario.artifact_status()["weights"]["active"]
         assert trained != root
-        control.activate("math", root)
-        control.activate("math", trained)
+        control.serving.activate("math", root)
+        control.serving.activate("math", trained)
         control.train_from("math", root)
         _, snapshot = scenario.resolve_artifact(trained)
         # The serving runtime of this process made the weights local, as the reader of the weights; a snapshot
@@ -400,11 +400,11 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         checked("a refused import")
 
         checks = len(recipe.check.directories)
-        control.activate("math", imported.artifact_id)
+        control.serving.activate("math", imported.artifact_id)
         checked("activate the import")
-        control.activate("math", root)
+        control.serving.activate("math", root)
         checked("activate the root")
-        assert control.restore("math", after_training) == {"weights": trained}
+        assert control.serving.restore("math", after_training) == {"weights": trained}
         checked("restore")
         # A selection checks nothing: each artifact was admitted when it was stored.
         assert len(recipe.check.directories) == checks
@@ -659,13 +659,13 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         )
         checked("harness import")
 
-        control.activate("agent", root["weights"], "weights")
+        control.serving.activate("agent", root["weights"], "weights")
         checked("activate older weights")
-        control.activate("agent", imported.artifact_id, "harness")
+        control.serving.activate("agent", imported.artifact_id, "harness")
         checked("activate the imported harness")
-        assert control.restore("agent", after_training) == active
+        assert control.serving.restore("agent", after_training) == active
         checked("restore")
-        control.set_served("agent", {active["weights"]: 50, root["weights"]: 50}, "weights")
+        control.serving.set_served("agent", {active["weights"]: 50, root["weights"]: 50}, "weights")
         checked("serve two weights")
         control.train_from("agent", root["weights"], "weights")
         control.train_from("agent", active["weights"], "weights")

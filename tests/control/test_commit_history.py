@@ -1140,7 +1140,7 @@ def test_durable_local_backend_recovers_after_post_commit_notification_failure(t
     def activate() -> None:
         activation_started.set()
         try:
-            dispatcher.activate("skills", activation_target)
+            dispatcher.serving.activate("skills", activation_target)
         except Exception as exc:
             activation_errors.append(exc)
         finally:
