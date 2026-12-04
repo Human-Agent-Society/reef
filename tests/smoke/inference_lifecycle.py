@@ -11,7 +11,7 @@ from pathlib import Path
 from tests.support.runtime_stubs import StubTrainingComponent
 
 from reef.artifact import BASE_FILE, BaseRoot, DefaultStart
-from reef.train.harness_backend.contract import Method, MethodJob
+from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 
 
 class SeededWeights(StubTrainingComponent):
@@ -36,7 +36,7 @@ class SeededWeights(StubTrainingComponent):
         return DefaultStart(files={BASE_FILE: BaseRoot({"model": model}).to_text()}, inputs={"model": model})
 
 
-class NoTraining(Method):
+class NoTraining(HarnessAlgorithm):
     """A harness evolution method that must never run a job.
 
     Values: it holds no state and takes no configuration.
@@ -44,5 +44,5 @@ class NoTraining(Method):
     artifacts without an evolution job, so a job fails the run.
     """
 
-    def run(self, job: MethodJob) -> None:
+    def run(self, job: HarnessJob) -> None:
         raise AssertionError("The lifecycle qualification must not train")

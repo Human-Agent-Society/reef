@@ -13,10 +13,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from reef.execution.sandbox.config import REMOTE_EXECUTORS, host_sandbox, remote_executor
+from reef.execution.sandbox.config import REMOTE_EXECUTORS, host_sandbox, remote_executor, selects_remote_executor
 from reef.execution.sandbox.process import LocalExecutor, ProgramExecutor, SandboxUnavailableError
 from reef.harness.adapters import get_adapter
-from reef.harness.tasks.vendor_install import AdapterProgram
+from reef.harness.runs.vendor_install import AdapterProgram
 from reef.train.harness_backend.contract import AgentExecution
 
 logger = logging.getLogger(__name__)
@@ -66,13 +66,14 @@ def agent_settings(section: Any, environ: Mapping[str, str], *, state_dir: Path)
     port but the gateway's, and refuses to start where bwrap or pasta is
     missing. ``sandbox: seatbelt`` does the same on macOS with a Seatbelt
     profile, and refuses to start where sandbox-exec is missing; the host's
-    LAN addresses stay reachable there. A cloud sandbox (``sandbox: e2b`` or ``sandbox: modal``, with
-    that provider's options in the section; its image is the adapter's
+    LAN addresses stay reachable there. A cloud sandbox (``sandbox: e2b``, ``sandbox: modal``, or the
+    ``package.module:ClassName`` reference of another ``RemoteExecutor`` subclass, with that provider's options
+    in the section; its image is the adapter's
     pinned binary, built on first use, unless an option names one) runs it
     where it reaches the gateway through a tunnel and nothing else of the
     host, and carries the deployment that ``state_dir`` names, so a later
     start stops the sandboxes a stopped run left. ``sandbox: none`` runs it
-    unisolated with the service's privileges, and must be chosen. Left empty
+    unisolated with the Reef server's privileges, and must be chosen. Left empty
     (and ``REEF_AGENT_SANDBOX`` unset), the agent is jailed in the host's
     local sandbox (bwrap on Linux, seatbelt on macOS) where the host can,
     and off where it cannot. No section runs no agent. Raises
@@ -95,11 +96,11 @@ def agent_settings(section: Any, environ: Mapping[str, str], *, state_dir: Path)
     sandbox = str(section.get("sandbox") or environ.get("REEF_AGENT_SANDBOX") or "").strip()
     if sandbox == "none":
         logger.warning(
-            "evolution.agent.sandbox is none: the agent runs with the service's own privileges and full "
+            "evolution.agent.sandbox is none: the agent runs with the Reef server's own privileges and full "
             "network access, fed text from clients; use it only where you trust every client"
         )
         return AgentSettings(adapter, LocalExecutor(), timeout_s, binary)
-    if sandbox in REMOTE_EXECUTORS:
+    if selects_remote_executor(sandbox):
         try:
             remote = remote_executor(sandbox, section, environ, timeout_s=timeout_s, owner_anchor=state_dir)
             remote.preflight()
@@ -109,7 +110,9 @@ def agent_settings(section: Any, environ: Mapping[str, str], *, state_dir: Path)
     local = host_sandbox()
     if sandbox not in ("", local.kind):
         choices = ", ".join(f"'{name}'" for name in (local.kind, *sorted(REMOTE_EXECUTORS), "none"))
-        raise ValueError(f"evolution.agent.sandbox must be one of {choices} on this host")
+        raise ValueError(
+            f"evolution.agent.sandbox must be one of {choices} on this host, or 'package.module:ClassName'"
+        )
     executor = local(network="isolated")
     try:
         executor.preflight()

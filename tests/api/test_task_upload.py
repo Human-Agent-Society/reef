@@ -22,18 +22,18 @@ from reef.core.tasks import write_harbor_task
 from reef.recipe import Recipe
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.loading import load_recipe
+from reef.recipe.stages import PipelineSettings
 from reef.samples import NoSamples
 from reef.storage.data.item_kinds import task_partition
 from reef.train import JobData
-from reef.train.pipeline import PipelineSettings
-from reef.train.sample2job import Sample2Job
+from reef.train.sample2job import Jobs
 
 TOKEN = "task-upload-test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 GZIP = {**AUTH, "Content-Type": "application/gzip"}
 
 
-class TaskReadingJobData(Sample2Job):
+class TaskReadingJobData(Jobs):
     accepts_imported_tasks = True
 
     @classmethod
@@ -48,11 +48,11 @@ class RecordOnlyJobData(TaskReadingJobData):
     accepts_imported_tasks = False
 
 
-def task_recipe(sample2job: type[Sample2Job] = TaskReadingJobData) -> Recipe:
-    """A recipe that trains nothing, whose sample-to-job stage is ``sample2job``."""
+def task_recipe(sample2job: type[Jobs] = TaskReadingJobData) -> Recipe:
+    """A recipe that trains nothing, whose jobs class is ``sample2job``."""
     return Recipe(
         pipeline_stages=PipelineSettings(
-            record2sample=PluginReference(NoSamples, {}), sample2job=PluginReference(sample2job, {})
+            samples=PluginReference(NoSamples, {}), sample2job=PluginReference(sample2job, {})
         )
     )
 

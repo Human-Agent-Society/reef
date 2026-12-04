@@ -7,7 +7,7 @@ one owner only. Training state, such as train counts, is not data and stays in t
 storage.
 
 This module defines the item values, the metadata rules, the ``DataStore`` plugin base and an in-memory store.
-``reef.storage.sql.data`` implements the store in a SQL database.
+``reef.storage.sql.data.store`` implements the store in a SQL database.
 """
 
 from __future__ import annotations
@@ -15,22 +15,25 @@ from __future__ import annotations
 import copy
 import math
 import re
+import shutil
 import tempfile
 import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
+from threading import RLock
 from typing import Any, Literal, Self, get_args
 
 from reef.core.errors import ReefError
-from reef.core.evaluation import EvaluationCallSummary
-from reef.core.job_data import JobData, TaskFiles
+from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTotals
+from reef.core.job_data import JobData, Sample, TaskFiles
 from reef.core.plugins import Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType, stored_record_artifact_id
-from reef.core.trajectory_index import TrajectoryIndex
+from reef.core.trajectory.index import TrajectoryIndex
 from reef.core.values import canonical_json, require_integer
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition
 from reef.storage.data.job_data import (
@@ -41,6 +44,7 @@ from reef.storage.data.job_data import (
     job_data_kind,
     job_task_files,
     write_job_data,
+    write_job_data_rows,
 )
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.task_collections import TaskCollection, check_names
@@ -185,6 +189,35 @@ def check_record_origin(value: object) -> dict[str, Any]:
 def record_source(metadata: Mapping[str, Any]) -> str:
     """The source of the record item with ``metadata`` (``RECORD_SOURCES``): ``inference`` when its origin has none."""
     return metadata["origin"].get("source", "inference")
+
+
+#: The totals of the kept calls of one evaluation rollout, by the attempt and the ``Caller`` that made them. An
+#: attempt and caller without a call is no key.
+RolloutCallTotals = dict[tuple[int, Caller], EvaluationCallTotals]
+
+
+def sum_evaluation_calls(metadata: Iterable[Mapping[str, Any]]) -> dict[tuple[str, str, int, int], RolloutCallTotals]:
+    """Add up the evaluation calls among the items with ``metadata``: the ``RolloutCallTotals`` of each rollout
+    ``(origin scenario, evaluation_id, task_index, repeat)`` that one of them belongs to. An item that is no
+    evaluation call adds nothing. Each item counts once, so a caller gives each item once."""
+    summed: dict[tuple[str, str, int, int], RolloutCallTotals] = {}
+    for value in metadata:
+        if value["kind"] != "record" or record_source(value) != "evaluation":
+            continue
+        origin = value["origin"]
+        call = origin["evaluation"]
+        rollout = summed.setdefault(
+            (origin["scenario"], call["evaluation_id"], call["task_index"], call["repeat"]), {}
+        )
+        key = (call["attempt"], call.get("caller", "agent"))
+        found = rollout.get(key)
+        rollout[key] = EvaluationCallTotals(
+            (0 if found is None else found.count) + 1,
+            (0 if found is None else found.failed) + (call["status"] != 200),
+            (0 if found is None else found.prompt_tokens) + (call.get("prompt_tokens") or 0),
+            (0 if found is None else found.completion_tokens) + (call.get("completion_tokens") or 0),
+        )
+    return summed
 
 
 def record_link_scope(metadata: Mapping[str, Any]) -> str:
@@ -530,7 +563,7 @@ class RecordLink:
 
     Purpose: ``DataStore.record_links`` returns it. A reader of record items forms each trajectory from the links:
     an end is a call that no stored call names as ``parent``, and its calls are
-    ``reef.core.trajectory_index.trajectory_calls`` of the path of ``(item ID, entry_count)`` from the root to it.
+    ``reef.core.trajectory.index.trajectory_calls`` of the path of ``(item ID, entry_count)`` from the root to it.
     """
 
     parent: str | None
@@ -665,9 +698,19 @@ class DataStore(Plugin, JobDataReader, ABC):
     * ``record_loss(owner, scenario)`` returns the ``RecordLoss`` of the record items of ``owner`` that
       ``scenario`` made.
     * ``task_path(item)`` returns a local directory with the files of a task item.
+    * ``rollout_call_totals(owner, scenario, evaluation_id, rollouts)`` returns the ``RolloutCallTotals`` of each
+      rollout ``(task_index, repeat)`` of ``rollouts``, or of every rollout of the evaluation when ``rollouts`` is
+      None, whose calls ``owner`` keeps (``sum_evaluation_calls`` of the evaluation calls that ``scenario`` made). A
+      rollout without a kept call is no key. It returns None while the store does not know the totals of every
+      call yet; the caller then adds up the calls. A store may keep totals that the writes update, so that the
+      read does not grow with the calls.
+    * ``write_rollout_call_totals(owner, scenario, evaluation_id, rollout, totals)`` makes ``totals`` the kept totals
+      of one rollout, for a store that keeps them: a reader that added up the rollout's calls repairs the totals
+      of calls that a writer without totals kept, such as an older Reef. It does nothing while
+      ``rollout_call_totals`` gives None, or in a store that adds up its calls at each read.
     * ``record_links(owner, item_ids)`` maps each ID of ``item_ids`` that names a stored record item of ``owner``
       with a message list to its ``RecordLink``. The store links such an item into a trajectory when it creates
-      it, by the rule of ``reef.core.trajectory_index`` among the earlier record items of the same link scope
+      it, by the rule of ``reef.core.trajectory.index`` among the earlier record items of the same link scope
       (``record_link_scope``), and the link never changes; a deleted ancestor is skipped. Other IDs are left out.
     * ``groups(owner, kind, key, before, limit)`` groups the items of ``owner`` and ``kind`` by the string under
       ``key`` in their metadata (``ItemGroup``). It returns the groups whose ``first_sequence`` is below ``before``,
@@ -687,6 +730,8 @@ class DataStore(Plugin, JobDataReader, ABC):
 
     * ``write_job_directory(data)`` writes the directory of ``data`` if the store does not hold it, records its use,
       and returns its reference.
+    * ``write_job_directory_rows(data_id, rows)`` does the same for the samples of ``rows``, which it reads once and
+      one at a time. The caller gives an iterator when the job's samples do not fit in memory together.
     * ``open_job_directory(value)`` gives the reference that ``JobDataRef.to_dict`` wrote, and records its use. It
       reads and copies no file.
     * The store is the ``JobDataReader`` of these references. ``job_directory(uri)`` gives the local copy of a
@@ -698,7 +743,10 @@ class DataStore(Plugin, JobDataReader, ABC):
     A subclass sets ``job_directories`` and ``job_directory_ttl_seconds``, and keeps the time of the last use of each
     directory, by its key:
     ``write_job_directory_use(key, time)``, ``job_directories_unused_since(time)`` and
-    ``delete_job_directory_record(key)``.
+    ``delete_job_directory_record(key)``. A store that other threads or processes share overrides
+    ``delete_expired_job_directory``, so that the check of the last use and the delete are one step; the default
+    needs its caller to run them alone. A write registers its use before it publishes the directory
+    (``job_directory_use``), so a cleanup whose cutoff is at least ``job_directory_ttl_seconds`` old keeps it.
 
     The store checks the form of the metadata. It does not know the scenarios, so the service checks that
     ``scenarios`` names only scenarios of the owner.
@@ -755,6 +803,16 @@ class DataStore(Plugin, JobDataReader, ABC):
 
     @abstractmethod
     def record_loss(self, owner: str, scenario: str) -> RecordLoss: ...
+
+    @abstractmethod
+    def rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollouts: Sequence[tuple[int, int]] | None
+    ) -> dict[tuple[int, int], RolloutCallTotals] | None: ...
+
+    @abstractmethod
+    def write_rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollout: tuple[int, int], totals: RolloutCallTotals
+    ) -> None: ...
 
     @abstractmethod
     def read(self, owner: str, item_id: str) -> StoredItem | None: ...
@@ -986,17 +1044,61 @@ class DataStore(Plugin, JobDataReader, ABC):
     @abstractmethod
     def delete_job_directory_record(self, key: str) -> None: ...
 
+    @contextmanager
+    def job_directory_use(self, key: str) -> Iterator[None]:
+        """Record a use of ``key`` now, run the block, and record a use again when the block ends.
+
+        The first use commits before the block publishes the directory. So a cleanup finds the files of a
+        publication that failed after it wrote them, and a cleanup that runs meanwhile keeps a directory whose use
+        is newer than its cutoff.
+        """
+        self.write_job_directory_use(key, time.time())
+        yield
+        self.write_job_directory_use(key, time.time())
+
+    def delete_expired_job_directory(self, key: str, cutoff: float) -> bool:
+        """Remove an expired directory and its use record. Return whether it was removed."""
+        if key not in self.job_directories_unused_since(cutoff):
+            return False
+        self.remove_job_directory(key)
+        return True
+
+    def remove_job_directory(self, key: str) -> None:
+        """Remove the directory before forgetting its key, so cleanup can retry a failed removal."""
+        self.job_directories.delete_directory(f"{JOB_DATA_PREFIX}/{key}")
+        self.delete_job_directory_record(key)
+
     def write_job_directory(self, data: JobData) -> JobDataRef:
         key = job_data_key(data)
         name = f"{JOB_DATA_PREFIX}/{key}"
-        uri = self.job_directories.read_directory_uri(name)
-        if uri is None:
-            with tempfile.TemporaryDirectory() as staging:
-                directory = Path(staging) / key
-                write_job_data(data, directory)
-                uri = self.job_directories.write_directory(name, directory)
-        self.write_job_directory_use(key, time.time())
-        return JobDataRef(uri, key, data.data_id, len(data.samples), job_data_kind(data), self)
+        with self.job_directory_use(key):
+            uri = self.job_directories.read_directory_uri(name)
+            if uri is None:
+                with tempfile.TemporaryDirectory() as staging:
+                    directory = Path(staging) / key
+                    write_job_data(data, directory)
+                    uri = self.job_directories.write_directory(name, directory)
+        return JobDataRef(uri, key, data.data_id, data.sample_count, job_data_kind(data), self)
+
+    def write_job_directory_rows(self, data_id: str, rows: Iterable[Sample]) -> JobDataRef:
+        """The reference of the job data directory of ``rows``, under the data ID ``data_id``.
+
+        The samples of ``rows`` are read once, in job order, and one at a time, so the call holds no more of them
+        than its caller does. Their key is known only after the last row, so the call always writes a local
+        directory, and keeps it in the segment store only when the store does not hold that key yet
+        (``job_directory_use``).
+
+        It raises what ``write_job_data_rows`` raises, and then writes nothing to the segment store.
+        """
+        with tempfile.TemporaryDirectory() as staging:
+            directory = Path(staging) / "job-data"
+            written = write_job_data_rows(rows, directory)
+            name = f"{JOB_DATA_PREFIX}/{written.key}"
+            with self.job_directory_use(written.key):
+                uri = self.job_directories.read_directory_uri(name)
+                if uri is None:
+                    uri = self.job_directories.write_directory(name, directory)
+        return JobDataRef(uri, written.key, data_id, written.sample_count, written.kind, self)
 
     def task_path_for_digest(self, owner: str, digest: str) -> Path:
         """Materialize the task directory with ``digest`` in ``owner``'s partition.
@@ -1030,10 +1132,7 @@ class DataStore(Plugin, JobDataReader, ABC):
 
     def delete_unused_job_directories(self, time: float) -> int:
         unused = self.job_directories_unused_since(time)
-        for key in unused:
-            self.job_directories.delete_directory(f"{JOB_DATA_PREFIX}/{key}")
-            self.delete_job_directory_record(key)
-        return len(unused)
+        return sum(self.delete_expired_job_directory(key, time) for key in unused)
 
     @abstractmethod
     def close(self) -> None:
@@ -1244,7 +1343,9 @@ class MemoryDataStore(DataStore):
         self, task_files: TaskFileStore, job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS
     ) -> None:
         self.task_files = task_files
-        self.job_directories = LocalSegmentStore(Path(tempfile.mkdtemp(prefix="reef-job-directories-")))
+        self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
+        self.job_directories = LocalSegmentStore(self.private_job_directory)
+        self.job_directory_lock = RLock()
         self.job_directory_ttl_seconds = job_directory_ttl_seconds
         self.job_directory_uses: dict[str, float] = {}
         self.items: dict[str, dict[str, StoredItem]] = {}
@@ -1350,13 +1451,23 @@ class MemoryDataStore(DataStore):
         return cls(task_files, job_directory_ttl_seconds)
 
     def write_job_directory_use(self, key: str, time: float) -> None:
-        self.job_directory_uses[key] = time
+        with self.job_directory_lock:
+            self.job_directory_uses[key] = max(time, self.job_directory_uses.get(key, time))
 
     def job_directories_unused_since(self, time: float) -> tuple[str, ...]:
-        return tuple(key for key, last_used in self.job_directory_uses.items() if last_used < time)
+        with self.job_directory_lock:
+            return tuple(key for key, last_used in self.job_directory_uses.items() if last_used < time)
 
     def delete_job_directory_record(self, key: str) -> None:
-        self.job_directory_uses.pop(key, None)
+        with self.job_directory_lock:
+            self.job_directory_uses.pop(key, None)
+
+    def delete_expired_job_directory(self, key: str, cutoff: float) -> bool:
+        with self.job_directory_lock:
+            if self.job_directory_uses.get(key, cutoff) >= cutoff:
+                return False
+            self.remove_job_directory(key)
+            return True
 
     def create(self, owner: str, items: Sequence[NewItem], *, generation: str | None = None) -> tuple[StoredItem, ...]:
         prepared = prepared_items(owner, items, self.task_files)
@@ -1727,6 +1838,24 @@ class MemoryDataStore(DataStore):
         check_owner(owner)
         return self.losses.get((owner, scenario), RecordLoss())
 
+    def rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollouts: Sequence[tuple[int, int]] | None
+    ) -> dict[tuple[int, int], RolloutCallTotals] | None:
+        check_owner(owner)
+        wanted = None if rollouts is None else set(rollouts)
+        summed = sum_evaluation_calls(item.metadata for item in self.items.get(owner, {}).values())
+        return {
+            (task_index, repeat): totals
+            for (origin, evaluation, task_index, repeat), totals in summed.items()
+            if (origin, evaluation) == (scenario, evaluation_id) and (wanted is None or (task_index, repeat) in wanted)
+        }
+
+    def write_rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollout: tuple[int, int], totals: RolloutCallTotals
+    ) -> None:
+        # The store adds up its calls at each read, so it keeps no totals to repair.
+        check_owner(owner)
+
     def task_path(self, item: StoredItem) -> Path:
         if item.kind != "task":
             raise ValueError(f"item {item.item_id!r} is a {item.kind}, not a task")
@@ -1764,4 +1893,5 @@ class MemoryDataStore(DataStore):
         return self.stored_collections.get(owner, {}).pop(name, None) is not None
 
     def close(self) -> None:
-        return None
+        if self.private_job_directory.exists():
+            shutil.rmtree(self.private_job_directory)

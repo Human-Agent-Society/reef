@@ -2,13 +2,13 @@
 
 from dataclasses import dataclass
 
-from reef.core.reports.base import ReportBase
+from reef.core.reports.base import Report
 
 __all__ = ["TeacherContextReport"]
 
 
 @dataclass(frozen=True)
-class TeacherContextReport(ReportBase):
+class TeacherContextReport(Report):
     """One recorded request and the privileged text added to its teacher prompt.
 
     The distilling recipes make a teacher score the student's own sample,

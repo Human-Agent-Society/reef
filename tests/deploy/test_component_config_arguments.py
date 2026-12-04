@@ -14,14 +14,14 @@ import yaml
 from tests.support.runtime_stubs import StubInferenceRuntime
 from tests.support.training_deployment import LocalFacts
 
+from reef.config.layout import component_config_arguments, normalize_component_config
+from reef.config.loading import DeployConfigError, interpolate_environment
+from reef.config.parsing import normalize_service_config, service_config_from_mapping
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.config import config_arguments, config_option, parse_config_values
 from reef.core.errors import RuntimeConfigError
 from reef.deploy import orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_parser
-from reef.deploy.config_utils import DeployConfigError, interpolate_environment
-from reef.deploy.deployment_config import component_config_arguments, normalize_component_config
-from reef.deploy.service_config import normalize_service_config, service_config_from_mapping
 from reef.execution.executor.config import executor_settings
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
@@ -272,8 +272,8 @@ def test_selected_recipe_help_works_without_optional_gpu_modules(tmp_path):
 
 
 def test_training_recipe_resolves_fields_once_before_connecting(extension, monkeypatch):
-    from reef.api import assembly
-    from reef.api.settings import ServiceSettings
+    from reef.api.assembly import server as assembly
+    from reef.config.settings import ServiceSettings
 
     resolved = []
     original = assembly.resolve_config_field_values
@@ -283,7 +283,7 @@ def test_training_recipe_resolves_fields_once_before_connecting(extension, monke
         resolved.append(values)
         return values
 
-    def connect(settings, *, model_path, default_parameters, runs_training):
+    def connect(settings, *, model_path, default_parameters, objectives, runs_training):
         assert len(resolved) == 1
         assert model_path == "model"
         return LiveObjects(runtime=StubInferenceRuntime(), training_facts=LocalFacts())
@@ -323,7 +323,7 @@ def test_training_and_serving_runtimes_share_typed_fields_without_allocating_res
     )
     parsed = factory.parse_config({"type": runtime_type, "inference_timeout_s": "5.5", **required}, {})
     assert parsed["inference_timeout_s"] == 5.5
-    # A key of the record-to-sample stage is the pipeline's setting; a runtime refuses it.
+    # A key of the samples class is the pipeline's setting; a runtime refuses it.
     with pytest.raises(RuntimeConfigError, match="unknown config fields: realign_threshold"):
         factory.parse_config({"realign_threshold": 2, **required}, {})
     with pytest.raises(RuntimeConfigError, match="inference_timeout_s"):
@@ -383,7 +383,7 @@ def test_references_expand_inside_declared_recipe_containers(extension):
 
 
 def test_recipe_layout_uses_selected_schema(extension):
-    from reef.deploy.deployment_config import normalize_component_layout, translate_layout, translate_references
+    from reef.config.layout import normalize_component_layout, translate_layout, translate_references
 
     config = translate_layout(
         {

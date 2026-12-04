@@ -28,6 +28,7 @@ from reef.execution.sandbox.agentenv.compose import (
     main_image,
     prepare_guest,
 )
+from reef.execution.sandbox.process import SandboxRequestError
 
 #: The Compose file of a CTF task: the agent's container and the challenge's server on one network.
 TASK_COMPOSE = """services:
@@ -73,7 +74,9 @@ case "$FAKE_AENV_MODE" in
     echo "Error: HTTP 400: resolve attached drive 'compose_0' image 'aenv/t:latest': image tag 't:latest' was not found" >&2
     exit 1 ;;
   rate_limit) echo 'Error: HTTP 429: too many requests' >&2; exit 1 ;;
-  busy) echo 'Error: HTTP 503: no node can take the sandbox' >&2; exit 1 ;;
+  busy) echo 'Error: HTTP 503: no nodes available' >&2; exit 1 ;;
+  oversized) echo 'Error: HTTP 400: The sandbox needs more memory than one worker can hold.' >&2; exit 1 ;;
+  unknown_503) echo 'Error: HTTP 503: upstream unavailable' >&2; exit 1 ;;
   bad_gateway) echo 'Error: HTTP 502: Bad Gateway' >&2; exit 1 ;;
   gateway_timeout) echo 'Error: HTTP 504: upstream timeout' >&2; exit 1 ;;
   guest_eof) echo 'Error: start Compose services: sh: unexpected EOF while looking for matching quote' >&2; exit 1 ;;
@@ -255,19 +258,21 @@ def test_a_compose_project_referencing_cpus_and_memory_receives_environment_valu
         ("missing", ImageNotFoundError, "image tag 't:latest' was not found"),
         ("rate_limit", TransientStartError, "HTTP 429"),
         ("busy", TransientStartError, "HTTP 503"),
-        ("bad_gateway", TransientStartError, "HTTP 502"),
-        ("gateway_timeout", TransientStartError, "HTTP 504"),
+        ("oversized", SandboxRequestError, "HTTP 400"),
+        ("unknown_503", ComposeStartError, "HTTP 503"),
+        ("bad_gateway", ComposeStartError, "HTTP 502"),
+        ("gateway_timeout", ComposeStartError, "HTTP 504"),
         ("guest_eof", ComposeStartError, "unexpected EOF while looking for matching quote"),
         ("eof", ComposeStartError, "unexpected EOF"),
         ("unhealthy", ComposeStartError, "aenv-target-1 is unhealthy"),
     ],
 )
 def test_a_failed_start_raises_by_its_cause_with_the_end_of_aenvs_output(
-    fake_aenv: Path, monkeypatch: pytest.MonkeyPatch, mode: str, error: type[ComposeStartError], text: str
+    fake_aenv: Path, monkeypatch: pytest.MonkeyPatch, mode: str, error: type[Exception], text: str
 ) -> None:
     monkeypatch.setenv("FAKE_AENV_MODE", mode)
     sandbox = ComposeSandbox({"services": {}}, None, None, lifetime_seconds=60, startup_seconds=60)
-    with pytest.raises(ComposeStartError, match=text) as raised:
+    with pytest.raises(error, match=text) as raised:
         asyncio.run(sandbox.start(TEMPLATES))
     assert type(raised.value) is error
 

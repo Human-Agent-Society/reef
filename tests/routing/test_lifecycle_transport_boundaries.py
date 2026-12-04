@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
+from reef_client.provider_protocol import SSEFrameDecoder
 from tests.routing.routing_fakes import (
     OPEN_DEADLINE,
     ROUTER_HASH,
@@ -31,7 +32,6 @@ from reef.api.app import CONTROL_APPLICATION, create_app
 from reef.api.lifecycle import LifecycleSettings
 from reef.api.streaming import is_terminal_sse_event, receipt_sse_events
 from reef.control.dispatcher import Dispatcher
-from reef.inference.provider_protocol import SSEFrameDecoder
 
 pytestmark = pytest.mark.unit
 CHAT_PATH = "/v1/chat/completions"

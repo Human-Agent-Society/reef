@@ -3562,7 +3562,7 @@ name = "protobuf-py"
 version = "0.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "protobuf-py-ext", marker = "platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and platform_python_implementation == 'CPython' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and platform_python_implementation == 'CPython' and sys_platform == 'win32'" },
+    { name = "protobuf-py-ext", marker = "(platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'AMD64' and platform_python_implementation == 'CPython' and sys_platform == 'win32') or (platform_machine == 'ARM64' and platform_python_implementation == 'CPython' and sys_platform == 'win32')" },
     { name = "typing-extensions" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/71/2a/6a08d3a3ddbfd745f987c5ff22129a979ea74319fbfe5b9d59c7a6730d25/protobuf_py-0.6.0.tar.gz", hash = "sha256:be6b8d84ba54380ca5e5e50f20e4dd42df81c845cf9dc8c021f147d8c516b341", size = 161533, upload-time = "2026-09-30T06:45:41.388Z" }
@@ -4235,11 +4235,11 @@ wheels = [
 
 [[package]]
 name = "reef-client"
-version = "0.4.4"
+version = "0.5.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a8/a1/28787e429b6696e9b42cff44d0aaa6b72a06e73b97b5c0c2375fdc5eba28/reef_client-0.4.4.tar.gz", hash = "sha256:22563e26bae359db74f97a70ef21c27bc0eb1e448a9b5c1d02eb7d4a7332b5bf", size = 48093, upload-time = "2026-11-26T12:03:17Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/68/ca/a14d982eb1fbbf662606e98ff8efba2b895e79b09eb96beff9f9d1c59658/reef_client-0.5.0.tar.gz", hash = "sha256:76080939e9f0a27c6acaf7120769555d10c0f6eba3bb869cbd5fdf324e955bb4", size = 66694, upload-time = "2026-12-04T03:55:06.687Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/07/d8/f538374ad3d2a906c76a315adcd86d761b208f3249364d504318cee8904e/reef_client-0.4.4-py3-none-any.whl", hash = "sha256:e232e42991ae7ebc9e42bab6835407ac55349fa3ce1a74f76640d183ffbce708", size = 38966, upload-time = "2026-11-26T12:03:15.664Z" },
+    { url = "https://files.pythonhosted.org/packages/14/b9/e960faf2c79e26590020b1940b9fcde9d28e8389ebd1f1e31b434c97b372/reef_client-0.5.0-py3-none-any.whl", hash = "sha256:61d4fc5f5abfc96ad23f531838a1982dafaf141accce8ace264a07b7967993a9", size = 51114, upload-time = "2026-12-04T03:55:05.169Z" },
 ]
 
 [[package]]
@@ -4375,7 +4375,7 @@ requires-dist = [
     { name = "ray", extras = ["default"], marker = "extra == 'sglang'" },
     { name = "ray", extras = ["default"], marker = "extra == 'slime'" },
     { name = "ray", extras = ["default"], marker = "extra == 'vllm'" },
-    { name = "reef-client", specifier = ">=0.4.4" },
+    { name = "reef-client", specifier = ">=0.5.0" },
     { name = "reef-eval", specifier = ">=0.1.1" },
     { name = "requests", marker = "extra == 'sglang'" },
     { name = "requests", marker = "extra == 'slime'" },
@@ -4701,11 +4701,11 @@ wheels = [
 
 [[package]]
 name = "semver"
-version = "3.1.0"
+version = "3.1.3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/92/f5/e1dfe8e1d91c54ce212fd93916eb01fd1c590f413be0a0978c39a97aa1bb/semver-3.1.0.tar.gz", hash = "sha256:14bc073439513d7773662a338f4db9829cf16c12b74b9568e2d2689975fbd7fc", size = 304162, upload-time = "2026-09-12T18:38:14.045Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/15/53/9a5ad827127982b7d8e4a5b9d95fcc50c9eb5dec06a4990a9455c77236c8/semver-3.1.3.tar.gz", hash = "sha256:87c113ec65f76e40fa471cce41041382cecf8516240d97e0d8b29d866a0557d1", size = 294258, upload-time = "2026-11-26T09:59:26.013Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/be/02/bce7a1d70e9d0f6ea8623c16386138c251b5855af6cd3a11433d3fba4e66/semver-3.1.0-py3-none-any.whl", hash = "sha256:6e4998f8b4762acdfea85f9bfd5b4032e0bb50038dc04bf82011b42d5d1145c5", size = 18783, upload-time = "2026-09-12T18:38:12.457Z" },
+    { url = "https://files.pythonhosted.org/packages/6c/9b/62a54478970a9a56b08cef0fb95d8fd1ae22f4859565bcb3fea0395ed92d/semver-3.1.3-py3-none-any.whl", hash = "sha256:3d0612c1d1e7fd52371329f466b0de4a84ffb57fc082b546b9d90657ce77b835", size = 19835, upload-time = "2026-11-26T09:59:24.707Z" },
 ]
 
 [[package]]

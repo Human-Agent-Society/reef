@@ -1,4 +1,4 @@
-"""What one turn's judgment gets and answers.
+"""Samples: what one turn's judgment gets and answers.
 
 :class:`TurnJob` is everything one turn's judgment needs;
 :class:`TurnJudgment` is what the judge answers. The worker that runs
@@ -14,7 +14,7 @@ from typing import Any
 
 from recipes.openclawrl.sessions import Binding
 from reef.core.records_types import AgentRecord
-from reef.core.trajectories import exchange_messages
+from reef.core.trajectory.atif import exchange_messages
 from reef.execution.jobs import SupportsReceipt
 
 
@@ -43,6 +43,14 @@ class TurnJudgment(SupportsReceipt):
     #: ``None`` is a declined judgment: the turn never trains.
     score: float | None = None
     teacher_cands: tuple[Mapping[str, Any], ...] = ()
+
+
+def session_tag(payload: Any) -> str | None:
+    """The harness-declared conversation id (``x-reef-tag-session``), if any."""
+    metadata = payload.get("metadata") if isinstance(payload, dict) else None
+    tags = metadata.get("tags") if isinstance(metadata, dict) else None
+    value = tags.get("session") if isinstance(tags, dict) else None
+    return str(value).strip() or None if value is not None else None
 
 
 def _declared_turn_type(payload: Any) -> str | None:

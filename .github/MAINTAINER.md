@@ -214,8 +214,12 @@ comments and may respectfully challenge a request with technical reasoning.
 ### 5. Continuous integration
 
 Draft pull requests run lint, type checks, and static Dockerfile checks. Ready
-pull requests automatically run the Python 3.12 source, sandbox, installed-wheel,
-and combined coverage checks after lint succeeds. Documentation and real-harness
+pull requests automatically run the Python 3.12 source, sandbox, package,
+and combined coverage checks at the same time as lint. The package check runs the
+installed-wheel contracts only when a change can make the wheel differ from the
+source tree, such as a new, removed or renamed file under `reef/`, a new
+third-party import in Reef or in the test and recipe code that the contracts run, or a
+packaging input; pushes to `main` always run them. Documentation and real-harness
 smoke workflows select their jobs from changed paths, including renamed files.
 No maintainer action is needed for this routine feedback.
 

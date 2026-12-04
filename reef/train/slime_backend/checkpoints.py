@@ -19,6 +19,10 @@ from reef.train.learning_rate import LearningRateScheduleState
 
 #: A start directory's description of the weights a later job continues from.
 START_STATE = "start.json"
+#: A published snapshot's note of the start that it came from, a JSON object ``{"start": <absolute path>}``. The
+#: snapshot's other files are the weights that serving loads; the rollout's Megatron checkpoint, with its optimizer
+#: state when the run saved it, stays in the save root while retention keeps it.
+PUBLISHED_START = "reef-slime-start.json"
 
 
 def check_objective_state(objective: str | None, algorithm_state: Mapping[str, Any], owner: str) -> None:
@@ -100,6 +104,27 @@ class SlimeStart:
         return self.algorithm_state if self.objective == objective else {}
 
 
+def write_published_start(artifact_dir: Path, start_dir: Path) -> None:
+    """Note in the snapshot ``artifact_dir`` the start ``start_dir`` that it came from (``PUBLISHED_START``)."""
+    write_json(artifact_dir / PUBLISHED_START, {"start": str(start_dir)})
+
+
+def published_start(artifact_dir: Path) -> str:
+    """The start that the snapshot in ``artifact_dir`` came from: the absolute path that ``PUBLISHED_START`` holds.
+
+    ``ValueError``: the snapshot holds no such note, as a snapshot of another backend, or one that a Slime component
+    published before it wrote the note.
+    """
+    value = read_json(artifact_dir / PUBLISHED_START)
+    start = None if value is None else value.get("start")
+    if not isinstance(start, str) or not Path(start).is_absolute():
+        raise ValueError(
+            f"{artifact_dir} is not a snapshot that a Slime component published: it has no {PUBLISHED_START}, "
+            "which snapshots published before Reef wrote it also lack"
+        )
+    return start
+
+
 @dataclass(frozen=True)
 class SlimeRound:
     """One rollout of a job: the run of optimizer steps that the workers train and save as one checkpoint.
@@ -107,8 +132,9 @@ class SlimeRound:
     ``rollout_id`` is the non-negative id that names the rollout's Megatron
     iteration and Hugging Face export. ``step`` is a positive job progress count: cumulative optimizer steps for
     external-data jobs, or cumulative rollouts for native dataset jobs. ``schedule_state`` is the learning-rate
-    schedule's progress before the rollout and ``next_schedule`` after it:
-    both are ``None`` (Slime's configured scheduler), or both are set.
+    schedule's progress before the rollout. ``next_schedule`` assumes all planned steps succeeded.
+    Recovery uses it if Megatron saved the rollout before Reef recorded its schedule state.
+    Both are ``None`` when Slime's own scheduler sets the rate.
     ``objective`` and ``algorithm_state`` are the
     objective state that the rollout's start records, with the same
     condition as in ``SlimeStart``: the job's next state on its last rollout,
@@ -147,7 +173,8 @@ def write_rollout_start(
 
     The runner supplies a validated, non-symlink Hugging Face directory.
     Full-weight artifacts use that directory directly. LoRA artifacts copy its
-    files into the start's ``release/adapter`` directory. The start records the
+    files into the start's ``release/adapter`` directory. The artifact directory also notes the start
+    (``write_published_start``), so a job can train from the snapshot. The start records the
     supplied schedule and the rollout's objective state before returning.
     """
     start_dir = starts_root / f"rollout_{rollout.rollout_id}"
@@ -156,6 +183,7 @@ def write_rollout_start(
         artifact_dir = start_dir / "release"
         shutil.rmtree(artifact_dir, ignore_errors=True)
         shutil.copytree(hf_directory, artifact_dir / ADAPTER_DIR)
+    write_published_start(artifact_dir, start_dir)
     SlimeStart(
         rollout.rollout_id,
         rollout.objective,
