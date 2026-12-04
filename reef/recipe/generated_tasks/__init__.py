@@ -12,42 +12,10 @@ generator's method:
 
 The samples class, ``GeneratedTaskSamples``, runs in the samples service and lives in
 ``reef.samples.generated_tasks`` with the generator contract, the generation runner, the
-training pool and the task results. The modules ``generator``, ``samples``, ``generation``,
-``results``, ``training``, ``pool`` and ``stages`` of this package keep their old paths importable.
+training pool and the task results.
 """
 
 from reef.recipe.generated_tasks.jobs import GeneratedTaskJobData
 from reef.recipe.generated_tasks.recipe import GeneratedTaskRecipe
-from reef.samples.generated_tasks.generator import (
-    FailedTask,
-    GeneratedTaskResult,
-    GeneratorState,
-    HeldOutTask,
-    RejectedTask,
-    RolledOutTask,
-    TaskGenerator,
-    TaskValidationResult,
-)
-from reef.samples.generated_tasks.samples import (
-    GeneratedTaskSamples,
-    GeneratedTaskSettings,
-    GeneratedTaskStage,
-    StoredGeneratorState,
-)
 
-__all__ = [
-    "FailedTask",
-    "GeneratedTaskJobData",
-    "GeneratedTaskRecipe",
-    "GeneratedTaskResult",
-    "GeneratedTaskSamples",
-    "GeneratedTaskSettings",
-    "GeneratedTaskStage",
-    "GeneratorState",
-    "HeldOutTask",
-    "RejectedTask",
-    "RolledOutTask",
-    "StoredGeneratorState",
-    "TaskGenerator",
-    "TaskValidationResult",
-]
+__all__ = ["GeneratedTaskJobData", "GeneratedTaskRecipe"]

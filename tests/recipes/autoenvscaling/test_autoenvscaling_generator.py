@@ -62,8 +62,8 @@ from reef.core.plugins import PluginConfigError
 from reef.core.tasks import HarborTask, read_harbor_task
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.service_config import service_config_from_mapping
-from reef.recipe.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.generated_tasks.generation import GenerationJob, complete_generation_count
 from reef.samples.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
 from reef.samples.generated_tasks.results import TaskRolloutResult, rollout_results

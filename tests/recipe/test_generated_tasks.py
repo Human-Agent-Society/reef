@@ -41,10 +41,11 @@ from reef.execution.jobs import SupportsReceipt
 from reef.inference.http import InferenceProxyRuntime
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.errors import RecipeConfigError
-from reef.recipe.generated_tasks import GeneratedTaskJobData, GeneratedTaskRecipe, GeneratedTaskStage
+from reef.recipe.generated_tasks import GeneratedTaskJobData, GeneratedTaskRecipe
 from reef.recipe.loading import load_recipe
 from reef.samples import NoSamples, NoStage, RecordSet, SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks import GeneratedTaskStage
 from reef.samples.generated_tasks.generation import DeliveryJob, GenerationJob, GenerationOutcome
 from reef.samples.generated_tasks.generator import (
     FailedTask,
@@ -1134,7 +1135,7 @@ def test_the_pipeline_section_configures_the_stages_and_builds_the_generator_onc
         environ,
         {
             "record2sample": {
-                "module": "reef.recipe.generated_tasks:GeneratedTaskSamples",
+                "module": "reef.samples.generated_tasks:GeneratedTaskSamples",
                 "config": {
                     "rounds": 1,
                     "generator_url": "http://g:8910",
@@ -1180,7 +1181,7 @@ def test_the_pipeline_section_configures_the_stages_and_builds_the_generator_onc
 
 def test_a_generator_without_the_task_storage_of_a_scenario_session_is_refused() -> None:
     generator = {"module": f"{SUPPORT_MODULE}:ScriptedGenerator"}
-    record2sample = {"module": "reef.recipe.generated_tasks:GeneratedTaskSamples", "config": {"generator": generator}}
+    record2sample = {"module": "reef.samples.generated_tasks:GeneratedTaskSamples", "config": {"generator": generator}}
     recipe = generated_pipeline_recipe({}, {"record2sample": record2sample})
     ScriptedGenerator.built.clear()
     with pytest.raises(PluginConfigError, match="generator needs the task storage of a scenario session"):
@@ -1192,7 +1193,7 @@ def test_a_generator_without_the_task_storage_of_a_scenario_session_is_refused()
     ("pipeline", "message"),
     [
         ({"record2sample": {"module": "reef.recipe.generated_tasks:GeneratedTaskJobData"}}, "inherits Samples"),
-        ({"record2samples": {"module": "reef.recipe.generated_tasks:GeneratedTaskSamples"}}, "unknown key"),
+        ({"record2samples": {"module": "reef.samples.generated_tasks:GeneratedTaskSamples"}}, "unknown key"),
     ],
 )
 def test_a_pipeline_section_that_names_no_usable_stage_is_refused(pipeline: Mapping[str, Any], message: str) -> None:
@@ -1205,7 +1206,7 @@ def test_a_pipeline_section_that_names_no_usable_stage_is_refused(pipeline: Mapp
     [
         (f"{SUPPORT_MODULE}:ScriptedGenerator.missing", "cannot import recipe.samples.generator"),
         ("reef.recipe.generated_tasks:GeneratedTaskRecipe", "must name a class that inherits TaskGenerator"),
-        ("reef.recipe.generated_tasks:TaskGenerator", "names an abstract class"),
+        ("reef.samples.generated_tasks:TaskGenerator", "names an abstract class"),
     ],
 )
 def test_a_generator_setting_that_names_no_usable_generator_is_refused(generator: str, message: str) -> None:
@@ -1214,7 +1215,7 @@ def test_a_generator_setting_that_names_no_usable_generator_is_refused(generator
         {},
         {
             "record2sample": {
-                "module": "reef.recipe.generated_tasks:GeneratedTaskSamples",
+                "module": "reef.samples.generated_tasks:GeneratedTaskSamples",
                 "config": {"generator": {"module": generator}},
             }
         },

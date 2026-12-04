@@ -7,7 +7,6 @@ A deployment selects the recipe as ``reef.recipe.sft:SFTRecipe``. Its
   ``reef.core.reports.TeacherContextReport``.
 - ``jobs``: control. ``SFTJobData`` puts the samples into job data, together with
   uploaded ATIF trajectories and imported train tasks.
-- ``stages`` and ``samples``: the old paths of these classes, which stay importable.
 
 The samples class, ``SFTSamples`` with its config ``SFTSettings``, lives in ``reef.samples.sft``. It makes each
 report its own record set, never drops a sample as stale, and makes the sample of the recorded request and the
@@ -20,6 +19,5 @@ Another recipe can select it for a job with the job parameter ``objective``.
 
 from reef.recipe.sft.jobs import SFTJobData
 from reef.recipe.sft.recipe import SFTRecipe
-from reef.samples.sft import SFTSamples, SFTSettings
 
-__all__ = ["SFTJobData", "SFTRecipe", "SFTSamples", "SFTSettings"]
+__all__ = ["SFTJobData", "SFTRecipe"]

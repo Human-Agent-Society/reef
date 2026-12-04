@@ -15,8 +15,8 @@ from recipes.beta.spade import SpadeTaskGenerator
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import read_harbor_task, write_harbor_task
-from reef.recipe.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.generated_tasks.generation import GenerationJob
 from reef.samples.generated_tasks.generator import (
     FailedTask,

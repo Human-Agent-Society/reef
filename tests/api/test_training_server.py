@@ -175,7 +175,7 @@ def test_service_config_preserves_the_activation_section() -> None:
 @pytest.mark.unit
 def test_service_config_reads_the_pipeline_section() -> None:
     section = {
-        "record2sample": {"module": "reef.recipe.generated_tasks:GeneratedTaskSamples", "config": {"rounds": 1}}
+        "record2sample": {"module": "reef.samples.generated_tasks:GeneratedTaskSamples", "config": {"rounds": 1}}
     }
 
     args = deploy.service_config_from_mapping({"reef": {"recipe": SAO_RECIPE}, "pipeline": section})
@@ -376,7 +376,7 @@ def test_build_dispatcher_hands_the_pipeline_section_to_the_recipe(stub_reposito
     generator = {"module": "tests.recipe.test_generated_tasks:ScriptedGenerator", "config": {"count": 1}}
     pipeline = {
         "record2sample": {
-            "module": "reef.recipe.generated_tasks:GeneratedTaskSamples",
+            "module": "reef.samples.generated_tasks:GeneratedTaskSamples",
             "config": {"generator": generator},
         },
     }

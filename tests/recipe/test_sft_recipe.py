@@ -21,7 +21,8 @@ from reef.core.trajectories import source_record_id
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
-from reef.recipe.sft import SFTJobData, SFTRecipe, SFTSamples, SFTSettings
+from reef.recipe.sft import SFTJobData, SFTRecipe
+from reef.samples.sft import SFTSamples, SFTSettings
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.store import NewItem
 from reef.train import PipelineContext
