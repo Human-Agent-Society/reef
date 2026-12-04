@@ -44,6 +44,7 @@ from reef.control.operations.collections import collection_tasks
 from reef.control.operations.data import DataAccess, DataStoreUnavailableError
 from reef.control.operations.evaluation_results import (
     CANCELLED_ERROR,
+    FAILURE_STOP_PREFIX,
     EvaluationResults,
     evaluation_progress,
     rollout_cancelled,
@@ -80,6 +81,7 @@ from reef.core.values import deep_merge
 from reef.evaluation.service.worker import (
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
+    RETRY_STOP_METADATA,
     RETRY_WAIT_METADATA,
     EvaluationRollout,
     TreeHarness,
@@ -641,6 +643,20 @@ class ArtifactEvaluations:
                     scenario,
                     request.max_concurrent_rollouts,
                 )
+            if resumes:
+                for item in items:
+                    if item.metadata.get(RETRY_STOP_METADATA):
+                        self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_STOP_METADATA, False)
+            elif (
+                stored.error is not None
+                and stored.error.startswith(FAILURE_STOP_PREFIX)
+                and len(items) < total
+                and not any(rollout_cancelled(item) for item in items)
+            ):
+                # The prefix scheduler reads the first rollout before admission. A retried rollout must
+                # also retain the stop if queue retention removes an older completed item during the retry.
+                for item_id in dict.fromkeys(item.id for item in (items[0], *again)):
+                    self.queue.write_metadata(EVALUATIONS_QUEUE, item_id, RETRY_STOP_METADATA, total - len(items))
             # An ended evaluation runs before its rollouts change, so the settle that follows each change sees it
             # running.
             reopened = current.store.evaluations.reopen(evaluation_id) if ended else stored
