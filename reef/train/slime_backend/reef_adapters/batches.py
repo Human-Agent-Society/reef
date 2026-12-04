@@ -74,8 +74,8 @@ def rank_step_counts(
     return counts
 
 
-def check_step_counts(step_counts: Sequence[int], global_batch_sizes: Sequence[int]) -> int:
-    """Raise ``RuntimeError`` when a step of Slime's plan of a rollout trains no token, and return the planned samples.
+def check_step_counts(step_counts: Sequence[int], global_batch_sizes: Sequence[int]) -> None:
+    """Raise ``RuntimeError`` when a step of Slime's plan of a rollout trains no token.
 
     ``step_counts`` is the sum of ``rank_step_counts`` over the data-parallel ranks, and ``global_batch_sizes``
     holds the rollouts of each step. A removed sample has no token with loss: Slime zeroes its loss mask.
@@ -87,7 +87,6 @@ def check_step_counts(step_counts: Sequence[int], global_batch_sizes: Sequence[i
                 f"optimizer step {step} of the rollout trains nothing: it has {rollouts} rollouts and "
                 f"{samples} samples, {without_loss} of them removed or fully masked, and 0 tokens with loss"
             )
-    return sum(samples for samples, _, _ in steps)
 
 
 class TrainingBatchProcessor:

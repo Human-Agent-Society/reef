@@ -122,8 +122,9 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
 
         Each data-parallel rank holds a part of each step, so the ranks sum their counts first. ``raw_reward`` holds
         one entry per sample that Slime converted; Reef's own data carries none. A plan that leaves out converted
-        samples only logs a warning: a rollout function or a filter can return a rollout count that is not a
-        multiple of the step, and Slime then drops the trailing rollouts by design.
+        samples only logs a warning. Startup refuses such a plan for Slime's built-in rollout function
+        (``check_rollout_fills_steps``), so only another rollout function, whose sample count Reef cannot know
+        before the rollout, gets here.
         """
         loss_masks = rollout_data["loss_masks"]
         loss_token_counts = torch.stack([mask.sum() for mask in loss_masks]).tolist()
@@ -132,13 +133,16 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         )
         summed = torch.tensor(counts, dtype=torch.long, device=loss_masks[0].device)
         torch.distributed.all_reduce(summed, group=mpu.get_data_parallel_group())
-        planned = check_step_counts(summed.tolist(), rollout_data["global_batch_sizes"])
+        step_counts = summed.tolist()
+        check_step_counts(step_counts, rollout_data["global_batch_sizes"])
+        # The first of each step's three counts is its samples.
+        planned = sum(step_counts[0::3])
         converted = len(rollout_data.get("raw_reward", ()))
         if planned < converted and torch.distributed.get_rank() == 0:
             logger.warning(
                 "Slime's step plan of the rollout trains %d of its %d samples, in steps of %s rollouts: Slime drops "
-                "the rollouts after the last full step. Set --rollout-batch-size times --n-samples-per-prompt to a "
-                "multiple of --global-batch-size",
+                "the rollouts after the last full step. Make the rollout function return a multiple of "
+                "--global-batch-size samples",
                 planned,
                 converted,
                 list(rollout_data["global_batch_sizes"]),

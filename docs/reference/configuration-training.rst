@@ -65,6 +65,8 @@ Use these training and recipe options:
 - Set ``rollout-num-gpus`` for separate GPUs or ``colocate`` to share training GPUs. LoRA actors cannot use rollout engines.
 - Use the built-in algorithm ``slime_dataset`` for the deployment's jobs. It accepts task and dataset jobs.
   Both require an estimator without a critic, such as ``grpo``. They refuse ``advantage-estimator: ppo`` and ``use-critic``.
+  With Slime's built-in rollout function, ``global-batch-size`` must divide ``rollout-batch-size * n-samples-per-prompt``, or startup fails.
+  Otherwise Slime would drop the samples after the last full optimizer step.
 - Each job runs ``ceil(tasks / rollout-batch-size)`` rollout iterations. The last batch repeats tasks to fill it. ``save_interval`` counts iterations.
 - Engines accept system, user and assistant text only. Slime supplies temperature, top-p, top-k, stop conditions and the trial seed.
   Trial settings override matching agent options. The smallest agent, trial or job response-token limit applies.
@@ -77,7 +79,6 @@ Use these training and recipe options:
 - Install Harbor and the selected environment on the Ray actor's host. Set ``agent_host`` for sandboxed agents.
   The actor inherits E2B credentials, API and sandbox URLs, domain, and Modal credentials from the training service.
 
-Set ``global-batch-size`` to a divisor of ``rollout-batch-size * n-samples-per-prompt`` so every trial fits in an optimizer step.
 Set optimizer and learning-rate options in Slime. Use at least two samples per prompt with GRPO.
 Leave task generation and scoring to Reef. Custom data sources and generation functions conflict with Harbor task jobs.
 
@@ -97,6 +98,5 @@ Reef checks the prompt count after Slime applies its length limit. Choose a batc
 An incompatible dataset fails before generation. Oversampling and rollout filters can change which prompts contribute to training.
 ``save_interval`` counts rollout iterations. Omit it to save only at job end.
 Set Slime's dataset and reward plugin options under ``training.options``. Reef sets ``data-source-path`` from the request.
-
-Slime drops trailing rollouts that do not fill a step. Choose ``rollout-batch-size`` times ``n-samples-per-prompt`` as a multiple of ``global-batch-size``.
-When Slime drops converted samples, the worker logs the planned and converted sample counts.
+A custom ``rollout-function-path`` can return any number of samples, so startup cannot check it.
+When Slime drops samples of such a rollout after the last full optimizer step, the worker logs the planned and converted sample counts.
