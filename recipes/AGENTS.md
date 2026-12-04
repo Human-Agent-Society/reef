@@ -18,7 +18,7 @@ One or two sentences: what the recipe is, and the paper or method it follows, wi
 
 ## What it trains
 
-The weights or the harness, the feedback that it reads, and the objective or the method.
+The weights or the harness, the feedback that it reads, and the algorithm.
 
 ## When to use it
 
@@ -173,8 +173,9 @@ storage:
   artifact-cache-dir: ${REEF_WORK}/artifact-cache
 ```
 
-Training examples put native training flags in `training.options`, engine flags in
-`inference.options`, and inference GPU capacity/parallelism in `inference.num-gpus`
+Training examples put the settings of the recipe's classes in `recipe.samples`,
+`recipe.jobs` and `recipe.algorithm`, other native training flags in
+`training.options`, engine flags in `inference.options`, and inference GPU capacity/parallelism in `inference.num-gpus`
 and `inference.tensor-parallel-size`; Reef assembles their worker topology. Do not add `service` or `services` to Reef YAML. HTTP
 settings belong in `reef`. Deploy method-owned servers independently and pass
 their endpoints through recipe fields; Reef coordinates only native inference

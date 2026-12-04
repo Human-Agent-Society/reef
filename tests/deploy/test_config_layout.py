@@ -4,21 +4,37 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import importlib
+from pathlib import Path
 
 import pytest
 import yaml
 
-from reef.deploy import orchestrator
-from reef.deploy.cli import _apply_overrides, _parse_overrides
-from reef.deploy.config_utils import DeployConfigError, load_config
-from reef.deploy.deployment_config import (
+from reef.config.layout import (
     component_config_arguments,
+    name_recipe_classes,
     normalize_component_config,
     normalize_component_layout,
     translate_layout,
     translate_references,
 )
-from reef.deploy.service_config import normalize_service_config, service_config_from_mapping
+from reef.config.loading import DeployConfigError, load_config
+from reef.config.parsing import normalize_service_config, service_config_from_mapping
+from reef.core.activation import ActivationRule
+from reef.core.reports import report_class_for
+from reef.deploy import orchestrator
+from reef.deploy.cli import _apply_overrides, _parse_overrides
+from reef.evaluation.activation import (
+    AlwaysActivate,
+    EvaluationActivation,
+    activation_reference,
+    build_activation_rule,
+)
+from reef.recipe.base import Recipe, WeightTrainingRecipe
+from reef.recipe.stages import PipelineSettings
+from reef.train.objectives import RecipeObjectives
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 from reef.execution.executor.arguments import native_arguments
 
 
@@ -233,6 +249,109 @@ def test_recipe_config_refuses_a_stage_setting(tmp_path):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
+def test_the_recipe_section_holds_the_settings_of_the_recipe_s_stages_and_algorithm(tmp_path):
+    raw = {
+        "inference": {"model-path": "/models/demo"},
+        "recipe": {
+            "implementation": "recipes.sao.recipe:SAORecipe",
+            "samples": {"max-artifact-lag": 2},
+            "jobs": {"job-samples": 4},
+            "algorithm": {"lambda-alpha": 0.5},
+        },
+        "pipeline": {"record2sample": {"module": "recipes.sao.samples:SAOSamples"}},
+        "training": {"options": {"global-batch-size": 4}},
+    }
+    config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+    settings = service_config_from_mapping(config)
+    # The file names the samples class under the older key record2sample; the resolved section has the new keys.
+    # The jobs stage names the recipe's own class (RFC #1861).
+    assert settings.pipeline_settings == {
+        "samples": {"module": "recipes.sao.samples:SAOSamples", "config": {"max-artifact-lag": 2}},
+        "jobs": {"module": "recipes.sao.jobs:SAOJobData", "config": {"job-samples": 4}},
+    }
+    assert settings.algorithm_options == {"lambda-alpha": 0.5}
+
+    overrides = {"recipe.jobs.job-samples": "8", "recipe.algorithm.lambda-alpha": "0.25"}
+    config, _ = orchestrator.resolve_deployment_config(raw, overrides, tmp_path / "config.yaml")
+    settings = service_config_from_mapping(config)
+    assert settings.pipeline_settings["jobs"] == {
+        "module": "recipes.sao.jobs:SAOJobData",
+        "config": {"job-samples": 8},
+    }
+    assert settings.algorithm_options == {"lambda-alpha": 0.25}
+
+    raw["pipeline"] = {"sample2job": {"config": {"job-samples": 2}}}
+    with pytest.raises(DeployConfigError, match=r"recipe\.jobs and pipeline\.jobs\.config both set"):
+        orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+
+
+def test_the_older_key_recipe_objective_still_sets_the_algorithm_s_options(tmp_path):
+    raw = {
+        "inference": {"model-path": "/models/demo"},
+        "recipe": {
+            "implementation": "recipes.sao.recipe:SAORecipe",
+            "jobs": {"job-samples": "${recipe.objective.batch}"},
+            "objective": {"lambda-alpha": 0.5, "batch": 4},
+        },
+        "training": {"options": {"global-batch-size": 4}},
+    }
+    config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+    settings = service_config_from_mapping(config)
+    assert settings.algorithm_options == {"lambda-alpha": 0.5, "batch": 4}
+    # A reference to the older key resolves too.
+    assert settings.pipeline_settings["jobs"] == {
+        "module": "recipes.sao.jobs:SAOJobData",
+        "config": {"job-samples": "4"},
+    }
+
+    overrides = {"recipe.objective.lambda-alpha": "0.25"}
+    config, _ = orchestrator.resolve_deployment_config(raw, overrides, tmp_path / "config.yaml")
+    assert service_config_from_mapping(config).algorithm_options["lambda-alpha"] == 0.25
+
+    raw["recipe"]["algorithm"] = {"lambda-alpha": 0.1}
+    with pytest.raises(DeployConfigError, match=r"recipe\.algorithm and recipe\.objective both set"):
+        orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+
+
+def test_a_backend_without_algorithm_options_refuses_them(tmp_path):
+    raw = {
+        "inference": {"model-path": "Qwen/Qwen3-8B"},
+        "recipe": {"implementation": "recipes.minimal.recipe:MinimalRecipe", "algorithm": {"label-smoothing": 0.1}},
+        "training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "tinker")}},
+    }
+    with pytest.raises(DeployConfigError, match=r"tinker takes no recipe\.algorithm options"):
+        orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+
+
+@pytest.mark.parametrize(
+    ("guide", "least_blocks"),
+    [("user-guide/production.rst", 4), ("developer-guide/production-interfaces.rst", 9)],
+)
+def test_the_settings_that_the_production_guide_shows_are_settings_of_reef(guide, least_blocks):
+    """Each YAML block of "Run Reef in production" and of "Production interfaces" holds only sections and keys that
+    the deployment layout takes. A block that shows a harness adapter's descriptor is no deployment file."""
+    from pathlib import Path
+
+    from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
+
+    root = Path(__file__).resolve().parents[2]
+    descriptors = [
+        stripped_lines(path.read_text(encoding="utf-8"))
+        for path in (root / "reef" / "harness" / "adapters").glob("*/adapter.yaml")
+    ]
+    blocks = [
+        block
+        for block in code_blocks((root / "docs" / guide).read_text(encoding="utf-8"), "yaml")
+        if not any(holds(descriptor, stripped_lines(block)) for descriptor in descriptors)
+    ]
+    assert len(blocks) >= least_blocks
+    for block in blocks:
+        # The layout refuses a section or a key that no setting declares.
+        translate_layout(yaml.safe_load(block))
+    with pytest.raises(DeployConfigError, match=r"unknown config fields: storage\.record-store"):
+        translate_layout({"storage": {"record-store": "postgres"}})
+
+
 def test_automatic_stack_rejects_unused_training_options(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump({"training": {"options": {"lr": 1e-6}}}))
@@ -423,7 +542,7 @@ def test_the_evaluation_section_names_a_task_template_builder_plugin() -> None:
         service_config_from_mapping(translate_layout({"reef": {"token": "t"}})).evaluation_task_template_builder
         is None
     )
-    builder = "reef.evaluation.task_templates:DockerfileTemplateBuilder"
+    builder = "reef.evaluation.service.task_templates:DockerfileTemplateBuilder"
     resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"task_template_builder": builder}})
     assert service_config_from_mapping(resolved).evaluation_task_template_builder == builder
 
@@ -466,3 +585,91 @@ def test_the_evaluation_section_requires_prepared_templates_only_when_it_says_so
         service_config_from_mapping(resolved)
     with pytest.raises(ValueError, match=r"evaluation\.require_prepared_templates must be true or false"):
         dataclasses.replace(default, evaluation_require_prepared_templates="yes")
+
+
+def recipe_classes_of_the_repository() -> list[type[Recipe]]:
+    """The recipe classes of the built-in recipes and of each cookbook ``recipe.py``."""
+    modules = [
+        "reef.recipe.dataset",
+        "reef.recipe.generated_tasks",
+        "reef.recipe.sft",
+        "reef.recipe.harness",
+        *(
+            ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts)
+            for path in (REPO_ROOT / "recipes").rglob("recipe.py")
+        ),
+    ]
+    classes: list[type[Recipe]] = []
+    for name in modules:
+        module = importlib.import_module(name)
+        classes.extend(
+            value
+            for value in vars(module).values()
+            if isinstance(value, type) and issubclass(value, Recipe) and value.__module__ == name
+        )
+    return classes
+
+
+@pytest.mark.parametrize("recipe_type", recipe_classes_of_the_repository(), ids=lambda recipe: recipe.__qualname__)
+def test_the_named_classes_and_rule_are_the_ones_the_recipe_builds(recipe_type):
+    named = name_recipe_classes({"reef": {"recipe": f"{recipe_type.__module__}:{recipe_type.__qualname__}"}})
+    stages = PipelineSettings.from_setting(named["pipeline"], spec=recipe_type.pipeline_spec(), environ={})
+    assert stages == PipelineSettings.from_setting(None, spec=recipe_type.pipeline_spec(), environ={})
+    report = named.get("report")
+    assert (None if report is None else report_class_for(report)) is recipe_type.report
+    rule = build_activation_rule(activation_reference(named["activation"]))
+    evaluation = recipe_type.evaluation if issubclass(recipe_type, WeightTrainingRecipe) else AlwaysActivate
+    if issubclass(evaluation, ActivationRule):
+        assert type(rule) is evaluation
+    else:
+        assert isinstance(rule, EvaluationActivation) and type(rule.evaluation) is evaluation
+    objectives = named["reef"].get("training_objectives")
+    if issubclass(recipe_type, WeightTrainingRecipe):
+        assert {backend: RecipeObjectives.from_json(value) for backend, value in objectives.items()} == (
+            recipe_type.objectives
+        )
+    else:
+        assert objectives is None
+
+
+def test_each_component_of_a_composite_names_its_stage_classes_and_a_bare_name_names_none(tmp_path):
+    inference = {"upstream-url": "http://127.0.0.1:9", "upstream-model": "demo"}
+    raw = {
+        "recipe": {
+            "implementation": "reef.recipe.composite:CompositeRecipe",
+            "config": {
+                "components": {
+                    "weights": {
+                        "implementation": "reef.recipe.sft:SFTRecipe",
+                        "config": {"pipeline": {"sample2job": {"config": {"job_samples": 8}}}},
+                    },
+                    "records": {"implementation": "recipe"},
+                }
+            },
+        },
+        "inference": inference,
+    }
+    components = orchestrator.resolve_config(raw, None, tmp_path / "config.yaml").config["reef"]["components"]
+    assert components["weights"]["report"] == "reef.core.reports.teacher_context:TeacherContextReport"
+    assert "report" not in components["records"]
+    assert components["weights"]["config"]["pipeline"] == {
+        "samples": {"module": "reef.samples.sft:SFTSamples"},
+        "jobs": {"module": "reef.train.sample2job.sft:SFTJobData", "config": {"job_samples": 8}},
+    }
+    assert components["records"]["config"]["pipeline"] == {
+        "samples": {"module": "reef.samples.base:NoSamples"},
+        "jobs": {"module": "reef.train.sample2job.base:NoJobData"},
+    }
+    # A bare name is the record-only recipe or a preset, which sets its stages in its own file.
+    assert (
+        "pipeline" not in orchestrator.resolve_config({"inference": inference}, None, tmp_path / "config.yaml").config
+    )
+
+
+def test_recipe_report_names_the_report_type_that_replaces_the_recipe_s(tmp_path):
+    raw = {
+        "recipe": {"implementation": "reef.recipe.sft:SFTRecipe", "report": "reef.core.reports:ScoredRolloutReport"},
+        "inference": {"upstream-url": "http://127.0.0.1:9", "upstream-model": "demo"},
+    }
+    config = orchestrator.resolve_config(raw, None, tmp_path / "config.yaml").config
+    assert service_config_from_mapping(config).report_setting == "reef.core.reports:ScoredRolloutReport"

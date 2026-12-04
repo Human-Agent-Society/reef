@@ -5,20 +5,22 @@ from types import SimpleNamespace
 import pytest
 from tests.support.chat_templates import CharTemplate
 
-from recipes.opd import OPDRecipe, OPDSamples, OPDSettings
-from recipes.opd.slime import OpdObjective, OpdSettings
+from recipes.opd import OPDRecipe, OPDSamples
+from recipes.opd.slime.algorithm import OpdAlgorithm, OpdSettings
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
-from reef.core.chat_rendering import TeacherRequest, rendered_job_data
 from reef.core.reports import TeacherContextReport
+from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.recipe.loading import build_recipe
 from reef.samples.context import PipelineContext
-from reef.train.pipeline import TrainingPipeline
+from reef.samples.distill import DistillSamplesSettings
 from reef.train.sample2job import DistillJobData
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
-from reef.train.slime_backend.distill import settings_from_args
-from reef.train.slime_backend.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend.objectives.distill import settings_from_args
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 
 #: The objectives and loss families that the OPD recipe provides on Slime.
@@ -32,7 +34,7 @@ def opd_pipeline(max_teacher_tokens: int = 0) -> TrainingPipeline:
     context = PipelineContext("math", TeacherContextReport)
     return TrainingPipeline(
         context,
-        record2sample=OPDSamples(context, OPDSettings(max_teacher_tokens=max_teacher_tokens)),
+        samples=OPDSamples(context, DistillSamplesSettings(max_teacher_tokens=max_teacher_tokens)),
         sample2job=DistillJobData(context, 1, None),
     )
 
@@ -112,14 +114,32 @@ def test_recipe_resolves_and_rejects_multiple_epochs() -> None:
     assert isinstance(recipe, OPDRecipe)
     assert recipe.report_type is TeacherContextReport
     assert recipe.default_parameters()["trajectory"] == {"objective": "opd"}
-    assert OpdObjective.loss_family == "opd"
-    pipeline = recipe.stages().build(PipelineContext("math", TeacherContextReport))
-    assert isinstance(pipeline.record2sample, OPDSamples)
-    assert pipeline.record2sample.exclusive_sources, "each report owns its inference records"
+    assert OpdAlgorithm.loss_family == "opd"
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("math", TeacherContextReport))
+    assert isinstance(pipeline.samples, OPDSamples)
+    assert pipeline.samples.exclusive_sources, "each report owns its inference records"
     assert isinstance(pipeline.sample2job, DistillJobData)
-    assert OpdObjective.rollout_unit == "sample"
+    assert OpdAlgorithm.rollout_unit == "sample"
+    # A job's ``objective`` parameter ``opd`` resolves to the recipe's algorithm class.
+    algorithm = resolve_objective("opd", OPD)
+    assert OPD.objectives == OPD.loss_families == {"opd": "recipes.opd.slime.algorithm:OpdAlgorithm"}
     with pytest.raises(ValueError, match="epochs"):
-        OpdObjective().validate_scheduling(StepScheduling(epochs=2))
+        algorithm.validate_scheduling(StepScheduling(epochs=2))
+
+
+@pytest.mark.unit
+def test_algorithm_trains_every_job_and_refuses_a_job_without_samples(processor: TrainingPipeline) -> None:
+    algorithm = resolve_objective("opd", OPD)
+    processor.push(inference())
+    processor.push(report())
+    batch = processor.build_job_data(1)
+
+    signal = algorithm.prepare_job(batch, {"steps": 2})
+
+    assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
+    assert signal.metrics == {"steps": 3, "samples": 1}
+    with pytest.raises(ValueError, match="OPD requires student rollouts"):
+        algorithm.prepare_job(JobData("math:data:2"), {"steps": 3})
 
 
 @pytest.mark.unit

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -11,38 +13,57 @@ import pytest
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
-from tests.slime_backend.test_slime_component import Stack, batch_for, parameters
+from tests.support import slime_stack
 from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
+from tests.support.slime_stack import Stack, batch_for, parameters
 
 from reef.core.job_data import JobData, TaskSample
 from reef.execution.executor.placement import GpuBundles
+from reef.storage.data.job_data import LocalJobData
 from reef.storage.durable_files import read_json
 from reef.train.component import TrainingJob
 from reef.train.slime_backend import rollout_group as rollout_group_module
 from reef.train.slime_backend.dataset import DATASET_FILE
-from reef.train.slime_backend.harbor_rollouts import TASK_ROLLOUTS_FILE, TaskJobSource
-from reef.train.slime_backend.objectives import SlimeObjective
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
+from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
+from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
+from reef.train.slime_backend.rollouts import TASK_ROLLOUTS_FILE, TaskJobSource
 
 OBJECTIVE = "slime_dataset"
-FAMILY = "reef.train.slime_backend.native:SlimeNativeAlgorithm"
+FAMILY = "reef.train.slime_backend.objectives.native:SlimeNativeAlgorithm"
 HARBOR = {"environment": "modal", "concurrency": 4}
 
 
 class TaskRolloutGroup(SlimeRolloutGroup):
-    """The serving session's engines: each rollout writes the results that the rollout manager would write.
+    """Stand in for the serving engines and write the rollout manager's result records.
 
-    ``outcomes`` holds one ``(group_index, assembled)`` list per rollout; the default is a group of two samples.
+    ``events`` receives the engine calls in order. ``root`` locates the task source.
+    ``records`` collects the task source read on each generate call.
+    ``outcomes`` is an initially empty queue of rollouts in the order to generate them.
+    Each rollout is an ordered sequence of trial pairs and may be empty.
+    Repeated pairs are allowed. A pair holds a nonnegative integer group index and a reward.
+    A finite float reward, including zero, produces an assembled result.
+    A reward of None reports a trial that did not produce a score or an assembled result.
     """
 
-    def __init__(self, events: list[str], root: Path, outcomes: list[list[tuple[int, bool]]] | None = None) -> None:
+    def __init__(self, events: list[str], root: Path) -> None:
         super().__init__(SimpleNamespace(manager=None), colocated=True, router_url="http://router:3000")
         self.events = events
         self.root = root
-        self.outcomes = outcomes or []
-        # The data source's record when each rollout generated.
+        self.outcomes: list[tuple[tuple[int, float | None], ...]] = []
         self.records: list[dict[str, Any]] = []
+
+    def queue_outcomes(self, *outcomes: list[tuple[int, float | None]]) -> None:
+        """Validate all trial pairs, then append a copy of each rollout to the queue."""
+        for outcome in outcomes:
+            for group_index, reward in outcome:
+                if type(group_index) is not int or group_index < 0:
+                    raise ValueError("A trial group index must be a nonnegative integer.")
+                if reward is not None and (type(reward) is not float or not math.isfinite(reward)):
+                    raise ValueError("A trial reward must be a finite float or None.")
+        self.outcomes.extend(tuple(outcome) for outcome in outcomes)
 
     def sync(self, actor_group) -> None:
         self.events.append("sync")
@@ -51,18 +72,23 @@ class TaskRolloutGroup(SlimeRolloutGroup):
         self.events.append("release")
 
     def generate(self, rollout_id: int) -> str:
+        """Remove the first queued rollout, write its results, and return ``rollout-data-{rollout_id}``.
+
+        If the queue is empty, write two trials in group 0, each with reward 1.0.
+        """
         self.events.append(f"generate:{rollout_id}")
         record = read_json(self.root / DATASET_FILE)
         self.records.append(record)
         source = TaskJobSource.from_record(record)
-        outcome = self.outcomes.pop(0) if self.outcomes else [(0, True), (0, True)]
+        outcome = self.outcomes.pop(0) if self.outcomes else ((0, 1.0), (0, 1.0))
         with open(Path(source.job_directory) / TASK_ROLLOUTS_FILE, "a", encoding="utf-8") as results:
-            for group_index, assembled in outcome:
+            for group_index, reward in outcome:
+                assembled = reward is not None
                 result = {
                     "token": source.token,
                     "task": source.tasks[0][0],
                     "group_index": group_index,
-                    "reward": 1.0 if assembled else None,
+                    "reward": reward,
                     "assembled": assembled,
                     "error": "" if assembled else "the sandbox did not start",
                 }
@@ -82,9 +108,8 @@ def task(root: Path, name: str) -> TaskSample:
 @pytest.fixture
 def task_stack(tmp_path, monkeypatch):
     """A Slime component on the slime family, with a fake rollout group."""
-    from tests.slime_backend import test_slime_component
 
-    original = test_slime_component.worker_args
+    original = slime_stack.worker_args
 
     def worker_args(tmp_path, **overrides):
         return original(
@@ -98,7 +123,7 @@ def task_stack(tmp_path, monkeypatch):
             },
         )
 
-    monkeypatch.setattr(test_slime_component, "worker_args", worker_args)
+    monkeypatch.setattr(slime_stack, "worker_args", worker_args)
     events: list[str] = []
     group = TaskRolloutGroup(events, tmp_path)
     stack = Stack(
@@ -124,6 +149,19 @@ def task_job(stack: Stack, root: Path, *, count: int = 3, save_interval: int | N
 
 
 @pytest.mark.unit
+def test_a_task_job_leaves_the_actors_update_count_out_of_its_metrics(tmp_path, task_stack) -> None:
+    from reef.train.slime_backend.reef_adapters.worker_hooks import OPTIMIZER_UPDATES_METRIC
+
+    stack, _, _ = task_stack
+    stack.group.rank_metrics = [{"rollout/raw_reward": 0.25, OPTIMIZER_UPDATES_METRIC: 1}]
+    stack.component.submit(task_job(stack, tmp_path, count=2))
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    assert OPTIMIZER_UPDATES_METRIC not in status.metrics
+    assert all(OPTIMIZER_UPDATES_METRIC not in checkpoint.metrics for checkpoint in status.checkpoints)
+
+
+@pytest.mark.unit
 def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tmp_path, task_stack) -> None:
     stack, events, group = task_stack
     job = task_job(stack, tmp_path, count=3)
@@ -144,9 +182,27 @@ def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tm
 
 
 @pytest.mark.unit
+def test_a_task_reached_through_a_link_keeps_the_path_of_its_link(tmp_path, task_stack) -> None:
+    # A launcher links copied task files into the directory of the job's mounts, and gives the job that path
+    # (LocalJobData). Prepared task images name each task by it (TaskImages.for_task), not by the copy's real path.
+    stack, _, group = task_stack
+    copied = task(tmp_path / "copied", "task-0")
+    (tmp_path / "mounts").mkdir()
+    (tmp_path / "mounts" / "partition").symlink_to(tmp_path / "copied")
+    linked = tmp_path / "mounts" / "partition" / "task-0"
+    data = job_data_ref(JobData("tasks", (copied,)))
+    data = replace(data, reader=LocalJobData(data.path, (linked,)))
+    job = TrainingJob("job-0", "slime", stack.start, data, {"objective": OBJECTIVE, "harbor": HARBOR}, scenario="s")
+    stack.component.submit(job)
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    assert group.records[0]["tasks"] == [["task-0", str(linked)]]
+
+
+@pytest.mark.unit
 def test_a_group_left_with_two_samples_trains_with_the_others_removed(tmp_path, task_stack) -> None:
     stack, _, group = task_stack
-    group.outcomes = [[(0, True), (0, True), (1, False), (1, True)]]
+    group.queue_outcomes([(0, 1.0), (0, 1.0), (1, None), (1, 1.0)])
     stack.component.submit(task_job(stack, tmp_path, count=2))
     status = finished(stack.component, "job-0")
     assert status.state == "finished", status.error
@@ -154,25 +210,73 @@ def test_a_group_left_with_two_samples_trains_with_the_others_removed(tmp_path, 
 
 
 @pytest.mark.unit
+def test_checkpoint_rewards_compare_scored_trials_and_keep_scored_zeros(tmp_path, task_stack, monkeypatch) -> None:
+    stack, _, group = task_stack
+    group.queue_outcomes(
+        [(0, -0.8), (0, -0.6), (1, None), (1, None)],
+        [(0, -0.7), (0, -0.6), (1, -0.6), (1, -0.5)],
+        [(0, 0.8), (0, 0.6), (1, 0.0), (1, 0.0)],
+    )
+    worker_means = iter([-0.35, -0.6, 0.35])
+    monkeypatch.setattr(stack.group, "async_pop_metrics", lambda: [{"rollout/raw_reward": next(worker_means)}])
+    stack.component.submit(task_job(stack, tmp_path, count=6, save_interval=1))
+    status = finished(stack.component, "job-0")
+    assert status.state == "finished", status.error
+    scores = [checkpoint.metrics["rollout/raw_reward"] for checkpoint in status.checkpoints]
+    assert scores == pytest.approx([-0.7, -0.6, 0.35])
+    assert status.metrics["rollout/raw_reward"] == pytest.approx(0.35)
+    retention_scores = [read_json(stack.storage._record_path(i))["reward"] for i in range(3)]
+    assert retention_scores == pytest.approx([-0.7, -0.6, 0.35])
+    # Fit the latest pair, one older pair, and the reservation for a new pair.
+    reservation = stack.storage.validate_capacity()["reservation_bytes"]
+    stack.storage.config = RetentionSettings(
+        policy="best_reward", max_storage_bytes=reservation + 4, min_free_space_bytes=0
+    )
+    assert stack.storage.validate_capacity()["delete"] == [0]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "outcome",
     [
-        [(0, False), (0, False)],
+        [(0, None), (0, None)],
         # A group of one sample has advantage 0 with Slime's group baseline.
-        [(0, True), (0, False), (1, True), (1, False)],
+        [(0, 1.0), (0, None), (1, 1.0), (1, None)],
     ],
 )
 def test_a_rollout_with_no_group_to_train_fails_the_job_before_the_workers_train(
     tmp_path, task_stack, outcome
 ) -> None:
     stack, events, group = task_stack
-    group.outcomes = [outcome]
+    group.queue_outcomes(outcome)
     stack.component.submit(task_job(stack, tmp_path, count=2))
     status = finished(stack.component, "job-0")
     assert status.state == "failed" and "the sandbox did not start" in status.error
     assert stack.group.train_calls == [] and not status.checkpoints
     # The engines released their memory first.
     assert events == ["sync", "generate:0", "release"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure", [RuntimeError, SystemExit])
+def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_path, task_stack, monkeypatch, failure):
+    stack, events, group = task_stack
+
+    def generate(rollout_id):
+        assert rollout_id == stack.component.next_rollout_id
+        raise failure("generation stopped")
+
+    def release():
+        events.append("release")
+        raise RuntimeError("release failed")
+
+    monkeypatch.setattr(group, "generate", generate)
+    monkeypatch.setattr(group, "release", release)
+    job = task_job(stack, tmp_path)
+    with pytest.raises(failure, match="generation stopped"):
+        stack.component.run_slime_loop(job, tmp_path, 0, 1, None)
+    assert events == ["sync", "release"]
+    assert not stack.group.train_calls
 
 
 @pytest.mark.unit
@@ -196,6 +300,35 @@ def test_a_resumed_task_job_skips_the_rollouts_it_saved(tmp_path, task_stack, mo
     assert [rollout for rollout, _ in stack.group.train_calls] == [1]
     assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1, 2]
     assert metrics["rollout_samples"] == 4, "both drivers' rollouts report"
+
+
+@pytest.mark.unit
+def test_a_task_checkpoint_keeps_its_score_after_an_interrupted_save(tmp_path, task_stack, monkeypatch) -> None:
+    stack, _, group = task_stack
+    group.queue_outcomes([(0, -0.8), (0, -0.6), (1, None), (1, None)])
+    job = task_job(stack, tmp_path, count=2)
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+
+    def interrupt(*args, **kwargs) -> None:
+        raise OSError("checkpoint catalog unavailable")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(stack.storage, "complete", interrupt)
+        with pytest.raises(OSError, match="checkpoint catalog unavailable"):
+            stack.component.run(job, directory)
+
+    # A new driver loads the checkpoint that the first driver's workers saved.
+    restarted = Stack(tmp_path, start_rollout_id=1, loss_family=FAMILY, rollout_group=group, storage=stack.storage)
+    try:
+        metrics = restarted.component.run(job, directory)
+        (checkpoint,) = restarted.component.saved(directory)
+        assert checkpoint.metrics["rollout/raw_reward"] == pytest.approx(-0.7)
+        assert metrics["rollout/raw_reward"] == pytest.approx(-0.7)
+        assert read_json(stack.storage._record_path(0))["reward"] == pytest.approx(-0.7)
+        assert restarted.group.train_calls == []
+    finally:
+        restarted.component.close()
 
 
 @pytest.mark.unit
@@ -243,23 +376,40 @@ def test_slimes_options_that_cannot_work_refuse_a_task_job_at_submit(tmp_path, t
     assert events == []
 
 
-class ImportanceSamplingObjective(SlimeObjective):
-    """A method that a deployment provides, on the importance_sampling family."""
+@pytest.mark.unit
+@pytest.mark.parametrize("batch_size", [6, 12, 17])
+def test_task_job_refuses_a_batch_size_that_would_drop_trials(tmp_path, task_stack, batch_size) -> None:
+    stack, events, _ = task_stack
+    stack.args.rollout_batch_size = 4
+    stack.args.n_samples_per_prompt = 4
+    stack.args.global_batch_size = batch_size
+
+    with pytest.raises(ValueError, match="--global-batch-size"):
+        stack.component.submit(task_job(stack, tmp_path))
+    assert events == []
+
+
+class ImportanceSamplingObjective(ImportanceSamplingAlgorithm):
+    """A method that a deployment provides, on the importance_sampling family of its base."""
 
     name = "test-importance-sampling"
-    loss_family = "importance_sampling"
 
-    def prepare(self, data, state):
+    def prepare_job(self, data, state):
         raise AssertionError("a checked job prepares nothing")
 
 
-class ElsewhereObjective(SlimeObjective):
-    """A method whose loss family only another backend trains."""
+class ElsewhereObjective(SlimeAlgorithm):
+    """A method by reference whose loss family neither the recipe nor Slime's built-ins name, so that the driver
+    cannot find it by its family."""
 
     name = "elsewhere"
     loss_family = "only-on-another-backend"
+    loss_type = "policy_loss"
 
-    def prepare(self, data, state):
+    def validate_specific_args(self, args, source):
+        pass
+
+    def prepare_job(self, data, state):
         raise AssertionError("a refused job prepares nothing")
 
 

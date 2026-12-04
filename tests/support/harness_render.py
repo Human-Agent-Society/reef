@@ -5,7 +5,7 @@ literal constants, which the loader reads without running the code.
 ``native_tool``, ``native_hook`` and ``native_loop`` write one such file from
 its fields, and ``native_json`` writes a graph or an agent file, each as the
 one-entry mapping a test merges into a tree's files. ``NATIVE_SEED`` is the
-starter tree of the evolve-your-harness tutorial: its tools, its
+starter tree of the native adapter (``tests/harness/data/native_seed``): its tools, its
 ``loop_guard`` hook, its ``main`` graph and a skill. ``write_rendered``
 renders a tree for one adapter and writes the files under a root, for a test
 that runs a loader or a binary on them, and ``write_layer`` writes a layer
@@ -34,7 +34,7 @@ from reef.harness.tree.checks import NATIVE_LOOP_DEFAULT_MAX_STEPS
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 #: The tutorial's native starter tree.
-NATIVE_SEED = HarnessTree.read(REPO_ROOT / "tutorials" / "evolve-your-harness" / "seeds" / "native")
+NATIVE_SEED = HarnessTree.read(REPO_ROOT / "tests" / "harness" / "data" / "native_seed")
 #: The seed's native files without its skill: the four tools, the loop_guard hook and the main graph.
 NATIVE_SEED_FILES = {path: text for path, text in NATIVE_SEED.files.items() if path.startswith("native/")}
 #: The seed's four tools alone.

@@ -6,7 +6,7 @@ from typing import cast
 
 from aiohttp import web
 
-from reef.api.routes.payload import read_object
+from reef.api.payload import read_object
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.core.evaluation import CALLERS, Caller
 

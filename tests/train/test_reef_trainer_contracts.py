@@ -6,9 +6,11 @@ from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent
 from tests.support.samples_service import make_samples
 from tests.support.threshold_pipeline import ThresholdJobData
 
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.evaluation import UpdateCandidate
-from reef.train import JobData, PipelineContext, PreparedHarnessJob, Trainer, TrainingCommit, TrainingPipeline
+from reef.train import JobData, PipelineContext, PreparedHarnessJob, TrainingCommit
 from reef.train.component import SavedCheckpoint, TrainingComponent, TrainingJob
 from reef.train.jobs import JobLoop, JobLoopState
 
@@ -67,7 +69,7 @@ def test_training_pipeline_is_the_no_update_default() -> None:
     assert processor.ready(1) is False
     record = AgentRecord.create(scenario="math", request_type=RequestType.REPORT, payload={}, agent_record_id="r1")
     processor.push(record)
-    assert processor.record2sample.releasable_record_ids() == frozenset()
+    assert processor.stage.releasable_record_ids() == frozenset()
     # The default holds no units, so it never becomes ready and
     # build_job_data refuses on that ground — the same refusal every pipeline gives.
     with pytest.raises(RuntimeError, match="no job data ready"):
@@ -98,7 +100,7 @@ def test_prepared_step_enforces_its_single_outcome() -> None:
 def test_custom_pipelines_default_to_releasing_no_records() -> None:
     processor = ExamplePipeline(PipelineContext("math"), [])
 
-    assert processor.record2sample.releasable_record_ids() == frozenset()
+    assert processor.stage.releasable_record_ids() == frozenset()
 
 
 @pytest.mark.unit

@@ -1,7 +1,7 @@
 """Container-only tests for SAO on Slime: its wire rows and its jobs on the Slime training component.
 
 These exercise the SAO payload builder (``build_sao_rollout_data`` in
-``recipes.sao.slime``), SAO jobs on ``SlimeJobRunner`` over fake
+``recipes.sao.slime.rows``), SAO jobs on ``SlimeJobRunner`` over fake
 actor and critic groups, the critic's arguments and its checkpoint storage.
 They transitively import ``ray`` and ``torch`` and touch no GPU.
 """
@@ -20,7 +20,7 @@ from recipes.sao.recipe import SAORecipe
 from reef.train.component import JobStatus, TrainingJob
 from reef.train.slime_backend.component import SlimeJobRunner
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
-from reef.train.slime_backend.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.types import JobData
 
@@ -444,7 +444,7 @@ def critic_prep_args(**overrides):
         "loss_family": "sao",
         # The driver stamps the family's reference, which a worker imports.
         "loss_family_ref": SAO.loss_families["sao"],
-        "custom_advantage_function_path": "recipes.sao.slime.objective.sao_advantages",
+        "custom_advantage_function_path": "recipes.sao.slime.worker.sao_advantages",
         "num_experts": 0,
         "only_train_params_name_list": None,
         "freeze_params_name_list": None,

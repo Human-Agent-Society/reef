@@ -8,7 +8,7 @@ module at `seed/extensions/agent.py`. The proposer rewrites that module,
 the search retains every valid candidate, and Reef selects only strict
 improvements over the best recorded mean score.
 
-The example uses the Meta-Harness method, Reef's harness evolution recipe, and
+The example uses the Meta-Harness recipe (`MetaHarnessRecipe`) and
 the campaign's own [terminus adapter](#the-terminus-adapter).
 [Deviations](#deviations) documents the differences between the runnable setup
 and the comparison.
@@ -118,7 +118,8 @@ Sandbox `egress_hosts` enables networking, not hostname filtering; see the
 SQLite storage, and Git LFS artifacts without an HTTP listener. Terminus calls
 the model endpoint directly.
 
-`terminal_bench.yaml` trains in `manual` mode, so a training request starts
+`terminal_bench.yaml` names `MetaHarnessRecipe`, which trains in `manual`
+mode, so a training request starts
 each step, as `POST /reef/train` does in a deployment. For each step,
 `run.py` queues one request with the dispatcher's `accept_request`, the
 call behind that route, and commits the step's job. The method proposes a

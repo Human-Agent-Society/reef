@@ -3,7 +3,7 @@ HTTP API
 
 Reef answers model requests in the OpenAI Chat Completions, OpenAI Responses and Anthropic Messages formats, and its
 own operations under ``/reef/*``. This page gives what all routes share; each resource page has one section per
-endpoint. The `quickstart <../getting-started/quickstart.rst>`__ sends a first request.
+endpoint. The `quickstart <../user-guide/connect-an-agent.rst>`__ sends a first request.
 
 Routes
 ------

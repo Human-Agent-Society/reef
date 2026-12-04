@@ -5,27 +5,25 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 import pytest
 
-from reef.core.job_data import JobData, Sample, SampleKind, trajectories
-from reef.core.reports import ReportBase, ReportValidationError
-from reef.core.trajectories import trajectory_reward
+from reef.core.job_data import JobData, Sample, trajectories
+from reef.core.reports import Report, ReportValidationError
+from reef.core.trajectory.atif import trajectory_reward
 from reef.recipe import WeightTrainingRecipe, load_recipe
 from reef.samples import ReportContext, ReportSamples, SkippedReport
 from reef.testing import OfflinePipeline
-from reef.train.objectives import RecipeObjectives
-from reef.train.pipeline import PipelineSpec
 from reef.train.sample2job import DistillJobData
-from reef.train.tinker_backend.objectives import TinkerObjective
+from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 from reef.train.tinker_backend.signals import TrainingSignal
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @dataclass(frozen=True)
-class CheckedReport(ReportBase):
+class CheckedReport(Report):
     """A run's score and whether the client's check passed it."""
 
     passed: bool
@@ -42,38 +40,38 @@ class CheckedRuns(ReportSamples):
         return super().make_sample(context)
 
 
-class ScoredObjective(TinkerObjective):
-    """Each trajectory's score as its advantage, and the count of jobs as the state."""
+class ScoredRuns(ImportanceSamplingLoss):
+    """Train each run with its score as the advantage, on Tinker's importance-sampling loss."""
 
     name = "scored"
-    loss_family = "sft"
 
-    def prepare(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+    def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+        # The state is what the job before returned: here the count of the jobs.
         jobs = int(state.get("jobs", 0)) + 1
+        # One advantage for each trajectory of the job, in the order of the job's data.
         advantages = tuple(trajectory_reward(sample) for sample in trajectories(data))
         return TrainingSignal("train", {"jobs": jobs}, {"jobs": jobs}, advantages)
 
 
 @dataclass(frozen=True, kw_only=True)
 class CheckedRecipe(WeightTrainingRecipe):
-    """Train the runs that passed with ``ScoredObjective``, which the recipe provides on Tinker."""
+    """Train the runs that passed with ``ScoredRuns``, which the recipe provides on Tinker."""
 
     name: str = "checked"
-    objectives: ClassVar[Mapping[str, RecipeObjectives]] = {
-        "tinker": RecipeObjectives({"scored": f"{__name__}:ScoredObjective"}),
-    }
+    report = CheckedReport
+    samples = CheckedRuns
+    jobs = DistillJobData
+    algorithm = ScoredRuns
 
-    @property
-    def report_type(self) -> type[ReportBase]:
-        return CheckedReport
 
-    @classmethod
-    def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(record2sample=CheckedRuns, sample2job=DistillJobData)
+@dataclass(frozen=True, kw_only=True)
+class DefaultsRecipe(WeightTrainingRecipe):
+    """A weight recipe that keeps the default at every step: it names only the built-in classes."""
 
-    @classmethod
-    def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
-        return {"trajectory": {"objective": "scored"}}
+    name: str = "defaults"
+    samples = ReportSamples
+    jobs = DistillJobData
+    algorithm = "sft"
 
 
 def checked_pipeline(job_samples: int = 2) -> OfflinePipeline:
@@ -89,7 +87,7 @@ def run(pipeline: OfflinePipeline, question: str, *, passed: bool, score: float)
 
 
 @pytest.mark.unit
-def test_jobs_follow_one_another_and_the_recipe_s_objective_prepares_each() -> None:
+def test_jobs_follow_one_another_and_the_recipe_s_algorithm_prepares_each() -> None:
     pipeline = checked_pipeline()
     run(pipeline, "a", passed=True, score=0.5)
     run(pipeline, "b", passed=False, score=0.9)
@@ -113,7 +111,26 @@ def test_jobs_follow_one_another_and_the_recipe_s_objective_prepares_each() -> N
 
 
 @pytest.mark.unit
-def test_a_backend_without_the_recipe_s_objective_refuses_the_job() -> None:
+def test_a_recipe_that_keeps_every_default_trains_each_report_with_sft() -> None:
+    recipe = load_recipe(DefaultsRecipe, {"pipeline": {"sample2job": {"config": {"job-samples": 1}}}}, {})
+    pipeline = OfflinePipeline(recipe)
+    # Without a report type, control checks only the score and the references.
+    receipt = pipeline.call([{"role": "user", "content": "q"}], "a")
+    pipeline.report([receipt], metadata={"anything": "goes"})
+    with pytest.raises(ReportValidationError, match="score must be a number"):
+        pipeline.report([receipt], score="high")
+
+    # Each report is one sample of its run, and a job holds its samples as they come.
+    (sample,) = pipeline.samples()
+    job = pipeline.next_job()
+    assert job is not None and job.data.samples == (sample,)
+    assert job.parameters == {"objective": "sft"}
+    assert pipeline.prepare(job, "slime").action == "train"
+    assert pipeline.prepare(job, "tinker").action == "train"
+
+
+@pytest.mark.unit
+def test_a_backend_without_the_recipe_s_algorithm_refuses_the_job() -> None:
     pipeline = checked_pipeline(job_samples=1)
     run(pipeline, "a", passed=True, score=1.0)
     job = pipeline.next_job()

@@ -138,7 +138,7 @@ and what the quickstart serves:
 
 Each is complete and runnable: a `reef:` section (translated into the
 frozen `ServiceSettings` by
-[`reef/deploy/service_config.py`](../reef/deploy/service_config.py)) plus
+[`reef/config/parsing.py`](../reef/config/parsing.py)) plus
 component sections such as `inference:`, with `${VAR}` environment
 interpolation. `reef serve` derives the processes from the components and
 starts them in dependency order. Copy one and adapt it;
@@ -179,7 +179,7 @@ agent call served and attributed through Reef. CORAL's gateway traffic carries
 Reef receipts into an append-only call journal; a watcher reports each
 finalized attempt exactly once with its exact inference references, and
 sibling attempts of one parent commit train as one grouped relative-reward
-step (reusing the TTT-Discover objective and loss family). Its example is a
+step (reusing the TTT-Discover algorithm). Its example is a
 real CORAL task driven by CORAL's own runtime, plus a no-GPU smoke lane that
 runs the whole loop against the production Reef server with a canned model.
 

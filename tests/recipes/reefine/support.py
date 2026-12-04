@@ -28,7 +28,7 @@ from reef.evaluation.harness import NoEvaluationPolicy
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.tree import HarnessTree, ValidationResult, validate_tree
-from reef.train.harness_backend import AgentOutcome, Method, Services, Trace, Workspace
+from reef.train.harness_backend import AgentOutcome, HarnessAlgorithm, Services, Trace, Workspace
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.calls import JobCalls
 from reef.train.harness_backend.state import HarnessState
@@ -214,7 +214,7 @@ def step_workspace(
 
 
 def reefine_step(
-    root: Path, method: Method, data: JobData, models: ModelBindings, agent: AgentSettings | None = None
+    root: Path, method: HarnessAlgorithm, data: JobData, models: ModelBindings, agent: AgentSettings | None = None
 ) -> tuple[TrainingCommit, tuple[Mapping[str, Any], ...]]:
     """One step of ``method`` through the backend's phases on the pi seed of ``tests.support.harness_jobs``, its
     state under ``root``, ``models`` the deployment's, ``agent`` its coding agent, and the evaluation off: a changed

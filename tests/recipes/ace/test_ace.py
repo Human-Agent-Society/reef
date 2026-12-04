@@ -2,11 +2,13 @@
 
 A queued fake model is the Reflector and the Curator. The first test runs two steps through the real harness
 backend under the ``none`` policy, with no scorer. The other step tests run the method once on a workspace that
-``Workspace.create`` builds over the pi seed.
+``Workspace.create`` builds over the pi seed. The last tests load ``ACERecipe``: the class of each service, the
+example deployment, and the deployments that the recipe refuses.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -16,26 +18,31 @@ from tests.support.harness_jobs import (
     TreeArtifacts,
     build_harness_backend,
     configured_component,
+    configured_live,
     job_services,
     with_harness_component,
 )
 from tests.support.harness_methods import QueueChat
-from tests.support.harness_service import backend_step
+from tests.support.harness_service import backend_step, drive_job, harness_dispatcher, report_once
 from tests.support.trajectories import recorded_trajectory
 
-from recipes.ace import ACE, ACESettings
+from recipes.ace import ACE, ACERecipe, ACESettings
+from recipes.ace.traces import is_run, trace_text
 from reef.core.job_data import TrajectorySample
+from reef.core.reports import ScoredRolloutReport
 from reef.evaluation.harness import EvaluationSettings, NoEvaluationPolicy
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree import HarnessTree, validate_tree
-from reef.recipe import load_recipe_config
+from reef.recipe import RecipeConfigError, load_recipe_config
 from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.loading import load_recipe
-from reef.train.harness_backend import MethodJob, Workspace
+from reef.recipe.loading import build_recipe, load_recipe
+from reef.samples.traces import TraceSamples
+from reef.train.harness_backend import HarnessJob, Workspace
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import JobOutput
+from reef.train.sample2job.traces import TraceJobData
 from reef.train.types import JobData
 
 PI = get_adapter("pi")
@@ -49,6 +56,16 @@ def session(record: str, task: str, score: float | None = None) -> TrajectorySam
         "response": {"choices": [{"message": {"role": "assistant", "content": "done"}}]},
     }
     return recorded_trajectory(record, payload, score)
+
+
+def tool_call(record: str, task: str) -> TrajectorySample:
+    """One recorded request whose reply calls a tool: a model call in the middle of a run, without a score."""
+    call = {"id": "call-1", "type": "function", "function": {"name": "bash", "arguments": '{"command": "ls"}'}}
+    payload = {
+        "messages": [{"role": "system", "content": "You are an agent."}, {"role": "user", "content": task}],
+        "response": {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [call]}}]},
+    }
+    return recorded_trajectory(record, payload, None)
 
 
 def reflection(*tags: tuple[str, str]) -> str:
@@ -98,7 +115,7 @@ def ace_step(
         state_files=state,
     )
     services = job_services(workspace, ModelBindings(served=chat))
-    ACE(settings).run(MethodJob(workspace, services))
+    ACE(settings).run(HarnessJob(workspace, services))
     return workspace, workspace.read_output()
 
 
@@ -111,7 +128,7 @@ def test_two_steps_grow_the_playbook_that_pi_serves_with_no_run(tmp_path: Path) 
     )
     recipe = HarnessEvolutionRecipe(
         evolution=EvolutionSettings(state_dir=str(tmp_path / "harness")),
-        evaluation=EvaluationSettings(policy="none"),
+        evaluation_settings=EvaluationSettings(policy="none"),
         seed=PI_SEED,
         models={"ace": chat},
     )
@@ -236,12 +253,117 @@ def test_a_reply_that_is_not_the_asked_json_skips_its_trace(tmp_path: Path) -> N
     )
 
 
+def test_a_job_reads_the_runs_among_its_traces_and_at_most_the_cap(tmp_path: Path) -> None:
+    chat = QueueChat(reflection(), curation(add("Others", "Check the exit code of each command.")))
+    traces = (tool_call("i1", "Zeroth task."), session("i2", "First task.", 1.0), session("i3", "Second task."))
+    settings = ACESettings(max_traces_per_step=1)
+    workspace, result = ace_step(tmp_path, chat, settings, *traces, state={})
+    # A model call that ends on a tool call is the middle of a run: it has no reply and no score, so it is no run.
+    assert [is_run(trace) for trace in workspace.traces()] == [False, True, True]
+    assert (result.notes["traces"], result.notes["runs"], result.notes["read"]) == (3, 2, 1)
+    # The Reflector and the Curator ran once, on the first run.
+    assert len(chat.prompts) == 2 and "[user] First task." in chat.prompts[0]
+    assert result.notes["bullets"] == 1
+
+
+def test_the_reflector_reads_the_score_the_feedback_and_the_conversation_of_a_run(tmp_path: Path) -> None:
+    call = tool_call("i1", "List the files.")
+    scored = recorded_trajectory("i2", {"messages": [{"role": "user", "content": "x" * 40_000}]}, 0.5, "too slow")
+    # The scored trace is the job's one run; the Reflector's reply is not the asked JSON, so the job adds nothing.
+    workspace, _ = ace_step(tmp_path, QueueChat("no lesson"), ACESettings(), call, scored, state={})
+    first, second = workspace.traces()
+    # The conversation without the system prompt: one line for each message and for each tool call.
+    assert trace_text(first) == '[user] List the files.\n[tool call] bash {"command": "ls"}'
+    text = trace_text(second)
+    assert text.startswith("score: 0.5\nfeedback: too slow\n[user] xxx")
+    # A long trace keeps its start and its end.
+    assert "characters cut ...]" in text and len(text) < 30_100
+
+
 def test_the_example_serves_ace_on_pi_with_no_evaluation(monkeypatch: pytest.MonkeyPatch) -> None:
     # reef serve runs the example from the repository root, where its paths start.
     monkeypatch.chdir(EXAMPLE.parents[3])
-    recipe = load_recipe(HarnessEvolutionRecipe, load_recipe_config(EXAMPLE), {})
+    config = load_recipe_config(EXAMPLE)
+    # The example names the recipe class, and neither the method nor the policy: the class fixes them.
+    assert config["implementation"] == "recipes.ace.recipe:ACERecipe"
+    assert "module" not in config["evolution"]["method"] and "evaluation" not in config["evolution"]
+    recipe = build_recipe(config["implementation"], {}, config=config)
+    assert isinstance(recipe, ACERecipe)
     component = configured_component(recipe)
     assert isinstance(component.method, ACE)
     assert component.method.settings == ACESettings(max_bullets=100, prune_margin=2)
-    assert (recipe.evolution.adapter, recipe.evaluation.policy, component.scorer) == ("pi", "none", None)
+    assert (recipe.evolution.adapter, recipe.evaluation_settings.policy, component.scorer) == ("pi", "none", None)
     assert set(recipe.seed.files) == {"rules.md"}
+
+
+def test_the_recipe_class_names_one_class_for_each_service() -> None:
+    # A deployment of the recipe needs no method, no policy and no task: the class has them.
+    recipe = load_recipe(ACERecipe, {"evolution": {}}, {})
+    assert isinstance(recipe, ACERecipe)
+    # control and samples: one reported run is one trace, and one trace is one step.
+    assert (ACERecipe.report, recipe.report_type) == (ScoredRolloutReport, ScoredRolloutReport)
+    stages = recipe.stages()
+    assert (stages.samples.plugin_class, stages.sample2job.plugin_class) == (TraceSamples, TraceJobData)
+    assert (ACERecipe.samples, ACERecipe.jobs, recipe.training_mode) == (TraceSamples, TraceJobData, "auto")
+    # training: the recipe's method, with the settings' defaults.
+    component = configured_component(recipe)
+    assert ACERecipe.algorithm is ACE and type(component.method) is ACE
+    assert component.method.settings == ACESettings()
+    # evaluation: each valid playbook is kept, and no task runs.
+    assert ACERecipe.evaluation is NoEvaluationPolicy and recipe.harness_settings().policy is NoEvaluationPolicy
+    assert (recipe.evaluation_settings.policy, component.scorer) == ("none", None)
+
+
+def test_a_reported_run_grows_the_playbook_through_the_recipe_class(tmp_path: Path) -> None:
+    PI_SEED.write(tmp_path / "seed")
+    evolution = {
+        "seed": str(tmp_path / "seed"),
+        "state_dir": str(tmp_path / "harness"),
+        "method": {"config": {"model": "reflector"}},
+        "models": {"reflector": {"url": "http://127.0.0.1:9", "model": "m"}},
+    }
+    recipe = load_recipe(ACERecipe, {"evolution": evolution}, {})
+    chat = QueueChat(reflection(), curation(add("Others", "Check the exit code of each command.")))
+    recipe = dataclasses.replace(recipe, models={"reflector": chat})
+    dispatcher = harness_dispatcher(tmp_path, recipe, configured_live(recipe), hold_local_cycles=True)
+    try:
+        scenario = dispatcher.get_or_create_scenario("sessions")
+        # samples and control: one report is one trace, and one trace starts one job.
+        report_once(scenario, "1", prompt="Fix the failing test.", score=1.0)
+        result = drive_job(scenario)
+        # training: the Reflector read the reported run with its score.
+        assert "score: 1.0" in chat.prompts[0] and "[user] Fix the failing test." in chat.prompts[0]
+        # evaluation: the playbook is kept, and no task ran.
+        assert result.metrics["selected"] is True and result.metrics["selection"]["policy"] == "none"
+        assert result.changed_kinds == {"rules"}
+        bullet = "### Others\n- [ace-00001] helpful=0 harmful=0 :: Check the exit code of each command."
+        assert any(bullet in rules.read_text() for rules in (tmp_path / "repository").rglob("rules.md"))
+    finally:
+        dispatcher.close()
+
+
+def test_the_recipe_refuses_a_deployment_on_which_ace_cannot_run() -> None:
+    def load(**evolution: object) -> HarnessEvolutionRecipe:
+        recipe = load_recipe(ACERecipe, {"evolution": evolution}, {})
+        assert isinstance(recipe, ACERecipe)
+        return recipe
+
+    # The playbook is a block of rules.md, and the codex tree has no rules.
+    with pytest.raises(RecipeConfigError, match="the codex harness tree takes no such file"):
+        load(adapter="codex")
+    # The Reflector's and the Curator's model is the served model or a model that the deployment declares.
+    with pytest.raises(RecipeConfigError, match=r"'reflector', which is neither served nor an evolution\.models"):
+        load(method={"config": {"model": "reflector"}})
+    declared = load(
+        method={"config": {"model": "reflector"}}, models={"reflector": {"url": "http://127.0.0.1:9", "model": "m"}}
+    )
+    assert set(declared.models) == {"reflector"}
+    with pytest.raises(RecipeConfigError, match="max_bullets and prune_margin must be at least 1"):
+        load(method={"config": {"max_bullets": 0}})
+    with pytest.raises(RecipeConfigError, match="ACERecipe runs the method ACE"):
+        load(method="tests.support.harness_jobs:IdleMethod")
+    # A deployment may select on its own tasks: another policy name gives the built-in policy.
+    selecting = load(
+        evaluation={"policy": "floor", "tasks": ["t"], "scorer": "tests.support.harness_jobs:FixedScorer"}
+    )
+    assert selecting.evaluation_settings.policy == "floor" and selecting.harness_settings().policy is None

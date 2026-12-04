@@ -17,7 +17,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree, TreePatch
 from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.train.pipeline import PipelineSettings
+from reef.recipe.stages import PipelineSettings
 
 #: Each patch strictly raises the marker count, so every evaluated step wins and publishes.
 PATCHES = (TreePatch(changed_rules("marker rules\n")), TreePatch(changed_rules("marker marker rules\n")))

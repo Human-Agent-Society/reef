@@ -17,7 +17,8 @@ reef:
   run-dir: recipes/ace/work/stack
 
 recipe:
-  implementation: reef.recipe.harness:HarnessEvolutionRecipe
+  # The recipe class fixes the method, and keeps each valid playbook without running a task.
+  implementation: recipes.ace.recipe:ACERecipe
 
   config:
     evolution:
@@ -28,7 +29,6 @@ recipe:
       seed: recipes/ace/examples/seed
       # One reported session is one trace. The default job_samples of 1 makes one trace one step.
       method:
-        module: recipes.ace:ACE
         config:
           # As in the paper, one model plays every role: the served model is
           # the Reflector and the Curator too.
@@ -37,9 +37,6 @@ recipe:
           prune_margin: 2
       # The history and the step records of each scenario.
       state_dir: recipes/ace/work/harness
-      evaluation:
-        # Run no task: publish every candidate that passes validation.
-        policy: none
 
 inference:
   upstream-url: ${REEF_UPSTREAM_URL:?}

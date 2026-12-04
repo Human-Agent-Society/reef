@@ -128,11 +128,12 @@ def test_the_status_answer_also_holds_each_pipeline_object_under_its_older_key()
 
 
 @pytest.mark.unit
-def test_the_contract_answer_also_holds_the_stage_name_under_its_older_key() -> None:
-    contract = {"scenario": "one", "sample2job": "NoJobData"}
+def test_the_contract_answer_also_holds_the_jobs_class_under_its_older_keys() -> None:
+    contract = {"scenario": "one", "jobs": "NoJobData"}
     assert contract_with_older_keys(contract) == {
         "scenario": "one",
+        "jobs": "NoJobData",
         "sample2job": "NoJobData",
         "processor": "NoJobData",
     }
-    assert "processor" not in contract
+    assert "processor" not in contract and "sample2job" not in contract

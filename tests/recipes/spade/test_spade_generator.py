@@ -15,17 +15,17 @@ from recipes.beta.spade import SpadeTaskGenerator
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import read_harbor_task, write_harbor_task
-from reef.recipe.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
-from reef.recipe.generated_tasks.generator import (
+from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
+from reef.samples.generated_tasks.generation import GenerationJob
+from reef.samples.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
     HeldOutTask,
     RejectedTask,
     RolledOutTask,
 )
-from reef.recipe.generated_tasks.results import TaskRolloutResult
-from reef.recipe.generated_tasks.stages import GenerationJob
-from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.results import TaskRolloutResult
 from reef.samples.generator import GeneratorError, TaskNameConflictError
 from reef.samples.generator.inputs import TaskGenerationRequest
 
@@ -295,7 +295,7 @@ def test_a_round_of_the_generated_task_recipe_runs_spade_end_to_end(tmp_path: Pa
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    )
+    ).make_stage(context)
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     saved_tasks = generation.task_store.tasks(split="train")
     for task in generated.tasks:

@@ -20,7 +20,8 @@ from typing import Any, TextIO
 
 import yaml
 
-from reef.deploy.config_utils import interpolate_config
+from reef.config.loading import interpolate_config
+from reef.execution import owner_guard
 
 DEFAULT_GRACE_TIMEOUT_SECONDS = 30
 _PROCESS_REAP_TIMEOUT = 5
@@ -366,7 +367,17 @@ class RayProcessWorker(ProcessWorker):
         read_fd, write_fd = os.pipe()
         try:
             proc = subprocess.Popen(
-                [sys.executable, "-m", "reef.deploy.guard", str(read_fd), *command],
+                [
+                    sys.executable,
+                    str(owner_guard.SCRIPT),
+                    str(read_fd),
+                    "--grace-seconds",
+                    "1",
+                    "--stop-on-signal",
+                    "--retire-group-after-exit",
+                    "--",
+                    *command,
+                ],
                 pass_fds=(read_fd,),
                 **options,
             )

@@ -91,6 +91,12 @@ class RecordStore(ABC):
     def read(self, scenario: str, agent_record_id: str) -> AgentRecord | None:
         """Read one training-visible record in the supplied scenario."""
 
+    def read_many(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, AgentRecord]:
+        """The records that ``read`` gives for ``agent_record_ids``, by ID, without the IDs that it gives None for. A
+        store reads them together; the default reads each one."""
+        found = {record_id: self.read(scenario, record_id) for record_id in dict.fromkeys(agent_record_ids)}
+        return {record_id: record for record_id, record in found.items() if record is not None}
+
     @abstractmethod
     def replay(
         self,
@@ -141,7 +147,7 @@ class RecordStore(ABC):
         not stored. A store that keeps no trajectories treats each record as a trajectory of one call.
 
         The trajectory is the earlier calls with the same API format and tools whose messages the record's messages
-        extend, and then the record (``reef.core.trajectory_index``). A retry with the same messages takes the place
+        extend, and then the record (``reef.core.trajectory.index``). A retry with the same messages takes the place
         of the call that it retries. A call that retention deleted is left out. A record without a message list is a
         trajectory of one call.
         """

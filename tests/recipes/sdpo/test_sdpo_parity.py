@@ -4,7 +4,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from reef.train.slime_backend.distill.objective import restricted_divergence, token_importance_weights
+from reef.train.slime_backend.objectives.distill.objective import restricted_divergence, token_importance_weights
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, native_topk_ids
 
 
@@ -63,8 +63,8 @@ def test_student_support_survives_teacher_packing_and_duplicate_sequences(monkey
     import sys
     from types import SimpleNamespace
 
-    from recipes.sdpo.slime import SdpoAlgorithm, SdpoSettings
-    from reef.train.slime_backend.distill import teacher
+    from recipes.sdpo.slime.algorithm import SdpoAlgorithm, SdpoSettings
+    from reef.train.slime_backend.objectives.distill import teacher
 
     mpu = SimpleNamespace(
         get_context_parallel_world_size=lambda: 1,
@@ -125,7 +125,8 @@ def test_student_support_survives_teacher_packing_and_duplicate_sequences(monkey
         "response_lengths": [1, 1],
         "loss_masks": [torch.ones(1), torch.ones(1)],
     }
-    teacher.compute_teacher_rows(SimpleNamespace(args=args, model=object()), batch, settings)
+    actor = SimpleNamespace(args=args, model=object())
+    teacher.compute_teacher_rows(actor, batch, teacher.process_teacher_weights(settings), settings)
     # One student pass and one teacher pass, each one packed microbatch of both samples.
     assert passes == [[[0, 1]], [[0, 1]]]
     assert [ids.item() for ids in batch["distill_teacher_topk_ids"]] == [1, 2]
@@ -136,7 +137,7 @@ def test_student_support_survives_teacher_packing_and_duplicate_sequences(monkey
 
 @pytest.mark.unit
 def test_selected_ids_follow_the_packing_schedule():
-    from reef.train.slime_backend.distill.teacher import TeacherTopKAtSelectedIds
+    from reef.train.slime_backend.objectives.distill.teacher import TeacherTopKAtSelectedIds
 
     callback = TeacherTopKAtSelectedIds([[0, 1], [2]], [torch.zeros(1, 1, dtype=torch.long)] * 3)
     with pytest.raises(ValueError, match="packing schedule"):

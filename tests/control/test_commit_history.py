@@ -34,16 +34,16 @@ from reef.control.scenario import Scenario
 from reef.control.workers import training as training_workers
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import ReefError
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
+from reef.recipe.stages import PipelineSpec
 from reef.storage.scenario.commit_history import CommitHistoryError, CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord, active_snapshot
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 from reef.train import TrainingCommit
 from reef.train.component import SavedCheckpoint, SnapshotStart, TrainingJob
 from reef.train.jobs import JobLoopState
-from reef.train.pipeline import PipelineSpec
 
 
 def sample_record(
@@ -1140,7 +1140,7 @@ def test_durable_local_backend_recovers_after_post_commit_notification_failure(t
     def activate() -> None:
         activation_started.set()
         try:
-            dispatcher.activate("skills", activation_target)
+            dispatcher.serving.activate("skills", activation_target)
         except Exception as exc:
             activation_errors.append(exc)
         finally:

@@ -10,8 +10,8 @@ train the model. The recipe is beta ([issue #422](https://github.com/Human-Agent
 The served model's weights; the example trains a rank-32 LoRA of Qwen3-8B on Slime. The feedback is CORAL's grader
 score of each attempt: a watcher reports each finalized attempt once, with the inference records of its calls. The
 scored attempts that start from one parent commit form a group. When `group_size` of them have a score, the group
-trains one step with the `tttd` objective and loss family (grouped leave-one-out advantages), and later attempts run
-on the new weights. [`stages.py`](stages.py) and [`recipe.py`](recipe.py) give the grouping and the training.
+trains one step with the `tttd` algorithm (grouped leave-one-out advantages), and later attempts run
+on the new weights. [`samples.py`](samples.py) gives the grouping, and [`recipe.py`](recipe.py) names the training.
 
 ## When to use it
 
@@ -52,13 +52,13 @@ runtime. `coral validate task/` checks the task package.
 
 ## Configuration
 
-- `pipeline.record2sample.config.group_size`: the scored attempts of one parent that make a group; 4 by default,
-  2 in the example ([`CoralSettings`](stages.py)).
-- `pipeline.record2sample.config.accept_multi_turn_policy_samples`: train all calls of an attempt as one sample;
+- `recipe.samples.group-size`: the scored attempts of one parent that make a group; 4 by default,
+  2 in the example ([`CoralSettings`](samples.py)).
+- `recipe.samples.accept-multi-turn-policy-samples`: train all calls of an attempt as one sample;
   on by default in this recipe.
-- `pipeline.sample2job.config.job_samples`: the samples of one job; 4 in the example, equal to `global-batch-size`.
+- `recipe.jobs.job-samples`: the samples of one job; 4 in the example, equal to `global-batch-size`.
 - `training.options`: the Slime options, such as the LoRA rank and `lr`; `n-samples-per-prompt` follows
-  `group_size`.
+  `group-size`.
 - `run.py` flags: `--agents`, `--max-attempts`, `--runtime` and `--model`.
 
 See the [settings reference](../../../docs/reference/configuration-settings.rst) for the shared settings.
@@ -72,8 +72,9 @@ No measured results. The tests and the smoke run check the wiring, not learning.
 ```text
 coral/
   __init__.py            exports the adapter and CoralRecipe
-  recipe.py              CoralRecipe: the CORAL stages with the tttd objective
-  stages.py              CoralSamples, CoralGrouping and CoralJobData: sibling groups of one parent commit
+  recipe.py              CoralRecipe: the class of each step; the algorithm is TTT-Discover's
+  samples.py             control: CoralSamples and CoralGrouping, sibling groups of one parent commit
+  jobs.py                samples, the data of a job: CoralJobData, complete sibling groups as one job
   middleware.py          ReefGatewayMiddleware: Reef scenario and tag headers on CORAL's gateway calls, and receipts
   gateway_launcher.py    puts the middleware inside CORAL's gateway
   journal.py             CallJournal: the append-only journal of the gateway's calls

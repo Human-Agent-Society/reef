@@ -3,7 +3,7 @@
 Slime trains in the Reef server's process: the runtime factory builds a
 ``SlimeTrainingComponent`` that owns its Ray session and training workers.
 Serving is not Slime's: the deployment's ``inference`` section configures it
-(``reef.api.serving``), and an activated checkpoint reaches the
+(``reef.api.assembly.serving``), and an activated checkpoint reaches the
 serving engines as files. Each job runs in a driver of its own, which Slime
 places. Slime's native options in ``training.options`` reach it unread,
 including those of the rollout engines that a task job's rollouts call
@@ -29,8 +29,8 @@ from reef.train.component import TrainingBackendFacts, TrainingComponent, Traini
 from reef.train.deployment import TrainingDeployment
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.slime_backend.facts import SlimeFacts
-from reef.train.slime_backend.loss_families import loss_family_reference
 from reef.train.slime_backend.objectives import OBJECTIVES_KEY, resolve_objective
+from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
 
 
 def require_ray_roles(config: dict[str, Any], *roles: str, backend: str) -> None:
@@ -227,6 +227,7 @@ class SlimeDeployment(TrainingDeployment):
     """Train each job with Slime in a driver of its own; the inference section serves its activated checkpoints."""
 
     supports_teacher_engine = True
+    takes_algorithm_options = True
     component_type = "reef.train.slime_backend.launch:component_factory"
 
     def prepare(self, config: dict[str, Any], settings: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
@@ -272,14 +273,32 @@ class SlimeDeployment(TrainingDeployment):
         The trajectory kind comes first, then the task kind. No default objective leaves the family empty, which
         the factory refuses, so a deployment can be checked without a recipe. The config holds the recipe's Slime
         objectives (``objectives["slime"]``), through which the component resolves each job's objective.
+
+        The Slime options are ``training.options`` and the options of the recipe's algorithm (``recipe.algorithm``):
+        each option ``name`` is the flag ``<algorithm>-<name>``, and ``loss-type`` is the algorithm's unless
+        ``training.options`` sets it. ``DeployConfigError``: algorithm options without a default algorithm, or a
+        flag that both sections set.
         """
         recipe = objectives.get(OBJECTIVES_KEY, NO_RECIPE_OBJECTIVES)
         kinds: tuple[JobDataKind, ...] = ("trajectory", "task")
         names = [default_parameters.get(kind, {}).get("objective") for kind in kinds]
         objective = next((name for name in names if name), None)
+        loss_family = "" if objective is None else resolve_objective(objective, recipe).loss_family
+        options = normalize_native_options(settings["training_backend_options"])
+        algorithm_options = normalize_native_options(settings["algorithm_options"])
+        if algorithm_options and not loss_family:
+            raise DeployConfigError("recipe.algorithm sets options, but the recipe names no default algorithm")
+        if loss_family:
+            flags = {f"{loss_family}-{name}": value for name, value in algorithm_options.items()}
+            both = sorted(flags.keys() & options.keys())
+            if both:
+                raise DeployConfigError(
+                    f"recipe.algorithm and training.options both set {', '.join(both)}; keep it in recipe.algorithm"
+                )
+            options = {"loss-type": resolve_loss_family(loss_family, recipe).loss_type, **options, **flags}
         return {
             "type": self.component_type,
-            "loss_family": "" if objective is None else resolve_objective(objective, recipe).loss_family,
+            "loss_family": loss_family,
             "objectives": recipe.to_json(),
             "recipe": settings["recipe"],
             "ray_address": settings["ray_address"] or os.environ.get("RAY_ADDRESS", ""),
@@ -287,8 +306,8 @@ class SlimeDeployment(TrainingDeployment):
             "execution": dict(settings["execution_config"]),
             "train_timeout_s": settings["train_timeout_s"],
             "settings": {
-                key: settings[key]
-                for key in ("model_path", "training_backend_options", "teacher_model_path", "teacher_timeout")
+                **{key: settings[key] for key in ("model_path", "teacher_model_path", "teacher_timeout")},
+                "training_backend_options": options,
             },
         }
 

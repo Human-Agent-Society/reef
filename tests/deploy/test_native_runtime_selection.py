@@ -9,8 +9,8 @@ from tests.support.config_helpers import connect_training_objects
 from tests.support.runtime_stubs import StubTrainingComponent
 
 from recipes.sao.recipe import SAORecipe
-from reef.api.settings import ServiceSettings
-from reef.core.errors import RuntimeConfigError
+from reef.config.settings import ServiceSettings
+from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.inference.null import NullInferenceRuntime
 from reef.inference.registry import BUILTIN_FACTORIES, RuntimeFactory
 
@@ -71,10 +71,15 @@ def test_slime_without_serving_builds_the_component_and_a_null_runtime(created):
         assert component is built
         assert isinstance(runtime, NullInferenceRuntime)
         # A relative model path reaches the drivers as an absolute path, against this process's working directory.
-        assert settings.arguments == ("--global-batch-size=8", f"--hf-checkpoint={Path.cwd() / 'model'}")
+        # The loss type is that of the loss family of the recipe's objective.
+        assert settings.arguments == (
+            "--loss-type=policy_loss",
+            "--global-batch-size=8",
+            f"--hf-checkpoint={Path.cwd() / 'model'}",
+        )
         # The recipe declares sao by name; each job's driver, a new process, gets its reference.
         assert (settings.loss_family, settings.recipe) == (
-            "recipes.sao.slime:SaoAlgorithm",
+            "recipes.sao.slime.algorithm:SaoAlgorithm",
             "recipes.sao.recipe:SAORecipe",
         )
         assert (settings.ray_address, settings.namespace) == ("ray://head:10001", "training-cluster")
@@ -84,6 +89,32 @@ def test_slime_without_serving_builds_the_component_and_a_null_runtime(created):
     finally:
         runtime.shutdown()
         component.close()
+
+
+def test_the_algorithm_s_options_are_its_flags(created):
+    options = {"global-batch-size": 8, "hf-checkpoint": "model", "loss-type": "policy_loss"}
+    component, runtime = connect_training_objects(
+        training_settings(training_backend_options=options, algorithm_options={"lambda_alpha": 0.5}),
+        model_path="model",
+        default_parameters=SAO_PARAMETERS,
+        objectives=SAORecipe.objectives,
+    )
+    try:
+        [(settings, _)] = created
+        assert "--sao-lambda-alpha=0.5" in settings.arguments
+        assert settings.arguments.count("--loss-type=policy_loss") == 1
+    finally:
+        runtime.shutdown()
+        component.close()
+
+    both = {"global-batch-size": 8, "hf-checkpoint": "model", "sao-lambda-alpha": 0.1}
+    with pytest.raises(DeployConfigError, match="both set sao-lambda-alpha"):
+        connect_training_objects(
+            training_settings(training_backend_options=both, algorithm_options={"lambda-alpha": 0.5}),
+            model_path="model",
+            default_parameters=SAO_PARAMETERS,
+            objectives=SAORecipe.objectives,
+        )
 
 
 def test_slime_requires_a_ray_cluster_before_creating_the_component(created, monkeypatch):
