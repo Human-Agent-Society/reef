@@ -24,13 +24,17 @@ def quick_server_shutdown():
 
 
 @pytest.fixture(scope="session", autouse=True)
-def quick_training_job_poll():
-    """Make a trainer's worker look at its running job every 50 ms instead of every 2 s.
+def quick_service_polls():
+    """Make in-process workers look for the answers that they wait for every 50 ms instead of every 1 or 2 s.
 
-    A test that trains in process waits for each job to end, so with the default each job costs it up to 2 s.
-    Child processes keep the default."""
+    - A trainer's worker looks at its running job every 2 s by default.
+    - An evaluation rollout looks every 1 s for the answer of inference to its serve request.
+
+    A test that trains or evaluates in process waits for these answers, so with the defaults each job or rollout
+    costs it up to 2 s. Child processes keep the defaults."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr("reef.control.workers.training.POLL_SECONDS", 0.05)
+        patch.setattr("reef.evaluation.service.worker.SERVE_POLL_S", 0.05)
         yield
 
 

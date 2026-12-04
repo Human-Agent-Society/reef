@@ -1946,7 +1946,10 @@ def test_a_job_that_was_submitted_and_not_committed_is_cancelled_when_its_scenar
             (job,) = dispatcher.queue.items(JOBS_QUEUE)
             assert job.state == "queued" and scenario.trainer_for(WEIGHTS).state["jobs"] == []
             dispatcher.delete_scenario("agent")
-            # Control's sweep cancels the scenario's jobs.
+            # Control's sweep cancels the scenario's jobs. No training service answers the archive of the scenario
+            # here, so the sweep stops at once after the cancel instead of waiting for that answer.
+            assert dispatcher.sweeper.deletions is not None
+            dispatcher.sweeper.deletions.answer_seconds = 0.0
             dispatcher.sweeper.sweep()
         else:
             # The delete ends while the cycle is about to add the job to the queue.
