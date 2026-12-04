@@ -126,6 +126,10 @@ jobs:
       REEF_TEST_POSTGRES_URL: ${{ matrix.suite == 'source' && 'postgresql://reef:reef_test@localhost:5432/reef_test' || '' }}
       REEF_REQUIRE_SANDBOX: ${{ matrix.suite == 'sandbox' && '1' || '0' }}
       COVERAGE_FILE: .coverage.${{ matrix.suite }}
+      # sys.monitoring measures line coverage with less overhead than the default trace function. On the source
+      # suite it took coverage's cost from 35 s to 5 s and counted the same statements. Python 3.12 has no branch
+      # coverage with this core; coverage.py raises an error if a branch setting asks for it.
+      COVERAGE_CORE: sysmon
     strategy:
       fail-fast: false
       matrix:
