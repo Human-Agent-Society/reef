@@ -55,10 +55,11 @@ from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import recorded_trajectory
 
 from reef.api.app import create_app
-from reef.api.assembly import with_harness_components
+from reef.api.assembly.server import with_harness_components
 from reef.artifact import Artifact
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, harness_models, harness_served_model
+from reef.control.trainers.trainer import Trainer
 from reef.core.activation import MadeArtifact
 from reef.core.errors import ConfigError
 from reef.core.evaluation import RolloutScore
@@ -81,8 +82,8 @@ from reef.execution.executor.config import ExecutorSettings
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
-from reef.harness.tasks.model_binding import ModelBinding, ModelBindingError, ModelBindings
-from reef.harness.tasks.run import TaskResult
+from reef.harness.runs.model_binding import ModelBinding, ModelBindingError, ModelBindings
+from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree, TreePatch
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
 from reef.inference.interfaces import InferenceRuntime
@@ -91,17 +92,17 @@ from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.loading import load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.samples.context import PipelineContext
+from reef.samples.traces import TraceSamples
 from reef.storage.data.store import NewItem
 from reef.storage.scenario.samples import StoredSample
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.backend import ComponentArtifacts
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.sample2job.traces import TraceJobData, TrainTaskJobData
-from reef.train.trainer import Trainer
 from reef.train.types import JobData, TrainingCommit
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
@@ -188,7 +189,7 @@ def test_a_deployment_names_its_plugins_by_reference_or_by_module_and_config() -
 def test_the_sections_parse_into_their_settings_over_the_defaults() -> None:
     defaults, _ = from_config(evolution_config())
     assert defaults.evolution == EvolutionSettings(method=f"{SUPPORT}:IdleMethod")
-    assert defaults.evaluation == EvaluationSettings(tasks=("t",), scorer=f"{SUPPORT}:FixedScorer")
+    assert defaults.evaluation_settings == EvaluationSettings(tasks=("t",), scorer=f"{SUPPORT}:FixedScorer")
     evolution = {
         "adapter": "pi",
         "state_dir": "state",
@@ -212,14 +213,16 @@ def test_the_sections_parse_into_their_settings_over_the_defaults() -> None:
         defaults.evolution,
         **evolution,
     )
-    assert built.evaluation == dataclasses.replace(defaults.evaluation, **{**evaluation, "task_timeout_s": 5.0})
+    assert built.evaluation_settings == dataclasses.replace(
+        defaults.evaluation_settings, **{**evaluation, "task_timeout_s": 5.0}
+    )
 
 
 #: Settings that refuse boot, by what is wrong, each with the words of its refusal.
 INVALID_SETTINGS = {
     "unknown-field": ({"adaptor": "pi"}, "unknown config fields: adaptor"),
-    "no-method": ({"method": None}, r"evolution\.method must name the Method"),
-    # The sample-to-job stage's job_samples sets the size of a step; the evolution section has no batch_size.
+    "no-method": ({"method": None}, r"evolution\.method must name the HarnessAlgorithm"),
+    # The jobs class's job_samples sets the size of a step; the evolution section has no batch_size.
     "batch-size": ({"batch_size": 2}, "evolution: unknown config fields: batch_size"),
     "run-budget": ({"max_runs_per_step": -1}, r"evolution\.max_runs_per_step must be at least 0"),
     "state-dir": ({"state_dir": " "}, r"evolution\.state_dir must be a non-empty path"),
@@ -306,6 +309,92 @@ def test_the_policy_name_builds_the_publication_policy_the_trainer_decides_with(
         assert (backend.evaluator is None) == (policy is NoEvaluationPolicy)
     finally:
         trainer.close()
+
+
+class KeepByMean(ComparePolicy):
+    """A recipe's own publication policy: the candidate's mean score against the head tree's."""
+
+    setting_defaults = {"statistic": "mean"}
+
+
+class OtherMethod(IdleMethod):
+    """A method that a deployment names in place of the recipe's own."""
+
+
+class DeclaredRecipe(HarnessEvolutionRecipe):
+    """A harness recipe in the standard form: it names its method and its publication policy."""
+
+    algorithm = IdleMethod
+    evaluation = KeepByMean
+
+
+def declared_config(tmp_path: Path, **evaluation: Any) -> dict[str, Any]:
+    """A deployment config of ``DeclaredRecipe`` that names neither the method nor the policy."""
+    settings = evolution_config(
+        evaluation=evaluation, binary=str(make_pi_binary(tmp_path)), state_dir=str(tmp_path / "state")
+    )
+    settings["evolution"].pop("method")
+    return settings
+
+
+def test_a_recipe_class_names_one_class_for_each_service(tmp_path: Path) -> None:
+    built = load_recipe(DeclaredRecipe, declared_config(tmp_path, min_margin=0.5), {})
+    assert isinstance(built, DeclaredRecipe)
+    live = with_harness_components(built, LiveObjects(runtime=runtime()), {}, runs_training=True)
+    # control and samples: the report, the samples and the jobs of every harness recipe.
+    assert built.report_type is ScoredRolloutReport
+    stages = built.stages()
+    assert (stages.samples.plugin_class, stages.sample2job.plugin_class) == (TraceSamples, TraceJobData)
+    # training: the recipe's method, without evolution.method in the deployment.
+    assert type(harness_component(live).method) is IdleMethod
+    # evaluation: the recipe's policy class, with its own default over the section's and the deployment's setting.
+    assert (built.evaluation_settings.policy, built.evaluation_settings.statistic) == ("compare", "mean")
+    trainer = recipe_trainer(
+        built, live, "demo", memory_records("demo"), artifacts=artifacts_for(built), root=seed_root(built)
+    )
+    try:
+        selection = harness_component(live).build_policy(job_backend(trainer))
+        assert type(selection) is KeepByMean
+        assert (selection.statistic, selection.min_margin) == ("mean", 0.5)
+    finally:
+        trainer.close()
+
+
+def test_a_deployment_names_no_other_method_than_the_recipe_class(tmp_path: Path) -> None:
+    other_method = declared_config(tmp_path)
+    other_method["evolution"]["method"] = f"{__name__}:OtherMethod"
+    with pytest.raises(RecipeConfigError, match="DeclaredRecipe runs the method IdleMethod"):
+        load_recipe(DeclaredRecipe, other_method, {})
+    # The deployment may name the recipe's own method, for example to give its config.
+    same_method = declared_config(tmp_path)
+    same_method["evolution"]["method"] = {"module": f"{SUPPORT}:IdleMethod", "config": {}}
+    assert isinstance(load_recipe(DeclaredRecipe, same_method, {}), DeclaredRecipe)
+
+
+def test_a_deployment_that_names_another_policy_gets_the_built_in_policy_of_that_name(tmp_path: Path) -> None:
+    built = load_recipe(DeclaredRecipe, declared_config(tmp_path, policy="floor"), {})
+    assert isinstance(built, DeclaredRecipe)
+    assert built.evaluation_settings.policy == "floor" and built.harness_settings().policy is None
+    live = with_harness_components(built, LiveObjects(runtime=runtime()), {}, runs_training=True)
+    trainer = recipe_trainer(
+        built, live, "demo", memory_records("demo"), artifacts=artifacts_for(built), root=seed_root(built)
+    )
+    try:
+        assert type(harness_component(live).build_policy(job_backend(trainer))) is FloorPolicy
+    finally:
+        trainer.close()
+
+
+def test_a_recipe_class_with_a_wrong_declaration_is_refused_when_it_is_defined() -> None:
+    with pytest.raises(TypeError, match="algorithm is a HarnessAlgorithm class"):
+
+        class WrongAlgorithm(HarnessEvolutionRecipe):
+            algorithm = ComparePolicy  # type: ignore[assignment]  # the refused value
+
+    with pytest.raises(TypeError, match="evaluation is an Evaluation class"):
+
+        class WrongEvaluation(HarnessEvolutionRecipe):
+            evaluation = IdleMethod  # type: ignore[assignment]  # the refused value
 
 
 def test_a_compare_margin_blocks_a_single_lucky_win(tmp_path: Path) -> None:
@@ -530,13 +619,13 @@ def test_recipe_builds_the_stages_its_pipeline_section_names(tmp_path: Path) -> 
             runtime=proxy,
         )
     )
-    stages = (records.pipeline.record2sample, records.pipeline.sample2job)
+    stages = (records.pipeline.samples, records.pipeline.sample2job)
     assert [type(stage).__name__ for stage in stages] == ["InferenceSamples", "TraceJobData"]
     # The stage config sets job_samples and the buffer.
     assert (records.job_samples, records.pipeline.buffer_size) == (2, 6)
 
     reported = trainer_of(*from_config(settings(), runtime=proxy))
-    stages = (reported.pipeline.record2sample, reported.pipeline.sample2job)
+    stages = (reported.pipeline.samples, reported.pipeline.sample2job)
     assert [type(stage).__name__ for stage in stages] == ["TraceSamples", "TraceJobData"]
     # A job takes one sample by default, and the default buffer holds the data of one job.
     assert (reported.job_samples, reported.pipeline.buffer_size) == (1, 1)

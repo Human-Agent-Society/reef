@@ -6,6 +6,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from tests.support.objectives import SLIME_OBJECTIVES
 
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.slime_arguments import (
@@ -105,14 +106,15 @@ def test_finalize_arguments_rejects_nonpositive_critic_steps() -> None:
 
 @pytest.mark.unit
 def test_loss_family_projection_uses_public_slime_primitives() -> None:
-    sao = slime_args(loss_family="sao")
+    # The driver stamps a recipe family's reference beside its name.
+    sao = slime_args(loss_family="sao", loss_family_ref=SLIME_OBJECTIVES.loss_families["sao"])
     configure_reef_loss_args(sao)
     assert sao.advantage_estimator == "cispo"
     # The configured estimator stays on record for a job of another family.
     assert sao.reef_configured_advantage_estimator == "grpo"
     assert sao.compute_advantages_and_returns is True
 
-    topk = slime_args(loss_family="openclawrl")
+    topk = slime_args(loss_family="openclawrl", loss_family_ref=SLIME_OBJECTIVES.loss_families["openclawrl"])
     configure_reef_loss_args(topk)
     assert topk.compute_advantages_and_returns is True
 
@@ -156,6 +158,8 @@ def component_args(**overrides):
         {"rollout_num_gpus": 2},
         {"colocate": True, "offload_train": True, "offload_rollout": True, "rollout_num_gpus": 4},
         {"colocate": True, "offload_train": True, "offload_rollout": True, "rollout_num_gpus": 2},
+        # Weight-only checkpoints: each job then starts Adam again, and its driver logs that.
+        {"no_save_optim": True},
     ],
 )
 def test_slime_args_accept_a_run_the_training_component_can_run(overrides) -> None:
@@ -313,6 +317,13 @@ def test_finalize_arguments_rejects_nonpositive_critic_save_interval(interval: i
 
 
 @pytest.mark.unit
+def test_finalize_arguments_refuses_no_load_optim() -> None:
+    # Each job's driver loads the latest checkpoint, so the flag would restart Adam at every job.
+    with pytest.raises(ValueError, match="remove --no-load-optim"):
+        finalize_reef_slime_args(slime_args(), ["--no-load-optim"])
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("save", [None, " "])
 def test_finalize_arguments_requires_save(save: str | None) -> None:
     # Megatron checks --save-interval only with --save, and the bridge reads --save-interval.
@@ -342,7 +353,7 @@ def test_checkpoint_preflight_preserves_invalid_interval_for_validation(tmp_path
 
 @pytest.mark.unit
 def test_slime_parses_tensor_parallel_arguments_without_the_workers_cuda_variable(monkeypatch) -> None:
-    """Megatron's check wants CUDA_DEVICE_MAX_CONNECTIONS=1 in the parsing process: the HTTP service and each driver."""
+    """Megatron's check wants CUDA_DEVICE_MAX_CONNECTIONS=1 in the parsing process: the Reef server and each driver."""
     from reef.train.slime_backend.reef_adapters import slime_arguments, startup
     from reef.train.slime_backend.reef_adapters.megatron import hf_arguments
 
@@ -360,3 +371,10 @@ def test_slime_parses_tensor_parallel_arguments_without_the_workers_cuda_variabl
     monkeypatch.setattr(slime_arguments, "finalize_reef_slime_args", lambda args, arguments: None)
     startup.parse_slime_args(["--tensor-model-parallel-size=4"])
     assert seen == ["1"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("size", [None, 0, -1, True])
+def test_fixed_batching_requires_a_positive_microbatch_size(size) -> None:
+    with pytest.raises(ValueError, match="Fixed batching needs a positive micro_batch_size"):
+        SlimeArguments(use_dynamic_batch_size=False, micro_batch_size=size)

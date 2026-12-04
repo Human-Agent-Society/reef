@@ -4,7 +4,7 @@ Generated tasks
 Use ``reef.recipe.generated_tasks:GeneratedTaskRecipe`` to generate Harbor tasks and train on their rollouts.
 Start from the `SPADE deployment <../../recipes/beta/spade/examples/tinker/serve.yaml>`__.
 
-Set training and evaluation splits in ``pipeline.record2sample.config``. Set ``rounds: 0`` to train on previously generated tasks.
+Set training and evaluation splits in ``recipe.samples``. Set ``rounds: 0`` to train on previously generated tasks.
 A positive ``pool-capacity`` reuses generated training tasks across jobs. Imported tasks train once.
 For review thresholds and other stage options, see the `settings reference <configuration-settings.rst#recipe>`__.
 
@@ -31,4 +31,4 @@ Docker needs a running daemon. E2B needs ``reef-infra[e2b]`` and ``E2B_API_KEY``
 Modal needs ``reef-infra[modal]``, ``MODAL_TOKEN_ID`` and ``MODAL_TOKEN_SECRET``.
 
 Reef starts the generator before HTTP. Select its executor with ``execution.generator``.
-To implement a generator, see `Task generators <../developer-guide/task-generators.rst>`__.
+To implement a generator, see `Task generators <../developer-guide/write-a-recipe.rst#less-common-parts-of-a-recipe>`__.

@@ -18,8 +18,8 @@ import pytest
 
 import reef
 from reef.cli import main
+from reef.config.loading import load_config
 from reef.deploy import orchestrator
-from reef.deploy.config_utils import load_config
 from reef.deploy.process import _command_argv
 
 
@@ -74,7 +74,7 @@ def test_model_is_resolved_once_and_shared_with_the_children(tmp_path, monkeypat
         )
     assert result.value.code == 0
     config = captured["config"]
-    engine, http = config["services"]
+    engine, http = config["processes"]
     command = _command_argv(config, engine["command"])
     assert config["reef"]["tensor_parallel_size"] == 2 and captured["original"] == "org/model"
     assert command[command.index("--model-path") + 1] == str(model)
@@ -259,7 +259,7 @@ def test_managed_lifecycle_with_cpu_engine_standin(tmp_path, mode):
 
 
 def test_backend_definition_controls_launch_without_backend_specific_code(monkeypatch):
-    from reef.api.settings import ServiceSettings
+    from reef.config.settings import ServiceSettings
     from reef.deploy.inference import INFERENCE_COMMANDS, InferenceCommand, prepare_inference
 
     monkeypatch.setitem(
@@ -302,7 +302,7 @@ def test_backend_definition_controls_launch_without_backend_specific_code(monkey
 
 
 def test_vllm_backend_launches_the_openai_server_with_native_options():
-    from reef.api.settings import ServiceSettings
+    from reef.config.settings import ServiceSettings
     from reef.deploy.inference import prepare_inference
 
     config = {"reef": {"model_path": "org/model"}}

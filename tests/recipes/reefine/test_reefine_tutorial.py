@@ -23,9 +23,9 @@ from recipes.beta.reefine import AnswerScorer, ReefineMethod, ReefineRecipe
 from recipes.beta.reefine import answer as reefine_answer
 from recipes.beta.reefine.recipe import SEED_DIRECTORY
 from recipes.beta.reefine.scorer import grade_text
+from reef.config.parsing import service_config_from_mapping
 from reef.control.ingest import training_request_refusal
 from reef.control.scenario.live_objects import LiveObjects, harness_models
-from reef.deploy.service_config import service_config_from_mapping
 from reef.evaluation.activation import AlwaysActivate
 from reef.harness.tree import HarnessTree
 from reef.harness.tree.checks import directive_shaped, secret_shaped
@@ -65,7 +65,7 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     """The demos use the built-in recipe with tutorial-local state, no agent, training_mode manual (one step per
     accepted instruction and no failure driven step between them) and the evaluation's floor over the one health task,
     so a change publishes when the tree still works and an extension still waits."""
-    from reef.api.assembly import _upstream_runtime, load_named_recipe
+    from reef.api.assembly.server import _upstream_runtime, load_named_recipe
 
     monkeypatch.setenv("REEF_UPSTREAM_URL", "http://127.0.0.1:8000")
     monkeypatch.setenv("REEF_UPSTREAM_MODEL", "provider/model-a")
@@ -77,7 +77,9 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     section = config["evolution"]
     # A person activates a tree that changes an extension; every other passing tree serves at once.
     assert config["activation"] == {"module": "always", "config": {"review_kinds": ["extension"]}}
-    assert section["agent"] is None and section["evaluation"]["policy"] == "floor"
+    assert section["agent"] is None
+    # The files name what a deployment sets: the method, the policy and the scorer are the recipe's.
+    assert set(section["evaluation"]) == {"tasks"} and "method" not in section
     assert config["data"]["training_mode"] == "manual"
     # The health task alone, the profile's own: the floor checks that the tree still works, not the change.
     assert section["evaluation"]["tasks"] == [HEALTH_TASK]
@@ -86,8 +88,10 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     # The serve config's agent works in a step's directory, and pi reads every AGENTS.md above it: not this checkout's.
     assert not Path(serve["state_dir"]).expanduser().resolve().is_relative_to(REPO_ROOT)
     assert grade_text(HEALTH_TASK, "$ echo reef-ok\nreef-ok") == 1.0
-    assert [service["name"] for service in config["services"]] == ["reef"]
-    module_name = section["evaluation"]["scorer"].partition(":")[0]
+    assert [service["name"] for service in config["processes"]] == ["reef"]
+    # The serve config gives the method's own settings alone, not its module.
+    assert set(serve["method"]) == {"config"} and set(serve["evaluation"]) == {"tasks"}
+    module_name = ReefineRecipe.section_defaults["evolution"]["evaluation"]["scorer"].partition(":")[0]
     spec = importlib.util.find_spec(module_name)
     assert spec is not None
     # The scorer belongs to the active Reef installation, including a wheel outside the checkout.
@@ -113,7 +117,7 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     component = configured_component(built, live)
     assert isinstance(component.method, ReefineMethod) and component.agent is None
     assert built.training_mode == "manual"
-    assert (built.evaluation.policy, built.evaluation.floor_score) == ("floor", 1.0)
+    assert (built.evaluation_settings.policy, built.evaluation_settings.floor_score) == ("floor", 1.0)
     assert isinstance(component.scorer, AnswerScorer)
     assert harness_models(built, live).served().model == "provider/model-a"
     # No seed in the deployment: the first tree is the recipe's own, the starter skill.

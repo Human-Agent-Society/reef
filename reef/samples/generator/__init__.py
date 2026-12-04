@@ -1,10 +1,11 @@
-"""The generator service: a served model writes Harbor tasks, and Reef checks them and runs their rollouts.
+"""The generator: a served model writes Harbor tasks, and Reef checks them and runs their rollouts.
 
 The generated-task recipe (``reef.recipe.generated_tasks``) and the deployment's task generator
-(:class:`reef.recipe.generated_tasks.TaskGenerator`) run inside the Reef service, where nothing may block the trainer
-and nothing should need Docker. The slow, container bound steps therefore run in the generator service, a
-process ``reef serve`` starts beside the HTTP service when a deployment carries a ``generator`` section,
-and the recipe and the generator drive it over HTTP:
+(:class:`reef.samples.generated_tasks.TaskGenerator`) run inside control's samples worker, where nothing may block the
+trainer and nothing should need Docker. The slow, container bound steps therefore run in the generator, a
+process ``reef serve`` starts beside the Reef server when a deployment carries a ``generator`` section,
+and the recipe and the task generator call it over HTTP. The generator is not a service (``reef.api.contracts``):
+it uses no shared store and no work queue.
 
 - ``designer``: the task contract as a prompt, the served model asked for one task through Reef (every
   proposal an inference record with a receipt), the reply parsed into the instruction, the files and a hint.
@@ -16,8 +17,8 @@ and the recipe and the generator drive it over HTTP:
   harbor).
 - ``inputs``: ``TaskGenerationRequest``, what a task generator is asked for, and the materials the designer
   reads.
-- ``service``: the HTTP API and its job runner; ``client``: the same steps as asynchronous calls; ``wire``:
-  the JSON forms. The ``generator`` section that starts the service is parsed in
+- ``server``: the HTTP API and its job runner; ``client``: the same steps as asynchronous calls; ``wire``:
+  the JSON forms. The ``generator`` section that starts the generator is parsed in
   ``reef.deploy.generator``, and ``reef.deploy.generator_process`` runs the process.
 
 What is method policy, the prompt's experience section, the measurement arms a task asks for and the score a
@@ -55,9 +56,9 @@ from reef.samples.generator.harbor import (
     reply_errors,
 )
 from reef.samples.generator.inputs import TaskGenerationRequest
-from reef.samples.generator.service import (
+from reef.samples.generator.server import (
     GeneratorRollouts,
-    GeneratorService,
+    GeneratorServer,
     HarborChecks,
     JobRunner,
     ReadinessProbe,
@@ -77,7 +78,7 @@ __all__ = [
     "Generator",
     "GeneratorError",
     "GeneratorRollouts",
-    "GeneratorService",
+    "GeneratorServer",
     "HarborChecks",
     "HarborReply",
     "HttpGenerator",

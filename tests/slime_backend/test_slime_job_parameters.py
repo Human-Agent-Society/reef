@@ -16,7 +16,7 @@ from reef.train.learning_rate import LearningRateSchedule
 from reef.train.slime_backend.dataset import DatasetSettings
 from reef.train.slime_backend.launch import SlimeComponentFactory, SlimeDeployment
 from reef.train.slime_backend.parameters import SlimeJobParameters, slime_parameters_schema
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import HarborSettings
 
 SCHEDULE = {"name": "warmup", "peak_learning_rate": 1e-5, "warmup_steps": 2}
@@ -63,10 +63,10 @@ def test_the_parameters_of_a_dataset_job_parse_into_their_typed_value() -> None:
     [
         ({"method": {"objective": "sft"}}, r"accept no parameters \['method'\]"),
         ({"rollout": HARBOR}, r"accept no parameters \['rollout'\]"),
-        ({"objective": "nothing"}, "unknown Slime objective"),
         ({"scheduling": {"unit": "sample"}}, "scheduling parameter must be an object"),
         ({"learning_rate_schedule": {**SCHEDULE, "unknown": 1}}, "unknown or missing fields"),
         ({"save_interval": 0}, "save_interval must be a positive int"),
+        ({"load_optimizer_state": "yes"}, "load_optimizer_state must be true, false or null"),
         ({"dataset": {"path": "relative.jsonl"}}, "dataset.path must be an absolute path"),
         ({"dataset": {"path": "/d.jsonl", "shuffle": True}}, "dataset parameter is an object"),
         ({"harbor": {"verifier_timeout_reward": float("inf")}}, "verifier_timeout_reward must be a finite number"),
@@ -87,9 +87,15 @@ def test_the_schema_of_a_kind_says_what_the_parser_takes() -> None:
     task = jsonschema.Draft202012Validator(slime_parameters_schema("task"))
     trajectory = jsonschema.Draft202012Validator(slime_parameters_schema("trajectory"))
 
-    complete = {"objective": "sft", "learning_rate_schedule": SCHEDULE, "harbor": HARBOR, "save_interval": 2}
+    complete = {
+        "objective": "sft",
+        "learning_rate_schedule": SCHEDULE,
+        "harbor": HARBOR,
+        "save_interval": 2,
+        "load_optimizer_state": False,
+    }
     assert task.is_valid(complete)
-    SlimeJobParameters.from_parameters(complete)
+    assert SlimeJobParameters.from_parameters(complete).load_optimizer_state is False
     dataset = {"objective": "slime_dataset", "dataset": {"path": "/d.jsonl", "epochs": 2}, "scheduling": {}}
     assert trajectory.is_valid(dataset)
     SlimeJobParameters.from_parameters(dataset)
@@ -122,10 +128,11 @@ def test_the_backend_reads_the_startup_loss_family_from_the_recipes_parameters(p
         "train_timeout_s": None,
         "model_path": "m",
         "training_backend_options": {},
+        "algorithm_options": {},
         "teacher_model_path": None,
         "teacher_timeout": None,
     }
-    config = SlimeDeployment().component_config(settings, default_parameters=parameters)
+    config = SlimeDeployment().component_config(settings, default_parameters=parameters, objectives={})
     assert config["loss_family"] == loss_family
 
 

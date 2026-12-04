@@ -3,7 +3,7 @@
 The agent's model calls go through Reef's capture proxy, so every inference is a record on the service
 and its receipt comes back here. When the verifier scores the rollout, one report goes to
 ``/reef/report``: the reward as the score, the receipts as the references, and the task's name, path
-and digest under ``metadata.task``. A recipe's reported processor turns those records into training
+and digest under ``metadata.task``. A recipe's samples class turns those records into training
 samples the way it does for any report. The agent is the caller's choice: any name Harbor knows
 (``terminus-2`` unless told otherwise) or an import path, with the served model and the proxy filled
 into the ``{model}``, ``{base_url}`` and ``{api_key}`` placeholders of its configuration. The proxy
@@ -544,7 +544,8 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             return RolloutScore.failed()
         return RolloutScore.scored(0.0 if rollout.reward is None else rollout.reward)
 
-    async def run_async(self, task_path: Path) -> TaskRollout:
+    async def run_async(self, task_path: Path, *, inference_url: str | None = None) -> TaskRollout:
+        """Run a trial. Route its model calls to inference_url when supplied."""
         task_path = Path(task_path)
         if not (task_path / "task.toml").is_file():
             raise TaskRolloutError(f"{task_path} is not a Harbor task directory: no task.toml")
@@ -552,7 +553,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         tags = {**self.labels, "task": task_path.name, "rollout": rollout_id}
         listen_host = "0.0.0.0" if self.agent_host else "127.0.0.1"
         proxy = CaptureProxy(
-            self.reef_url,
+            inference_url if inference_url is not None else self.reef_url,
             self.scenario,
             self.token,
             tags=tags,
@@ -687,7 +688,7 @@ def main(argv: Sequence[str] | None = None, *, lab: TaskLab | None = None) -> in
     parser.add_argument("--manifest", type=Path, help="a split manifest written by reef.core.tasks")
     parser.add_argument("--tasks-root", type=Path, help="the directory the manifest's task names live under")
     parser.add_argument("--side", choices=("train", "eval"), default="train", help="which side of the manifest")
-    parser.add_argument("--reef-url", required=True, help="the Reef service, e.g. http://127.0.0.1:8900")
+    parser.add_argument("--reef-url", required=True, help="the Reef server, e.g. http://127.0.0.1:8900")
     parser.add_argument("--scenario", required=True, help="the scenario the records and reports belong to")
     parser.add_argument("--model", required=True, help="the served model name the agent asks for")
     parser.add_argument("--token", default=os.environ.get("REEF_TOKEN") or None, help="defaults to REEF_TOKEN")

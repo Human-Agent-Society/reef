@@ -1,6 +1,7 @@
 """Shared job scheduling, process ownership, worker executors and sandbox execution.
 
-``lifecycle`` defines the non-generic Execution control interface using only
+``owner_guard`` is a script that runs one command and retires its process group
+when the command's owner goes away. ``lifecycle`` defines the non-generic Execution control interface using only
 the standard library. ``processes`` uses it for local child ownership. ``jobs`` schedules asynchronous work and composes process
 scopes for cleanup. ``sandbox`` implements program execution, isolation,
 remote sessions and file transfer. ``executor`` launches the workers of the

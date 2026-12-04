@@ -1,0 +1,152 @@
+"""The package job skips the installed-wheel contracts only for changes that cannot make the wheel differ."""
+
+import importlib
+import subprocess
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+BASE_MODULE = "import json\n\nfrom reef.core import values\n\n\ndef read(text):\n    return json.loads(text)\n"
+
+
+@pytest.fixture
+def selection(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / ".github/scripts"))
+    return importlib.import_module("select_wheel_suite")
+
+
+def modified(selection: ModuleType, path: str) -> object:
+    return selection.ChangedPath("M", path, path)
+
+
+def test_changes_outside_the_package_and_its_inputs_skip_the_contracts(selection: ModuleType) -> None:
+    changes = [modified(selection, path) for path in ("tests/api/test_scenario_api.py", "docs/index.rst")]
+    changes.append(selection.ChangedPath("A", "recipes/sao/notes.md", "recipes/sao/notes.md"))
+    assert selection.wheel_suite(changes, {}, frozenset()) == selection.Selection(full=False, reasons=())
+
+
+def test_a_module_edit_with_known_imports_skips_the_contracts(selection: ModuleType) -> None:
+    head = BASE_MODULE.replace("json.loads(text)", "json.loads(text.strip())") + "import os\n"
+    result = selection.wheel_suite(
+        [modified(selection, "reef/core/example.py")], {"reef/core/example.py": (BASE_MODULE, head)}, frozenset()
+    )
+    assert result.full is False
+
+
+@pytest.mark.parametrize(
+    ("status", "path", "previous_path"),
+    [
+        ("A", "reef/core/new.py", "reef/core/new.py"),
+        ("D", "reef/core/old.py", "reef/core/old.py"),
+        ("R", "reef/core/new.py", "reef/core/old.py"),
+        ("R", "reef/core/moved.py", "recipes/sao/moved.py"),
+        ("C", "reef/core/copy.py", "reef/core/original.py"),
+        ("M", "reef/harness/adapters/pi/adapter.yaml", "reef/harness/adapters/pi/adapter.yaml"),
+        ("M", "pyproject.toml", "pyproject.toml"),
+        ("M", "third_party/reef-client", "third_party/reef-client"),
+        ("M", "tests/packaging/wheel-tests.txt", "tests/packaging/wheel-tests.txt"),
+        ("M", ".github/workflows/ci.yml", ".github/workflows/ci.yml"),
+    ],
+)
+def test_changes_to_the_shipped_files_or_packaging_run_every_contract(
+    selection: ModuleType, status: str, path: str, previous_path: str
+) -> None:
+    result = selection.wheel_suite([selection.ChangedPath(status, path, previous_path)], {}, frozenset())
+    assert result.full is True
+    assert len(result.reasons) == 1
+
+
+@pytest.mark.parametrize(
+    "added",
+    [
+        "import numpy\n",
+        "def late():\n    from openai import OpenAI\n",
+        "TEMPLATE = Path(__file__).with_name('template.txt')\n",
+        "from importlib.resources import files\n",
+        "ROOT = PROJECT_ROOT / 'recipes'\n",
+    ],
+)
+def test_a_module_edit_that_can_need_more_than_the_source_tree_runs_every_contract(
+    selection: ModuleType, added: str
+) -> None:
+    result = selection.wheel_suite(
+        [modified(selection, "reef/core/example.py")],
+        {"reef/core/example.py": (BASE_MODULE, BASE_MODULE + added)},
+        frozenset(),
+    )
+    assert result.full is True
+
+
+LISTED = "tests/core/test_listed.py"
+
+
+@pytest.mark.parametrize(
+    ("status", "path", "base", "head", "full"),
+    [
+        ("M", LISTED, BASE_MODULE, BASE_MODULE + "import numpy\n", True),
+        ("M", LISTED, BASE_MODULE, BASE_MODULE + "from tests.support import records\n", False),
+        ("M", LISTED, BASE_MODULE, BASE_MODULE + "CONFIG = Path.cwd() / 'reef.yaml'\n", True),
+        ("A", "tests/support/new_helper.py", "", "import yaml\n", True),
+        ("A", "recipes/sao/new_step.py", "", "from recipes.sao import steps\nimport json\n", False),
+        ("M", "tests/api/conftest.py", BASE_MODULE, BASE_MODULE + "import openai\n", True),
+        ("M", "tests/api/test_not_listed.py", BASE_MODULE, BASE_MODULE + "import numpy\n", False),
+    ],
+)
+def test_code_that_the_contracts_run_selects_them_when_it_can_need_more_than_their_packages(
+    selection: ModuleType, status: str, path: str, base: str, head: str, full: bool
+) -> None:
+    """The contracts run without Reef's dev extra, from outside the checkout."""
+    change = selection.ChangedPath(status, path, path)
+    sources = {path: (base, head)} if selection.needs_sources(change, frozenset({LISTED})) else {}
+    assert selection.wheel_suite([change], sources, frozenset({LISTED})).full is full
+
+
+def test_an_unreadable_or_unparsable_module_runs_every_contract(selection: ModuleType) -> None:
+    missing = selection.wheel_suite([modified(selection, "reef/core/example.py")], {}, frozenset())
+    broken = selection.wheel_suite(
+        [modified(selection, "reef/core/example.py")],
+        {"reef/core/example.py": (BASE_MODULE, "def broken(:\n")},
+        frozenset(),
+    )
+    assert missing.full is True
+    assert broken.full is True
+
+
+def test_an_inconsistent_change_or_selection_is_refused(selection: ModuleType) -> None:
+    with pytest.raises(ValueError):
+        selection.ChangedPath("X", "reef/core/example.py", "reef/core/example.py")
+    with pytest.raises(ValueError):
+        selection.ChangedPath("M", "reef/core/example.py", "reef/core/other.py")
+    with pytest.raises(ValueError):
+        selection.Selection(full=False, reasons=("a reason",))
+
+
+def test_the_script_reads_renames_from_git_and_falls_back_to_the_full_suite(
+    selection: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def git(*arguments: str) -> str:
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *arguments],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    (tmp_path / "reef").mkdir()
+    (tmp_path / "reef/example.py").write_text(BASE_MODULE * 3)
+    git("add", ".")
+    git("commit", "-q", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    git("mv", "reef/example.py", "reef/renamed.py")
+    git("commit", "-q", "-m", "rename")
+    monkeypatch.chdir(tmp_path)
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+
+    assert selection.changed_paths(base) == [selection.ChangedPath("R", "reef/renamed.py", "reef/example.py")]
+    assert selection.main([base]) == 0
+    assert selection.main(["0" * 40]) == 0
+    assert output.read_text() == "suite=full\nsuite=full\n"

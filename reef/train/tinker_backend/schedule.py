@@ -1,8 +1,9 @@
 """How the Tinker component cuts one job's data into optimizer steps.
 
-``StepScheduling`` is the passes over the job data, the packing of its rollouts
-into steps by token count, and what happens to a partial last step. The
-component parses it from its job parameters. The objective's ``rollout_unit``
+``StepScheduling`` (``reef.train.step_scheduling``, shared by the backends) is
+the passes over the job data, the packing of its rollouts into steps by token
+count, and what happens to a partial last step. The component parses it from
+its job parameters. The objective's ``rollout_unit``
 says which rows one step keeps together. ``schedule_job_data`` expands both
 into the source rows of each optimizer step, which ``prepare_tinker_job`` turns
 into the rows of a Tinker loss. ``next_steps`` is the step counter that an
@@ -11,58 +12,12 @@ objective keeps in its state. Reef's control plane reads none of it.
 
 from __future__ import annotations
 
-import bisect
 import random
-import zlib
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
 
 from reef.core.job_data import JobData, trajectories
-from reef.core.trajectories import source_record_id
-
-#: The rows one optimizer step keeps together: each sample alone, or the samples of one comparison set.
-RolloutUnit = Literal["sample", "comparison_set"]
-
-
-@dataclass(frozen=True, slots=True)
-class StepScheduling:
-    """The passes over one job's data, the packing of its rollouts, and the handling of a partial last step.
-
-    ``epochs`` is a positive int: the job trains all of its data that many
-    times, each pass its own run of optimizer steps.
-    ``shuffle`` reorders the rollouts in every pass, deterministically from the
-    data's rows. ``remainder`` decides what happens when a pass's rollout
-    count is not a multiple of the step size: ``"partial"`` trains the tail as
-    one smaller last step, ``"drop"`` leaves it out, and ``"error"`` refuses the
-    job data. ``packing_length`` is None or a positive int. When it is set,
-    the job's rollouts are first packed into packs of at most that many
-    tokens, and one optimizer step trains step-size packs instead of
-    step-size rollouts; ``shuffle`` and ``remainder`` then apply to packs (see
-    ``pack_rollouts``). ``TinkerJobParameters`` makes the value from a job's
-    parameters, and ``schedule_job_data`` reads it.
-    """
-
-    epochs: int = 1
-    shuffle: bool = False
-    remainder: Literal["partial", "drop", "error"] = "partial"
-    packing_length: int | None = None
-
-    def __post_init__(self) -> None:
-        if isinstance(self.epochs, bool) or not isinstance(self.epochs, int) or self.epochs <= 0:
-            raise ValueError(f"StepScheduling.epochs must be a positive int, got {self.epochs!r}")
-        if not isinstance(self.shuffle, bool):
-            raise ValueError(f"StepScheduling.shuffle must be a bool, got {self.shuffle!r}")
-        if self.remainder not in ("partial", "drop", "error"):
-            raise ValueError(f"StepScheduling.remainder must be 'partial', 'drop' or 'error', got {self.remainder!r}")
-        if self.packing_length is not None and (
-            isinstance(self.packing_length, bool)
-            or not isinstance(self.packing_length, int)
-            or self.packing_length <= 0
-        ):
-            raise ValueError(
-                f"StepScheduling.packing_length must be None or a positive int, got {self.packing_length!r}"
-            )
+from reef.train import objectives
+from reef.train.step_scheduling import RolloutUnit, StepScheduling, job_data_schedule_seed, pack_rollouts, rollout_ids
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,32 +40,6 @@ class StepRows:
             raise ValueError("a job drops a non-negative count of rollouts")
 
 
-def pack_rollouts(token_counts: Sequence[int], packing_length: int) -> list[list[int]]:
-    """Pack rollouts of ``token_counts`` tokens into packs of at most ``packing_length`` tokens.
-
-    The result lists every rollout index exactly once. Best-fit decreasing
-    fills the packs: each rollout, longest first, goes into the pack whose
-    free tokens it fills most closely, or into a new pack. A rollout longer
-    than ``packing_length`` is a pack of its own. Packs are ordered by their
-    first rollout, and the rollouts in a pack keep their order.
-    """
-    packs: list[list[int]] = []
-    # (free tokens, pack index) of the packs that can take more, in ascending order.
-    free_tokens: list[tuple[int, int]] = []
-    for rollout in sorted(range(len(token_counts)), key=lambda index: (-token_counts[index], index)):
-        position = bisect.bisect_left(free_tokens, (token_counts[rollout], -1))
-        if position == len(free_tokens):
-            packs.append([rollout])
-            free, pack = packing_length - token_counts[rollout], len(packs) - 1
-        else:
-            free, pack = free_tokens.pop(position)
-            packs[pack].append(rollout)
-            free -= token_counts[rollout]
-        if free > 0:
-            bisect.insort(free_tokens, (free, pack))
-    return sorted((sorted(pack) for pack in packs), key=lambda pack: pack[0])
-
-
 def schedule_job_data(data: JobData, unit: RolloutUnit, scheduling: StepScheduling, *, step_size: int) -> StepRows:
     """The source rows of each optimizer step of ``data``: its rollouts under ``unit``, expanded by ``scheduling``.
 
@@ -128,13 +57,10 @@ def schedule_job_data(data: JobData, unit: RolloutUnit, scheduling: StepScheduli
     samples = trajectories(data)
     if not samples:
         raise ValueError("cannot schedule empty job data")
-    rows_by_rollout: dict[tuple[str, str | int], list[int]] = {}
-    for row, item in enumerate(samples):
-        if unit == "comparison_set" and item.group_id is not None:
-            rows_by_rollout.setdefault(("group", item.group_id), []).append(row)
-        else:
-            rows_by_rollout[("sample", row)] = [row]
-    rollouts = list(rows_by_rollout.values())
+    ids = rollout_ids(data, unit)
+    rollouts: list[list[int]] = [[] for _ in range(max(ids) + 1)]
+    for row, rollout in enumerate(ids):
+        rollouts[rollout].append(row)
     if scheduling.packing_length is None:
         unit_name = "rollouts"
         units = [[rollout] for rollout in range(len(rollouts))]
@@ -156,8 +82,7 @@ def schedule_job_data(data: JobData, unit: RolloutUnit, scheduling: StepScheduli
         dropped = sum(len(unit) for unit in units[total - total % step_size :])
         units = units[: total - total % step_size]
 
-    # A reload numbers the data again and the rows stay the same, so the seed reads the rows.
-    seed = zlib.crc32("|".join(source_record_id(item) for item in samples).encode("utf-8"))
+    seed = job_data_schedule_seed(data)
     steps: list[tuple[int, ...]] = []
     for epoch in range(scheduling.epochs):
         order = list(range(len(units)))
@@ -175,9 +100,5 @@ def schedule_job_data(data: JobData, unit: RolloutUnit, scheduling: StepScheduli
     return StepRows(tuple(steps), dropped)
 
 
-def next_steps(state: Mapping[str, Any]) -> int:
-    """The step counter of an objective's ``state`` plus one. ``ValueError``: it is not a non-negative int."""
-    steps = state.get("steps", 0)
-    if not isinstance(steps, int) or isinstance(steps, bool) or steps < 0:
-        raise ValueError("algorithm state 'steps' must be a non-negative integer")
-    return steps + 1
+#: The step counter of an algorithm's ``state`` plus one: the function of ``reef.train.objectives``.
+next_steps = objectives.next_steps

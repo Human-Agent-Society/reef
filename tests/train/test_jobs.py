@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+import tracemalloc
 from functools import partial
 from pathlib import Path
 
@@ -12,24 +14,25 @@ from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.samples import open_sample_store
 from tests.support.samples_service import make_samples
 from tests.support.task_service_stubs import task_for
-from tests.support.threshold_processor import ThresholdJobData, ThresholdSamples, threshold_pipeline
+from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples, threshold_pipeline
 from tests.support.trajectories import policy_trajectory
 
 from reef.artifact import Artifact
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.job_data import JobOutcome
 from reef.core.tasks import write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
+from reef.samples import ReportStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.storage.data.store import NewItem
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.train.component import JobStatus, SavedCheckpoint, ScenarioRoot, TrainingComponent, TrainingJob
 from reef.train.jobs import JobLoop, JobLoopState, RunningJob
-from reef.train.pipeline import TrainingPipeline
-from reef.train.sample2job import Sample2Job
-from reef.train.trainer import Trainer
+from reef.train.sample2job import Jobs
 from reef.train.types import JobData
 
 
@@ -142,6 +145,32 @@ def test_a_ready_batch_is_one_submitted_job_whose_commit_consumes_it(component):
     # The next job of the same trainer is another job, even with the same data from the same start.
     later = loop.submit(JobLoopState("fake:base", finished_jobs=1, last_job=FINISHED), batch(), PARAMETERS)
     assert later.result.training_job_id != job.job_id
+
+
+@pytest.mark.unit
+def test_naming_a_job_hashes_the_key_of_its_rows_and_holds_no_row(component):
+    """A request can name tens of thousands of trajectories, whose content is gigabytes, and the control process
+    names the job. So the identity hashes the rows' key, and no string of the rows is ever built."""
+    loop = loop_with(component)
+    rows = tuple(
+        policy_trajectory(f"s-{index}", tuple(range(4000)), (1,) * 3999, (-0.1,) * 3999, 1.0, artifact_id="v1")
+        for index in range(8)
+    )
+    data = JobData("math:request:r1", rows)
+    row_bytes = max(len(json.dumps(entry, separators=(",", ":"))) for entry in data.to_dict()["samples"])
+
+    tracemalloc.start()
+    try:
+        job_id = loop.job_id(JobLoopState("fake:base"), "fake:base", data, PARAMETERS)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    # A string of all eight rows would take their bytes twice over, as the str and as its UTF-8.
+    assert peak < 3 * row_bytes
+    # The key stands for the rows: equal rows keep one ID, and dropping one gives another.
+    assert loop.job_id(JobLoopState("fake:base"), "fake:base", JobData("other", rows), PARAMETERS) == job_id
+    assert loop.job_id(JobLoopState("fake:base"), "fake:base", JobData("r", rows[:7]), PARAMETERS) != job_id
 
 
 @pytest.mark.unit
@@ -484,14 +513,21 @@ def test_a_running_job_the_component_does_not_know_ends_failed_and_keeps_the_sta
 
 
 class EndedJobs(ThresholdSamples):
-    """Threshold samples that keep each job outcome the pipeline gives them, in order."""
+    """Threshold samples whose stage keeps each job outcome the pipeline gives it, in order (``outcomes``)."""
 
     def __init__(self, context: PipelineContext) -> None:
         super().__init__(context)
         self.outcomes: list[JobOutcome] = []
 
+    def make_stage(self, context: PipelineContext) -> SampleStage:
+        return EndedJobsStage(self, context)
+
+
+class EndedJobsStage(ReportStage):
+    samples: EndedJobs
+
     def job_ended(self, outcome: JobOutcome) -> None:
-        self.outcomes.append(outcome)
+        self.samples.outcomes.append(outcome)
 
 
 @pytest.mark.unit
@@ -502,7 +538,7 @@ def test_the_pipeline_learns_a_jobs_outcome_exactly_when_the_commit_of_its_end_s
         stages.append(EndedJobs(context))
         return TrainingPipeline(
             context,
-            record2sample=stages[-1],
+            samples=stages[-1],
             sample2job=ThresholdJobData(context, None, 1),
         )
 
@@ -526,7 +562,7 @@ def test_the_pipeline_learns_a_jobs_outcome_exactly_when_the_commit_of_its_end_s
     prepared = trainer.prepare_commit(finished)
     assert ended.outcomes == [], "the end is not durable before its commit settles"
     trainer.settle_commit(prepared)
-    assert ended.outcomes == [], "the samples service reads the end, not the commit"
+    assert ended.outcomes == [], "the samples worker reads the end, not the commit"
     make_samples(trainer)
     assert ended.outcomes == [JobOutcome(job.job_id, "fake", "finished", metrics)]
     trainer.settle_commit(prepared)
@@ -546,7 +582,7 @@ def test_the_pipeline_learns_a_jobs_outcome_exactly_when_the_commit_of_its_end_s
     assert stages[-1].outcomes == ended.outcomes
 
 
-class TrajectoryAndTaskJobData(Sample2Job):
+class TrajectoryAndTaskJobData(Jobs):
     """Takes uploaded trajectories and imported train tasks, as the SFT stage does."""
 
     accepts_trajectories = True
@@ -564,7 +600,7 @@ def train_record(record_id: str, parameters: dict, sample_id: str) -> TrainingRe
         "parameters": parameters,
         "samples": [sample_id],
     }
-    return TrainingRequest.from_dict(payload, request_id=record_id)
+    return TrainingRequest.from_json(payload, request_id=record_id)
 
 
 @pytest.mark.unit

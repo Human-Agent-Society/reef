@@ -7,8 +7,8 @@ the weights that the job trains and returns the training capture. Each rollout t
 (``rollout_sample``). Reef's serving takes no part.
 
 Tinker runs ``rollouts_per_task`` rollouts of each task before it trains (``run_train_tasks``), and answers on its
-sampler (``reef.train.tinker_backend.rollout``). On Slime, each rollout is one generate step of Slime's own training
-loop (``reef.train.slime_backend.harbor_rollouts``).
+sampler (``reef.train.tinker_backend.rollouts``). On Slime, each rollout is one generate step of Slime's own training
+loop (``reef.train.slime_backend.rollouts``).
 """
 
 from __future__ import annotations
@@ -298,7 +298,13 @@ def task_name(task: TaskSample) -> str:
 
 
 def training_rollout(rollout: TaskRollout) -> TaskRollout:
-    """Exclude missing scores, access and payment refusals, and a rate or service failure that ends the trial."""
+    """``rollout`` as training reads it, with ``reward`` None when training must not use its score.
+
+    The reward becomes None, and ``error`` keeps its reason or gets one, when a status of ``model_call_statuses`` is
+    401 or 402, when the last of them is 403, 429 or 5xx, or when a turn's response reports an engine abort
+    (``inference_aborted``). A rollout that has no reward and no error gets the error that the verifier gave no
+    score. Every other rollout comes back unchanged; ``rewards`` never changes.
+    """
     statuses = rollout.model_call_statuses
     for status in reversed(statuses):
         if status in (401, 402):
