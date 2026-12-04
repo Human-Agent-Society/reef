@@ -67,7 +67,7 @@ The recipe class names four classes, one for each step of the loop that the reci
 
    # control: what a report holds. Control refuses a report that this type does not parse.
    report = RunReport
-   # samples: what a report becomes. The samples service calls PassedRuns.make_sample once for each report.
+   # samples: what a report becomes. Control calls PassedRuns.make_sample once for each report.
    samples = PassedRuns
    # training: the built-in sft algorithm. Every job trains, with cross-entropy on each reply of the model.
    algorithm = "sft"

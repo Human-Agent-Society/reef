@@ -86,8 +86,8 @@ The client calls the model through Reef, gets the call's receipt, and reports th
        """Report on the call ``receipt``: a demonstration of the answer, as the report's ``teacher_context``."""
        client.report(SCENARIO, {"metadata": {"teacher_context": demonstration}}, references=[receipt])
 
-2. The samples (samples service): the teacher's request
--------------------------------------------------------
+2. The samples (control): the teacher's request
+-----------------------------------------------
 
 **Class:** ``SDFTSamples`` (`samples.py <../../recipes/sdft/samples.py>`__), written by SDFT.
 

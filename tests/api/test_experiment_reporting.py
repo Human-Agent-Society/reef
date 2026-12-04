@@ -96,7 +96,7 @@ def test_local_tracker_read_locks(tmp_path, monkeypatch, callback, failing):
     scenario = _scenario(value, 1)
     # An automatic job waits until the selected artifact serves.
     wait_for_serving(value, "agent")
-    # The rows went to the store directly: make their samples, as the samples service does.
+    # The rows went to the store directly: make their samples, as the samples worker does.
     make_samples(scenario)
     # The training service checks the harness job first; the cycle below then commits the job's submission.
     wait_for_job_check(scenario, HARNESS)

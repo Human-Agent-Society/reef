@@ -50,7 +50,7 @@ The features: training methods, training, evaluation, serving and agents.
   - `interface/`: the decision interface between control and a recipe: events, decisions, job plans.
 - **`samples/`**: picks the records to train on and turns them into samples: the samples class that a recipe
   writes, and the stage that Reef runs around it.
-  - `service/`: the samples service.
+  - `service/`: the samples worker, which control runs.
   - `generated_tasks/`: the samples class of the generated-task recipe, with its task generator contract and
     training pool.
   - `generator/`: the generator, a process that `reef serve` starts beside the services. It writes Harbor tasks, checks them and runs them.
@@ -116,7 +116,7 @@ subpackage, or change what a package does:
 3. Run `pytest tests/contributing/test_codebase_structure.py`. It fails if a package or a subpackage is missing from
    this page, if a module imports from a higher layer, or if the diagram is out of date. It also checks that parts
    of the same kind keep one layout:
-   - the samples, training and evaluation services define their queues in `<package>/service/worker.py`;
+   - the samples worker and the training and evaluation services define their queues in `<package>/service/worker.py`;
    - `storage/sql/` has one subpackage for each storage package;
    - every serving engine under `inference/` has the same module for each role.
 

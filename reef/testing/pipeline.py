@@ -45,7 +45,7 @@ class OfflinePipeline:
     """The pipeline of one recipe for one scenario, in memory, for a recipe's tests.
 
     Values: ``recipe`` is the recipe, and ``pipeline`` is its pipeline for the scenario ``scenario``, built from the
-    recipe's stages as the samples service and control build it. ``records`` holds each call and report that the
+    recipe's stages as control builds it. ``records`` holds each call and report that the
     pipeline read, by ID, in order.
     Purpose: a test makes calls (``call``) and reports (``report``), and reads what the recipe makes of them: the
     waiting samples (``samples``), the next automatic job (``next_job``) and the objective's result for that job

@@ -1,6 +1,6 @@
 """Samples: what a report becomes in OPD, the student's call, which the teacher scores as it is.
 
-The samples service calls ``make_sample`` once for each stored report, with the report and the model call that it
+Control calls ``make_sample`` once for each stored report, with the report and the model call that it
 references. The sample is the student's call as it ran. OPD's teacher is another, frozen model, and it reads no
 demonstration: its request is the student's own request. So the sample's teacher request names no messages.
 

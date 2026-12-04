@@ -2,7 +2,7 @@
 
 - ``recipe`` — ``OPDRecipe``: the class of each step of the loop. Its report type is the shared
   :class:`reef.core.reports.TeacherContextReport` with an empty ``teacher_context``: a model call's receipt.
-- ``samples`` — the samples service: ``OPDSamples`` makes the student's call the sample. The teacher's request
+- ``samples`` — control: ``OPDSamples`` makes the student's call the sample. The teacher's request
   is the student's own request, so the teacher scores the student's exact token sequence.
 - ``slime`` — the training service and its GPU workers: ``OpdAlgorithm`` (every job trains; the settings, the
   row of a sample, and the scores of a teacher engine), and the worker module with the pass of a teacher

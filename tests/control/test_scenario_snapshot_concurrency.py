@@ -14,7 +14,7 @@ import pytest
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
-from tests.support.samples_service import make_samples
+from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.artifact import Artifact, ArtifactPublicationError, DefaultStart, InMemoryRepositoryBackend
@@ -22,7 +22,6 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario import Scenario
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import CommitPendingError
-from reef.execution.workers import SERVICE_NAMES
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -87,11 +86,12 @@ def local_scenario(tmp_path):
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-        # The test makes the samples and commits each step itself. No samples worker makes them, and control's local
-        # training workers run no cycle: a woken worker would prepare and commit the same result as the test.
-        components=frozenset(SERVICE_NAMES) - {"samples"},
+        # Control's local training workers run no cycle: a woken worker would prepare and commit the same result as
+        # the test.
         hold_local_cycles=True,
     )
+    # The test makes the samples and commits each step itself: no samples worker makes them.
+    without_samples_worker(dispatcher)
     scenario = dispatcher.get_or_create_scenario("math")
     assert scenario is not None
     try:

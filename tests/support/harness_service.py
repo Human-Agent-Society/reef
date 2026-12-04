@@ -112,7 +112,7 @@ def report_records(scenario: str, suffix: str, *, prompt: str = "q", score: floa
 
 
 def report_once(scenario: Scenario, suffix: str, *, prompt: str = "q", score: float = 0.0) -> None:
-    """One trace sample through the record store and the samples service, without waking the trainer: enough for
+    """One trace sample through the record store and the samples worker, without waking the trainer: enough for
     one step."""
     for record in report_records(scenario.name, suffix, prompt=prompt, score=score):
         scenario.records.append_result(record)

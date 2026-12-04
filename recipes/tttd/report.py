@@ -5,7 +5,7 @@ parse gets 400, and the message names the field.
 
 One step of TTT-Discover is a grid: ``groups_per_step`` comparison groups, each of ``rollouts_per_group`` sibling
 rollouts. A report gives one rollout: its score, the step, and its group and rollout numbers in the grid. It also
-announces the size of the grid. Control checks that the coordinates fit the announced grid. The samples service
+announces the size of the grid. Control checks that the coordinates fit the announced grid. The samples class
 checks that the announced grid is the grid of the scenario (``samples.py``).
 """
 

@@ -216,7 +216,7 @@ def test_candidates_behind_the_served_artifact_leave_the_buffer() -> None:
     worker.push(TurnJudgment("old", score=1.0, teacher_cands=ANCHOR))
     worker.push(TurnJudgment("new", score=1.0, teacher_cands=ANCHOR))
     processor.produce()
-    # The samples service judges the stored candidates against the served artifacts, and marks the old one stale.
+    # The samples worker judges the stored candidates against the served artifacts, and marks the old one stale.
     processor.mark_stale(ServedArtifacts(("v1", "v2")))
     assert not processor.ready(2)  # the stale candidate is not in the buffer, 1 < 2
     assert {"old", "new"} <= processor.stage.releasable_record_ids()

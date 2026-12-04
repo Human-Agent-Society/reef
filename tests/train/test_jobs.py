@@ -562,7 +562,7 @@ def test_the_pipeline_learns_a_jobs_outcome_exactly_when_the_commit_of_its_end_s
     prepared = trainer.prepare_commit(finished)
     assert ended.outcomes == [], "the end is not durable before its commit settles"
     trainer.settle_commit(prepared)
-    assert ended.outcomes == [], "the samples service reads the end, not the commit"
+    assert ended.outcomes == [], "the samples worker reads the end, not the commit"
     make_samples(trainer)
     assert ended.outcomes == [JobOutcome(job.job_id, "fake", "finished", metrics)]
     trainer.settle_commit(prepared)

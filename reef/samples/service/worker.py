@@ -1,10 +1,10 @@
-"""The samples service: it turns a scenario's new records into samples, apart from training.
+"""The samples worker: control turns a scenario's new records into samples, apart from the training path.
 
-Control does not make samples on the training path. When a scenario accepts records, and after each commit, control
-adds a ``record_selection`` item for each trainer that trains to the ``samples`` queue. A ``SamplesWorker`` takes the
-item and has a ``SampleProducers`` make the samples: the trainer's samples class selects and groups the
-records and makes samples of the record sets that it forms, and the samples become data items that the scenario uses. Control's trainer reads them and builds jobs from them. Slow stages (judges, generated tasks and
-their rollouts) never hold the training path.
+When a scenario accepts records, and after each commit, control adds a ``record_selection`` item for each trainer that
+trains to the ``samples`` queue. Control's ``SamplesWorker`` takes the item and has a ``SampleProducers`` make the
+samples: the trainer's samples class selects and groups the records and makes samples of the record sets that it
+forms, and the samples become data items that the scenario uses. The trainer's worker reads them and builds jobs from
+them. Slow stages (judges, generated tasks and their rollouts) never hold the training path.
 
 A ``record_selection`` item:
 
@@ -67,7 +67,7 @@ BACKGROUND_POLL_SECONDS = 1.0
 #: The longest wait, in seconds, between two fallback looks at background work that changed nothing.
 MAX_BACKGROUND_POLL_SECONDS = 300.0
 #: The sources that request a selection: accepted records, a data sync, a commit, a scenario reload, background
-#: work that still runs, a set that waits for time, and the delete of the scenario, after which the samples service
+#: work that still runs, a set that waits for time, and the delete of the scenario, after which control's samples worker
 #: drops what it keeps of the scenario and makes nothing.
 TRIGGERS = ("records", "data", "commit", "reload", "background", "due", "delete")
 #: The shortest time, in seconds, between two progress writes of one selection.
@@ -90,8 +90,8 @@ class RecordSelection(Message):
       item's scenario, and the key stays so that the stored JSON does not change.
     - ``component`` (string): the non-empty name of the trainer's component.
 
-    Purpose: control and the samples service store it in ``request_selection``; the samples service's
-    ``SamplesWorker`` and control's sample processing pages (``reef.control.operations.sample_processing``) read it.
+    Purpose: control stores it in ``request_selection``; control's ``SamplesWorker`` and its sample processing pages
+    (``reef.control.operations.sample_processing``) read it.
     """
 
     scenario: str
@@ -121,7 +121,7 @@ class SelectionProgress(Message):
     - ``samples_created`` (integer): the samples that the attempt stored so far, from 0.
     - ``at`` (number): when the attempt wrote the counts, in seconds since the epoch.
 
-    Purpose: the samples service writes it in ``ItemSelection.progress``; control's ``running_progress`` reads it for
+    Purpose: control's samples worker writes it in ``ItemSelection.progress``; control's ``running_progress`` reads it for
     the sample processing pages.
     """
 
@@ -261,7 +261,7 @@ class ProducedSamples(Message):
 
     - ``changed`` (boolean): whether the selection gave the trainer something new to build a job from: a new stored
       sample or a new training request. It is true when ``samples_created`` is more than 0.
-    - ``background`` (boolean): whether background work of the stages still runs, so that the samples service looks
+    - ``background`` (boolean): whether background work of the stages still runs, so that control's samples worker looks
       again later.
     - ``records_read`` (integer or null): the records that the attempt replayed, ignored records included, from 0;
       null when unavailable.
@@ -271,7 +271,7 @@ class ProducedSamples(Message):
     - ``record_sequences`` (list of integer or null): ``[first, last]``, the first and last data sequence of the
       scenario's own records that the attempt read, with ``1 <= first <= last``; null when it read none of them.
 
-    Purpose: the samples service makes it in ``SampleProducers.produce`` and its ``SamplesWorker`` stores it; control's
+    Purpose: control's samples worker makes it in ``SampleProducers.produce`` and its ``SamplesWorker`` stores it; control's
     ``StoreChangesWatcher`` wakes the trainer's worker only when ``changed`` is true, and the sample processing pages
     show it.
     """
@@ -342,16 +342,16 @@ RECORD_SELECTION_KIND_CONTRACT = WorkKind(
     EmptyMessage,
 )
 
-#: The samples queue: control and the samples service ask for selections, and the samples service runs them.
+#: The samples queue: control asks for selections, and control's samples worker runs them.
 SAMPLES_CONTRACT = QueueContract(
     SAMPLES_QUEUE,
     "The record selections of each trainer, one at a time per trainer; each turns new records into samples.",
-    producers=("control", "samples"),
-    consumers=("samples",),
+    producers=("control",),
+    consumers=("control",),
     kinds=(RECORD_SELECTION_KIND_CONTRACT,),
     metadata={
         f"{TRIGGER_METADATA_PREFIX}<name>": "A number: when the trigger <name> (one of TRIGGERS) first asked for the "
-        "selection, in seconds since the epoch. The sample processing pages list them, and the samples service "
+        "selection, in seconds since the epoch. The sample processing pages list them, and control's samples worker "
         "drops a deleted scenario when the trigger delete asked.",
         PROGRESS_METADATA_KEY: "A SelectionProgress: the counts so far of the attempt that runs. The sample "
         "processing pages show the counts of the current attempt.",
@@ -391,12 +391,12 @@ class SelectionRequest(JobListener):
 
 
 class SamplesWorker(QueueWorker):
-    """One worker of the samples service.
+    """One samples worker of control.
 
     Values: as ``QueueWorker``, on the record selections of the samples queue; ``producers`` makes the samples.
     A selection that names no component fails for good.
 
-    Purpose: the samples service starts one or more (``start``) and stops them (``stop``). A selection that left
+    Purpose: control's dispatcher starts it (``start``) and stops them (``stop``). A selection that left
     work in the background asks for the next selection after the backoff wait (``background_poll_seconds``). A
     selection that left only a set that waits for time asks for the next selection after ``due_in_seconds``.
     """

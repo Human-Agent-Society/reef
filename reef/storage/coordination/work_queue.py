@@ -1,4 +1,5 @@
-"""Work queues: the one protocol through which control gives work to the samples, training and evaluation services.
+"""Work queues: the one protocol through which control gives work to its samples worker and the training and evaluation
+services.
 
 A producer adds a ``WorkItem``. A worker takes the oldest item it can take, holds a lease on it while it works,
 extends the lease, adds progress, and finishes or fails it. An item whose lease expires goes back to the queue,

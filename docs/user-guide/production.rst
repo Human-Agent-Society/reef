@@ -6,7 +6,7 @@ For production you choose where each part runs: the processes, the state, the tr
 sandboxes, and the agents that connect.
 
 .. figure:: ../assets/production-choices-light.svg
-   :alt: What you choose for production. Agents, apps and coding agents call Reef. Reef's seven services run in one process or one process each. Serving runs on SGLang or vLLM on your GPUs, on an upstream provider or on Tinker's sampler. Training runs on Slime on your GPUs, on Tinker, on Spindle on Modal or on your own backend. Task sandboxes run on Docker, E2B or Modal. Every service reads and writes the state: records and work queues in SQLite or PostgreSQL, versions in a Git LFS repository, and files on a disk that the hosts share.
+   :alt: What you choose for production. Agents, apps and coding agents call Reef. Reef's six services run in one process or one process each. Serving runs on SGLang or vLLM on your GPUs, on an upstream provider or on Tinker's sampler. Training runs on Slime on your GPUs, on Tinker, on Spindle on Modal or on your own backend. Task sandboxes run on Docker, E2B or Modal. Every service reads and writes the state: records and work queues in SQLite or PostgreSQL, versions in a Git LFS repository, and files on a disk that the hosts share.
 
 Each choice is one section of this page:
 
@@ -79,7 +79,6 @@ Then start one process for each service, with the same file:
 
    reef serve -c deploy.yaml --service control --reef.port 8900
    reef serve -c deploy.yaml --service inference --reef.port 8902
-   reef serve -c deploy.yaml --service samples --reef.port 8903
    reef serve -c deploy.yaml --service training --reef.port 8904
 
 Check each process with ``curl -f http://<host>:<port>/healthz``. Model calls go to the inference process, and
@@ -93,7 +92,7 @@ for this page.
 Split the services
 ------------------
 
-``reef serve`` runs the seven `services <../reference/services.rst>`__ in one process. To scale a service, or to keep
+``reef serve`` runs the six `services <../reference/services.rst>`__ in one process. To scale a service, or to keep
 inference up while control restarts, run one process for each service:
 
 .. code:: bash
@@ -116,9 +115,6 @@ of the next section. Each process has its own port, ``storage.artifact-work-dir`
    * - inference
      - Any number; one of them starts the engines
      - The GPUs, or the address of the engines
-   * - samples
-     - Any number
-     - The state
    * - training
      - ``training.max-jobs`` jobs for each process
      - The training backend's credentials, and write access to the checkpoints
@@ -129,7 +125,7 @@ of the next section. Each process has its own port, ``storage.artifact-work-dir`
      - Any number
      - The state
 
-The control, samples, training and inference processes also need the recipe's package.
+The control, training and inference processes also need the recipe's package.
 To check it, ``curl -f`` the ``/healthz`` of each process, and read ``GET /reef/status`` on control.
 The two parts below say where each request goes, and what a restart of each service does.
 

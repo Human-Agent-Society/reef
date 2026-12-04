@@ -75,7 +75,7 @@ Reef calls the classes in this order. The names are short for the real ones:
    # control, for each report of a run
    report = ScoredRolloutReport.from_dict(body)                 # 1. report
 
-   # samples service, for each stored report
+   # control, for each stored report
    trace = TraceSamples.make_sample(context)                    # 2. samples
 
    # control, when minibatch_size traces wait
@@ -105,8 +105,8 @@ GEPA learns from runs of the served tree on training tasks. A client pulls the t
 Reef, and reports the run with its score. The report names the model calls of the run in ``references``. Control
 refuses a report without a score.
 
-2. The samples (samples service)
---------------------------------
+2. The samples (control)
+------------------------
 
 **Class:** ``TraceSamples`` (`traces.py <../../reef/samples/traces.py>`__), a class that Reef has.
 

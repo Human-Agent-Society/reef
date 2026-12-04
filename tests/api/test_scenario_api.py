@@ -468,7 +468,7 @@ def test_scenario_limits_answer_409_and_503_over_http(tmp_path) -> None:
 def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_no_sample(
     tmp_path, monkeypatch, swept_by_the_test
 ) -> None:
-    """The samples service read the scenario's records and is about to write their samples when a delete marks the
+    """The samples worker read the scenario's records and is about to write their samples when a delete marks the
     scenario. The write checks the mark and stores nothing. Control's sweep, which runs meanwhile, archives the
     storage only after the selection ended, so a write that passed its check before the mark would be archived too."""
     component = StubTrainingComponent()

@@ -656,7 +656,7 @@ def commit_saved_version(dispatcher, scenario: str, version: str, root: Path) ->
 @pytest.mark.unit
 def test_a_commit_asks_the_samples_service_for_a_selection_of_each_trainer_that_trains(tmp_path) -> None:
     # A commit can end a job, and the job's end can make background work due, such as the next round of generated
-    # tasks. No record arrives to ask the samples service for it.
+    # tasks. No record arrives to ask the samples worker for it.
     dispatcher = weight_dispatcher(tmp_path)
     trains = SimpleNamespace(component="weights", trainer=SimpleNamespace(trains=True))
     idle = SimpleNamespace(component="harness", trainer=SimpleNamespace(trains=False))
