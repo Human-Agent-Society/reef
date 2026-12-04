@@ -228,8 +228,10 @@ def build(config, monkeypatch, engines):
         return runtime
 
     monkeypatch.setattr(RemoteServingRuntimeFactory, "__call__", serve)
+    # The deployment names the test's algorithm in training.objectives, in place of the recipe's.
+    config = {**config, "reef": {**config["reef"], "training_objectives": {"tinker": OBJECTIVES["tinker"].to_json()}}}
     component, inference = connect_training_objects(
-        service_config_from_mapping(config), model_path="Qwen/Qwen3-8B", default_parameters={}, objectives=OBJECTIVES
+        service_config_from_mapping(config), model_path="Qwen/Qwen3-8B", default_parameters={}, objectives={}
     )
     # The test runs the jobs in this process, as the training service does.
     component.start_jobs()
