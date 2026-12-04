@@ -1,13 +1,14 @@
 """Container-only tests for SAO on Slime: its wire rows and its jobs on the Slime training component.
 
 These exercise the SAO payload builder (``build_sao_rollout_data`` in
-``recipes.sao.slime``), SAO jobs on ``SlimeJobRunner`` over fake
+``recipes.sao.slime.rows``), SAO jobs on ``SlimeJobRunner`` over fake
 actor and critic groups, the critic's arguments and its checkpoint storage.
 They transitively import ``ray`` and ``torch`` and touch no GPU.
 """
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -15,12 +16,16 @@ from tests.support.job_data import job_data_ref
 from tests.support.slime_component import FakeTrainGroup, RecordingBatchProcessor, checkpoint_storage, finished
 from tests.support.trajectories import policy_trajectory
 
+from recipes.sao.recipe import SAORecipe
 from reef.train.component import JobStatus, TrainingJob
 from reef.train.slime_backend.component import SlimeJobRunner
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
-from reef.train.slime_backend.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.types import JobData
+
+#: The objectives and loss families that the SAO recipe provides on Slime.
+SAO = SAORecipe.objectives["slime"]
 
 
 def _sao_row(
@@ -65,7 +70,7 @@ def _payload(rows: list[list[object]], rollout_ids: list[int] | None = None) -> 
 @pytest.mark.unit
 def test_sao_parser_converts_rows_and_preserves_source_fields() -> None:
     converted = to_slime_rollout_data(
-        _payload([_sao_row("a"), _sao_row("b", reward=1.0, producing_artifact_id="artifact-4")])
+        _payload([_sao_row("a"), _sao_row("b", reward=1.0, producing_artifact_id="artifact-4")]), SAO
     )
 
     assert converted["loss"] == "sao"
@@ -85,7 +90,7 @@ def test_sao_parser_converts_rows_and_preserves_source_fields() -> None:
 
 @pytest.mark.unit
 def test_sao_parser_keeps_observation_boundaries_distinct_from_loss_mask() -> None:
-    converted = to_slime_rollout_data(_payload([_sao_row(loss_mask=[1, 0, 1], action_mask=[1, 0, 1])]))
+    converted = to_slime_rollout_data(_payload([_sao_row(loss_mask=[1, 0, 1], action_mask=[1, 0, 1])]), SAO)
 
     assert converted["loss_masks"] == [[1, 0, 1]]
     assert converted["action_masks"] == [[1, 0, 1]]
@@ -95,13 +100,13 @@ def test_sao_parser_keeps_observation_boundaries_distinct_from_loss_mask() -> No
 def test_sao_parser_rejects_wrong_row_length() -> None:
     short_row = _sao_row()[:-1]  # 7 elements
     with pytest.raises(ValueError, match="SAO sample 0 must be"):
-        to_slime_rollout_data(_payload([short_row]))
+        to_slime_rollout_data(_payload([short_row]), SAO)
 
 
 @pytest.mark.unit
 def test_sao_parser_rejects_action_mask_length_mismatch() -> None:
     with pytest.raises(ValueError, match="action_mask length"):
-        to_slime_rollout_data(_payload([_sao_row(loss_mask=[1, 1, 1], action_mask=[1, 1])]))
+        to_slime_rollout_data(_payload([_sao_row(loss_mask=[1, 1, 1], action_mask=[1, 1])]), SAO)
 
 
 @pytest.mark.unit
@@ -109,39 +114,39 @@ def test_sao_parser_rejects_training_a_non_action_token() -> None:
     # loss_mask trains index 1, action_mask marks it observation. Skip-obs GAE
     # would give it zero advantage: refuse rather than waste gradient.
     with pytest.raises(ValueError, match="not an action token"):
-        to_slime_rollout_data(_payload([_sao_row(loss_mask=[1, 1, 1], action_mask=[1, 0, 1])]))
+        to_slime_rollout_data(_payload([_sao_row(loss_mask=[1, 1, 1], action_mask=[1, 0, 1])]), SAO)
 
 
 @pytest.mark.unit
 def test_sao_parser_rejects_empty_and_all_zero_masks() -> None:
     with pytest.raises(ValueError, match="empty loss_mask"):
-        to_slime_rollout_data(_payload([_sao_row(loss_mask=[], action_mask=[], log_probs=[])]))
+        to_slime_rollout_data(_payload([_sao_row(loss_mask=[], action_mask=[], log_probs=[])]), SAO)
     with pytest.raises(ValueError, match="at least one response token"):
-        to_slime_rollout_data(_payload([_sao_row(loss_mask=[0, 0, 0], action_mask=[0, 0, 0])]))
+        to_slime_rollout_data(_payload([_sao_row(loss_mask=[0, 0, 0], action_mask=[0, 0, 0])]), SAO)
 
 
 @pytest.mark.unit
 def test_sao_parser_rejects_logprob_length_mismatch() -> None:
     with pytest.raises(ValueError, match="rollout_log_probs length"):
-        to_slime_rollout_data(_payload([_sao_row(loss_mask=[1, 1, 1], log_probs=[-0.1, -0.2])]))
+        to_slime_rollout_data(_payload([_sao_row(loss_mask=[1, 1, 1], log_probs=[-0.1, -0.2])]), SAO)
 
 
 @pytest.mark.unit
 def test_sao_parser_rejects_prompt_shorter_than_response() -> None:
     # tokens must carry at least one prompt token beyond the response tokens.
     with pytest.raises(ValueError, match="at least one prompt token"):
-        to_slime_rollout_data(_payload([_sao_row(tokens=[1, 2, 3], loss_mask=[1, 1, 1], action_mask=[1, 1, 1])]))
+        to_slime_rollout_data(_payload([_sao_row(tokens=[1, 2, 3], loss_mask=[1, 1, 1], action_mask=[1, 1, 1])]), SAO)
 
 
 @pytest.mark.unit
 def test_sao_parser_requires_rollout_ids_for_every_sample() -> None:
     with pytest.raises(ValueError, match="rollout_ids length"):
-        to_slime_rollout_data(_payload([_sao_row("a"), _sao_row("b")], rollout_ids=[0]))
+        to_slime_rollout_data(_payload([_sao_row("a"), _sao_row("b")], rollout_ids=[0]), SAO)
 
 
 @pytest.mark.unit
 def test_sao_parser_tolerates_missing_source_fields() -> None:
-    converted = to_slime_rollout_data(_payload([_sao_row(producing_artifact_id=None, rollout_created_at=None)]))
+    converted = to_slime_rollout_data(_payload([_sao_row(producing_artifact_id=None, rollout_created_at=None)]), SAO)
 
     assert converted["producing_artifact_ids"] == [None]
     assert converted["rollout_created_ats"] == [None]
@@ -154,12 +159,12 @@ def test_sao_row_artifacts_must_match_the_shared_producing_artifacts() -> None:
         "producing_artifact_ids": ["artifact-2"],
     }
     with pytest.raises(ValueError, match="row artifact IDs do not match"):
-        to_slime_rollout_data(payload)
+        to_slime_rollout_data(payload, SAO)
 
 
 @pytest.mark.unit
 def test_sao_rollout_metrics_reports_producing_artifacts_queue_age_and_effective_tokens() -> None:
-    sao = resolve_loss_family("sao")
+    sao = resolve_loss_family("sao", SAO)
     rollout_data = to_slime_rollout_data(
         _payload(
             [
@@ -167,7 +172,8 @@ def test_sao_rollout_metrics_reports_producing_artifacts_queue_age_and_effective
                 _sao_row("b", loss_mask=[1, 0, 1], action_mask=[1, 1, 1], producing_artifact_id="artifact-4"),
                 _sao_row("c", loss_mask=[1, 1, 1], action_mask=[1, 1, 1], producing_artifact_id="artifact-4"),
             ]
-        )
+        ),
+        SAO,
     )
 
     metrics = sao.rollout_metrics(rollout_data)
@@ -180,8 +186,8 @@ def test_sao_rollout_metrics_reports_producing_artifacts_queue_age_and_effective
 
 @pytest.mark.unit
 def test_sao_rollout_metrics_skip_samples_without_a_producing_artifact() -> None:
-    sao = resolve_loss_family("sao")
-    rollout_data = to_slime_rollout_data(_payload([_sao_row("a", producing_artifact_id=None)]))
+    sao = resolve_loss_family("sao", SAO)
+    rollout_data = to_slime_rollout_data(_payload([_sao_row("a", producing_artifact_id=None)]), SAO)
 
     metrics = sao.rollout_metrics(rollout_data)
 
@@ -232,6 +238,7 @@ class SaoStack:
             storage=storage,
             lora=False,
             loss_family="sao",
+            objectives=SAO,
         )
         self.component.start_jobs()
         self.start = self.component.base_start
@@ -435,7 +442,9 @@ def critic_prep_args(**overrides):
     values = {
         "megatron_config_path": None,
         "loss_family": "sao",
-        "custom_advantage_function_path": "recipes.sao.slime.objective.sao_advantages",
+        # The driver stamps the family's reference, which a worker imports.
+        "loss_family_ref": SAO.loss_families["sao"],
+        "custom_advantage_function_path": "recipes.sao.slime.worker.sao_advantages",
         "num_experts": 0,
         "only_train_params_name_list": None,
         "freeze_params_name_list": None,
@@ -507,6 +516,37 @@ def test_prepare_critic_args_starts_the_critic_from_an_init_checkpoint_until_it_
     empty.mkdir()
     with pytest.raises(ValueError, match=r"critic-init.*has no latest"):
         prepare_critic_args(critic_prep_args(critic_save=str(tmp_path / "fresh"), critic_init=str(empty)))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("record", "load_optimizer_state", "is_loaded"),
+    [
+        ({"has_optimizer_state": True}, None, True),
+        # The job's choice applies to the critic as to the actor.
+        ({"has_optimizer_state": True}, False, False),
+        ({"has_optimizer_state": False}, None, False),
+        ({}, None, False),
+    ],
+)
+def test_the_critic_loads_its_optimizer_state_as_the_actor_does(
+    tmp_path, record, load_optimizer_state, is_loaded
+) -> None:
+    from reef.storage.durable_files import write_json
+    from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
+    from reef.train.slime_backend.reef_adapters.training_job.storage import checkpoint_record_path
+
+    critic_save = tmp_path / "megatron-critic"
+    critic_save.mkdir()
+    (critic_save / "latest_checkpointed_iteration.txt").write_text("7", encoding="utf-8")
+    write_json(checkpoint_record_path(tmp_path, 7), {"rollout_id": 7, **record})
+    args = critic_prep_args(critic_save=str(critic_save), reef_load_optimizer_state=load_optimizer_state)
+
+    assert prepare_critic_args(args).no_load_optim is (not is_loaded)
+    if not record.get("has_optimizer_state"):
+        asking = critic_prep_args(critic_save=str(critic_save), reef_load_optimizer_state=True)
+        with pytest.raises(ValueError, match="load_optimizer_state is true"):
+            prepare_critic_args(asking)
 
 
 @pytest.mark.unit
@@ -597,18 +637,36 @@ def test_prepare_critic_args_without_lora_unwraps_only_the_reef_provider(provide
 
 
 @pytest.mark.unit
-def test_prepare_critic_args_restores_from_the_critic_root_when_present(tmp_path) -> None:
-    from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
+@pytest.mark.parametrize(
+    ("record", "no_load_optim"),
+    [
+        ({"has_optimizer_state": True}, False),
+        # A load of an optimizer state that the checkpoint lacks would fail.
+        ({"has_optimizer_state": False}, True),
+        # A record without the field (an older one) cannot say.
+        ({}, True),
+    ],
+)
+def test_prepare_critic_args_restores_from_the_critic_root_when_present(
+    tmp_path, caplog, record, no_load_optim
+) -> None:
+    from reef.storage.durable_files import write_json
+    from reef.train.slime_backend.reef_adapters import train_groups
+    from reef.train.slime_backend.reef_adapters.training_job.storage import checkpoint_record_path
 
     critic_root = tmp_path / "megatron-critic"
     critic_root.mkdir()
     (critic_root / "latest_checkpointed_iteration.txt").write_text("7\n", encoding="utf-8")
+    write_json(checkpoint_record_path(tmp_path, 7), {"rollout_id": 7, **record})
 
-    critic_args = prepare_critic_args(critic_prep_args(critic_save=str(critic_root)))
+    with caplog.at_level(logging.WARNING, logger=train_groups.__name__):
+        critic_args = train_groups.prepare_critic_args(critic_prep_args(critic_save=str(critic_root)))
 
     assert critic_args.save == str(critic_root)
     assert critic_args.load == str(critic_root)
-    assert critic_args.no_load_optim is False
+    assert critic_args.no_load_optim is no_load_optim
+    # The restart is never silent.
+    assert [entry.levelno for entry in caplog.records] == ([logging.WARNING] if no_load_optim else [])
     assert critic_args.no_load_rng is False
     assert critic_args.finetune is False
 

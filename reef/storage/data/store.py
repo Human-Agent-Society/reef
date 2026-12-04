@@ -7,7 +7,7 @@ one owner only. Training state, such as train counts, is not data and stays in t
 storage.
 
 This module defines the item values, the metadata rules, the ``DataStore`` plugin base and an in-memory store.
-``reef.storage.sql.data`` implements the store in a SQL database.
+``reef.storage.sql.data.store`` implements the store in a SQL database.
 """
 
 from __future__ import annotations
@@ -25,14 +25,13 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Literal, Self, get_args
 
-from reef.core.atif_payloads import canonical_json
 from reef.core.errors import ReefError
-from reef.core.evaluation import EvaluationCallSummary
-from reef.core.job_data import JobData, TaskFiles
+from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTotals
+from reef.core.job_data import JobData, Sample, TaskFiles
 from reef.core.plugins import Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType, stored_record_artifact_id
-from reef.core.trajectory_index import TrajectoryIndex
-from reef.core.values import require_integer
+from reef.core.trajectory.index import TrajectoryIndex
+from reef.core.values import canonical_json, require_integer
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition
 from reef.storage.data.job_data import (
     JOB_DATA_PREFIX,
@@ -42,6 +41,7 @@ from reef.storage.data.job_data import (
     job_data_kind,
     job_task_files,
     write_job_data,
+    write_job_data_rows,
 )
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.task_collections import TaskCollection, check_names
@@ -186,6 +186,35 @@ def check_record_origin(value: object) -> dict[str, Any]:
 def record_source(metadata: Mapping[str, Any]) -> str:
     """The source of the record item with ``metadata`` (``RECORD_SOURCES``): ``inference`` when its origin has none."""
     return metadata["origin"].get("source", "inference")
+
+
+#: The totals of the kept calls of one evaluation rollout, by the attempt and the ``Caller`` that made them. An
+#: attempt and caller without a call is no key.
+RolloutCallTotals = dict[tuple[int, Caller], EvaluationCallTotals]
+
+
+def sum_evaluation_calls(metadata: Iterable[Mapping[str, Any]]) -> dict[tuple[str, str, int, int], RolloutCallTotals]:
+    """Add up the evaluation calls among the items with ``metadata``: the ``RolloutCallTotals`` of each rollout
+    ``(origin scenario, evaluation_id, task_index, repeat)`` that one of them belongs to. An item that is no
+    evaluation call adds nothing. Each item counts once, so a caller gives each item once."""
+    summed: dict[tuple[str, str, int, int], RolloutCallTotals] = {}
+    for value in metadata:
+        if value["kind"] != "record" or record_source(value) != "evaluation":
+            continue
+        origin = value["origin"]
+        call = origin["evaluation"]
+        rollout = summed.setdefault(
+            (origin["scenario"], call["evaluation_id"], call["task_index"], call["repeat"]), {}
+        )
+        key = (call["attempt"], call.get("caller", "agent"))
+        found = rollout.get(key)
+        rollout[key] = EvaluationCallTotals(
+            (0 if found is None else found.count) + 1,
+            (0 if found is None else found.failed) + (call["status"] != 200),
+            (0 if found is None else found.prompt_tokens) + (call.get("prompt_tokens") or 0),
+            (0 if found is None else found.completion_tokens) + (call.get("completion_tokens") or 0),
+        )
+    return summed
 
 
 def record_link_scope(metadata: Mapping[str, Any]) -> str:
@@ -531,7 +560,7 @@ class RecordLink:
 
     Purpose: ``DataStore.record_links`` returns it. A reader of record items forms each trajectory from the links:
     an end is a call that no stored call names as ``parent``, and its calls are
-    ``reef.core.trajectory_index.trajectory_calls`` of the path of ``(item ID, entry_count)`` from the root to it.
+    ``reef.core.trajectory.index.trajectory_calls`` of the path of ``(item ID, entry_count)`` from the root to it.
     """
 
     parent: str | None
@@ -666,9 +695,19 @@ class DataStore(Plugin, JobDataReader, ABC):
     * ``record_loss(owner, scenario)`` returns the ``RecordLoss`` of the record items of ``owner`` that
       ``scenario`` made.
     * ``task_path(item)`` returns a local directory with the files of a task item.
+    * ``rollout_call_totals(owner, scenario, evaluation_id, rollouts)`` returns the ``RolloutCallTotals`` of each
+      rollout ``(task_index, repeat)`` of ``rollouts``, or of every rollout of the evaluation when ``rollouts`` is
+      None, whose calls ``owner`` keeps (``sum_evaluation_calls`` of the evaluation calls that ``scenario`` made). A
+      rollout without a kept call is no key. It returns None while the store does not know the totals of every
+      call yet; the caller then adds up the calls. A store may keep totals that the writes update, so that the
+      read does not grow with the calls.
+    * ``write_rollout_call_totals(owner, scenario, evaluation_id, rollout, totals)`` makes ``totals`` the kept totals
+      of one rollout, for a store that keeps them: a reader that added up the rollout's calls repairs the totals
+      of calls that a writer without totals kept, such as an older Reef. It does nothing while
+      ``rollout_call_totals`` gives None, or in a store that adds up its calls at each read.
     * ``record_links(owner, item_ids)`` maps each ID of ``item_ids`` that names a stored record item of ``owner``
       with a message list to its ``RecordLink``. The store links such an item into a trajectory when it creates
-      it, by the rule of ``reef.core.trajectory_index`` among the earlier record items of the same link scope
+      it, by the rule of ``reef.core.trajectory.index`` among the earlier record items of the same link scope
       (``record_link_scope``), and the link never changes; a deleted ancestor is skipped. Other IDs are left out.
     * ``groups(owner, kind, key, before, limit)`` groups the items of ``owner`` and ``kind`` by the string under
       ``key`` in their metadata (``ItemGroup``). It returns the groups whose ``first_sequence`` is below ``before``,
@@ -688,6 +727,8 @@ class DataStore(Plugin, JobDataReader, ABC):
 
     * ``write_job_directory(data)`` writes the directory of ``data`` if the store does not hold it, records its use,
       and returns its reference.
+    * ``write_job_directory_rows(data_id, rows)`` does the same for the samples of ``rows``, which it reads once and
+      one at a time. The caller gives an iterator when the job's samples do not fit in memory together.
     * ``open_job_directory(value)`` gives the reference that ``JobDataRef.to_dict`` wrote, and records its use. It
       reads and copies no file.
     * The store is the ``JobDataReader`` of these references. ``job_directory(uri)`` gives the local copy of a
@@ -756,6 +797,16 @@ class DataStore(Plugin, JobDataReader, ABC):
 
     @abstractmethod
     def record_loss(self, owner: str, scenario: str) -> RecordLoss: ...
+
+    @abstractmethod
+    def rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollouts: Sequence[tuple[int, int]] | None
+    ) -> dict[tuple[int, int], RolloutCallTotals] | None: ...
+
+    @abstractmethod
+    def write_rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollout: tuple[int, int], totals: RolloutCallTotals
+    ) -> None: ...
 
     @abstractmethod
     def read(self, owner: str, item_id: str) -> StoredItem | None: ...
@@ -997,7 +1048,26 @@ class DataStore(Plugin, JobDataReader, ABC):
                 write_job_data(data, directory)
                 uri = self.job_directories.write_directory(name, directory)
         self.write_job_directory_use(key, time.time())
-        return JobDataRef(uri, key, data.data_id, len(data.samples), job_data_kind(data), self)
+        return JobDataRef(uri, key, data.data_id, data.sample_count, job_data_kind(data), self)
+
+    def write_job_directory_rows(self, data_id: str, rows: Iterable[Sample]) -> JobDataRef:
+        """The reference of the job data directory of ``rows``, under the data ID ``data_id``.
+
+        The samples of ``rows`` are read once, in job order, and one at a time, so the call holds no more of them
+        than its caller does. Their key is known only after the last row, so the call always writes a local
+        directory, and keeps it in the segment store only when the store does not hold that key yet.
+
+        It raises what ``write_job_data_rows`` raises, and then writes nothing to the segment store.
+        """
+        with tempfile.TemporaryDirectory() as staging:
+            directory = Path(staging) / "job-data"
+            written = write_job_data_rows(rows, directory)
+            name = f"{JOB_DATA_PREFIX}/{written.key}"
+            uri = self.job_directories.read_directory_uri(name)
+            if uri is None:
+                uri = self.job_directories.write_directory(name, directory)
+        self.write_job_directory_use(written.key, time.time())
+        return JobDataRef(uri, written.key, data_id, written.sample_count, written.kind, self)
 
     def task_path_for_digest(self, owner: str, digest: str) -> Path:
         """Materialize the task directory with ``digest`` in ``owner``'s partition.
@@ -1223,6 +1293,13 @@ def prepared_items(
     return prepared
 
 
+def item_snapshot(item: StoredItem, *, content: bool) -> StoredItem:
+    """An independent copy of the requested fields of a memory-store item."""
+    return replace(
+        item, metadata=copy.deepcopy(item.metadata), content=copy.deepcopy(item.content) if content else None
+    )
+
+
 class MemoryDataStore(DataStore):
     """A data store in memory, for tests and for a deployment that keeps nothing.
 
@@ -1384,17 +1461,18 @@ class MemoryDataStore(DataStore):
                     )
                 )
             result.append(replace(created, inserted=True))
-        return tuple(replace(item, content=None) for item in result)
+        return tuple(item_snapshot(item, content=False) for item in result)
 
     def read(self, owner: str, item_id: str) -> StoredItem | None:
         check_owner(owner)
-        return self.items.get(owner, {}).get(item_id)
+        item = self.items.get(owner, {}).get(item_id)
+        return None if item is None else item_snapshot(item, content=True)
 
     def read_many(self, owner: str, item_ids: Sequence[str], *, content: bool = True) -> tuple[StoredItem, ...]:
         check_owner(owner)
         stored = self.items.get(owner, {})
         found = (stored[item_id] for item_id in dict.fromkeys(item_ids) if item_id in stored)
-        return tuple(item if content else replace(item, content=None) for item in found)
+        return tuple(item_snapshot(item, content=content) for item in found)
 
     def query(
         self,
@@ -1444,7 +1522,7 @@ class MemoryDataStore(DataStore):
             key=lambda item: item.sequence,
             reverse=before is not None,
         )
-        return tuple(item if content else replace(item, content=None) for item in matched[:limit])
+        return tuple(item_snapshot(item, content=content) for item in matched[:limit])
 
     def count(
         self,
@@ -1523,7 +1601,7 @@ class MemoryDataStore(DataStore):
         return tuple(
             ItemUse(
                 sequence,
-                stored[item_id] if content else replace(stored[item_id], content=None),
+                item_snapshot(stored[item_id], content=content),
                 split,
                 held_set or None,
             )
@@ -1573,7 +1651,7 @@ class MemoryDataStore(DataStore):
         for item in updated:
             stored[item.item_id] = item
             self.write_uses(owner, item.item_id, item.metadata)
-        return tuple(replace(item, content=None) for item in updated)
+        return tuple(item_snapshot(item, content=False) for item in updated)
 
     def replace_task(self, owner: str, item_id: str, files: Path | TaskFilesReference) -> StoredItem:
         check_owner(owner)
@@ -1587,7 +1665,7 @@ class MemoryDataStore(DataStore):
             stored[item_id] = item
             for key in sorted(key for key in self.uses if key[:2] == (owner, item_id)):
                 self.uses[key] = self.take_sequence()
-        return replace(item, content=None)
+        return item_snapshot(item, content=False)
 
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem:
         check_owner(owner)
@@ -1601,7 +1679,7 @@ class MemoryDataStore(DataStore):
             stored[item_id] = item
             for key in sorted(key for key in self.uses if key[:2] == (owner, item_id)):
                 self.uses[key] = self.take_sequence()
-        return replace(item, content=None)
+        return item_snapshot(item, content=False)
 
     def delete(self, owner: str, item_id: str) -> bool:
         check_owner(owner)
@@ -1625,13 +1703,13 @@ class MemoryDataStore(DataStore):
             key=lambda entry: entry[0].sequence,
             reverse=True,
         )
-        return tuple(DeletedItem(replace(item, content=None), deleted_at) for item, deleted_at in found[:limit])
+        return tuple(DeletedItem(item_snapshot(item, content=False), deleted_at) for item, deleted_at in found[:limit])
 
     def read_deleted(self, owner: str, item_ids: Sequence[str]) -> tuple[DeletedItem, ...]:
         check_owner(owner)
         deleted = self.deleted.get(owner, {})
         return tuple(
-            DeletedItem(replace(deleted[item_id][0], content=None), deleted[item_id][1])
+            DeletedItem(item_snapshot(deleted[item_id][0], content=False), deleted[item_id][1])
             for item_id in dict.fromkeys(item_ids)
             if item_id in deleted
         )
@@ -1650,7 +1728,7 @@ class MemoryDataStore(DataStore):
         for item in restored:
             stored[item.item_id] = item
             self.write_uses(owner, item.item_id, item.metadata)
-        return tuple(replace(item, content=None) for item in restored)
+        return tuple(item_snapshot(item, content=False) for item in restored)
 
     def purge(self, owner: str, item_id: str) -> bool:
         check_owner(owner)
@@ -1719,6 +1797,24 @@ class MemoryDataStore(DataStore):
     def record_loss(self, owner: str, scenario: str) -> RecordLoss:
         check_owner(owner)
         return self.losses.get((owner, scenario), RecordLoss())
+
+    def rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollouts: Sequence[tuple[int, int]] | None
+    ) -> dict[tuple[int, int], RolloutCallTotals] | None:
+        check_owner(owner)
+        wanted = None if rollouts is None else set(rollouts)
+        summed = sum_evaluation_calls(item.metadata for item in self.items.get(owner, {}).values())
+        return {
+            (task_index, repeat): totals
+            for (origin, evaluation, task_index, repeat), totals in summed.items()
+            if (origin, evaluation) == (scenario, evaluation_id) and (wanted is None or (task_index, repeat) in wanted)
+        }
+
+    def write_rollout_call_totals(
+        self, owner: str, scenario: str, evaluation_id: str, rollout: tuple[int, int], totals: RolloutCallTotals
+    ) -> None:
+        # The store adds up its calls at each read, so it keeps no totals to repair.
+        check_owner(owner)
 
     def task_path(self, item: StoredItem) -> Path:
         if item.kind != "task":

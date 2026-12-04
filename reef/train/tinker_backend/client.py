@@ -12,11 +12,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from reef.core.chat_rendering import ChatTemplate, TokenizerChatTemplate
-from reef.tinker.service import close_service, served_context_windows, tinker_sdk
-from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
-from reef.train.tinker_backend.config import TinkerServiceSettings
-from reef.train.tinker_backend.losses import MatrixInput, TinkerCustomLoss, TinkerLoss, TokenRow
+from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate
+from reef.integration.tinker.service import close_service, served_context_windows, tinker_sdk
+from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
+from reef.train.tinker_backend.objectives.base import MatrixInput, TinkerAlgorithm, TinkerCustomLoss, TokenRow
+from reef.train.tinker_backend.settings import TinkerServiceSettings
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +50,10 @@ def combined_step_metrics(steps: Sequence[Mapping[str, float]]) -> dict[str, flo
 
 
 class TinkerClient(ABC):
-    """Remote training operations, also implementable by offline tests; sampling lives in ``reef.tinker.sampling``."""
+    """Remote training operations, also implementable by offline tests.
+
+    Sampling lives in ``reef.integration.tinker.sampling``.
+    """
 
     @abstractmethod
     def initialize(self) -> TinkerCheckpoint:
@@ -64,7 +67,7 @@ class TinkerClient(ABC):
         self,
         start: TinkerCheckpoint | FreshStart,
         steps: Sequence[Sequence[TokenRow]],
-        loss: TinkerLoss,
+        loss: TinkerAlgorithm,
         learning_rates: Sequence[float],
         *,
         kl_coef: float,
@@ -81,7 +84,7 @@ class TinkerClient(ABC):
     @abstractmethod
     def chat_template(self, template_kwargs: Mapping[str, Any]) -> ChatTemplate:
         """The chat template of the configured base model with ``template_kwargs``, which renders a trajectory
-        that carries no tokens (``reef.core.chat_rendering``)."""
+        that carries no tokens (``reef.core.trajectory.rendering``)."""
 
     def context_window(self) -> int | None:
         """The configured base model's context window in tokens, or None when the client does not know it. Tinker
@@ -235,7 +238,7 @@ class TinkerSDKClient(TinkerClient):
         self,
         start: TinkerCheckpoint | FreshStart,
         steps: Sequence[Sequence[TokenRow]],
-        loss: TinkerLoss,
+        loss: TinkerAlgorithm,
         learning_rates: Sequence[float],
         *,
         kl_coef: float,

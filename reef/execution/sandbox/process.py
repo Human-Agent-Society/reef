@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import ClassVar, Self
 
 from reef.core.errors import InternalError, ReefError
+from reef.execution import owner_guard
 from reef.execution.processes import (
     CURRENT_PROCESS_SCOPE,
     ProcessRequest,
@@ -72,8 +73,8 @@ class SandboxUnavailableError(ReefError):
 class SandboxCapacityError(ReefError):
     """A sandbox service refused a new sandbox for want of capacity now. On E2B: no node or no memory for it (HTTP
     503), too many requests (HTTP 429), or no placement before a gateway or the client stopped waiting (HTTP 504, or a
-    request timeout). On Modal: its ``ResourceExhaustedError`` when it creates the sandbox. A later try can pass, and
-    an evaluation tries again a bounded number of times (``QueueWorker.max_deferrals``)."""
+    request timeout). On Modal: its ``ResourceExhaustedError`` when it creates the sandbox. A later try can pass, so
+    a rollout of an evaluation waits in the queue and tries again (``ItemDeferredError``)."""
 
 
 class SandboxRequestError(ReefError):
@@ -231,7 +232,7 @@ def run_process(
         if shutil.which(executable, path=env.get("PATH", "")) is None:
             raise ProgramLaunchError(f"harness binary {command[0]!r} not found or not executable")
         read_fd, write_fd = os.pipe()
-        command = [sys.executable, str(Path(__file__).with_name("lease.py")), str(read_fd), *command]
+        command = [sys.executable, str(owner_guard.SCRIPT), str(read_fd), "--", *command]
     owner = PROCESS_OWNER.get() if new_session else None
     scope = owner.scope if owner is not None else ProcessScope()
     job_scope = CURRENT_PROCESS_SCOPE.get()

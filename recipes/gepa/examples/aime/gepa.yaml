@@ -1,6 +1,6 @@
 # The recipe the AIME driver boots: run.py loads this file, fills
 # evolution.evaluation.tasks with the pinned validation split, builds the
-# implementation below, and serves it from its own embedded Reef service. The
+# implementation below, and serves it from its own embedded Reef server. The
 # Pi runs the driver runs point at that service, so the problems it solves
 # are recorded traffic and the method reflects on the served tree's own
 # transcripts.
@@ -8,11 +8,13 @@
 # ${REEF_*} values interpolate from the environment through reef's config
 # loader; run.sh exports the defaults.
 
-# The harness evolution recipe, with GEPA as its method: the archive, Pareto
-# parent sampling, and the reflective proposal. The evaluation below is GEPA's
-# validation pass and its strict mean improvement.
+# The GEPA recipe names the class of each part of a GEPA iteration: one job is
+# one minibatch, the method is GEPA (the archive, Pareto parent sampling, and
+# the reflective proposal), and the evaluation is GEPA's validation pass, which
+# keeps a candidate by a strict improvement of its mean score. This file gives
+# only what the deployment chooses.
 recipe:
-  implementation: reef.recipe.harness:HarnessEvolutionRecipe
+  implementation: recipes.gepa.recipe:GEPARecipe
 
   config:
     evolution:
@@ -36,13 +38,15 @@ recipe:
           model: gpt-5-2025-08-07
           api_key_env: OPENAI_API_KEY
       method:
-        module: recipes.gepa:GEPA
         config:
           # The archive is the method's state/archive.json, which Reef commits
           # with each step: the candidates, their validation vectors and the
           # metric-call count a resumed run continues from. run.py sets seed from
           # --seed and trainset_size to the pinned training split, so each
           # iteration walks GEPA's own minibatch order.
+          # The minibatch size is also the size of a job: the third report
+          # closes the minibatch and starts the step. Both correct and incorrect
+          # transcripts contribute to reflection.
           minibatch_size: 3
           seed: 0
           skip_perfect_score: true
@@ -62,17 +66,9 @@ recipe:
         # package. run.py binds this scorer and the feedback hook to a
         # serializable answer and context snapshot after it builds the recipe.
         scorer: harness.aime:AIMEAnswerScorer
-        # GEPA's rule: publish a candidate whose validation mean is strictly above
-        # the served tree's. The served tree's scores come from the score cache.
-        policy: compare
-        statistic: mean
-
-pipeline:
-  sample2job:
-    config:
-      # The third report closes the minibatch: set it to minibatch_size. Both
-      # correct and incorrect transcripts contribute to reflection.
-      job_samples: 3
+        # The recipe's policy is GEPA's rule: publish a candidate whose validation
+        # mean is strictly above the served tree's. The served tree's scores come
+        # from the score cache.
 
 inference:
   upstream-model: ${REEF_MODEL}

@@ -8,7 +8,7 @@ entry point drives the real CORAL runtime against Reef:
 1. loads the real CORAL task in ``task/`` (task.yaml, seed repo, packaged
    grader) and builds CORAL's ``AgentManager`` from it — the same
    orchestration ``coral start`` runs: agent worktrees, the embedded
-   LiteLLM gateway (whose only upstream is the Reef service ``run.sh``
+   LiteLLM gateway (whose only upstream is the Reef server ``run.sh``
    started), the grader daemon, heartbeats, restarts,
 2. splices the Reef correlation layer under the manager's gateway
    (``attach_reef_adapter_to_agent_manager``) before any agent spawns,

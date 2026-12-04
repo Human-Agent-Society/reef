@@ -9,29 +9,31 @@ import urllib.request
 
 import pytest
 from tests.support.job_data import job_data_ref
-from tests.tinker_backend.test_spindle_full import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient
+from tests.support.objectives import TINKER_OBJECTIVES
+from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient
 
+from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.core.errors import DeployConfigError
 from reef.core.evaluation import RolloutScore, RolloutScores
 from reef.core.job_data import JobData, TaskSample, TrajectorySample
-from reef.tinker.sampling import SampleResult, TinkerSampler
+from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.train.component import TrainingJob
+from reef.train.objectives import RecipeObjectives
+from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import ChatEndpoint, RolloutTokens, TaskJobRollouts
 from reef.train.tinker_backend import component as component_module
-from reef.train.tinker_backend.config import ScoreCentering, SpindleFullSettings
 from reef.train.tinker_backend.full import SpindleFullTrainingComponent
 from reef.train.tinker_backend.launch import spindle_full_settings
-from reef.train.tinker_backend.losses import (
+from reef.train.tinker_backend.objectives.base import MatrixInput, TokenRow
+from reef.train.tinker_backend.objectives.losses import (
     UNTRAINED_LOGPROB,
     CrossEntropyLoss,
-    MatrixInput,
+    ImportanceSamplingLoss,
     ScoreCenteredLoss,
-    TokenRow,
 )
-from reef.train.tinker_backend.objectives import TinkerObjective, register_objective, unregister_objective
 from reef.train.tinker_backend.preparation import prepare_tinker_job
-from reef.train.tinker_backend.rollout import SamplerChat
-from reef.train.tinker_backend.schedule import StepScheduling
+from reef.train.tinker_backend.rollouts import SamplerChat
+from reef.train.tinker_backend.settings import ScoreCentering, SpindleFullSettings
 from reef.train.tinker_backend.signals import TrainingSignal
 
 CENTERING = ScoreCentering(top_k=2, min_tail_mass=1e-6, weight_low=1.0, weight_high=1.0)
@@ -51,43 +53,42 @@ def trajectory(group: str = "g", reward: float = 1.0, **training: object) -> Tra
     )
 
 
-class Objective(TinkerObjective):
-    loss_family = "importance_sampling"
+class Objective(ImportanceSamplingLoss):
     name = "score-centering-test-objective"
 
-    def prepare(self, batch, state):
+    def prepare_job(self, batch, state):
         return TrainingSignal("train", {}, advantages=tuple(1.0 for _ in batch.samples))
 
 
-class SftObjective(TinkerObjective):
-    loss_family = "sft"
+class SftObjective(CrossEntropyLoss):
     name = "score-centering-test-sft"
 
-    def prepare(self, batch, state):
+    def prepare_job(self, batch, state):
         return TrainingSignal("train", {})
 
 
-class TttdObjective(TinkerObjective):
-    loss_family = "tttd"
+class TttdObjective(TttdTinkerAlgorithm):
+    """Another name for TTTD's loss, whose ``loss_fn`` is ``importance_sampling`` but whose family is ``tttd``."""
+
     name = "score-centering-test-tttd"
 
-    def prepare(self, batch, state):
+    def prepare_job(self, batch, state):
         return TrainingSignal("train", {}, advantages=tuple(1.0 for _ in batch.samples))
+
+
+#: The declaration of a recipe that provides the test objectives, with the cookbook's ``tttd`` loss family.
+OBJECTIVES = RecipeObjectives(
+    {value.name: f"{__name__}:{value.__name__}" for value in (Objective, SftObjective, TttdObjective)},
+    TINKER_OBJECTIVES.loss_families,
+)
 
 
 @pytest.fixture
 def objectives():
-    import recipes.tttd  # noqa: F401 - registers the tttd loss family
-
-    values = (Objective(), SftObjective(), TttdObjective())
-    for value in values:
-        register_objective(value.name, value)
-    yield values
-    for value in values:
-        unregister_objective(value.name)
+    return Objective(), SftObjective(), TttdObjective()
 
 
-def prepare(objective: TinkerObjective, *items: TrajectorySample):
+def prepare(objective: ImportanceSamplingLoss | CrossEntropyLoss | TttdTinkerAlgorithm, *items: TrajectorySample):
     return prepare_tinker_job(
         JobData("d", items),
         objective.name,
@@ -96,6 +97,7 @@ def prepare(objective: TinkerObjective, *items: TrajectorySample):
         batch_size=len(items),
         kl_coef=0.0,
         score_centering=CENTERING,
+        objectives=OBJECTIVES,
     )
 
 
@@ -263,7 +265,12 @@ def test_a_task_job_samples_the_head_and_trains_score_centered_cispo(tmp_path, m
     monkeypatch.setattr(component_module, "run_train_tasks", fake_roll_out)
     client = Client()
     component = SpindleFullTrainingComponent(
-        MODEL, spindle(tmp_path, score_centering=True, score_centering_top_k=3), client, Exporter(), sampler=client
+        MODEL,
+        spindle(tmp_path, score_centering=True, score_centering_top_k=3),
+        client,
+        Exporter(),
+        sampler=client,
+        objectives=OBJECTIVES,
     )
     component.start_jobs()
     try:

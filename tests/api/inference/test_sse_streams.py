@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from reef_client.provider_protocol import SSEFrameDecoder
 from tests.support.sse_streams import OPENAI_SSE, FakeStream
 
 from reef.api.streaming import (
@@ -9,7 +10,6 @@ from reef.api.streaming import (
     receipt_sse_events,
     stream_record,
 )
-from reef.inference.provider_protocol import SSEFrameDecoder
 
 ANTHROPIC_SSE = (
     'data: {"type":"message_start","message":{}}\n\n'
@@ -158,3 +158,18 @@ def test_anthropic_receipt_is_attached_to_message_stop() -> None:
     assert with_receipt == (
         b'event: message_stop\ndata: {"type":"message_stop","reef":{"agent_record_id":"record-2"}}\n\n'
     )
+
+
+def test_sse_frame_decoder_gives_the_same_frames_for_every_chunking_of_a_stream() -> None:
+    stream = b"data: one\n\ndata: two\r\n\r\n: comment\r\rdata: " + b"x" * 5000 + b"\n\ndata: [DONE]\r\n\r\ntail"
+
+    def frames_of(chunks: list[bytes]) -> tuple[list[bytes], bytes]:
+        decoder = SSEFrameDecoder()
+        frames = [frame for chunk in chunks for frame in decoder.feed(chunk)]
+        return frames, decoder.finish()
+
+    whole = frames_of([stream])
+    assert whole[0][0] == b"data: one\n\n" and whole[0][-1] == b"data: [DONE]\r\n\r\n" and whole[1] == b"tail"
+    assert b"".join(whole[0]) + whole[1] == stream
+    for size in (1, 2, 3, 7, 64, 4999):
+        assert frames_of([stream[start : start + size] for start in range(0, len(stream), size)]) == whole

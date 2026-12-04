@@ -61,8 +61,7 @@ import yaml
 
 from reef.core.values import deep_merge
 from reef.harness.adapters.common.frontmatter import skill_frontmatter
-from reef.harness.adapters.descriptor import AdapterRenderer
-from reef.harness.tree.render import RenderError
+from reef.harness.adapters.descriptor import AdapterRenderer, RenderError
 
 #: opencode's own opencode.json, which holds the model binding, and the snapshot's config, which Reef's plugin merges.
 AGENT_CONFIG = "opencode/opencode.json"
