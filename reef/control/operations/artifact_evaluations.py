@@ -287,11 +287,14 @@ class RetrySelectionConflictError(EvaluationStateConflictError, ValueError):
 
     Values: an error belongs to the type if and only if ``ArtifactEvaluations.retry`` raised it for an
     ``expected_attempts`` mapping in which each ID is a rollout ID of the evaluation (``rollout_item_id`` with a
-    task index and a repeat in the evaluation's range), that passes the other input checks of ``retry``, and in which at
-    least one ID with a count of 1 or more names a rollout that the queue no longer holds. Retention deleted that rollout after the caller read it.
+    task index and a repeat in the evaluation's range), that passes the other input checks of ``retry``, and in which
+    at least one ID with a count of 1 or more names a rollout that the queue no longer holds. Retention deleted that
+    rollout after the caller read it. The error adds no field to its base classes.
     Purpose: ``retry`` raises it before any change, so the evaluation and its queue items stay as they were. A caller
     reads it as a conflict with the current state: it reads the rollouts again and makes a new selection. It is also
-    a ``ValueError``, so that a caller that catches the errors of a bad selection still catches it.
+    a ``ValueError``, so that a caller that catches the errors of a bad selection still catches it. A selected count
+    below the stored count, or equal to the count of an unended attempt, is a replay, not a conflict: ``retry``
+    accepts it and leaves that rollout unchanged.
     """
 
 
