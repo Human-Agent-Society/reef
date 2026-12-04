@@ -34,9 +34,10 @@ from reef.routing.containers import (
 from reef.routing.deployment_controller import RoutingDeploymentController
 from reef.routing.manifest import DEFAULT_RULE, ENTRYPOINT_PREFIX, RoutingAdapter, RoutingRule, RoutingSnapshot
 from reef.routing.policy import RouterManagementClient, RouterPolicyError, RouterRuntime, document_etag
-from reef.routing.preview import EXPECTED_HASH_HEADER, READINESS_TEXT, RETURNED_HASH_HEADER, PreviewSettings
+from reef.routing.preview import EXPECTED_HASH_HEADER, RETURNED_HASH_HEADER, PreviewSettings
 from reef.routing.reef_lifecycle_client import LifecycleStatus, ReefLifecycleClient, RoutingControlError
 from reef.routing.registry import DeploymentOwnership
+from reef.routing.selection import READINESS_TEXT
 from reef.routing.settings import RoutingDeploymentSettings
 from reef.storage.sql.coordination import memory_coordination
 from reef.storage.sql.sqlite import SQLiteScenarioStorage
