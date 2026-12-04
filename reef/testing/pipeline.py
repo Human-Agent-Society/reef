@@ -9,19 +9,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from reef.api.assembly import weight_recipe_config
+from reef.api.assembly.server import weight_recipe_config
 from reef.api.request_handling import normalize_request_payload
+from reef.config.parsing import service_config_from_mapping
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobData, Sample
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import ReportValidationError, validate_report_payload
-from reef.core.trajectory_index import TrajectoryIndex
+from reef.core.trajectory.index import TrajectoryIndex
 from reef.deploy.orchestrator import load_deployment
-from reef.deploy.service_config import service_config_from_mapping
 from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.samples.context import PipelineContext
 from reef.train.objectives import NO_RECIPE_OBJECTIVES
-from reef.train.pipeline import TrainingPipeline
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.signals import TrainingSignal as SlimeTrainingSignal
 from reef.train.tinker_backend import objectives as tinker_objectives
@@ -32,8 +32,8 @@ from reef.train.tinker_backend.signals import TrainingSignal as TinkerTrainingSi
 class OfflineJob:
     """The data and the parameters of one training job, as control submits the job to the training service.
 
-    Values: ``data`` is the job data that the recipe's sample-to-job stage made from the waiting samples.
-    ``parameters`` are the job's parameters (``Sample2Job.job_parameters(data)``), such as its ``objective``.
+    Values: ``data`` is the job data that the recipe's jobs class made from the waiting samples.
+    ``parameters`` are the job's parameters (``Jobs.job_parameters(data)``), such as its ``objective``.
     Purpose: ``OfflinePipeline.next_job`` makes it, and ``OfflinePipeline.prepare`` reads it.
     """
 
@@ -45,7 +45,7 @@ class OfflinePipeline:
     """The pipeline of one recipe for one scenario, in memory, for a recipe's tests.
 
     Values: ``recipe`` is the recipe, and ``pipeline`` is its pipeline for the scenario ``scenario``, built from the
-    recipe's stages as the samples service and control build it. ``records`` holds each call and report that the
+    recipe's stages as control builds it. ``records`` holds each call and report that the
     pipeline read, by ID, in order.
     Purpose: a test makes calls (``call``) and reports (``report``), and reads what the recipe makes of them: the
     waiting samples (``samples``), the next automatic job (``next_job``) and the objective's result for that job
@@ -63,7 +63,7 @@ class OfflinePipeline:
         context = PipelineContext(
             scenario, recipe.report_type, training_mode=recipe.training_mode, job_parameters=parameters
         )
-        self.pipeline: TrainingPipeline = recipe.stages().build(context)
+        self.pipeline: TrainingPipeline = TrainingPipeline.of(recipe.stages(), context)
         self.records: dict[str, AgentRecord] = {}
         self.trajectories = TrajectoryIndex()
 
@@ -205,13 +205,13 @@ class OfflinePipeline:
         backend: Literal["slime", "tinker"],
         state: Mapping[str, Any] | None = None,
     ) -> SlimeTrainingSignal | TinkerTrainingSignal:
-        """The result of the job's objective for the job's data on ``backend``, as the training service computes it
-        before it trains: ``prepare(job.data, state)`` of the objective that ``job.parameters["objective"]`` names.
+        """The result of the job's algorithm for the job's data on ``backend``, as the training service computes it
+        before it trains: ``prepare_job(job.data, state)`` of the algorithm that ``job.parameters["objective"]`` names.
 
-        ``backend`` is ``slime``, or ``tinker`` for the Tinker and Spindle backends. The objective is resolved as
+        ``backend`` is ``slime``, or ``tinker`` for the Tinker and Spindle backends. The algorithm is resolved as
         that backend resolves it: the recipe's ``objectives`` first, then the built-in ones, then a
-        ``package.module:Name`` reference. ``state`` is the objective's state after the jobs before; empty for the
-        first job. Neither the loss nor a model runs. ``ValueError``: the backend does not resolve the objective.
+        ``package.module:Name`` reference. ``state`` is the algorithm's state after the jobs before; empty for the
+        first job. Neither the loss nor a model runs. ``ValueError``: the backend does not resolve the algorithm.
         """
         objective_name = job.parameters.get("objective")
         if not isinstance(objective_name, str) or not objective_name:
@@ -221,9 +221,8 @@ class OfflinePipeline:
             if isinstance(self.recipe, WeightTrainingRecipe)
             else NO_RECIPE_OBJECTIVES
         )
-        if backend == "slime":
-            return slime_objectives.resolve_objective(objective_name, recipe_objectives).prepare(job.data, state or {})
-        return tinker_objectives.resolve_objective(objective_name, recipe_objectives).prepare(job.data, state or {})
+        resolve = slime_objectives.resolve_objective if backend == "slime" else tinker_objectives.resolve_objective
+        return resolve(objective_name, recipe_objectives).prepare_job(job.data, state or {})
 
     def close(self) -> None:
         """Stop the stages' workers, if any. Calling it more than one time is safe."""

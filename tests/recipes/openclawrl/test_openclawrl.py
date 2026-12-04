@@ -1,4 +1,4 @@
-"""OpenClaw-RL pipeline (judging in the record-to-sample stage), backend preparation, and recipe."""
+"""OpenClaw-RL pipeline (judging in the samples class), backend preparation, and recipe."""
 
 from __future__ import annotations
 
@@ -13,25 +13,25 @@ from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import policy_trajectory
 
 from recipes.openclawrl import OpenClawRLJobData, OpenClawRLRecipe
-from recipes.openclawrl.judging import OpenClawRLJudgingSettings
+from recipes.openclawrl.jobs import OpenClawRLJobSettings
 from recipes.openclawrl.prm import PRMJudge
+from recipes.openclawrl.samples import OpenClawRLJudgingSettings, OpenClawRLSamples
 from recipes.openclawrl.sessions import SessionIndex
-from recipes.openclawrl.stages import OpenClawRLJobSettings, OpenClawRLSamples
 from recipes.openclawrl.turns import TurnJudgment
-from reef.api.training import training_recipe_config
+from reef.config.training import training_recipe_config
 from reef.control.scenario.live_objects import scenario_components
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
-from reef.core.chat_rendering import rendered_job_data
 from reef.core.plugins import PluginConfigError
-from reef.core.trajectories import source_record_id, trajectory_reward
+from reef.core.trajectory.atif import source_record_id, trajectory_reward
+from reef.core.trajectory.rendering import rendered_job_data
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, SupportsReceipt
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import load_recipe
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
-from reef.train.pipeline import TrainingPipeline
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 
 #: The objectives and loss families that the OpenClaw-RL recipe provides on Slime.
@@ -95,7 +95,7 @@ def _processor(*, worker=None, ttl_s: float = 900.0, clients=None, **judging):
     stage = OpenClawRLSamples(settings, worker=worker, clients=clients)
     return TrainingPipeline(
         context,
-        record2sample=stage,
+        samples=stage,
         sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
     )
 
@@ -131,7 +131,7 @@ def test_next_state_binds_by_trace_matching_and_verdicts_batch() -> None:
     processor.acknowledge(batch.data_id)
     processor.produce()
     assert not processor.ready(1)
-    decision = processor.record2sample.releasable_record_ids()
+    decision = processor.stage.releasable_record_ids()
     assert "t1" in decision
     assert "t2" not in decision  # still the session's open turn
 
@@ -166,9 +166,9 @@ def test_side_calls_and_retried_turns_are_terminal() -> None:
     processor.push(_turn("t1", Q1))
     processor.push(_turn("t1-retry", Q1))  # identical request: retried logical turn
 
-    releasable = processor.record2sample.releasable_record_ids()
+    releasable = processor.stage.releasable_record_ids()
     assert {"side", "t1-retry"} <= set(releasable)
-    assert "t1" not in processor.record2sample.releasable_record_ids()
+    assert "t1" not in processor.stage.releasable_record_ids()
     assert not worker.jobs
 
 
@@ -180,7 +180,7 @@ def test_session_ttl_flushes_the_final_turn_terminal() -> None:
     time.sleep(0.001)
     processor.produce()
     assert not processor.ready(1)  # catches up: the TTL pass runs
-    decision = processor.record2sample.releasable_record_ids()
+    decision = processor.stage.releasable_record_ids()
     assert "t1" in decision
     assert not processor.background_jobs_running()
 
@@ -194,7 +194,7 @@ def test_untrainable_verdicts_are_terminal() -> None:
     worker.push(TurnJudgment("declined"))  # judge declined: no RL, no directive
     processor.produce()
     assert not processor.ready(1)
-    assert "declined" in processor.record2sample.releasable_record_ids()
+    assert "declined" in processor.stage.releasable_record_ids()
 
     # A scored judgment without a teacher candidate: candidate construction failed, so the turn never trains.
     processor.push(_turn("no-candidates", Q2))
@@ -202,7 +202,7 @@ def test_untrainable_verdicts_are_terminal() -> None:
     worker.push(TurnJudgment("no-candidates", score=-1.0))
     processor.produce()
     assert not processor.ready(1)
-    assert "no-candidates" in processor.record2sample.releasable_record_ids()
+    assert "no-candidates" in processor.stage.releasable_record_ids()
 
 
 @pytest.mark.unit
@@ -216,10 +216,10 @@ def test_candidates_behind_the_served_artifact_leave_the_buffer() -> None:
     worker.push(TurnJudgment("old", score=1.0, teacher_cands=ANCHOR))
     worker.push(TurnJudgment("new", score=1.0, teacher_cands=ANCHOR))
     processor.produce()
-    # The samples service judges the stored candidates against the served artifacts, and marks the old one stale.
+    # The samples worker judges the stored candidates against the served artifacts, and marks the old one stale.
     processor.mark_stale(ServedArtifacts(("v1", "v2")))
     assert not processor.ready(2)  # the stale candidate is not in the buffer, 1 < 2
-    assert {"old", "new"} <= processor.record2sample.releasable_record_ids()
+    assert {"old", "new"} <= processor.stage.releasable_record_ids()
     assert [source_record_id(sample) for sample in processor.build_job_data(1).samples] == ["new"]
 
 
@@ -230,7 +230,7 @@ def test_correlate_only_mode_never_trains_and_releases_everything() -> None:
     processor.push(_turn("t2", _successor(Q1, "ok")))
     processor.produce()
     assert not processor.ready(1)
-    assert "t1" in processor.record2sample.releasable_record_ids()
+    assert "t1" in processor.stage.releasable_record_ids()
 
 
 @pytest.mark.unit
@@ -371,17 +371,17 @@ def test_the_pipeline_section_configures_the_stages() -> None:
             },
         }
     )
-    built = recipe.stages().build(PipelineContext("s"))
+    built = TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
     try:
-        assert isinstance(built.record2sample, OpenClawRLSamples)
+        assert isinstance(built.samples, OpenClawRLSamples)
         assert isinstance(built.sample2job, OpenClawRLJobData)
-        judging = built.record2sample.openclawrl_judging
+        judging = built.samples.openclawrl_judging
         assert isinstance(judging.prm, PRMJudge)
         assert judging.prm.generate_url == "http://prm:23001/generate"
         assert judging.prm.timeout_s == 3600.0
         assert judging.max_hint_candidates == 2
         assert judging.index.ttl_s == 60.0 and judging.index.max_sessions == 16
-        assert isinstance(built.record2sample.worker, BackgroundJobWorker), "a PRM judge starts the judging worker"
+        assert isinstance(built.stage.worker, BackgroundJobWorker), "a PRM judge starts the judging worker"
         assert (built.sample2job.job_samples, built.buffer_size) == (2, 8)
         assert built.sample2job.openclawrl_judging is judging, "the job data reports what the sample stage judged"
         assert str(built.sample2job.record_path) == "/tmp/prm-records.jsonl"
@@ -391,9 +391,11 @@ def test_the_pipeline_section_configures_the_stages() -> None:
 
 @pytest.mark.unit
 def test_the_default_stages_are_correlate_only_and_buffer_one_job() -> None:
-    built = openclawrl_recipe({"sample2job": {"config": {"job_samples": 16}}}).stages().build(PipelineContext("s"))
-    assert isinstance(built.record2sample, OpenClawRLSamples)
-    assert built.record2sample.openclawrl_judging.prm is None and built.record2sample.worker is None
+    built = TrainingPipeline.of(
+        openclawrl_recipe({"sample2job": {"config": {"job_samples": 16}}}).stages(), PipelineContext("s")
+    )
+    assert isinstance(built.samples, OpenClawRLSamples)
+    assert built.samples.openclawrl_judging.prm is None and built.stage.worker is None
     assert built.buffer_size == 16
     assert isinstance(built.sample2job, OpenClawRLJobData) and built.sample2job.record_path is None
     built.close()
@@ -430,14 +432,14 @@ def test_the_retired_teacher_settings_are_refused() -> None:
 def test_the_recipe_refuses_a_bad_stage_config_when_the_pipeline_builds(pipeline: dict, match: str) -> None:
     recipe = openclawrl_recipe(pipeline)
     with pytest.raises(PluginConfigError, match=match):
-        recipe.stages().build(PipelineContext("s"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
 
 
 @pytest.mark.unit
 def test_the_batches_need_the_openclawrl_sample_stage() -> None:
     recipe = openclawrl_recipe({"record2sample": {"module": "reef.samples:NoSamples"}})
     with pytest.raises(PluginConfigError, match="OpenClawRLJobData needs OpenClawRLSamples"):
-        recipe.stages().build(PipelineContext("s"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
 
 
 @pytest.mark.unit
@@ -469,7 +471,7 @@ def test_sequential_sessions_with_identical_openers_stay_separate() -> None:
 def test_reports_are_terminal_on_sight() -> None:
     processor = _processor(worker=FakeWorker())
     processor.push(AgentRecord.create(scenario="s", request_type=RequestType.REPORT, payload={}, agent_record_id="r1"))
-    releasable = processor.record2sample.releasable_record_ids()
+    releasable = processor.stage.releasable_record_ids()
     assert "r1" in set(releasable)
 
 
@@ -482,7 +484,7 @@ def test_rejected_submission_retires_the_turn() -> None:
     processor = _processor(worker=RefusingWorker())
     processor.push(_turn("t1", Q1))
     processor.push(_turn("t2", _successor(Q1, "ok")))
-    assert "t1" in processor.record2sample.releasable_record_ids()
+    assert "t1" in processor.stage.releasable_record_ids()
 
 
 @pytest.mark.unit
@@ -556,7 +558,7 @@ def test_the_prm_record_file_reports_the_judged_population(tmp_path) -> None:
     stage = OpenClawRLSamples(OpenClawRLJudgingSettings(), worker=worker)
     processor = TrainingPipeline(
         context,
-        record2sample=stage,
+        samples=stage,
         sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(prm_record_file=str(record)), stage),
     )
     processor.push(_turn("t1", Q1))
@@ -685,7 +687,7 @@ def test_traffic_without_a_session_tag_says_so_instead_of_training_on_nothing(ca
             processor.push(_turn(f"t{i}", [{"role": "user", "content": f"homework {i}"}]))
         assert "x-reef-tag-session" in caplog.text  # the fallback announced itself
         caplog.clear()
-        processor.record2sample.judging.expire(time.monotonic() + 10_000.0)  # every session times out unbound
+        processor.stage.judging.expire(time.monotonic() + 10_000.0)  # every session times out unbound
     assert "without ever binding" in caplog.text
     assert "x-reef-tag-session" in caplog.text
 
@@ -696,7 +698,7 @@ def test_a_tagged_run_stays_quiet(caplog) -> None:
     with caplog.at_level("WARNING"):
         processor.push(_turn("t1", Q1, session="hw-1"))
         processor.push(_turn("t2", Q2, session="hw-1"))
-        processor.record2sample.judging.expire(time.monotonic() + 10_000.0)
+        processor.stage.judging.expire(time.monotonic() + 10_000.0)
     assert caplog.text == ""
 
 

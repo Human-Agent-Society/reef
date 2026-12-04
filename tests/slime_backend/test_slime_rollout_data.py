@@ -9,15 +9,16 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
+from tests.support.grouped_pg import PgAlgorithm
 from tests.support.objectives import SLIME_OBJECTIVES
 from tests.support.trajectories import policy_trajectory
 
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
-from reef.train.slime_backend.objectives import SlimeObjective
 from reef.train.slime_backend.reef_adapters import preparation
 from reef.train.slime_backend.reef_adapters.preparation import build_slime_payload
-from reef.train.slime_backend.schedule import RolloutUnit, StepScheduling, schedule_job_data
+from reef.train.slime_backend.schedule import schedule_job_data
 from reef.train.slime_backend.signals import TrainingSignal
+from reef.train.step_scheduling import RolloutUnit, StepScheduling
 from reef.train.types import JobData
 
 
@@ -416,12 +417,11 @@ def test_to_slime_rollout_data_validates_step_layout() -> None:
 
 @pytest.mark.unit
 def test_prepare_slime_job_reports_schedule_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
-    class ScheduleObjective(SlimeObjective):
+    class ScheduleObjective(PgAlgorithm):
         name = "test-schedule"
-        loss_family = "pg"
         supports_multiple_epochs = True
 
-        def prepare(self, batch, state):
+        def prepare_job(self, batch, state):
             return TrainingSignal("train", {}, {"steps": 1}, tuple(range(8)))
 
     monkeypatch.setattr(preparation, "resolve_objective", lambda _name, _recipe: ScheduleObjective())
@@ -444,12 +444,11 @@ def test_prepare_slime_job_reports_schedule_metrics(monkeypatch: pytest.MonkeyPa
 def test_prepare_slime_job_groups_rows_by_the_objective_rollout_unit(
     monkeypatch: pytest.MonkeyPatch, unit: RolloutUnit, rollout_ids: list[int]
 ) -> None:
-    class GroupedObjective(SlimeObjective):
+    class GroupedObjective(PgAlgorithm):
         name = "test-rollout-unit"
-        loss_family = "pg"
         rollout_unit = unit
 
-        def prepare(self, batch, state):
+        def prepare_job(self, batch, state):
             return TrainingSignal("train", {}, {}, (1.0, -1.0, 1.0, -1.0))
 
     monkeypatch.setattr(preparation, "resolve_objective", lambda _name, _recipe: GroupedObjective())

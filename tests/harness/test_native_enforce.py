@@ -14,10 +14,11 @@ from pathlib import Path
 
 import pytest
 from tests.support.harness_render import native_tool
+from tests.support.native_harness import PROBE, ConstantToolRun, require_nested_jail
 
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import SandboxUnavailableError
-from reef.harness.runners.native import LoadError, ToolModule, ToolRunner, _invoke, _ModuleRun, load_tools
+from reef.harness.runners.native import LoadError, ToolModule, _invoke, _ModuleRun, load_tools
 from reef.harness.runners.native.enforce import (
     CHILD,
     ENFORCE_ENV,
@@ -27,45 +28,6 @@ from reef.harness.runners.native.enforce import (
     denied,
     select_enforcer,
 )
-
-
-class _ConstantToolRun(ToolRunner):
-    def __init__(self, result: str = "") -> None:
-        self.result = result
-
-    def __call__(self, args, workdir):
-        return self.result
-
-
-PROBE = """\
-import errno
-import json
-import os
-import socket
-import subprocess
-
-
-def run(args, workdir):
-    print("noise on stdout must not reach the reply")
-    seen = {}
-    try:
-        with open(os.path.join(workdir, "probe.txt"), "w") as handle:
-            handle.write("x")
-        seen["write"] = "ok"
-    except OSError as exc:
-        seen["write"] = errno.errorcode.get(exc.errno, str(exc))
-    try:
-        subprocess.run(["sh", "-c", "true"], check=True)
-        seen["exec"] = "ok"
-    except (OSError, subprocess.CalledProcessError) as exc:
-        seen["exec"] = type(exc).__name__
-    # bwrap brings loopback up in an empty namespace, so the interfaces, not a connect, tell the namespaces apart.
-    names = sorted(name for _, name in socket.if_nameindex())
-    seen["network"] = "ok" if names != ["lo"] else "lo only"
-    if args.get("raise"):
-        raise RuntimeError("kaboom")
-    return json.dumps(seen, sort_keys=True)
-"""
 
 
 def _fake_python(tmp_path: Path) -> dict[str, Path]:
@@ -173,7 +135,7 @@ def test_the_environment_selects_the_enforcer(monkeypatch) -> None:
         select_enforcer({ENFORCE_ENV: "bwrap"})
     with pytest.raises(ValueError, match=r"seccomp.*names no enforcer"):
         select_enforcer({ENFORCE_ENV: "seccomp"})
-    tool = ToolModule("shout", "", {}, _ConstantToolRun(), ["read", "write"])
+    tool = ToolModule("shout", "", {}, ConstantToolRun(), ["read", "write"])
     assert InProcessEnforcer().describe(tool) == {"mode": "none", "denied": []}
     assert BwrapEnforcer().describe(tool) == {"mode": "bwrap", "denied": ["exec", "network"]}
     assert BwrapEnforcer().describe(None) == {"mode": "bwrap", "denied": []}
@@ -191,7 +153,7 @@ def test_a_sandboxed_call_runs_the_child_protocol_and_keeps_the_error_codes(tmp_
     assert ok["arguments"] == {} and ok["meta"]["truncated"] is False
     failed = _invoke(tools, "probe", '{"raise": true}', work, enforcer=BwrapEnforcer())
     assert failed["error"] == {"code": "TOOL_FAILED", "message": "RuntimeError: kaboom"}
-    built = {"shout": ToolModule("shout", "", {}, _ConstantToolRun(), ["read"])}
+    built = {"shout": ToolModule("shout", "", {}, ConstantToolRun(), ["read"])}
     assert _invoke(built, "shout", "{}", work, enforcer=BwrapEnforcer())["error"] == {
         "code": "SANDBOX_FAILED",
         "message": "tool 'shout' has no module file to run in a child process",
@@ -445,21 +407,6 @@ def test_concurrent_first_calls_import_once_and_a_raising_top_level_fails_every_
             failing({}, str(tmp_path))
         messages.append(str(raised.value))
     assert messages == ["boom.py failed to import: RuntimeError: boom"] * 3 and count.read_text() == "x"
-
-
-def require_nested_jail() -> None:
-    """Require nested jails in sandbox CI; allow local runs to skip unsupported hosts."""
-    if shutil.which("bwrap") is None:
-        reason = "bubblewrap (bwrap) is not on PATH"
-    else:
-        try:
-            BwrapExecutor().preflight()
-            return
-        except SandboxUnavailableError as exc:
-            reason = str(exc)
-    if os.environ.get("REEF_REQUIRE_SANDBOX") == "1":
-        pytest.fail(reason)
-    pytest.skip(reason)
 
 
 @pytest.mark.parametrize("required", [False, True])

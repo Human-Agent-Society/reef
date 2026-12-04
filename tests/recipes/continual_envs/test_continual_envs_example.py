@@ -9,9 +9,9 @@ import yaml
 from tests.support.task_service_stubs import generator_state
 
 from recipes.beta.continual_envs import TrafficTaskGenerator
+from reef.config.parsing import service_config_from_mapping
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
-from reef.recipe.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
+from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "recipes/beta/continual_envs/examples/terminalworld/serve.yaml"
 
@@ -30,9 +30,9 @@ def test_the_example_waits_for_whole_windows_of_traffic_and_builds_its_generator
     for name, value in environ.items():
         monkeypatch.setenv(name, value)
     resolved, _ = resolve_deployment_config(yaml.safe_load(EXAMPLE.read_text()), None, EXAMPLE)
-    stage = service_config_from_mapping(resolved).pipeline_settings["record2sample"]["config"]
+    stage = service_config_from_mapping(resolved).pipeline_settings["samples"]["config"]
     settings = GeneratedTaskSettings.parse(
-        {**stage, "generator_url": "http://127.0.0.1:8910"}, plugin_class=GeneratedTaskSamples
+        {**stage, "generator-url": "http://127.0.0.1:8910"}, plugin_class=GeneratedTaskSamples
     )
     assert settings.source_records_per_round == settings.min_source_records_per_round == 64
     assert settings.source_tag == "source=traffic" and settings.pool_capacity > 0

@@ -7,8 +7,8 @@ import sys
 from pathlib import Path
 
 import pytest
-from tests.slime_backend.test_slime_component import worker_args
-from tests.slime_backend.test_slime_launch import MODEL, SAO, SAO_OBJECTIVES, deployment_config, settings_of
+from tests.support.slime_launch import MODEL, SAO, SAO_OBJECTIVES, deployment_config, settings_of
+from tests.support.slime_stack import worker_args
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot

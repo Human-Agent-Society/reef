@@ -13,10 +13,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from reef.api.settings import ServiceSettings
-from reef.deploy.config_utils import DeployConfigError
+from reef.config.loading import DeployConfigError
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.deploy.process import log_status
-from reef.deploy.service_config import service_config_from_mapping
 from reef.execution.executor.arguments import native_arguments
 from reef.execution.processes import http_readiness_command
 from reef.inference.http import PROVIDER_APIS
@@ -173,7 +173,9 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
     """Start an inference component on this host, and record its address as the ``inference.remote`` section.
 
     The component (``python -m reef.inference.remote``) listens on a free
-    loopback port and may start only ``inference.backend`` engines. Its two
+    loopback port and may start only ``inference.backend`` engines. It shares
+    this host's files, so it loads full weights in place
+    (``inference.remote.shared-filesystem``). Its two
     tokens are generated into this process's environment, unless set, so the
     component and the Reef server inherit them. It joins the Ray cluster of
     the deployment (``RAY_ADDRESS``, which ``reef serve`` sets when the
@@ -183,7 +185,7 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
     """
     python = os.environ.get("REEF_PYTHON", sys.executable)
     port = free_loopback_port(settings.port)
-    remote = RemoteInferenceSettings(url=f"http://127.0.0.1:{port}")
+    remote = RemoteInferenceSettings(url=f"http://127.0.0.1:{port}", shared_filesystem=True)
     control_token = os.environ.setdefault(remote.control_token_env, secrets.token_urlsafe(32))
     if os.environ.setdefault(remote.inference_token_env, secrets.token_urlsafe(32)) == control_token:
         raise DeployConfigError(f"{remote.control_token_env} and {remote.inference_token_env} must differ")
@@ -200,6 +202,7 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
         str(port),
         "--work-dir",
         str(Path(config.get("run_dir", ".reef/run")) / INFERENCE_COMPONENT_PROCESS),
+        "--shared-filesystem",
     ]
     if settings.ray_address:
         command.extend(["--ray-address", settings.ray_address])

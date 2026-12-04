@@ -20,8 +20,9 @@ tasks and trains on them.
 - ``generator``: ``AutoEnvScalingGenerator``: the sessions walked with a cursor, admission and the history
   step, the agent's check and the task checks through the generator, the band, the parents and the seeds.
 - ``tmax``: the command that converts extracted TMax tasks into seed tasks.
-- ``tinker``: the Tinker objective of a task job, each rollout's reward minus its task's mean reward, on Tinker's
-  built-in importance-sampling loss. It is imported only when that backend resolves the objective.
+- ``tinker``: the training service on Tinker: ``AutoEnvScalingAlgorithm``, the algorithm of a task job. Each
+  rollout's advantage is its reward minus its task's mean reward, on Tinker's built-in importance-sampling loss.
+  It is imported only when that backend resolves a job's ``objective`` reference.
 """
 
 from recipes.beta.autoenvscaling.checks import (

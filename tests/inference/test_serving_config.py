@@ -11,15 +11,15 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 from reef.api.app import create_app
-from reef.api.inference_service import build_inference_app
+from reef.api.inference.service import build_inference_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.workers.serving import ServingWorker
 from reef.core.values import JsonValue
 from reef.inference.interfaces import FixedEngineClients, InferenceHandler
 from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, ServeArtifactRequest
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hello"}]}
 HEADERS = {"x-reef-scenario": "math"}

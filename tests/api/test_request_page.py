@@ -25,16 +25,16 @@ from tests.support.harness_jobs import UNCHANGED, harness_recipe
 from tests.support.harness_service import harness_dispatcher
 
 from reef.api.app import create_app
-from reef.api.artifact_page import build_artifact_page
 from reef.api.auth import page_key_for_digest
-from reef.api.request_page import MAX_ACTIVITY_SHOWN, REFRESH_SECONDS, build_request_page
+from reef.api.pages.artifact import build_artifact_page
+from reef.api.pages.request import MAX_ACTIVITY_SHOWN, REFRESH_SECONDS, build_request_page
 from reef.control.operations.harness import STATE_WORDS, RequestView, settled_step
 from reef.core import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
 from reef.harness.tree import TreePatch
 from reef.train.harness_backend.backend import JobProgress
 
-MODULE = Path(__file__).parents[2] / "reef" / "api" / "request_page.py"
+MODULE = Path(__file__).parents[2] / "reef" / "api" / "pages" / "request.py"
 REFRESH = f'<meta http-equiv="refresh" content="{REFRESH_SECONDS}">'
 RECORD_ID = "3f1c2a9d0b7e4c5d8e9f0a1b2c3d4e5f"
 TEXT = "text me when the run is blocked"
@@ -102,7 +102,7 @@ def _section(page: str, name: str) -> str:
 
 
 def test_both_harness_pages_carry_the_readme_logo_from_the_shared_layout() -> None:
-    logo = (MODULE.parents[2] / "docs" / "assets" / "reef-logo-light.svg").read_text().strip()
+    logo = (MODULE.parents[3] / "docs" / "assets" / "reef-logo-light.svg").read_text().strip()
     page = request_page(_record(), [CREATION], now=1_042.0)
     assert logo in page
     # The version page draws with the same layout, so one logo serves both.

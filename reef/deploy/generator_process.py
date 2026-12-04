@@ -10,11 +10,11 @@ from pathlib import Path
 
 from aiohttp import web
 
-from reef.api.settings import ServiceSettings
-from reef.deploy.config_utils import DeployConfigError, load_config
+from reef.config.loading import DeployConfigError, load_config
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.deploy.generator import GeneratorSettings
 from reef.deploy.inference import local_server_url
-from reef.deploy.service_config import service_config_from_mapping
 from reef.samples.generator.designer import ReefDesigner
 from reef.samples.generator.server import (
     GeneratorServer,

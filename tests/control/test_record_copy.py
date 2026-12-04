@@ -12,7 +12,7 @@ from reef.control.workers.samples import LocalSampleProducers
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary
 from reef.core.records_types import AgentRecord, RequestType
 from reef.samples.service import SamplesWorker
-from reef.train.job_queue import TrainingCheckWorker
+from reef.train.service.worker import TrainingCheckWorker
 
 
 def report(record_id: str) -> AgentRecord:
@@ -52,7 +52,7 @@ def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_store
         dispatcher.set_scenario_owner("t", "s")
         dispatcher.accept_record(report("r1"))
         record_item_ids(dispatcher, 1)
-        # The test reads the records itself from here on: the samples service must not read them first.
+        # The test reads the records itself from here on: the samples worker must not read them first.
         dispatcher.workers.stop()
         dispatcher.data_store.update("s", ["s/r1"], {"scenarios": {"t": "train"}})
         dispatcher.sync_items("s", ["t"])
@@ -76,7 +76,7 @@ def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_store
         dispatcher.data_store.update("s", ["s/r1"], {"scenarios": {"t": "train"}})
 
         # The services run again: control's cleanup holds the control lease to withdraw the scenario, and waits
-        # for the samples service and the training service to answer the delete.
+        # for the samples worker and the training service to answer the delete.
         assert dispatcher.publisher is not None and dispatcher.publisher.run_once()
         dispatcher.workers.add(
             SamplesWorker(
@@ -136,17 +136,17 @@ def test_the_calls_of_an_evaluation_read_the_scenarios_generation_once_and_again
 
         monkeypatch.setattr(data, "scenario_generation", counted)
         for index in range(3):
-            dispatcher.add_evaluation_call("t", "e1", "a1", evaluation_call(index))
+            dispatcher.candidates.add_evaluation_call("t", "e1", "a1", evaluation_call(index))
         assert reads == ["t"]
         assert len(data.query("s", kind="record")) == 3
         # The end of the generation refuses the next call once; the call is kept in the new generation.
         data.delete_scenario("s", "t")
-        dispatcher.add_evaluation_call("t", "e1", "a1", evaluation_call(3))
+        dispatcher.candidates.add_evaluation_call("t", "e1", "a1", evaluation_call(3))
         assert reads == ["t", "t"]
         assert "t/e1:0:0:1:3" in {item.item_id for item in data.query("s", kind="record")}
         # A scenario with its default owner can still take another, so each call reads its data again.
-        dispatcher.add_evaluation_call("s", "e2", "a1", evaluation_call(0))
-        dispatcher.add_evaluation_call("s", "e2", "a1", evaluation_call(1))
+        dispatcher.candidates.add_evaluation_call("s", "e2", "a1", evaluation_call(0))
+        dispatcher.candidates.add_evaluation_call("s", "e2", "a1", evaluation_call(1))
         assert reads == ["t", "t", "s", "s"]
     finally:
         dispatcher.close()

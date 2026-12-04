@@ -1,9 +1,9 @@
 """Control's watcher of the shared store: records, samples, job progress and requests that other processes add.
 
-In the split layout, the inference service appends records, the samples service stores samples and the training
-service runs jobs in other processes. Control learns of all three from the store alone: each round,
-``StoreChangesWatcher`` reads the newest record sequence of each loaded scenario and the changed items of the
-samples, jobs and training request queues. New records make control ask the samples service for a selection; a finished
+In the split layout, the inference service appends records and the training service runs jobs in other processes.
+Control learns of both from the store alone: each round, ``StoreChangesWatcher`` reads the newest record sequence of
+each loaded scenario and the changed items of the samples, jobs and training request queues. New records make control
+ask its samples worker for a selection; a finished
 selection, or a new training request, wakes the scenario's local workers, which build the next job from the
 sample store; a job that saved a checkpoint or ended wakes them too, so they commit it without waiting for their
 next poll. In the one-process layout the same events also arrive in process; a second request or wake changes
@@ -22,7 +22,7 @@ from reef.execution.workers import ServiceWorker
 from reef.samples.service import RECORD_SELECTION_KIND, RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE
 from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, SERVING_KIND, SERVING_QUEUE
 from reef.storage.coordination.work_queue import WorkQueue
-from reef.train.job_queue import JOBS_QUEUE
+from reef.train.service.worker import JOBS_QUEUE
 from reef.train.training_requests import TRAINING_REQUESTS_QUEUE
 
 logger = logging.getLogger(__name__)
@@ -40,7 +40,7 @@ class StoreChanges(ABC):
 
     @abstractmethod
     def samples_added(self, scenario: str) -> None:
-        """The samples service finished a selection of ``scenario``."""
+        """Control's samples worker finished a selection of ``scenario``."""
 
     @abstractmethod
     def job_changed(self, scenario: str) -> None:

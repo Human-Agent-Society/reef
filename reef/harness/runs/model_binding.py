@@ -31,18 +31,12 @@ from functools import lru_cache
 from http.client import IncompleteRead
 from typing import Any
 
+from reef_client.provider_protocol import fold_stream, provider_headers, stream_events, usage_of
+
 from reef.core.errors import ReefError
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.inference.interfaces import InferenceRuntime
-from reef.inference.provider_protocol import (
-    fold_anthropic_stream,
-    fold_chat_stream,
-    fold_responses_stream,
-    provider_headers,
-    stream_events,
-    usage_of,
-)
 
 #: The API dialects a binding can speak. ``openai`` is Chat Completions,
 #: ``responses`` is OpenAI Responses, and ``anthropic`` is Messages.
@@ -332,13 +326,10 @@ class ModelBinding:
                     result = json.load(response)
                 else:
                     # Read no further than the event that ends the reply: a proxy may keep the connection open.
-                    events = stream_events(response)
-                    if self.api == "anthropic":
-                        result = fold_anthropic_stream(events)
-                    elif self.api == "responses":
-                        result = fold_responses_stream(events)
-                    else:
-                        result = fold_chat_stream(events)
+                    folded = fold_stream(stream_events(response))
+                    if folded is None:
+                        raise ModelBindingError("model endpoint returned a stream without a reply")
+                    result = folded
             # The tokens this call reported, for a wrapper of ``chat`` that never sees the response body.
             object.__setattr__(self, "_last_usage", usage_of(result))
             object.__setattr__(self, "_last_response", result)

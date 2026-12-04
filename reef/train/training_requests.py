@@ -27,7 +27,6 @@ from reef.core.values import JsonValue
 from reef.storage.coordination.contracts import QueueContract, WorkKind
 from reef.storage.coordination.work_queue import WorkConflictError, WorkItem, WorkQueue
 from reef.storage.scenario.records import RecordConflictError
-from reef.train.trainer import Trainer
 
 logger = logging.getLogger(__name__)
 
@@ -228,22 +227,9 @@ class ScenarioTrainingRequests:
                     "scenario %r: request %s is held elsewhere; it settles later", self.scenario, request.id
                 )
                 return
-            self.queue.finish(TRAINING_REQUESTS_QUEUE, item.id, self.worker_id, RequestConsumed().to_json())
-
-    def give(self, trainers: Iterable[Trainer]) -> None:
-        """Give every trainer of ``trainers`` the queued requests that none of them consumed, and finish the items
-        of those that one consumed (``settle``). A trainer's commit, or its recovery, consumes a request."""
-        trainers = tuple(trainers)
-        queued = self.queued()
-        ids = [request.id for request in queued]
-        consumed: set[str] = set()
-        for trainer in trainers:
-            consumed |= trainer.consumed_among(ids)
-        self.settle(consumed)
-        pending = tuple(request for request in queued if request.id not in consumed)
-        failures = self.failures()
-        for trainer in trainers:
-            trainer.queue_requests(pending, failures)
+            self.queue.finish(
+                TRAINING_REQUESTS_QUEUE, item.id, self.worker_id, RequestConsumed().to_json(), claim=item
+            )
 
 
 __all__ = [

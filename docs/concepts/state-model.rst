@@ -3,7 +3,7 @@ State Model: Records, Artifacts, and Operations
 
 A scenario's state is its records, its artifacts and the commits that changed them. This page is for authors of
 storage or artifact backends and for debugging recovery; operators start with
-`recovery <../user-guide/operate.rst#restart-and-recovery>`__ and `backups <../user-guide/storage.rst#back-up-a-deployment>`__.
+`recovery <../user-guide/operate.rst#restart-and-recovery>`__ and `backups <../user-guide/production.rst#back-up-a-deployment>`__.
 
 How it works
 ------------

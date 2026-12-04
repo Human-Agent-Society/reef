@@ -13,8 +13,8 @@ from typing import Any
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.recipe.base import WeightTrainingRecipe
+from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.storage.scenario.samples import SAMPLE_KINDS, SampleKind
-from reef.train.pipeline import PipelineSettings, PipelineSpec
 
 
 @dataclass(frozen=True)

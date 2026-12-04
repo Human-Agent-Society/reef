@@ -37,7 +37,8 @@ Queues a training request. A training commit uses it and stores ``training_reque
        allow (Tinker does). A waiting request blocks later ones.
 
    ``parameters`` : object
-       Weight recipes: job parameters over the recipe's, at most 16 KiB. Objects merge by key; other values
+       Weight recipes: job parameters over the recipe's, which are over the backend's own defaults, at most
+       16 KiB. Objects merge by key; other values
        replace. The backend checks them: `SlimeJobParameters <../../reef/train/slime_backend/parameters.py>`__ and
        `TinkerJobParameters <../../reef/train/tinker_backend/parameters.py>`__ list the keys, and ``GET
        .../contract`` gives the schema.
@@ -172,7 +173,7 @@ component, train_count}``.
 ``GET /reef/scenarios/{scenario}/sample-processing``
 ----------------------------------------------------
 
-Lists the record-to-sample tasks of the samples service, newest first.
+Lists control's sample processing tasks, newest first: each one runs the recipe's samples class.
 
 **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 

@@ -12,8 +12,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.train.objectives import RecipeObjectives
-from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.loss_families import UnknownLossFamilyError, resolve_loss_family
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
+from reef.train.slime_backend.objectives.loss_families import UnknownLossFamilyError, resolve_loss_family
 
 
 def to_slime_rollout_data(payload: Mapping[str, Any], objectives: RecipeObjectives) -> dict:

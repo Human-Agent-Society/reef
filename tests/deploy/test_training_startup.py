@@ -12,13 +12,14 @@ from unittest.mock import patch
 import pytest
 import yaml
 
-from reef.api.serving import serving_runtime_config
-from reef.api.settings import ServiceSettings
+from reef.api.assembly.serving import serving_runtime_config
 from reef.cli import main
+from reef.config.loading import DeployConfigError, interpolate_config
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.core.weight_layout import ArtifactFormat
 from reef.deploy import inference as inference_deploy
 from reef.deploy import orchestrator
-from reef.deploy.config_utils import DeployConfigError, interpolate_config
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import (
     INFERENCE_COMPONENT_PROCESS,
@@ -27,10 +28,14 @@ from reef.deploy.inference import (
     local_inference_component,
 )
 from reef.deploy.orchestrator import _Stack, resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
 from reef.train.slime_backend.launch import SlimeDeployment, global_batch_size, slime_arguments
 
 RECIPE = "recipes.sao.recipe:SAORecipe"
+#: The resolved pipeline of RECIPE with the job size that the tests set: each stage names its class (RFC #1861).
+SAO_STAGES = {
+    "samples": {"module": "recipes.sao.samples:SAOSamples"},
+    "jobs": {"module": "recipes.sao.jobs:SAOJobData", "config": {"buffer_size": 8}},
+}
 CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"
 FULL_WEIGHTS = ArtifactFormat("full")
 INFERENCE_TOKEN_ENV = "REEF_REMOTE_INFERENCE_TOKEN"
@@ -85,7 +90,8 @@ def test_cli_and_yaml_share_selected_recipe_and_native_option_parsing(tmp_path):
     cli_config, _ = resolve_deployment_config(command_line_config({}), overrides, tmp_path / "cli")
     for config in (file_config, cli_config):
         reef = config["reef"]
-        assert config["pipeline"] == {"sample2job": {"config": {"buffer_size": 8}}}
+        # The file and the override write the older key sample2job; the resolved section has the key jobs.
+        assert config["pipeline"] == SAO_STAGES
         assert reef["training_backend_options"] == {
             "lr": "0.000002",
             "use-critic": True,
@@ -211,7 +217,7 @@ def test_cli_only_training_resolves_public_config_references(tmp_path):
 def test_cli_only_training_downloads_once_and_transports_the_resolved_config(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     downloads, configs, paths = [], [], []
-    from reef.deploy import config_utils as config_module
+    from reef.config import loading as config_module
     from reef.deploy import inference
 
     def download(model):
@@ -257,7 +263,7 @@ def test_cli_only_training_downloads_once_and_transports_the_resolved_config(tmp
     assert downloads == ["org/model"]
     reef = configs[0]["reef"]
     assert reef["model_path"] == "/downloaded/snapshot"
-    assert configs[0]["pipeline"] == {"sample2job": {"config": {"buffer_size": 8}}}
+    assert configs[0]["pipeline"] == SAO_STAGES
     assert interpolate_config(configs[0], reef["training_backend_options"]["hf-checkpoint"]) == reef["model_path"]
     assert not paths[0].exists()
     assert not (tmp_path / "reef.yaml").exists()
@@ -398,9 +404,12 @@ def test_local_inference_component_listens_on_loopback_and_records_its_address(t
         str(port),
         "--work-dir",
         str(tmp_path / "run" / INFERENCE_COMPONENT_PROCESS),
+        "--shared-filesystem",
         "--ray-address",
         "10.0.0.1:6379",
     ]
+    # The component runs on this host, so it reads full weights at the control plane's paths.
+    assert config["reef"]["inference_remote"]["shared_filesystem"] is True
     assert service["ready"][-1] == str(port)
     assert service["ready_timeout"] == 77
     assert config["reef"]["inference_remote"]["control_token_env"] == CONTROL_TOKEN_ENV
@@ -459,7 +468,7 @@ def test_free_loopback_port_skips_the_reserved_port(monkeypatch):
 def test_no_local_inference_component_without_local_engines(tmp_path, change):
     raw = {**training_config(), **change}
     if "backend" in change["inference"]:
-        raw["recipe"]["implementation"] = "reef.recipe.sft.recipe:SFTRecipe"
+        raw["recipe"]["implementation"] = "reef.recipe.sft:SFTRecipe"
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert [service["name"] for service in config["processes"]] == ["reef"]
     assert not config["processes"][0].get("depends_on")
@@ -585,7 +594,7 @@ def test_vllm_serving_engines_get_their_options_and_slime_gets_no_engine_flags(t
 
 def test_a_deployment_without_an_inference_engine_trains_on_every_gpu(tmp_path):
     overrides = {
-        "recipe.implementation": "reef.recipe.sft.recipe:SFTRecipe",
+        "recipe.implementation": "reef.recipe.sft:SFTRecipe",
         "inference.model-path": "/models/demo",
         "inference.backend": "none",
         "training.options.actor-num-gpus-per-node": "8",
@@ -611,7 +620,7 @@ def test_a_deployment_without_an_inference_engine_refuses_a_composite_recipe(tmp
             "implementation": "reef.recipe.composite:CompositeRecipe",
             "config": {
                 "components": {
-                    "weights": {"implementation": "reef.recipe.sft.recipe:SFTRecipe"},
+                    "weights": {"implementation": "reef.recipe.sft:SFTRecipe"},
                     "records": {"implementation": "recipe"},
                 }
             },

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from collections.abc import Callable, Mapping
+import tracemalloc
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -24,11 +25,14 @@ from tests.recipe.support import (
     submit_job,
     train_job,
 )
-from tests.support.runtime_stubs import StubFacts, StubTrainingComponent
+from tests.support.conversations import conversation
+from tests.support.runtime_stubs import STUB_ROOT, StubFacts, StubTrainingComponent
 from tests.support.task_service_stubs import StandInGenerator, task_for
 
 from reef.artifact import SnapshotRef
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import JobOutcome, TaskSample
 from reef.core.plugins import PluginConfigError
@@ -39,8 +43,13 @@ from reef.execution.jobs import SupportsReceipt
 from reef.inference.http import InferenceProxyRuntime
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.errors import RecipeConfigError
-from reef.recipe.generated_tasks import GeneratedTaskJobData, GeneratedTaskRecipe
-from reef.recipe.generated_tasks.generator import (
+from reef.recipe.generated_tasks import GeneratedTaskRecipe
+from reef.recipe.loading import load_recipe
+from reef.samples import NoSamples, NoStage, RecordSet, SampleResult, Samples, SampleStage
+from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks import GeneratedTaskStage
+from reef.samples.generated_tasks.generation import DeliveryJob, GenerationJob, GenerationOutcome
+from reef.samples.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
     HeldOutTask,
@@ -48,24 +57,20 @@ from reef.recipe.generated_tasks.generator import (
     RolledOutTask,
     TaskValidationResult,
 )
-from reef.recipe.generated_tasks.results import TaskRolloutResult, delivered_generations, rollout_results
-from reef.recipe.generated_tasks.stages import (
-    DeliveryJob,
-    GeneratedTaskSamples,
-    GenerationJob,
-    GenerationOutcome,
-    StoredGeneratorState,
-    train_task_names,
-)
-from reef.recipe.loading import load_recipe
-from reef.samples import NoSamples, Record2Sample, RecordSet, SampleResult
-from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.results import TaskRolloutResult, delivered_generations, rollout_results
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, StoredGeneratorState
+from reef.samples.generated_tasks.training import train_task_names
 from reef.samples.generator.inputs import TaskGenerationRequest
+from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord
+from reef.storage.scenario.record_items import ItemRecordStore, used_records_named
+from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
+from reef.storage.scenario.store import ScenarioStore
 from reef.train.component import TrainingComponent
-from reef.train.pipeline import TrainingPipeline
+from reef.train.jobs import JobLoop
+from reef.train.sample2job.generated_tasks import GeneratedTaskJobData
 
 MODULE = "tests.recipe.test_generated_tasks"
 #: The module of the scripted generator that a pipeline section names.
@@ -123,7 +128,7 @@ def processor(**config: object) -> TrainingPipeline:
     sample_settings, batch_settings = stage_settings({"buffer_size": 2, **config})
     return TrainingPipeline(
         context,
-        record2sample=GeneratedTaskSamples(context, sample_settings),
+        samples=GeneratedTaskSamples(context, sample_settings),
         sample2job=job_data_stage(batch_settings, context),
     )
 
@@ -163,7 +168,7 @@ def test_in_manual_mode_a_client_chooses_the_generated_tasks_that_train(tmp_path
     p.queue_requests([TrainingRequest.from_json(payload, request_id="train-1")])
     assert p.ready(BATCH_SIZE) and handed_out_names(p) == ["harbor-00000-001"]
     assert train_job(p) == ["harbor-00000-001"]
-    assert set(rollout_results(p.record2sample.task_store)) == {"harbor-00000-001"}
+    assert set(rollout_results(p.stage.task_store)) == {"harbor-00000-001"}
 
 
 def test_a_rollout_result_reads_back_from_its_document_as_the_generators_result() -> None:
@@ -240,8 +245,8 @@ def looked(p: TrainingPipeline) -> bool:
 
 def unfinished(p: TrainingPipeline) -> int:
     """The train tasks without a result."""
-    stage = p.record2sample
-    assert isinstance(stage, GeneratedTaskSamples)
+    stage = p.stage
+    assert isinstance(stage, GeneratedTaskStage)
     return stage.unfinished_task_count()
 
 
@@ -280,7 +285,7 @@ def test_the_first_look_for_a_batch_runs_round_zero_end_to_end(
     assert task_generator.result_generations == [0]
     assert [result.task.name for result in results] == names
     assert all(isinstance(result, RolledOutTask) and result.rollout_rewards == (0.25, 0.25) for result in results)
-    store = p.record2sample.task_store
+    store = p.stage.task_store
     saved = rollout_results(store)
     assert 0 in delivered_generations(store) and sorted(saved) == sorted(names)
     assert saved[names[0]].rollout_rewards == (0.25, 0.25)
@@ -301,8 +306,8 @@ def test_eval_tasks_are_saved_without_rollouts(tmp_path: Path) -> None:
         "rejected": 0,
         "pending": 0,
     }
-    assert 0 in delivered_generations(pipeline.record2sample.task_store), "no train task waits to run"
-    assert pipeline.record2sample.task_store.generation(0).is_complete
+    assert 0 in delivered_generations(pipeline.stage.task_store), "no train task waits to run"
+    assert pipeline.stage.task_store.generation(0).is_complete
     pipeline.close()
 
 
@@ -313,13 +318,13 @@ def test_a_check_that_cannot_run_is_retried_from_the_saved_candidates_then_skipp
     assert not looked(pipeline), "a generation whose attempts ran out hands out none of its tasks"
     assert len(task_generator.requests) == 1, "a retry continues from the saved candidates"
     assert task_generator.validated == ["harbor-00000-000", "harbor-00000-001", "harbor-00000-001"]
-    assert pipeline.record2sample.task_store.generation(0).pending_indices == (1,)
+    assert pipeline.stage.task_store.generation(0).pending_indices == (1,)
     assert "the checks could not run" in pipeline.status()["task_generation"]["last_error"]
     task_generator.failing = None
-    outcome = asyncio.run(pipeline.record2sample.run(GenerationJob(receipt="generation-00000", generation=0)))
+    outcome = asyncio.run(pipeline.stage.run(GenerationJob(receipt="generation-00000", generation=0)))
     assert isinstance(outcome, GenerationOutcome) and len(outcome.tasks) == 2
     assert len(task_generator.requests) == 1
-    assert pipeline.record2sample.task_store.generation(0).is_complete
+    assert pipeline.stage.task_store.generation(0).is_complete
     pipeline.close()
 
 
@@ -328,7 +333,7 @@ def test_a_generation_past_its_deadline_is_skipped(tmp_path: Path) -> None:
     task_generator = SlowGenerator([generated(0, 0)])
     pipeline, _ = rounds(tmp_path, task_generator, generation_deadline_seconds=0.05)
     assert not looked(pipeline)
-    assert pipeline.record2sample.task_store.generation(0).candidates is None
+    assert pipeline.stage.task_store.generation(0).candidates is None
     assert pipeline.status()["task_generation"]["last_error"]
     pipeline.close()
 
@@ -347,7 +352,7 @@ def test_a_task_joins_the_split_of_its_sources_and_a_task_that_joins_both_splits
     renamed = sourced("train-task", "other-source", port=9104)
     task_generator = ScriptedGenerator([(follower, bridge, renamed)])
     pipeline, _ = rounds(tmp_path, task_generator)
-    store = pipeline.record2sample.task_store
+    store = pipeline.stage.task_store
     # The Designer's record is a source of a train task too; it must not join the follower to the train split.
     earlier = (
         sourced("train-task", "designer-1", "train-source", port=9100, designer_record_id="designer-1"),
@@ -433,12 +438,12 @@ def test_results_that_the_generator_did_not_take_are_sent_again_by_a_later_job(t
     train_job(p)
     p.ready(BATCH_SIZE)
     assert p.status()["task_generation"]["last_error"] == "the generator lost its state directory"
-    assert 0 not in delivered_generations(p.record2sample.task_store)
+    assert 0 not in delivered_generations(p.stage.task_store)
     task_generator.failing_results = False
-    assert asyncio.run(p.record2sample.deliver_results()) == ""
+    assert asyncio.run(p.stage.deliver_results()) == ""
     assert task_generator.result_generations == [0, 0], "the second delivery reached it"
-    assert 0 in delivered_generations(p.record2sample.task_store)
-    assert asyncio.run(p.record2sample.deliver_results()) == "" and len(task_generator.results) == 2
+    assert 0 in delivered_generations(p.stage.task_store)
+    assert asyncio.run(p.stage.deliver_results()) == "" and len(task_generator.results) == 2
 
 
 def test_a_worker_that_refuses_a_round_stops_the_rounds_with_the_reason(tmp_path: Path) -> None:
@@ -498,7 +503,7 @@ def test_a_task_that_an_earlier_generation_published_is_rejected_as_a_duplicate(
     train_job(p)
     worker.finish()
     p.ready(BATCH_SIZE)
-    store = p.record2sample.task_store
+    store = p.stage.task_store
     state = store.generation(1)
     assert state is not None and train_task_names(state) == ("harbor-00001-005",)
     assert state.candidates is not None and "is already published" in state.candidates[0].error
@@ -517,7 +522,7 @@ def test_a_restart_sends_results_that_the_generator_did_not_receive(tmp_path: Pa
     worker.finish()
     restarted.ready(BATCH_SIZE)
     assert task_generator.result_generations == [0]
-    assert 0 in delivered_generations(restarted.record2sample.task_store)
+    assert 0 in delivered_generations(restarted.stage.task_store)
 
 
 def test_a_generation_whose_results_fail_does_not_hold_back_later_ones(tmp_path: Path) -> None:
@@ -527,7 +532,7 @@ def test_a_generation_whose_results_fail_does_not_hold_back_later_ones(tmp_path:
     train_job(p)
     looked(p)
     train_job(p)
-    store = p.record2sample.task_store
+    store = p.stage.task_store
     assert 0 not in delivered_generations(store) and 1 in delivered_generations(store)
 
 
@@ -545,7 +550,7 @@ def test_a_generator_that_always_fails_stops_at_the_round_limit(tmp_path: Path) 
     for _ in range(20):
         p.ready(BATCH_SIZE)
     assert len(task_generator.requests) == 6, "three rounds, two attempts each"
-    assert p.record2sample.rounds_stopped
+    assert p.stage.rounds_stopped
 
 
 class FirstResultsFail(ScriptedGenerator):
@@ -585,7 +590,7 @@ def test_a_job_end_saves_each_tasks_first_result_from_its_rewards_and_sends_the_
     p, _ = rounds(tmp_path, task_generator, rounds=1)
     looked(p)
     ran, none_ran = train_job(p, {"harbor-00000-001": ()})
-    store = p.record2sample.task_store
+    store = p.stage.task_store
     saved = rollout_results(store)
     assert saved[ran] == TaskRolloutResult(ran, (1.0, 0.0))
     assert saved[none_ran] == TaskRolloutResult(
@@ -654,7 +659,7 @@ def test_each_round_gives_the_generator_at_most_its_share_of_tagged_sessions(tmp
         [],
     ]
     assert all(request.description == DESCRIPTION for request in task_generator.requests)
-    store = p.record2sample.task_store
+    store = p.stage.task_store
     assert store.generation(0).source_record_ids == ("rec-a", "rep-a", "rec-b", "rep-b")
     assert store.generation(2).source_record_ids == ()
 
@@ -673,6 +678,22 @@ def test_a_round_waits_until_its_least_share_of_sessions_waits(tmp_path: Path) -
     assert source_ids(task_generator.requests[-1]) == ["rec-c", "rep-c", "rec-d", "rep-d"]
 
 
+def test_a_collection_round_starts_without_a_share_of_sessions(tmp_path: Path) -> None:
+    task_generator = ScriptedGenerator()
+    p, _ = rounds(tmp_path, task_generator, min_source_records_per_round=2, collect_interval_seconds=60, **SOURCES)
+    sessions(p, "a")
+    stage = p.stage
+    assert isinstance(stage, GeneratedTaskStage)
+    stage.advance(1000.0)
+    stage.advance(1059.0)
+    # One session waits, fewer than the share: no round starts before the interval.
+    assert task_generator.requests == []
+    stage.advance(1060.0)
+    looked(p)
+    # The collection round takes the session that waits.
+    assert [source_ids(request) for request in task_generator.requests] == [["rec-a", "rep-a"]]
+
+
 def test_a_source_sessions_records_stay_until_the_round_that_uses_it_finishes(tmp_path: Path) -> None:
     worker = DeferredWorker()
     p, _ = rounds(tmp_path, ScriptedGenerator(), worker=worker, **SOURCES)
@@ -681,22 +702,22 @@ def test_a_source_sessions_records_stay_until_the_round_that_uses_it_finishes(tm
     assert {
         "rec-untagged",
         "rep-untagged",
-    } <= p.record2sample.releasable_record_ids(), "an untagged session is released"
-    assert not {"rec-a", "rep-a"} & p.record2sample.releasable_record_ids()
+    } <= p.stage.releasable_record_ids(), "an untagged session is released"
+    assert not {"rec-a", "rep-a"} & p.stage.releasable_record_ids()
     assert p.operational_metrics()["waiting_source_sessions"] == 1
     p.ready(BATCH_SIZE)
     assert [record.agent_record_id for record in worker.submitted[0].source_records] == ["rec-a", "rep-a"]
-    assert not {"rec-a", "rep-a"} & p.record2sample.releasable_record_ids(), "the round runs"
+    assert not {"rec-a", "rep-a"} & p.stage.releasable_record_ids(), "the round runs"
     worker.finish()
     p.ready(BATCH_SIZE)
-    assert {"rec-a", "rep-a"} <= p.record2sample.releasable_record_ids()
+    assert {"rec-a", "rep-a"} <= p.stage.releasable_record_ids()
 
 
 def test_without_a_share_of_sessions_the_rounds_read_only_the_description(tmp_path: Path) -> None:
     task_generator = ScriptedGenerator()
     p, _ = rounds(tmp_path, task_generator, rounds=1, source_tag="source=session")
     sessions(p, "a")
-    assert {"rec-a", "rep-a"} <= p.record2sample.releasable_record_ids()
+    assert {"rec-a", "rep-a"} <= p.stage.releasable_record_ids()
     looked(p)
     assert task_generator.requests == [TaskGenerationRequest((), DESCRIPTION)]
 
@@ -707,7 +728,7 @@ def test_no_session_waits_once_the_rounds_are_over(tmp_path: Path) -> None:
     for _ in range(3):
         looked(p)
     sessions(p, "late")
-    assert {"rec-late", "rep-late"} <= p.record2sample.releasable_record_ids()
+    assert {"rec-late", "rep-late"} <= p.stage.releasable_record_ids()
     assert len(task_generator.requests) == 1
 
 
@@ -737,7 +758,7 @@ def test_replayed_sessions_of_a_complete_generation_are_not_used_again_and_do_no
     ("config", "message"),
     [
         ({"buffer_size": 0}, "buffer_size must be None or a positive int"),
-        ({"rounds": 1, "description": "x"}, "pipeline.record2sample.config.generator"),
+        ({"rounds": 1, "description": "x"}, "recipe.samples.generator"),
         ({"source_records_per_round": 1}, "needs a source_tag"),
         ({"source_tag": "session"}, "name=value"),
         ({**SOURCES, "min_source_records_per_round": 3}, "from 0 to source_records_per_round"),
@@ -764,6 +785,291 @@ def test_rounds_need_a_description_the_generator_and_task_storage() -> None:
         built(description="x", generator_url="http://g:8910")
 
 
+# ---------------------------------------------------------------------------- replay from the trainer's records
+
+
+def source_calls(
+    name: str, call_count: int, *, filler: str = "", tags: Mapping[str, str] | None = None
+) -> list[AgentRecord]:
+    """The ``call_count`` calls of the conversation ``name``, each resending the calls before it, as an agent's calls
+    do. Each call carries ``tags``, the tag of a source session by default; ``filler`` makes each message longer."""
+    metadata = {"tags": dict({"source": "session"} if tags is None else tags)}
+    calls = (
+        conversation(f"{name}-{turns}", turns, scenario="tasks", filler=f" {name}{filler}")
+        for turns in range(1, call_count + 1)
+    )
+    return [dataclasses.replace(call, payload={**call.payload, "metadata": metadata}) for call in calls]
+
+
+def source_report(name: str, calls: Sequence[AgentRecord]) -> AgentRecord:
+    """The report of the session ``name`` on the last of its ``calls``, which ends its one trajectory."""
+    return report(f"rep-{name}", calls[-1].agent_record_id, None, 0.5, arm=None)
+
+
+def replaying_trainer(
+    tmp_path: Path,
+    task_generator: ScriptedGenerator,
+    worker: InlineWorker,
+    *,
+    records: RecordStore | None = None,
+    **config: object,
+) -> tuple[Trainer, ScenarioStore]:
+    """A trainer of scenario ``tasks`` that reads the records of the scenario session under ``tmp_path``, or
+    ``records``, as the samples worker runs it, with the generated-task stage of ``config``; ``worker`` runs the
+    rounds. A second call with the same ``tmp_path`` is a restart."""
+    scenario_store, samples = scenario_session(tmp_path)
+    sample_settings, batch_settings = stage_settings(
+        {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, **config}
+    )
+
+    def stages(context: PipelineContext) -> TrainingPipeline:
+        generation = GeneratedTaskSamples(
+            context,
+            sample_settings,
+            task_generator=task_generator,
+            generator_client=StandInGenerator(tmp_path / "tasks"),
+            worker=worker,
+        )
+        pipeline = TrainingPipeline(context, samples=generation, sample2job=job_data_stage(batch_settings, context))
+        worker.generation = pipeline.stage
+        return pipeline
+
+    trainer = Trainer.build(
+        "tasks",
+        scenario_store.records if records is None else records,
+        pipeline_factory=stages,
+        job_loop=JobLoop(StubTrainingComponent(), scenario="tasks"),
+        root=STUB_ROOT,
+        task_storage=scenario_store.tasks,
+        samples=samples.for_trainer(""),
+    )
+    return trainer, scenario_store
+
+
+def generated_task_stage(trainer: Trainer) -> GeneratedTaskStage:
+    stage = trainer.pipeline.stage
+    assert isinstance(stage, GeneratedTaskStage)
+    return stage
+
+
+def replayed_records(scenario_store: ScenarioStore, record_ids: Sequence[str]) -> tuple[AgentRecord, ...]:
+    """The records ``record_ids`` as a replay of the scenario's records reads them."""
+    by_id = {record.agent_record_id: record for record in scenario_store.records.replay("tasks")}
+    return tuple(by_id[record_id] for record_id in record_ids)
+
+
+def test_sessions_that_wait_keep_their_call_ids_and_a_restart_resumes_the_same_round(tmp_path: Path) -> None:
+    config: dict[str, Any] = {"generation_attempts": 1, **SOURCES}
+    worker = DeferredWorker()
+    trainer, scenario_store = replaying_trainer(tmp_path, FailingGenerator(), worker, **config)
+    session_calls = {"a": source_calls("a", 3), "b": source_calls("b", 2), "c": source_calls("c", 2)}
+    session_calls["untagged"] = source_calls("untagged", 2, tags={"source": "other"})
+    reports = {name: source_report(name, calls) for name, calls in session_calls.items()}
+    for name in ("a", "b", "untagged"):
+        scenario_store.records.append_many([*session_calls[name], reports[name]])
+    # The report of session c comes later.
+    scenario_store.records.append_many(session_calls["c"])
+    trainer.produce_samples()
+    stage = generated_task_stage(trainer)
+    assert set(stage.inferences) == {call.agent_record_id for calls in session_calls.values() for call in calls}
+    assert not any(call.payload for call in stage.inferences.values()), "the stage keeps no body of a stored call"
+    # The first round reads the calls of its two sessions again, as a replay reads them.
+    (first,) = worker.waiting
+    a_and_b = [*(call.agent_record_id for call in session_calls["a"]), "rep-a"]
+    a_and_b += [*(call.agent_record_id for call in session_calls["b"]), "rep-b"]
+    assert isinstance(first, GenerationJob) and first.source_records == replayed_records(scenario_store, a_and_b)
+
+    # The late report makes its session wait; a retry of a stored report adds no record.
+    scenario_store.records.append(reports["c"])
+    assert not scenario_store.records.append_result(reports["a"]).inserted
+    assert trainer.produce_samples().records_read == 1
+    assert [source.report.agent_record_id for source in stage.waiting_sources] == ["rep-c"]
+
+    # The generation fails, so the next round takes the same sessions and reads their calls again.
+    worker.finish()
+    trainer.produce_samples()
+    (retried,) = worker.waiting
+    assert isinstance(retried, GenerationJob) and retried.source_records == first.source_records
+    assert generation_numbers(worker) == [0, 0]
+    trainer.close()
+
+    # A restart replays the records: the sessions wait again, and the first round resumes generation 0.
+    restarted_worker = DeferredWorker()
+    restarted, _ = replaying_trainer(tmp_path, ScriptedGenerator(), restarted_worker, **config)
+    restarted.produce_samples()
+    restarted_stage = generated_task_stage(restarted)
+    (resumed,) = restarted_worker.waiting
+    assert isinstance(resumed, GenerationJob)
+    assert (resumed.generation, resumed.source_records) == (0, first.source_records)
+    assert [source.report.agent_record_id for source in restarted_stage.waiting_sources] == ["rep-c"]
+    assert not any(call.payload for call in restarted_stage.inferences.values())
+
+    # Generation 0 completes: its reports are releasable, and the next round takes the late session.
+    restarted_worker.finish()
+    restarted.produce_samples()
+    (late,) = restarted_worker.waiting
+    assert isinstance(late, GenerationJob) and late.generation == 1
+    late_ids = [*(call.agent_record_id for call in session_calls["c"]), "rep-c"]
+    assert late.source_records == replayed_records(scenario_store, late_ids)
+    assert {"rep-a", "rep-b"} <= restarted_stage.releasable_record_ids()
+    restarted.close()
+
+
+class CountedRecords(ItemRecordStore):
+    """The record items of a scenario, with the record IDs that ``read`` was asked for (``reads``), and those of each
+    ``read_many`` (``batches``), in order."""
+
+    def __init__(self, data: DataStore, owner: str, scenario: str) -> None:
+        super().__init__(data, owner, scenario, data.scenario_generation(owner, scenario))
+        self.reads: list[str] = []
+        self.batches: list[tuple[str, ...]] = []
+
+    def read(self, scenario: str, agent_record_id: str) -> AgentRecord | None:
+        self.reads.append(agent_record_id)
+        return super().read(scenario, agent_record_id)
+
+    def read_many(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, AgentRecord]:
+        self.batches.append(tuple(agent_record_ids))
+        return super().read_many(scenario, agent_record_ids)
+
+
+def counted_trainer(
+    tmp_path: Path, task_generator: ScriptedGenerator, worker: InlineWorker, **config: object
+) -> tuple[Trainer, ScenarioStore, CountedRecords]:
+    """``replaying_trainer`` over the records of the scenario session under ``tmp_path``, which count their reads."""
+    _, samples = scenario_session(tmp_path)
+    counted = CountedRecords(samples.data, samples.owner, "tasks")
+    trainer, scenario_store = replaying_trainer(tmp_path, task_generator, worker, records=counted, **config)
+    return trainer, scenario_store, counted
+
+
+def test_records_pushed_into_a_trainers_pipeline_keep_their_bodies(tmp_path: Path) -> None:
+    worker = DeferredWorker()
+    trainer, _, counted = counted_trainer(tmp_path, ScriptedGenerator(), worker, **SOURCES)
+    calls = source_calls("a", 2)
+    pushed = [*calls, source_report("a", calls)]
+    # No store holds these records, so the trainer's records cannot read them again: the stage keeps their bodies.
+    for record in pushed:
+        trainer.pipeline.push(record)
+    trainer.pipeline.produce()
+    (job,) = worker.waiting
+    assert isinstance(job, GenerationJob) and job.source_records == tuple(pushed)
+    assert counted.batches == [], "the round reads no body that the stage kept"
+    trainer.close()
+
+
+def test_a_round_reads_the_stored_calls_of_each_session_at_once_and_leaves_out_one_that_is_gone(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    worker = DeferredWorker()
+    config = {**SOURCES, "source_records_per_round": 4, "min_source_records_per_round": 4}
+    trainer, scenario_store, counted = counted_trainer(tmp_path, ScriptedGenerator(), worker, **config)
+    # Scenario other of the same owner recorded the sessions x and y, which scenario tasks uses (RFC #1219).
+    data, owner = counted.data, counted.owner
+    other = ItemRecordStore(data, owner, "other", data.scenario_generation(owner, "other"))
+    for name in ("x", "y"):
+        calls = [dataclasses.replace(call, scenario="other") for call in source_calls(name, 2)]
+        records = [*calls, dataclasses.replace(source_report(name, calls), scenario="other")]
+        other.append_many(records)
+        # One use at a time, so the trainer reads each session's calls before its report.
+        for record in records:
+            data.update(owner, [f"other/{record.agent_record_id}"], {"scenarios": {"tasks": "train"}})
+    a_calls = source_calls("a", 3)
+    scenario_store.records.append_many([*a_calls, source_report("a", a_calls)])
+    trainer.produce_samples()
+    # Three sessions wait for a fourth. Meanwhile scenario tasks stops using a call of x.
+    data.update(owner, ["other/x-1"], {"scenarios": {"tasks": None}})
+    b_calls = source_calls("b", 2)
+    scenario_store.records.append_many([*b_calls, source_report("b", b_calls)])
+    trainer.produce_samples()
+
+    # The round reads the stored calls of each session in one read, in session order and call order. The trainer
+    # reads only each report's reference alone, to check that it is stored.
+    assert counted.batches == [
+        ("other/x-1", "other/x-2"),
+        ("other/y-1", "other/y-2"),
+        ("a-1", "a-2", "a-3"),
+        ("b-1", "b-2"),
+    ]
+    assert counted.reads == ["other/x-2", "other/y-2", "a-3", "b-2"]
+    # Session x is left out, and the other sessions go to the generator in order, y with the IDs of its origin.
+    assert "1 of its calls, such as 'other/x-1', are no longer stored" in caplog.text
+    (job,) = worker.waiting
+    y_ids = ["other/y-1", "other/y-2", "other/rep-y"]
+    native_ids = ["a-1", "a-2", "a-3", "rep-a", "b-1", "b-2", "rep-b"]
+    stored = {
+        **{record.agent_record_id: record for record in scenario_store.records.replay("tasks")},
+        **used_records_named(data, owner, "tasks", y_ids),
+    }
+    assert isinstance(job, GenerationJob)
+    assert job.source_records == tuple(stored[record_id] for record_id in (*y_ids, *native_ids))
+    trainer.close()
+
+
+def test_a_replay_reads_no_call_to_tell_a_source_session_or_to_replay_a_complete_one(tmp_path: Path) -> None:
+    worker = DeferredWorker()
+    trainer, scenario_store = replaying_trainer(tmp_path, ScriptedGenerator(), worker, **SOURCES)
+    for name, call_count in (("a", 3), ("b", 2)):
+        calls = source_calls(name, call_count)
+        scenario_store.records.append_many([*calls, source_report(name, calls)])
+    trainer.produce_samples()
+    # Generation 0 takes both sessions and completes.
+    worker.finish()
+    trainer.produce_samples()
+    trainer.close()
+
+    _, samples = scenario_session(tmp_path)
+    counted = CountedRecords(samples.data, samples.owner, "tasks")
+    restarted_worker = DeferredWorker()
+    restarted, _ = replaying_trainer(tmp_path, ScriptedGenerator(), restarted_worker, records=counted, **SOURCES)
+    restarted.produce_samples()
+    # The trainer reads only the reference of each report, to check that it is stored. Telling the source sessions
+    # reads no call, and the first round, of sessions that generation 0 used, reads none and submits nothing.
+    assert counted.reads == ["a-3", "b-2"] and counted.batches == []
+    assert restarted_worker.submitted == []
+    restarted.close()
+
+
+def decoded_bytes(records: RecordStore, scenario: str) -> int:
+    """The traced bytes of all records of ``scenario``, decoded at once: what a stage that keeps every body holds."""
+    tracemalloc.start()
+    try:
+        everything = records.replay(scenario)
+        size = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    assert everything, "the records stay alive while they are measured"
+    return size
+
+
+@pytest.mark.integration
+def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(tmp_path: Path) -> None:
+    # Twelve pages of calls (``Trainer.read_records`` reads 256 records at a time). Each call resends its session's
+    # calls before it, so a call body is about 20 KB in memory.
+    session_count, call_count = 384, 8
+    scenario_store, _ = scenario_session(tmp_path)
+    for index in range(session_count):
+        calls = source_calls(f"s{index}", call_count, filler="x" * 2000)
+        scenario_store.records.append_many([*calls, source_report(f"s{index}", calls)])
+    all_bodies = decoded_bytes(scenario_store.records, "tasks")
+    worker = DeferredWorker()
+    trainer, _ = replaying_trainer(tmp_path, ScriptedGenerator(), worker, **SOURCES)
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        produced = trainer.produce_samples()
+        retained, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    stage = generated_task_stage(trainer)
+    assert produced.records_read == session_count * (call_count + 1)
+    assert len(worker.waiting) == 1 and len(stage.waiting_sources) == session_count - 2, "the first round runs"
+    # A stage that kept every body would keep all_bodies after the replay, and hold more at its peak.
+    assert retained - before < all_bodies / 8
+    assert peak - before < all_bodies / 2
+    trainer.close()
+
+
 # ------------------------------------------------------------------------------------------------- the recipe
 
 
@@ -783,14 +1089,13 @@ def training_live(component: TrainingComponent | None = None) -> LiveObjects:
 def test_the_recipe_binds_the_objective_and_its_stages() -> None:
     assert GeneratedTaskRecipe.pipeline_spec().sample2job is GeneratedTaskJobData
     assert GeneratedTaskRecipe.default_parameters() == {}, "the deployment names the objective"
-    assert GeneratedTaskRecipe.report_type.fget(GeneratedTaskRecipe) is ScoredRolloutReport  # type: ignore[union-attr]
+    assert GeneratedTaskRecipe.report is ScoredRolloutReport
     recipe = training_recipe()
+    assert recipe.report_type is ScoredRolloutReport
     check_recipe_objects(recipe, training_live())
     assert recipe.parameters_by_kind()["task"]["rollout"] == ROLLOUT, "every job is a task job"
-    built = recipe.stages().build(PipelineContext("one"))
-    assert (
-        isinstance(built.record2sample, GeneratedTaskSamples) and built.record2sample.worker is None
-    ), "no round runs"
+    built = TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
+    assert isinstance(built.samples, GeneratedTaskSamples) and built.stage.worker is None, "no round runs"
     assert isinstance(built.sample2job, GeneratedTaskJobData)
     assert (built.sample2job.job_samples, built.buffer_size) == (1, 4), "a job takes one to four tasks"
     built.close()
@@ -831,7 +1136,7 @@ def test_the_pipeline_section_configures_the_stages_and_builds_the_generator_onc
         environ,
         {
             "record2sample": {
-                "module": "reef.recipe.generated_tasks:GeneratedTaskSamples",
+                "module": "reef.samples.generated_tasks:GeneratedTaskSamples",
                 "config": {
                     "rounds": 1,
                     "generator_url": "http://g:8910",
@@ -840,20 +1145,22 @@ def test_the_pipeline_section_configures_the_stages_and_builds_the_generator_onc
                 },
             },
             "sample2job": {
-                "module": "reef.recipe.generated_tasks:GeneratedTaskJobData",
+                "module": "reef.train.sample2job.generated_tasks:GeneratedTaskJobData",
                 "config": {"buffer_size": 2},
             },
         },
     )
     ScriptedGenerator.built.clear()
     session, samples = scenario_session(tmp_path, "one")
-    built = recipe.stages().build(PipelineContext("one", task_storage=session.tasks, samples=samples.for_trainer("")))
-    assert isinstance(built.record2sample, GeneratedTaskSamples)
-    assert isinstance(built.record2sample.task_generator, ScriptedGenerator)
+    built = TrainingPipeline.of(
+        recipe.stages(), PipelineContext("one", task_storage=session.tasks, samples=samples.for_trainer(""))
+    )
+    assert isinstance(built.samples, GeneratedTaskSamples)
+    assert isinstance(built.samples.task_generator, ScriptedGenerator)
     [generator_arguments] = ScriptedGenerator.built
     state = generator_arguments.pop("state")
     assert generator_arguments == {"config": {"count": 3}, "scenario": "one", "environ": environ}
-    store = built.record2sample.task_store
+    store = built.stage.task_store
     assert store is not None
     batches = built.sample2job
     assert isinstance(batches, GeneratedTaskJobData) and batches.buffer_size == 2
@@ -877,19 +1184,22 @@ def test_the_pipeline_section_configures_the_stages_and_builds_the_generator_onc
 
 def test_a_generator_without_the_task_storage_of_a_scenario_session_is_refused() -> None:
     generator = {"module": f"{SUPPORT_MODULE}:ScriptedGenerator"}
-    record2sample = {"module": "reef.recipe.generated_tasks:GeneratedTaskSamples", "config": {"generator": generator}}
+    record2sample = {"module": "reef.samples.generated_tasks:GeneratedTaskSamples", "config": {"generator": generator}}
     recipe = generated_pipeline_recipe({}, {"record2sample": record2sample})
     ScriptedGenerator.built.clear()
     with pytest.raises(PluginConfigError, match="generator needs the task storage of a scenario session"):
-        recipe.stages().build(PipelineContext("one"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
     assert ScriptedGenerator.built == []
 
 
 @pytest.mark.parametrize(
     ("pipeline", "message"),
     [
-        ({"record2sample": {"module": "reef.recipe.generated_tasks:GeneratedTaskJobData"}}, "inherits Record2Sample"),
-        ({"record2samples": {"module": "reef.recipe.generated_tasks:GeneratedTaskSamples"}}, "unknown key"),
+        (
+            {"record2sample": {"module": "reef.train.sample2job.generated_tasks:GeneratedTaskJobData"}},
+            "inherits Samples",
+        ),
+        ({"record2samples": {"module": "reef.samples.generated_tasks:GeneratedTaskSamples"}}, "unknown key"),
     ],
 )
 def test_a_pipeline_section_that_names_no_usable_stage_is_refused(pipeline: Mapping[str, Any], message: str) -> None:
@@ -900,9 +1210,9 @@ def test_a_pipeline_section_that_names_no_usable_stage_is_refused(pipeline: Mapp
 @pytest.mark.parametrize(
     ("generator", "message"),
     [
-        (f"{SUPPORT_MODULE}:ScriptedGenerator.missing", "cannot import pipeline.record2sample.config.generator"),
+        (f"{SUPPORT_MODULE}:ScriptedGenerator.missing", "cannot import recipe.samples.generator"),
         ("reef.recipe.generated_tasks:GeneratedTaskRecipe", "must name a class that inherits TaskGenerator"),
-        ("reef.recipe.generated_tasks:TaskGenerator", "names an abstract class"),
+        ("reef.samples.generated_tasks:TaskGenerator", "names an abstract class"),
     ],
 )
 def test_a_generator_setting_that_names_no_usable_generator_is_refused(generator: str, message: str) -> None:
@@ -911,27 +1221,30 @@ def test_a_generator_setting_that_names_no_usable_generator_is_refused(generator
         {},
         {
             "record2sample": {
-                "module": "reef.recipe.generated_tasks:GeneratedTaskSamples",
+                "module": "reef.samples.generated_tasks:GeneratedTaskSamples",
                 "config": {"generator": {"module": generator}},
             }
         },
     )
     with pytest.raises(PluginConfigError, match=message):
-        recipe.stages().build(PipelineContext("one"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
 
 
 def test_the_rollout_settings_of_a_task_job_are_no_sample2job_config() -> None:
-    sample2job = {"module": "reef.recipe.generated_tasks:GeneratedTaskJobData", "config": {"rollouts_per_task": 4}}
+    sample2job = {
+        "module": "reef.train.sample2job.generated_tasks:GeneratedTaskJobData",
+        "config": {"rollouts_per_task": 4},
+    }
     recipe = generated_pipeline_recipe({}, {"sample2job": sample2job})
     with pytest.raises(PluginConfigError, match="unknown config fields: rollouts_per_task"):
-        recipe.stages().build(PipelineContext("one"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
 
 
-class ConfiglessSamples(Record2Sample):
-    """A record-to-sample stage that only code builds: it has no ``from_config``."""
+class ConfiglessSamples(Samples):
+    """A samples class that only code builds: it has no ``from_config``."""
 
-    def push(self, record: AgentRecord) -> None:
-        return
+    def make_stage(self, context: PipelineContext) -> SampleStage:
+        return NoStage(self)
 
     def make_samples(self, record_set: RecordSet) -> SampleResult:
         raise TypeError("ConfiglessSamples forms no record set")
@@ -940,7 +1253,7 @@ class ConfiglessSamples(Record2Sample):
 def test_a_stage_without_from_config_cannot_be_named_in_the_pipeline_section() -> None:
     recipe = generated_pipeline_recipe({}, {"record2sample": {"module": f"{MODULE}:ConfiglessSamples"}})
     with pytest.raises(PluginConfigError, match="ConfiglessSamples cannot be built from a deployment file"):
-        recipe.stages().build(PipelineContext("one"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
 
 
 def fail_first_result_saves(
@@ -974,14 +1287,14 @@ def test_a_task_whose_result_cannot_be_saved_still_trains_and_the_next_job_saves
     tmp_path: Path, error: Exception
 ) -> None:
     p, _ = rounds(tmp_path, ScriptedGenerator([generated(0, 0, 1)]))
-    store = p.record2sample.task_store
+    store = p.stage.task_store
     write_document, _ = fail_first_result_saves(store, error)
     looked(p)
     train_job(p)
     assert set(rollout_results(store)) == {"harbor-00000-001"}
     assert p.status()["task_store"]["trained"] == 2, "the job's submission committed, so both tasks trained"
     store.write_document = write_document
-    assert asyncio.run(p.record2sample.run(DeliveryJob(receipt="delivery"))).error == ""
+    assert asyncio.run(p.stage.run(DeliveryJob(receipt="delivery"))).error == ""
     assert 0 in delivered_generations(store), "the next job saved the result, so the feedback went out"
 
 
@@ -1037,14 +1350,14 @@ def test_a_generation_past_its_deadline_stops_the_checks_that_run(tmp_path: Path
     (job,) = worker.waiting
 
     async def generation_then_wait() -> None:
-        await p.record2sample.run(job)
+        await p.stage.run(job)
         # A check left running would end within this wait.
         await asyncio.sleep(0.5)
 
     asyncio.run(generation_then_wait())
     assert task_generator.validated == [], "no check ran past the deadline"
     assert task_generator.in_flight == 0
-    assert p.record2sample.task_store.generation(0).pending_indices == (0, 1, 2, 3)
+    assert p.stage.task_store.generation(0).pending_indices == (0, 1, 2, 3)
     p.close()
 
 
@@ -1058,7 +1371,7 @@ def test_after_a_check_that_raises_no_further_check_starts(
     assert not looked(p)
     assert "the checks could not run" in p.status()["task_generation"]["last_error"]
     assert task_generator.validated == ["harbor-00000-000"]
-    assert p.record2sample.task_store.generation(0).pending_indices == (0, 1, 2)
+    assert p.stage.task_store.generation(0).pending_indices == (0, 1, 2)
 
 
 @pytest.mark.unit
@@ -1080,7 +1393,7 @@ def test_a_check_that_raises_ends_the_attempt_when_the_checks_that_run_with_it_e
     assert not looked(p), "a generation whose attempts ran out hands out none of its tasks"
     assert "the checks could not run" in p.status()["task_generation"]["last_error"]
     assert sorted(task_generator.validated) == ["harbor-00000-000", "harbor-00000-001"]
-    assert p.record2sample.task_store.generation(0).pending_indices == (
+    assert p.stage.task_store.generation(0).pending_indices == (
         0,
         2,
         3,
@@ -1091,7 +1404,7 @@ def test_a_check_that_raises_ends_the_attempt_when_the_checks_that_run_with_it_e
 def test_a_generation_whose_task_result_failed_to_save_once_still_gets_its_feedback(tmp_path: Path) -> None:
     task_generator = ScriptedGenerator([generated(0, 0, 1)])
     p, _ = rounds(tmp_path, task_generator, rounds=1)
-    _, raised = fail_first_result_saves(p.record2sample.task_store, OSError(28, "No space left on device"), times=1)
+    _, raised = fail_first_result_saves(p.stage.task_store, OSError(28, "No space left on device"), times=1)
     looked(p)
     train_job(p)
     assert len(raised) == 1
@@ -1103,7 +1416,7 @@ def test_a_skipped_generation_is_finished_by_the_next_round(tmp_path: Path) -> N
     p, _ = rounds(tmp_path, task_generator, rounds=3, generation_attempts=1)
     p.ready(BATCH_SIZE)
     p.ready(BATCH_SIZE)
-    store = p.record2sample.task_store
+    store = p.stage.task_store
     assert not store.generation(0).is_complete
     assert p.status()["task_store"]["train"] == 1 and p.status()["task_store"]["available"] == 0
     task_generator.failing = None
@@ -1120,10 +1433,10 @@ def test_a_task_job_that_ran_across_a_restart_saves_its_rewards_when_it_ends(tmp
     first.close()
     task_generator = ScriptedGenerator()
     again, _ = rounds(tmp_path, task_generator, rounds=1)
-    assert rollout_results(again.record2sample.task_store) == {}, "the running job's tasks wait for its end"
+    assert rollout_results(again.stage.task_store) == {}, "the running job's tasks wait for its end"
     rewards = {"harbor-00000-000": [1.0, 1.0], "harbor-00000-001": [0.0, 1.0]}
     again.job_ended(JobOutcome("job", "tinker", "finished", {"rollout_rewards": rewards}))
-    saved = rollout_results(again.record2sample.task_store)
+    saved = rollout_results(again.stage.task_store)
     assert {name: result.rollout_rewards for name, result in saved.items()} == {
         "harbor-00000-000": (1.0, 1.0),
         "harbor-00000-001": (0.0, 1.0),
@@ -1137,7 +1450,7 @@ def test_the_end_of_the_next_job_gives_a_cancelled_jobs_tasks_a_failure(tmp_path
     p.acknowledge(p.build_job_data(BATCH_SIZE).data_id)
     assert p.ready(BATCH_SIZE) and handed_out_names(p) == ["harbor-00000-001"]
     train_job(p)
-    saved = rollout_results(p.record2sample.task_store)
+    saved = rollout_results(p.stage.task_store)
     assert saved["harbor-00000-001"].rollout_rewards == (1.0, 0.0)
     assert saved["harbor-00000-000"].infrastructure_failure and unfinished(p) == 0
 
@@ -1148,10 +1461,10 @@ def test_a_job_end_saves_the_results_of_its_own_tasks_and_leaves_the_tasks_of_th
     p, _ = rounds(tmp_path, task_generator, rounds=1)
     looked(p)
     assert submit_job(p) == ["harbor-00000-000", "harbor-00000-001"]
-    # The trainer submits the next job before the samples service reads the first job's end.
+    # The trainer submits the next job before the samples worker reads the first job's end.
     assert p.ready(BATCH_SIZE) and submit_job(p) == ["harbor-00000-002", "harbor-00000-003"]
     p.job_ended(finished_job("job-1", {"harbor-00000-000": (1.0, 0.0), "harbor-00000-001": ()}))
-    store = p.record2sample.task_store
+    store = p.stage.task_store
     assert rollout_results(store) == {
         "harbor-00000-000": TaskRolloutResult("harbor-00000-000", (1.0, 0.0)),
         "harbor-00000-001": TaskRolloutResult(
@@ -1169,7 +1482,7 @@ def test_a_task_that_trained_before_its_result_was_saved_gets_it_when_the_restar
 ) -> None:
     p, _ = rounds(tmp_path, ScriptedGenerator([generated(0, 0, 1)]), rounds=1)
     # The first task's result is never saved, but both tasks train before the stop.
-    fail_first_result_saves(p.record2sample.task_store, OSError(28, "No space left on device"))
+    fail_first_result_saves(p.stage.task_store, OSError(28, "No space left on device"))
     looked(p)
     train_job(p)
     p.close()
@@ -1179,8 +1492,8 @@ def test_a_task_that_trained_before_its_result_was_saved_gets_it_when_the_restar
     # The trainer starts with no running job, so it gives the stage the last job's end again.
     rewards = {"harbor-00000-000": [1.0, 0.0], "harbor-00000-001": [1.0, 0.0]}
     again.job_ended(JobOutcome("job", "tinker", "finished", {"rollout_rewards": rewards}))
-    assert rollout_results(again.record2sample.task_store)["harbor-00000-000"].rollout_rewards == (1.0, 0.0)
-    assert asyncio.run(again.record2sample.deliver_results()) == "" and task_generator.result_generations == [0]
+    assert rollout_results(again.stage.task_store)["harbor-00000-000"].rollout_rewards == (1.0, 0.0)
+    assert asyncio.run(again.stage.deliver_results()) == "" and task_generator.result_generations == [0]
 
 
 def test_a_round_that_ran_out_of_attempts_is_retried_with_the_same_sessions(tmp_path: Path) -> None:
@@ -1192,7 +1505,7 @@ def test_a_round_that_ran_out_of_attempts_is_retried_with_the_same_sessions(tmp_
     task_generator.failing = None
     for _ in range(3):
         looked(p)
-    store = p.record2sample.task_store
+    store = p.stage.task_store
     state = store.generation(0)
     assert state is not None and state.is_complete, "the next round finished the same generation"
     assert state.source_record_ids == ("rec-a", "rep-a", "rec-b", "rep-b")
@@ -1208,7 +1521,7 @@ def test_an_identical_candidate_in_the_same_generation_is_rejected_as_a_duplicat
     task_generator = OverlapGenerator([task + task])
     p, _ = rounds(tmp_path, task_generator, rounds=1, validation_concurrency=concurrency)
     looked(p)
-    state = p.record2sample.task_store.generation(0)
+    state = p.stage.task_store.generation(0)
     assert state is not None and train_task_names(state) == ("harbor-00000-000",)
     assert state.candidates is not None and "is already published" in state.candidates[1].error
     assert task_generator.validated == ["harbor-00000-000"], "the copy is refused without a check"

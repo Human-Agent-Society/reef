@@ -13,7 +13,7 @@ The served model's weights, on tasks that the served model writes. Each round of
 is one SPADE generation: the Designer writes `count` tasks through the
 [generator](../../../docs/reference/configuration-generated-tasks.rst), and Harbor's oracle and nop agents
 check each one. The recipe trains the policy on the rollouts of the train tasks, with their verifier rewards, and the
-objective that the deployment names. Then the generator plays each task with its hint and reports each proposal's
+algorithm that the deployment names. Then the generator plays each task with its hint and reports each proposal's
 regret, the hint reward minus the plain reward (0 for a refused proposal), against the Designer's call. The next
 generation's prompt lists the tasks of the last generation by regret: the frontier, the mastered and the out of reach.
 [`generator.py`](generator.py) and [`generation.py`](generation.py) give the details.
@@ -36,8 +36,9 @@ Known limitations:
 - A Tinker account with access to `Qwen/Qwen3-8B`, and its key in `TINKER_API_KEY`.
 - Docker and the `harbor` command line on the host of the generator and on the training host. The tasks root
   must be under a path that Docker shares with the host (on macOS, under the home directory).
-- A Tinker objective of your own for `recipe.config.job_parameters.objective`. The example names the placeholder
-  `my_methods.objectives:MyObjective`; replace it.
+- A `TinkerAlgorithm` of your own, with its `prepare_job`, for `recipe.config.job_parameters.objective`
+  ([Write an algorithm](../../../docs/developer-guide/write-an-algorithm.rst)). The example names the placeholder
+  `my_methods.tinker:MyAlgorithm`; replace it.
 
 ## Run the example
 
@@ -63,7 +64,7 @@ Designer may read, then `validate`.
 
 ## Configuration
 
-The generator's keys, in `pipeline.record2sample.config.generator.config`:
+The generator's keys, in `recipe.samples.generator.config`:
 
 - `generator_url` (required): the generator, `${endpoints.generator}`.
 - `count` (8): the Designer's proposals in each generation.
@@ -75,8 +76,8 @@ The generator's keys, in `pipeline.record2sample.config.generator.config`:
 - `designer_report` (true): report each proposal's regret against the Designer's call.
 - `served_model` (the deployment's): the model that the Designer and the hint plays ask for.
 
-The deployment also sets the rounds (`rounds`, `jobs_per_round`, `description`), the split (`eval_fraction`,
-`split_seed`; keep both fixed for the life of a scenario), the `generator` section (`generator.designer-url` and
+The deployment also sets the rounds (`rounds`, `jobs-per-round`, `description`), the split (`eval-fraction`,
+`split-seed`; keep both fixed for the life of a scenario), the `generator` section (`generator.designer-url` and
 `generator.designer-model` send the Designer to another model), and the rollouts in
 `recipe.config.job_parameters.rollout`. See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst)
 and the [settings reference](../../../docs/reference/configuration-settings.rst#recipe).

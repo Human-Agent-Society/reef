@@ -6,13 +6,13 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from reef.api import assembly
+from reef.api.assembly import server as assembly
 from reef.api.auth import create_authentication_middleware
 from reef.api.cors import configure_browser_access
+from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import build_default_dispatcher
-from reef.deploy.service_config import service_config_from_mapping
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 ORIGIN = "https://api.reefinfra.ai"
 

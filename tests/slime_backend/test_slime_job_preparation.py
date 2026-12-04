@@ -6,37 +6,35 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE
+from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE, PgAlgorithm
 from tests.support.objectives import SLIME_OBJECTIVES
 from tests.support.trajectories import policy_trajectory
 
-from reef.train.slime_backend.objectives import SlimeObjective
+from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.slime_backend.signals import TrainingSignal
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData, TaskSample, trajectories
 
 SFT_OBJECTIVE = "tests.slime_backend.test_slime_job_preparation:SampleSftObjective"
 TWO_EPOCH_OBJECTIVE = "tests.slime_backend.test_slime_job_preparation:TwoEpochObjective"
 
 
-class SampleSftObjective(SlimeObjective):
+class SampleSftObjective(SftAlgorithm):
     name = "test-SampleSftObjective"
-    loss_family = "sft"
 
-    def prepare(self, batch, state) -> TrainingSignal:
-        """Package-test custom objective; cookbook examples are not in the wheel."""
+    def prepare_job(self, batch, state) -> TrainingSignal:
+        """Package-test custom algorithm on the ``sft`` family; cookbook examples are not in the wheel."""
         trajectories(batch)
         return TrainingSignal(action="train", next_algorithm_state={"steps": int(state.get("steps", 0)) + 1})
 
 
-class TwoEpochObjective(SlimeObjective):
+class TwoEpochObjective(PgAlgorithm):
     name = "test-TwoEpochObjective"
-    loss_family = "pg"
     supports_multiple_epochs = True
 
-    def prepare(self, batch, state):
-        """A cookbook-shaped objective that accepts a job of two passes over the batch."""
+    def prepare_job(self, batch, state):
+        """A cookbook-shaped algorithm on the ``pg`` family that accepts a job of two passes over the batch."""
         del state
         return TrainingSignal(action="train", next_algorithm_state={}, advantages=(-1.0, 1.0))
 
