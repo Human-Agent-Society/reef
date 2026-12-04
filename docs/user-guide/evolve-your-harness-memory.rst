@@ -87,7 +87,7 @@ deployment whose clients report a score for each run
 **Class:** ``RunSamples`` (`samples.py <../../recipes/reasoning_bank/samples.py>`__), written by ReasoningBank.
 
 **Implements:** ``make_samples(record_set)``
-(`definition <../developer-guide/write-a-recipe.rst#the-samples-samples-service>`__).
+(`definition <../developer-guide/write-a-recipe.rst#the-samples-control>`__).
 
 ReasoningBank needs one sample for each finished run. An agent sends one model call for each turn of a run, and
 each call holds the transcript before it. So the call that ends with a final reply holds the whole run, and a

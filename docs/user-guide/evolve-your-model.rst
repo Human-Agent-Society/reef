@@ -92,7 +92,7 @@ The client calls the model through Reef, gets the call's receipt, and reports th
 **Class:** ``SDFTSamples`` (`samples.py <../../recipes/sdft/samples.py>`__), written by SDFT.
 
 **Implements:** ``make_sample(context)``
-(`definition <../developer-guide/write-a-recipe.rst#the-samples-samples-service>`__).
+(`definition <../developer-guide/write-a-recipe.rst#the-samples-control>`__).
 
 The sample of a report is the student's call, with the teacher's request beside it. ``make_sample`` does three
 things:

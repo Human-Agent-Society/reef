@@ -111,7 +111,7 @@ refuses a report without a score.
 **Class:** ``TraceSamples`` (`traces.py <../../reef/samples/traces.py>`__), a class that Reef has.
 
 **Implements:** ``make_sample(context)``
-(`definition <../developer-guide/write-a-recipe.rst#the-samples-samples-service>`__).
+(`definition <../developer-guide/write-a-recipe.rst#the-samples-control>`__).
 
 GEPA needs each run as one example of a minibatch. ``TraceSamples`` makes one sample of each report: the calls
 that the report references, as Reef served them, with the reported score. The method reads the sample as a trace:

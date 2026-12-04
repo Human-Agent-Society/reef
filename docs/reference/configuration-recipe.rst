@@ -99,5 +99,5 @@ report type: the recipe's own when the file names none. For a recipe that trains
 recipe's algorithm classes by training backend. Set ``training.objectives`` to replace them.
 
 See `job size <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__,
-`staleness <../developer-guide/write-a-recipe.rst#the-samples-samples-service>`__ and
+`staleness <../developer-guide/write-a-recipe.rst#the-samples-control>`__ and
 `per-scenario overrides <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
