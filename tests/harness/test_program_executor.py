@@ -11,9 +11,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER, StandInRemoteExecutor
 
 import reef
 from reef.core.errors import ReefError
+from reef.core.plugins import PluginConfigError
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.config import build_executor, host_sandbox
 from reef.execution.sandbox.process import (
@@ -121,8 +123,27 @@ def test_build_executor_defaults_to_local() -> None:
 
 
 def test_build_executor_rejects_an_unknown_kind() -> None:
-    with pytest.raises(ReefError, match="unknown run executor"):
+    with pytest.raises(ReefError, match=r"unknown run executor 'vm'.*or 'package\.module:ClassName'"):
         build_executor({"executor": "vm"})
+
+
+def test_build_executor_builds_a_provider_that_a_reference_names() -> None:
+    executor = build_executor({"executor": STAND_IN_PROVIDER, "sandbox": {"region": "eu"}})
+    assert isinstance(executor, StandInRemoteExecutor) and executor.region == "eu"
+
+
+@pytest.mark.parametrize(
+    ("reference", "message"),
+    [
+        ("tests.support.remote_sandbox_plugin:Missing", "cannot import evolution.executor"),
+        ("tests.support.remote_sandbox_plugin:RemoteExecutor", "names an abstract class"),
+        ("reef.execution.sandbox.process:LocalExecutor", "must name a class that inherits RemoteExecutor"),
+        ("no_such_package:Provider", "cannot import evolution.executor"),
+    ],
+)
+def test_build_executor_refuses_a_reference_without_a_usable_provider(reference: str, message: str) -> None:
+    with pytest.raises(PluginConfigError, match=message):
+        build_executor({"executor": reference})
 
 
 def test_sandbox_preflight_fails_fast_without_bubblewrap(monkeypatch) -> None:

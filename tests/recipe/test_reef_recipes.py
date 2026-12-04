@@ -14,8 +14,9 @@ from tests.support.trajectories import policy_trajectory
 from recipes.openclawrl import OpenClawRLJobData, OpenClawRLRecipe
 from recipes.sao import SAOJobData, SAORecipe
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe
-from reef.api.assembly import load_named_recipe
+from reef.api.assembly.server import load_named_recipe
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
@@ -24,8 +25,8 @@ from reef.recipe import Recipe, RecipeConfigError, load_recipe_config
 from reef.recipe.config import recipe_config_from_mapping
 from reef.recipe.loading import build_recipe
 from reef.recipe.registry import recipe_class_for
+from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
-from reef.train.pipeline import PipelineSettings, TrainingPipeline
 from reef.train.sample2job import NoJobData
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.types import JobData
@@ -57,10 +58,10 @@ def test_sao_takes_its_lag_bound_in_its_own_settings() -> None:
         recipe = SAORecipe(pipeline_stages=pipeline_stages(SAORecipe, {"record2sample": {"config": config}}))
         return recipe_trainer(
             recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT
-        ).pipeline.record2sample
+        ).pipeline.samples
 
-    assert stage({}).max_artifact_lag == 0
-    assert stage({"max_artifact_lag": 18}).max_artifact_lag == 18
+    assert stage({}).settings.max_artifact_lag == 0
+    assert stage({"max_artifact_lag": 18}).settings.max_artifact_lag == 18
     with pytest.raises(PluginConfigError, match="max_artifact_lag must be a non-negative int"):
         stage({"max_artifact_lag": -1})
 
@@ -76,7 +77,7 @@ def test_recipe_class_resolver_has_no_method_short_names() -> None:
 def test_cookbook_weight_training_recipe_loss_family_mappings() -> None:
     mappings = {
         recipe_type.__name__: resolve_objective(
-            recipe_type.default_parameters()["trajectory"]["objective"]
+            recipe_type.default_parameters()["trajectory"]["objective"], recipe_type.objectives["slime"]
         ).loss_family
         for recipe_type in (OpenClawRLRecipe, SAORecipe, TTTDRecipe)
     }
@@ -155,11 +156,10 @@ def test_concrete_recipe_builds_its_processor_objective_and_report_type(
     assert trainer.pipeline.context.report_type is report_type
 
 
-def test_tttd_build_resolves_its_backend_registered_objective_in_a_fresh_process() -> None:
-    # A service process never imports the Slime driver, so the cookbook
-    # package must register its objective when the dotted recipe is imported.
-    # In-process tests cannot pin this (a sibling test may have imported the
-    # driver for the whole session), hence the subprocess.
+def test_tttd_build_resolves_its_declared_objective_in_a_fresh_process() -> None:
+    # A service process never imports the Slime driver: the objective resolves through the recipe class's
+    # declaration alone. In-process tests cannot pin this (a sibling test may have imported the objective's module
+    # for the whole session), hence the subprocess.
     subprocess.run(
         [
             sys.executable,
@@ -168,7 +168,7 @@ def test_tttd_build_resolves_its_backend_registered_objective_in_a_fresh_process
                 f"import sys; sys.path.insert(0, {str(Path(tests.__file__).parent.parent)!r})\n"
                 "from recipes.tttd import TTTDRecipe\n"
                 "from tests.support.records import memory_records\n"
-                "from reef.train.pipeline import PipelineSettings\n"
+                "from reef.recipe.stages import PipelineSettings\n"
                 "from tests.support.runtime_stubs import STUB_ROOT, live_objects\n"
                 "grid = {'record2sample': {'config': {'groups_per_step': 1, 'rollouts_per_group': 3}},"
                 " 'sample2job': {'config': {'job_samples': 3}}}\n"
@@ -178,7 +178,7 @@ def test_tttd_build_resolves_its_backend_registered_objective_in_a_fresh_process
                 "trainer = recipe_trainer(recipe, live_objects(), 'math', memory_records('math'), root=STUB_ROOT)\n"
                 "assert trainer.pipeline.context.job_parameters['trajectory']['objective'] == 'tttd'\n"
                 "from reef.train.slime_backend.objectives import resolve_objective\n"
-                "assert resolve_objective('tttd').loss_family == 'tttd'\n"
+                "assert resolve_objective('tttd', TTTDRecipe.objectives['slime']).loss_family == 'tttd'\n"
             ),
         ],
         check=True,
@@ -241,7 +241,7 @@ def test_cookbook_recipes_reject_multi_turn_policy_samples(recipe, metadata) -> 
         )
 
     assert not pipeline.ready(1)
-    assert "r1" not in pipeline.record2sample.releasable_record_ids()
+    assert "r1" not in pipeline.stage.releasable_record_ids()
 
 
 def test_openclawrl_recipe_never_trains_on_reports() -> None:
@@ -265,7 +265,7 @@ def test_openclawrl_recipe_never_trains_on_reports() -> None:
         )
     )
     assert not pipeline.ready(1)
-    decision = pipeline.record2sample.releasable_record_ids()
+    decision = pipeline.stage.releasable_record_ids()
     assert "r1" in decision
     assert "r1" in decision
     trainer.close()
@@ -279,8 +279,8 @@ def test_recipe_factory_keeps_method_configuration_inside_recipe() -> None:
     )
 
     assert isinstance(recipe, TTTDRecipe)
-    record2sample = recipe.stages().build(PipelineContext("math")).record2sample
-    assert (record2sample.groups_per_step, record2sample.rollouts_per_group) == (2, 3)
+    record2sample = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).samples
+    assert (record2sample.settings.groups_per_step, record2sample.settings.rollouts_per_group) == (2, 3)
 
 
 def test_recipe_factory_refuses_a_stage_setting_in_the_recipe_config() -> None:
@@ -418,14 +418,17 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
     # Both driver selection and batch preparation use the same method binding.
     from dataclasses import replace
 
-    from reef.train.slime_backend.loss_families import resolve_loss_family
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     first = policy_trajectory("i1", (5, 1), (1,), (-0.1,), 0.5)
     second = first.with_metadata(source_agent_record_id="i2", reward=1.5)
     third = first.with_metadata(source_agent_record_id="i3", reward=1.0)
     checked = set()
     for recipe_type in (OpenClawRLRecipe, SAORecipe, TTTDRecipe):
-        expected_family = resolve_objective(recipe_type.default_parameters()["trajectory"]["objective"]).loss_family
+        declared = recipe_type.objectives["slime"]
+        expected_family = resolve_objective(
+            recipe_type.default_parameters()["trajectory"]["objective"], declared
+        ).loss_family
         assert recipe_type.pipeline_spec().sample2job is not NoJobData
         if recipe_type is TTTDRecipe:
             batch = JobData(
@@ -444,11 +447,11 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
                     second,
                 ),
             )
-        objective = resolve_objective(recipe_type.default_parameters()["trajectory"]["objective"])
-        signal = objective.prepare(batch, {})
+        algorithm = resolve_objective(recipe_type.default_parameters()["trajectory"]["objective"], declared)
+        signal = algorithm.prepare_job(batch, {})
         assert signal.action == "train"
-        assert objective.loss_family == expected_family, recipe_type.__name__
-        assert resolve_loss_family(objective.loss_family).loss_family == expected_family
+        assert algorithm.loss_family == expected_family, recipe_type.__name__
+        assert resolve_loss_family(algorithm.loss_family, declared).loss_family == expected_family
         checked.add(recipe_type.__name__)
     assert checked == {"OpenClawRLRecipe", "SAORecipe", "TTTDRecipe"}
 
@@ -464,5 +467,5 @@ def test_opd_recipe_uses_configured_runtime() -> None:
         },
     )
     assert isinstance(recipe, OPDRecipe)
-    sample2job = recipe.stages().build(PipelineContext("math")).sample2job
+    sample2job = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).sample2job
     assert (sample2job.job_samples, sample2job.buffer_size) == (4, 16)

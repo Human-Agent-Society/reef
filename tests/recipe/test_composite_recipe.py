@@ -21,7 +21,7 @@ from tests.support.runtime_stubs import StubFacts, StubTrainingComponent, job_si
 from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
-from tests.support.threshold_processor import ThresholdJobData, ThresholdSamples
+from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.api.app import create_app
 from reef.artifact import Artifact, DefaultStart, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend
@@ -39,9 +39,10 @@ from reef.control.scenario.live_objects import (
     default_start,
     harness_served_model,
 )
+from reef.control.trainers import builder as trainer_builder
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginReference
-from reef.core.reports import ReportValidationError, ScoredRolloutReport
+from reef.core.reports import ReportValidationError, ScoredRolloutReport, TeacherContextReport
 from reef.core.snapshot import RootSource
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.evaluation.harness import EvaluationSettings
@@ -55,14 +56,14 @@ from reef.recipe import CompositeRecipe, Recipe, RecipeConfigError, build_recipe
 from reef.recipe.config import recipe_config_from_file_layout
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.loading import weight_training_selection
+from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
-from reef.train import TrainingCommit, trainer_builder
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.train import TrainingCommit
 from reef.train.component import SavedCheckpoint, ScenarioRoot, TrainingJob
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.pipeline import PipelineSettings, PipelineSpec
 
 
 class _FileJobs(StubTrainingComponent):
@@ -164,7 +165,7 @@ def _trained_composite(tmp_path: Path, *, config_first: bool = False) -> tuple[C
     report. ``config_first`` lists the config component first."""
     harness = HarnessEvolutionRecipe(
         evolution=EvolutionSettings(),
-        evaluation=EvaluationSettings(policy="none"),
+        evaluation_settings=EvaluationSettings(policy="none"),
         seed=HarnessTree({"rules.md": "seed"}),
         pipeline_stages=job_sized_stages(PipelineSpec(ThresholdSamples, ThresholdJobData)),
     )
@@ -255,9 +256,9 @@ def test_each_component_trainer_takes_only_its_own_record2sample_keys(tmp_path: 
         algorithm_states={},
         root=_root_of(recipe, tmp_path / "root"),
     )
-    assert trainers[1].trainer.pipeline.record2sample.trajectory_idle_seconds == 7
+    assert trainers[1].trainer.pipeline.samples.trajectory_idle_seconds == 7
     # The other component's stage is its recipe's own.
-    assert not isinstance(trainers[0].trainer.pipeline.record2sample, type(trainers[1].trainer.pipeline.record2sample))
+    assert not isinstance(trainers[0].trainer.pipeline.samples, type(trainers[1].trainer.pipeline.samples))
 
 
 @pytest.mark.unit
@@ -271,7 +272,9 @@ def test_composite_recipe_rejects_incoherent_components(tmp_path: Path) -> None:
     with pytest.raises(RecipeConfigError, match="reserves"):
         CompositeRecipe(components={"step": _TreeRecipe(), "config": _ConfigRecipe()})
     # A process has one harness training component, so the mapping holds at most one harness recipe.
-    harness = HarnessEvolutionRecipe(evolution=EvolutionSettings(), evaluation=EvaluationSettings(policy="none"))
+    harness = HarnessEvolutionRecipe(
+        evolution=EvolutionSettings(), evaluation_settings=EvaluationSettings(policy="none")
+    )
     with pytest.raises(RecipeConfigError, match=r"\['first', 'second'\] each evolve a harness"):
         CompositeRecipe(components={"first": harness, "second": harness})
     two_trees = CompositeRecipe(components={"a": _TreeRecipe(), "b": _TreeRecipe()})
@@ -308,7 +311,7 @@ def test_each_component_of_an_item_root_is_checked_by_its_own_backend(tmp_path: 
         components={
             "weights": SAORecipe(),
             "harness": HarnessEvolutionRecipe(
-                evolution=EvolutionSettings(), evaluation=EvaluationSettings(policy="none")
+                evolution=EvolutionSettings(), evaluation_settings=EvaluationSettings(policy="none")
             ),
         }
     )
@@ -364,6 +367,16 @@ def test_composite_recipe_builds_from_config() -> None:
         )
 
 
+@pytest.mark.unit
+def test_each_component_of_a_composite_sets_its_own_report_type() -> None:
+    environ = {"REEF_UPSTREAM_URL": "http://upstream.test"}
+    report = "reef.core.reports:TeacherContextReport"
+    recipe = build_recipe(COMPOSITE, environ, config=composite_config({"implementation": TREE, "report": report}))
+    assert recipe.components["harness"].report_type is TeacherContextReport
+    with pytest.raises(RecipeConfigError, match=r"no report type of its own: set components\.<name>\.report"):
+        build_recipe(COMPOSITE, environ, config=composite_config({"implementation": TREE}, report=report))
+
+
 _WEIGHTS_AND_HARNESS = {
     "weights": {"implementation": "recipes.sao.recipe:SAORecipe"},
     "harness": {"implementation": TREE},
@@ -396,9 +409,9 @@ def test_composite_recipe_names_its_weight_training_component() -> None:
 def test_service_connects_the_training_component_of_a_composite_weight_component(tmp_path) -> None:
     from tests.support.training_deployment import LocalRuntime
 
-    from reef.api.assembly import _load_deployment
-    from reef.api.settings import ServiceSettings
-    from reef.deploy.service_config import service_config_from_mapping
+    from reef.api.assembly.server import _load_deployment
+    from reef.config.parsing import service_config_from_mapping
+    from reef.config.settings import ServiceSettings
 
     def composite_service(activation: Mapping[str, Any] | None = None, **reef: Any) -> ServiceSettings:
         settings = {
@@ -437,8 +450,8 @@ def test_service_connects_the_training_component_of_a_composite_weight_component
 
 @pytest.mark.unit
 def test_deployment_treats_a_composite_with_a_weight_component_as_training(tmp_path: Path, monkeypatch) -> None:
-    from reef.deploy.deployment_config import selected_weight_training
-    from reef.deploy.execution import validate_services
+    from reef.config.layout import selected_weight_training
+    from reef.deploy.execution import validate_processes
     from reef.deploy.orchestrator import resolve_deployment_config
 
     raw = {
@@ -451,7 +464,7 @@ def test_deployment_treats_a_composite_with_a_weight_component_as_training(tmp_p
     }
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert config["reef"]["training_backend"] == _LOCAL_TRAINING
-    assert [process["name"] for process in validate_services(config, "test")] == ["reef"]
+    assert [process["name"] for process in validate_processes(config, "test")] == ["reef"]
     assert config["reef"]["recipe"] == COMPOSITE
     from recipes.sao.recipe import SAORecipe
 
@@ -806,7 +819,7 @@ def test_the_evaluation_route_names_the_scenario_in_its_path(tmp_path: Path) -> 
 
 
 class _ClosingJobData(ThresholdJobData):
-    """A sample-to-job stage whose close waits for the rollout call in flight, as a worker pool's close waits for its
+    """A jobs class whose close waits for the rollout call in flight, as a worker pool's close waits for its
     batch: the trainer closes its pipeline when the scenario is deleted."""
 
     def __init__(self, context: PipelineContext, closing: threading.Event, rollout_done: threading.Event) -> None:
@@ -835,9 +848,7 @@ class _RolloutTreeRecipe(_TreeRecipe):
             def from_config(cls, config, *, context, record2sample, environ):
                 return cls(context, closing, rollout_done)
 
-        return PipelineSettings(
-            record2sample=PluginReference(ThresholdSamples, {}), sample2job=PluginReference(JobData, {})
-        )
+        return PipelineSettings(samples=PluginReference(ThresholdSamples, {}), sample2job=PluginReference(JobData, {}))
 
 
 @pytest.mark.unit
@@ -884,8 +895,8 @@ def test_only_a_composite_evaluates_through_the_service(
 ) -> None:
     """A composite's evaluation calls come back to the service and hold its local cycles until it answers. A recipe of
     one component keeps calling its runtime's endpoint directly: it gets no served endpoint and runs at once."""
-    from reef.api import assembly
-    from reef.api.settings import ServiceSettings
+    from reef.api.assembly import server as assembly
+    from reef.config.settings import ServiceSettings
 
     flat = _TreeRecipe()
     recipe = CompositeRecipe(components={"harness": flat, "tools": _TreeRecipe()}) if composite else flat
@@ -1118,13 +1129,13 @@ def test_status_and_contract_speak_of_the_trainer_that_steps(tmp_path: Path) -> 
         assert scenario.trainer is harness
         block = dispatcher.build_training_status()["scenarios"]["agent"]
         assert block["training_mode"] == "manual"
-        assert block["processor"] == {
+        assert block["pipeline"] == {
             **harness.pipeline_status(),
             "pending_requests": scenario.pending_requests(),
         }
         contract = dispatcher.scenario_contract("agent")
         assert contract["training_mode"] == "manual"
-        assert contract["processor"] == type(harness.pipeline.sample2job).__name__
+        assert contract["jobs"] == type(harness.pipeline.sample2job).__name__
 
 
 @pytest.mark.unit

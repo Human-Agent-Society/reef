@@ -6,24 +6,13 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, NotRequired, TypedDict
+from typing import Any, Self
 
+from reef.core.messages import Message, MessageError
 from reef.core.requirements import parse_requires
+from reef.core.values import JsonValue
 
 ClientReport = dict[str, str | dict[str, bool]]
-
-
-class TrainingRequestPayload(TypedDict):
-    """Normalized fields stored in a TRAIN record; identity comes from its envelope."""
-
-    text: str
-    session: str
-    artifact_id: str
-    requires: list[dict[str, str]]
-    client: NotRequired[ClientReport]
-    parameters: NotRequired[dict[str, Any]]
-    samples: NotRequired[list[str]]
-    train_from: NotRequired[str]
 
 
 #: At most this many commands in one report.
@@ -58,71 +47,10 @@ def parse_client(value: object) -> ClientReport:
     return parsed
 
 
-def normalize_training_request_payload(payload: Mapping[str, object]) -> TrainingRequestPayload:
-    """Validate a request and return its wire fields, dropping unknown keys.
-
-    Invalid request fields, requirements or parameters raise ValueError. Client machine
-    information is advisory: malformed entries are dropped. Text is preserved,
-    absent requirements become an empty list, and an empty client or empty parameters are omitted.
-    ``parameters`` is a JSON object with string keys, at most ``MAX_PARAMETERS_BYTES`` bytes of JSON: the
-    parameters of the request's training job, merged into the recipe's (``Sample2Job.job_parameters``).
-    ``samples`` is a non-empty list of distinct non-empty sample IDs: the samples that the request's job trains. The
-    service's request size limit bounds its length.
-    ``train_from`` is a non-empty artifact ID: the artifact that the request's job starts from.
-    """
-    fields: dict[str, str] = {}
-    for key in ("text", "session", "artifact_id"):
-        value = payload.get(key)
-        if not isinstance(value, str):
-            raise ValueError(f"{key} must be a string")
-        fields[key] = value
-    text = fields["text"]
-    if not text.strip():
-        raise ValueError("text must be a non-empty string")
-    if len(text) > 4000:
-        raise ValueError("text must not exceed 4000 characters")
-    normalized: TrainingRequestPayload = {
-        "text": text,
-        "session": fields["session"],
-        "artifact_id": fields["artifact_id"],
-        "requires": parse_requires(payload.get("requires")),
-    }
-    client = parse_client(payload.get("client"))
-    if client:
-        normalized["client"] = client
-    parameters = payload.get("parameters", {})
-    if not isinstance(parameters, Mapping) or not all(isinstance(key, str) for key in parameters):
-        raise ValueError("parameters must be a JSON object")
-    try:
-        encoded = json.dumps(parameters, allow_nan=False, separators=(",", ":"))
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"parameters must be JSON: {exc}") from exc
-    if len(encoded.encode()) > MAX_PARAMETERS_BYTES:
-        raise ValueError(f"parameters must not exceed {MAX_PARAMETERS_BYTES} bytes of JSON")
-    if parameters:
-        normalized["parameters"] = json.loads(encoded)
-    if "samples" in payload:
-        samples = payload["samples"]
-        if (
-            not isinstance(samples, list)
-            or not samples
-            or any(not isinstance(sample_id, str) or not sample_id for sample_id in samples)
-            or len(set(samples)) != len(samples)
-        ):
-            raise ValueError("samples must be a non-empty list of distinct non-empty sample IDs")
-        normalized["samples"] = list(samples)
-    if "train_from" in payload:
-        train_from = payload["train_from"]
-        if not isinstance(train_from, str) or not train_from:
-            raise ValueError("train_from must be a non-empty artifact ID")
-        normalized["train_from"] = train_from
-    return normalized
-
-
 def request_parameter(request: TrainingRequest) -> dict[str, Any]:
     """``request`` as the ``request`` job parameter of a stage that reads training requests: its ID and its fields
     without ``samples``, which the job data directory holds."""
-    fields = {key: value for key, value in request.to_dict().items() if key != "samples"}
+    fields = {key: value for key, value in request.to_json().items() if key != "samples"}
     return {"id": request.id, **fields}
 
 
@@ -134,28 +62,39 @@ def request_from_parameters(parameters: Mapping[str, Any]) -> TrainingRequest | 
         return None
     if not isinstance(value, Mapping) or not isinstance(value.get("id"), str) or not value["id"]:
         raise ValueError("parameters.request must be a training request with its id, or null")
-    return TrainingRequest.from_dict({key: item for key, item in value.items() if key != "id"}, request_id=value["id"])
+    return TrainingRequest.from_json(value, request_id=value["id"])
 
 
 @dataclass(frozen=True)
-class TrainingRequest:
-    """A training request, independent of inference batches and feedback.
+class TrainingRequest(Message):
+    """The payload of a ``training_requests`` item: what a person asks one training of the scenario to change.
 
-    ``id`` comes from the enclosing AgentRecord when the processor queues the request.
-    Session and artifact identify the request's source; they do not select an inference batch.
-    ``requires`` is what the change needs from the person's machine, at most
-    ``MAX_REQUIRES`` ``{name, kind, check}`` items of the shape
-    ``reef.core.requirements.parse_requires`` admits; default none.
-    ``client`` is the requesting client's report of its machine (see
-    :func:`reef.core.training_request.parse_client`); empty when it sent none.
-    ``parameters`` are the parameters of the request's training job, merged into the recipe's; empty when it sent none.
-    ``samples`` are the IDs of the samples that the request's job trains; empty when it named none.
-    ``train_from`` is the ID of the artifact that the request's job starts from, or None: the job then starts from
-    the scenario's training start.
+    The JSON holds every field but ``id``, the request ID, because the item ID is the request ID; ``request_of`` sets
+    it, and it is empty when the caller gave none. ``from_json`` also checks the body of ``POST /reef/train``: it
+    ignores keys that are not listed here, such as an ``id`` that a client sent.
 
-    :meth:`from_dict` validates a payload with
-    :func:`normalize_training_request_payload`; the constructor takes values
-    that are already valid and does not check them again.
+    JSON keys:
+
+    - ``text`` (string): what the person asks the training to change; not blank, at most 4000 characters.
+    - ``session`` (string): the session that the request came from; can be empty. With ``artifact_id`` it names the
+      request's source; it does not select an inference batch.
+    - ``artifact_id`` (string): the artifact that the person used when they asked; can be empty.
+    - ``requires`` (list of object): what the change needs from the person's machine: at most ``MAX_REQUIRES``
+      ``{name, kind, check?, prompt?}`` items (``reef.core.requirements.parse_requires``); can be empty. Missing or
+      null reads as none.
+    - ``client`` (object): the requesting client's report of its machine (``parse_client``): ``platform``, ``arch``
+      and ``release`` (strings) and ``commands`` (an object of booleans). Left out when empty. A reader keeps only the
+      entries that fit this shape.
+    - ``parameters`` (object): the parameters of the request's training job, merged into the recipe's; at most
+      ``MAX_PARAMETERS_BYTES`` bytes of JSON. Left out when empty; missing reads as ``{}``.
+    - ``samples`` (list of string): the distinct non-empty IDs of the samples that the request's job trains; not empty
+      when present. Left out when empty; missing reads as none.
+    - ``train_from`` (string): the non-empty ID of the artifact that the request's job starts from. Left out when
+      null; when it is missing, the job starts from the scenario's training start.
+
+    Purpose: control makes it in ``POST /reef/train`` (``reef.control.ingest.file_request``) and in the training
+    manager (``from_json``), and files it in the queue (``ScenarioTrainingRequests.file``); control's trainers read the
+    queued requests (``ScenarioTrainingRequests.queued``).
     """
 
     text: str
@@ -170,29 +109,71 @@ class TrainingRequest:
     train_from: str | None = None
 
     @classmethod
-    def from_dict(cls, payload: Mapping[str, object], *, request_id: str = "") -> TrainingRequest:
-        """Validate a payload and build a queued request, using its enclosing record's ID when supplied."""
-        normalized = normalize_training_request_payload(payload)
+    def from_json(cls, value: Mapping[str, Any], *, request_id: str = "") -> Self:
+        """Check a request body and build the request, with ``request_id`` as its ID.
+
+        Keys that are not fields, such as an ``id`` that a client sent, are ignored. The text is kept as it is,
+        missing ``requires`` give none, and a ``client`` report keeps only the entries that fit its shape. Every
+        other bad field raises ``MessageError`` naming it.
+        """
+        fields: dict[str, str] = {}
+        for key in ("text", "session", "artifact_id"):
+            text = value.get(key)
+            if not isinstance(text, str):
+                raise MessageError(f"{key} must be a string")
+            fields[key] = text
+        if not fields["text"].strip():
+            raise MessageError("text must be a non-empty string")
+        if len(fields["text"]) > 4000:
+            raise MessageError("text must not exceed 4000 characters")
+        try:
+            requires = parse_requires(value.get("requires"))
+        except ValueError as exc:
+            raise MessageError(str(exc)) from exc
+        parameters = value.get("parameters", {})
+        if not isinstance(parameters, Mapping) or not all(isinstance(key, str) for key in parameters):
+            raise MessageError("parameters must be a JSON object")
+        try:
+            encoded = json.dumps(parameters, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError) as exc:
+            raise MessageError(f"parameters must be JSON: {exc}") from exc
+        if len(encoded.encode()) > MAX_PARAMETERS_BYTES:
+            raise MessageError(f"parameters must not exceed {MAX_PARAMETERS_BYTES} bytes of JSON")
+        samples = value.get("samples", ())
+        if "samples" in value and (
+            not isinstance(samples, list)
+            or not samples
+            or any(not isinstance(sample_id, str) or not sample_id for sample_id in samples)
+            or len(set(samples)) != len(samples)
+        ):
+            raise MessageError("samples must be a non-empty list of distinct non-empty sample IDs")
+        train_from = value.get("train_from")
+        if "train_from" in value and (not isinstance(train_from, str) or not train_from):
+            raise MessageError("train_from must be a non-empty artifact ID")
         return cls(
-            text=normalized["text"],
-            session=normalized["session"],
-            artifact_id=normalized["artifact_id"],
+            text=fields["text"],
+            session=fields["session"],
+            artifact_id=fields["artifact_id"],
             id=request_id,
-            requires=tuple(normalized["requires"]),
-            client=normalized.get("client", {}),
-            parameters=normalized.get("parameters", {}),
-            samples=tuple(normalized.get("samples", ())),
-            train_from=normalized.get("train_from"),
+            requires=tuple(requires),
+            client=parse_client(value.get("client")),
+            parameters=json.loads(encoded),
+            samples=tuple(samples),
+            train_from=train_from,
         )
 
-    def to_dict(self) -> dict[str, object]:
+    def to_json(self) -> dict[str, JsonValue]:
+        """The JSON of the request without its ID: the payload of its queue item."""
+        client: dict[str, JsonValue] = {
+            key: word if isinstance(word, str) else dict(word) for key, word in self.client.items()
+        }
         return {
             "text": self.text,
             "session": self.session,
             "artifact_id": self.artifact_id,
             "requires": [dict(item) for item in self.requires],
             # Only when the client reported one, so a request without it keeps its earlier shape.
-            **({"client": dict(self.client)} if self.client else {}),
+            **({"client": client} if client else {}),
             **({"parameters": dict(self.parameters)} if self.parameters else {}),
             **({"samples": list(self.samples)} if self.samples else {}),
             **({"train_from": self.train_from} if self.train_from else {}),

@@ -110,7 +110,7 @@ class ArtifactValidator(ABC):
 
     Purpose: a recipe binds it on ``ComponentSpec.validator`` or ``ScenarioComponents.validator``. The process that
     holds an artifact's files for its own work runs the check once, before the artifact is stored: the training
-    service on each checkpoint of a job (``reef.train.job_queue.TrainingJobWorker``), and control on an import, a
+    service on each checkpoint of a job (``reef.train.service.worker.TrainingJobWorker``), and control on an import, a
     sync and the artifact item that starts a scenario, whose files it copies. A stored artifact does not change, so
     an activation, a restore, a serve and a train-from run no check, and no process fetches files to check them.
     """

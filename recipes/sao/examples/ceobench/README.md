@@ -3,7 +3,7 @@
 This example runs [CEO-Bench](https://ceobench.com)
 ([paper](https://arxiv.org/abs/2606.18543),
 [code](https://github.com/zlab-princeton/ceobench-src)) through Reef and trains
-the [`sao` recipe](../../../../docs/user-guide/recipes/sao.rst) on it. CEO-Bench
+the [`sao` recipe](../../README.md) on it. CEO-Bench
 simulates an AI startup for 500 days starting from $1M in cash. The agent has
 34 tools and a 19-table database and sells into a simulated market with hidden
 preferences, competitor pressure, and delayed consequences. The primary metric
@@ -174,7 +174,7 @@ decision turn of week N is reported with the week's credit as its score.
   `CEOBENCH_TRAIN_MAX_TOKENS` (24k, the trainer's window).
 
 The game is paced to the trainer through `CEOBENCH_PACE_BATCH`, which is the
-deployment's `job_samples` of 8. Before each model call the harness reports the
+deployment's `recipe.jobs.job-samples` of 8. Before each model call the harness reports the
 weeks whose credit window has closed and then waits until every filled job
 has committed a snapshot, so a week is played by a policy trained on every
 week reported so far. A wait longer than `CEOBENCH_PACE_TIMEOUT_S` (20

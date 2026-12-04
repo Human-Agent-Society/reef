@@ -15,7 +15,7 @@ from reef_client import ReefClient, ReefClientError
 from recipes.opd.examples.math.run import Question, load_questions, report_id, write_json
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import consumed_sample_id
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 SCENARIO_PATH = f"/reef/scenarios/{quote(SCENARIO, safe='')}"
 

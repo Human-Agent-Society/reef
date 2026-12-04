@@ -124,7 +124,7 @@ class BwrapExecutor(SandboxExecutor):
             )
         if os.geteuid() == 0:
             raise SandboxUnavailableError(
-                "pasta cannot map users when started as root; run the Reef service as a non-root user with user "
+                "pasta cannot map users when started as root; run the Reef server as a non-root user with user "
                 "namespaces allowed to isolate the network"
             )
         probe = ["pasta", "--config-net", "--no-map-gw", "--quiet", "-t", "none", "-u", "none", "-T", "none"]
@@ -142,7 +142,7 @@ class BwrapExecutor(SandboxExecutor):
             raise SandboxUnavailableError(f"pasta cannot set up an isolated network on this host: {exc}") from exc
         if done.returncode != 0:
             raise SandboxUnavailableError(
-                "pasta cannot set up an isolated network on this host (run the Reef service as a non-root user "
+                "pasta cannot set up an isolated network on this host (run the Reef server as a non-root user "
                 f"with user namespaces allowed): {(done.stderr or done.stdout).strip()[-600:]}"
             )
 

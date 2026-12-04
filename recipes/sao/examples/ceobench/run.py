@@ -79,7 +79,7 @@ def wait_for_training() -> int:
     last, last_change = training_step_count(), time.time()
     while time.time() < deadline:
         if last == SERVICE_GONE:
-            print("    WARNING: the Reef service is not reachable; skipping the training drain")
+            print("    WARNING: the Reef server is not reachable; skipping the training drain")
             return 0
         time.sleep(10)
         current = training_step_count()

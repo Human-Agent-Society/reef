@@ -463,7 +463,7 @@ class TrainingStepCount(ABC):
 
 
 class ScenarioStatus(TrainingStepCount):
-    """The scenario's step on the Reef service status.
+    """The scenario's step on the Reef server status.
 
     The run activates nothing and sets no training start, so each commit of the scenario is a training step.
     """

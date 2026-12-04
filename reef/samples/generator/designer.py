@@ -265,7 +265,7 @@ class Designer(ABC):
 
 
 class ReefDesigner(Designer):
-    """The served model behind a Reef service; each proposal is an inference record, each outcome a report."""
+    """The served model behind a Reef server; each proposal is an inference record, each outcome a report."""
 
     def __init__(
         self,
@@ -277,13 +277,13 @@ class ReefDesigner(Designer):
         api: str = "openai",
     ) -> None:
         # Extra fields of the request, e.g. {"reasoning_effort": "none"} for a model that would think for
-        # thousands of tokens before writing an environment and run past the service's inference deadline.
+        # thousands of tokens before writing an environment and run past the Reef server's inference deadline.
         self.request_options = dict(request_options or {})
         if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
             raise DesignerError("timeout_s must be a positive number of seconds")
         # "openai" asks through Chat Completions, "responses" through the Responses API.
         self.api = api
-        # A large local model writes an environment in minutes; the service's own inference deadline must allow it too.
+        # A large local model writes an environment in minutes; the Reef server's own inference deadline must allow it too.
         self.client = ReefClient(reef_url, token=token, timeout_s=float(timeout_s))
 
     def answer(
@@ -344,7 +344,7 @@ class ReefDesigner(Designer):
         payload = {
             "score": score,
             "feedback": "task designer score",
-            # The report shares the scenario with the agent's rollouts; the role tells a processor them apart.
+            # The report shares the scenario with the agent's rollouts; the role tells a stage them apart.
             "metadata": {**dict(metadata), "role": "designer"},
         }
         try:
