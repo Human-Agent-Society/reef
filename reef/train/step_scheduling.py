@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import bisect
 import zlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -63,6 +63,18 @@ class StepScheduling:
     shuffle: bool = False
     remainder: Literal["partial", "drop", "error"] = "partial"
     packing_length: int | None = None
+
+    @classmethod
+    def from_parameter(cls, value: object) -> StepScheduling:
+        """The value of a job's ``scheduling`` parameter: a mapping of some of the fields, the others at default.
+
+        ``ValueError`` when ``value`` is not a mapping, names another key, or holds a field outside its domain.
+        """
+        if not isinstance(value, Mapping) or set(value) - set(cls.__dataclass_fields__):
+            raise ValueError(
+                "the scheduling parameter must be an object of epochs, shuffle, remainder and packing_length"
+            )
+        return cls(**value)
 
     def __post_init__(self) -> None:
         if isinstance(self.epochs, bool) or not isinstance(self.epochs, int) or self.epochs <= 0:
