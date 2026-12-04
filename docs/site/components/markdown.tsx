@@ -10,7 +10,7 @@ import parse, {
 import { CircleAlert, ExternalLink, Info, Lightbulb, TriangleAlert } from "lucide-react";
 import { CodeBlock } from "./code-block";
 import { MermaidDiagram } from "@/components/mermaid-diagram";
-import { getDoc } from "@/lib/docs";
+import { resolveDocHref } from "@/lib/docs";
 import { siteConfig } from "@/lib/site";
 
 // One callout shape, color-keyed: the icon and title word are presentation,
@@ -33,37 +33,17 @@ function textFromNodes(nodes: DOMNode[]): string {
   }).join("");
 }
 
-function resolveHref(href: string, sourcePath: string) {
-  if (!href || href.startsWith("#") || /^(https?:|mailto:)/.test(href)) return href;
-
-  const [pathname, hash] = href.split("#");
-  const repoSource = path.posix.join("docs", sourcePath);
-  const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(repoSource), pathname));
-  const suffix = hash ? `#${hash}` : "";
-
-  // Only pages the site actually builds become internal links. The rest of the
-  // repository — code and examples — is linked on GitHub,
-  // where those files are read.
-  if (resolved.startsWith("docs/") && resolved.endsWith(".rst")) {
-    const slug = resolved.slice("docs/".length, -".rst".length);
-    if (getDoc(slug)) return `/docs/${slug}${suffix}`;
-  }
-
-  const hasExtension = /\.[a-z0-9]+$/i.test(resolved);
-  return `${siteConfig.repository}/${hasExtension ? "blob" : "tree"}/main/${resolved}${suffix}`;
-}
-
 function resolveImageSource(src: string, sourcePath: string) {
   if (!src || /^(https?:|data:|\/)/.test(src)) return src;
-  const repoSource = path.posix.join("docs", sourcePath);
-  const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(repoSource), src));
+  const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(sourcePath), src));
   if (resolved.startsWith("docs/assets/")) {
     return `/doc-assets/${resolved.slice("docs/assets/".length)}`;
   }
   return `${siteConfig.repository}/raw/main/${resolved}`;
 }
 
-export function ReStructuredText({ content, sourcePath }: { content: string; sourcePath: string }) {
+// The compiled HTML of an RST or Markdown page; sourcePath is the page's path in the repository.
+export function DocContent({ content, sourcePath }: { content: string; sourcePath: string }) {
   const options: HTMLReactParserOptions = {
     replace(node) {
       if (!(node instanceof Element)) return;
@@ -116,7 +96,7 @@ export function ReStructuredText({ content, sourcePath }: { content: string; sou
       }
 
       if (node.name === "a") {
-        const resolved = resolveHref(node.attribs.href ?? "", sourcePath);
+        const resolved = resolveDocHref(node.attribs.href ?? "", sourcePath);
         const renderedChildren = domToReact(children, options);
         if (/^https?:/.test(resolved)) {
           return (
@@ -130,7 +110,7 @@ export function ReStructuredText({ content, sourcePath }: { content: string; sou
 
       if (node.name === "img") {
         return (
-          // RST image directives always supply a source; an empty alt remains
+          // An RST or Markdown image always has a source; an empty alt remains
           // meaningful for decorative images and avoids inventing copy.
           // eslint-disable-next-line @next/next/no-img-element
           <img {...node.attribs} src={resolveImageSource(node.attribs.src ?? "", sourcePath)} alt={node.attribs.alt ?? ""} />

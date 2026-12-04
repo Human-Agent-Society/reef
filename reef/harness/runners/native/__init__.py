@@ -31,6 +31,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from reef_client.provider_protocol import usage_of
+
 from reef.core.errors import InternalError
 from reef.harness.runners.native.enforce import (
     Enforcer,
@@ -41,9 +43,8 @@ from reef.harness.runners.native.enforce import (
     select_enforcer,
 )
 from reef.harness.runners.native.graph import TurnLoop
-from reef.harness.tasks.model_binding import ModelBinding, ModelBindingError
+from reef.harness.runs.model_binding import ModelBinding, ModelBindingError
 from reef.harness.tree.checks import NATIVE_EVENTS, NATIVE_LOOP_DEFAULT_MAX_STEPS, scope_bindings, validate_native_loop
-from reef.inference.provider_protocol import usage_of
 
 #: Step and tool result budgets; a run also runs under the executor's wall clock.
 MAX_STEPS = 12

@@ -6,7 +6,7 @@ from typing import cast
 
 from aiohttp import web
 
-from reef.api.routes.payload import read_object
+from reef.api.payload import read_object
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.core.evaluation import CALLERS, Caller
 
@@ -149,10 +149,12 @@ def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEval
     async def newest(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
         # A limit that is not a positive integer is a ValueError, which answers HTTP 400.
-        listed = await asyncio.to_thread(
-            evaluations.newest_for_list, scenario, limit=int(request.query.get("limit", "50"))
-        )
-        views = await asyncio.to_thread(evaluations.status_json, scenario, listed)
+        limit = int(request.query.get("limit", "50"))
+        if request.query.get("summary") == "true":
+            views = await asyncio.to_thread(evaluations.summaries_json, scenario, limit=limit)
+        else:
+            listed = await asyncio.to_thread(evaluations.newest_for_list, scenario, limit=limit)
+            views = await asyncio.to_thread(evaluations.status_json, scenario, listed)
         return web.json_response(
             {"scenario": scenario, "evaluations": views},
             headers={"Cache-Control": "no-store"},

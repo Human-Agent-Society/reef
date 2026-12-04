@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from contextlib import nullcontext
 from pathlib import Path
@@ -24,7 +25,7 @@ from slime.backends.megatron_utils.actor import MegatronTrainRayActor
 from slime.observability.timer import Timer
 from torch_memory_saver import torch_memory_saver
 
-from reef.train.slime_backend.distill.teacher import TEACHER_TAG
+from reef.train.slime_backend.objectives.distill.teacher import TEACHER_TAG
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY
 from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
 from reef.train.slime_backend.reef_adapters.megatron.lora import (
@@ -37,6 +38,7 @@ from reef.train.slime_backend.reef_adapters.megatron.lora_checkpoint import (
     save_lora_adapter_to_path,
 )
 from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import restore_scheduler_progress
+from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
 from reef.train.slime_backend.reef_adapters.worker_hooks import (
     _loss_family_spec,
     drain_worker_metrics,
@@ -48,11 +50,11 @@ from reef.train.slime_backend.reef_adapters.worker_hooks import (
 
 
 def _loss_family_hook(args: Any, arg_name: str) -> Any:
-    """Load a worker hook the active loss family registered via ``@worker_hook``.
+    """Load the worker function of the active loss family that ``args`` holds under ``arg_name``, or None.
 
-    ``resolve_objective_paths`` projects each family's registered dotted paths
-    onto ``args`` during Megatron init, so families extend the actor without
-    this adapter naming any of them.
+    ``resolve_objective_paths`` sets the dotted path of each function that a
+    family names onto ``args`` during Megatron init, so families extend the
+    actor without this adapter naming any of them.
     """
     path = getattr(args, arg_name, None)
     if not path:
@@ -68,6 +70,8 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
     _get_current_node_ip_and_free_port = staticmethod(reef_node_ip_and_free_port)
 
     def init(self, args, role, with_ref=False, with_opd_teacher=False):
+        # Ray can give the worker variables that the service never saw, such as an external cluster's.
+        validate_training_worker_environment(args, os.environ)
         result = super().init(args, role, with_ref=with_ref, with_opd_teacher=with_opd_teacher)
         if isinstance(result, int):
             restore_scheduler_progress(args, result, self.opt_param_scheduler)

@@ -13,10 +13,15 @@ from reef.control.workers.served_models import (
     wait_for_control_lease,
 )
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.served_models import CACHE_SECONDS, ScheduledStop, ServedArtifact
+from reef.core.served_models import CACHE_SECONDS, ScheduledStop, ServedArtifact, ServedBesideArtifact
 from reef.storage.coordination.served_models import AUTOMATIC_RETRIES, SERVING_KIND, SERVING_QUEUE
 from reef.storage.coordination.store import Coordination
-from reef.storage.sql.coordination import SQLControlLease, SQLiteCoordinationDatabase, SQLServedModels, SQLWorkQueue
+from reef.storage.sql.coordination.store import (
+    SQLControlLease,
+    SQLiteCoordinationDatabase,
+    SQLServedModels,
+    SQLWorkQueue,
+)
 
 
 class Runtime:
@@ -129,8 +134,8 @@ def test_control_queues_beside_artifacts_as_references_and_withdraws_the_current
     runtime = Runtime()
     registry = Registry(runtime)
     registry.scenario.served_beside = lambda: {
-        "older-weights": SimpleNamespace(
-            selection=ArtifactSelection({"weights": "older-weights"}), component="weights"
+        "older-weights": ServedBesideArtifact(
+            "weights", "older-weights", ArtifactSelection({"weights": "older-weights"})
         )
     }
     store = coordination()

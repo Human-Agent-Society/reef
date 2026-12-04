@@ -2,6 +2,7 @@
 
 import json
 import shlex
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,8 +16,8 @@ from reef.execution.sandbox.e2b import E2BExecutor, E2BSession
 from reef.execution.sandbox.process import ProgramLaunchError, SandboxUnavailableError
 from reef.execution.sandbox.remote import probe_command, protected_command, remote_root, unpack
 from reef.harness.adapters import get_adapter
-from reef.harness.tasks.run import run_task
-from reef.harness.tasks.vendor_install import AdapterProgram
+from reef.harness.runs.run import run_task
+from reef.harness.runs.vendor_install import AdapterProgram
 
 
 def test_factory_reads_only_explicit_environment_and_binds_the_remote_binary(monkeypatch):
@@ -227,3 +228,67 @@ def test_ordinary_run_reads_remote_trajectory_and_residue_and_closes(monkeypatch
     assert result.trajectory and (tmp_path / "record/result.jsonl").exists()
     assert "--ro-bind" in sandbox.commands.run.call_args.args[0]
     sandbox.kill.assert_called_once()
+
+
+def test_open_passes_sandbox_options_to_create(monkeypatch):
+    sandbox = Mock()
+    create_calls = []
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            create_calls.append(kwargs)
+            return sandbox
+
+    class CustomE2BExecutor(E2BExecutor):
+        def sandbox_options(self):
+            return {"lifecycle": {"on_timeout": "kill"}}
+
+    monkeypatch.setitem(sys.modules, "e2b", SimpleNamespace(Sandbox=FakeSandbox))
+    session = CustomE2BExecutor(api_key="test-key", template="custom").open()
+    try:
+        assert create_calls[0]["lifecycle"] == {"on_timeout": "kill"}
+        assert session.sandbox is sandbox
+    finally:
+        session.close()
+
+
+def test_open_kills_sandbox_and_skips_forwarding_when_check_sandbox_refuses(monkeypatch):
+    sandbox = Mock()
+    forward_calls = []
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            return sandbox
+
+    class CheckingE2BExecutor(E2BExecutor):
+        def check_sandbox(self, created):
+            assert created is sandbox
+            raise ProgramLaunchError("missing traffic token")
+
+    monkeypatch.setitem(sys.modules, "e2b", SimpleNamespace(Sandbox=FakeSandbox))
+    monkeypatch.setattr(E2BSession, "forward", lambda self, port, target: forward_calls.append((port, target)))
+    with pytest.raises(ProgramLaunchError, match="missing traffic token"):
+        CheckingE2BExecutor(api_key="test-key", template="custom", forward_ports=(8000,)).open()
+    sandbox.kill.assert_called_once()
+    assert forward_calls == []
+
+
+def test_open_refuses_sandbox_options_that_it_sets_itself(monkeypatch):
+    created = []
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            created.append(kwargs)
+            return Mock()
+
+    class OverridingE2BExecutor(E2BExecutor):
+        def sandbox_options(self):
+            return {"metadata": {}, "timeout": 5, "lifecycle": {"on_timeout": "kill"}}
+
+    monkeypatch.setitem(sys.modules, "e2b", SimpleNamespace(Sandbox=FakeSandbox))
+    with pytest.raises(ProgramLaunchError, match="must not set metadata, timeout"):
+        OverridingE2BExecutor(api_key="test-key", template="custom").open()
+    assert created == []

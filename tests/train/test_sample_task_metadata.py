@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from tests.support.records import inference
+
 from reef.core import AgentRecord, RequestType
-from reef.core.trajectories import make_trajectory
+from reef.core.trajectory.atif import make_trajectory
 from reef.samples.assembly import ReportContext, SampleAssembly, SampleAssemblySettings
 from reef.train.types import TrajectorySample
 

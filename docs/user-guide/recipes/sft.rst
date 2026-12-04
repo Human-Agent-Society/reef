@@ -1,37 +1,45 @@
-SFT: train on target responses
-==============================
+SFT: supervised fine-tuning
+===========================
 
-Use supervised fine-tuning (SFT) for demonstrations, imported responses,
-or uploaded conversations. Target tokens receive cross-entropy loss.
-``reef.recipe.sft:SFTRecipe`` ships with Reef and supports Slime or Tinker.
+Supervised fine-tuning trains target responses with token cross-entropy. ``reef.recipe.sft:SFTRecipe`` ships with Reef.
 
-Train on a dataset
-------------------
+What it trains
+--------------
 
-Configure a runtime with `Train model weights <../evolve-your-model.rst>`__
-or `Train with Tinker <../tinker.rst>`__. For recorded target responses:
+The weights. Each report references one recorded request; the target is its ``metadata.teacher_context`` or the recorded response.
+Scores do not filter or weight targets, so report only what should train. Targets still train after new weights serve.
+
+When to use it
+--------------
+
+For demonstrations, imported responses or uploaded conversations. To learn on the model's own responses, use `SDFT <../../../recipes/sdft/README.md>`__.
+
+Requirements
+------------
+
+Slime (`Train model weights <../evolve-your-model.rst>`__) or `Tinker <../production.rst#train-with-tinker>`__, and one chat template, thinking mode included,
+for serving and training.
+
+Run the example
+---------------
 
 .. code:: yaml
 
    recipe:
      implementation: reef.recipe.sft:SFTRecipe
-   pipeline:
-     record2sample:
-       config:
-         target: response
-         max_tokens: 8192
-     sample2job:
-       config:
-         job_samples: 64
+     samples:
+       target: response
+       max-tokens: 8192
+     jobs:
+       job-samples: 64
    training:
      backend: slime
      options:
-       loss-type: sft_loss
        global-batch-size: 64
        disable-compute-advantages-and-returns: true
 
-Save one inference record and referencing report per example in
-``records.jsonl``:
+Write an inference record and a report that references it for each example, and import them
+(`file format <../../reference/http-api-records.rst#post-reef-records>`__):
 
 .. code:: jsonl
 
@@ -42,39 +50,25 @@ Save one inference record and referencing report per example in
 
    reef-client import records.jsonl --url http://127.0.0.1:8900 --scenario my-agent
 
-Training starts at ``job_samples`` ready reports. An incomplete batch waits.
-To repeat the dataset, import it with new record IDs.
-See `Record imports
-<../../reference/http-api-records.rst#import-records-for-cold-start-learning>`__
-for the envelope format.
+A job starts when ``job-samples`` reports are ready. To train again, import with new record IDs.
 
-Training requirements
----------------------
+Configuration
+-------------
 
-``target`` defaults to ``demonstration``, which trains
-``metadata.teacher_context`` instead of the recorded response.
-Reports must reference exactly one request. Its selected target must exist.
-Scores do not filter or weight targets. Report only responses you want to train.
+- ``recipe.samples.target``: ``demonstration`` (default) or ``response``. A report references exactly one request.
+- ``recipe.samples.max_tokens``: the longest rendered segment, prompt included, that trains; 0 sets no limit.
+- ``recipe.jobs.job_samples`` (required); ``recipe.config.job_parameters``
+  (`job parameters <../../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__).
+- Whole conversations: `upload ATIF trajectories <../../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__.
+  Agent turns train unless ``is_copied_context: true``; images are refused. A trajectory with a segment over ``max_tokens``
+  does not train, and SFT skips untrainable ones with a warning.
 
-Match serving and training chat templates, including thinking mode.
-``max_tokens`` limits each rendered segment, including its prompt;
-0 disables the limit. Over-limit samples do not train.
-Targets remain eligible after new weights serve.
+Results
+-------
 
-Train on whole conversations
-----------------------------
+No measured results.
 
-`Upload ATIF trajectories
-<../../reference/http-api-data-upload.rst#create-trajectory-items>`__ to train
-multiple turns. Each trajectory counts as one stored sample but can produce
-several optimizer samples. Agent turns train unless marked
-``is_copied_context: true``; other roles receive no loss.
+Code
+----
 
-The upload API validates ATIF and rejects images for weight training.
-SFT skips stored trajectories it cannot train and logs a warning.
-Rendering can split a conversation into segments; if any segment exceeds
-``max_tokens``, the whole trajectory is excluded.
-
-See `Job parameters
-<../../developer-guide/recipe-training-service.rst#job-parameters>`__ for
-packing, checkpoints, and training different sample kinds.
+`reef/recipe/sft.py <../../../reef/recipe/sft.py>`__ and `tests/recipe/test_sft_recipe.py <../../../tests/recipe/test_sft_recipe.py>`__.
