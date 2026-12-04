@@ -1,0 +1,195 @@
+"""The events that control gives a recipe, one scenario at a time and in order.
+
+Each event is a frozen value with a JSON form (``to_json``, ``event_from_json``), so that a recipe in its own process
+reads the same events as a recipe in control's process.
+"""
+
+from __future__ import annotations
+
+import math
+from abc import ABC, abstractmethod
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, ClassVar
+
+from reef.core.activation import MadeArtifact
+from reef.core.evaluation import PolicyEvaluation
+from reef.core.job_data import JobOutcome
+from reef.core.records_types import AgentRecord
+from reef.core.training_request import TrainingRequest
+from reef.samples.staleness import ServedArtifacts
+
+
+class RecipeEvent(ABC):
+    """One event of a scenario that control gives its recipe.
+
+    Values: a subclass is a frozen dataclass whose ``kind`` names it in JSON. Operations: ``to_json`` gives a JSON
+    object with ``kind`` and the fields; ``event_from_json`` reads it back, so that
+    ``event_from_json(event.to_json()) == event``. Purpose: control makes the events; a recipe handles each in turn
+    (``RecipeAlgorithm.handle``).
+    """
+
+    kind: ClassVar[str]
+
+    @abstractmethod
+    def fields_json(self) -> dict[str, Any]:
+        """The event's fields as JSON, without ``kind``."""
+
+    def to_json(self) -> dict[str, Any]:
+        """The event as a JSON object: ``kind`` and its fields."""
+        return {"kind": self.kind, **self.fields_json()}
+
+
+@dataclass(frozen=True)
+class RecordArrived(RecipeEvent):
+    """A record of the scenario: a model call, a report, the end of a trajectory, or an uploaded trajectory.
+
+    Values: ``record`` is the ``AgentRecord``. ``replay`` is true when control gives again a retained record that no
+    job consumed, after a start, a reload or a new recipe; a recipe rebuilds its state from such records.
+    """
+
+    kind: ClassVar[str] = "record"
+    record: AgentRecord
+    replay: bool = False
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"record": self.record.to_json(), "replay": self.replay}
+
+
+@dataclass(frozen=True)
+class TimePassed(RecipeEvent):
+    """Time passed: ``now`` is the current time in seconds since the epoch, a finite float."""
+
+    kind: ClassVar[str] = "time"
+    now: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.now, (int, float)) or isinstance(self.now, bool) or not math.isfinite(self.now):
+            raise ValueError("now is a finite number of seconds")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"now": self.now}
+
+
+@dataclass(frozen=True)
+class ServedChanged(RecipeEvent):
+    """The artifacts that the scenario serves changed: ``served`` is their new ``ServedArtifacts``."""
+
+    kind: ClassVar[str] = "served"
+    served: ServedArtifacts
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"served": self.served.to_json()}
+
+
+@dataclass(frozen=True)
+class JobEnded(RecipeEvent):
+    """A job of the scenario ended: ``job_id`` is its non-empty ID and ``outcome`` its ``JobOutcome``."""
+
+    kind: ClassVar[str] = "job_ended"
+    job_id: str
+    outcome: JobOutcome
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.job_id, str) or not self.job_id:
+            raise ValueError("job_id is a non-empty string")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"job_id": self.job_id, "outcome": self.outcome.to_dict()}
+
+
+@dataclass(frozen=True)
+class ArtifactMade(RecipeEvent):
+    """Training made an artifact: ``artifact_id`` is its non-empty ID, and ``made`` what changed (``MadeArtifact``)."""
+
+    kind: ClassVar[str] = "artifact_made"
+    artifact_id: str
+    made: MadeArtifact
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.artifact_id, str) or not self.artifact_id:
+            raise ValueError("artifact_id is a non-empty string")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"artifact_id": self.artifact_id, "made": self.made.to_json()}
+
+
+@dataclass(frozen=True)
+class ArtifactEvaluated(RecipeEvent):
+    """An evaluation of an artifact finished: ``artifact_id`` is its non-empty ID and ``evaluation`` its scores."""
+
+    kind: ClassVar[str] = "artifact_evaluated"
+    artifact_id: str
+    evaluation: PolicyEvaluation
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.artifact_id, str) or not self.artifact_id:
+            raise ValueError("artifact_id is a non-empty string")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"artifact_id": self.artifact_id, "evaluation": self.evaluation.to_json()}
+
+
+@dataclass(frozen=True)
+class TrainingRequested(RecipeEvent):
+    """A training request of the scenario (``POST /reef/train``): ``request`` is the ``TrainingRequest``."""
+
+    kind: ClassVar[str] = "training_request"
+    request: TrainingRequest
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"request_id": self.request.id, "request": self.request.to_json()}
+
+
+@dataclass(frozen=True)
+class CallFinished(RecipeEvent):
+    """A call that the recipe asked control to make finished (``CallModel``, ``GenerateTasks``).
+
+    Values: ``call_id`` is the non-empty ID that the recipe gave the call. Exactly one of ``result``, a JSON object,
+    and ``error``, a non-empty message, is not None.
+    """
+
+    kind: ClassVar[str] = "call_finished"
+    call_id: str
+    result: Mapping[str, Any] | None = None
+    error: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.call_id, str) or not self.call_id:
+            raise ValueError("call_id is a non-empty string")
+        if (self.result is None) == (self.error is None):
+            raise ValueError("a finished call has a result or an error, not both")
+        if self.error is not None and (not isinstance(self.error, str) or not self.error):
+            raise ValueError("error is a non-empty message")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {
+            "call_id": self.call_id,
+            "result": None if self.result is None else dict(self.result),
+            "error": self.error,
+        }
+
+
+def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
+    """The event that ``RecipeEvent.to_json`` wrote as ``value``.
+
+    Raise ``ValueError`` for an unknown ``kind``, and ``KeyError``, ``TypeError`` or ``ValueError`` for malformed fields.
+    """
+    kind = value["kind"]
+    if kind == RecordArrived.kind:
+        return RecordArrived(AgentRecord.from_json(value["record"]), value["replay"])
+    if kind == TimePassed.kind:
+        return TimePassed(value["now"])
+    if kind == ServedChanged.kind:
+        return ServedChanged(ServedArtifacts.from_json(value["served"]))
+    if kind == JobEnded.kind:
+        return JobEnded(value["job_id"], JobOutcome.from_dict(value["outcome"]))
+    if kind == ArtifactMade.kind:
+        return ArtifactMade(value["artifact_id"], MadeArtifact.from_json(value["made"]))
+    if kind == ArtifactEvaluated.kind:
+        return ArtifactEvaluated(value["artifact_id"], PolicyEvaluation.from_json(value["evaluation"]))
+    if kind == TrainingRequested.kind:
+        return TrainingRequested(TrainingRequest.from_json(value["request"], request_id=value["request_id"]))
+    if kind == CallFinished.kind:
+        return CallFinished(value["call_id"], value["result"], value["error"])
+    raise ValueError(f"unknown recipe event kind {kind!r}")

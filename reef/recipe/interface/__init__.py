@@ -1,0 +1,78 @@
+"""The decision interface between control and a recipe (RFC #1861).
+
+A recipe is control's algorithm. Control gives it the events of one scenario, in order; the recipe answers each
+with decisions, and may read the scenario through control while it does. Control checks each decision before it
+acts on it. Every event and decision has a JSON form, so a recipe in its own process sees the same interface as a
+recipe in control's process.
+
+- ``events``: ``RecipeEvent`` and its kinds: a record, time, the served artifacts, a job's end, a made or evaluated
+  artifact, a training request, a finished call.
+- ``decisions``: ``RecipeDecision`` and its kinds: samples of record sets, a named sample, skipped records, stale
+  samples, a job, an activation, a model call, a generation round, the recipe's state, metrics.
+- ``plan``: ``JobPlan``, the samples of a job by ID, with their groups and patches. Control writes the job's data.
+- ``algorithm``: ``RecipeAlgorithm``, the recipe's side, and ``ControlQueries``, the reads that control answers.
+"""
+
+from reef.recipe.interface.algorithm import ControlQueries, RecipeAlgorithm
+from reef.recipe.interface.decisions import (
+    Activate,
+    CallModel,
+    GenerateTasks,
+    KeepInactive,
+    LogMetrics,
+    MakeNamedSample,
+    MakeSamples,
+    MarkStale,
+    PutState,
+    RecipeDecision,
+    SampleSet,
+    SkipRecords,
+    StartJob,
+    decision_from_json,
+)
+from reef.recipe.interface.events import (
+    ArtifactEvaluated,
+    ArtifactMade,
+    CallFinished,
+    JobEnded,
+    RecipeEvent,
+    RecordArrived,
+    ServedChanged,
+    TimePassed,
+    TrainingRequested,
+    event_from_json,
+)
+from reef.recipe.interface.plan import JobPlan, JobPlanEntry, SamplePatch, TeacherFromSample
+
+__all__ = [
+    "Activate",
+    "ArtifactEvaluated",
+    "ArtifactMade",
+    "CallFinished",
+    "CallModel",
+    "ControlQueries",
+    "GenerateTasks",
+    "JobEnded",
+    "JobPlan",
+    "JobPlanEntry",
+    "KeepInactive",
+    "LogMetrics",
+    "MakeNamedSample",
+    "MakeSamples",
+    "MarkStale",
+    "PutState",
+    "RecipeAlgorithm",
+    "RecipeDecision",
+    "RecipeEvent",
+    "RecordArrived",
+    "SamplePatch",
+    "SampleSet",
+    "ServedChanged",
+    "SkipRecords",
+    "StartJob",
+    "TeacherFromSample",
+    "TimePassed",
+    "TrainingRequested",
+    "decision_from_json",
+    "event_from_json",
+]

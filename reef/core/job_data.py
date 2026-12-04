@@ -231,6 +231,23 @@ def sample_to_dict(sample: Sample) -> dict[str, Any]:
     }
 
 
+def sample_from_dict(value: Mapping[str, Any]) -> Sample:
+    """The sample that ``sample_to_dict`` wrote as ``value``.
+
+    Raise ``ValueError`` for an unknown sample kind, and ``KeyError`` or ``TypeError`` for a missing or malformed key.
+    """
+    if value["kind"] == "trajectory":
+        return TrajectorySample(value["trajectory"], value["group_id"], tuple(value["source_agent_record_ids"]))
+    if value["kind"] == "task":
+        return TaskSample(
+            Path(value["task_path"]),
+            tuple(value["source_agent_record_ids"]),
+            value["metadata"],
+            None if value["files"] is None else TaskFiles(**value["files"]),
+        )
+    raise ValueError(f"unknown job data sample kind {value['kind']!r}")
+
+
 @dataclass(frozen=True)
 class JobData:
     """The data of one training job: an ID, the samples in order, and the training request, if any.
@@ -326,25 +343,7 @@ class JobData:
         its own checks.
         """
         try:
-            samples: list[Sample] = []
-            for entry in value["samples"]:
-                if entry["kind"] == "trajectory":
-                    samples.append(
-                        TrajectorySample(
-                            entry["trajectory"], entry["group_id"], tuple(entry["source_agent_record_ids"])
-                        )
-                    )
-                elif entry["kind"] == "task":
-                    samples.append(
-                        TaskSample(
-                            Path(entry["task_path"]),
-                            tuple(entry["source_agent_record_ids"]),
-                            entry["metadata"],
-                            None if entry["files"] is None else TaskFiles(**entry["files"]),
-                        )
-                    )
-                else:
-                    raise ValueError(f"unknown job data sample kind {entry['kind']!r}")
+            samples = [sample_from_dict(entry) for entry in value["samples"]]
             request_value = value["request"]
             request = (
                 None
