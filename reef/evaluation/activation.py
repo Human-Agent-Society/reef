@@ -30,7 +30,7 @@ from typing import Any, Self
 
 from reef.core.activation import ActivationRule, MadeArtifact
 from reef.core.evaluation import Evaluation, PolicyEvaluation, VersionScores
-from reef.core.plugins import PluginConfigError, PluginReference
+from reef.core.plugins import PluginConfigError, PluginReference, import_plugin_class
 
 
 class AlwaysActivate(ActivationRule):
@@ -134,13 +134,32 @@ class EvaluationActivation(ActivationRule):
     Operations: for an evaluation without sides, ``activates(made)`` is ``evaluation.accepts`` of no scores, and
     ``activates_evaluated`` is false. For an evaluation that reads the candidate's scores, ``activates`` is false,
     and ``activates_evaluated(artifact_id, evaluation)`` is ``evaluation.accepts`` of the scores of that
-    evaluation. Purpose: ``WeightTrainingRecipe.activation_rule`` makes it.
+    evaluation. Purpose: ``WeightTrainingRecipe.activation_rule`` makes it, and so does an ``activation`` section
+    whose module names this class (``from_config``), as the resolved configuration of such a recipe does.
     """
 
     def __init__(self, evaluation: Evaluation) -> None:
         if not isinstance(evaluation, Evaluation):
             raise TypeError("EvaluationActivation holds an Evaluation")
         self.evaluation = evaluation
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any]) -> Self:
+        """The rule of the ``Evaluation`` class that ``config["evaluation"]``, a ``package.module:ClassName``, names,
+        built without arguments.
+
+        Raise ``PluginConfigError`` for another key, for a reference that names no concrete ``Evaluation`` class,
+        and for an ``ActivationRule``, which the ``activation`` section names itself.
+        """
+        unknown = sorted(set(config) - {"evaluation"})
+        if unknown or not isinstance(config.get("evaluation"), str):
+            raise PluginConfigError(f"{cls.__name__} takes one key, evaluation: a package.module:ClassName")
+        evaluation = import_plugin_class(config["evaluation"], Evaluation, setting="activation.config.evaluation")
+        if issubclass(evaluation, ActivationRule):
+            raise PluginConfigError(
+                f"{evaluation.__name__} is an activation rule: name it in activation.module, with its config"
+            )
+        return cls(evaluation())
 
     def reads_scores(self) -> bool:
         return bool(self.evaluation.sides)
