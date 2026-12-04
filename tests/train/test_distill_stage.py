@@ -12,15 +12,15 @@ from typing import Any
 import pytest
 from tests.support.chat_templates import CharTemplate
 
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
-from reef.core.chat_rendering import TeacherRequest, rendered_job_data
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import TeacherContextReport
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
+from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.samples.distill import DistillSamples, DistillSamplesSettings
 from reef.samples.samples import recorded_response
 from reef.train import PipelineContext
-from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import DistillJobData
 from reef.train.types import JobData
 
@@ -77,7 +77,7 @@ def distill_pipeline(record2sample_type: type[DistillSamples] = DistillSamples, 
     context = PipelineContext("science", TeacherContextReport)
     return TrainingPipeline(
         context,
-        record2sample=record2sample_type(context, DistillSamplesSettings(**config)),
+        samples=record2sample_type(context, DistillSamplesSettings(**config)),
         sample2job=DistillJobData(context, None, None),
     )
 

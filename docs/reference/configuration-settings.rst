@@ -315,6 +315,9 @@ Request providers and engines that serve trained weights.
    ``inference.remote.slot-urls`` : list : []
        Base URLs of further components, each different from inference.remote.url and from each other. Each one serves one more full-weight checkpoint; adapter artifacts refuse it.
 
+   ``inference.remote.shared-filesystem`` : boolean : false
+       Whether the components see the control plane's files at the same paths. A full-weight load then sends the path instead of uploading the files; each component must run with --shared-filesystem. reef serve sets it for the component that it starts on its own host.
+
 Training
 --------
 
@@ -336,6 +339,9 @@ Training backend and teacher engine.
 
    ``training.options`` : object : {}
        Options owned by the selected training backend. For Slime, they are its native flags without the leading dashes; a relative path in a path flag, such as save or save-hf, resolves against the working directory of the Reef process.
+
+   ``training.objectives`` : object : unset
+       The algorithm classes of the recipe by training backend: {<backend>: {objectives: {<name>: package.module:ClassName}, loss_families: {<family>: package.module:ClassName}}}. Omitted is the recipe class's own objectives.
 
    ``training.timeout-s`` : number : unset
        Seconds that one call to Slime's training workers or to the Tinker service may take; a positive number. Unset: 14400 with Slime; Tinker waits as long as its SDK does.
@@ -448,6 +454,9 @@ Recipe selection, artifact activation and pipeline stages.
 
    ``recipe.algorithm`` : object : {}
        Options of the recipe's algorithm, by name. On Slime, each option is the flag <algorithm>-<name>, and Reef also sets loss-type to the algorithm's. Other backends take no algorithm options. The older key recipe.objective still loads.
+
+   ``recipe.report`` : string : unset
+       The report type of the recipe, a package.module:ClassName of a Report class. Omitted is the recipe's own report type. A composite recipe sets it on each component.
 
    ``activation`` : object : unset
        Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated or a package.module:ClassName) and config (review_kinds for always, min_mean_score for evaluated). Omitted is always.

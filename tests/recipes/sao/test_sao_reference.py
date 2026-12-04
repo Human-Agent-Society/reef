@@ -17,7 +17,7 @@ import pytest
 from tests.support.reference_algorithms import sao
 
 from recipes.sao.recipe import SAORecipe
-from reef.train.slime_backend.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
 #: The objectives and loss families that the SAO recipe provides on Slime.
 SAO = SAORecipe.objectives["slime"]

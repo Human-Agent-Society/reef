@@ -21,8 +21,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from reef.config.loading import DeployConfigError
 from reef.core.config import Settings, config_metadata, config_option
-from reef.deploy.config_utils import DeployConfigError
 from reef.execution.processes import http_readiness_command
 from reef.execution.sandbox.task_environment import checked_task_environment
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rebuild the service diagrams: python3 docs/assets/render_service_architecture.py
 
-Writes services-light.svg and services-dark.svg: the seven services of a
+Writes services-light.svg and services-dark.svg: the six services of a
 deployment (``reef serve --service NAME``) around the shared store that they
 read and write, and the queues between them. The drawing is static. It embeds
 the fonts of render_architecture.py.
@@ -17,7 +17,7 @@ from pathlib import Path
 from render_architecture import arrow, cap, font_files, text
 
 ROOT = Path(__file__).resolve().parent
-WIDTH, HEIGHT = 1240, 790
+WIDTH, HEIGHT = 1240, 916
 
 THEMES = {
     "light": {
@@ -28,7 +28,6 @@ THEMES = {
         "tint": "#efedea",
         "control": "#0d6b62",
         "inference": "#2f62c4",
-        "samples": "#9a5f0b",
         "training": "#8f3168",
         "evaluation": "#3a7428",
         "data": "#6a4fb0",
@@ -43,7 +42,6 @@ THEMES = {
         "tint": "#2a2723",
         "control": "#4fc0b2",
         "inference": "#86a8f0",
-        "samples": "#e0a54b",
         "training": "#e07fb6",
         "evaluation": "#8fcb72",
         "data": "#b3a1f2",
@@ -59,7 +57,7 @@ LABEL_SIZE = 13
 # Three columns: control and inference, the shared store, the services that take work from the queues.
 LEFT_X, STORE_X, RIGHT_X = 40, 440, 900
 COLUMN_WIDTH, STORE_WIDTH = 300, 360
-TOP, BOTTOM = 110, 750
+TOP, BOTTOM = 110, 876
 
 # A service box: (kind, title, subtitle, lines, height). A line that starts with a backquote is muted.
 CLIENTS = ("store", "Clients", "agents · apps · scripts", [], 64)
@@ -81,16 +79,17 @@ CONTROL = (
     "control",
     "one active + N standby · control lease",
     [
-        "selects artifacts → serving",
-        "new records → record_selection",
-        "samples → job data → jobs",
-        "checkpoints → commits, evaluations",
-        "activation rule · activate",
-        "takes data_sync, harness_sync",
-        "and training_requests",
+        "runs each scenario's recipe:",
+        "record_selection → samples",
+        "trainers: samples → a job → jobs",
+        "checkpoints → commits",
+        "candidates → evaluations",
+        "the activation rule → serving",
+        "takes data_sync, harness_sync,",
+        "training_requests, scenario_deletes",
         "`calls no engine and no service",
     ],
-    268,
+    292,
 )
 RIGHT = [
     (
@@ -101,34 +100,35 @@ RIGHT = [
         132,
     ),
     ("harness", "harness", "N replicas · no lease", ["routes of harness clients", "control commits each import"], 112),
-    ("samples", "samples", "N workers", ["takes record_selection", "runs the samples class"], 112),
     (
         "training",
         "training",
-        "N workers · one job per scenario",
-        ["Slime · Tinker · Spindle", "harness evolution steps"],
+        "N workers · training.max-jobs each",
+        ["takes training_job, training_check", "Slime · Tinker · Spindle · harness"],
         112,
     ),
-    ("evaluation", "evaluation", "N workers", ["takes evaluation_rollout", "serves the candidate itself"], 112),
+    ("evaluation", "evaluation", "N workers", ["takes evaluation_rollout", "serve_artifact → serving"], 112),
 ]
 # The label of each right-hand service's edge to the store.
-RIGHT_EDGES = ["items", "imports", "samples", "checkpoints", "scores"]
+RIGHT_EDGES = ["items", "imports", "checkpoints", "scores"]
 
 # The store's rows: (title, who writes and reads).
 STORE_ROWS = [
     ("served_models", "inference owner writes · replicas read"),
-    ("records", "inference appends · samples, data read"),
+    ("records", "inference appends · control, data read"),
     ("data items", "uploads · samples · record, artifact items"),
     ("commit history · control lease", "control writes"),
-    ("serving · inference-owner", "control → inference"),
-    ("samples · jobs · evaluations", "control → samples, training, evaluation"),
-    ("data", "control, data → data"),
-    ("data_sync · harness_sync · training_requests", "data, harness, control → control"),
     ("artifact repository", "Git LFS · S3 · Hugging Face"),
+    ("serving · inference-owner", "control, evaluation, inference → inference"),
+    ("samples", "control → control"),
+    ("jobs · training_checks · evaluations", "control → training, evaluation"),
+    ("data", "control, data → data"),
+    ("data_sync · harness_sync", "data, harness → control"),
+    ("training_requests · scenario_deletes", "control → control"),
 ]
 ROW_HEIGHT, ROW_GAP, ROWS_TOP = 54, 8, 174
-# The rows from this index on are queues; a caption above them takes QUEUE_GAP.
-FIRST_QUEUE, QUEUE_GAP = 4, 18
+# The rows from this index on are queues (reef.api.contracts.QUEUES); a caption above them takes QUEUE_GAP.
+FIRST_QUEUE, QUEUE_GAP = 5, 18
 
 
 def write(
@@ -193,11 +193,12 @@ def render(theme: str, fonts: list[tuple[str, int, bytes]]) -> str:
     elements = [
         (
             f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}" viewBox="0 0 {WIDTH} {HEIGHT}" role="img" '
-            'aria-label="The seven services of a Reef deployment around the shared store. Inference reads '
+            'aria-label="The six services of a Reef deployment around the shared store. Inference reads '
             "served_models, forwards each request to the engine and appends its record; one inference worker owns "
-            "the engines and takes the serving queue. Control, one active instance with standbys, commits and "
-            "queues work for the other services, and takes data_sync, harness_sync and training requests. Data, "
-            "harness, samples, training and evaluation take work from their queues and write their results back "
+            "the engines and takes the serving queue. Control, one active instance with standbys, runs each scenario's recipe "
+            "and its trainers, commits and queues work for the other services, and takes data_sync, harness_sync, training_requests "
+            "and scenario_deletes. Data, "
+            "harness, training and evaluation take work from their queues and write their results back "
             'to the store. No service calls another.">'
         ),
         f"<style>\n{faces}</style>",

@@ -16,7 +16,7 @@ from reef.train.learning_rate import LearningRateSchedule
 from reef.train.slime_backend.dataset import DatasetSettings
 from reef.train.slime_backend.launch import SlimeComponentFactory, SlimeDeployment
 from reef.train.slime_backend.parameters import SlimeJobParameters, slime_parameters_schema
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import HarborSettings
 
 SCHEDULE = {"name": "warmup", "peak_learning_rate": 1e-5, "warmup_steps": 2}
@@ -69,6 +69,7 @@ def test_the_parameters_of_a_dataset_job_parse_into_their_typed_value() -> None:
         ({"load_optimizer_state": "yes"}, "load_optimizer_state must be true, false or null"),
         ({"dataset": {"path": "relative.jsonl"}}, "dataset.path must be an absolute path"),
         ({"dataset": {"path": "/d.jsonl", "shuffle": True}}, "dataset parameter is an object"),
+        ({"harbor": {"verifier_timeout_reward": float("inf")}}, "verifier_timeout_reward must be a finite number"),
         ({"harbor": None}, "needs the harbor parameter as an object"),
         ({"harbor": {"n_samples_per_prompt": 4}}, r"harbor parameter takes no \['n_samples_per_prompt'\]"),
         ({"harbor": {"rollouts_per_task": 4}}, r"harbor parameter takes no \['rollouts_per_task'\]"),

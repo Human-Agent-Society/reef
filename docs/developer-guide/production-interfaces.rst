@@ -9,7 +9,7 @@ which base class a class of your own extends.
 `Run Reef in production <../user-guide/production.rst>`__ is the task guide for the same choices.
 
 .. figure:: ../assets/production-interfaces-light.svg
-   :alt: The plug points of a Reef deployment around its seven services. Any client calls inference with POST /v1/chat/completions and control with POST /reef/report. A coding agent connects to the harness service with reef-client harness connect. Each plug point has a setting and a base class. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: evolution.executor, RemoteExecutor. The harness service gives the tree of the harness adapter: evolution.adapter, AdapterDescriptor. Every service reads and writes the stores: storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
+   :alt: The plug points of a Reef deployment around its six services. Any client calls inference with POST /v1/chat/completions and control with POST /reef/report. A coding agent connects to the harness service with reef-client harness connect. Each plug point has a setting and a base class. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: evolution.executor, RemoteExecutor. The harness service gives the tree of the harness adapter: evolution.adapter, AdapterDescriptor. Every service reads and writes the stores: storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
 
 .. list-table::
    :header-rows: 1
@@ -485,7 +485,7 @@ then ``status`` until the job ends. The other services read only the backend's f
      - The Spindle key in ``TINKER_API_KEY``, ``MODAL_TOKEN_ID``, ``MODAL_TOKEN_SECRET``, ``HF_TOKEN``
      - All parameters. One engine and one scenario for each base model. Each job pays for the GPU startup and
        the export.
-     - Fake: `test_spindle_full.py <../../tests/tinker_backend/test_spindle_full.py>`__ replaces the SDK, Modal
+     - Fake: `test_spindle_full.py <../../tests/spindle_backend/test_spindle_full.py>`__ replaces the SDK, Modal
        and the Hugging Face Hub
 
 `Train with Tinker <../user-guide/production.rst#train-with-tinker>`__ has the options of the two hosted backends.
@@ -530,6 +530,12 @@ factory builds (`reef/train/component.py <../../reef/train/component.py>`__).
      - Yes
      - The training service runs a job, polls it, and stops it
      - ``status`` returns a ``JobStatus`` with the state and the saved checkpoints
+   * - ``TrainingComponent.run_scope``
+     - No
+     - Another worker takes a job that this worker lost, and this worker decides whether to cancel its local run
+     - The same string for each worker that reaches the same runs, across hosts and restarts; a different string
+       only for independent runs. The default, ``None``, keeps a run whose owner the component cannot tell.
+       ``LocalJobComponent`` gives one ID for each jobs directory.
    * - ``TrainingComponent.import_start(artifact_dir)``
      - Yes
      - A trainer starts training from a version (``train-from``)
@@ -538,6 +544,12 @@ factory builds (`reef/train/component.py <../../reef/train/component.py>`__).
      - No
      - Before a job enters the queue
      - Nothing; a raise refuses the job, and the job uses no sample
+   * - ``TrainingBackendFacts.job_defaults(kind)``
+     - No
+     - Before each job of that kind is submitted
+     - The backend's own default parameters of a job of that kind. Reef puts them under the job's parameters, so
+       a job's parameters name every value that trains it, and leaves them out of the job's ID. The default
+       declares none
 
 ``InProcessTrainingDeployment`` writes ``prepare`` and ``component_config`` for a backend that runs in the Reef
 process: the subclass names only its factory. The test double of the repository is such a backend
@@ -1282,11 +1294,11 @@ and the upgrade.
    * - ``storage.record-backend``
      - ``ScenarioStorage`` (`store.py <../../reef/storage/scenario/store.py>`__)
      - ``config``, ``directory``, ``task_files`` and ``data``
-     - ``SQLiteScenarioStorage`` (`sqlite.py <../../reef/storage/sql/sqlite.py>`__)
+     - ``SQLiteScenarioStorage`` (`sqlite.py <../../reef/storage/sql/scenario/sqlite.py>`__)
    * - ``storage.data-store``
      - ``DataStore`` (`store.py <../../reef/storage/data/store.py>`__)
      - ``config``, ``directory``, ``task_files`` and ``segments``
-     - ``SQLiteDataStore`` (`data.py <../../reef/storage/sql/data.py>`__)
+     - ``SQLiteDataStore`` (`data.py <../../reef/storage/sql/data/store.py>`__)
    * - ``storage.segment-backend``
      - ``SegmentStore`` (`segments.py <../../reef/storage/data/segments.py>`__)
      - ``config`` and ``directory``, a local directory for the segments or for a cache
@@ -1428,7 +1440,7 @@ contract.
      - ``evaluation.task-template-builder``
      - ``TaskTemplateBuilder``
      - The evaluation service, for each task of an ``e2b`` evaluation
-     - `task_templates.py <../../reef/evaluation/task_templates.py>`__
+     - `task_templates.py <../../reef/evaluation/service/task_templates.py>`__
    * - Scenario admission
      - ``reef.scenario-admission``
      - ``ScenarioAdmission``

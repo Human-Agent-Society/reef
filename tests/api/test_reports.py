@@ -18,15 +18,15 @@ from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTT
 from reef.api.request_handling import normalize_request_payload
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.reports import Report, ReportValidationError, ScoredRolloutReport, TeacherContextReport
 from reef.core.reports.any_component import AnyComponentReport, any_component_report
 from reef.core.reports.base import JSON_SCHEMA_DIALECT
 from reef.recipe.base import Recipe
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import PipelineContext
-from reef.train.pipeline import TrainingPipeline
 
 
 @dataclass(frozen=True)
@@ -417,7 +417,7 @@ def test_tttd_raises_for_grid_mismatch_and_schema_violations() -> None:
     record2sample = TTTDSamples(context, TTTDSettings(groups_per_step=2, rollouts_per_group=3))
     processor = TrainingPipeline(
         context,
-        record2sample=record2sample,
+        samples=record2sample,
         sample2job=TTTDJobData(context, record2sample, None, None),
     )
     processor.push(

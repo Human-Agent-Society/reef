@@ -4,16 +4,16 @@ import asyncio
 
 from aiohttp import web
 
-from reef.api.inference_service import TrafficWeights
+from reef.api.inference.service import TrafficWeights
+from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
-from reef.api.routes.payload import read_object
 from reef.api.wire import contract_with_older_keys
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.records_types import RequestType
 from reef.storage.data.store import check_owner
-from reef.train.job_queue import cancel_scenario_job
+from reef.train.service.worker import cancel_scenario_job
 
 
 def register_scenario_reads(app: web.Application, *, request_handling: RequestHandling) -> None:
@@ -105,7 +105,7 @@ def register_scenario_writes(
 
     The create route takes ``serves``, a boolean that is true by default. With false, the new scenario serves
     nothing: no artifact answers its inference requests until an update sets ``served`` to one or more artifacts
-    (``Dispatcher.set_served``). An update with an empty ``served`` makes a scenario serve nothing again."""
+    (``ScenarioServing.set_served``). An update with an empty ``served`` makes a scenario serve nothing again."""
 
     async def create_scenario(request: web.Request) -> web.Response:
         payload = await read_object(request)
@@ -207,7 +207,9 @@ def register_scenario_writes(
             if not isinstance(payload["served"], dict):
                 raise ValueError("served must map artifact IDs to weights that sum to 100, or be empty")
             served = TrafficWeights.from_json(payload["served"]).by_artifact
-            result.update(await asyncio.to_thread(request_handling.dispatcher.set_served, name, served, component))
+            result.update(
+                await asyncio.to_thread(request_handling.dispatcher.serving.set_served, name, served, component)
+            )
         return web.json_response(result)
 
     async def delete_scenario(request: web.Request) -> web.Response:
@@ -233,12 +235,12 @@ def register_scenario_writes(
         if not isinstance(commit_number, int) or isinstance(commit_number, bool) or commit_number < 0:
             raise ValueError("restore commit_number must be a non-negative integer")
         scenario = request.match_info["scenario"]
-        components = await asyncio.to_thread(request_handling.dispatcher.restore, scenario, commit_number)
+        components = await asyncio.to_thread(request_handling.dispatcher.serving.restore, scenario, commit_number)
         return web.json_response({"scenario": scenario, "components": dict(components)})
 
     async def redeploy_scenario(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
-        await asyncio.to_thread(request_handling.dispatcher.redeploy, scenario)
+        await asyncio.to_thread(request_handling.dispatcher.serving.redeploy, scenario)
         return web.json_response({"scenario": scenario})
 
     async def cancel_job(request: web.Request) -> web.Response:

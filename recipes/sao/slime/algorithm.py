@@ -41,7 +41,7 @@ from typing import Any
 
 from recipes.sao.slime.rows import build_sao_rollout_data, sao_sample_row
 from reef.core.job_data import JobData, TrajectorySample, trajectories
-from reef.train.slime_backend.algorithm import PolicyGradientWeight, SlimeAlgorithm, TrainResult
+from reef.train.slime_backend.objectives.base import PolicyGradientWeight, SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
 

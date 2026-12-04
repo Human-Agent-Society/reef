@@ -32,10 +32,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.errors import ReefError
+from reef.core.plugins import import_plugin_class
 
 __all__ = [
     "Report",
     "ReportValidationError",
+    "report_class_for",
 ]
 
 _MISSING = object()
@@ -316,3 +318,12 @@ def _checked(value: Any, annotation: type, nullable: bool, path: str) -> Any:
             raise ReportValidationError(f"{path} must map strings to strings")
         return dict(value)
     raise AssertionError(f"unhandled normalized report annotation: {annotation!r}")
+
+
+def report_class_for(reference: str) -> type[Report]:
+    """The ``Report`` subclass that ``reference``, a ``package.module:ClassName``, names.
+
+    Raise ``PluginConfigError`` when ``reference`` has another form, when the class does not import, or when it is
+    not a concrete ``Report`` subclass (``import_plugin_class``).
+    """
+    return import_plugin_class(reference, Report, setting="report")

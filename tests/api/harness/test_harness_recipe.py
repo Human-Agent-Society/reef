@@ -55,10 +55,11 @@ from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import recorded_trajectory
 
 from reef.api.app import create_app
-from reef.api.assembly import with_harness_components
+from reef.api.assembly.server import with_harness_components
 from reef.artifact import Artifact
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, harness_models, harness_served_model
+from reef.control.trainers.trainer import Trainer
 from reef.core.activation import MadeArtifact
 from reef.core.errors import ConfigError
 from reef.core.evaluation import RolloutScore
@@ -94,15 +95,14 @@ from reef.samples.context import PipelineContext
 from reef.samples.traces import TraceSamples
 from reef.storage.data.store import NewItem
 from reef.storage.scenario.samples import StoredSample
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.backend import ComponentArtifacts
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.sample2job.traces import TraceJobData, TrainTaskJobData
-from reef.train.trainer import Trainer
 from reef.train.types import JobData, TrainingCommit
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
@@ -344,7 +344,7 @@ def test_a_recipe_class_names_one_class_for_each_service(tmp_path: Path) -> None
     # control and samples: the report, the samples and the jobs of every harness recipe.
     assert built.report_type is ScoredRolloutReport
     stages = built.stages()
-    assert (stages.record2sample.plugin_class, stages.sample2job.plugin_class) == (TraceSamples, TraceJobData)
+    assert (stages.samples.plugin_class, stages.sample2job.plugin_class) == (TraceSamples, TraceJobData)
     # training: the recipe's method, without evolution.method in the deployment.
     assert type(harness_component(live).method) is IdleMethod
     # evaluation: the recipe's policy class, with its own default over the section's and the deployment's setting.
@@ -619,13 +619,13 @@ def test_recipe_builds_the_stages_its_pipeline_section_names(tmp_path: Path) -> 
             runtime=proxy,
         )
     )
-    stages = (records.pipeline.record2sample, records.pipeline.sample2job)
+    stages = (records.pipeline.samples, records.pipeline.sample2job)
     assert [type(stage).__name__ for stage in stages] == ["InferenceSamples", "TraceJobData"]
     # The stage config sets job_samples and the buffer.
     assert (records.job_samples, records.pipeline.buffer_size) == (2, 6)
 
     reported = trainer_of(*from_config(settings(), runtime=proxy))
-    stages = (reported.pipeline.record2sample, reported.pipeline.sample2job)
+    stages = (reported.pipeline.samples, reported.pipeline.sample2job)
     assert [type(stage).__name__ for stage in stages] == ["TraceSamples", "TraceJobData"]
     # A job takes one sample by default, and the default buffer holds the data of one job.
     assert (reported.job_samples, reported.pipeline.buffer_size) == (1, 1)

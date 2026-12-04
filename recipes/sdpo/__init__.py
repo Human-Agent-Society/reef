@@ -2,7 +2,7 @@
 
 - ``recipe`` — ``SDPORecipe``: the class of each step of the loop.
 - ``report`` — control: ``SDPOReport``, one scored attempt and its coordinates in the sampling step's grid.
-- ``samples`` — the samples service: ``SDPOGrouping`` holds a step's reports until its grid is complete, and
+- ``samples`` — control: ``SDPOGrouping`` holds a step's reports until its grid is complete, and
   ``SDPOSamples`` makes each attempt one sample.
 - ``jobs`` — control: ``SDPOJobData`` makes one step the data of one job. It takes the demonstration for each
   attempt from a correct sibling and writes the teacher's request.

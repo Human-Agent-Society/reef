@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from reef.core.trajectories import trajectory_reward
+from reef.core.trajectory.atif import trajectory_reward
 from reef.train.types import JobData, trajectory_groups
 
 
@@ -34,9 +34,14 @@ def adaptive_entropic_advantages(rewards: list[float]) -> tuple[tuple[float, ...
     ``KL(softmax(beta * rewards) || uniform) == log(2)`` using the same
     expansion bound, 60 bisection iterations, stable reward shift, and
     leave-one-out normalizer.
+
+    A group of two is refused. For unequal rewards its KL approaches ``log(2)`` only as beta tends to infinity.
+    The smaller weight can disappear from the floating-point sum, giving the winner an advantage of ``1 / epsilon - 1``.
     """
     if not rewards:
         raise ValueError("an adaptive-entropic group cannot be empty")
+    if len(rewards) == 2:
+        raise ValueError("the KL target has no finite solution for two rollouts; use at least three rollouts")
 
     delta = math.log(2)
     beta_max = 1e6

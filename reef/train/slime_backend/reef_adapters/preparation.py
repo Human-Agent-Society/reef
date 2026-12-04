@@ -12,11 +12,12 @@ from collections.abc import Mapping
 from typing import Any
 
 from reef.train.objectives import RecipeObjectives
-from reef.train.slime_backend.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives import resolve_objective
-from reef.train.slime_backend.schedule import MaterializedSchedule, StepScheduling, schedule_job_data
-from reef.train.slime_backend.score_centering import sampler_topk_columns
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.score_centering import sampler_topk_columns
+from reef.train.slime_backend.schedule import MaterializedSchedule, schedule_job_data
 from reef.train.slime_backend.signals import PreparedJob
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData, trajectories
 
 

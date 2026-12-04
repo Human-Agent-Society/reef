@@ -14,7 +14,8 @@ from aiohttp import web
 
 from reef.api.auth import normalize_tokens
 from reef.api.cors import configure_browser_access
-from reef.api.inference_service import deployment_replica
+from reef.api.inference.routed_chat import register_routed_chat
+from reef.api.inference.service import deployment_replica
 from reef.api.lifecycle import (
     LifecycleSettings,
     PendingWrites,
@@ -29,7 +30,6 @@ from reef.api.request_handling import InferenceRetryPolicy, RequestHandling
 from reef.api.routes import register_data_service_routes, register_routes
 from reef.api.routes.harness import register_harness_routes
 from reef.api.routes.records import register_record_routes
-from reef.api.routes.routed_chat import register_routed_chat
 from reef.api.web import service_application
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
@@ -97,7 +97,7 @@ class RoutingPublication(RoutingPublisher):
     candidate's adapter with ``RoutingAdapter.from_snapshot`` from the current adapter's credential
     environment and inference timeout, which refuses a target whose credential variable is missing there.
     ``publish`` assigns that adapter in one step; a refusal leaves the adapter unchanged. ``check_ready``
-    refuses a missing or unpublished runtime, then checks every provider and previews every Scenario.
+    refuses a missing or unpublished runtime, then checks every provider and selects once for every Scenario.
     """
 
     def __init__(self, request_handling: RequestHandling) -> None:
@@ -108,11 +108,11 @@ class RoutingPublication(RoutingPublisher):
 
     async def check_ready(self) -> None:
         routing = self.request_handling.routing
-        preview = self.request_handling.preview
-        if routing is None or routing.router_config_hash is None or preview is None:
+        selector = self.request_handling.selector
+        if routing is None or routing.router_config_hash is None or selector is None:
             raise RoutingRequestError("routing has no verified router runtime", code="routing_unpublished", status=503)
         await routing.check_ready()
-        await preview.check_ready(routing)
+        await selector.check_ready(routing)
 
     def candidate(self, manifest_path: str, snapshot_version: str, router_config_hash: str | None) -> RoutingAdapter:
         current = self.request_handling.routing
@@ -310,7 +310,7 @@ def create_app(
     if lifecycle is None and routing is not None and routing.router_config_hash is None:
         raise ValueError("an unmanaged routed app needs a verified router runtime hash")
     writes = None if lifecycle is None else PendingWrites()
-    preview_client = None if preview is None else RoutingPreviewClient(preview)
+    selector = None if preview is None else RoutingPreviewClient(preview)
     publisher = dispatcher.publisher
     if publisher is None:
         raise ValueError("the Reef app runs control: build its dispatcher with the control service")
@@ -320,7 +320,7 @@ def create_app(
         retry_policy=inference_retry_policy,
         routing=routing,
         writes=writes,
-        preview=preview_client,
+        selector=selector,
     )
     app = service_application(accepted_tokens, evaluation_tokens=evaluation_tokens)
     app[REQUEST_HANDLING_KEY] = request_handling
@@ -385,19 +385,19 @@ def create_app(
     else:
         register_routed_chat(app, request_handling=request_handling)
         register_record_routes(app, request_handling=request_handling)
-    if routing is not None and preview_client is not None:
+    if routing is not None and selector is not None:
 
         async def run_selection(app: web.Application) -> AsyncIterator[None]:
-            # One reusable router session for the app's lifetime, closed after requests have drained.
-            await preview_client.start()
+            # One selector for the app's lifetime, closed after requests have drained.
+            await selector.start()
             try:
                 if lifecycle is None:
                     await routing.check_ready()
-                    await preview_client.check_ready(routing)
+                    await selector.check_ready(routing)
                 # A managed child checks both later, before each open, under the runtime its owner publishes.
                 yield
             finally:
-                await preview_client.close()
+                await selector.close()
 
         app.cleanup_ctx.append(run_selection)
 

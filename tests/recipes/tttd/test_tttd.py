@@ -13,20 +13,22 @@ from tests.support.trajectories import policy_trajectory
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe, TTTDSamples, TTTDSettings
 from recipes.tttd.advantages import adaptive_entropic_advantages
 from recipes.tttd.samples import TTTDGrouping
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ReportValidationError
-from reef.core.trajectories import trajectory_reward
+from reef.core.trajectory.atif import trajectory_reward
 from reef.recipe.config import RecipeConfigError
 from reef.recipe.loading import load_recipe
+from reef.recipe.stages import PipelineSpec
 from reef.samples import NoSamples
-from reef.train import PipelineContext, Trainer
+from reef.train import PipelineContext
 from reef.train.objectives import RecipeObjectives
-from reef.train.pipeline import PipelineSpec, TrainingPipeline
 from reef.train.sample2job import JobsSettings
-from reef.train.slime_backend.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import TrajectorySample, trajectory_groups
 
 #: The objectives and loss families that the TTT-Discover recipe provides on Slime.
@@ -98,7 +100,7 @@ def _processor(experiment_logger=None, job_samples=None) -> TrainingPipeline:
     record2sample = TTTDSamples(context, TTTDSettings(groups_per_step=2, rollouts_per_group=3))
     return TrainingPipeline(
         context,
-        record2sample=record2sample,
+        samples=record2sample,
         sample2job=TTTDJobData(context, record2sample, None, job_samples),
     )
 
@@ -116,7 +118,7 @@ def test_tttd_recipe_names_one_class_for_each_service() -> None:
 
     # control: the report type. samples and control: the two stages.
     assert _recipe({"data": {}}).report_type is TTTDGroupedRolloutReport
-    assert TTTDRecipe.pipeline_spec() == PipelineSpec(record2sample=TTTDSamples, sample2job=TTTDJobData)
+    assert TTTDRecipe.pipeline_spec() == PipelineSpec(samples=TTTDSamples, sample2job=TTTDJobData)
     # training: each job names the algorithm as its objective, and each backend imports its class by reference.
     assert TTTDRecipe.default_parameters() == {"trajectory": {"objective": "tttd"}, "task": {"objective": "tttd"}}
     slime, tinker = "recipes.tttd.slime.algorithm:TttdAlgorithm", "recipes.tttd.tinker:TttdTinkerAlgorithm"
@@ -144,19 +146,19 @@ def test_tttd_pipeline_section_sets_the_grid_once_for_every_stage() -> None:
         }
     )
 
-    pipeline = recipe.stages().build(PipelineContext("discovery", report_type=recipe.report_type))
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("discovery", report_type=recipe.report_type))
 
-    assert isinstance(pipeline.record2sample, TTTDSamples)
+    assert isinstance(pipeline.samples, TTTDSamples)
     assert isinstance(pipeline.sample2job, TTTDJobData)
-    grouping = pipeline.record2sample.grouping
+    grouping = pipeline.samples.grouping
     assert isinstance(grouping, TTTDGrouping)
     assert (grouping.groups_per_step, grouping.rollouts_per_group) == (2, 3)
     assert (pipeline.sample2job.groups_per_step, pipeline.sample2job.rollouts_per_group) == (2, 3)
-    assert pipeline.record2sample.exclusive_sources, "each report owns its inference record"
-    assert pipeline.record2sample.settings.accept_multi_turn_policy_samples
+    assert pipeline.samples.exclusive_sources, "each report owns its inference record"
+    assert pipeline.samples.settings.accept_multi_turn_policy_samples
     assert pipeline.sample2job.max_job_samples == 6
     # Each stage keeps its parsed settings.
-    assert pipeline.record2sample.settings == TTTDSettings(
+    assert pipeline.samples.settings == TTTDSettings(
         groups_per_step=2, rollouts_per_group=3, accept_multi_turn_policy_samples=True
     )
     assert pipeline.sample2job.settings == JobsSettings()
@@ -164,7 +166,7 @@ def test_tttd_pipeline_section_sets_the_grid_once_for_every_stage() -> None:
 
 @pytest.mark.unit
 def test_tttd_default_grid_is_the_paper_grid() -> None:
-    pipeline = _recipe({"data": {}}).stages().build(PipelineContext("discovery"))
+    pipeline = TrainingPipeline.of(_recipe({"data": {}}).stages(), PipelineContext("discovery"))
 
     assert isinstance(pipeline.sample2job, TTTDJobData)
     assert (pipeline.sample2job.groups_per_step, pipeline.sample2job.rollouts_per_group) == (8, 64)
@@ -182,7 +184,8 @@ def test_tttd_refuses_the_grid_in_the_recipe_config(key: str) -> None:
     ("pipeline", "message"),
     [
         ({"record2sample": {"config": {"groups_per_step": 0}}}, "groups_per_step must be positive"),
-        ({"record2sample": {"config": {"rollouts_per_group": 1}}}, "rollouts_per_group must be at least two"),
+        ({"record2sample": {"config": {"rollouts_per_group": 1}}}, "rollouts_per_group must be at least three"),
+        ({"record2sample": {"config": {"rollouts_per_group": 2}}}, "rollouts_per_group must be at least three"),
         ({"sample2job": {"config": {"groups_per_step": 2}}}, "groups_per_step"),
         ({"sample2job": {"config": {"batch_size": 2}}}, "TTTDJobData: unknown config fields: batch_size"),
     ],
@@ -190,7 +193,15 @@ def test_tttd_refuses_the_grid_in_the_recipe_config(key: str) -> None:
 def test_tttd_refuses_a_bad_stage_config_when_the_pipeline_builds(pipeline: dict, message: str) -> None:
     recipe = _recipe({"data": {}, "pipeline": pipeline})
     with pytest.raises(PluginConfigError, match=message):
-        recipe.stages().build(PipelineContext("discovery", report_type=recipe.report_type))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("discovery", report_type=recipe.report_type))
+
+
+@pytest.mark.unit
+def test_grid_settings_require_integer_dimensions() -> None:
+    with pytest.raises(ValueError, match="groups_per_step"):
+        TTTDSettings(groups_per_step=True)
+    with pytest.raises(ValueError, match="rollouts_per_group"):
+        TTTDSettings(rollouts_per_group=3.5)
 
 
 @pytest.mark.unit
@@ -219,7 +230,7 @@ def test_tttd_job_data_needs_the_tttd_sample_stage() -> None:
 @pytest.mark.unit
 def test_tttd_backend_contract_owns_its_dynamic_function_paths() -> None:
     pytest.importorskip("torch")
-    from reef.train.slime_backend.loss_families import resolve_objective_paths
+    from reef.train.slime_backend.objectives.loss_families import resolve_objective_paths
 
     args = SimpleNamespace(
         loss_family="tttd",
@@ -349,7 +360,7 @@ def test_tttd_rejects_and_releases_a_step_spanning_artifact_ids(caplog) -> None:
             "artifact_ids": ["checkpoint-1", "checkpoint-2"],
         }
     ]
-    retention = processor.record2sample.releasable_record_ids()
+    retention = processor.stage.releasable_record_ids()
     expected_ids = {
         f"{prefix}-0-{group}-{rollout}" for prefix in ("i", "r") for group in range(2) for rollout in range(3)
     }
@@ -405,7 +416,7 @@ def test_tttd_refuses_reports_before_their_inferences() -> None:
 def test_tttd_invalid_single_report_does_not_wait_for_missing_inference() -> None:
     processor = _processor()
     with pytest.raises(ReportValidationError):
-        processor.push(_report(0, processor.record2sample.settings.groups_per_step, 0, 1.0))
+        processor.push(_report(0, processor.samples.settings.groups_per_step, 0, 1.0))
     assert not processor.ready(6)
 
 
@@ -504,6 +515,28 @@ def test_adaptive_entropic_advantages_match_pinned_reference(rewards, expected) 
     # port uses float64 so values match well within this tolerance.
     assert advantages == pytest.approx(expected, rel=1e-6, abs=1e-7)
     assert math.isfinite(beta)
+
+
+@pytest.mark.unit
+def test_adaptive_entropic_advantages_refuse_a_group_of_two() -> None:
+    # The KL of two rollouts never reaches log(2), so the winner's advantage approaches 1 / epsilon = 1e12.
+    with pytest.raises(ValueError, match="at least three"):
+        adaptive_entropic_advantages([1.0, 0.0])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("rewards", "expected"),
+    [
+        ([1.0, 0.0, 0.0], [16.257184585763422, -0.8904540844965134, -0.8904540844965134]),
+        ([1.0, 1.0, 0.0, 0.0], [2.0, 2.0, -1.0, -1.0]),
+        ([1.0, 1.0, 1.0, 0.0], [0.5, 0.5, 0.5, -1.0]),
+    ],
+)
+def test_adaptive_entropic_advantages_are_bounded_for_three_rollouts_and_ties(rewards, expected) -> None:
+    advantages, _ = adaptive_entropic_advantages(rewards)
+
+    assert advantages == pytest.approx(expected, rel=1e-9, abs=1e-9)
 
 
 @pytest.mark.unit
@@ -649,7 +682,7 @@ def test_tttd_objective_flags_a_batch_of_constant_groups() -> None:
         "b",
         tuple(
             replace(sample, group_id=str(index))
-            for index, group in enumerate(((sample("a", 1.0), sample("b", 1.0)),))
+            for index, group in enumerate(((sample("a", 1.0), sample("b", 1.0), sample("c", 1.0)),))
             for sample in group
         ),
     )
@@ -657,7 +690,7 @@ def test_tttd_objective_flags_a_batch_of_constant_groups() -> None:
         "b",
         tuple(
             replace(sample, group_id=str(index))
-            for index, group in enumerate(((sample("a", 1.0), sample("b", 0.0)),))
+            for index, group in enumerate(((sample("a", 1.0), sample("b", 0.0), sample("c", 0.0)),))
             for sample in group
         ),
     )

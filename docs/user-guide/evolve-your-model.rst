@@ -86,13 +86,13 @@ The client calls the model through Reef, gets the call's receipt, and reports th
        """Report on the call ``receipt``: a demonstration of the answer, as the report's ``teacher_context``."""
        client.report(SCENARIO, {"metadata": {"teacher_context": demonstration}}, references=[receipt])
 
-2. The samples (samples service): the teacher's request
--------------------------------------------------------
+2. The samples (control): the teacher's request
+-----------------------------------------------
 
 **Class:** ``SDFTSamples`` (`samples.py <../../recipes/sdft/samples.py>`__), written by SDFT.
 
 **Implements:** ``make_sample(context)``
-(`definition <../developer-guide/write-a-recipe.rst#the-samples-samples-service>`__).
+(`definition <../developer-guide/write-a-recipe.rst#the-samples-control>`__).
 
 The sample of a report is the student's call, with the teacher's request beside it. ``make_sample`` does three
 things:
@@ -202,7 +202,8 @@ each token of the reply:
    )
 
    # 4. Truncated importance weights: min(p / q, ``importance_sampling_cap``) for each sampled token, where p is
-   #    its probability under the trained weights and q under the weights that the job started with. At the
+   #    its probability under the trained weights. q is its probability under the sampler when every sample
+   #    records the sampler's log-probabilities, else under the weights that the job started with. At the
    #    default ``sequence`` level a sample's weight is the mean over its tokens. A cap of 0 gives no weights.
    importance_weights, metrics = truncated_importance_weights(
        args,
@@ -222,7 +223,7 @@ each token of the reply:
    return loss, metrics
 
 Each numbered step is a function of the distillation library that SDFT shares with the other distillation recipes
-(`reef/train/slime_backend/distill/ <../../reef/train/slime_backend/distill/objective.py>`__).
+(`reef/train/slime_backend/objectives/distill/ <../../reef/train/slime_backend/objectives/distill/objective.py>`__).
 
 4. The evaluation (evaluation): every version serves
 ----------------------------------------------------

@@ -25,10 +25,10 @@ from pathlib import Path
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 import reef
-from reef.api.settings import service_config_arguments
 from reef.artifact.git_lfs import GitLFSSettings
 from reef.artifact.sources import S3ReaderSettings
-from reef.deploy.deployment_config import deployment_config_arguments, public_name, translate_layout
+from reef.config.layout import deployment_config_arguments, public_name, translate_layout
+from reef.config.settings import service_config_arguments
 from reef.deploy.generator import GeneratorSettings
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.executor.config import ExecutorSettings, WorkerResources
@@ -38,18 +38,19 @@ from reef.inference.tinker import TinkerInferenceSettings
 from reef.observability.tracing import TracingSettings
 from reef.observability.wandb import WandbSettings
 from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.generated_tasks.samples import GeneratedTaskSettings
-from reef.recipe.sft.samples import SFTSettings
-from reef.routing.settings import RoutingDeploymentSettings
+from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.samples.distill import DistillSamplesSettings
+from reef.samples.generated_tasks.samples import GeneratedTaskSettings
+from reef.samples.sft import SFTSettings
 from reef.samples.trajectories import TrajectorySettings
-from reef.storage.sql.data import PostgresDataStoreSettings
-from reef.storage.sql.postgres import PostgresStorageSettings
+from reef.storage.sql.data.store import PostgresDataStoreSettings
+from reef.storage.sql.scenario.postgres import PostgresStorageSettings
 from reef.train.harness_backend.agent.method import AgentMethodSettings
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.sample2job.base import JobsSettings
 from reef.train.sample2job.traces import TraceJobDataSettings
-from reef.train.tinker_backend.config import SpindleFullSettings, TinkerServiceSettings, TinkerSettings
+from reef.train.spindle_backend.settings import SpindleFullSettings
+from reef.train.tinker_backend.settings import TinkerServiceSettings, TinkerSettings
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "docs" / "reference" / "configuration-settings.rst"
@@ -251,12 +252,12 @@ DERIVED_DEFAULTS = {"inference.retry-timeout-s": "``inference.timeout-s``"}
 
 #: Settings classes that the page does not list, each with the reason.
 EXCLUDED = {
-    "reef.api.settings.ServiceSettings": "its fields are the top-level keys, listed by their public paths",
-    "reef.deploy.deployment_config.DeploymentSettings": "its fields are top-level keys of the reef section",
+    "reef.config.settings.ServiceSettings": "its fields are the top-level keys, listed by their public paths",
+    "reef.config.layout.DeploymentSettings": "its fields are top-level keys of the reef section",
     "reef.recipe.base.Recipe": "listed with WeightTrainingRecipe, which inherits its fields",
     "reef.samples.assembly.SampleAssemblySettings": "the base of DistillSamplesSettings",
     "reef.inference.remote.runtime.RemoteServingRuntimeSettings": "Reef builds this config from the inference section",
-    "reef.tinker.weights.TinkerSamplerWeightsSettings": "the Tinker backend builds this config",
+    "reef.integration.tinker.weights.TinkerSamplerWeightsSettings": "the Tinker backend builds this config",
 }
 
 

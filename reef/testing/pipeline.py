@@ -9,19 +9,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from reef.api.assembly import weight_recipe_config
+from reef.api.assembly.server import weight_recipe_config
 from reef.api.request_handling import normalize_request_payload
+from reef.config.parsing import service_config_from_mapping
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobData, Sample
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import ReportValidationError, validate_report_payload
-from reef.core.trajectory_index import TrajectoryIndex
+from reef.core.trajectory.index import TrajectoryIndex
 from reef.deploy.orchestrator import load_deployment
-from reef.deploy.service_config import service_config_from_mapping
 from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.samples.context import PipelineContext
 from reef.train.objectives import NO_RECIPE_OBJECTIVES
-from reef.train.pipeline import TrainingPipeline
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.signals import TrainingSignal as SlimeTrainingSignal
 from reef.train.tinker_backend import objectives as tinker_objectives
@@ -45,7 +45,7 @@ class OfflinePipeline:
     """The pipeline of one recipe for one scenario, in memory, for a recipe's tests.
 
     Values: ``recipe`` is the recipe, and ``pipeline`` is its pipeline for the scenario ``scenario``, built from the
-    recipe's stages as the samples service and control build it. ``records`` holds each call and report that the
+    recipe's stages as control builds it. ``records`` holds each call and report that the
     pipeline read, by ID, in order.
     Purpose: a test makes calls (``call``) and reports (``report``), and reads what the recipe makes of them: the
     waiting samples (``samples``), the next automatic job (``next_job``) and the objective's result for that job
@@ -63,7 +63,7 @@ class OfflinePipeline:
         context = PipelineContext(
             scenario, recipe.report_type, training_mode=recipe.training_mode, job_parameters=parameters
         )
-        self.pipeline: TrainingPipeline = recipe.stages().build(context)
+        self.pipeline: TrainingPipeline = TrainingPipeline.of(recipe.stages(), context)
         self.records: dict[str, AgentRecord] = {}
         self.trajectories = TrajectoryIndex()
 

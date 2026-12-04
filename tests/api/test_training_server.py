@@ -21,19 +21,20 @@ from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingCompon
 
 from reef import deploy
 from reef.api.app import create_app
-from reef.api.settings import ServiceSettings
 from reef.artifact import Artifact, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend, RepositoryBackendContext
+from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import NeverActivate
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.samples.context import PipelineContext
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobStatus, TrainingJob
 from reef.train.harness_backend.component import HarnessTrainingComponent
-from reef.train.job_queue import JobQueueComponent
+from reef.train.service.worker import JobQueueComponent
 
 OPENCLAWRL_RECIPE = "recipes.openclawrl.recipe:OpenClawRLRecipe"
 SAO_RECIPE = "recipes.sao.recipe:SAORecipe"
@@ -41,7 +42,7 @@ GENERATED_TASK_RECIPE = "reef.recipe.generated_tasks:GeneratedTaskRecipe"
 
 
 def test_configured_handler_rejects_a_function() -> None:
-    from reef.api.serving import inference_handler_factory_for
+    from reef.api.assembly.serving import inference_handler_factory_for
 
     with pytest.raises(ValueError, match="must name a class that inherits InferenceHandler"):
         inference_handler_factory_for("reef.inference.http:provider_request_headers")
@@ -175,7 +176,7 @@ def test_service_config_preserves_the_activation_section() -> None:
 @pytest.mark.unit
 def test_service_config_reads_the_pipeline_section() -> None:
     section = {
-        "record2sample": {"module": "reef.recipe.generated_tasks:GeneratedTaskSamples", "config": {"rounds": 1}}
+        "record2sample": {"module": "reef.samples.generated_tasks:GeneratedTaskSamples", "config": {"rounds": 1}}
     }
 
     args = deploy.service_config_from_mapping({"reef": {"recipe": SAO_RECIPE}, "pipeline": section})
@@ -330,7 +331,7 @@ def test_build_dispatcher_applies_common_recipe_controls(stub_repository, tmp_pa
     dispatcher = build(
         tmp_path, recipe=OPENCLAWRL_RECIPE, pipeline_settings={"sample2job": {"config": {"buffer_size": 4}}}
     )
-    assert dispatcher.recipe.stages().build(PipelineContext("s")).buffer_size == 4
+    assert TrainingPipeline.of(dispatcher.recipe.stages(), PipelineContext("s")).buffer_size == 4
 
 
 @pytest.mark.unit
@@ -341,7 +342,7 @@ def test_a_sample2job_batch_size_is_an_unknown_stage_key(stub_repository, tmp_pa
     )
     # Stage configs are checked when a scenario builds its pipeline.
     with pytest.raises(PluginConfigError, match="unknown config fields: batch_size"):
-        dispatcher.recipe.stages().build(PipelineContext("s"))
+        TrainingPipeline.of(dispatcher.recipe.stages(), PipelineContext("s"))
 
 
 @pytest.mark.unit
@@ -376,7 +377,7 @@ def test_build_dispatcher_hands_the_pipeline_section_to_the_recipe(stub_reposito
     generator = {"module": "tests.recipe.test_generated_tasks:ScriptedGenerator", "config": {"count": 1}}
     pipeline = {
         "record2sample": {
-            "module": "reef.recipe.generated_tasks:GeneratedTaskSamples",
+            "module": "reef.samples.generated_tasks:GeneratedTaskSamples",
             "config": {"generator": generator},
         },
     }
@@ -391,8 +392,8 @@ def test_build_dispatcher_hands_the_pipeline_section_to_the_recipe(stub_reposito
     # A stage the section leaves out is the recipe's own, with no config.
     assert stages is not None and stages.sample2job.plugin_class.__name__ == "GeneratedTaskJobData"
     assert stages.sample2job.config == {}
-    assert stages.record2sample is not None and stages.record2sample.plugin_class.__name__ == "GeneratedTaskSamples"
-    assert stages.record2sample.config == {"generator": generator}
+    assert stages.samples is not None and stages.samples.plugin_class.__name__ == "GeneratedTaskSamples"
+    assert stages.samples.config == {"generator": generator}
 
 
 @pytest.mark.unit
@@ -428,8 +429,8 @@ def test_build_dispatcher_rejects_recipe_settings_nothing_consumes(stub_reposito
 
 @pytest.mark.unit
 def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured_inference_handler() -> None:
-    from reef.api.serving import serving_runtime_config
-    from reef.api.training import training_deployment_for
+    from reef.api.assembly.serving import serving_runtime_config
+    from reef.config.training import training_deployment_for
     from reef.core.weight_layout import ArtifactFormat
     from reef.inference.sglang.chat import SGLangInferenceHandler
 
@@ -472,8 +473,8 @@ def test_build_dispatcher_gives_a_stage_key_to_the_record_to_sample_stage_only(s
 
     # The key belongs to the samples class; the training component never receives it.
     assert "prm_m" not in dispatcher.job_components[0].config
-    assert dispatcher.recipe.stages().record2sample.config == {"prm_m": 2}
-    dispatcher.recipe.stages().build(PipelineContext("s")).close()
+    assert dispatcher.recipe.stages().samples.config == {"prm_m": 2}
+    TrainingPipeline.of(dispatcher.recipe.stages(), PipelineContext("s")).close()
 
 
 @pytest.mark.unit
@@ -603,7 +604,7 @@ def test_reef_token_is_service_owned_and_never_reaches_the_recipe() -> None:
     """``reef.token`` feeds ``ServiceSettings.tokens`` under another name; the
     recipe-owned remainder of the section must still exclude it, or every
     training recipe would reject the cookbook configs as unconsumed settings."""
-    from reef.api.assembly import _recipe_owned_settings
+    from reef.api.assembly.server import _recipe_owned_settings
 
     config = {"reef": {"recipe": "openclawrl", "token": "secret", "tokens": ["next"], "batch_size": 2}}
     owned = _recipe_owned_settings(deploy.service_config_from_mapping(config))

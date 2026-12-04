@@ -34,12 +34,12 @@ import pytest
 from tests.support.config_helpers import connect_training_objects
 from tests.support.stub_engine import adapter_weights_id
 
+from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import UpstreamStatusError
 from reef.core.served_models import ScenarioModel, ServedArtifact
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
 from reef.inference.interfaces import InferenceArtifact, InferenceOwnerLostError, RuntimeLoadId, full_weight_name
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
@@ -248,9 +248,9 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     """
     from recipes.tttd.recipe import TTTDRecipe
     from reef.control.dispatcher import Dispatcher
-    from reef.storage.sql.coordination import open_coordination
-    from reef.storage.sql.sqlite import SQLiteScenarioStorage
-    from reef.train.pipeline import PipelineSettings
+    from reef.recipe.stages import PipelineSettings
+    from reef.storage.sql.coordination.store import open_coordination
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
     if not REAL:
         monkeypatch.syspath_prepend(str(write_fake_sdk(tmp_path, MODEL)))

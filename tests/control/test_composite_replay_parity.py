@@ -37,7 +37,7 @@ from tests.support.component_trainers import (
     two_trainer_recipe,
 )
 from tests.support.records import report, token_inference
-from tests.support.samples_service import make_samples
+from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trajectories import policy_trajectory
@@ -49,12 +49,11 @@ from reef.core import AgentRecord, RequestType
 from reef.core.reports import Report
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
-from reef.execution.workers import SERVICE_NAMES
+from reef.recipe.stages import PipelineSettings
 from reef.samples import GroupDecision, JudgedSamples, RecordJudging, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts, lags_behind
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.pipeline import PipelineSettings
 from reef.train.types import JobData, Sample
 
 
@@ -153,8 +152,8 @@ def step_stages() -> PipelineSettings:
 
 
 def tttd_stages() -> PipelineSettings:
-    """The TTTD recipe's stages, one group of two rollouts per step."""
-    config = {"groups_per_step": 1, "rollouts_per_group": 2}
+    """The TTTD recipe's stages, one group of three rollouts per step."""
+    config = {"groups_per_step": 1, "rollouts_per_group": 3}
     return component_stages(LaggingTTTDSamples, TTTDJobData, record2sample_config=config)
 
 
@@ -187,10 +186,9 @@ def composite_dispatcher(
         recipe=recipe,
         # Loading a scenario wakes its workers: held, they leave every step to the test.
         hold_local_cycles=True,
-        # No samples worker: only the test makes samples, in ``step``.
-        components=frozenset(SERVICE_NAMES) - {"samples"},
     )
-    return dispatcher
+    # No samples worker: only the test makes samples, in ``step``.
+    return without_samples_worker(dispatcher)
 
 
 def opened_scenario(dispatcher: Dispatcher) -> Scenario:
@@ -209,7 +207,7 @@ agent_report = partial(report, scenario="agent")
 
 
 def step(scenario, component: str) -> list[tuple[str, ...]] | None:
-    # The samples service makes the samples of the rows appended since the last step, as its worker would.
+    # The samples worker makes the samples of the rows appended since the last step, as its worker would.
     make_samples(scenario)
     result = checked_commit(scenario, component)
     if result is None:
@@ -328,7 +326,7 @@ def another_roles_report(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
         assert step(scenario, HARNESS) is None
         append_records(scenario, (turn("i3b", "s", 2),))
         trained = step(scenario, WEIGHTS)
-        released = scenario.trainer_for(HARNESS).pipeline.record2sample.releasable_record_ids()
+        released = scenario.trainer_for(HARNESS).pipeline.stage.releasable_record_ids()
         return trained, "i3" in released, stored_ids(scenario)
     finally:
         dispatcher.close()
@@ -408,7 +406,7 @@ def tttd_report(record_id: str, reference: str, rollout: int, score: float) -> A
         "group": 0,
         "rollout": rollout,
         "groups_per_step": 1,
-        "rollouts_per_group": 2,
+        "rollouts_per_group": 3,
     }
     return AgentRecord.create(
         scenario="agent",
@@ -438,6 +436,8 @@ def tttd_failed_step(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
                 tttd_report("r0", "i0", 0, 1.0),
                 tttd_inference("i1"),
                 tttd_report("r1", "i1", 1, 0.0),
+                tttd_inference("i2"),
+                tttd_report("r2", "i2", 2, 0.0),
             ),
         )
         first = step(scenario, HARNESS)
@@ -451,6 +451,8 @@ def tttd_failed_step(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
                 tttd_report("s0", "j0", 0, 1.0),
                 tttd_inference("j1"),
                 tttd_report("s1", "j1", 1, 0.0),
+                tttd_inference("j2"),
+                tttd_report("s2", "j2", 2, 0.0),
             ),
         )
         resampled = step(scenario, HARNESS)

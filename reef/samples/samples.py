@@ -13,10 +13,10 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from reef.core.chat_rendering import flatten_content
 from reef.core.job_data import TrajectorySample
 from reef.core.records_types import AgentRecord
-from reef.core.trajectories import make_trajectory
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.rendering import flatten_content
 
 #: One response position's sampler top-k: token ids and their log-probs.
 TopkRow = tuple[list[int], list[float]]

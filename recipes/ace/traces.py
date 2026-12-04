@@ -3,7 +3,7 @@
 Both functions read one trace alone, so by the standard form of a recipe they are the concern of the samples
 service. They stay in the training service, and ``ACE.run`` calls them, for two reasons found in the code:
 
-- A job's traces do not all come from the samples service. On an offline job (``TrainTaskJobData``) the harness
+- A job's traces do not all come from control. On an offline job (``TrainTaskJobData``) the harness
   backend rolls the train tasks out in the training service and writes each run as a trace
   (``reef.train.harness_backend.workspace.write_run_trace``). No samples stage sees those runs.
 - A samples stage has no field for a text of its own. The backend writes the fixed fields of ``Trace`` and the
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from reef.core.trajectories import atif_messages
+from reef.core.trajectory.atif import atif_messages
 from reef.train.harness_backend import Trace
 
 #: The characters of one trace that the Reflector reads; a longer trace keeps its start and its end.

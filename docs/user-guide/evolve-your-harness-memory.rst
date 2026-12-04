@@ -81,13 +81,13 @@ each call. The example sends no report. The recipe keeps the report class of ``H
 deployment whose clients report a score for each run
 (`Configuration <../../recipes/reasoning_bank/README.md#configuration>`__).
 
-2. The samples (samples service): one run, one sample
------------------------------------------------------
+2. The samples (control): one run, one sample
+---------------------------------------------
 
 **Class:** ``RunSamples`` (`samples.py <../../recipes/reasoning_bank/samples.py>`__), written by ReasoningBank.
 
 **Implements:** ``make_samples(record_set)``
-(`definition <../developer-guide/write-a-recipe.rst#the-samples-samples-service>`__).
+(`definition <../developer-guide/write-a-recipe.rst#the-samples-control>`__).
 
 ReasoningBank needs one sample for each finished run. An agent sends one model call for each turn of a run, and
 each call holds the transcript before it. So the call that ends with a final reply holds the whole run, and a
@@ -137,7 +137,7 @@ run. The comments count from 2, because step 1 chooses the runs:
        text = trace_text(trace)
        try:
            # 2. Label the run a success or a failure: by its score, else by the judge model. The label is the
-           #    samples service's concern; label() says why it stays in the method.
+           #    samples class's concern; label() says why it stays in the method.
            outcome = self.label(trace, text, judge)
            outcomes[outcome] += 1
            # 3. Extract: the extractor model writes the memory items of the run, at most max_items_per_trace.

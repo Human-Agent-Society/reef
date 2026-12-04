@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from recipes.tttd.advantages import comparison_set_advantages
-from reef.train.slime_backend.algorithm import SlimeAlgorithm, is_finite_number
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm, is_finite_number
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
 from reef.train.types import JobData

@@ -14,7 +14,7 @@ from typing import Any
 
 from recipes.openclawrl.sessions import Binding
 from reef.core.records_types import AgentRecord
-from reef.core.trajectories import exchange_messages
+from reef.core.trajectory.atif import exchange_messages
 from reef.execution.jobs import SupportsReceipt
 
 

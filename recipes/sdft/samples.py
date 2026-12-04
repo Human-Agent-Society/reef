@@ -1,12 +1,12 @@
 """Samples: what a report becomes in SDFT, the student's call with the request that its teacher reads.
 
-The samples service calls ``make_sample`` once for each stored report, with the report and the model call that it
+Control calls ``make_sample`` once for each stored report, with the report and the model call that it
 references. The report's ``teacher_context`` is the demonstration. The sample is the student's call as it ran.
 The teacher's request is the same request with the demonstration block added, and the sample holds it in its
 metadata.
 
 The stage renders no tokens. The training service renders both requests with the model's chat template
-(``reef.core.chat_rendering``): the teacher sequence is the tokens of the teacher's request, then the tokens of
+(``reef.core.trajectory.rendering``): the teacher sequence is the tokens of the teacher's request, then the tokens of
 the student's reply, unchanged.
 """
 
@@ -14,10 +14,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from reef.core.chat_rendering import TeacherRequest, normalize_messages_for_template
 from reef.core.config import config_option
 from reef.core.job_data import TrajectorySample
 from reef.core.reports import TeacherContextReport
+from reef.core.trajectory.rendering import TeacherRequest, normalize_messages_for_template
 from reef.samples import ReportContext
 from reef.samples.distill import DistillSamples, DistillSamplesSettings, student_call, student_sample
 

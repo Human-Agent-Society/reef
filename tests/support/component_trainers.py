@@ -27,13 +27,13 @@ from reef.observability import ExperimentTracker, NullExperimentLogger
 from reef.recipe import CompositeRecipe, Recipe
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.harness import HarnessEvolutionRecipe
+from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.samples import Samples
-from reef.storage.sql.coordination import open_coordination
+from reef.storage.sql.coordination.store import open_coordination
 from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.job_queue import CHECKS_QUEUE, JobQueueComponent
-from reef.train.pipeline import PipelineSettings, PipelineSpec
 from reef.train.sample2job import Jobs
+from reef.train.service.worker import CHECKS_QUEUE, JobQueueComponent
 
 WEIGHTS = "weights"
 HARNESS = "harness"
@@ -233,7 +233,7 @@ def component_stages(
     default the threshold stage with the lag bound ``MAX_ARTIFACT_LAG``, and ``sample2job`` with jobs of one
     sample."""
     config = {"max_artifact_lag": MAX_ARTIFACT_LAG} if record2sample_config is None else dict(record2sample_config)
-    return job_sized_stages(PipelineSpec(record2sample, sample2job), {"record2sample": {"config": config}})
+    return job_sized_stages(PipelineSpec(record2sample, sample2job), {"samples": {"config": config}})
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -47,7 +47,7 @@ from slime.backends.megatron_utils.loss import get_log_probs_and_entropy, get_re
 from slime.utils.ppo_utils import compute_approx_kl, compute_policy_loss
 
 from recipes.openclawrl.slime.distillation import PPO_KL_CLAMP, DistillationTerm, distillation_term
-from reef.train.slime_backend.distill.teacher import student_topk
+from reef.train.slime_backend.objectives.distill.teacher import student_topk
 
 logger = logging.getLogger(__name__)
 

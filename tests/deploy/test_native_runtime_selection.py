@@ -9,7 +9,7 @@ from tests.support.config_helpers import connect_training_objects
 from tests.support.runtime_stubs import StubTrainingComponent
 
 from recipes.sao.recipe import SAORecipe
-from reef.api.settings import ServiceSettings
+from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.inference.null import NullInferenceRuntime
 from reef.inference.registry import BUILTIN_FACTORIES, RuntimeFactory

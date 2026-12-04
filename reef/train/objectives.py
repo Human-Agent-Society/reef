@@ -16,6 +16,7 @@ from typing import Any, ClassVar, Literal, TypeVar
 
 from reef.core.job_data import JobData, trajectories
 from reef.core.plugins import import_plugin_class
+from reef.train.step_scheduling import StepScheduling
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,10 +79,10 @@ class WeightAlgorithm:
         """The value of a job's ``objective`` parameter that selects the algorithm: ``name``, else ``loss_family``."""
         return cls.name or cls.loss_family
 
-    def validate_scheduling(self, scheduling: Any) -> None:
+    def validate_scheduling(self, scheduling: StepScheduling) -> None:
         """Raise ``ValueError`` for a job schedule whose passes this algorithm's loss cannot train correctly.
 
-        ``scheduling`` is the ``StepScheduling`` of the algorithm's backend. The default refuses ``epochs`` above 1
+        ``scheduling`` is the job's ``StepScheduling``, the same type on every backend. The default refuses ``epochs`` above 1
         without ``supports_multiple_epochs``.
         """
         if scheduling.epochs > 1 and not self.supports_multiple_epochs:

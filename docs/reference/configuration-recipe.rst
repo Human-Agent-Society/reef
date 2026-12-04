@@ -22,6 +22,9 @@ Unknown fields fail validation.
    * - ``algorithm``
      - The options of the recipe's algorithm. Slime only.
      - The algorithm class's settings.
+   * - ``report``
+     - The report type, a ``package.module:ClassName`` of a ``Report`` class. Omit it to keep the recipe's own.
+     - The recipe class's ``report``.
 
 .. code:: yaml
 
@@ -49,7 +52,7 @@ Choose a ``recipe.implementation``:
 - A class such as ``my_pkg.method:MyRecipe`` loads from an installed package or a parent of the config directory. Existing ``PYTHONPATH`` entries take priority.
 - A bare name loads a preset from ``$REEF_RECIPE_CONFIG_DIR/<name>.yaml``. Presets contain literal deployment YAML. They can select the default recipe or a class that does not train weights.
 
-Only dotted classes accept ``samples``, ``jobs`` and the top-level ``pipeline`` and ``activation`` sections.
+Only dotted classes accept ``samples``, ``jobs``, ``report`` and the top-level ``pipeline`` and ``activation`` sections.
 The Reef server validates these settings and ``recipe.config.training-mode`` at startup. ``--print-config`` skips this validation.
 For backend job parameters see `Job parameters <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__.
 
@@ -58,7 +61,7 @@ Composite recipes
 
 Use ``reef.recipe.composite:CompositeRecipe`` for two or more components in one scenario.
 Each entry in ``recipe.config.components`` needs an ``implementation`` and ``config``.
-Put its ``pipeline`` inside that component's config.
+Put its ``pipeline`` inside that component's config, and its ``report`` beside its ``implementation``.
 
 All components share a model and training mode. At most one can train weights and one can evolve a harness.
 Set ``training.backend`` if a component trains weights. Otherwise set ``inference.upstream-model`` and omit ``training``.
@@ -70,6 +73,9 @@ Without this section, the ``evaluation`` class of a weight recipe, an ``Evaluati
 (`Write a recipe <../developer-guide/write-a-recipe.rst#the-evaluation-evaluation>`__). Its default is ``always``.
 The section names another rule in its place. Use ``never`` to keep new artifacts inactive.
 A scenario can override the rule through `scenario updates <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
+The resolved configuration that ``--print-config`` shows always has this section. For a weight recipe whose
+``evaluation`` is no rule itself, it names
+``reef.evaluation.activation:EvaluationActivation`` with ``config: {evaluation: <package.module:ClassName>}``.
 
 .. code:: yaml
 
@@ -88,7 +94,10 @@ The ``pipeline`` section
 Omit ``pipeline`` to use the recipe's classes. To replace the samples class or the jobs class of the recipe, set
 ``pipeline.samples.module`` or ``pipeline.jobs.module`` to a ``package.module:ClassName``. Their settings stay in
 ``recipe.samples`` or ``recipe.jobs``. The older keys ``record2sample`` and ``sample2job`` still load.
+In the resolved configuration that ``--print-config`` shows, each stage names its class, and ``report`` names the
+report type: the recipe's own when the file names none. For a recipe that trains weights, ``training.objectives`` names the
+recipe's algorithm classes by training backend. Set ``training.objectives`` to replace them.
 
 See `job size <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__,
-`staleness <../developer-guide/write-a-recipe.rst#the-samples-samples-service>`__ and
+`staleness <../developer-guide/write-a-recipe.rst#the-samples-control>`__ and
 `per-scenario overrides <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.

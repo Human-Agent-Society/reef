@@ -57,23 +57,23 @@ from recipes.beta.autoenvscaling.checks import CheckResult, PassRateBand
 from recipes.beta.autoenvscaling.designer import AgentTools, TaskVariant
 from recipes.beta.autoenvscaling.designer_credentials import CredentialHeldError
 from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm
+from reef.config.parsing import service_config_from_mapping
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import HarborTask, read_harbor_task
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
-from reef.recipe.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
-from reef.recipe.generated_tasks.generation import GenerationJob, complete_generation_count
-from reef.recipe.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
-from reef.recipe.generated_tasks.results import TaskRolloutResult, rollout_results
-from reef.recipe.generated_tasks.samples import DEFAULT_GENERATION_DEADLINE_SECONDS
 from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
+from reef.samples.generated_tasks.generation import GenerationJob, complete_generation_count
+from reef.samples.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
+from reef.samples.generated_tasks.results import TaskRolloutResult, rollout_results
+from reef.samples.generated_tasks.samples import DEFAULT_GENERATION_DEADLINE_SECONDS
 from reef.samples.generator import DuplicateTaskError, GeneratorError, WrittenTask
 from reef.samples.generator.harbor import ORACLE_TIMEOUT_S
 from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.train.objectives import NO_RECIPE_OBJECTIVES
 from reef.train.slime_backend import objectives as slime_objectives
-from reef.train.slime_backend.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.tinker_backend.objectives import resolve_objective
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "recipes/beta/autoenvscaling/examples"
@@ -871,7 +871,7 @@ def test_a_round_of_the_generated_task_recipe_runs_autoenvscaling_end_to_end(tmp
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    )
+    ).make_stage(context)
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
         # The end of the task job saves each task's training rewards, from the training component's rollout.
@@ -898,7 +898,7 @@ def test_an_outage_that_makes_no_task_leaves_the_round_incomplete_so_a_restart_g
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION, generation_attempts=2),
         task_generator=generator,
         generator_client=service,
-    )
+    ).make_stage(context)
     outcome = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     generation.close()
     assert not outcome.is_complete and "the sandbox did not start" in outcome.error
@@ -927,7 +927,7 @@ def test_a_task_whose_calibration_rollouts_cannot_run_leaves_the_generation_comp
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    )
+    ).make_stage(context)
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
         generation.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.5, 0.5)))

@@ -24,6 +24,7 @@ from reef.artifact import (
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.admission import ScenarioLimits
 from reef.control.scenario.live_objects import LiveObjects, RecipeChecks
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.workers.scenario_deletes import DELETES_QUEUE, request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core import ScenarioNotFoundError
@@ -32,9 +33,9 @@ from reef.core.reports import Report, ScoredRolloutReport
 from reef.recipe import Recipe
 from reef.samples.service import SAMPLES_QUEUE
 from reef.storage.coordination.work_queue import NewWork
-from reef.storage.sql.coordination import memory_coordination, open_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
-from reef.train.job_queue import (
+from reef.storage.sql.coordination.store import memory_coordination, open_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.train.service.worker import (
     CHECKS_QUEUE,
     JOBS_QUEUE,
     SCENARIO_DELETED_ERROR,
@@ -42,7 +43,6 @@ from reef.train.job_queue import (
     archive_item_id,
     job_records_content,
 )
-from reef.train.pipeline import TrainingPipeline
 
 
 def _dispatcher(tmp_path, *, allow_implicit_creation: bool = True) -> Dispatcher:
@@ -468,7 +468,7 @@ def test_scenario_limits_answer_409_and_503_over_http(tmp_path) -> None:
 def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_no_sample(
     tmp_path, monkeypatch, swept_by_the_test
 ) -> None:
-    """The samples service read the scenario's records and is about to write their samples when a delete marks the
+    """The samples worker read the scenario's records and is about to write their samples when a delete marks the
     scenario. The write checks the mark and stores nothing. Control's sweep, which runs meanwhile, archives the
     storage only after the selection ended, so a write that passed its check before the mark would be archived too."""
     component = StubTrainingComponent()
@@ -484,7 +484,7 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
     sweep_started = threading.Event()
     original = TrainingPipeline.write_record_samples
 
-    def marked_then_written(pipeline, group, record_ids, samples):
+    def marked_then_written(pipeline, group, record_ids, samples, *, stale):
         if not sweeping:
             request_cleanup(dispatcher.queue, "math")
             dispatcher.registry.archive_registration("math")
@@ -499,7 +499,7 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
                 )
             )
             assert [item.state for item in dispatcher.queue.items(DELETES_QUEUE)] in (["assigned"], ["running"])
-        return original(pipeline, group, record_ids, samples)
+        return original(pipeline, group, record_ids, samples, stale=stale)
 
     monkeypatch.setattr(TrainingPipeline, "write_record_samples", marked_then_written)
     try:

@@ -7,9 +7,9 @@ import pytest
 import yaml
 from tests.support.config_helpers import deployment_layout
 
+from reef.config.parsing import service_config_from_mapping
 from reef.deploy.execution import process_executor_selection, validate_processes
 from reef.deploy.inference import INFERENCE_COMPONENT_PROCESS
-from reef.deploy.service_config import service_config_from_mapping
 from reef.execution.executor.config import role_executor_settings, select_executor
 from reef.recipe.registry import recipe_class_for
 from reef.train.slime_backend.launch import SlimeDeployment, slime_arguments

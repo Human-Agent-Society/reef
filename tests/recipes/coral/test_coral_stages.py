@@ -9,16 +9,16 @@ from __future__ import annotations
 import pytest
 from tests.support.conversations import conversation
 
-from reef.core.trajectories import trajectory_reward
+from reef.core.trajectory.atif import trajectory_reward
 from reef.train.types import trajectory_groups
 
 reef_types = pytest.importorskip("reef.train.types", reason="requires a reef checkout")
 
 from recipes.beta.coral.jobs import CoralJobData
 from recipes.beta.coral.samples import ROOT_GROUP, CoralSamples, CoralSettings
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
-from reef.train.pipeline import TrainingPipeline
 from reef.train.types import JobData
 
 SCENARIO = "coral-demo"
@@ -28,7 +28,7 @@ def _processor(group_size=2):
     context = PipelineContext(SCENARIO)
     return TrainingPipeline(
         context,
-        record2sample=CoralSamples(context, CoralSettings(group_size=group_size)),
+        samples=CoralSamples(context, CoralSettings(group_size=group_size)),
         sample2job=CoralJobData(context, None, None),
     )
 
@@ -176,7 +176,7 @@ def test_report_without_coral_metadata_fails_explicitly():
                 payload={"score": 1.0, "references": ["i1"]},
             )
         )
-    assert processor.record2sample.releasable_record_ids().isdisjoint({"i1", "r-bare"})
+    assert processor.stage.releasable_record_ids().isdisjoint({"i1", "r-bare"})
 
 
 def test_group_size_floor():

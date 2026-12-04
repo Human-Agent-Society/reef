@@ -33,7 +33,7 @@ class TrajectorySample:
 
     The document is the single source of trajectory data. Reef-specific feedback, captured provider records and
     the training fields live in ``extra.reef``. A sample that a samples class makes carries no tokens: the
-    training component renders it (``reef.core.chat_rendering``) and writes the tokens into ``training``. A task
+    training component renders it (``reef.core.trajectory.rendering``) and writes the tokens into ``training``. A task
     rollout of a training component carries the exact tokens that its engine sampled. Full ATIF validation and
     algorithm-required fields belong to the consumer. A ``group_id`` names the comparison group of the trajectory
     within the job's data (``trajectory_groups``); None means an independent trajectory.
@@ -64,8 +64,8 @@ class TrajectorySample:
 
         Among its fields: ``reward`` and ``feedback``, the supplied or computed training signal;
         ``source_agent_record_id``, the primary source record; ``records``, the summary of each captured call
-        (``reef.core.trajectories.call_summary``); ``teacher`` and ``teacher_candidates``, the teacher requests of a
-        distillation stage (``reef.core.chat_rendering``); ``max_tokens``, the longest sample, in tokens, that a
+        (``reef.core.trajectory.atif.call_summary``); ``teacher`` and ``teacher_candidates``, the teacher requests of a
+        distillation stage (``reef.core.trajectory.rendering``); ``max_tokens``, the longest sample, in tokens, that a
         stage lets train; and ``training``.
         """
         extra = self.trajectory.get("extra") or {}
@@ -91,7 +91,7 @@ class TrajectorySample:
     def artifact_id(self) -> str | None:
         """The artifact that produced the trajectory: ``training.artifact_id``, which a rollout of a training component
         names, else the ``artifact_id`` of the last call that the trajectory recorded (``extra.reef.records``), or
-        None when it names none, as an upload does. The staleness check of the samples service reads it
+        None when it names none, as an upload does. The staleness check of control's samples worker reads it
         (``reef.samples.staleness.lags_behind``)."""
         named = self.training.get("artifact_id")
         if isinstance(named, str) and named:
@@ -188,7 +188,7 @@ class WrittenSamples:
     number, a non-negative int, and it is 0 exactly when ``kind`` is None.
 
     Purpose: the training pipeline sets ``JobData.written_samples`` when it writes a job's samples in batches, so
-    that it holds one batch and not the job (``reef.train.pipeline``). ``Jobs.job_parameters`` reads the kind
+    that it holds one batch and not the job (``reef.control.trainers.pipeline``). ``Jobs.job_parameters`` reads the kind
     from it, since it cannot read the samples.
     """
 
@@ -229,6 +229,23 @@ def sample_to_dict(sample: Sample) -> dict[str, Any]:
         "metadata": dict(sample.metadata),
         "files": None if sample.files is None else dataclasses.asdict(sample.files),
     }
+
+
+def sample_from_dict(value: Mapping[str, Any]) -> Sample:
+    """The sample that ``sample_to_dict`` wrote as ``value``.
+
+    Raise ``ValueError`` for an unknown sample kind, and ``KeyError`` or ``TypeError`` for a missing or malformed key.
+    """
+    if value["kind"] == "trajectory":
+        return TrajectorySample(value["trajectory"], value["group_id"], tuple(value["source_agent_record_ids"]))
+    if value["kind"] == "task":
+        return TaskSample(
+            Path(value["task_path"]),
+            tuple(value["source_agent_record_ids"]),
+            value["metadata"],
+            None if value["files"] is None else TaskFiles(**value["files"]),
+        )
+    raise ValueError(f"unknown job data sample kind {value['kind']!r}")
 
 
 @dataclass(frozen=True)
@@ -326,25 +343,7 @@ class JobData:
         its own checks.
         """
         try:
-            samples: list[Sample] = []
-            for entry in value["samples"]:
-                if entry["kind"] == "trajectory":
-                    samples.append(
-                        TrajectorySample(
-                            entry["trajectory"], entry["group_id"], tuple(entry["source_agent_record_ids"])
-                        )
-                    )
-                elif entry["kind"] == "task":
-                    samples.append(
-                        TaskSample(
-                            Path(entry["task_path"]),
-                            tuple(entry["source_agent_record_ids"]),
-                            entry["metadata"],
-                            None if entry["files"] is None else TaskFiles(**entry["files"]),
-                        )
-                    )
-                else:
-                    raise ValueError(f"unknown job data sample kind {entry['kind']!r}")
+            samples = [sample_from_dict(entry) for entry in value["samples"]]
             request_value = value["request"]
             request = (
                 None
@@ -403,8 +402,8 @@ class JobOutcome:
     ``finished`` or ``failed``; ``metrics`` is the component's telemetry for the whole job, a mapping that
     encodes as JSON and that Reef records without reading, such as a task job's ``rollout_rewards``;
     ``error`` is a non-empty string exactly when ``event`` is ``failed``. Purpose: the weight trainer's job
-    loop makes it when it commits a job's end and keeps the last one in its state; the samples service gives it to the
-    samples class (``Samples.job_ended``).
+    loop makes it when it commits a job's end and keeps the last one in its state; control's samples worker gives it to the
+    samples class's stage (``SampleStage.job_ended``).
     """
 
     job_id: str

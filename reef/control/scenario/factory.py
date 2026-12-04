@@ -37,6 +37,8 @@ from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.live_objects import LiveObjects, check_root_start, default_start, scenario_components
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
+from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers
+from reef.control.trainers.trainer import ComponentTrainer
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, RECORDS_COMPONENT, SnapshotComponents, snapshot_components
 from reef.core.errors import ReefError, ScenarioDeletedError
@@ -64,8 +66,6 @@ from reef.storage.scenario.commits import (
 from reef.storage.scenario.store import ScenarioStorage, ScenarioStore
 from reef.train.component import ScenarioRoot
 from reef.train.sample2job import NoJobData
-from reef.train.trainer import ComponentTrainer
-from reef.train.trainer_builder import ComponentTrainerSpecs, TrainerSpec, build_trainers
 from reef.train.training_requests import TrainingRequestQueue
 
 
@@ -250,7 +250,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
 
     - A ``HarnessEvolutionRecipe`` submits each step as a job of ``live.harness_component``.
     - A ``WeightTrainingRecipe`` submits jobs to ``live.training_component``, with its ``parameters_by_kind``.
-      In a dispatcher's ``live``, both are the jobs queue's views (``reef.train.job_queue.JobQueueComponent``).
+      In a dispatcher's ``live``, both are the jobs queue's views (``reef.train.service.worker.JobQueueComponent``).
     - Any other recipe only reads records.
 
     The trainer writes the data of each job to ``live.data_store``.
@@ -264,7 +264,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
         if live.harness_component is None:
             raise RecipeConfigError(
                 "harness evolution has no training component to run its jobs: the service builds one with "
-                "reef.api.assembly.with_harness_components"
+                "reef.api.assembly.server.with_harness_components"
             )
         job_component = live.harness_component
     elif isinstance(recipe, WeightTrainingRecipe):

@@ -1,8 +1,8 @@
 """Samples: what recorded traffic becomes in OpenClaw-RL, one judged turn as one sample.
 
 The agent sends no report. The method reads its whole signal from the model calls that Reef records. The samples
-service gives each record to ``OpenClawRLSamples`` in store order (``push``). The base class ``JudgedSamples``
-(``reef.samples.judging``) holds each record until its judgment is ready. The method is three steps, which this
+service gives each record to the stage of ``OpenClawRLSamples`` in store order. The stage of the base class
+``JudgedSamples`` (``JudgedStage``, ``reef.samples.judging``) holds each record until its judgment is ready. The method is three steps, which this
 file holds in this order:
 
 1. ``OpenClawRLJudging.observe``, for each record: find the session of a main turn (``sessions.py``). The next
@@ -48,13 +48,13 @@ from recipes.openclawrl.turns import (
     turn_job,
     turn_request_messages,
 )
-from reef.core.chat_rendering import TeacherRequest, trajectory_tools
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.trajectories import make_trajectory
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.rendering import TeacherRequest, trajectory_tools
 from reef.execution.jobs import BackgroundJobWorker
-from reef.samples import JudgedSamples, RecordJudging
+from reef.samples import JudgedSamples, JudgedStage, RecordJudging
 from reef.samples.context import PipelineContext
 from reef.train.types import TrajectorySample
 
@@ -144,7 +144,7 @@ class OpenClawRLJudging(RecordJudging):
         # What the judge actually saw, since the jobs class last wrote the PRM record file.
         self.judged: collections.Counter[str] = collections.Counter()
 
-    def observe(self, item: AgentRecord, now: float, stage: JudgedSamples) -> None:
+    def observe(self, item: AgentRecord, now: float, stage: JudgedStage) -> None:
         """Step 1, for each record: the session of a main turn, and the turn that just got its next state.
 
         Runs on the thread that reads the records and must not block. ``stage`` gives the verbs: ``retire`` a
@@ -268,10 +268,10 @@ class OpenClawRLJudging(RecordJudging):
 
 
 class OpenClawRLSamples(JudgedSamples):
-    """Step 3 of the method, and the stage that runs all three: one judged turn becomes one sample.
+    """Step 3 of the method, and the samples class whose stage runs all three: one judged turn becomes one sample.
 
     The sample is the turn's call as an ATIF trajectory, whose reply trains, with its teacher candidates in
-    ``extra.reef.teacher_candidates`` (``reef.core.chat_rendering.teacher_candidates``). Every trained sample carries
+    ``extra.reef.teacher_candidates`` (``reef.core.trajectory.rendering.teacher_candidates``). Every trained sample carries
     at least one teacher candidate; a declined or candidate-less judgment retires the turn. The training component
     renders the sample and its candidates, and the actor computes the student's top-K.
 

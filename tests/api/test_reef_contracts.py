@@ -32,12 +32,12 @@ from reef.harness.sync import HARNESS_COMPONENT, HarnessFiles
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceStream, RuntimeLoadMismatchError
 from reef.recipe import Recipe
+from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.samples import NoSamples
 from reef.samples.service import SAMPLES_QUEUE
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import TrainingCommit
-from reef.train.pipeline import PipelineSettings, PipelineSpec
 
 
 class ContractInferenceHandler(InferenceHandler):
@@ -211,7 +211,7 @@ def test_a_release_header_on_a_report_neither_selects_nor_binds_the_scenarios_st
 
 @pytest.mark.unit
 def test_the_dispatcher_builds_a_scenarios_trainers_from_the_served_recipe(tmp_path) -> None:
-    stages = PipelineSettings.from_setting(None, spec=PipelineSpec(record2sample=ServedRecipeSamples), environ={})
+    stages = PipelineSettings.from_setting(None, spec=PipelineSpec(samples=ServedRecipeSamples), environ={})
     dispatcher = Dispatcher(
         Recipe(name="tttd", pipeline_stages=stages),
         InMemoryRepositoryBackend.factory(),
@@ -223,7 +223,7 @@ def test_the_dispatcher_builds_a_scenarios_trainers_from_the_served_recipe(tmp_p
 
     # The scenario's one trainer runs the stages that the served recipe names.
     [component_trainer] = scenario.trainers
-    assert type(component_trainer.trainer.pipeline.record2sample) is ServedRecipeSamples
+    assert type(component_trainer.trainer.pipeline.samples) is ServedRecipeSamples
 
 
 @pytest.mark.unit
@@ -656,7 +656,7 @@ def commit_saved_version(dispatcher, scenario: str, version: str, root: Path) ->
 @pytest.mark.unit
 def test_a_commit_asks_the_samples_service_for_a_selection_of_each_trainer_that_trains(tmp_path) -> None:
     # A commit can end a job, and the job's end can make background work due, such as the next round of generated
-    # tasks. No record arrives to ask the samples service for it.
+    # tasks. No record arrives to ask the samples worker for it.
     dispatcher = weight_dispatcher(tmp_path)
     trains = SimpleNamespace(component="weights", trainer=SimpleNamespace(trains=True))
     idle = SimpleNamespace(component="harness", trainer=SimpleNamespace(trains=False))

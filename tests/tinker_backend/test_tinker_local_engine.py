@@ -14,25 +14,25 @@ from tests.support.config_helpers import connect_training_objects
 from tests.support.job_data import job_data_ref
 from tests.support.runtime_stubs import RunningEngines
 
-from reef.api.serving import serving_runtime_config
+from reef.api.assembly.serving import serving_runtime_config
 from reef.artifact.artifact import Artifact
+from reef.config.loading import DeployConfigError
+from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
-from reef.deploy.config_utils import DeployConfigError
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
 from reef.deploy.training import local_model_required
 from reef.inference.interfaces import InferenceBackend, InferenceHandler
 from reef.inference.remote.runtime import RemoteServingRuntimeFactory
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
-from reef.tinker.weights import TinkerSamplerWeights
+from reef.integration.tinker.weights import TinkerSamplerWeights
 from reef.train.component import TrainingJob, job_id_for
 from reef.train.objectives import RecipeObjectives
-from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
+from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.component import TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment
-from reef.train.tinker_backend.losses import ImportanceSamplingLoss
+from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 from reef.train.tinker_backend.signals import TrainingSignal
 from reef.train.types import JobData, TrajectorySample
 
@@ -214,7 +214,7 @@ def serving_config(config):
 def build(config, monkeypatch, engines):
     """The component and serving runtime the Reef server builds, over the SDK double and the engine double."""
     monkeypatch.setattr("reef.train.tinker_backend.client.TinkerSDKClient", RemoteClient)
-    monkeypatch.setattr("reef.tinker.sampling.TinkerSDKSampler", UnusedSampler)
+    monkeypatch.setattr("reef.integration.tinker.sampling.TinkerSDKSampler", UnusedSampler)
     seen = {}
 
     def serve(factory, config, model_path, recipe_config, environ):
@@ -228,8 +228,10 @@ def build(config, monkeypatch, engines):
         return runtime
 
     monkeypatch.setattr(RemoteServingRuntimeFactory, "__call__", serve)
+    # The deployment names the test's algorithm in training.objectives, in place of the recipe's.
+    config = {**config, "reef": {**config["reef"], "training_objectives": {"tinker": OBJECTIVES["tinker"].to_json()}}}
     component, inference = connect_training_objects(
-        service_config_from_mapping(config), model_path="Qwen/Qwen3-8B", default_parameters={}, objectives=OBJECTIVES
+        service_config_from_mapping(config), model_path="Qwen/Qwen3-8B", default_parameters={}, objectives={}
     )
     # The test runs the jobs in this process, as the training service does.
     component.start_jobs()
@@ -281,7 +283,7 @@ def test_local_engines_run_on_an_inference_component_that_reef_serve_starts(tmp_
     assert not local_model_required(config)
     serving = serving_config(config)
     assert serving["type"] == "remote_serving" and serving["artifact_format"] == ENGINE_ADAPTERS.to_dict()
-    assert serving["weights"]["module"] == "reef.tinker.weights:TinkerSamplerWeights"
+    assert serving["weights"]["module"] == "reef.integration.tinker.weights:TinkerSamplerWeights"
     assert serving["remote"]["url"] == url and serving["engine"] == "sglang"
     assert (serving["num_gpus"], serving["tensor_parallel_size"]) == (2, 1)
 
@@ -296,6 +298,7 @@ def test_remote_engines_keep_the_section_and_start_no_local_component(tmp_path):
         "startup_timeout_s": 3600.0,
         "model_path": "Qwen/Qwen3-8B",
         "slot_urls": [],
+        "shared_filesystem": False,
     }
     assert serving_config(config)["remote"] == config["reef"]["inference_remote"]
 
@@ -391,7 +394,7 @@ def test_engines_serve_tinker_adapters_only_on_an_engine_that_loads_them(tmp_pat
     for name in TOKENS:
         monkeypatch.setenv(name, f"{name.lower()}-value")
     monkeypatch.setattr("reef.train.tinker_backend.client.TinkerSDKClient", RemoteClient)
-    monkeypatch.setattr("reef.tinker.sampling.TinkerSDKSampler", UnusedSampler)
+    monkeypatch.setattr("reef.integration.tinker.sampling.TinkerSDKSampler", UnusedSampler)
     raw = remote_engine_config(tmp_path)
     monkeypatch.setenv("GPU_HOST_TOKEN", "gpu-host-token")
     raw["inference"]["backend"] = "vllm"

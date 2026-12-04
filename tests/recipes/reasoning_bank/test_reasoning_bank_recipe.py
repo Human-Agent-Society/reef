@@ -17,19 +17,20 @@ from tests.support.samples_service import make_samples
 
 from recipes.reasoning_bank import ReasoningBank, ReasoningBankRecipe, RunSamples
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.reports import ScoredRolloutReport
-from reef.core.trajectories import make_trajectory, source_record_id
+from reef.core.trajectory.atif import make_trajectory, source_record_id
 from reef.evaluation.harness import NoEvaluationPolicy
 from reef.harness.adapters import get_adapter
 from reef.recipe import RecipeConfigError
 from reef.recipe.config import recipe_config_from_file_layout
 from reef.recipe.loading import load_recipe
 from reef.recipe.registry import recipe_class_for
+from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
 from reef.samples.traces import TraceSamples
 from reef.train.harness_backend import Workspace
-from reef.train.pipeline import PipelineSettings
 from reef.train.sample2job.traces import TraceJobData
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "recipes" / "reasoning_bank" / "examples" / "serve.yaml"
@@ -73,8 +74,8 @@ def test_the_recipe_names_one_class_for_each_service_and_the_example_names_only_
     assert isinstance(recipe, ReasoningBankRecipe)
     # control and samples: a report with a score, one sample for each recorded run, and one run for each job.
     assert recipe.report_type is ScoredRolloutReport
-    pipeline = recipe.stages().build(PipelineContext("s"))
-    assert (type(pipeline.record2sample), type(pipeline.sample2job)) == (RunSamples, TraceJobData)
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
+    assert (type(pipeline.samples), type(pipeline.sample2job)) == (RunSamples, TraceJobData)
     assert pipeline.sample2job.job_samples == 1
     # training: the recipe's method, with the example's config.
     method = configured_component(recipe).method
@@ -87,7 +88,7 @@ def test_a_deployment_may_name_the_stage_of_reported_runs_and_no_other_method() 
     reported = recipe_config_from_file_layout(
         {**example_file(), "pipeline": {"record2sample": {"module": "reef.samples.traces:TraceSamples"}}}
     )
-    assert load_recipe(ReasoningBankRecipe, reported, {}).stages().record2sample.plugin_class is TraceSamples
+    assert load_recipe(ReasoningBankRecipe, reported, {}).stages().samples.plugin_class is TraceSamples
     # The method keeps its name in the package, so a deployment may still name it.
     named = recipe_config_from_file_layout(example_file())
     named["evolution"]["method"]["module"] = "recipes.reasoning_bank:ReasoningBank"
@@ -106,7 +107,7 @@ def test_each_call_that_ends_a_run_is_one_sample_and_one_job_as_the_method_reads
         recorded_call("i4", "sum the column"),
     ]
     stages = PipelineSettings.from_setting(None, spec=ReasoningBankRecipe.pipeline_spec(), environ={})
-    processor = stages.build(PipelineContext("s"))
+    processor = TrainingPipeline.of(stages, PipelineContext("s"))
     for call in calls:
         processor.push(call)
     # A call that ends with a tool call, and a call without a user prompt, make no sample. Each run is one job.

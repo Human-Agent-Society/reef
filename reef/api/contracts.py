@@ -1,7 +1,7 @@
 """The service contracts of Reef: every service, every work queue between them, and what a recipe adds to each.
 
-A deployment runs seven services (``reef.execution.workers.SERVICE_NAMES``). ``reef serve`` runs all of them in one
-process; ``reef serve --service NAME`` runs one (``reef.api.services``). Services never call each other: they share
+A deployment runs six services (``reef.execution.workers.SERVICE_NAMES``). ``reef serve`` runs all of them in one
+process; ``reef serve --service NAME`` runs one (``reef.api.assembly.services``). Services never call each other: they share
 one store, and a service asks another for work by adding an item to a work queue of that store. ``SERVICES`` says
 what each service does, which HTTP routes it answers, which stores it uses and what a recipe adds to it. ``QUEUES``
 holds the contract of every queue (``reef.storage.coordination.contracts.QueueContract``): its items, who adds them
@@ -23,13 +23,13 @@ from dataclasses import dataclass
 from reef.control.operations.harness_imports import HARNESS_SYNC_CONTRACT
 from reef.control.workers.scenario_deletes import SCENARIO_DELETES_CONTRACT
 from reef.core.values import require_text
-from reef.evaluation.rollout_worker import EVALUATIONS_CONTRACT
+from reef.evaluation.service.worker import EVALUATIONS_CONTRACT
 from reef.execution.workers import SERVICE_NAMES
 from reef.samples.service.worker import SAMPLES_CONTRACT
 from reef.storage.coordination.contracts import QueueContract
 from reef.storage.coordination.served_models import INFERENCE_OWNER_CONTRACT, SERVING_CONTRACT
 from reef.storage.data.queue import DATA_CONTRACT, DATA_SYNC_CONTRACT
-from reef.train.job_queue import CHECKS_CONTRACT, JOBS_CONTRACT
+from reef.train.service.worker import CHECKS_CONTRACT, JOBS_CONTRACT
 from reef.train.training_requests import TRAINING_REQUESTS_CONTRACT
 
 
@@ -82,8 +82,9 @@ SERVICES: tuple[ServiceContract, ...] = (
     ServiceContract(
         name="control",
         summary=(
-            "Owns the scenarios: it accepts records and reports, runs the trainers that turn samples into training "
-            "jobs, commits new versions, decides which version serves, and queues work for the other services."
+            "Owns the scenarios and runs their recipes: it accepts records and reports, turns new records into "
+            "samples, runs the trainers that turn samples into training jobs, commits new versions, decides which "
+            "version serves, and queues work for the other services."
         ),
         http=(
             "The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status "
@@ -92,13 +93,14 @@ SERVICES: tuple[ServiceContract, ...] = (
         ),
         stores=(
             "scenario storage: records, commits and settings",
-            "data store: samples and training job data",
+            "data store: writes samples, and training job data",
             "artifact repository: commits and activation",
             "coordination store: served models, the control lease and the work queues",
         ),
         recipe=(
-            "The report type (``Recipe.report``) and the class that makes the data of a job (``Recipe.jobs``). The "
-            "deployment's activation rule decides whether a new version serves."
+            "The report type (``Recipe.report``), the class that makes the samples (``Recipe.samples``) with the "
+            "task generator of a generated-task recipe, and the class that makes the data of a job (``Recipe.jobs``). "
+            "The deployment's activation rule decides whether a new version serves."
         ),
         lease="Needs the control lease. Standbys wait for it; an instance that loses it stops.",
         scaling=(
@@ -127,15 +129,6 @@ SERVICES: tuple[ServiceContract, ...] = (
             "Any number of replicas answer requests. One of them owns the engines; when it stops, another replica "
             "takes the ``inference-owner`` item and starts the engines of each scenario again."
         ),
-    ),
-    ServiceContract(
-        name="samples",
-        summary="Reads new records and turns them into training samples with the recipe's samples class.",
-        http="None besides ``GET /healthz``.",
-        stores=("scenario storage: reads records", "data store: writes samples"),
-        recipe="The class that makes the samples (``Recipe.samples``), and the task generator of a generated-task recipe.",
-        lease="No control lease.",
-        scaling="Any number of replicas. Each trainer of a scenario has one selection at a time.",
     ),
     ServiceContract(
         name="training",

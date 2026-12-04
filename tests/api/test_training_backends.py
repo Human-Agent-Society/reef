@@ -19,15 +19,17 @@ from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.trainers import recipe_trainer
 from tests.support.training_deployment import LocalDeployment
 
-from reef.api.assembly import _training_recipe
-from reef.api.settings import ServiceSettings
+from reef.api.assembly import server as assembly
+from reef.api.assembly.server import _training_recipe
+from reef.config.loading import DeployConfigError
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.core import plugins
 from reef.core.errors import RuntimeConfigError
 from reef.deploy import training
-from reef.deploy.config_utils import DeployConfigError
 from reef.deploy.inference import command_line_config
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
+from reef.train.objectives import RecipeObjectives
 
 BACKEND = "tests.support.training_deployment:LocalDeployment"
 RECIPE = "recipes.sao.recipe:SAORecipe"
@@ -48,7 +50,7 @@ def test_cli_and_yaml_select_the_same_in_process_topology_and_runtime(tmp_path):
         "training.backend": BACKEND,
         "training.options.lora-rank": "16",
         "training.options.checkpoint-layers": "false",
-        "pipeline.record2sample.config.realign_threshold": "2",
+        "pipeline.samples.config.realign_threshold": "2",
     }
     file_config, _ = resolve_deployment_config(deployment(), overrides, tmp_path / "serve.yaml")
     cli_config, _ = resolve_deployment_config(command_line_config({}), overrides, tmp_path / "cli")
@@ -156,7 +158,7 @@ def test_a_failed_recipe_build_closes_the_component_and_shuts_down_its_runtime(t
     def refuse(*args, **kwargs):
         raise ValueError("bad recipe config")
 
-    monkeypatch.setattr("reef.api.assembly.load_recipe", refuse)
+    monkeypatch.setattr("reef.api.assembly.server.load_recipe", refuse)
     with pytest.raises(ValueError, match="bad recipe config"):
         _training_recipe(SAORecipe, service_config_from_mapping(config), {}, runs_training=True)
     assert Path(f"{marker}.closed").exists()
@@ -189,7 +191,10 @@ def test_in_process_serving_boots_on_cpu_without_loading_slime_or_ray(tmp_path):
     script = """
 import sys
 SLIME_OBJECTIVE_MODULES = {
-    'reef.train.slime_backend.' + name for name in ('algorithm', 'objectives', 'policy_rows', 'schedule', 'signals')
+    'reef.train.slime_backend.' + name
+    for name in (
+        'objectives', 'objectives.base', 'objectives.loss_families', 'policy_rows', 'schedule', 'signals'
+    )
 }
 class NoGPU:
     def find_spec(self, fullname, path=None, target=None):
@@ -254,9 +259,9 @@ class NoTrainingStack:
         if fullname.split('.')[0] in BLOCKED:
             raise RuntimeError('unexpected training dependency: ' + fullname)
 sys.meta_path.insert(0, NoTrainingStack())
-from reef.api.services import build_service_app
+from reef.api.assembly.services import build_service_app
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
+from reef.config.parsing import service_config_from_mapping
 directory = Path(sys.argv[1])
 raw = {
     'recipe': {'implementation': 'recipes.sao.recipe:SAORecipe'},
@@ -291,3 +296,44 @@ assert 'reef.train.slime_backend.facts' in sys.modules
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+class ComponentConfigReadError(Exception):
+    """Raised by ``RecordingDeployment`` with the objectives that it was given."""
+
+
+class RecordingDeployment:
+    """A training deployment that stops at its component config and reports the objectives it got."""
+
+    def component_config(self, settings, *, default_parameters, objectives):
+        raise ComponentConfigReadError(objectives)
+
+
+def test_training_objectives_replace_the_recipe_s_objectives(monkeypatch):
+    monkeypatch.setattr(assembly, "training_deployment_for", lambda name: RecordingDeployment())
+    configured = {"objectives": {"mine": "my_pkg.algorithm:MyAlgorithm"}, "loss_families": {}}
+    settings = ServiceSettings(recipe="recipe", model_path="model", training_objectives={"slime": configured})
+    declared = {"slime": RecipeObjectives({"other": "my_pkg.algorithm:OtherAlgorithm"})}
+    with pytest.raises(ComponentConfigReadError) as read:
+        assembly.connect_weight_objects(
+            settings, model_path="model", default_parameters={}, objectives=declared, runs_training=False
+        )
+    assert read.value.args[0] == {"slime": RecipeObjectives({"mine": "my_pkg.algorithm:MyAlgorithm"})}
+    # Without training.objectives, the recipe's own reach the component.
+    with pytest.raises(ComponentConfigReadError) as read:
+        assembly.connect_weight_objects(
+            ServiceSettings(recipe="recipe", model_path="model"),
+            model_path="model",
+            default_parameters={},
+            objectives=declared,
+            runs_training=False,
+        )
+    assert read.value.args[0] == declared
+    with pytest.raises(ValueError, match=r"training\.objectives\.slime must be an object"):
+        assembly.connect_weight_objects(
+            ServiceSettings(recipe="recipe", model_path="model", training_objectives={"slime": "mine"}),
+            model_path="model",
+            default_parameters={},
+            objectives=declared,
+            runs_training=False,
+        )

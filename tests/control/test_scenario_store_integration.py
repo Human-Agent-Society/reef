@@ -13,10 +13,12 @@ import pytest
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.trainers.trainer import Trainer
 from reef.control.workers.scenario_deletes import DELETES_QUEUE
 from reef.core.errors import ScenarioDeletedError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.recipe.base import Recipe
+from reef.recipe.stages import PipelineSpec
 from reef.samples import NoSamples
 from reef.samples.context import PipelineContext
 from reef.storage.data.store import DataStore
@@ -26,11 +28,9 @@ from reef.storage.scenario.evaluations import EvaluationStore
 from reef.storage.scenario.records import RecordRetention, RecordStore
 from reef.storage.scenario.samples import TrainingState
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.data import SQLiteDataStore
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
-from reef.train.pipeline import PipelineSpec
-from reef.train.trainer import Trainer
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.types import TrainingCommit
 
 
@@ -143,7 +143,7 @@ class FailingStageRecipe(Recipe):
 
     @classmethod
     def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(record2sample=FailingSamples)
+        return PipelineSpec(samples=FailingSamples)
 
 
 class IncompleteRecords(RecordStore):

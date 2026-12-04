@@ -1,6 +1,6 @@
 """Samples, the data of one SDPO job: one complete sampling step with the request that each teacher reads.
 
-Control calls ``SDPOJobData.make_job_data`` with the samples of one step, which the samples service made
+Control calls ``SDPOJobData.make_job_data`` with the samples of one step, which control made
 (``samples.py``). This is where SDPO's demonstration comes from. The attempts at one question are siblings, and
 the reply of the first correct sibling is the demonstration for the others. No client sends a demonstration.
 
@@ -20,10 +20,10 @@ from dataclasses import dataclass
 from typing import Any, Self
 
 from recipes.sdpo.samples import SDPOSamples
-from reef.core.chat_rendering import TeacherRequest
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError
-from reef.core.trajectories import trajectory_reward
+from reef.core.trajectory.atif import trajectory_reward
+from reef.core.trajectory.rendering import TeacherRequest
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 from reef.train.sample2job import Jobs, JobsSettings

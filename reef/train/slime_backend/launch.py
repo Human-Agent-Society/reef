@@ -3,7 +3,7 @@
 Slime trains in the Reef server's process: the runtime factory builds a
 ``SlimeTrainingComponent`` that owns its Ray session and training workers.
 Serving is not Slime's: the deployment's ``inference`` section configures it
-(``reef.api.serving``), and an activated checkpoint reaches the
+(``reef.api.assembly.serving``), and an activated checkpoint reaches the
 serving engines as files. Each job runs in a driver of its own, which Slime
 places. Slime's native options in ``training.options`` reach it unread,
 including those of the rollout engines that a task job's rollouts call
@@ -29,8 +29,8 @@ from reef.train.component import TrainingBackendFacts, TrainingComponent, Traini
 from reef.train.deployment import TrainingDeployment
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.slime_backend.facts import SlimeFacts
-from reef.train.slime_backend.loss_families import loss_family_reference, resolve_loss_family
 from reef.train.slime_backend.objectives import OBJECTIVES_KEY, resolve_objective
+from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
 
 
 def require_ray_roles(config: dict[str, Any], *roles: str, backend: str) -> None:

@@ -39,7 +39,7 @@ from recipes.reasoning_bank.memory import (
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.core.prompts import untrusted_text
-from reef.core.trajectories import atif_messages
+from reef.core.trajectory.atif import atif_messages
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree.checks import directive_shaped, secret_shaped
 from reef.train.harness_backend import HarnessAlgorithm, HarnessJob, Trace
@@ -129,10 +129,11 @@ class ReasoningBank(HarnessAlgorithm):
         judge, extractor = services.models[settings.judge_model], services.models[settings.extract_model]
         bank_path = workspace.state / MEMORY_FILE
         bank = read_bank(bank_path)
-        known = {item.slug for item in bank}
+        # A bank item written before the current slug rule keeps its old slug, so it is known by both slugs.
+        known = {slug for item in bank for slug in (item.slug, slug_of(item.title))}
         traces = workspace.traces()
         # 1. Choose the runs among the job's traces, at most max_traces_per_step. For recorded traffic, RunSamples
-        #    applied the same rule in the samples service.
+        #    applied the same rule in control.
         runs = self.runs_of(traces)
         outcomes = dict.fromkeys(OUTCOMES, 0)
         learned: list[str] = []
@@ -141,7 +142,7 @@ class ReasoningBank(HarnessAlgorithm):
             text = trace_text(trace)
             try:
                 # 2. Label the run a success or a failure: by its score, else by the judge model. The label is the
-                #    samples service's concern; label() says why it stays in the method.
+                #    samples class's concern; label() says why it stays in the method.
                 outcome = self.label(trace, text, judge)
                 outcomes[outcome] += 1
                 # 3. Extract: the extractor model writes the memory items of the run, at most max_items_per_trace.
@@ -193,7 +194,7 @@ class ReasoningBank(HarnessAlgorithm):
 
         A run is a trace with a task and a score or a final reply. A model call that ends on a tool call is the
         middle of a run, so it has no reply, and the call that ends with the reply carries the whole run.
-        ``RunSamples`` applies the same rule to recorded traffic in the samples service, so a job of the recipe
+        ``RunSamples`` applies the same rule to recorded traffic in control, so a job of the recipe
         holds only runs. The method keeps the rule for the traces that pass no ``RunSamples``: the runs that the
         backend rolls out in an offline job, and the samples of another stage that a deployment names.
         """
@@ -208,7 +209,7 @@ class ReasoningBank(HarnessAlgorithm):
 
         Raise ``ReplyError`` for a judge reply that is not the asked JSON.
 
-        The label reads one run alone, so it is the concern of the samples service. It stays in the method for
+        The label reads one run alone, so it is the concern of the samples class. It stays in the method for
         three reasons. A samples stage gets its own config and the ``PipelineContext``, which holds no model: it
         cannot call ``services.models[judge_model]``, which is the served model on Reef's evaluation route or an
         ``evolution.models`` entry, under the job's call budget and in the job's call record. The runs that an
@@ -259,11 +260,15 @@ def screen(items: Sequence[MemoryItem]) -> list[MemoryItem]:
 
 
 def consolidate(bank: Sequence[MemoryItem], items: Sequence[MemoryItem]) -> list[MemoryItem]:
-    """``bank`` with each item of ``items`` at its end, in order; an item whose slug the bank holds replaces that
-    item, so each slug names one item."""
+    """``bank`` with each item of ``items`` at its end, in order. An item replaces each bank item whose slug, or the
+    slug of whose title, is the item's slug, so each slug names one item.
+
+    The slug of a bank item's title differs from its stored slug only for an item that an older slug rule named. A
+    reused title then still replaces that item.
+    """
     merged = list(bank)
     for item in items:
-        merged = [kept for kept in merged if kept.slug != item.slug] + [item]
+        merged = [kept for kept in merged if item.slug not in (kept.slug, slug_of(kept.title))] + [item]
     return merged
 
 

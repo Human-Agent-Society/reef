@@ -19,8 +19,8 @@ from numbers import Real
 from typing import Any
 
 from reef.core.job_data import JobData, TrajectorySample, trajectories
-from reef.core.trajectories import source_record_id, trajectory_reward
-from reef.train.slime_backend.algorithm import OLDER_FLAGS, SlimeAlgorithm
+from reef.core.trajectory.atif import source_record_id, trajectory_reward
+from reef.train.slime_backend.objectives.base import OLDER_FLAGS, SlimeAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
@@ -177,7 +177,7 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
         """Shape one Reef sample into this family's 6-column wire row.
 
         Outbound mirror of ``build_rollout_data``. The teacher candidates are those that the component rendered
-        (``reef.core.chat_rendering.rendered_job_data``).
+        (``reef.core.trajectory.rendering.rendered_job_data``).
         """
         return [
             source_record_id(sample),

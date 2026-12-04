@@ -26,9 +26,9 @@ from tests.support.distill_worker_cpu import (
 
 from recipes.opd.slime import worker
 from recipes.opd.slime.algorithm import OpdAlgorithm, OpdSettings
-from reef.train.slime_backend.distill import TEACHER_BATCH_KEYS, objective
-from reef.train.slime_backend.distill.teacher import TEACHER_TAG
-from reef.train.slime_backend.loss_families import resolve_objective_paths
+from reef.train.slime_backend.objectives.distill import TEACHER_BATCH_KEYS, objective
+from reef.train.slime_backend.objectives.distill.teacher import TEACHER_TAG
+from reef.train.slime_backend.objectives.loss_families import resolve_objective_paths
 
 TOP_K_KEYS = TEACHER_BATCH_KEYS[1:]
 CHECKPOINT = "/models/teacher"

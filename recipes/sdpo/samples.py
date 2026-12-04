@@ -1,6 +1,6 @@
 """Samples: what the reports of one SDPO sampling step become, one sample for each attempt.
 
-The samples service gives ``SDPOSamples`` each stored report with the model call that it references. Two classes
+Control gives ``SDPOSamples`` each stored report with the model call that it references. Two classes
 of this module run there:
 
 - ``SDPOGrouping`` holds the reports of one sampling step together until the step's grid is complete. SDPO needs
@@ -10,7 +10,7 @@ of this module run there:
 
 The stage does not write the teacher's request, because one report does not know the other attempts of its step.
 Control writes it when it builds the data of the job (``jobs.py``). The stage renders no tokens: the training
-service renders the requests with the model's chat template (``reef.core.chat_rendering``).
+service renders the requests with the model's chat template (``reef.core.trajectory.rendering``).
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from typing import Any
 from recipes.sdpo.report import SDPOReport
 from reef.core.config import config_option
 from reef.core.job_data import TrajectorySample
-from reef.core.trajectories import make_trajectory
+from reef.core.trajectory.atif import make_trajectory
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.distill import student_call, student_sample

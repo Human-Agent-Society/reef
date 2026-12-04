@@ -29,6 +29,7 @@ from tests.support.harness_service import (
     job_backend,
     seed_root,
 )
+from tests.support.harness_stages import harness_stages, records_pipeline, reports_pipeline
 from tests.support.polling import became_true
 from tests.support.records import item_records, memory_records
 from tests.support.runtime_stubs import (
@@ -42,34 +43,35 @@ from tests.support.runtime_stubs import (
 from tests.support.samples_service import make_samples as produce_samples
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples, threshold_pipeline
-from tests.train.test_harness_evolve_stages import harness_stages, records_pipeline, reports_pipeline
+from tests.support.trainers import give_requests
 
 from reef.api.app import create_app
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
-from reef.core.trajectories import source_record_id
+from reef.core.trajectory.atif import source_record_id
 from reef.harness.tree import TreePatch
 from reef.recipe import Recipe
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.harness import HarnessEvolutionRecipe
+from reef.recipe.stages import PipelineSpec
 from reef.samples.context import PipelineContext
 from reef.samples.traces import InferenceSamples
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.samples import CONSUMED_SAMPLE_PREFIX
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.data import SQLiteDataStore
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.backend import ArtifactTextFiles, ComponentArtifacts
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs import JobLoop, JobLoopState
 from reef.train.manager import MANAGER_REQUEST_PREFIX, MANAGER_SESSION, Train, TrainFrom, TrainingManager
-from reef.train.pipeline import PipelineSpec, TrainingPipeline
 from reef.train.sample2job import Jobs
-from reef.train.trainer import Trainer
 from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import JobData, Sample
 
@@ -111,7 +113,7 @@ TEST_REQUESTS: list[ScenarioTrainingRequests] = []
 def make_samples(trainer):
     """Give ``trainer`` the test's queued requests, then make the samples of its new records."""
     for training_requests in TEST_REQUESTS:
-        training_requests.give([trainer])
+        give_requests(training_requests, trainer)
     return produce_samples(trainer)
 
 
@@ -439,7 +441,7 @@ def test_a_weight_stage_in_manual_trains_the_samples_that_a_request_names():
     context = PipelineContext("s", training_mode="manual")
     pipeline = TrainingPipeline(
         context,
-        record2sample=InferenceSamples(),
+        samples=InferenceSamples(),
         sample2job=WeightJobData(context, None, None),
     )
     pipeline.push(inference("a"))
@@ -483,7 +485,7 @@ def test_status_shows_how_far_a_partly_filled_batch_still_has_to_go():
     context = PipelineContext("s", training_mode="auto")
     pipeline = TrainingPipeline(
         context,
-        record2sample=InferenceSamples(),
+        samples=InferenceSamples(),
         sample2job=CountedJobData(context, 6, None),
     )
     assert pipeline.status() == {"ready_samples": 0, "buffer_size": 6}
@@ -510,7 +512,7 @@ def test_processor_uses_shared_data_and_one_batch_assembly_hook(records, build, 
     def trajectory_pipeline(context, job_samples=None):
         return TrainingPipeline(
             context,
-            record2sample=InferenceSamples(),
+            samples=InferenceSamples(),
             sample2job=TrajectoryJobData(context, None, job_samples),
         )
 
@@ -764,7 +766,7 @@ def raising_method(calls, *, poison="poison", error="poison method", with_traces
 def test_a_step_whose_evaluation_raised_keeps_its_candidate_and_says_where_it_failed(tmp_path, open_dispatcher):
     """The candidate reached its evaluation and the scorer raised: the skip row says the step failed during its
     evaluation, and keeps the candidate's change and the method's notes, so the pages show what was tried."""
-    from reef.api.artifact_page import failed_words
+    from reef.api.pages.artifact import failed_words
 
     def method(workspace, services):
         workspace.write_tree(workspace.tree().apply(TreePatch(changed_rules("marker rules\n"))))
@@ -860,7 +862,7 @@ def test_a_failed_request_is_skipped_alone_and_its_units_wait_for_the_next_reque
             for record in current.store.history()
             if record.metrics is not None and "training_request" in record.metrics
         )
-        # The skip row consumed the request and no sample. The samples service reads the exchange's records
+        # The skip row consumed the request and no sample. The samples worker reads the exchange's records
         # on its own; when it stored their sample before the skip, the skip consumes those records too.
         assert "poison" in skip.consumed_ids
         assert skip.consumed_ids <= {"poison", "a", "report-a"}
@@ -1535,14 +1537,14 @@ def test_every_mode_keeps_the_samples_beyond_the_next_job_for_later_jobs(caplog,
                 )
             )
 
-        with caplog.at_level(logging.WARNING, logger="reef.train.pipeline"):
+        with caplog.at_level(logging.WARNING, logger="reef.control.trainers.pipeline"):
             for index in range(20):
                 fail(index)
         # Every ready unit is saved as items, which consumes its records; nothing is released untrained.
-        assert processor.record2sample.ready_units == {}
-        retention = processor.record2sample.releasable_record_ids()
+        assert processor.stage.ready_units == {}
+        retention = processor.stage.releasable_record_ids()
         assert {f"inf-{i}" for i in range(20)} | {f"rep-{i}" for i in range(20)} <= retention
-        assert not [record for record in caplog.records if record.name == "reef.train.pipeline"]
+        assert not [record for record in caplog.records if record.name == "reef.control.trainers.pipeline"]
         if mode == "manual":
             # The client chooses the oldest sample for each request.
             processor.queue_requests([request("do-it", sample_ids_of(processor, "inf-0"))])

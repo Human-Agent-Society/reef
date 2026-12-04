@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from reef.config.layout import default_activation
 from reef.core.activation import MadeArtifact
 from reef.core.config import config_option
 from reef.core.evaluation import (
@@ -22,22 +23,22 @@ from reef.core.evaluation import (
 )
 from reef.core.job_data import JobData, Sample, SampleKind
 from reef.core.plugins import PluginConfigError, PluginSettings
-from reef.core.reports import Report
+from reef.core.reports import Report, TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
 from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
 from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
-from reef.samples import GroupDecision, NoSamples, ReportContext, ReportGrouping, ReportSamples, Samples, SkippedReport
+from reef.recipe.stages import PipelineSpec
+from reef.samples import GroupDecision, NoSamples, ReportContext, ReportGrouping, ReportSamples, SkippedReport
 from reef.samples.context import PipelineContext
 from reef.testing import OfflinePipeline
 from reef.train.objectives import RecipeObjectives, declared_algorithms
-from reef.train.pipeline import PipelineSpec
 from reef.train.sample2job import DistillJobData, Jobs, JobsSettings, NoJobData
 from reef.train.slime_backend import objectives as slime_objectives
-from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.signals import TrainingSignal as SlimeSignal
-from reef.train.tinker_backend.losses import TinkerAlgorithm
+from reef.train.step_scheduling import StepScheduling
+from reef.train.tinker_backend.objectives.base import TinkerAlgorithm
 
 
 @dataclass(frozen=True)
@@ -183,7 +184,7 @@ def test_the_declared_classes_are_what_each_service_reads() -> None:
     # control: the report type.
     assert recipe.report_type is ScoredReport
     # samples and control: the two stages.
-    assert DeclaredRecipe.pipeline_spec() == PipelineSpec(record2sample=KeptRuns, sample2job=NewestFirst)
+    assert DeclaredRecipe.pipeline_spec() == PipelineSpec(samples=KeptRuns, sample2job=NewestFirst)
     # training: each job names the algorithm, and each backend imports its class by reference.
     assert DeclaredRecipe.default_parameters() == {"trajectory": {"objective": "mine"}, "task": {"objective": "mine"}}
     assert DeclaredRecipe.objectives == {
@@ -192,6 +193,17 @@ def test_the_declared_classes_are_what_each_service_reads() -> None:
             {"mine": module_reference(MyTinkerAlgorithm)}, {"mine": module_reference(MyTinkerAlgorithm)}
         ),
     }
+
+
+@pytest.mark.unit
+def test_the_report_setting_replaces_the_declared_report_type() -> None:
+    settings = {"pipeline": {"sample2job": {"config": {"job-samples": 2}}}}
+    reference = "reef.core.reports:TeacherContextReport"
+    assert load_recipe(DeclaredRecipe, {**settings, "report": reference}, {}).report_type is TeacherContextReport
+    with pytest.raises(RecipeConfigError, match="must name a class that inherits Report"):
+        load_recipe(DeclaredRecipe, {**settings, "report": "reef.recipe:Recipe"}, {})
+    with pytest.raises(RecipeConfigError, match=r"must be 'package\.module:ClassName'"):
+        load_recipe(DeclaredRecipe, {**settings, "report": "TeacherContextReport"}, {})
 
 
 @pytest.mark.unit
@@ -236,6 +248,25 @@ def test_the_evaluation_class_decides_whether_a_new_version_serves() -> None:
     # A rule with settings takes them from the activation section, so the recipe class cannot name it alone.
     with pytest.raises(RecipeConfigError, match=r"ThresholdRecipe\.evaluation names EvaluatedActivation"):
         load_recipe(ThresholdRecipe, settings, {})
+
+
+@pytest.mark.unit
+def test_the_named_activation_of_a_weight_recipe_is_the_rule_of_its_evaluation_class() -> None:
+    settings = {"pipeline": {"sample2job": {"config": {"job-samples": 2}}}}
+    named = default_activation(DeclaredRecipe)
+    assert named == {
+        "module": "reef.evaluation.activation:EvaluationActivation",
+        "config": {"evaluation": "tests.recipe.test_recipe_declaration:PassingVersions"},
+    }
+    rule = load_recipe(DeclaredRecipe, {**settings, "activation": named}, {}).activation_rule()
+    assert isinstance(rule, EvaluationActivation) and isinstance(rule.evaluation, PassingVersions)
+    assert default_activation(AlgorithmOnlyRecipe) == {"module": "always", "config": {}}
+    with pytest.raises(PluginConfigError, match=r"is an activation rule: name it in activation\.module"):
+        EvaluationActivation.from_config({"evaluation": "reef.evaluation.activation:NeverActivate"})
+    with pytest.raises(PluginConfigError, match="takes one key, evaluation"):
+        EvaluationActivation.from_config(
+            {"evaluation": "tests.recipe.test_recipe_declaration:PassingVersions", "x": 1}
+        )
 
 
 @pytest.mark.unit
@@ -291,7 +322,7 @@ def test_a_stage_reads_its_settings_without_a_constructor_of_its_own() -> None:
         }
     }
     pipeline = OfflinePipeline(load_recipe(DeclaredRecipe, config, {}))
-    assert pipeline.pipeline.record2sample.settings == KeptRunsSettings(min_score=0.8)
+    assert pipeline.pipeline.samples.settings == KeptRunsSettings(min_score=0.8)
     assert pipeline.pipeline.sample2job.settings == NewestFirstSettings(job_samples=2)
     for question, score in (("a", 0.9), ("b", 0.7), ("c", 1.0)):
         receipt = pipeline.call([{"role": "user", "content": question}], "answer")
@@ -311,7 +342,7 @@ def test_a_grouping_reads_the_settings_of_a_stage_without_a_constructor_of_its_o
     deployment = {"recipe": {"samples": {"group-size": 3}, "jobs": {"job-samples": 3}}}
     recipe = load_recipe(GroupedRecipe, {"pipeline": stage_config_in_pipeline(deployment)["pipeline"]}, {})
     pipeline = OfflinePipeline(recipe)
-    stage = pipeline.pipeline.record2sample
+    stage = pipeline.pipeline.samples
     assert isinstance(stage, GroupedRuns) and stage.settings == GroupedRunsSettings(group_size=3)
     assert isinstance(stage.grouping, RunGroups) and stage.grouping.group_size == 3
 
@@ -338,37 +369,10 @@ def test_a_stage_refuses_a_setting_that_its_settings_type_does_not_have() -> Non
         OfflinePipeline(recipe)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("base", "old_reference", "new_reference"),
-    [
-        (Samples, "reef.recipe.sft.stages:SFTSamples", "reef.recipe.sft.samples:SFTSamples"),
-        (Jobs, "reef.recipe.sft.stages:SFTJobData", "reef.recipe.sft.jobs:SFTJobData"),
-        (Jobs, "reef.recipe.dataset.stages:DatasetJobData", "reef.recipe.dataset.jobs:DatasetJobData"),
-        (
-            Samples,
-            "reef.recipe.generated_tasks.stages:GeneratedTaskSamples",
-            "reef.recipe.generated_tasks.samples:GeneratedTaskSamples",
-        ),
-        (
-            Jobs,
-            "reef.recipe.generated_tasks.stages:GeneratedTaskJobData",
-            "reef.recipe.generated_tasks.jobs:GeneratedTaskJobData",
-        ),
-    ],
-)
-def test_a_deployment_file_can_name_a_built_in_stage_by_its_old_path(
-    base: type[Samples] | type[Jobs], old_reference: str, new_reference: str
-) -> None:
-    old_class = base.resolve_class(old_reference, setting="pipeline")
-    assert old_class is base.resolve_class(new_reference, setting="pipeline")
-    assert f"{old_class.__module__}:{old_class.__name__}" == new_reference
-
-
 def test_a_recipe_without_declarations_makes_no_sample_and_names_no_algorithm() -> None:
     # The data of a job has a default, the samples as they come: a recipe names a jobs class only to arrange them.
-    assert WeightTrainingRecipe.pipeline_spec() == PipelineSpec(record2sample=NoSamples, sample2job=DistillJobData)
-    assert Recipe.pipeline_spec() == PipelineSpec(record2sample=NoSamples, sample2job=NoJobData)
+    assert WeightTrainingRecipe.pipeline_spec() == PipelineSpec(samples=NoSamples, sample2job=DistillJobData)
+    assert Recipe.pipeline_spec() == PipelineSpec(samples=NoSamples, sample2job=NoJobData)
     assert WeightTrainingRecipe.default_parameters() == {}
     assert WeightTrainingRecipe.objectives == {}
 
@@ -386,7 +390,7 @@ def test_a_hook_that_a_recipe_still_overrides_wins() -> None:
 
         @classmethod
         def pipeline_spec(cls) -> PipelineSpec:
-            return PipelineSpec(record2sample=ReportSamples, sample2job=DistillJobData)
+            return PipelineSpec(samples=ReportSamples, sample2job=DistillJobData)
 
         @classmethod
         def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:

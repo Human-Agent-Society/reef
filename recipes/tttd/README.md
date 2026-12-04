@@ -30,7 +30,7 @@ checker, use [SAO](../sao/README.md) or [SDPO](../sdpo/README.md).
 - Four GPUs for the example: two train and two serve. The example's README recommends at least 256 GiB of host
   memory for the 8 by 64 grid.
 - On [Tinker](../../docs/user-guide/production.rst#train-with-tinker) instead of Slime: a Tinker account and `TINKER_API_KEY`. Start with
-  the [two-rollout smoke](../../tutorials/tinker/README.md).
+  the [Tinker smoke](../../tutorials/tinker/README.md).
 
 ## Run the example
 
@@ -50,7 +50,8 @@ executor writes the programs.
 ## Configuration
 
 - `recipe.samples.groups-per-step` and `rollouts-per-group`: the grid (8 by 64 by default,
-  [`TTTDSettings`](samples.py)). A report must announce the same grid.
+  [`TTTDSettings`](samples.py)). A report must announce the same grid. Use at least three rollouts per
+  group: with two different scores, the winner's advantage can approach one trillion.
 - `recipe.jobs.job-samples`: set it to groups times rollouts. On Slime, set `global-batch-size` to
   the same product; on Tinker, `batch-size` must not exceed it.
 - `training.options`: the LoRA flags (`megatron-lora-rank`, `megatron-lora-alpha`) and `kl-coef` on Slime.
@@ -78,7 +79,7 @@ tttd/
   __init__.py            exports the recipe, its report and its stages
   recipe.py              TTTDRecipe: the class of each step
   report.py              control: TTTDGroupedRolloutReport, one rollout's score and its place in the grid
-  samples.py             samples service: TTTDSamples, one rollout as one sample; a step waits for its complete grid
+  samples.py             control: TTTDSamples, one rollout as one sample; a step waits for its complete grid
   jobs.py                samples, the data of a job: TTTDJobData, one complete grid as one job, without its constant-reward groups
   advantages.py          training service: the grouped adaptive-entropic advantages that both backends compute
   tinker.py              training service on Tinker: TttdTinkerAlgorithm, the advantages and the KL to the base model

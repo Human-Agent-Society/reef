@@ -11,7 +11,7 @@ each give a probability to each token of the reply that the student sampled. The
 probability of a token that the teacher finds less likely than the student does, and raises it in the other
 case: an estimate of the reverse KL, KL(student || teacher), at the sampled tokens.
 
-Each step below is a function of ``reef.train.slime_backend.distill``, which holds the tensor-parallel details.
+Each step below is a function of ``reef.train.slime_backend.objectives.distill``, which holds the tensor-parallel details.
 The hooks write out OPD's method: a separate teacher, and the reverse KL at the sampled token. For a deployment
 that sets an option outside the method, they call the library's hooks, which train every setting of a
 distillation algorithm.
@@ -25,8 +25,8 @@ from typing import Any
 
 import torch
 
-from reef.train.slime_backend.distill import DistillAlgorithmSettings, settings_from_args
-from reef.train.slime_backend.distill.objective import (
+from reef.train.slime_backend.objectives.distill import DistillAlgorithmSettings, settings_from_args
+from reef.train.slime_backend.objectives.distill.objective import (
     batch_sample_weights,
     check_teacher_engine_columns,
     distill_actor_pre_train,
@@ -38,7 +38,7 @@ from reef.train.slime_backend.distill.objective import (
     top_k_divergences,
     truncated_importance_weights,
 )
-from reef.train.slime_backend.distill.teacher import compute_teacher_rows, process_teacher_weights
+from reef.train.slime_backend.objectives.distill.teacher import compute_teacher_rows, process_teacher_weights
 
 
 def outside_opd_method(args: Namespace, settings: DistillAlgorithmSettings) -> bool:

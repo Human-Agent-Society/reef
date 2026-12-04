@@ -6,6 +6,8 @@ weights or the harness*. This package holds everything a method binds to:
 - ``base`` — ``Recipe`` (the default record-only recipe and base contract:
   its stages, its report type and ``build_components``) and
   ``WeightTrainingRecipe``, with its default job parameters.
+- ``stages`` — ``PipelineSettings``, the samples class and the jobs class of a
+  recipe with their configs, read from the deployment's ``pipeline`` section.
 - ``harness`` — ``HarnessEvolutionRecipe``, the configuration of every harness
   evolution method; ``reef.train.harness_backend`` builds itself from it.
 - ``composite`` — ``CompositeRecipe`` maps each snapshot component's name to
@@ -24,6 +26,10 @@ weights or the harness*. This package holds everything a method binds to:
   ``section_field`` for a field that holds a parsed config section, and
   ``reader_field`` for a field that a ``ConfigReader`` reads from the config.
 - ``config`` — recipe-config YAML loading; ``errors`` — the error family.
+- ``classic`` — ``ClassicRecipe``: a recipe of the classes ``Samples``, ``Jobs`` and ``ActivationRule`` through the
+  decision interface. Control's training pipeline runs every recipe through it.
+- ``interface`` — the decision interface of RFC #1861: the events that control gives a recipe, the decisions
+  that a recipe gives control, and the job plan. A recipe that implements ``RecipeAlgorithm`` acts only through it.
 
 The package also gives the base class of each class that a weight recipe names, so that one import holds the whole
 contract: ``Report`` (``report``), ``ReportSamples`` (``samples``), ``Jobs`` (``jobs``), ``WeightAlgorithm`` or
@@ -36,8 +42,9 @@ every ``Recipe`` carries ``activation``, built from the top-level
 artifact that training makes serves. The contract lives in
 ``reef.core.activation``; the built-in rules live in ``reef.evaluation``.
 
-Supervised fine-tuning (``sft``) is bundled; other learning
-methods live outside the core package. The repository's sibling
+The built-in recipes are the modules ``sft``, ``dataset`` and ``generated_tasks``; their samples classes live in
+``reef.samples`` and their jobs classes in ``reef.train.sample2job``. Other learning methods live outside the core
+package. The repository's sibling
 ``recipes`` tree contains cookbook implementations, but Reef neither imports
 them at boot nor ships them in its wheel. Deployments select one explicitly by
 its dotted ``package.module:ClassName`` reference.
@@ -46,7 +53,7 @@ The recipe decides; it does not execute or deliver. A recipe is configuration
 (RFC #1390): it has no runtime, no training component and no store, and it
 builds none. The process that runs a service builds those objects and holds
 them in ``reef.control.scenario.live_objects.LiveObjects``; the service assembly
-(``reef.api.assembly``) makes that value. The scenario factory builds each
+(``reef.api.assembly.server``) makes that value. The scenario factory builds each
 scenario's trainers from the recipe's values and those objects
 (``reef.control.scenario.factory.read_trainer_specs``). ``build_components`` declares
 the snapshot's components with their kinds, admission checks and client file

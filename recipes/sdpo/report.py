@@ -1,7 +1,7 @@
 """Control: what a client reports to SDPO, one scored attempt and its place in the sampling step.
 
 Control parses each ``POST /reef/report`` body with ``SDPOReport`` before it stores the report. A body that does
-not parse gets 400, and the message names the field. The samples service reads the stored reports of one step
+not parse gets 400, and the message names the field. Control reads the stored reports of one step
 together (``samples.py``).
 
 SDPO samples each question several times from one policy. A step is a grid: ``group`` counts the questions and

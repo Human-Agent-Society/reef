@@ -15,7 +15,7 @@ from recipes.beta.continual_envs import TrafficGeneratorSettings, TrafficTaskGen
 from recipes.beta.continual_envs import generator as generator_module
 from recipes.beta.continual_envs.generation_service import GenerationRun
 from reef.core.plugins import PluginConfigError
-from reef.recipe.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
+from reef.samples.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
 from reef.samples.generator.harbor import OracleResult
 from reef.samples.generator.inputs import TaskGenerationRequest
 

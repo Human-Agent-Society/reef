@@ -5,7 +5,7 @@ when it starts. Before a worker trains the samples of a job, it calls ``sdft_act
 samples. It then calls ``sdft_loss`` for each micro-batch of each optimizer step, with the logits of the training
 forward pass.
 
-A sample holds two token sequences. The samples service gives their requests (``samples.py``), and the training
+A sample holds two token sequences. Control gives their requests (``samples.py``), and the training
 service renders them:
 
 - the student's sequence: the request, then the student's reply;
@@ -14,7 +14,7 @@ service renders them:
 So the teacher and the student each give a next-token distribution at each token of one reply. The teacher read
 the demonstration and the student did not. The loss moves the student's distribution toward the teacher's.
 
-Each step below is a function of ``reef.train.slime_backend.distill``, which holds the tensor-parallel details.
+Each step below is a function of ``reef.train.slime_backend.objectives.distill``, which holds the tensor-parallel details.
 The functions write out SDFT's method: the model as its own teacher, and a divergence over the whole vocabulary.
 For a deployment that sets an option outside the method, they call the library's functions, which train every
 setting of a distillation algorithm.
@@ -28,8 +28,8 @@ from typing import Any
 
 import torch
 
-from reef.train.slime_backend.distill import DistillAlgorithmSettings, settings_from_args
-from reef.train.slime_backend.distill.objective import (
+from reef.train.slime_backend.objectives.distill import DistillAlgorithmSettings, settings_from_args
+from reef.train.slime_backend.objectives.distill.objective import (
     batch_sample_weights,
     distill_actor_pre_train,
     distill_loss,
@@ -40,7 +40,7 @@ from reef.train.slime_backend.distill.objective import (
     sum_of_weighted_sample_means,
     truncated_importance_weights,
 )
-from reef.train.slime_backend.distill.teacher import compute_teacher_rows, process_teacher_weights
+from reef.train.slime_backend.objectives.distill.teacher import compute_teacher_rows, process_teacher_weights
 
 
 def outside_sdft_method(args: Namespace, settings: DistillAlgorithmSettings) -> bool:
@@ -109,7 +109,8 @@ def sdft_loss(
     )
 
     # 4. Truncated importance weights: min(p / q, ``importance_sampling_cap``) for each sampled token, where p is
-    #    its probability under the trained weights and q under the weights that the job started with. At the
+    #    its probability under the trained weights. q is its probability under the sampler when every sample
+    #    records the sampler's log-probabilities, else under the weights that the job started with. At the
     #    default ``sequence`` level a sample's weight is the mean over its tokens. A cap of 0 gives no weights.
     importance_weights, metrics = truncated_importance_weights(
         args,

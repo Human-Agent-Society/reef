@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from reef.harness.adapters.descriptor import AdapterDescriptor
+from reef.harness.adapters.descriptor import AdapterDescriptor, RenderError
 from reef.harness.adapters.parts import PLACEHOLDER, Format, TreeLayout, TreeLocation
 from reef.harness.tree.checks import (
     reject_inline_secret,
@@ -26,7 +26,7 @@ from reef.harness.tree.checks import (
     validate_native_loop,
     validate_native_tool,
 )
-from reef.harness.tree.render import RenderError, render_tree
+from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree, TreePatch
 
 

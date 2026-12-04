@@ -16,14 +16,18 @@ from recipes.tttd.recipe import TTTDRecipe
 from recipes.tttd.slime.algorithm import TttdAlgorithm
 from reef.core.plugins import PluginConfigError
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
-from reef.train.slime_backend.algorithm import SlimeAlgorithm
-from reef.train.slime_backend.loss_families import BUILTIN_LOSS_FAMILIES, loss_family_reference, resolve_loss_family
-from reef.train.slime_backend.native import SlimeNativeAlgorithm
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
+from reef.train.slime_backend.objectives.loss_families import (
+    BUILTIN_LOSS_FAMILIES,
+    loss_family_reference,
+    resolve_loss_family,
+)
+from reef.train.slime_backend.objectives.native import SlimeNativeAlgorithm
+from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.schedule import StepScheduling
-from reef.train.slime_backend.sft import SftAlgorithm
 from reef.train.slime_backend.signals import TrainingSignal
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 
 
@@ -195,24 +199,24 @@ def test_a_skipped_job_keeps_the_proposed_state_without_resolving_a_loss():
 def test_group_advantages_are_computed_before_optimizer_partitioning():
     # One sample per optimizer step: every group is split across steps, yet
     # its advantages come from the whole group because prepare ran first.
-    rewards = (0.0, 2.0, 3.0, 1.0)
+    rewards = (0.0, 2.0, 1.0, 3.0, 1.0, 0.0)
     batch = JobData(
         "two-groups",
         tuple(
-            replace(policy_trajectory(str(index), (10, 11), (1,), (-0.1,), reward), group_id=str(index // 2))
+            replace(policy_trajectory(str(index), (10, 11), (1,), (-0.1,), reward), group_id=str(index // 3))
             for index, reward in enumerate(rewards)
         ),
     )
     state = {"steps": 4}
     expected = tuple(
-        advantage for group in (rewards[:2], rewards[2:]) for advantage in adaptive_entropic_advantages(list(group))[0]
+        advantage for group in (rewards[:3], rewards[3:]) for advantage in adaptive_entropic_advantages(list(group))[0]
     )
     prepared = prepare_slime_job(
         batch, "tttd", state, StepScheduling(), step_size=1, objectives=TTTDRecipe.objectives["slime"]
     )
     assert prepared.payload["loss"] == "tttd"
     assert prepared.payload["advantages"] == pytest.approx(expected)
-    assert prepared.payload["external_step_sizes"] == [1, 1, 1, 1]
+    assert prepared.payload["external_step_sizes"] == [1] * 6
     assert prepared.next_algorithm_state == {"steps": 5}
     assert state == {"steps": 4}
     assert len(prepared.metrics["adaptive_betas"]) == 2
@@ -231,9 +235,9 @@ def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_c
                 "coral = recipe_class_for('recipes.beta.coral.recipe:CoralRecipe')\n"
                 "recipes = [coral] + [recipe_class_for(f'recipes.{name}.recipe:{cls}') for name, cls in (\n"
                 "    ('tttd', 'TTTDRecipe'), ('sao', 'SAORecipe'), ('openclawrl', 'OpenClawRLRecipe'))]\n"
-                "from reef.train.slime_backend.loss_families import loss_family_reference, resolve_loss_family\n"
+                "from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family\n"
                 "from reef.train.slime_backend.objectives import resolve_objective\n"
-                "from reef.train.slime_backend.schedule import StepScheduling\n"
+                "from reef.train.step_scheduling import StepScheduling\n"
                 "for recipe in recipes:\n"
                 "    declared = recipe.objectives['slime']\n"
                 "    objective = resolve_objective(recipe.default_parameters()['trajectory']['objective'], declared)\n"

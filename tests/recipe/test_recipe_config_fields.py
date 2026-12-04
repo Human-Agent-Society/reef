@@ -13,22 +13,24 @@ import pytest
 import yaml
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, live_objects
+from tests.support.staged_recipe import StagedRecipe
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import recipe_trainer
 
-from reef.api.training import training_recipe_config
+from reef.config.layout import translate_override_key
+from reef.config.training import training_recipe_config
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.config import config_arguments
 from reef.core.plugins import PluginConfigError
-from reef.deploy.deployment_config import translate_override_key
 from reef.evaluation.activation import AlwaysActivate
 from reef.recipe import RecipeConfigError, config_field
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.config_fields import resolve_config_field_values
 from reef.recipe.loading import load_recipe
+from reef.recipe.stages import PipelineSettings, PipelineSpec, pipeline_section
 from reef.samples import NoSamples
 from reef.samples.context import PipelineContext
-from reef.train.pipeline import PipelineSettings, PipelineSpec, pipeline_section
 from reef.train.sample2job import NoJobData
 from reef.train.sample2job.traces import TraceJobData, TraceJobDataSettings
 
@@ -47,22 +49,6 @@ class ConfiguredRecipe(WeightTrainingRecipe):
     @classmethod
     def default_parameters(cls):
         return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}
-
-
-@dataclass(frozen=True)
-class StagedRecipe(WeightTrainingRecipe):
-    """A recipe that declares its stages; their config comes from the pipeline section."""
-
-    _: KW_ONLY
-    name: str = "staged"
-
-    @classmethod
-    def default_parameters(cls):
-        return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}
-
-    @classmethod
-    def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(record2sample=ThresholdSamples, sample2job=ThresholdJobData)
 
 
 @pytest.mark.unit
@@ -224,7 +210,7 @@ def test_a_stage_setting_in_the_recipe_config_is_refused_with_its_pipeline_key()
     # The stage's own range check fails when the pipeline builds.
     recipe = load_recipe(SAORecipe, {"pipeline": {"sample2job": {"config": {"buffer_size": -1}}}}, {})
     with pytest.raises(PluginConfigError, match="buffer_size must be None or a positive int"):
-        recipe.stages().build(PipelineContext("math"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
 
 
 @pytest.mark.unit
@@ -246,7 +232,7 @@ def test_default_build_uses_declared_stages_and_their_pipeline_config() -> None:
     recipe = StagedRecipe(pipeline_stages=stages)
     trainer = recipe_trainer(recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
 
-    assert isinstance(trainer.pipeline.record2sample, ThresholdSamples)
+    assert isinstance(trainer.pipeline.samples, ThresholdSamples)
     assert isinstance(trainer.pipeline.sample2job, ThresholdJobData)
     assert trainer.job_loop is not None
     # With no activation section, every artifact that training makes serves.
@@ -258,7 +244,7 @@ def test_default_build_uses_declared_stages_and_their_pipeline_config() -> None:
 
 @pytest.mark.unit
 def test_the_pipeline_section_names_its_stages_samples_and_jobs_and_reads_their_older_keys() -> None:
-    spec = PipelineSpec(record2sample=ThresholdSamples, sample2job=ThresholdJobData)
+    spec = PipelineSpec(samples=ThresholdSamples, sample2job=ThresholdJobData)
     new = PipelineSettings.from_setting({"jobs": {"config": {"job_samples": 2}}}, spec=spec, environ={})
     older = PipelineSettings.from_setting({"sample2job": {"config": {"job_samples": 2}}}, spec=spec, environ={})
     assert new == older and new.sample2job.config == {"job_samples": 2}

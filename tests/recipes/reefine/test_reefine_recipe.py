@@ -62,7 +62,7 @@ def test_the_recipe_class_names_one_class_for_each_service() -> None:
     built = load_recipe(ReefineRecipe, {"evolution": evolution(agent=None)}, {})
     assert isinstance(built, ReefineRecipe) and built.report_type is ScoredRolloutReport
     stages = built.stages()
-    assert (stages.record2sample.plugin_class, stages.sample2job.plugin_class) == (TraceSamples, TraceJobData)
+    assert (stages.samples.plugin_class, stages.sample2job.plugin_class) == (TraceSamples, TraceJobData)
     assert isinstance(configured_component(built).method, ReefineMethod)
     assert built.harness_settings().policy is FloorPolicy
     # The policy is a default: a deployment that sets compare gets Reef's compare policy, with Reefine's scorer.

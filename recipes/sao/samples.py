@@ -1,16 +1,16 @@
 """Samples: what a report becomes in SAO, one scored rollout as one sample.
 
-The samples service calls ``make_sample`` once for each stored report, with the report and the model calls of the
+Control calls ``make_sample`` once for each stored report, with the report and the model calls of the
 rollout that it references. The sample is the rollout as one trajectory, with the report's score as its reward.
 SAO compares no rollouts of one prompt, so no report waits for another: each one trains by itself.
 
-SAO updates asynchronously: the served model can change while a rollout runs. The samples service asks
+SAO updates asynchronously: the served model can change while a rollout runs. Control asks
 ``is_stale`` about the samples that no job trained, when it stores them and when the served artifact changes. A
 rollout that lags at most ``max_artifact_lag`` artifacts behind the served one still trains. An older one is
 marked stale and never trains.
 
 The stage renders no tokens. The training service renders the sample with the model's chat template
-(``reef.core.chat_rendering``): the tokens of the model's replies train, and they are the action tokens of
+(``reef.core.trajectory.rendering``): the tokens of the model's replies train, and they are the action tokens of
 SAO's advantages (``slime/worker.py``).
 """
 

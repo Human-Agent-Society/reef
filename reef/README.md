@@ -21,10 +21,15 @@ checks this page, the diagram and the imports against the code. To see how the s
 
 Starts Reef and receives its requests.
 
+- **`config/`**: the deployment configuration: its settings, and reading and resolving the file. It is fixed once `reef serve`
+  starts.
 - **`deploy/`**: runs `reef serve`, which reads the config and starts the processes.
   - `routing/`: commands for a deployment that uses Semantic Router.
 - **`api/`**: runs the HTTP server of each service.
+  - `assembly/`: builds the process of each service from its settings.
   - `routes/`: the HTTP routes.
+  - `inference/`: the HTTP process of the inference service.
+  - `pages/`: the HTML pages of the harness.
 - **`testing/`**: runs a recipe's pipeline in memory for the recipe's tests, with no server or GPU.
 
 ### Control
@@ -33,6 +38,8 @@ Manages the scenarios and runs their training in the background.
 
 - **`control/`**: loads scenarios, accepts records and reports the training status.
   - `scenario/`: keeps and recovers the state of one scenario.
+  - `trainers/`: the trainers of a scenario: they turn its records into samples and samples into the data of each
+    job, and each job's progress into commits.
   - `workers/`: background workers for training, serving, sync and cleanup.
   - `operations/`: the actions that a client can ask for. The HTTP routes call them.
 
@@ -40,26 +47,32 @@ Manages the scenarios and runs their training in the background.
 
 The features: training methods, training, evaluation, serving and agents.
 
-- **`recipe/`**: defines a training method (a recipe) and loads it.
-  - `dataset/`: built-in recipe that trains with Slime on a prompt dataset.
-  - `generated_tasks/`: built-in recipe that trains on generated tasks.
-  - `sft/`: built-in recipe for supervised fine-tuning.
-- **`samples/`**: picks the records to train on and turns them into samples.
-  - `service/`: the samples service.
+- **`recipe/`**: defines a training method (a recipe) and loads it. The built-in recipes are the modules `sft`,
+  `dataset` and `generated_tasks`.
+  - `interface/`: the decision interface between control and a recipe: events, decisions, job plans.
+- **`samples/`**: picks the records to train on and turns them into samples: the samples class that a recipe
+  writes, and the stage that Reef runs around it.
+  - `service/`: the samples worker, which control runs.
+  - `generated_tasks/`: the samples class of the generated-task recipe, with its task generator contract and
+    training pool.
   - `generator/`: the generator, a process that `reef serve` starts beside the services. It writes Harbor tasks, checks them and runs them.
-- **`train/`**: runs training. It builds the data of each job and sends it to a backend.
+- **`train/`**: runs training. It sends the data of each job to a backend.
+  - `service/`: the training service.
   - `sample2job/`: puts samples together into the data of one training job.
   - `slime_backend/`: trains weights with Slime.
   - `tinker_backend/`: trains LoRA weights on Tinker.
+  - `spindle_backend/`: trains all the weights on Spindle, with Tinker's job loop.
   - `harness_backend/`: evolves a harness.
   - `types/`: data types for the result and the commit of a job.
 - **`evaluation/`**: scores candidate versions and decides which version serves.
+  - `service/`: the evaluation service.
   - `harness/`: scores harness candidates and keeps their scores.
 - **`inference/`**: serves model requests with the published weights.
   - `sglang/`: runs SGLang engines.
   - `vllm/`: runs vLLM engines.
   - `remote/`: controls engines on another machine.
 - **`routing/`**: sends each request to the model that Semantic Router picks.
+  - `managed/`: starts, watches and stops the Semantic Router of a managed deployment.
 - **`harness/`**: builds the harness for an agent, runs the agent and reads the result.
   - `tree/`: the files of a harness, and their checks.
   - `adapters/`: one adapter for each agent. It says where the files go and how to run the agent.
@@ -74,17 +87,19 @@ Shared building blocks that the layers above use.
 - **`core/`**: shared data types, config parsing and errors.
   - `reports/`: data types of feedback reports.
   - `tasks/`: data types of Harbor tasks.
+  - `trajectory/`: agent trajectories in ATIF, and the rules that link and render them.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
   - `scenario/`: storage for one scenario.
   - `data/`: storage for the data items of each user.
   - `coordination/`: the work queues and the control lease that the services share.
-  - `sql/`: the SQLite and PostgreSQL code.
+  - `sql/`: the SQLite and PostgreSQL code, in one subpackage for each of the three stores.
 - **`artifact/`**: stores each published version of the weights or the harness.
 - **`execution/`**: schedules jobs, and starts and cleans up processes.
   - `executor/`: starts the training and inference workers.
   - `sandbox/`: runs harnesses and Harbor tasks in isolation.
 - **`observability/`**: sends experiment metrics to W&B and traces to OpenTelemetry.
-- **`tinker/`**: Tinker code that Tinker training and Tinker serving share.
+- **`integration/`**: code for an outside service that more than one package uses.
+  - `tinker/`: Tinker code that Tinker training and Tinker serving share.
 
 ## Other files and folders
 
@@ -103,7 +118,12 @@ subpackage, or change what a package does:
 2. Redraw the diagram:
    `.venv/bin/python .github/scripts/check_codebase_structure.py --write`.
 3. Run `pytest tests/contributing/test_codebase_structure.py`. It fails if a package or a subpackage is missing from
-   this page, if a module imports from a higher layer, or if the diagram is out of date.
+   this page, if a module imports from a higher layer, or if the diagram is out of date. It also checks that parts
+   of the same kind keep one layout:
+   - the samples worker and the training and evaluation services define their queues in `<package>/service/worker.py`;
+   - `storage/sql/` has one subpackage for each storage package;
+   - every serving engine under `inference/` has the same module for each role;
+   - the Slime and Tinker training backends have the same module for each role.
 
 To move a package to another layer, move its line to that layer and fix the imports that the new layer does not allow.
 To add a recipe, a backend, a runtime or an adapter, see

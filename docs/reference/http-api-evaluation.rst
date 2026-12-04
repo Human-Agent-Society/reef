@@ -134,15 +134,19 @@ Reads one evaluation.
 
    ``mean_score``, ``benchmark_scores`` : number, list
        The mean of the scored rollouts (a missing score does not count as 0), or of the benchmark means with
-       ``benchmark`` averaging; and each benchmark's task count and mean.
+       ``benchmark`` averaging; and each benchmark's task count and mean. With ``benchmark`` averaging,
+       ``mean_score`` is null until every benchmark has a score.
 
    ``error`` : string or null
        Why it failed.
 
    ``progress`` : object or null
-       ``total``, ``ended`` (without cancelled), ``scored``, ``failed``, ``cancelled``, ``running``, ``mean_score``,
-       ``eta_seconds`` and ``benchmarks``. With ``score_levels=true``, ``score_levels`` counts ``full`` (≥ 1),
-       ``part``, ``zero`` (≤ 0), ``failed`` and ``pending``. It stays after the queue deletes the rollouts.
+       ``total``, ``ended`` (without cancelled), ``scored``, ``failed``, ``cancelled``, ``running``, ``timed_out``,
+       ``truncated``, ``mean_score``, ``eta_seconds`` and ``benchmarks``. ``timed_out`` counts the scored rollouts
+       whose agent ran out of the task's time, and ``truncated`` the scored rollouts with an agent reply that the
+       token limit cut short. Both are null when a scored rollout comes from an older Reef. With
+       ``score_levels=true``, ``score_levels`` counts ``full`` (≥ 1), ``part``, ``zero`` (≤ 0), ``failed`` and
+       ``pending``. It stays after the queue deletes the rollouts.
 
 ``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts``
 -----------------------------------------------------------------------
@@ -158,12 +162,21 @@ first).
 **Response:** 200 with ``{scenario, evaluation_id, rollouts}``, plus ``total`` and ``offset`` with ``limit``, and
 ``task_means`` of a filtered or score-sorted page. A rollout has its task, index, repeat, ``state`` (also
 ``waiting``), attempt counts, times, ``score`` (null until it ends, ``"failed"`` when scoring failed), ``rewards``,
-``error``, and ``calls`` and ``verifier_calls`` as ``{count, failed, prompt_tokens, completion_tokens}``.
+``error``, ``trial_exception`` (the class of the error that ended the trial, such as ``AgentTimeoutError``),
+``truncated_calls`` (agent replies that the token limit cut short; null for an older result or a rollout with no
+result), and ``calls`` and ``verifier_calls`` as ``{count, failed, prompt_tokens, completion_tokens}``.
 
 A rollout waits for capacity from 30 seconds, doubling to 10 minutes, without using an attempt. A call refused with
 429 runs again up to five attempts, after ``Retry-After``, within 60 seconds and the inference timeout; a 502, 503,
 504 or an answer cut before its first byte, up to four. 5xx failures make an attempt invalid when the last call
 failed or failed calls took 5% of the time between the first and the last call.
+
+A payment or access refusal that reaches the agent fails the rollout with a null score, also when a later call
+succeeds. A rate-limit refusal fails it only when no later call of the same kind succeeds. When the agent declares
+tools, only calls with tools count; a refused last call without tools also fails a trial that ended with an error.
+The endpoint answers a 401, and a 403 that names no spending cap and no flagged input, with the code
+``access_denied``. A 403 spending cap is a payment refusal. An OpenRouter 403 for flagged input fails only the
+attempt.
 
 ``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/calls``
 ---------------------------------------------------------------------------------------------------
@@ -225,8 +238,10 @@ empty when the queue no longer holds the rollout. Each trajectory has ``extra.re
        without tools, such as a title, gets none.
 
    ``evaluation`` : object
-       ``{evaluation_id, task, task_index, repeat, attempt, caller, conversation, scored}``. A verifier trajectory
-       has ``file`` in place of ``conversation``, no reward, and ``scored: false``.
+       ``{evaluation_id, task, task_index, repeat, attempt, caller, conversation, scored}``. ``scored`` is true
+       exactly when the conversation carries a numeric reward, including zero; a failed score gives
+       ``scored: false``. A verifier trajectory has ``file`` in place of ``conversation``, no reward, and
+       ``scored: false``.
 
 **Errors:**
 

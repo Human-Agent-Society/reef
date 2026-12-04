@@ -16,10 +16,8 @@ built-in evaluators, selectors and rules.
 holds ``HarnessCandidate``, its evaluator ``HarnessTaskEvaluator``, the
 ``TaskScorer`` contract that a deployment names, the history that is the
 score cache, and the ``compare``, ``floor`` and ``none`` publication policies.
-``rollout_worker`` runs the rollouts of an artifact evaluation,
-``artifact_endpoint`` answers their model calls from the evaluated artifact, and
-``trials`` holds the ``TrialObserver`` contract that reads each trial before the
-worker removes it (``evaluation.trial_observer``).
+``service`` is the evaluation service: it runs the rollouts of an artifact
+evaluation from the ``evaluations`` queue.
 """
 
 from reef.core.activation import ActivationRule, MadeArtifact

@@ -10,8 +10,9 @@ evaluation service asks the rule when an evaluation of an artifact finishes. A d
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from reef.core.evaluation import Evaluation, PolicyEvaluation, VersionScores
 from reef.core.plugins import ConfiguredPlugin
@@ -37,6 +38,15 @@ class MadeArtifact:
             not isinstance(kind, str) or not kind for kind in self.changed_kinds
         ):
             raise ValueError("a made artifact's changed_kinds is a frozenset of non-empty kind names")
+
+    def to_json(self) -> dict[str, Any]:
+        """This value as a JSON object, which ``from_json`` reads back. ``changed_kinds`` is sorted."""
+        return {"component": self.component, "changed_kinds": sorted(self.changed_kinds)}
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> MadeArtifact:
+        """The value that ``to_json`` wrote. ``KeyError``, ``TypeError`` or ``ValueError`` for a malformed value."""
+        return cls(value["component"], frozenset(value["changed_kinds"]))
 
 
 class ActivationRule(ConfiguredPlugin, Evaluation, ABC):

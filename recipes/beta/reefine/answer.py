@@ -32,7 +32,7 @@ from reef.core.job_data import TrajectorySample
 from reef.core.prompts import untrusted_text
 from reef.core.requirements import parse_requires
 from reef.core.training_request import TrainingRequest
-from reef.core.trajectories import recorded_payload
+from reef.core.trajectory.atif import recorded_payload
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.parts import Format, TreeLayout
 from reef.harness.runs.model_binding import ModelBindings
@@ -984,7 +984,7 @@ def failures_text(traces: Sequence[Trace]) -> str:
     """The job's traces as a prompt reads them: one object per trace with the request as served (the trace's last
     captured exchange; the task of a run, whose trace has no trajectory), the trace's score and its feedback
     verbatim (``null`` where there is none)."""
-    # What a step reads of one run is the samples service's concern, and ``TraceSamples`` makes that choice: the
+    # What a step reads of one run is the samples class's concern, and ``TraceSamples`` makes that choice: the
     # request as served, the reported score and the feedback. This function only writes the three as prompt
     # text. It stays in the method because a run that the backend rolled out comes from no samples stage.
     views = []

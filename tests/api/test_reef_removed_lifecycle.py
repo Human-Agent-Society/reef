@@ -75,7 +75,7 @@ def test_recipe_symbols_are_removed_in_favor_of_processors_and_trainer() -> None
         "reef.api.routes.agent_record",
         # The package holds the code of one run, not tasks: it is reef.harness.runs.
         "reef.harness.tasks",
-        # A method's stages are in its ``stages`` module.
+        # The built-in recipes keep no stage modules of their own.
         "reef.recipe.dataset.processor",
         "reef.recipe.generated_tasks.processor",
         "reef.recipe.sft.processor",
@@ -155,8 +155,8 @@ def test_dead_accessors_and_symbols_are_removed() -> None:
 def test_naming_unification_renames_are_complete() -> None:
     """One concept, one name: the renamed-away spellings must stay gone."""
     from reef.control.scenario.scenario import Scenario
+    from reef.control.trainers.trainer import Trainer
     from reef.recipe.base import WeightTrainingRecipe
-    from reef.train.trainer import Trainer
 
     # A job names its algorithm in its parameter ``objective``. A recipe names its algorithm class in ``algorithm``,
     # none by default; the older recipe attribute ``objective`` is gone.
@@ -239,8 +239,8 @@ def test_pairing_interlock_surface_is_replaced_by_the_engine_spec() -> None:
     ``_collect_candidates``/``_terminal_report_ids`` dual bookkeeping) must
     stay gone.
     """
+    from reef.control.trainers.pipeline import TrainingPipeline
     from reef.samples import assembly
-    from reef.train.pipeline import TrainingPipeline
 
     for name in ("DataProcessor", "ReportedFeedbackProcessor", "ComputedFeedbackProcessor"):
         assert not hasattr(sample2job, name)

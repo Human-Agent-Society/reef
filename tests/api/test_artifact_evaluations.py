@@ -14,7 +14,6 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-import weakref
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -34,20 +33,18 @@ from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import (
     CALLS_SETTLE_SECONDS,
-    CANCELLED_ERROR,
-    FAILURE_CHECK_ROLLOUTS,
-    FAILURES_ERROR,
-    READ_CALLS,
-    STOPPED_ERROR,
     ArtifactEvaluations,
     NewArtifact,
     NewArtifacts,
-    StoredCalls,
-    attempt_trajectories,
-    iter_attempt_trajectories,
-    rollout_work,
 )
 from reef.control.operations.data import DataAccess
+from reef.control.operations.evaluation_results import (
+    CANCELLED_ERROR,
+    FAILURE_CHECK_ROLLOUTS,
+    FAILURES_ERROR,
+    STOPPED_ERROR,
+    rollout_work,
+)
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.core.artifact_selection import ArtifactSelection
@@ -63,9 +60,9 @@ from reef.core.evaluation import (
 from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks import write_harbor_task
-from reef.core.trajectories import CONVERSATION_FIELDS
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate, activation_reference
-from reef.evaluation.rollout_worker import (
+from reef.evaluation.service.task_templates import TaskTemplateBuilder
+from reef.evaluation.service.worker import (
     AGENT_CALLS_METADATA,
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
@@ -78,7 +75,6 @@ from reef.evaluation.rollout_worker import (
     rollout_of,
     template_item_id,
 )
-from reef.evaluation.task_templates import TaskTemplateBuilder
 from reef.execution.sandbox.task_environment import HARBOR_MODAL_ENVIRONMENT
 from reef.harness.adapters import get_adapter
 from reef.harness.harbor.agent import TreeAgent
@@ -89,14 +85,14 @@ from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.recipe import Recipe
 from reef.recipe.composite import CompositeRecipe
 from reef.storage.coordination.work_queue import NewWork, WorkItem
-from reef.storage.data.store import MemoryDataStore, NewItem
-from reef.storage.data.tasks import LocalTaskFileStore, files_digest
+from reef.storage.data.store import NewItem
+from reef.storage.data.tasks import files_digest
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import EvaluationStore, StoredEvaluation
 from reef.storage.scenario.observer import ObservedScenarioStorage
 from reef.storage.scenario.record_items import evaluation_call_item
-from reef.storage.sql.evaluations import SQLEvaluationStore
-from reef.storage.sql.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
+from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 
 TOKEN = "artifact-evaluation-test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -226,7 +222,7 @@ def evaluating_server(dispatcher: Dispatcher, lab: TaskLab, **options: Any) -> t
     evaluations = ArtifactEvaluations(dispatcher, **options)
     dispatcher.workers.add(
         EvaluationRolloutWorker(
-            dispatcher.queue, LocalCandidateEndpoints(dispatcher), worker_id="evaluation-test", lab=lab
+            dispatcher.queue, LocalCandidateEndpoints(dispatcher.candidates), worker_id="evaluation-test", lab=lab
         )
     )
     return TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations)), evaluations
@@ -430,7 +426,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
             assert replay.status == 202
             assert (await replay.json())["evaluation_id"] == evaluation_id
             [rollout] = restarted.queue.items(EVALUATIONS_QUEUE, scenario="s")
-            path = LocalCandidateEndpoints(restarted).task_directory(rollout_of(rollout))
+            path = LocalCandidateEndpoints(restarted.candidates).task_directory(rollout_of(rollout))
             assert files_digest(path) == accepted_digest
 
     asyncio.run(after_restart())
@@ -451,9 +447,9 @@ def test_a_model_artifact_is_evaluated_with_the_configured_harness_on_the_snapsh
             assert response.status == 202, await response.text()
             accepted = await response.json()
             assert accepted["state"] == "running" and accepted["request"]["component"] == "weights"
-            assert (dispatcher.candidate_task("s", "add") / "task.toml").is_file()
+            assert (dispatcher.candidates.candidate_task("s", "add") / "task.toml").is_file()
             with pytest.raises(ReefError, match="uses no task"):
-                dispatcher.candidate_task("s", "missing")
+                dispatcher.candidates.candidate_task("s", "missing")
             # A worker in another Pod finds each task by its name: a path here would mean nothing there.
             queued = dispatcher.queue.items(EVALUATIONS_QUEUE, scenario="s")
             assert queued and all("task_path" not in item.payload for item in queued)
@@ -1070,7 +1066,7 @@ def test_a_resume_of_an_e2b_evaluation_needs_the_rollouts_of_the_tasks_before_it
 
 @pytest.mark.integration
 def test_an_evaluation_on_e2b_builds_the_templates_of_the_next_tasks_ahead(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr("reef.control.operations.artifact_evaluations.TEMPLATE_TASKS_AHEAD", 1)
+    monkeypatch.setattr("reef.control.operations.evaluation_results.TEMPLATE_TASKS_AHEAD", 1)
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
 
@@ -1118,7 +1114,9 @@ def test_the_template_worker_builds_for_the_owner_of_the_scenarios_record_not_it
     queue = dispatcher.queue
     builder = OwnerTemplates()
     dispatcher.workers.add(
-        TaskTemplateWorker(queue, LocalCandidateEndpoints(dispatcher), builder, worker_id="evaluation-templates")
+        TaskTemplateWorker(
+            queue, LocalCandidateEndpoints(dispatcher.candidates), builder, worker_id="evaluation-templates"
+        )
     )
 
     async def run() -> None:
@@ -1370,7 +1368,8 @@ def test_an_evaluation_on_a_collection_runs_its_eval_tasks_and_scores_each_bench
             queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
             running = (await (await client.get(route, headers=AUTH)).json())["progress"]
             ended = {"ended": 1, "scored": 1, "failed": 0, "cancelled": 0, "running": 0, "mean_score": 1.0}
-            ended |= {"timed_out": 0, "truncated": 0}
+            # The result has no trial-end keys, as one that an older Reef stored: the counts are unknown.
+            ended |= {"timed_out": None, "truncated": None}
             assert running["benchmarks"] == [
                 {"benchmark": "lite", "total": 2, **ended},
                 {"benchmark": "full", "total": 4, **ended},
@@ -1408,7 +1407,8 @@ class RolloutMeanActivation(EvaluatedActivation):
         ("benchmark", (0.0, 1.0, 1.0), 0.6, EvaluatedActivation, 0.5, False),
         ("benchmark", (1.0, 0.0, 0.0), 0.4, EvaluatedActivation, 0.5, True),
         ("task", (0.0, 1.0, 1.0), 0.6, EvaluatedActivation, 2 / 3, True),
-        ("benchmark", (None, 1.0, 1.0), 0.6, EvaluatedActivation, 1.0, True),
+        # Every rollout of the benchmark lite fails, so the benchmark average has no mean.
+        ("benchmark", (None, 1.0, 1.0), 0.6, EvaluatedActivation, None, False),
         ("benchmark", (None, None, None), 0.6, EvaluatedActivation, None, False),
         ("benchmark", (0.0, 1.0, 1.0), 0.6, RolloutMeanActivation, 0.5, True),
     ],
@@ -1460,6 +1460,27 @@ def test_collection_average_controls_progress_and_activation(
                 [artifact_id] if activates else [],
             )
             assert answer["mean_score"] == expected_score
+
+            if average == "benchmark" and scores == (None, 1.0, 1.0):
+                # Earlier versions kept the mean of the scored benchmarks after the evaluation ended, and no
+                # trial-end counts.
+                trial_ends = ("timed_out", "truncated")
+                with dispatcher.locked_scenario("s") as current:
+                    store = current.store.evaluations
+                    stored = store.read(evaluation_id)
+                    kept = store.ended_progress([evaluation_id])[evaluation_id]
+                    older = {key: value for key, value in kept.items() if key not in trial_ends}
+                    older["benchmarks"] = [
+                        {key: value for key, value in row.items() if key not in trial_ends}
+                        for row in kept["benchmarks"]
+                    ]
+                    store.keep_ended_progress(evaluation_id, stored.finished_at, {**older, "mean_score": 1.0})
+                later = ArtifactEvaluations(dispatcher)
+                progress = later.status_json("s", [stored], score_levels=True)[0]["progress"]
+                assert progress["mean_score"] is None
+                for counts in (progress, *progress["benchmarks"]):
+                    assert (counts["timed_out"], counts["truncated"]) == (None, None)
+                assert later.summaries_json("s")[0]["progress"]["mean_score"] is None
 
     asyncio.run(run())
 
@@ -1643,7 +1664,7 @@ def test_a_cancelled_evaluation_fails_with_its_rollouts_and_starts_no_waiting_ro
 def test_a_retry_after_a_task_replace_uses_the_configured_task_version(tmp_path: Path, pin_task_files: bool) -> None:
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
-    endpoints = LocalCandidateEndpoints(dispatcher)
+    endpoints = LocalCandidateEndpoints(dispatcher.candidates)
 
     async def run() -> None:
         server = TestServer(
@@ -1692,7 +1713,7 @@ def test_a_retry_after_a_task_replace_uses_the_configured_task_version(tmp_path:
 def test_a_deferred_evaluation_task_uses_the_files_from_its_keyed_start(tmp_path: Path, environment: str) -> None:
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
-    endpoints = LocalCandidateEndpoints(dispatcher)
+    endpoints = LocalCandidateEndpoints(dispatcher.candidates)
     service = ArtifactEvaluations(dispatcher, pin_task_files=True)
     route = "/reef/scenarios/s/evaluations"
 
@@ -2109,7 +2130,7 @@ def test_the_calls_of_an_ended_rollout_are_complete_when_the_store_keeps_its_cou
             def keep_call(index: int) -> None:
                 summary = EvaluationCallSummary(0, 0, 1, index, "/v1/chat/completions", 200, 5.0, 0.1, 3, 1, "stop", 0)
                 call = EvaluationCall(summary, {"messages": []}, {"choices": []})
-                dispatcher.add_evaluation_call("s", evaluation_id, artifact_id, call)
+                dispatcher.candidates.add_evaluation_call("s", evaluation_id, artifact_id, call)
 
             async def count() -> int:
                 rows = (await (await client.get(f"{route}/rollouts", headers=AUTH)).json())["rollouts"]
@@ -2175,7 +2196,7 @@ def test_a_retry_runs_the_failed_rollouts_and_a_resume_runs_the_cancelled_and_un
                     0, 0, attempt, 0, "/v1/chat/completions", 200, 5.0, 0.1, 3, 1, "stop", 0
                 )
                 call = EvaluationCall(summary, {"messages": []}, {"choices": []})
-                dispatcher.add_evaluation_call("s", accepted["evaluation_id"], artifact_id, call)
+                dispatcher.candidates.add_evaluation_call("s", accepted["evaluation_id"], artifact_id, call)
 
             async def first_calls() -> int:
                 rows = (await (await client.get(f"{route}/rollouts", headers=AUTH)).json())["rollouts"]
@@ -2384,6 +2405,80 @@ def test_after_a_failure_stop_a_retry_runs_the_failed_rollouts_and_a_resume_the_
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("expire_completed", [False, True])
+def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(
+    tmp_path: Path, expire_completed: bool
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
+    queue = dispatcher.queue
+
+    async def taken() -> WorkItem:
+        for _ in range(200):
+            item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+            if item is not None:
+                return item
+            await asyncio.sleep(0.05)
+        raise AssertionError("no rollout entered the queue")
+
+    async def run() -> None:
+        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            body = {
+                "artifact_id": artifact_id,
+                "harness": {"name": "terminus-2"},
+                "rollouts_per_task": 6,
+                "max_failed_fraction": 0.5,
+                "max_concurrent_rollouts": 1,
+            }
+            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
+            evaluation_id = accepted["evaluation_id"]
+            route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
+            failed_ids = set()
+            completed = await taken()
+            queue.finish(EVALUATIONS_QUEUE, completed.id, "w", {"score": RolloutScore(1.0).to_json()})
+            cutoff = time.time()
+            for _ in range(FAILURE_CHECK_ROLLOUTS - 1):
+                item = await taken()
+                failed_ids.add(item.id)
+                queue.fail(EVALUATIONS_QUEUE, item.id, "w", "the sandbox refused the task", retryable=False)
+            stopped = await finished(client, evaluation_id)
+            assert (stopped["progress"]["failed"], stopped["progress"]["cancelled"]) == (9, 0)
+
+            assert (await client.post(f"{route}/retry", headers=AUTH)).status == 202
+            if expire_completed:
+                queue.delete_final(finished_before=cutoff)
+            retained = failed_ids if expire_completed else failed_ids | {completed.id}
+            for _ in range(FAILURE_CHECK_ROLLOUTS - 1):
+                item = await taken()
+                assert item.id in failed_ids and item.attempt_count == 2
+                queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
+
+            for _ in range(200):
+                settled = await (await client.get(route, headers=AUTH)).json()
+                assert {item.id for item in queue.items(EVALUATIONS_QUEUE, scenario="s")} == retained
+                if settled["state"] == "failed":
+                    break
+                await asyncio.sleep(0.05)
+            assert settled["state"] == "failed"
+            assert settled["error"] == "too many rollouts failed: 2 unstarted rollouts wait for a resume"
+            assert (settled["progress"]["scored"], settled["progress"]["cancelled"]) == (len(retained), 0)
+            assert (settled["progress"]["total"], settled["progress"]["ended"]) == (12, len(retained))
+
+            if expire_completed:
+                assert (await client.post(f"{route}/resume", headers=AUTH)).status == 409
+                return
+            assert (await client.post(f"{route}/resume", headers=AUTH)).status == 202
+            for _ in range(2):
+                item = await taken()
+                assert item.id not in failed_ids and item.attempt_count == 1
+                queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
+            complete = await finished(client, evaluation_id)
+            assert (complete["state"], complete["mean_score"]) == ("finished", 1.0)
+
+    asyncio.run(run())
+
+
 @pytest.mark.integration
 def test_max_failed_fraction_stops_an_evaluation_when_402_refusals_are_followed_by_auxiliary_calls(
     tmp_path: Path,
@@ -2479,346 +2574,6 @@ def test_max_failed_fraction_stops_an_evaluation_when_402_refusals_are_followed_
     asyncio.run(run())
 
 
-def chat_call(attempt: int, index: int, messages: list[dict[str, str]], reply: str, status: int = 200):
-    """A kept chat call of rollout (2, 0) that sent ``messages`` and got ``reply``, or an error when not 200."""
-    response = (
-        {"choices": [{"message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}]}
-        if status == 200
-        else {"error": {"message": reply}}
-    )
-    summary = EvaluationCallSummary(
-        2, 0, attempt, index, "/v1/chat/completions", status, 10.0 * attempt + index, 0.5, None, None,
-        "stop" if status == 200 else None, 0,
-    )  # fmt: skip
-    return EvaluationCall(summary, {"model": "m", "messages": messages}, response)
-
-
-@pytest.mark.unit
-def test_the_calls_of_each_attempt_stitch_into_one_trajectory_and_the_scored_attempt_carries_the_reward() -> None:
-    rollout = EvaluationRollout(
-        "s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
-    )
-    item = WorkItem(
-        EVALUATIONS_QUEUE,
-        rollout.item_id(),
-        "s",
-        EVALUATION_ROLLOUT_KIND,
-        rollout.to_json(),
-        state="finished",
-        started_at=1.0,
-        ended_at=2.0,
-        attempt_count=3,
-        result={"score": 0.75},
-    )
-    first = [{"role": "user", "content": "solve add"}]
-    second = [*first, {"role": "assistant", "content": "ls"}, {"role": "user", "content": "a.txt"}]
-    calls = [
-        chat_call(1, 0, first, "ls"),
-        chat_call(2, 0, first, "the engine stopped", status=502),
-        chat_call(3, 0, first, "ls"),
-        chat_call(3, 1, first, "the engine stopped", status=502),
-        chat_call(3, 2, second, "cat a.txt"),
-    ]
-    earlier, scored = attempt_trajectories("s", "e1", item, calls)
-    assert earlier["extra"]["reef"]["reward"] is None and scored["extra"]["reef"]["reward"] == 0.75
-    assert scored["extra"]["reef"]["evaluation"] == {
-        "evaluation_id": "e1",
-        "task": "add",
-        "task_index": 2,
-        "repeat": 0,
-        "attempt": 3,
-        "caller": "agent",
-        "conversation": 0,
-        "scored": True,
-    }
-    # Attempt 2 has no 200 call, so it has no trajectory.
-    assert (earlier["extra"]["reef"]["evaluation"]["attempt"], earlier["extra"]["reef"]["evaluation"]["scored"]) == (
-        1,
-        False,
-    )
-    records = scored["extra"]["reef"]["records"]
-    assert [record["agent_record_id"] for record in records] == ["e1:2:0:3:0", "e1:2:0:3:2"]
-    # Each record is the call's summary: its time and its settings, without the conversation that the steps hold.
-    assert records[0]["created_at"] == 30.0
-    assert not CONVERSATION_FIELDS & set(records[0]["payload"])
-    # The second call repeats the first exchange, so the stitched steps hold each message once.
-    assert [step["message"] for step in scored["steps"]] == ["solve add", "ls", "a.txt", "cat a.txt"]
-    running = replace(item, state="running", ended_at=None, result=None, worker_id="w", lease_expires_at=9.0)
-    assert [
-        trajectory["extra"]["reef"]["reward"] for trajectory in attempt_trajectories("s", "e1", running, calls)
-    ] == [
-        None,
-        None,
-    ]
-
-
-class Messages(list):
-    """A request's message list that a weak reference can follow."""
-
-
-class CountedCalls(Sequence[EvaluationCall]):
-    """Calls whose bodies are made each time they are asked for, as ``StoredCalls`` reads them, with the most
-    request message lists that were alive at once: what a reader of a rollout keeps of its calls."""
-
-    def __init__(self, calls: list[EvaluationCall]) -> None:
-        self.calls, self.live, self.most = calls, 0, 0
-
-    def __len__(self) -> int:
-        return len(self.calls)
-
-    def __getitem__(self, index):
-        call = self.calls[index]
-        messages = Messages(call.request["messages"])
-        self.live += 1
-        self.most = max(self.most, self.live)
-        weakref.finalize(messages, self.release)
-        return replace(call, request={**call.request, "messages": messages})
-
-    def release(self) -> None:
-        self.live -= 1
-
-
-@pytest.mark.unit
-def test_an_attempt_is_stitched_with_one_call_at_a_time_and_can_leave_out_the_raw_bodies() -> None:
-    rollout = EvaluationRollout(
-        "s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
-    )
-    item = WorkItem(
-        EVALUATIONS_QUEUE,
-        rollout.item_id(),
-        "s",
-        EVALUATION_ROLLOUT_KIND,
-        rollout.to_json(),
-        state="finished",
-        started_at=1.0,
-        ended_at=2.0,
-        attempt_count=1,
-        result={"score": 1.0},
-    )
-    # Each call sends the whole conversation again, as an agent does.
-    messages: list[dict[str, str]] = [{"role": "user", "content": "solve add"}]
-    calls = []
-    for index in range(50):
-        calls.append(chat_call(1, index, list(messages), f"step {index}"))
-        messages += [{"role": "assistant", "content": f"step {index}"}, {"role": "user", "content": f"out {index}"}]
-    counted = CountedCalls(calls)
-    (lean,) = attempt_trajectories("s", "e1", item, counted, include_records=False)
-    # A few calls at once (the one read now and the one before it, in each loop), not one per call: 50 before.
-    assert counted.most <= 4, counted.most
-    (full,) = attempt_trajectories("s", "e1", item, calls)
-    assert lean["steps"] == full["steps"] and len(full["extra"]["reef"]["records"]) == 50
-    assert "records" not in lean["extra"]["reef"] and lean["extra"]["reef"]["reward"] == 1.0
-
-
-class CountedReads(MemoryDataStore):
-    """A memory data store that counts its reads of items."""
-
-    reads = 0
-
-    def read(self, owner, item_id):
-        self.reads += 1
-        return super().read(owner, item_id)
-
-    def read_many(self, owner, item_ids, *, content=True):
-        self.reads += 1
-        return super().read_many(owner, item_ids, content=content)
-
-
-@pytest.mark.unit
-def test_stored_calls_are_read_in_batches_and_stitched_like_calls_in_memory() -> None:
-    rollout = EvaluationRollout(
-        "s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
-    )
-    item = WorkItem(
-        EVALUATIONS_QUEUE, rollout.item_id(), "s", EVALUATION_ROLLOUT_KIND, rollout.to_json(),
-        state="finished", started_at=1.0, ended_at=2.0, attempt_count=1, result={"score": 1.0},
-    )  # fmt: skip
-    # Two roles take turns for 20 calls each, so the second read adds the calls of both conversations at once.
-    roles = {name: [{"role": "system", "content": f"You are {name}."}] for name in ("Ann", "Ben")}
-    calls = []
-    for index in range(40):
-        name = ("Ann", "Ben")[index % 2]
-        calls.append(chat_call(1, index, list(roles[name]), f"{name} {index}"))
-        roles[name] += [{"role": "assistant", "content": f"{name} {index}"}, {"role": "user", "content": "go on"}]
-    store = CountedReads(LocalTaskFileStore())
-    stored = store.create("o", [evaluation_call_item("s", "a1", "e1", call) for call in calls])
-    store.reads = 0
-    read = attempt_trajectories("s", "e1", item, StoredCalls(store, "o", stored), include_records=False)
-    # Two reads of the 40 calls, 16 calls a read: 3 reads each, not one read for each call.
-    assert store.reads == 2 * math.ceil(40 / READ_CALLS)
-    in_memory = attempt_trajectories("s", "e1", item, calls, include_records=False)
-    assert [trajectory["steps"] for trajectory in read] == [trajectory["steps"] for trajectory in in_memory]
-    # Each role: its system message, 20 replies and the 19 turns between them.
-    assert [len(trajectory["steps"]) for trajectory in read] == [40, 40]
-
-
-@pytest.mark.unit
-def test_an_attempt_that_plays_two_roles_gives_one_trajectory_for_each_role_without_replaced_calls() -> None:
-    rollout = EvaluationRollout(
-        "s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
-    )
-    item = WorkItem(
-        EVALUATIONS_QUEUE,
-        rollout.item_id(),
-        "s",
-        EVALUATION_ROLLOUT_KIND,
-        rollout.to_json(),
-        state="finished",
-        started_at=1.0,
-        ended_at=2.0,
-        attempt_count=1,
-        result={"score": 0.5},
-    )
-    ann = [{"role": "system", "content": "You are Ann."}, {"role": "user", "content": "Start."}]
-    ben = [{"role": "system", "content": "You are Ben."}, {"role": "user", "content": "Ann: Hello."}]
-    ann_again = [*ann, {"role": "assistant", "content": "Hello."}, {"role": "user", "content": "Ben: Hi."}]
-    # The roles take turns. Ann's second call has an empty answer, and the agent asks again with the same messages.
-    calls = [
-        chat_call(1, 0, ann, "Hello."),
-        chat_call(1, 1, ben, "Hi."),
-        chat_call(1, 2, ann_again, ""),
-        chat_call(1, 3, ann_again, "How are you?"),
-    ]
-    first, second = attempt_trajectories("s", "e1", item, calls)
-    assert [step["message"] for step in first["steps"]] == [
-        "You are Ann.",
-        "Start.",
-        "Hello.",
-        "Ben: Hi.",
-        "How are you?",
-    ]
-    assert [step["message"] for step in second["steps"]] == ["You are Ben.", "Ann: Hello.", "Hi."]
-    assert [record["agent_record_id"] for record in first["extra"]["reef"]["records"]] == ["e1:2:0:1:0", "e1:2:0:1:3"]
-    assert [trajectory["extra"]["reef"]["evaluation"]["conversation"] for trajectory in (first, second)] == [0, 1]
-    assert first["extra"]["reef"]["reward"] == second["extra"]["reef"]["reward"] == 0.5
-
-
-@pytest.mark.unit
-def test_auxiliary_title_generation_gets_no_reward_while_toolless_subagents_keep_reward() -> None:
-    """Single-turn auxiliary title-generation conversations without tools receive ``scored=False`` and no reward,
-    while both tool-bearing conversations and required tool-less subagent conversations (such as a native ``writer``
-    role) keep ``scored=True`` and the parent rollout's reward."""
-    rollout = EvaluationRollout(
-        "s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
-    )
-    item = WorkItem(
-        EVALUATIONS_QUEUE,
-        rollout.item_id(),
-        "s",
-        EVALUATION_ROLLOUT_KIND,
-        rollout.to_json(),
-        state="finished",
-        started_at=1.0,
-        ended_at=2.0,
-        attempt_count=1,
-        result={"score": 1.0},
-    )
-    tool_spec = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
-    title_call = chat_call(
-        1,
-        0,
-        [
-            {"role": "system", "content": "You are a title generator. You output ONLY a thread title."},
-            {"role": "user", "content": "Generate a title for this conversation:\nsolve add"},
-        ],
-        "Solve add task",
-    )
-    title_user_only_base = chat_call(
-        1,
-        1,
-        [{"role": "user", "content": "Generate a title for this conversation:\nwrite tests"}],
-        "Write tests",
-    )
-    title_user_only = replace(title_user_only_base, request={**(title_user_only_base.request or {}), "tools": []})
-    writer_subagent_base = chat_call(
-        1,
-        2,
-        [
-            {"role": "system", "content": "You are the writer. Return only the final number."},
-            {"role": "user", "content": "verified: the count is 9592"},
-        ],
-        "9592",
-    )
-    writer_subagent = replace(writer_subagent_base, request={**(writer_subagent_base.request or {}), "tools": []})
-    main_base = chat_call(1, 3, [{"role": "user", "content": "solve add"}], "running tests")
-    main_call = replace(main_base, request={**(main_base.request or {}), "tools": tool_spec})
-
-    title_traj, title_user_traj, writer_traj, main_traj = attempt_trajectories(
-        "s", "e1", item, [title_call, title_user_only, writer_subagent, main_call]
-    )
-    assert title_traj["extra"]["reef"]["reward"] is None
-    assert title_traj["extra"]["reef"]["evaluation"]["scored"] is False
-    assert title_user_traj["extra"]["reef"]["reward"] is None
-    assert title_user_traj["extra"]["reef"]["evaluation"]["scored"] is False
-    assert writer_traj["extra"]["reef"]["reward"] == 1.0
-    assert writer_traj["extra"]["reef"]["evaluation"]["scored"] is True
-    assert main_traj["extra"]["reef"]["reward"] == 1.0
-    assert main_traj["extra"]["reef"]["evaluation"]["scored"] is True
-
-
-@pytest.mark.unit
-def test_single_conversation_without_tools_still_carries_the_rollout_reward() -> None:
-    """A text-only benchmark rollout without tool definitions keeps scored=True and the rollout reward."""
-    rollout = EvaluationRollout(
-        "s", "e1", "a1", "weights", 2, "coser", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
-    )
-    item = WorkItem(
-        EVALUATIONS_QUEUE,
-        rollout.item_id(),
-        "s",
-        EVALUATION_ROLLOUT_KIND,
-        rollout.to_json(),
-        state="finished",
-        started_at=1.0,
-        ended_at=2.0,
-        attempt_count=1,
-        result={"score": 0.8},
-    )
-    first = [{"role": "user", "content": "Act out the scene."}]
-    second = [*first, {"role": "assistant", "content": "Line one."}, {"role": "user", "content": "Continue."}]
-    calls = [chat_call(1, 0, first, "Line one."), chat_call(1, 1, second, "Line two.")]
-
-    (trajectory,) = attempt_trajectories("s", "e1", item, calls)
-    assert trajectory["extra"]["reef"]["reward"] == 0.8
-    assert trajectory["extra"]["reef"]["evaluation"]["scored"] is True
-
-
-@pytest.mark.unit
-def test_streaming_releases_finished_conversations_and_preserves_shared_branches() -> None:
-    rollout = EvaluationRollout("s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {}, "docker", {})
-    item = WorkItem(
-        EVALUATIONS_QUEUE,
-        rollout.item_id(),
-        "s",
-        EVALUATION_ROLLOUT_KIND,
-        rollout.to_json(),
-        state="finished",
-        started_at=1.0,
-        ended_at=2.0,
-        attempt_count=1,
-        result={"score": 0.5},
-    )
-    question = [{"role": "user", "content": "question"}]
-    shared = [*question, {"role": "assistant", "content": "shared reply"}]
-    calls = [
-        chat_call(1, 0, question, "shared reply"),
-        chat_call(1, 1, [*shared, {"role": "user", "content": "left"}], "answer left"),
-        chat_call(1, 2, [*shared, {"role": "user", "content": "right"}], "answer right"),
-        *(chat_call(1, i, [{"role": "user", "content": f"unrelated {i}"}], "answer") for i in range(3, 70)),
-    ]
-    counted = CountedCalls(calls)
-    documents = iter_attempt_trajectories("s", "e1", item, counted)
-    left, right = next(documents), next(documents)
-    assert [s["message"] for s in left["steps"]] == ["question", "shared reply", "left", "answer left"]
-    assert [s["message"] for s in right["steps"]] == ["question", "shared reply", "right", "answer right"]
-    assert [r["agent_record_id"] for r in left["extra"]["reef"]["records"]] == ["e1:2:0:1:1"]
-    assert [r["agent_record_id"] for r in right["extra"]["reef"]["records"]] == ["e1:2:0:1:0", "e1:2:0:1:2"]
-    for ordinal, doc in enumerate(documents, start=2):
-        assert doc["extra"]["reef"]["evaluation"]["conversation"] == ordinal
-        assert doc["extra"]["reef"]["reward"] == 0.5
-    assert counted.most <= 4
-
-
 class TreeCallingLab(TaskLab):
     """Builds the agent as Harbor does, keeps what it rendered, and calls the model with the rendered binding."""
 
@@ -2882,7 +2637,11 @@ def test_a_model_artifact_is_evaluated_with_a_harness_tree_from_an_artifact_item
     lab = TreeCallingLab(tmp_path / "logs")
     dispatcher.workers.add(
         EvaluationRolloutWorker(
-            dispatcher.queue, LocalCandidateEndpoints(dispatcher), worker_id="trees", lab=lab, agent_host="127.0.0.1"
+            dispatcher.queue,
+            LocalCandidateEndpoints(dispatcher.candidates),
+            worker_id="trees",
+            lab=lab,
+            agent_host="127.0.0.1",
         )
     )
 
@@ -3176,7 +2935,7 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
             # A time limit cut short one scored rollout, and the token limit two. The failed one has no score to qualify.
             await end(1.0, trial_exception="AgentTimeoutError", truncated_calls=3)
             await end(0.5, truncated_calls=1)
-            await end(0.0)
+            await end(0.0, truncated_calls=0)
             await end(None, trial_exception="AgentTimeoutError", truncated_calls=1)
             for _ in range(5):
                 await end(None)
@@ -3588,7 +3347,7 @@ def test_a_changed_rollout_of_a_deleted_scenario_is_no_failure(tmp_path: Path, c
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     try:
         evaluations = ArtifactEvaluations(dispatcher)
-        with caplog.at_level(logging.ERROR, logger="reef.control.operations.artifact_evaluations"):
+        with caplog.at_level(logging.ERROR, logger="reef.control.operations.evaluation_results"):
             evaluations.results.settle_changed("deleted-scenario", "evaluation-1")
         assert caplog.records == []
     finally:

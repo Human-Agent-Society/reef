@@ -21,6 +21,7 @@ from reef.harness.runs.model_binding import (
     DEFAULT_CONTEXT_WINDOW,
     NO_KEY_PLACEHOLDER,
     ModelBinding,
+    ModelBindingError,
     ModelBindings,
     token_limits,
 )
@@ -141,6 +142,27 @@ def test_streams_fold_to_one_reply_in_all_dialects(monkeypatch) -> None:
     )
 
 
+def test_a_chat_stream_folds_its_tool_calls(monkeypatch) -> None:
+    stream = (
+        b'data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"t1","type":"function",'
+        b'"function":{"name":"add","arguments":"{\\"a\\""}}]}}]}\n'
+        b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":": 2}"}}]},'
+        b'"finish_reason":"tool_calls"}]}\n'
+        b"data: [DONE]\n"
+    )
+    _capture(monkeypatch, stream)
+    response = ModelBinding("http://up", "m").complete({"messages": [], "stream": True})
+    assert response["choices"][0]["message"]["tool_calls"] == [
+        {"id": "t1", "type": "function", "function": {"name": "add", "arguments": '{"a": 2}'}}
+    ]
+
+
+def test_a_stream_without_a_reply_is_an_error(monkeypatch) -> None:
+    _capture(monkeypatch, b"data: [DONE]\n")
+    with pytest.raises(ModelBindingError, match="without a reply"):
+        ModelBinding("http://up", "m").complete({"messages": [], "stream": True})
+
+
 def test_a_stream_is_read_no_further_than_its_done_event(monkeypatch) -> None:
     """A proxy may keep the connection open after ``[DONE]``, so the binding must not read past it."""
 
@@ -171,7 +193,7 @@ def test_complete_reports_the_tokens_the_endpoint_counted_in_every_dialect(monke
     """``usage`` rides the response object and ``last_usage`` keeps it for a
     wrapper of ``chat``, normalised to input/output tokens; a stream folds its
     usage in from the chunk or event that carried it."""
-    from reef.inference.provider_protocol import usage_of
+    from reef_client.provider_protocol import usage_of
 
     binding = ModelBinding("http://up", "m")
     assert binding.last_usage() is None
@@ -396,7 +418,7 @@ def test_a_failed_call_retains_reasoning_when_the_provider_returns_no_final_text
 
 
 def test_reasoning_fragments_do_not_merge_unidentified_blocks_or_stringify_null_signatures() -> None:
-    from reef.inference.provider_protocol import merge_reasoning_details
+    from reef_client.provider_protocol import merge_reasoning_details
 
     details: list[Any] = []
     merge_reasoning_details(details, [{"type": "reasoning.text", "index": 0, "text": "step", "signature": None}])

@@ -6,17 +6,18 @@ import pytest
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent
 from tests.support.samples_service import make_samples
+from tests.support.trainers import give_requests
 
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core.messages import MessageError
 from reef.core.training_request import TrainingRequest
 from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.scenario.records import RecordConflictError
-from reef.storage.sql.coordination import memory_coordination
+from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.jobs import JobLoop
-from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import Jobs
-from reef.train.trainer import Trainer
 from reef.train.training_requests import (
     REQUEST_CANCELLED_ERROR,
     TRAINING_REQUEST_KIND_CONTRACT,
@@ -84,18 +85,18 @@ def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_cons
     try:
         training_requests.file(request("one"))
         training_requests.file(request("two"))
-        training_requests.give([trainer])
+        give_requests(training_requests, trainer)
         assert len(trainer.pipeline.training_requests) == 2
         make_samples(trainer)
         # The commit that submits a job consumes its request; the job's end is the next commit.
         trainer.settle_commit(trainer.prepare_commit(trainer.advance_job()))
         trainer.settle_commit(trainer.prepare_commit(trainer.advance_job()))
-        # The next give finishes the consumed request's item and keeps the other queued.
-        training_requests.give([trainer])
+        # The next hand-over finishes the consumed request's item and keeps the other queued.
+        give_requests(training_requests, trainer)
         assert training_requests.get("one").final and [request.id for request in training_requests.queued()] == ["two"]
         trainer.settle_commit(trainer.prepare_commit(trainer.advance_job()))
         trainer.settle_commit(trainer.prepare_commit(trainer.advance_job()))
-        training_requests.give([trainer])
+        give_requests(training_requests, trainer)
         assert [batch.request_id for batch in component.batches] == ["one", "two"] and training_requests.queued() == ()
         assert trainer.pipeline.training_requests == {}
     finally:

@@ -21,7 +21,7 @@ from typing import Any, Self
 
 from reef.core.job_data import TrajectorySample
 from reef.core.plugins import NoSettings
-from reef.core.trajectories import make_trajectory
+from reef.core.trajectory.atif import make_trajectory
 from reef.samples.assembly import reported_task
 from reef.samples.base import InferenceRecordSamples, SampleResult
 from reef.samples.context import PipelineContext

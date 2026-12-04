@@ -22,9 +22,9 @@ from reef.core.reports import Report
 from reef.evaluation.activation import AlwaysActivate, EvaluationActivation, build_activation_rule
 from reef.recipe.config_fields import config_field
 from reef.recipe.errors import RecipeConfigError
+from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.samples import NoSamples, Samples
 from reef.train.objectives import AlgorithmDeclaration, RecipeObjectives, declared_algorithms
-from reef.train.pipeline import PipelineSettings, PipelineSpec
 from reef.train.sample2job import DistillJobData, Jobs, NoJobData
 
 
@@ -114,6 +114,8 @@ class Recipe:
     pipeline_stages: PipelineSettings | None = field(default=None, repr=False, compare=False)
     #: The deployment's ``activation`` section: the rule that activates new artifacts; None is ``always``.
     activation: PluginReference | None = field(default=None, repr=False, compare=False)
+    #: The deployment's ``report`` setting: the report type that replaces :attr:`report`; None keeps :attr:`report`.
+    configured_report: type[Report] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Check ``training_mode`` and the stage classes. A subclass that defines ``__post_init__`` calls this one."""
@@ -125,7 +127,7 @@ class Recipe:
     @classmethod
     def pipeline_spec(cls) -> PipelineSpec:
         """The recipe's stage classes: :attr:`samples` and :attr:`jobs`."""
-        return PipelineSpec(record2sample=cls.samples, sample2job=cls.jobs)
+        return PipelineSpec(samples=cls.samples, sample2job=cls.jobs)
 
     def activation_rule(self, reference: PluginReference | None = None) -> ActivationRule:
         """The rule that decides whether an artifact that the recipe's trainers make serves: the one ``reference``
@@ -153,15 +155,15 @@ class Recipe:
 
     @property
     def report_type(self) -> type[Report] | None:
-        """The typed external-report contract this recipe accepts: the recipe's :attr:`report`.
+        """The typed external-report contract this recipe accepts: the deployment's ``report`` setting
+        (:attr:`configured_report`), else the recipe's :attr:`report`.
 
-        ``None`` keeps ingress open for record-only and computed-feedback recipes. This is a
-        runtime capability, not a dataclass field or recipe configuration.
+        ``None`` keeps ingress open for record-only and computed-feedback recipes.
 
         A ``CompositeRecipe`` declares none of its own: the contract of a deployment is
         ``reef.control.scenario.factory.scenario_report_type``, which reads each component's.
         """
-        return type(self).report
+        return type(self).report if self.configured_report is None else self.configured_report
 
     def build_components(self, scenario: str) -> ScenarioComponents:
         """The components that every snapshot of the named scenario binds, as the recipe's configuration declares
@@ -213,7 +215,7 @@ class WeightTrainingRecipe(Recipe):
     :mod:`reef.recipe.config_fields`) is simultaneously the YAML key, the
     environment fallback, and the type-aware parser. The loader
     (``reef.recipe.loading.load_recipe``) and the training deployment
-    (``reef.api.training.training_recipe_config``) derive everything from those fields, so a
+    (``reef.config.training.training_recipe_config``) derive everything from those fields, so a
     recipe never repeats a setting's name or type anywhere else.
     """
 
@@ -327,8 +329,9 @@ class WeightTrainingRecipe(Recipe):
         """This recipe's ``configured_parameters``.
 
         The pipeline's jobs class gives a job the parameters of its samples' kind, with its request's
-        parameters merged in (``Jobs.job_parameters``). The component's own defaults fill the rest, such as its
-        learning rate. The result must be the same at every call: it is part of each job's identity.
+        parameters merged in (``Jobs.job_parameters``). The job loop puts the training component's own defaults,
+        such as its learning rate, under them when it submits the job (``reef.train.jobs.JobLoop.submit``). The
+        result must be the same at every call: it is part of each job's identity.
         """
         return type(self).configured_parameters(self.job_parameters)
 
