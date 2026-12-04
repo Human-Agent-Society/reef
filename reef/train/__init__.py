@@ -1,11 +1,10 @@
 """Training domain: the loop, and the pluggable backends that execute it.
 
 One package, mirroring how a well-scoped training subsystem is usually
-organized: a :class:`Trainer` that turns raw records into reserved, typed
-job data (:class:`TrainingPipeline` and its two stages) and trains it. A
-trainer submits each job's data to a training component through
-``reef.train.jobs.JobLoop``; a harness evolution step is a job of the harness
-training component (``reef.train.harness_backend.component``).
+organized. Control's trainer (``reef.control.trainers.trainer``) turns a
+scenario's records into job data and submits each job's data to a training
+component through ``reef.train.jobs.JobLoop``; a harness evolution step is a
+job of the harness training component (``reef.train.harness_backend.component``).
 The GPU stack is reached by full path so importing ``reef.train`` itself stays light.
 
 Each training component owns, in its own package, its job parameters, its
@@ -40,13 +39,10 @@ packages.
 
 from reef.samples.context import PipelineContext
 from reef.train.backend import PreparedHarnessJob
-from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import Jobs, Sample2Job
-from reef.train.trainer import ComponentTrainer, Trainer
 from reef.train.types import JobData, Sample, TaskSample, TrainingCommit, TrajectorySample
 
 __all__ = [
-    "ComponentTrainer",
     "JobData",
     "Jobs",
     "PipelineContext",
@@ -54,8 +50,6 @@ __all__ = [
     "Sample",
     "Sample2Job",
     "TaskSample",
-    "Trainer",
     "TrainingCommit",
-    "TrainingPipeline",
     "TrajectorySample",
 ]

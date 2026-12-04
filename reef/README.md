@@ -38,6 +38,8 @@ Manages the scenarios and runs their training in the background.
 
 - **`control/`**: loads scenarios, accepts records and reports the training status.
   - `scenario/`: keeps and recovers the state of one scenario.
+  - `trainers/`: the trainers of a scenario: they turn its records into samples and samples into the data of each
+    job, and each job's progress into commits.
   - `workers/`: background workers for training, serving, sync and cleanup.
   - `operations/`: the actions that a client can ask for. The HTTP routes call them.
 
@@ -54,7 +56,7 @@ The features: training methods, training, evaluation, serving and agents.
   - `generated_tasks/`: the samples class of the generated-task recipe, with its task generator contract and
     training pool.
   - `generator/`: the generator, a process that `reef serve` starts beside the services. It writes Harbor tasks, checks them and runs them.
-- **`train/`**: runs training. It builds the data of each job and sends it to a backend.
+- **`train/`**: runs training. It sends the data of each job to a backend.
   - `service/`: the training service.
   - `sample2job/`: puts samples together into the data of one training job.
   - `slime_backend/`: trains weights with Slime.

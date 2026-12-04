@@ -13,6 +13,7 @@ from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import StandInGenerator, task_for
 
 from reef.artifact import SnapshotRef
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobOutcome
 from reef.core.tasks import HarborTask
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, SupportsReceipt
@@ -28,7 +29,6 @@ from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStore
-from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import JobsSettings
 from reef.train.sample2job.generated_tasks import GeneratedTaskJobData
 

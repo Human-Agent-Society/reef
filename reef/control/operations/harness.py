@@ -23,6 +23,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import harness_served_model
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
+from reef.control.trainers.trainer import Trainer
 from reef.core.errors import ReefError
 from reef.core.messages import Message, MessageError, read_bool, read_text, read_texts
 from reef.core.requirements import required_by
@@ -36,7 +37,6 @@ from reef.train.harness_backend.backend import JobProgress
 from reef.train.harness_backend.records import read_job_records
 from reef.train.jobs import TRAINING_JOB_KEY, JobLoopState
 from reef.train.service.worker import job_records_content
-from reef.train.trainer import Trainer
 from reef.train.training_requests import request_of
 
 #: What each state means, in the words the page prints beside it.

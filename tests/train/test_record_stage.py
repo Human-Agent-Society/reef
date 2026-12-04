@@ -19,6 +19,8 @@ from tests.support.trajectories import policy_trajectory
 from tests.train.test_record_stage_job_data_parity import counting_jobs, inference, report
 
 from reef.artifact import SnapshotRef
+from reef.control.trainers.pipeline import REQUEST_BATCH_SAMPLES, TrainingPipeline
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import JobOutcome, WrittenSamples
 from reef.core.tasks import write_harbor_task
@@ -47,8 +49,7 @@ from reef.storage.data.job_data import job_data_key
 from reef.storage.data.store import MAX_QUERY_LIMIT, NewItem
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
-from reef.train import PipelineContext, Trainer
-from reef.train.pipeline import REQUEST_BATCH_SAMPLES, TrainingPipeline
+from reef.train import PipelineContext
 from reef.train.sample2job import Jobs, JobsSettings
 from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
 

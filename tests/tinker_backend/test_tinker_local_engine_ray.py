@@ -248,9 +248,9 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     """
     from recipes.tttd.recipe import TTTDRecipe
     from reef.control.dispatcher import Dispatcher
+    from reef.recipe.stages import PipelineSettings
     from reef.storage.sql.coordination.store import open_coordination
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-    from reef.train.pipeline import PipelineSettings
 
     if not REAL:
         monkeypatch.syspath_prepend(str(write_fake_sdk(tmp_path, MODEL)))

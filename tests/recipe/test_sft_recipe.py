@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import JobData, TrajectorySample
 from reef.core.plugins import PluginConfigError
@@ -27,7 +28,6 @@ from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.store import NewItem
 from reef.train import PipelineContext
 from reef.train.objectives import NO_RECIPE_OBJECTIVES
-from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import DistillJobData
 from reef.train.sample2job.sft import SFTJobData
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
@@ -347,7 +347,7 @@ def test_sft_recipe_resolves_by_dotted_reference_and_builds_its_stages() -> None
     assert SFTRecipe.default_parameters() == {"trajectory": {"objective": "sft"}}
     assert resolve_objective("sft", NO_RECIPE_OBJECTIVES).loss_family == "sft"
     assert SftAlgorithm.rollout_unit == "sample"
-    pipeline = recipe.stages().build(PipelineContext("science", TeacherContextReport))
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
     assert isinstance(pipeline.samples, SFTSamples)
     assert pipeline.samples.settings == SFTSettings(target="response", max_tokens=8)
     assert (pipeline.samples.target, pipeline.samples.max_tokens) == ("response", 8)
@@ -363,10 +363,10 @@ def test_sft_recipe_builds_without_stage_config_and_rejects_removed_keys_and_obj
         return recipe
 
     context = PipelineContext("science", TeacherContextReport)
-    assert sft_recipe({}).stages().build(context).samples.target == "demonstration"
+    assert TrainingPipeline.of(sft_recipe({}).stages(), context).samples.target == "demonstration"
     removed = {"pipeline": {"record2sample": {"config": {"tokenizer_path": "/models/served"}}}}
     with pytest.raises(PluginConfigError, match="unknown config fields: tokenizer_path"):
-        sft_recipe(removed).stages().build(context)
+        TrainingPipeline.of(sft_recipe(removed).stages(), context)
     with pytest.raises(RecipeConfigError, match=r"training\.options"):
         sft_recipe({"optimization": {"label_smoothing": 0.1}})
 

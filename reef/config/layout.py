@@ -29,7 +29,7 @@ from reef.recipe.config import RECIPE_STAGE_KEYS, stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import weight_training_selection
 from reef.recipe.registry import recipe_class_for
-from reef.train.pipeline import OLDER_PIPELINE_STAGES, pipeline_section
+from reef.recipe.stages import OLDER_PIPELINE_STAGES, pipeline_section
 
 _MISSING = object()
 #: Appended to unknown-section and unknown-field errors.

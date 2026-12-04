@@ -20,6 +20,7 @@ from recipes.sdft import SDFTRecipe
 from recipes.sdft.samples import DEFAULT_CONTEXT_TEMPLATE, SDFTSamples, SDFTSettings
 from recipes.sdft.slime.algorithm import SdftAlgorithm, SdftSettings
 from reef.config.training import training_recipe_config
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import TeacherContextReport
@@ -30,7 +31,6 @@ from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.samples.distill import student_call
 from reef.train import PipelineContext
-from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import DistillJobData
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective
@@ -204,7 +204,7 @@ def test_sdft_recipe_resolves_by_dotted_reference() -> None:
     assert SDFTRecipe.default_parameters()["trajectory"] == {"objective": "sdft"}
     assert SdftAlgorithm.loss_family == "sdft"
     assert SdftAlgorithm.rollout_unit == "sample"
-    pipeline = recipe.stages().build(PipelineContext("science", TeacherContextReport))
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
     assert isinstance(pipeline.samples, SDFTSamples)
     assert pipeline.samples.exclusive_sources, "each report owns its inference records"
     assert isinstance(pipeline.sample2job, DistillJobData)
@@ -224,7 +224,7 @@ def test_sdft_recipe_hands_each_stage_its_pipeline_config() -> None:
         }
     )
 
-    pipeline = recipe.stages().build(PipelineContext("science", TeacherContextReport))
+    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
     assert isinstance(pipeline.samples, SDFTSamples)
     assert (pipeline.sample2job.job_samples, pipeline.sample2job.buffer_size) == (4, 16)
     assert pipeline.samples.max_teacher_tokens == 24000
@@ -235,7 +235,7 @@ def test_sdft_recipe_hands_each_stage_its_pipeline_config() -> None:
 def test_sdft_recipe_validates_the_demonstration_template_when_the_pipeline_builds() -> None:
     recipe = sdft_recipe({"pipeline": {"record2sample": {"config": {"context_template": "bare"}}}})
     with pytest.raises(PluginConfigError, match=r"context_template must contain \{context\}"):
-        recipe.stages().build(PipelineContext("science", TeacherContextReport))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
 
 
 @pytest.mark.unit
@@ -243,7 +243,7 @@ def test_sdft_recipe_refuses_a_tokenizer_path_and_backend_objective_config() -> 
     # The training component renders with its own chat template; the stage has no tokenizer to configure.
     recipe = sdft_recipe({"pipeline": {"record2sample": {"config": {"tokenizer_path": "/models/served"}}}})
     with pytest.raises(PluginConfigError, match="unknown config fields: tokenizer_path"):
-        recipe.stages().build(PipelineContext("science", TeacherContextReport))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
     with pytest.raises(RecipeConfigError, match=r"recipe\.algorithm"):
         sdft_recipe({"optimization": {"kl_direction": "reverse"}})
 
@@ -258,7 +258,7 @@ def test_sdft_recipe_refuses_stage_settings_in_the_recipe_config() -> None:
     # A key in the wrong stage fails when the pipeline builds.
     recipe = sdft_recipe({"pipeline": {"record2sample": {"config": {"batch_size": 4}}}})
     with pytest.raises(PluginConfigError, match="batch_size"):
-        recipe.stages().build(PipelineContext("science", TeacherContextReport))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
 
 
 # --- algorithm and Slime wire payload ----------------------------------------

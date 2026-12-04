@@ -15,6 +15,7 @@ from tests.support.serving import wait_for_serving
 from reef.api.app import create_app
 from reef.artifact import Artifact, ArtifactPublicationError, InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, ReefError, RequestType
 from reef.core.trajectory.atif import source_record_id
 from reef.inference.interfaces import InferenceHandler
@@ -23,7 +24,6 @@ from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.service.worker import JobQueueComponent
-from reef.train.trainer import Trainer
 
 _ASYNC_WAIT_TIMEOUT_S = 10.0
 _ASYNC_WAIT_POLL_S = 0.01

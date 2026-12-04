@@ -179,7 +179,7 @@ class SampleStore:
     ``state`` its training state.
 
     Purpose: ``ScenarioStorage.sample_store`` makes it for an open scenario. The listings and evaluations read it,
-    and ``reef.train.trainer_builder.build_trainers`` gives each trainer its ``TrainerSamples`` (``for_trainer``).
+    and ``reef.control.trainers.builder.build_trainers`` gives each trainer its ``TrainerSamples`` (``for_trainer``).
     """
 
     data: DataStore
@@ -269,7 +269,7 @@ class SampleStore:
         The call reads no content, so it costs a query for each batch and holds no sample. ``read`` gives equal
         samples for two calls that give one digest, because it reads only these values and the content that the
         content digest stands for. A caller can then reuse what it built from an earlier ``read``
-        (``reef.train.pipeline``).
+        (``reef.control.trainers.pipeline``).
         """
         identities: list[tuple[int, str]] = []
         for batch in batched(dict.fromkeys(sample_ids), MAX_QUERY_LIMIT):

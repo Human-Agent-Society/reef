@@ -57,6 +57,7 @@ from recipes.meta_harness import MetaHarness, MetaHarnessRecipe, MetaHarnessSett
 from recipes.meta_harness.evaluation import KeepHigherMean
 from recipes.meta_harness.proposal import parse_proposal
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
 from reef.core.training_request import TrainingRequest
@@ -70,7 +71,6 @@ from reef.train.harness_backend import AgentMethod
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.state import HarnessState
 from reef.train.sample2job.traces import TraceJobData
-from reef.train.trainer import Trainer
 from reef.train.types import JobData, TrainingCommit
 
 #: A tree without the marker: it scores 0 like the seed, so compare rejects it.

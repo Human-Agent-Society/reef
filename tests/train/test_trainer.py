@@ -31,6 +31,9 @@ from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTT
 from reef.artifact import InMemoryRepositoryBackend, SnapshotRef
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.dispatcher import Dispatcher
+from reef.control.trainers.builder import TrainerSpec, build_trainers
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import ComponentTrainer, PendingTrainingResult, Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import TrainingStartRefusedError
 from reef.core.plugins import PluginConfigError
@@ -38,6 +41,7 @@ from reef.core.reports import ReportValidationError
 from reef.core.trajectory.atif import call_summary, source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.recipe import WeightTrainingRecipe
+from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.samples.service import ProducedSamples
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
@@ -46,14 +50,11 @@ from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import ComponentTrainer, PipelineContext, Trainer, TrainingPipeline
+from reef.train import PipelineContext
 from reef.train.component import ScenarioRoot
 from reef.train.jobs import JobLoop, JobLoopState
-from reef.train.pipeline import PipelineSettings, PipelineSpec
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.schedule import StepScheduling
-from reef.train.trainer import PendingTrainingResult
-from reef.train.trainer_builder import TrainerSpec, build_trainers
 from reef.train.types import JobData, PreparedCommit, TrainingCommit
 
 NUM_GPUS = 0
@@ -529,9 +530,14 @@ def test_trainer_takes_job_samples_and_buffers_one_job_only_with_a_backend() -> 
 @pytest.mark.unit
 def test_the_stage_config_sets_the_trainer_job_samples() -> None:
     def pipeline(context: PipelineContext) -> TrainingPipeline:
-        return PipelineSettings.from_setting(
-            {"sample2job": {"config": {"job_samples": 3}}}, spec=PipelineSpec(sample2job=ThresholdJobData), environ={}
-        ).build(context)
+        return TrainingPipeline.of(
+            PipelineSettings.from_setting(
+                {"sample2job": {"config": {"job_samples": 3}}},
+                spec=PipelineSpec(sample2job=ThresholdJobData),
+                environ={},
+            ),
+            context,
+        )
 
     trainer = preparing_trainer(memory_records("math"), pipeline_factory=pipeline)
     assert (trainer.job_samples, trainer.pipeline.buffer_size) == (3, 3)

@@ -22,9 +22,9 @@ from recipes.openclawrl.prm import (
 from recipes.openclawrl.recipe import OpenClawRLRecipe
 from recipes.openclawrl.samples import OpenClawRLJudgingSettings, OpenClawRLSamples
 from recipes.openclawrl.turns import TurnJob
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import rendered_job_data
-from reef.train.pipeline import TrainingPipeline
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.slime_backend.schedule import StepScheduling
 from reef.train.types import JobData, TrajectorySample

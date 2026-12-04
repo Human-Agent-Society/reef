@@ -118,7 +118,7 @@ def write_job_data_rows(rows: Iterable[Sample], directory: Path) -> WrittenJobDa
 
     The function holds one row at a time, so its memory does not grow with the number of rows. It reads ``rows``
     once, and writes the lines and the key of the directory in that one pass. A caller that selects a job's samples
-    in batches gives an iterator of them and holds one batch (``reef.train.pipeline``).
+    in batches gives an iterator of them and holds one batch (``reef.control.trainers.pipeline``).
 
     The function writes a sibling temporary directory and renames it, so a reader never sees part of a directory.
     ``ValueError`` for rows of both kinds of samples, or for a task whose directory the task file store does not

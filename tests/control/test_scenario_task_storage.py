@@ -12,10 +12,10 @@ from reef.artifact.components import ScenarioComponents
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import read_trainer_specs
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.trainers.builder import build_trainers
 from reef.recipe import CompositeRecipe, Recipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.trainer_builder import build_trainers
 
 
 def test_a_scenario_pipeline_opens_the_task_stores_of_its_session(tmp_path: Path) -> None:

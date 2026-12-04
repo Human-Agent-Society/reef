@@ -19,6 +19,7 @@ from reef.core.weight_layout import ArtifactFormat
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceBackend, InferenceHandler, InferenceRuntime
 from reef.inference.serving import OpenedEngines, ServingEngines
+from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.storage.data.job_data import JobDataKind
 from reef.storage.data.store import DataStore
 from reef.train.component import (
@@ -29,7 +30,6 @@ from reef.train.component import (
     TrainingComponent,
     TrainingJob,
 )
-from reef.train.pipeline import PipelineSettings, PipelineSpec
 
 #: The artifact format of a stub component that does not name one.
 FULL_WEIGHTS = ArtifactFormat("full")

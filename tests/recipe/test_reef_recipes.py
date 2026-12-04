@@ -16,6 +16,7 @@ from recipes.sao import SAOJobData, SAORecipe
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe
 from reef.api.assembly.server import load_named_recipe
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
@@ -24,8 +25,8 @@ from reef.recipe import Recipe, RecipeConfigError, load_recipe_config
 from reef.recipe.config import recipe_config_from_mapping
 from reef.recipe.loading import build_recipe
 from reef.recipe.registry import recipe_class_for
+from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
-from reef.train.pipeline import PipelineSettings, TrainingPipeline
 from reef.train.sample2job import NoJobData
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.types import JobData
@@ -167,7 +168,7 @@ def test_tttd_build_resolves_its_declared_objective_in_a_fresh_process() -> None
                 f"import sys; sys.path.insert(0, {str(Path(tests.__file__).parent.parent)!r})\n"
                 "from recipes.tttd import TTTDRecipe\n"
                 "from tests.support.records import memory_records\n"
-                "from reef.train.pipeline import PipelineSettings\n"
+                "from reef.recipe.stages import PipelineSettings\n"
                 "from tests.support.runtime_stubs import STUB_ROOT, live_objects\n"
                 "grid = {'record2sample': {'config': {'groups_per_step': 1, 'rollouts_per_group': 2}},"
                 " 'sample2job': {'config': {'job_samples': 2}}}\n"
@@ -278,7 +279,7 @@ def test_recipe_factory_keeps_method_configuration_inside_recipe() -> None:
     )
 
     assert isinstance(recipe, TTTDRecipe)
-    record2sample = recipe.stages().build(PipelineContext("math")).samples
+    record2sample = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).samples
     assert (record2sample.settings.groups_per_step, record2sample.settings.rollouts_per_group) == (2, 3)
 
 
@@ -465,5 +466,5 @@ def test_opd_recipe_uses_configured_runtime() -> None:
         },
     )
     assert isinstance(recipe, OPDRecipe)
-    sample2job = recipe.stages().build(PipelineContext("math")).sample2job
+    sample2job = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).sample2job
     assert (sample2job.job_samples, sample2job.buffer_size) == (4, 16)

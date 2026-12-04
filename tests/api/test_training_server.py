@@ -24,6 +24,7 @@ from reef.api.app import create_app
 from reef.artifact import Artifact, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend, RepositoryBackendContext
 from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import NeverActivate
 from reef.recipe.errors import RecipeConfigError
@@ -330,7 +331,7 @@ def test_build_dispatcher_applies_common_recipe_controls(stub_repository, tmp_pa
     dispatcher = build(
         tmp_path, recipe=OPENCLAWRL_RECIPE, pipeline_settings={"sample2job": {"config": {"buffer_size": 4}}}
     )
-    assert dispatcher.recipe.stages().build(PipelineContext("s")).buffer_size == 4
+    assert TrainingPipeline.of(dispatcher.recipe.stages(), PipelineContext("s")).buffer_size == 4
 
 
 @pytest.mark.unit
@@ -341,7 +342,7 @@ def test_a_sample2job_batch_size_is_an_unknown_stage_key(stub_repository, tmp_pa
     )
     # Stage configs are checked when a scenario builds its pipeline.
     with pytest.raises(PluginConfigError, match="unknown config fields: batch_size"):
-        dispatcher.recipe.stages().build(PipelineContext("s"))
+        TrainingPipeline.of(dispatcher.recipe.stages(), PipelineContext("s"))
 
 
 @pytest.mark.unit
@@ -473,7 +474,7 @@ def test_build_dispatcher_gives_a_stage_key_to_the_record_to_sample_stage_only(s
     # The key belongs to the samples class; the training component never receives it.
     assert "prm_m" not in dispatcher.job_components[0].config
     assert dispatcher.recipe.stages().samples.config == {"prm_m": 2}
-    dispatcher.recipe.stages().build(PipelineContext("s")).close()
+    TrainingPipeline.of(dispatcher.recipe.stages(), PipelineContext("s")).close()
 
 
 @pytest.mark.unit

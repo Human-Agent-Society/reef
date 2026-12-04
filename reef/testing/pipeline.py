@@ -12,6 +12,7 @@ from typing import Any, Literal
 from reef.api.assembly.server import weight_recipe_config
 from reef.api.request_handling import normalize_request_payload
 from reef.config.parsing import service_config_from_mapping
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobData, Sample
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import ReportValidationError, validate_report_payload
@@ -21,7 +22,6 @@ from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.samples.context import PipelineContext
 from reef.train.objectives import NO_RECIPE_OBJECTIVES
-from reef.train.pipeline import TrainingPipeline
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.signals import TrainingSignal as SlimeTrainingSignal
 from reef.train.tinker_backend import objectives as tinker_objectives
@@ -63,7 +63,7 @@ class OfflinePipeline:
         context = PipelineContext(
             scenario, recipe.report_type, training_mode=recipe.training_mode, job_parameters=parameters
         )
-        self.pipeline: TrainingPipeline = recipe.stages().build(context)
+        self.pipeline: TrainingPipeline = TrainingPipeline.of(recipe.stages(), context)
         self.records: dict[str, AgentRecord] = {}
         self.trajectories = TrajectoryIndex()
 

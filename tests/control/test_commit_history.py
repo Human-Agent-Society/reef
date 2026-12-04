@@ -35,6 +35,7 @@ from reef.control.workers import training as training_workers
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import ReefError
 from reef.core.trajectory.atif import source_record_id
+from reef.recipe.stages import PipelineSpec
 from reef.storage.scenario.commit_history import CommitHistoryError, CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord, active_snapshot
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
@@ -43,7 +44,6 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScena
 from reef.train import TrainingCommit
 from reef.train.component import SavedCheckpoint, SnapshotStart, TrainingJob
 from reef.train.jobs import JobLoopState
-from reef.train.pipeline import PipelineSpec
 
 
 def sample_record(

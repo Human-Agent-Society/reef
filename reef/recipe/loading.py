@@ -51,7 +51,7 @@ from reef.recipe.config_fields import (
 )
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.registry import recipe_class_for
-from reef.train.pipeline import PipelineSettings
+from reef.recipe.stages import PipelineSettings
 
 #: The names that a deployment may give a preset: the stem of a YAML file.
 RECIPE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")

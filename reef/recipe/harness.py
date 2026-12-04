@@ -61,12 +61,12 @@ from reef.harness.tree import HarnessTree, validate_tree
 from reef.recipe.base import Recipe
 from reef.recipe.config_fields import ConfigReader, reader_field, section_field
 from reef.recipe.errors import RecipeConfigError
+from reef.recipe.stages import PipelineSettings
 from reef.samples.base import Samples
 from reef.samples.traces import TraceSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessSettings, configured_tasks
 from reef.train.objectives import class_reference
-from reef.train.pipeline import PipelineSettings
 from reef.train.sample2job.base import Jobs
 from reef.train.sample2job.traces import TraceJobData, TrainTaskJobData
 
@@ -201,7 +201,7 @@ class HarnessEvolutionRecipe(Recipe):
     (``reef.api.assembly.server.with_harness_components``).
     Purpose: a deployment names it as its recipe; the service loads it once
     from the deployment config, and the scenario factory builds each
-    scenario's trainer (``reef.train.trainer_builder.build_trainers``), which
+    scenario's trainer (``reef.control.trainers.builder.build_trainers``), which
     submits each job to the process's harness component.
     """
 

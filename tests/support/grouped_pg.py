@@ -20,12 +20,12 @@ from collections.abc import Hashable, Mapping
 from dataclasses import replace
 from typing import Any, Self
 
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.records_types import AgentRecord
 from reef.core.trajectory.atif import trajectory_reward
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.context import PipelineContext
-from reef.train.pipeline import TrainingPipeline
 from reef.train.sample2job import Jobs, JobsSettings
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.schedule import next_steps

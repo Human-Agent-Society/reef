@@ -9,7 +9,6 @@ from graphlib import CycleError, TopologicalSorter
 from itertools import pairwise
 from pathlib import Path
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -792,7 +791,7 @@ def test_task_to_job_stage_depends_only_on_contracts_below_training() -> None:
 
 
 #: The methods that built a trainer or a pipeline on a recipe before RFC #1390 moved that work to the scenario
-#: factory (``reef.control.scenario.factory.read_trainer_specs``) and ``reef.train.trainer_builder``.
+#: factory (``reef.control.scenario.factory.read_trainer_specs``) and ``reef.control.trainers.builder``.
 TRAINER_CONSTRUCTION_METHODS = frozenset({"build", "build_trainers", "build_pipeline", "_build_trainer"})
 
 #: ``(file, class, method)`` of each such method that a later step of RFC #1390 still has to remove; none is left.
