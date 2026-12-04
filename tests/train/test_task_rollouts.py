@@ -1,0 +1,55 @@
+"""Which task rollouts training scores: ``training_rollout`` reads the outcome of the rollout's model calls."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from reef.harness.harbor.rollouts import TaskRollout
+from reef.train.task_rollouts import training_rollout
+
+
+def rollout(statuses: tuple[int, ...], answered: tuple[bool, ...]) -> TaskRollout:
+    """A rollout with reward 1 and no error whose calls answered ``statuses``, each ``answered`` or not."""
+    return TaskRollout(
+        Path("t"),
+        "t",
+        "r",
+        1.0,
+        {"reward": 1.0},
+        "",
+        (),
+        answered.count(False),
+        (),
+        None,
+        model_call_statuses=statuses,
+        model_calls_answered=answered,
+    )
+
+
+@pytest.mark.parametrize(
+    ("statuses", "answered", "error"),
+    [
+        ((200, 200), (True, True), None),
+        # A stream that failed before the last call does not end the rollout.
+        ((200, 200), (False, True), None),
+        ((200, 200), (True, False), "the final model call ended without a complete answer"),
+        ((200, 503), (True, False), "the final model call returned HTTP 503"),
+    ],
+)
+def test_a_rollout_whose_final_call_ended_without_a_complete_answer_has_no_training_reward(
+    statuses: tuple[int, ...], answered: tuple[bool, ...], error: str | None
+) -> None:
+    trained = training_rollout(rollout(statuses, answered))
+    if error is None:
+        assert (trained.reward, trained.error) == (1.0, "")
+    else:
+        assert (trained.reward, trained.error, trained.rewards) == (None, error, {"reward": 1.0})
+
+
+def test_a_rollout_needs_one_answered_value_for_each_status_and_answers_only_on_200() -> None:
+    with pytest.raises(ValueError, match="one boolean answered value"):
+        rollout((200, 200), (True,))
+    with pytest.raises(ValueError, match="only a call with HTTP status 200"):
+        rollout((503,), (True,))

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from reef_client.serve import CapturedTurn
+from tests.support.provider_streams import STREAMS
 from tests.support.stand_in_reef import StandInReef
 
 from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest, RolloutScore
@@ -699,6 +700,26 @@ def test_refused_model_calls_are_named_in_the_error_whether_or_not_the_rollout_i
     assert unrecorded_ran.error.startswith("2 model calls failed; the first answered 401")
 
 
+@pytest.mark.parametrize("ending", ["complete", "error", "cut"])
+def test_a_streamed_call_that_ends_before_its_last_chunk_is_a_failed_call(tmp_path: Path, ending: str) -> None:
+    task_path = written_task(tmp_path / "tasks", "t1")
+    with contextlib.closing(StandInReef(chat_stream=STREAMS["/v1/chat/completions", ending])) as reef:
+        recorded = runner(reef, tmp_path, StandInLab({"reward": 1.0})).run(task_path)
+        unrecorded = runner(reef, tmp_path, StandInLab({"reward": 1.0}), is_reporting=False, is_unrecorded=True).run(
+            task_path
+        )
+    if ending == "complete":
+        assert (recorded.receipts, recorded.failed_calls, recorded.error) == (("rec-1", "rec-2"), 0, "")
+        assert len(unrecorded.turns) == 2 and unrecorded.failed_calls == 0
+        assert unrecorded.model_calls_answered == (True, True)
+        return
+    failure = "2 model calls failed; the first answered 200 and ended without a complete answer"
+    assert (recorded.receipts, recorded.failed_calls, recorded.error) == ((), 2, failure)
+    assert recorded.report_agent_record_ids == () and reef.reports == []
+    assert (unrecorded.turns, unrecorded.failed_calls, unrecorded.error) == ((), 2, failure)
+    assert unrecorded.model_call_statuses == (200, 200) and unrecorded.model_calls_answered == (False, False)
+
+
 def test_an_agent_that_ends_before_its_first_call_is_named_with_its_exit_code_and_output(tmp_path: Path) -> None:
     task_path = written_task(tmp_path / "tasks", "t1")
     trial = tmp_path / "trial"
@@ -774,17 +795,22 @@ def test_an_unrecorded_rollout_without_turns_keeps_no_call_body_and_its_observer
 def test_a_store_without_bodies_keeps_an_error_body_and_gives_the_observer_the_whole_call() -> None:
     observed = ObservedCalls()
     store = TaggedStore({"task": "t1"}, observed, keeps_bodies=False)
-    answered = CapturedTurn(
-        "s", "/v1/chat/completions", 200, {"messages": ["long"]}, {"choices": []}, None, False, 1.0
-    )
+    complete = {"choices": [{"message": {"content": "ls"}, "finish_reason": "stop"}]}
+    answered = CapturedTurn("s", "/v1/chat/completions", 200, {"messages": ["long"]}, complete, None, False, 1.0)
     refused = CapturedTurn("s", "/v1/chat/completions", 401, {"messages": ["long"]}, {"error": "no"}, None, False, 1.0)
-    store.add(answered)
-    store.add(refused)
-    assert [(turn["status"], turn["request"], turn["response"], turn["tags"]) for turn in store.drain()] == [
-        (200, None, None, {"task": "t1"}),
-        (401, None, {"error": "no"}, {"task": "t1"}),
+    # A stream that ended before its last chunk answered 200 but is a failed call: its body stays.
+    partial = {"choices": [{"message": {"content": "l"}, "finish_reason": None}]}
+    cut = CapturedTurn("s", "/v1/chat/completions", 200, {"messages": ["long"]}, partial, None, True, 1.0)
+    for turn in (answered, refused, cut):
+        store.add(turn)
+    assert [
+        (turn["status"], turn["request"], turn["response"], turn["tags"], turn["answered"]) for turn in store.drain()
+    ] == [
+        (200, None, None, {"task": "t1"}, True),
+        (401, None, {"error": "no"}, {"task": "t1"}, False),
+        (200, None, partial, {"task": "t1"}, False),
     ]
-    assert observed.turns == [answered, refused]
+    assert observed.turns == [answered, refused, cut]
     assert all(turn["request"] is None for turn in store.snapshot())
 
 
