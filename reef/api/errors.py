@@ -109,9 +109,10 @@ def _translate_upstream(exc: UpstreamStatusError) -> web.HTTPError:
     ``{"error": {"message": ..., "code": <limit value>}}``. The status alone
     does not carry the limit: a 403 refuses both a spending cap and a policy,
     and a 402 can be a wait rather than a payment. The ``code`` is the one
-    that ``reef.evaluation.artifact_endpoint.refusal_limit`` reads back, so a
-    caller learns whether the same request can pass later. A refusal that
-    names no limit keeps the plain-text message it has always had.
+    that ``reef.evaluation.service.artifact_endpoint.refusal_limit`` reads
+    back, so a caller learns whether the same request can pass later. A
+    refusal that names no limit keeps the plain-text message it has always
+    had.
     """
     if 400 <= exc.status < 500:
         error_class = _UPSTREAM_CLIENT_ERRORS.get(exc.status, web.HTTPBadRequest)

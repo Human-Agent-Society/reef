@@ -30,7 +30,7 @@ from reef.core.errors import (
     UpstreamLimit,
     UpstreamStatusError,
 )
-from reef.evaluation.artifact_endpoint import refusal_limit
+from reef.evaluation.service.artifact_endpoint import refusal_limit
 from reef.storage.scenario.records import RecordConflictError
 
 
