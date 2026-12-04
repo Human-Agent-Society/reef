@@ -41,7 +41,12 @@ from reef.storage.sql.evaluations import (
 )
 from reef.storage.sql.records import ScopedTable, SQLScenarioDatabase, batches
 from reef.storage.sql.samples import SQLTrainingState, stage_record_table
-from reef.storage.sql.setup import postgres_url, validate_postgres_schema
+from reef.storage.sql.setup import (
+    advisory_lock_key,
+    postgres_url,
+    resolve_advisory_lock_namespace,
+    validate_postgres_schema,
+)
 from reef.storage.sql.tasks import SQLTaskStorage, task_tables
 
 #: The most parameters that one PostgreSQL statement takes.
@@ -59,8 +64,11 @@ class PostgresRecordDatabase:
     operation. Closing the database does not delete data.
     """
 
-    def __init__(self, database_url: str, *, schema: str = "reef_records") -> None:
+    def __init__(
+        self, database_url: str, *, schema: str = "reef_records", advisory_lock_namespace: str | None = None
+    ) -> None:
         validate_postgres_schema(schema)
+        self._advisory_lock_namespace = resolve_advisory_lock_namespace(schema, advisory_lock_namespace)
         self._closed = False
         self._schema = schema
         metadata = MetaData(schema=schema)
@@ -94,9 +102,7 @@ class PostgresRecordDatabase:
         try:
             with self._engine.begin() as connection:
                 # DDL check-then-create also needs serialization across service starts.
-                key = int.from_bytes(
-                    hashlib.sha256(f"reef-record-schema:{schema}".encode()).digest()[:8], "big", signed=True
-                )
+                key = advisory_lock_key("reef-record-schema", namespace=self._advisory_lock_namespace)
                 connection.execute(select(func.pg_advisory_xact_lock(key)))
                 connection.execute(CreateSchema(schema, if_not_exists=True))
                 version.create(connection, checkfirst=True)
@@ -201,10 +207,21 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
     """
 
     def __init__(
-        self, database: str | PostgresRecordDatabase, *, name: str = "default", schema: str = "reef_records"
+        self,
+        database: str | PostgresRecordDatabase,
+        *,
+        name: str = "default",
+        schema: str = "reef_records",
+        advisory_lock_namespace: str | None = None,
     ) -> None:
         self._owns_database = isinstance(database, str)
-        self._database = PostgresRecordDatabase(database, schema=schema) if isinstance(database, str) else database
+        if not self._owns_database and advisory_lock_namespace is not None:
+            raise ValueError("advisory_lock_namespace applies only when opening from a database URL")
+        self._database = (
+            PostgresRecordDatabase(database, schema=schema, advisory_lock_namespace=advisory_lock_namespace)
+            if isinstance(database, str)
+            else database
+        )
         self._lock = RLock()
         self._closed = False
         try:
@@ -305,18 +322,26 @@ class PostgresScenarioStorage(ScenarioStorage):
         schema: str = "reef_records",
         task_files: TaskFileStore | None = None,
         data: DataStore | None = None,
+        advisory_lock_namespace: str | None = None,
     ) -> None:
         self._directory = Path(directory)
         self._directory.mkdir(parents=True, exist_ok=True)
-        self._database = PostgresRecordDatabase(database_url, schema=schema)
+        self._database = PostgresRecordDatabase(
+            database_url, schema=schema, advisory_lock_namespace=advisory_lock_namespace
+        )
         self._schema = schema
         self._lock = RLock()
         self._closed = False
         self.task_files = LocalTaskFileStore(self._directory / "task-files") if task_files is None else task_files
         self._owns_data = data is None
+        data_namespace = None if advisory_lock_namespace is None else f"{advisory_lock_namespace}_data"
         try:
             self.data = (
-                PostgresDataStore(database_url, self.task_files, schema=f"{schema}_data") if data is None else data
+                PostgresDataStore(
+                    database_url, self.task_files, schema=f"{schema}_data", advisory_lock_namespace=data_namespace
+                )
+                if data is None
+                else data
             )
         except BaseException:
             self._database.close()
