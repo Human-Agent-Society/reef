@@ -19,10 +19,14 @@ from reef.train.sample2job import DistillJobData
 from reef.train.sample2job.traces import TraceJobData
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+#: The built-in recipes are one module each; a cookbook recipe keeps its class in ``recipe.py``.
 RECIPE_MODULES = sorted(
-    ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts)
-    for root in ("recipes", "reef/recipe")
-    for path in (REPO_ROOT / root).rglob("recipe.py")
+    [
+        "reef.recipe.dataset",
+        "reef.recipe.generated_tasks",
+        "reef.recipe.sft",
+        *(".".join(path.relative_to(REPO_ROOT).with_suffix("").parts) for path in (REPO_ROOT / "recipes").rglob("recipe.py")),
+    ]
 )
 #: The hooks that the declarations replace. A recipe that still overrides one says why in a comment, and is here.
 REPLACED_HOOKS = ("report_type", "pipeline_spec", "default_parameters")
