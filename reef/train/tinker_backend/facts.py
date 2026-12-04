@@ -22,9 +22,9 @@ from reef.core.weight_layout import ArtifactFormat
 from reef.integration.tinker.checkpoint import MANIFEST
 from reef.storage.data.job_data import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
-from reef.train.tinker_backend.checkpoint import TinkerCheckpoint
-from reef.train.tinker_backend.config import SpindleFullSettings, TinkerSettings
+from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 from reef.train.tinker_backend.parameters import TinkerJobDefaults, tinker_parameters_schema
+from reef.train.tinker_backend.settings import SpindleFullSettings, TinkerSettings
 
 
 @dataclass(frozen=True)

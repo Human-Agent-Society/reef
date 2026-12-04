@@ -9,8 +9,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from reef.train.tinker_backend.config import ScoreCentering
 from reef.train.tinker_backend.objectives.base import MatrixInput, TinkerAlgorithm, TokenRow
+from reef.train.tinker_backend.settings import ScoreCentering
 
 #: The sampler log probability of an untrained position's head; its probability is zero in float32.
 UNTRAINED_LOGPROB = -1.0e4

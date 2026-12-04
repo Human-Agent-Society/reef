@@ -29,7 +29,7 @@ from reef.inference.serving import AdapterServingRuntime
 from reef.integration.tinker.weights import TinkerSamplerWeights
 from reef.train.component import TrainingJob, job_id_for
 from reef.train.objectives import RecipeObjectives
-from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
+from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.component import TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss

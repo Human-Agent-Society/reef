@@ -21,7 +21,6 @@ from reef.train.component import TrainingJob
 from reef.train.objectives import RecipeObjectives
 from reef.train.task_rollouts import ChatEndpoint, RolloutTokens, TaskJobRollouts
 from reef.train.tinker_backend import component as component_module
-from reef.train.tinker_backend.config import ScoreCentering, SpindleFullSettings
 from reef.train.tinker_backend.full import SpindleFullTrainingComponent
 from reef.train.tinker_backend.launch import spindle_full_settings
 from reef.train.tinker_backend.objectives.base import MatrixInput, TokenRow
@@ -32,8 +31,9 @@ from reef.train.tinker_backend.objectives.losses import (
     ScoreCenteredLoss,
 )
 from reef.train.tinker_backend.preparation import prepare_tinker_job
-from reef.train.tinker_backend.rollout import SamplerChat
+from reef.train.tinker_backend.rollouts import SamplerChat
 from reef.train.tinker_backend.schedule import StepScheduling
+from reef.train.tinker_backend.settings import ScoreCentering, SpindleFullSettings
 from reef.train.tinker_backend.signals import TrainingSignal
 
 CENTERING = ScoreCentering(top_k=2, min_tail_mass=1e-6, weight_low=1.0, weight_high=1.0)

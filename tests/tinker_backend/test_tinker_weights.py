@@ -18,7 +18,7 @@ from reef.core.plugins import PluginConfigError
 from reef.inference.serving import ArtifactWeightFiles
 from reef.integration.tinker.checkpoint import TinkerArtifact
 from reef.integration.tinker.weights import TinkerSamplerWeights
-from reef.train.tinker_backend.checkpoint import TinkerCheckpoint
+from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 
 MODEL = "Qwen/Qwen3-8B"
 CHECKPOINT = TinkerCheckpoint(MODEL, 32, "tinker://run/weights/4", "tinker://run/sampler_weights/4")

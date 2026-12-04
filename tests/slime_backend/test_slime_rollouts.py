@@ -20,10 +20,10 @@ import pytest
 
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.storage.durable_files import write_json
-from reef.train.slime_backend import harbor_rollouts
+from reef.train.slime_backend import rollouts as slime_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.engine_chat import EngineChat
-from reef.train.slime_backend.harbor_rollouts import (
+from reef.train.slime_backend.rollouts import (
     GENERATE_FUNCTION_PATH,
     HarborRolloutSession,
     SampleFields,
@@ -366,7 +366,7 @@ def test_cancelling_a_rollout_cancels_its_own_loop_and_waits_for_its_cleanup(tmp
 @pytest.mark.unit
 def test_slime_cancels_this_generate_function_on_abort() -> None:
     assert generate_task_rollout.abort_mode == "request"
-    assert GENERATE_FUNCTION_PATH.rpartition(".") == (harbor_rollouts.__name__, ".", "generate_task_rollout")
+    assert GENERATE_FUNCTION_PATH.rpartition(".") == (slime_rollouts.__name__, ".", "generate_task_rollout")
 
 
 @pytest.mark.unit
@@ -607,8 +607,8 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
             made.append(chat)
             super().__init__(source, chat=Chat((200, GENERATED)), model=model, top_k=top_k, lab=AgentLab(reward=0.25))
 
-    monkeypatch.setattr(harbor_rollouts, "HarborRolloutSession", Session)
-    monkeypatch.setattr(harbor_rollouts, "SESSIONS", {})
+    monkeypatch.setattr(slime_rollouts, "HarborRolloutSession", Session)
+    monkeypatch.setattr(slime_rollouts, "SESSIONS", {})
     args = SimpleNamespace(
         save_hf=str(tmp_path / "save" / "hf" / "{rollout_id}"),
         hf_checkpoint="/models/m",
@@ -634,7 +634,7 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
     asyncio.run(generate_task_rollout(args, stale, {}))
     assert stale.remove_sample and "newer driver" in stale.metadata["abort_reason"]
     assert len(made) == 1
-    for session in harbor_rollouts.SESSIONS.values():
+    for session in slime_rollouts.SESSIONS.values():
         session.close()
 
 
@@ -812,8 +812,8 @@ def test_rollouts_on_their_own_loops_share_harbors_image_build_lock(monkeypatch)
     # Harbor's own ``asyncio.Lock`` raises "is bound to a different event loop" for a waiter of a second loop, or
     # leaves it waiting for good; a session's locks hold one build at a time, and every rollout builds.
     monkeypatch.setattr(DockerEnvironment, "_image_build_locks", {})
-    harbor_rollouts.use_loop_free_build_locks()
-    assert isinstance(DockerEnvironment._image_build_locks, harbor_rollouts.LoopFreeLocks)
+    slime_rollouts.use_loop_free_build_locks()
+    assert isinstance(DockerEnvironment._image_build_locks, slime_rollouts.LoopFreeLocks)
     errors, most = build_on_own_loops(DockerEnvironment._image_build_locks, 8)
     assert errors == [] and most == 1
 
@@ -851,7 +851,7 @@ def log_on_own_loops(threads: int, rollouts: int, calls: int) -> tuple[list[obje
                 loop.run_until_complete(rollout(thread, index))
             finally:
                 # As ``on_own_loop`` does.
-                harbor_rollouts.end_rollout_loop(loop)
+                slime_rollouts.end_rollout_loop(loop)
 
     workers = [threading.Thread(target=run, args=(thread,)) for thread in range(threads)]
     for worker in workers:
@@ -869,9 +869,9 @@ def test_rollouts_on_their_own_loops_share_litellms_logging_worker(monkeypatch) 
     # was destroyed but it is pending!". With a worker for each thread, each callback runs once and no loop errs, also
     # the callback of a rollout's last call, which is still queued when the rollout ends.
     monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", logging_worker.GLOBAL_LOGGING_WORKER)
-    harbor_rollouts.use_thread_logging_workers()
-    harbor_rollouts.use_thread_logging_workers()
-    assert isinstance(logging_worker.GLOBAL_LOGGING_WORKER, harbor_rollouts.ThreadLoggingWorker)
+    slime_rollouts.use_thread_logging_workers()
+    slime_rollouts.use_thread_logging_workers()
+    assert isinstance(logging_worker.GLOBAL_LOGGING_WORKER, slime_rollouts.ThreadLoggingWorker)
     errors, ran = log_on_own_loops(threads=8, rollouts=10, calls=3)
     assert errors == []
     assert sorted(ran) == [(thread, index, call) for thread in range(8) for index in range(10) for call in range(3)]

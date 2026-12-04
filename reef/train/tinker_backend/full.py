@@ -18,11 +18,11 @@ from reef.core.values import JsonValue
 from reef.integration.tinker.checkpoint import MANIFEST
 from reef.integration.tinker.sampling import TinkerSampler
 from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
-from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
+from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerClient
 from reef.train.tinker_backend.component import TinkerJobComponent
-from reef.train.tinker_backend.config import SpindleFullSettings
 from reef.train.tinker_backend.facts import SpindleFullFacts
+from reef.train.tinker_backend.settings import SpindleFullSettings
 from reef.train.tinker_backend.spindle_export import CheckpointExporter
 
 

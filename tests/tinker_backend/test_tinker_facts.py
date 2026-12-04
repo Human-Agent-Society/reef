@@ -21,13 +21,13 @@ from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.core.snapshot import RootSource
 from reef.core.weight_layout import ArtifactFormat
 from reef.train.component import ScenarioRoot, TrainingBackendFacts, TrainingComponent, training_backend_facts
-from reef.train.tinker_backend.checkpoint import FreshStart, TinkerCheckpoint
+from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.component import TinkerTrainingComponent
-from reef.train.tinker_backend.config import TinkerSettings
 from reef.train.tinker_backend.facts import SpindleFullFacts, TinkerFacts
 from reef.train.tinker_backend.full import SpindleFullTrainingComponent
 from reef.train.tinker_backend.launch import SpindleFullDeployment, TinkerDeployment
 from reef.train.tinker_backend.parameters import TinkerJobDefaults, tinker_parameters_schema
+from reef.train.tinker_backend.settings import TinkerSettings
 
 ITEM = RootSource("item", item="upload-1", uri="file:///upload/", version="")
 #: The job defaults of a deployment that sets none of them: the defaults of ``TinkerServiceSettings``.

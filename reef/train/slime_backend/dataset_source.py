@@ -7,7 +7,7 @@ prompts. A new driver's token loads the job's prompts and skips those of the
 rollouts that the job trained before this driver. A dataset job's prompts come
 from Slime's own ``Dataset``, with the tokenizer, chat template and prompt
 length limit of Slime's arguments. A task job's prompts are its tasks
-(``reef.train.slime_backend.harbor_rollouts``): each names its task and the
+(``reef.train.slime_backend.rollouts``): each names its task and the
 generate function that runs a Harbor rollout of it. One class serves both kinds,
 since a serving session has one data source and can run both kinds of job. Only
 the rollout manager's process imports this module.
@@ -24,7 +24,7 @@ from slime.utils.types import Sample
 
 from reef.storage.durable_files import read_json
 from reef.train.slime_backend.dataset import DATASET_FILE, save_root
-from reef.train.slime_backend.harbor_rollouts import GENERATE_FUNCTION_PATH, TaskJobSource, TaskPrompts
+from reef.train.slime_backend.rollouts import GENERATE_FUNCTION_PATH, TaskJobSource, TaskPrompts
 
 
 class ReefDatasetSource(RolloutDataSourceWithBuffer):

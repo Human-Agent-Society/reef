@@ -8,11 +8,11 @@ from typing import Any
 
 from reef.core.job_data import JobData, trajectories
 from reef.train.objectives import RecipeObjectives
-from reef.train.tinker_backend.config import ScoreCentering
 from reef.train.tinker_backend.objectives import resolve_objective
 from reef.train.tinker_backend.objectives.base import TinkerAlgorithm, TokenRow
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss, ScoreCenteredLoss
 from reef.train.tinker_backend.schedule import StepScheduling, schedule_job_data
+from reef.train.tinker_backend.settings import ScoreCentering
 
 
 @dataclass(frozen=True)
