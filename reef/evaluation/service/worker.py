@@ -118,7 +118,10 @@ PREPARED_DIGEST_RESULT = "task_digest"
 #: calls can still be on their way to the data store then (``agent_calls_kept``).
 AGENT_CALLS_METADATA = "agent_calls"
 #: The finish reasons of a reply that the token limit cut short: of a chat completion, a response and a message.
-TRUNCATED_REASONS = frozenset({"length", "max_output_tokens", "max_tokens"})
+#: A chat completion's ``length`` does not tell a stop at the context window from one at ``max_tokens``, and counts
+#: either way; a message names a stop at the context window, and it counts too. A response that would pass the
+#: context window is an error, not a reply.
+TRUNCATED_REASONS = frozenset({"length", "max_output_tokens", "max_tokens", "model_context_window_exceeded"})
 #: The most captured calls that one evaluation worker holds for the data store. A rollout that ends waits while its
 #: worker holds more, so the memory of the calls stays bounded when the store is slower than the agents.
 MAX_PENDING_CALLS = 1000
@@ -524,8 +527,9 @@ class RolloutResult(Message):
     - ``trial_exception`` (string or null): the class name of the error that ended the trial, as Harbor recorded it,
       such as ``AgentTimeoutError`` for a scored rollout whose agent ran out of the task's time; null for a trial with
       no error and for a trial with no result file. Missing reads as null.
-    - ``truncated_calls`` (integer or null): the captured agent calls whose reply the token limit cut short
-      (``TRUNCATED_REASONS``). Missing reads as null: the result is older than these two keys, so how its trial
+    - ``truncated_calls`` (integer or null): the agent calls of the attempt whose reply a token limit cut short
+      (``TRUNCATED_REASONS``), among the calls that the worker gave to the store: those that the attempt's
+      ``agent_calls`` count and the calls route list. Missing reads as null: the result is older than these two keys, so how its trial
       ended is unknown, and its null ``trial_exception`` does not mean "no error".
 
     Values: ``truncated_calls`` is None or an integer from 0. If ``truncated_calls`` is None, ``trial_exception`` is
@@ -1167,7 +1171,8 @@ class RolloutCalls(CaptureObserver):
     ``first_started_at`` and ``last_ended_at`` bound the calls in wall-clock seconds; both are None before the first.
 
     ``pending`` counts the calls that the data store does not keep yet, with those of the worker's other rollouts.
-    ``submitted`` is the number of calls given to the writer thread, at most ``next_index``.
+    ``submitted`` is the number of calls given to the writer thread, at most ``next_index``, and ``truncated`` the
+    number of those whose reply a token limit cut short (``TRUNCATED_REASONS``), at most ``submitted``.
 
     Purpose: ``EvaluationRolloutWorker.score`` gives one to the rollout's runner, and closes it when the trial ends.
     One writer thread keeps the calls in call order, so neither the agent nor the end of the rollout waits for the
@@ -1247,7 +1252,6 @@ class RolloutCalls(CaptureObserver):
                 self.service_failures += 1
                 self.service_failure_seconds += turn.duration_s
             call = evaluation_call(turn, self.rollout, self.attempt, index)
-            self.truncated += call.summary.finish_reason in TRUNCATED_REASONS
             self.pending.add()
             try:
                 self.writer.submit(self.keep, call)
@@ -1257,6 +1261,8 @@ class RolloutCalls(CaptureObserver):
                 logger.warning("call %d of rollout %s ended after its trial; not kept", index, self.rollout.item_id())
                 return
             self.submitted += 1
+            # Only the calls that the store gets count, as in ``submitted``: the calls route lists those.
+            self.truncated += call.summary.finish_reason in TRUNCATED_REASONS
 
     def service_failure(self) -> str | None:
         """The error of a rollout whose score would judge the inference service rather than the model, or None.

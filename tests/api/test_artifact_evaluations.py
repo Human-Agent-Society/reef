@@ -1377,8 +1377,8 @@ def test_an_evaluation_on_a_collection_runs_its_eval_tasks_and_scores_each_bench
             queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
             running = (await (await client.get(route, headers=AUTH)).json())["progress"]
             ended = {"ended": 1, "scored": 1, "failed": 0, "cancelled": 0, "running": 0, "mean_score": 1.0}
-            # The result has no trial-end keys, as one that an older Reef stored: the counts are unknown.
-            ended |= {"timed_out": None, "truncated": None}
+            # The result has no trial-end keys, as one that an older Reef stored: no trial end is known.
+            ended |= {"trial_end_known": 0, "timed_out": 0, "truncated": 0}
             assert running["benchmarks"] == [
                 {"benchmark": "lite", "total": 2, **ended},
                 {"benchmark": "full", "total": 4, **ended},
@@ -1473,7 +1473,7 @@ def test_collection_average_controls_progress_and_activation(
             if average == "benchmark" and scores == (None, 1.0, 1.0):
                 # Earlier versions kept the mean of the scored benchmarks after the evaluation ended, and no
                 # trial-end counts.
-                trial_ends = ("timed_out", "truncated")
+                trial_ends = ("trial_end_known", "timed_out", "truncated")
                 with dispatcher.locked_scenario("s") as current:
                     store = current.store.evaluations
                     stored = store.read(evaluation_id)
@@ -1488,7 +1488,7 @@ def test_collection_average_controls_progress_and_activation(
                 progress = later.status_json("s", [stored], score_levels=True)[0]["progress"]
                 assert progress["mean_score"] is None
                 for counts in (progress, *progress["benchmarks"]):
-                    assert (counts["timed_out"], counts["truncated"]) == (None, None)
+                    assert [counts[key] for key in trial_ends] == [0, 0, 0]
                 assert later.summaries_json("s")[0]["progress"]["mean_score"] is None
 
     asyncio.run(run())
@@ -3089,7 +3089,7 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
             }
             # The mean leaves out the failed rollouts.
             assert progress["mean_score"] == 0.5
-            assert (progress["timed_out"], progress["truncated"]) == (1, 2)
+            assert (progress["trial_end_known"], progress["timed_out"], progress["truncated"]) == (3, 1, 2)
             rollouts = (await (await client.get(f"{route}/rollouts", headers=AUTH)).json())["rollouts"]
             assert sorted(
                 (entry["trial_exception"], entry["truncated_calls"]) for entry in rollouts if entry["score"] == 1.0

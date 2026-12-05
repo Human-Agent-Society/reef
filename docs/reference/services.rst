@@ -517,7 +517,7 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
    ``trial_exception`` : string or null
        the class name of the error that ended the trial, as Harbor recorded it, such as ``AgentTimeoutError`` for a scored rollout whose agent ran out of the task's time; null for a trial with no error and for a trial with no result file. Missing reads as null.
    ``truncated_calls`` : integer or null
-       the captured agent calls whose reply the token limit cut short (``TRUNCATED_REASONS``). Missing reads as null: the result is older than these two keys, so how its trial ended is unknown, and its null ``trial_exception`` does not mean "no error".
+       the agent calls of the attempt whose reply a token limit cut short (``TRUNCATED_REASONS``), among the calls that the worker gave to the store: those that the attempt's ``agent_calls`` count and the calls route list. Missing reads as null: the result is older than these two keys, so how its trial ended is unknown, and its null ``trial_exception`` does not mean "no error".
 
 ``evaluation_task_template`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

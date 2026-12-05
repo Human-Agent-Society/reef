@@ -141,10 +141,12 @@ Reads one evaluation.
        Why it failed.
 
    ``progress`` : object or null
-       ``total``, ``ended`` (without cancelled), ``scored``, ``failed``, ``cancelled``, ``running``, ``timed_out``,
-       ``truncated``, ``mean_score``, ``eta_seconds`` and ``benchmarks``. ``timed_out`` counts the scored rollouts
-       whose agent ran out of the task's time, and ``truncated`` the scored rollouts with an agent reply that the
-       token limit cut short. Both are null when a scored rollout comes from an older Reef. With
+       ``total``, ``ended`` (without cancelled), ``scored``, ``failed``, ``cancelled``, ``running``,
+       ``trial_end_known``, ``timed_out``, ``truncated``, ``mean_score``, ``eta_seconds`` and ``benchmarks``.
+       ``trial_end_known`` counts the scored rollouts whose result records how the trial ended; a rollout that an
+       older Reef scored does not record it. Among those, ``timed_out`` counts the rollouts whose agent ran out of the
+       task's time, and ``truncated`` the rollouts with ``truncated_calls`` above 0. Each benchmark has the same
+       counts. Progress that an older Reef kept reads ``0`` for all three. With
        ``score_levels=true``, ``score_levels`` counts ``full`` (≥ 1), ``part``, ``zero`` (≤ 0), ``failed`` and
        ``pending``. It stays after the queue deletes the rollouts.
 
@@ -163,8 +165,14 @@ first).
 ``task_means`` of a filtered or score-sorted page. A rollout has its task, index, repeat, ``state`` (also
 ``waiting``), attempt counts, times, ``score`` (null until it ends, ``"failed"`` when scoring failed), ``rewards``,
 ``error``, ``trial_exception`` (the class of the error that ended the trial, such as ``AgentTimeoutError``),
-``truncated_calls`` (agent replies that the token limit cut short; null for an older result or a rollout with no
-result), and ``calls`` and ``verifier_calls`` as ``{count, failed, prompt_tokens, completion_tokens}``.
+``truncated_calls`` (null for an older result or a rollout with no result), and ``calls`` and ``verifier_calls``
+as ``{count, failed, prompt_tokens, completion_tokens}``.
+
+``truncated_calls`` counts the agent calls in ``calls.count`` whose finish reason shows that a token limit cut the
+reply short: ``length`` (Chat Completions), ``max_output_tokens`` (Responses), or ``max_tokens`` or
+``model_context_window_exceeded`` (Messages). A Chat Completions ``length`` can also be a stop at the context window,
+which the reply does not tell apart; it counts. A Responses call that would pass the context window gets an error, not
+a reply, so it does not count.
 
 A rollout waits for capacity from 30 seconds, doubling to 10 minutes, without using an attempt. A call refused with
 429 runs again up to five attempts, after ``Retry-After``, within 60 seconds and the inference timeout; a 502, 503,

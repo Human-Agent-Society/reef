@@ -532,13 +532,17 @@ def test_the_calls_of_a_rollout_count_the_replies_that_the_token_limit_cut_short
             ("/v1/chat/completions", 200, {"choices": [{"finish_reason": "stop"}]}),
             ("/v1/responses", 200, {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}),
             ("/v1/messages", 200, {"stop_reason": "max_tokens"}),
+            # A message names a stop at the context window.
+            ("/v1/messages", 200, {"stop_reason": "model_context_window_exceeded"}),
             # A failed call has no reply, so it is not a truncated one.
             ("/v1/chat/completions", 500, {"choices": [{"finish_reason": "length"}]}),
         ):
             calls.call_captured(turn(path, status, response))
     finally:
         calls.close()
-    assert calls.truncated == 3
+    # A call that ends after the trial is not kept, so it counts in neither count.
+    calls.call_captured(turn("/v1/chat/completions", 200, {"choices": [{"finish_reason": "length"}]}))
+    assert (calls.submitted, calls.truncated) == (6, 4)
 
 
 class CalledThenVerifierSandboxErrorLab(CalledThenFailedLab):

@@ -1521,9 +1521,9 @@ class ArtifactEvaluations:
             kept, progress = self.ended_progress.read(scenario, stored)
             if not kept and stored.evaluation_id in stored_progress:
                 progress = stored_progress[stored.evaluation_id]
-                if progress is not None and "truncated" not in progress:
-                    # Progress that an older Reef kept has no trial-end counts: they are unknown.
-                    unknown: dict[str, JsonValue] = {"timed_out": None, "truncated": None}
+                if progress is not None and "trial_end_known" not in progress:
+                    # Progress that an older Reef kept has no trial-end counts: none of its rollouts has a known end.
+                    unknown: dict[str, JsonValue] = {"trial_end_known": 0, "timed_out": 0, "truncated": 0}
                     progress = {
                         **unknown,
                         **progress,
