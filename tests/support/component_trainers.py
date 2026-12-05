@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from tests.support.harness_jobs import TEST_METHOD
 from tests.support.polling import became_true
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent, job_sized_stages
 from tests.support.samples import data_storage
@@ -285,7 +286,7 @@ def harness_recipe(
     """The harness recipe of the two trainer recipe, whose trainer runs ``stages``. A new scenario starts from
     ``harness.txt`` = ``harness seed``, or from no file when ``seeded`` is False."""
     return TextHarnessRecipe(
-        evolution=EvolutionSettings(),
+        evolution=EvolutionSettings(method=TEST_METHOD),
         evaluation_settings=EvaluationSettings(policy="none"),
         pipeline_stages=stages,
         start=seeded_start(HARNESS) if seeded else DefaultStart(),

@@ -930,13 +930,6 @@ LIVE_OBJECT_TYPES = frozenset(
 #: ``(file, class, member)`` of each field or method of a recipe package's class whose annotation names one of
 #: ``LIVE_OBJECT_TYPES`` on purpose, with the reason.
 KEPT_LIVE_OBJECT_ANNOTATIONS: dict[tuple[str, str, str], str] = {
-    ("reef/recipe/harness.py", "HarnessEvolutionRecipe", "models"): (
-        "configuration: the parsed evolution.models entries (URL, model name and key of each named model); "
-        "none is built from a runtime"
-    ),
-    ("reef/recipe/harness.py", "NamedModels", "read"): (
-        "the config reader of that field: it parses evolution.models entries from the config and the environment"
-    ),
     ("recipes/gepa/examples/aime/run.py", "RunService", "binding"): (
         "not a recipe class: the example's own service, which owns a dispatcher; the endpoint that a run reaches it by"
     ),

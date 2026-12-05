@@ -63,7 +63,7 @@ class ReasoningBankSettings(PluginSettings):
     """The config of ``ReasoningBank``.
 
     Values: ``judge_model`` and ``extract_model`` are non-empty names of model bindings: ``served`` or an
-    ``evolution.models`` entry. ``success_score`` is a finite number. ``max_items_per_trace`` ≥ 1.
+    ``harness.models`` entry. ``success_score`` is a finite number. ``max_items_per_trace`` ≥ 1.
     ``max_items`` ≥ 0 and ``max_traces_per_step`` ≥ 0, where 0 sets no limit.
     Purpose: ``ReasoningBank.from_config`` parses it from ``evolution.method.config``; each job reads it.
     """
@@ -81,7 +81,7 @@ class ReasoningBankSettings(PluginSettings):
 
     def __post_init__(self) -> None:
         if not self.judge_model.strip() or not self.extract_model.strip():
-            raise ValueError("judge_model and extract_model must name a model: served or an evolution.models entry")
+            raise ValueError("judge_model and extract_model must name a model: served or an harness.models entry")
         if not math.isfinite(self.success_score):
             raise ValueError("success_score must be a finite number")
         if self.max_items_per_trace < 1:
@@ -212,7 +212,7 @@ class ReasoningBank(HarnessAlgorithm):
         The label reads one run alone, so it is the concern of the samples class. It stays in the method for
         three reasons. A samples stage gets its own config and the ``PipelineContext``, which holds no model: it
         cannot call ``services.models[judge_model]``, which is the served model on Reef's evaluation route or an
-        ``evolution.models`` entry, under the job's call budget and in the job's call record. The runs that an
+        ``harness.models`` entry, under the job's call budget and in the job's call record. The runs that an
         offline job rolls out pass no samples stage. And the threshold is the method's setting ``success_score``.
         """
         if trace.score is not None:

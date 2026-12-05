@@ -48,7 +48,7 @@ class MetaHarnessSettings(PluginSettings):
     """The config of ``MetaHarness``, from ``evolution.method.config``.
 
     Values: ``mode`` is one of ``MODES``. ``model`` names an
-    ``evolution.models`` binding and is never ``served``. ``components`` are
+    ``harness.models`` binding and is never ``served``. ``components`` are
     distinct parts of the adapter's tree, empty for every part.
     ``max_files`` ≥ 1, ``max_runs`` ≥ 0 and ``run_chars`` ≥ 1 bound one
     proposal and one prompt.
@@ -59,7 +59,7 @@ class MetaHarnessSettings(PluginSettings):
     mode: str = config_option(
         "full_history", help="full_history branches from any candidate; incumbent_only from the served one."
     )
-    model: str = config_option("proposer", help="The evolution.models binding that proposes; never the served model.")
+    model: str = config_option("proposer", help="The harness.models binding that proposes; never the served model.")
     components: tuple[str, ...] = config_option(
         (), help="The parts of the tree a proposal may change; none means every part."
     )
@@ -71,9 +71,7 @@ class MetaHarnessSettings(PluginSettings):
         if self.mode not in MODES:
             raise ValueError(f"mode must be one of {', '.join(MODES)}")
         if not self.model.strip() or self.model == "served":
-            raise ValueError(
-                "model must name an evolution.models binding: the served model never proposes its harness"
-            )
+            raise ValueError("model must name an harness.models binding: the served model never proposes its harness")
         if len(set(self.components)) != len(self.components):
             raise ValueError("components must not repeat a part")
         for label, value, least in (
@@ -114,7 +112,7 @@ class MetaHarness(HarnessAlgorithm):
             raise ValueError(f"the {host['adapter']} harness tree has no parts {unsupported}")
         if settings.model not in services.models:
             raise ValueError(
-                f"the Meta-Harness proposer model {settings.model!r} is not declared under evolution.models; "
+                f"the Meta-Harness proposer model {settings.model!r} is not declared under harness.models; "
                 "the harness under test must not propose its own improvements"
             )
 

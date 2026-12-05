@@ -205,7 +205,7 @@ class ModelBinding:
                 selected = provider_model_metadata(self.base_url, self.model, self.api_key)
             except (IncompleteRead, OSError, ValueError):
                 logging.getLogger(__name__).warning(
-                    "Could not read metadata for model %r; configure evolution.model_metadata", self.model
+                    "Could not read metadata for model %r; configure harness.model_metadata", self.model
                 )
         return replace(self, metadata=selected)
 
@@ -447,7 +447,7 @@ class ModelBindings(Mapping[str, ModelBinding]):
 
     ``served`` is the model under test - the one the Reef server proxies to
     and evaluation tasks run against. The named bindings come from the
-    recipe's ``evolution.models`` section; ``models["teacher"]`` looks one up
+    recipe's ``harness.models`` section; ``models["teacher"]`` looks one up
     and raises :class:`KeyError` naming what is declared when it is missing.
     """
 
@@ -465,7 +465,7 @@ class ModelBindings(Mapping[str, ModelBinding]):
             return self.named[name]
         except KeyError:
             declared = ", ".join(sorted(self.named)) or "none"
-            raise KeyError(f"no model named {name!r}; declared under evolution.models: {declared}") from None
+            raise KeyError(f"no model named {name!r}; declared under harness.models: {declared}") from None
 
     def __iter__(self) -> Iterator[str]:
         yield "served"

@@ -22,6 +22,7 @@ from tests.support.component_trainers import (
     two_trainer_recipe,
     wait_for_job_check,
 )
+from tests.support.harness_jobs import TEST_METHOD
 from tests.support.runtime_stubs import StubInferenceRuntime
 from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
@@ -314,7 +315,7 @@ class _ImportingHarnessRecipe(TextHarnessRecipe):
 def importing_recipe() -> CompositeRecipe:
     """The two trainer recipe whose harness takes imports; its weights take none."""
     harness = _ImportingHarnessRecipe(
-        evolution=EvolutionSettings(),
+        evolution=EvolutionSettings(method=TEST_METHOD),
         evaluation_settings=EvaluationSettings(policy="none"),
         start=seeded_start(HARNESS),
     )

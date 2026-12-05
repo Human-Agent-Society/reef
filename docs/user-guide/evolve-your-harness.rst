@@ -233,7 +233,7 @@ each example of the minibatch, and writes a new text:
    reply = reflection.chat([{"role": "user", "content": prompt}])
    new_text = extract_new_text(reply)
 
-The reflection model is the model that the deployment declares as ``evolution.models.reflection``. Without it,
+The reflection model is the model that the deployment declares as ``harness.models.reflection``. Without it,
 the served model reflects. The prompt is GEPA's own
 (`reflection_prompt.md <../../recipes/gepa/reflection_prompt.md>`__). A record holds the task, the reply and a
 feedback text (`feedback.py <../../recipes/gepa/feedback.py>`__):
@@ -472,7 +472,7 @@ becomes one trace without a score. To give explicit instructions, send a
 ``reef.train.jobs.traces:TrainTaskJobData`` in ``pipeline.jobs.module``.
 `Upload the task directories <../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__
 with a ``train`` or ``eval`` assignment, evaluation tasks first. Reef runs each train task once, in upload order.
-Task directories need Docker and ``evolution.executor: local``.
+Task directories need Docker and ``harness.executor: local``.
 
 To check either source, ``GET /reef/harness/artifacts`` has a row for each job, and the page of a job shows its
 request, patch, metrics and result.
@@ -482,7 +482,7 @@ Review a tree before it serves
 
 The code of a tree runs with your privileges. To review each new version first, set ``activation.module: never``
 and `activate the versions that you accept <operate.rst#set-what-a-scenario-serves>`__. A version that does not
-serve shows ``active: false`` in ``GET /reef/scenarios/{scenario}/artifacts``. ``evolution.state_dir`` holds the
+serve shows ``active: false`` in ``GET /reef/scenarios/{scenario}/artifacts``. ``harness.state_dir`` holds the
 history of each scenario, with the runs and the traces of clients: protect it.
 
 Limits

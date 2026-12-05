@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import pytest
-from tests.support.harness_jobs import configured_live, evolution_config
+from tests.support.harness_jobs import TEST_METHOD, configured_live, evolution_config
 
 from reef.artifact import Artifact, ArtifactNotFoundError, DefaultStart, InMemoryRepositoryBackend
 from reef.artifact.components import ScenarioComponents
@@ -25,7 +25,7 @@ from reef.train.harness_backend.settings import EvolutionSettings
 PI_RULES_RENDER = render_tree(HarnessTree({"rules.md": "rule"}), get_adapter("pi"))
 #: A pi harness evolution recipe: what its components serves is the subject here, so it never builds a backend.
 PI_RECIPE = HarnessEvolutionRecipe(
-    evolution=EvolutionSettings(), evaluation_settings=EvaluationSettings(policy="none")
+    evolution=EvolutionSettings(method=TEST_METHOD), evaluation_settings=EvaluationSettings(policy="none")
 )
 
 

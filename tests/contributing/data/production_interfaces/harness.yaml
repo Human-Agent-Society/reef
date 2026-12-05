@@ -8,14 +8,17 @@ reef:
 recipe:
   implementation: reef.recipe.harness:HarnessEvolutionRecipe
   config:
-    evolution:
-      # The harness adapter: a built-in name, or a name of the reef.harness_adapters entry point group.
-      adapter: pi
-      # Where the evaluation runs execute: local, sandbox, e2b, modal, or a RemoteExecutor class.
-      executor: tests.support.remote_sandbox_plugin:StandInRemoteExecutor
-      # The options of the executor: its from_config gets this section.
-      sandbox:
-        region: eu
+    evolution: {}
+
+harness:
+  # The harness adapter: a built-in name, or a name of the reef.harness_adapters entry point group.
+  adapter: pi
+  # Where the evaluation runs execute: local, sandbox, e2b, modal, or a RemoteExecutor class.
+  executor: tests.support.remote_sandbox_plugin:StandInRemoteExecutor
+  # The options of the executor: its from_config gets this section.
+  sandbox:
+    region: eu
+
 inference:
   upstream-url: https://api.openai.com
   upstream-api-key: ${REEF_UPSTREAM_API_KEY}

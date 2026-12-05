@@ -23,9 +23,10 @@ from tests.support.harness_jobs import (
     build_harness_backend,
     configured_live,
     evolution_config,
-    harness_component,
     harness_recipe,
+    job_policy,
     make_pi_binary,
+    objects_of,
     rebuilt_recipe,
 )
 from tests.support.harness_service import backend_step
@@ -586,10 +587,10 @@ def test_the_recipe_class_names_one_class_for_each_service(tmp_path: Path) -> No
     # A deployment that sets no statistic keeps a candidate by its mean score, not by the section's default, wins.
     assert (built.evaluation_settings.policy, built.evaluation_settings.statistic) == ("compare", "mean")
     live = configured_live(built)
-    assert type(harness_component(live).method) is GEPA
+    assert type(objects_of(live).method) is GEPA
     backend = build_harness_backend(built, live)
     try:
-        selection = harness_component(live).build_policy(backend)
+        selection = job_policy(live, backend)
         assert type(selection) is ValidationMeanPolicy
         assert (selection.statistic, selection.min_margin) == ("mean", 0.0)
         with pytest.raises(ValueError, match="statistic must be mean, not wins"):
@@ -598,24 +599,28 @@ def test_the_recipe_class_names_one_class_for_each_service(tmp_path: Path) -> No
         backend.close()
 
 
+# A recipe's own evaluation: the candidate's mean score above the head tree's. Each job names it by its reference,
+# so it is a class of the module.
+class BetterMean(Evaluation):
+    sides = ("candidate", "current")
+
+    def accepts(self, scores: VersionScores) -> bool:
+        means = scores.paired_means()
+        return means is not None and means.difference is not None and means.difference > 0
+
+
+class OwnEvaluationGEPA(GEPARecipe):
+    evaluation = BetterMean
+
+
 def test_a_recipe_runs_an_evaluation_class_of_its_own_as_its_policy(tmp_path: Path) -> None:
-    class BetterMean(Evaluation):
-        sides = ("candidate", "current")
-
-        def accepts(self, scores: VersionScores) -> bool:
-            means = scores.paired_means()
-            return means is not None and means.difference is not None and means.difference > 0
-
-    class OwnEvaluationGEPA(GEPARecipe):
-        evaluation = BetterMean
-
     built = load_recipe(OwnEvaluationGEPA, recipe_config(tmp_path), {})
     # The class reads the scores of both trees, so the job runs the sides of the compare policy.
     assert built.evaluation_settings.policy == "compare"
     live = configured_live(built)
     backend = build_harness_backend(built, live)
     try:
-        selection = harness_component(live).build_policy(backend)
+        selection = job_policy(live, backend)
         assert type(selection) is EvaluationPolicy and type(selection.evaluation) is BetterMean
     finally:
         backend.close()

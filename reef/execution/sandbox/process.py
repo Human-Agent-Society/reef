@@ -399,10 +399,10 @@ class SandboxExecutor(ProgramExecutor):
         """
         egress_hosts = section.get("egress_hosts") or ()
         if not isinstance(egress_hosts, (list, tuple)):
-            raise ReefError("evolution.sandbox.egress_hosts must be a list")
+            raise ReefError("harness.sandbox.egress_hosts must be a list")
         limits = section.get("limits") or {}
         if not isinstance(limits, Mapping):
-            raise ReefError("evolution.sandbox.limits must be a mapping")
+            raise ReefError("harness.sandbox.limits must be a mapping")
         return cls(
             egress_hosts=tuple(str(host) for host in egress_hosts),
             limits=SandboxLimits(

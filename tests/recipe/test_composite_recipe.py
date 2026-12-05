@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.component_trainers import checked_commit
-from tests.support.harness_jobs import evolution_config, harness_recipe
+from tests.support.harness_jobs import TEST_METHOD, evolution_config, harness_recipe
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubFacts, StubTrainingComponent, job_sized_stages
 from tests.support.samples import data_storage
@@ -24,6 +24,7 @@ from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.api.app import create_app
+from reef.api.assembly.server import with_harness_components
 from reef.artifact import Artifact, DefaultStart, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.artifact.artifact import ArtifactValidator
 from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
@@ -63,7 +64,7 @@ from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import TrainingCommit
 from reef.train.component import SavedCheckpoint, ScenarioRoot, TrainingJob
-from reef.train.harness_backend.settings import EvolutionSettings
+from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 
 
 class _FileJobs(StubTrainingComponent):
@@ -164,7 +165,7 @@ def _trained_composite(tmp_path: Path, *, config_first: bool = False) -> tuple[C
     (``file_jobs_live``). The harness recipe's seed tree is ``rules.md``, and its trainer makes one job of one
     report. ``config_first`` lists the config component first."""
     harness = HarnessEvolutionRecipe(
-        evolution=EvolutionSettings(),
+        evolution=EvolutionSettings(method=TEST_METHOD),
         evaluation_settings=EvaluationSettings(policy="none"),
         seed=HarnessTree({"rules.md": "seed"}),
         pipeline_stages=job_sized_stages(PipelineSpec(ThresholdSamples, ThresholdJobData)),
@@ -273,7 +274,7 @@ def test_composite_recipe_rejects_incoherent_components(tmp_path: Path) -> None:
         CompositeRecipe(components={"step": _TreeRecipe(), "config": _ConfigRecipe()})
     # A process has one harness training component, so the mapping holds at most one harness recipe.
     harness = HarnessEvolutionRecipe(
-        evolution=EvolutionSettings(), evaluation_settings=EvaluationSettings(policy="none")
+        evolution=EvolutionSettings(method=TEST_METHOD), evaluation_settings=EvaluationSettings(policy="none")
     )
     with pytest.raises(RecipeConfigError, match=r"\['first', 'second'\] each evolve a harness"):
         CompositeRecipe(components={"first": harness, "second": harness})
@@ -311,7 +312,7 @@ def test_each_component_of_an_item_root_is_checked_by_its_own_backend(tmp_path: 
         components={
             "weights": SAORecipe(),
             "harness": HarnessEvolutionRecipe(
-                evolution=EvolutionSettings(), evaluation_settings=EvaluationSettings(policy="none")
+                evolution=EvolutionSettings(method=TEST_METHOD), evaluation_settings=EvaluationSettings(policy="none")
             ),
         }
     )
@@ -952,8 +953,10 @@ def test_a_composite_names_each_component_in_its_served_endpoint(tmp_path: Path)
     served = {}
     for name in ("harness", "tools"):
         composite = CompositeRecipe(components={name: harness, "config": _ConfigRecipe()})
-        served[name] = harness_served_model(composite, live, "agent", name)
-        assert harness_served_model(composite, live, "agent", "config") is None
+        # The service builds the deployment's harness models with the name of the composite's harness component.
+        built = with_harness_components(composite, live, HarnessDeploymentSettings(), {}, runs_training=False)
+        served[name] = harness_served_model(composite, built, "agent", name)
+        assert harness_served_model(composite, built, "agent", "config") is None
     # The evaluation calls of each component go to the service's route that names the component.
     assert {name: (model.base_url, model.api_key) for name, model in served.items()} == {
         "harness": ("http://127.0.0.1:8900/reef/scenarios/agent/components/harness/evaluation", "t"),

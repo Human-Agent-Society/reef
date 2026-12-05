@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from tests.support.git_lfs import fake_git_lfs
-from tests.support.harness_jobs import harness_component, rebuilt_recipe
+from tests.support.harness_jobs import objects_of, rebuilt_recipe
 
 from recipes.meta_harness import MetaHarness, MetaHarnessRecipe
 from recipes.meta_harness.evaluation import KeepHigherMean
@@ -166,8 +166,8 @@ def test_the_example_names_the_recipe_class_which_fixes_the_method_the_mode_and_
     assert not {"policy", "statistic"} & set(config["evolution"]["evaluation"])
     assert type(recipe) is MetaHarnessRecipe and recipe.training_mode == "manual"
     assert (recipe.evaluation_settings.policy, recipe.evaluation_settings.statistic) == ("compare", "mean")
-    assert recipe.harness_settings().policy is KeepHigherMean
-    method = harness_component(live).method
+    assert recipe.publication_policy() is KeepHigherMean
+    method = objects_of(live).method
     assert type(method) is MetaHarness and method.settings.components == ("extension",)
 
 

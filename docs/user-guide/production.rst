@@ -30,7 +30,7 @@ Each choice is one section of this page:
      - ``inference``
    * - `The task sandboxes <#run-tasks-in-sandboxes>`__
      - Docker, E2B or Modal
-     - ``environment`` of an evaluation, ``evolution.executor``
+     - ``environment`` of an evaluation, ``harness.executor``
    * - `The agents <connect-an-agent.rst>`__
      - Any OpenAI-compatible client, ``reef-client``, or a coding agent
      - The client's base URL
@@ -230,7 +230,7 @@ With all writers stopped, copy:
 - the scenario, data and coordination databases, custom schemas included;
 - the artifact repository with its Git LFS objects, or the plugin's storage;
 - the task files, segment files and job directories;
-- the training checkpoints, the backend ``state-dir`` and the harness ``evolution.state_dir``.
+- the training checkpoints, the backend ``state-dir`` and the harness ``harness.state_dir``.
 
 Working copies and caches can be rebuilt. Tinker artifacts also need their remote checkpoints and service.
 
@@ -469,7 +469,7 @@ The evaluation service runs ``evaluation.max-sandboxes`` sandboxes at once (4 by
 quota divided by the number of evaluation processes. With the activation rule ``evaluated``, a version serves when
 its evaluation reaches ``min_mean_score`` (`Evaluation <../reference/http-api-evaluation.rst>`__).
 
-**A harness recipe** names its provider in the deployment file: ``recipe.config.evolution.executor`` takes ``local``,
+**A harness recipe** names its provider in the deployment file: ``harness.executor`` takes ``local``,
 ``sandbox``, ``e2b`` or ``modal``. E2B and Modal refuse ``egress_hosts`` and ``limits``
 (`Harness settings <../reference/configuration-harness.rst>`__).
 

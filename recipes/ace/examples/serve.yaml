@@ -22,7 +22,6 @@ recipe:
 
   config:
     evolution:
-      adapter: pi
       # The first tree: base rules that the agent reads from the first
       # snapshot. The method adds its playbook block below them and keeps
       # them unchanged.
@@ -35,8 +34,11 @@ recipe:
           model: served
           max_bullets: 100
           prune_margin: 2
-      # The history and the step records of each scenario.
-      state_dir: recipes/ace/work/harness
+
+harness:
+  adapter: pi
+  # The history and the step records of each scenario.
+  state_dir: recipes/ace/work/harness
 
 inference:
   upstream-url: ${REEF_UPSTREAM_URL:?}

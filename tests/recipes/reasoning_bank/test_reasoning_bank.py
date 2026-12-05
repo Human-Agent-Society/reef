@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 import yaml
-from tests.support.harness_jobs import MODEL, PI_SEED, configured_component, job_services
+from tests.support.harness_jobs import MODEL, PI_SEED, configured_component, job_services, objects_of
 from tests.support.harness_methods import QueueChat
 from tests.support.trajectories import recorded_trajectory
 
@@ -236,8 +236,11 @@ def test_the_example_deploys_the_method_without_runs_and_a_bad_setting_is_refuse
     config = recipe_config_from_file_layout(yaml.safe_load(EXAMPLE.read_text(encoding="utf-8")))
     recipe = load_recipe(ReasoningBankRecipe, config, {})
     component = configured_component(recipe)
-    assert isinstance(component.method, ReasoningBank) and component.method.settings.max_items == 50
-    assert (recipe.evaluation_settings.policy, component.scorer) == ("none", None)
+    assert (
+        isinstance(objects_of(component).method, ReasoningBank)
+        and objects_of(component).method.settings.max_items == 50
+    )
+    assert (recipe.evaluation_settings.policy, objects_of(component).scorer) == ("none", None)
     assert recipe.stages().samples.plugin_class is RunSamples
     with pytest.raises(PluginConfigError, match="max_items_per_trace must be at least 1"):
         ReasoningBank.from_config({"max_items_per_trace": 0})

@@ -6,7 +6,7 @@ The parts, by the Reef service that runs each:
     ``ReefineRecipe``: one class for each service. The report, the samples,
     the jobs and the publication policy are Reef's classes; the method is
     Reefine's. It also holds the defaults: the seed, the floor evaluation on
-    the health task, an agent that runs unless ``evolution.agent`` is null,
+    the health task, an agent that runs unless ``harness.agent`` is null,
     and one job per request (``training_mode: manual``). It holds
     configuration only.
 ``algorithm`` (training)

@@ -240,16 +240,18 @@ the file names none of them:
      implementation: recipes.reasoning_bank.recipe:ReasoningBankRecipe
      config:
        evolution:
-         adapter: pi
          method:
            config:
              # The served model judges and extracts, as in the paper. To use another model, declare it under
-             # evolution.models (url, model, api_key_env) and give its name here.
+             # harness.models (url, model, api_key_env) and give its name here.
              judge_model: served
              extract_model: served
              max_items_per_trace: 3
              max_items: 50
-         state_dir: .reef/reasoning-bank/harness
+
+   harness:
+     adapter: pi
+     state_dir: .reef/reasoning-bank/harness
 
 Start Reef from the repository root:
 

@@ -37,7 +37,7 @@ To improve harness text on fixed tasks with a scorer, use [GEPA](../gepa/README.
 
 - A Reef checkout (`recipes/` is not in the wheel) and an OpenAI-compatible model endpoint. No GPU.
 - A harness whose tree has `rules.md`: pi (the example), opencode, claude, dsh, hermes or native. The recipe
-  refuses codex and python. Reef installs its pinned pi at startup when `evolution.binary` is unset.
+  refuses codex and python. Reef installs its pinned pi at startup when `harness.binary` is unset.
 
 ## Run the example
 
@@ -61,7 +61,7 @@ class of each service, so a deployment sets no method class and no evaluation po
 `recipe.config.evolution` keys. A deployment sets or changes:
 
 - `evolution.method.config`: the fields of `ACESettings` in [`algorithm.py`](algorithm.py):
-  - `model`: the Reflector's and the Curator's model, `served` (the default, as in the paper) or an `evolution.models` name.
+  - `model`: the Reflector's and the Curator's model, `served` (the default, as in the paper) or an `harness.models` name.
   - `sections`: the playbook's sections.
   - `max_bullets`: the most bullets that the playbook keeps (100).
   - `prune_margin`: remove a bullet when its harmful count exceeds its helpful count by this many or more (2).

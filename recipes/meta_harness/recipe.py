@@ -36,14 +36,14 @@ class MetaHarnessRecipe(HarnessEvolutionRecipe):
     """Meta-Harness: one proposed harness tree for each training request, from the whole search history.
 
     Values: the fields of ``HarnessEvolutionRecipe``; ``training_mode`` is ``manual`` unless the deployment sets
-    it. Every value also meets two conditions, which ``__post_init__`` checks: the ``model`` of
-    ``evolution.method.config`` names an ``evolution.models`` entry, and each of its ``components`` is a part of
-    the tree of ``evolution.adapter``.
+    it. Every value also meets a condition, which ``__post_init__`` checks: each of the ``components`` of
+    ``evolution.method.config`` is a part of the tree of the deployment's adapter. The ``model`` of the method's
+    config names an entry of the deployment's ``harness.models``, which the method checks when a job runs.
     Purpose: a deployment selects it as ``recipes.meta_harness.recipe:MetaHarnessRecipe``. Each
     ``POST /reef/train`` runs one job: ``MetaHarness.run`` proposes one tree, the evaluation scores it and the
     head tree on the deployment's tasks, and the tree is kept when its mean score is higher. A deployment sets the
-    options of the method under ``evolution.method.config`` (``MetaHarnessSettings``), the proposer model under
-    ``evolution.models``, and the tasks and the scorer under ``evolution.evaluation``.
+    options of the method under ``evolution.method.config`` (``MetaHarnessSettings``), and the tasks and the scorer
+    under ``evolution.evaluation``. The deployment sets the proposer model under ``harness.models``.
     """
 
     #: A training request starts each job, and its text is the proposer's instruction. The search reads the
@@ -80,12 +80,7 @@ class MetaHarnessRecipe(HarnessEvolutionRecipe):
             settings = MetaHarnessSettings.parse(reference.config, plugin_class=MetaHarness)
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
-        if settings.model not in self.models:
-            raise RecipeConfigError(
-                f"the Meta-Harness proposer model {settings.model!r} is not declared under evolution.models; "
-                "the harness under test must not propose its own improvements"
-            )
-        adapter = self.evolution.adapter
+        adapter = self.adapter
         layout = get_adapter(adapter).layout
         unsupported = [part for part in settings.components if part not in layout.parts]
         if unsupported:

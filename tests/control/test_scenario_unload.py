@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Event, Thread
 
 import pytest
+from tests.support.harness_jobs import TEST_METHOD
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, harness_live_objects, job_sized_stages
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
@@ -55,7 +56,7 @@ def step_recipe() -> HarnessEvolutionRecipe:
     """A harness recipe whose trainer makes one job of each scored report. A scenario of it can be idle; a scenario
     that trains weights never is."""
     return HarnessEvolutionRecipe(
-        evolution=EvolutionSettings(),
+        evolution=EvolutionSettings(method=TEST_METHOD),
         evaluation_settings=EvaluationSettings(policy="none"),
         pipeline_stages=job_sized_stages(PipelineSpec(ThresholdSamples, ThresholdJobData)),
     )

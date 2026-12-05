@@ -314,16 +314,18 @@ def test_build_dispatcher_passes_recipe_settings_to_a_dotted_reference(stub_repo
     dispatcher = build(
         tmp_path,
         recipe="reef.recipe.harness:HarnessEvolutionRecipe",
-        recipe_settings=evolution_config(adapter="pi", state_dir=str(tmp_path / "state")),
+        recipe_settings=evolution_config(),
+        harness_settings={"adapter": "pi", "state_dir": str(tmp_path / "state")},
     )
 
     recipe = dispatcher.recipe
-    assert isinstance(recipe, HarnessEvolutionRecipe) and recipe.evolution.adapter == "pi"
+    assert isinstance(recipe, HarnessEvolutionRecipe) and recipe.adapter == "pi"
     # The dispatcher's live objects hold the jobs queue's view; the training workers hold the component that the
     # service built.
     assert isinstance(dispatcher.live.harness_component, JobQueueComponent)
     (harness,) = dispatcher.job_components
-    assert isinstance(harness, HarnessTrainingComponent) and isinstance(harness.method, IdleMethod)
+    assert isinstance(harness, HarnessTrainingComponent)
+    assert isinstance(harness.job_objects(recipe.job_settings()).method, IdleMethod)
     assert recipe.configured_tasks() == ("t",)
 
 

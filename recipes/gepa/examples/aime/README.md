@@ -198,9 +198,9 @@ iteration.
   metric call that upstream charges, cached or not, so the budget means what
   it means upstream. A change of the evaluation context starts a new cache.
   The context is the served model and the named models, the adapter and its
-  version, the harness binary (`evolution.binary`), the scorer, the run
+  version, the harness binary (`harness.binary`), the scorer, the run
   settings (`task_timeout_s`, `forbid_residue`), and the run executor
-  (`evolution.executor`, `evolution.sandbox`).
+  (`harness.executor`, `harness.sandbox`).
 - The training minibatch is real recorded traffic through the service rather
   than a direct evaluation call, which is the point of the exercise but means
   a minibatch problem is scored by the driver and re-read by the method from

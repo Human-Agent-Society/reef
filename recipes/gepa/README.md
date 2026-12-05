@@ -55,7 +55,7 @@ The [settings reference](../../docs/reference/configuration-settings.rst#harness
 - `evolution.method.config`: the fields of `GEPASettings` in [`algorithm.py`](algorithm.py), such as
   `minibatch_size` (3), `max_metric_calls` and `components` (`[rules, skill]`). A job starts when `minibatch_size`
   reported runs wait; the recipe refuses a `recipe.jobs.job-samples` of another size.
-- `evolution.models.reflection`: the reflection model. Without it, the served model reflects.
+- `harness.models.reflection`: the reflection model. Without it, the served model reflects.
 - `evolution.evaluation`: the validation `tasks` and a `scorer`. The policy is `compare` on the `mean`; the recipe
   refuses another policy or statistic.
 

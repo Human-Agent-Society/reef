@@ -39,6 +39,7 @@ import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,7 @@ from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.records_types import SCENARIO_HEADER, RequestType
 from reef.evaluation.harness import History, evaluation_selection
+from reef.execution.executor.config import role_executor_settings
 from reef.harness import run_task
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor
@@ -73,6 +75,7 @@ from reef.storage.scenario.records import RecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HISTORY_DIR, HarnessTrainingComponent
+from reef.train.harness_backend.settings import HarnessDeploymentSettings
 from reef.train.harness_backend.state import HarnessState
 
 HERE = Path(__file__).resolve().parent
@@ -138,28 +141,27 @@ def load_recipe(
         api_key=api_key,
         inference_timeout_s=RUN_TIMEOUT_S,
     )
+    # The deployment's harness section: the recipe checks its seed tree against the adapter.
+    sections["harness"] = dict(config["harness"])
     recipe = build_recipe(str(sections["implementation"]), config=sections)
     if not isinstance(recipe, GEPARecipe):
         raise SystemExit("gepa.yaml must name the GEPA recipe, recipes.gepa.recipe:GEPARecipe")
-    # The recipe is configuration; the harness training component builds the method and the scorer from it. The
-    # method is GEPA: the recipe class names it.
-    built = HarnessTrainingComponent.from_settings(
-        recipe.harness_settings(), harness_models(recipe, LiveObjects(runtime=runtime)), environ=os.environ
+    # The deployment's harness section builds the component; the component builds the method and the scorer of
+    # each job from the recipe's job settings. The method is GEPA: the recipe class names it.
+    deployment = HarnessDeploymentSettings.from_config(config["harness"], setting="harness")
+    component = HarnessTrainingComponent.from_settings(
+        deployment,
+        harness_models(deployment, LiveObjects(runtime=runtime), os.environ, model_name=None),
+        environ=os.environ,
+        worker_executor=role_executor_settings(config, "evolution"),
     )
+    built = component.job_objects(recipe.job_settings())
     # Importable classes alone do not carry the driver's registered answers into spawn or Ray workers. The
     # example's own hooks become one snapshot of the answers and contexts; a hook the config names otherwise stays.
     snapshot = aime.AIMEScorer(aime.ANSWERS, aime.CONTEXTS)
     scorer = snapshot if isinstance(built.scorer, aime.AIMEAnswerScorer) else built.scorer
     feedback = snapshot if isinstance(built.method.feedback, aime.AIMEFeedback) else built.method.feedback
-    component = HarnessTrainingComponent(
-        built.settings,
-        built.models,
-        method=GEPA(built.method.settings, feedback),
-        executor=built.executor,
-        scorer=scorer,
-        collector=built.collector,
-        agent=built.agent,
-    )
+    component.add_job_objects(replace(built, method=GEPA(built.method.settings, feedback), scorer=scorer))
     return (
         recipe.name,
         recipe,
@@ -182,10 +184,11 @@ def worker_runtime(recipe: GEPARecipe, live: LiveObjects):
     Ray reads RAY_ADDRESS when set; without it, start a local Ray runtime.
     Do not tear down an externally owned runtime when embedding this driver.
     """
-    scorer = harness_component(live).scorer
+    component = harness_component(live)
+    scorer = component.job_objects(recipe.job_settings()).scorer
     if scorer is None:
         raise TypeError("the example's evaluation needs a scorer")
-    selection, _ = evaluation_selection(scorer, recipe.worker_executor)
+    selection, _ = evaluation_selection(scorer, component.worker_executor)
     if selection.settings.backend != "ray":
         yield
         return
@@ -309,7 +312,8 @@ class RunService:
 
     def history(self) -> History:
         """The scenario's harness history (every candidate, run and decision) as the latest step left it."""
-        return History(self.recipe.evolution.component_state_dir(self.scenario, HARNESS_COMPONENT) / HISTORY_DIR)
+        state_dir = harness_component(self.live).settings.component_state_dir(self.scenario, HARNESS_COMPONENT)
+        return History(state_dir / HISTORY_DIR)
 
     def records(self) -> RecordStore:
         scenario = self.dispatcher.get_or_create_scenario(self.scenario)

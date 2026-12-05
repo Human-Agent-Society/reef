@@ -67,9 +67,6 @@ The Reef server: its address, authentication and scenario limits.
    ``reef.ready-timeout`` : integer : 30
        Readiness deadline of the Reef server in seconds; with Slime or Reef's serving engines it is at least training.ready-timeout. When set, it is also the deadline of a standalone local engine.
 
-   ``harness.inference-url`` : string : unset
-       URL at which clients reach the inference service: a client's harness layer sends its model calls there (default: the address the client gave). Set it when the inference service has its own address.
-
 **reef.routing-deployment.** The Semantic Router of a deployment with ``reef.routing-manifest``.
 
 .. container:: config
@@ -638,35 +635,61 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.samples.review-min-reward-std`` : number : unset
        A review retires a task whose rewards have a smaller population standard deviation; 0 turns this off; default 0.
 
+Harness
+-------
+
+The harness that the deployment's harness recipes evolve: the adapter, the models, where tasks run and the coding agent. A training service builds the harness training component from this section.
+
+.. container:: config
+
+   ``harness.inference-url`` : string : unset
+       URL at which clients reach the inference service: a client's harness layer sends its model calls there (default: the address the client gave). Set it when the inference service has its own address.
+
+   ``harness`` : object : unset
+       The harness section as a JSON/YAML object on the command line; its keys are listed below.
+
+**harness.**
+
+.. container:: config
+
+   ``harness.adapter`` : string : pi
+       The harness adapter the trees render for: pi, opencode, claude, codex, dsh, hermes, native, python, or an adapter of the reef.harness_adapters entry point.
+
+   ``harness.binary`` : string : unset
+       The harness binary; none installs the adapter's pinned one.
+
+   ``harness.models`` : object : {}
+       The methods' own models by name: url, model, optional api (openai, responses or anthropic), timeout_s, and api_key or api_key_env. The name served is refused.
+
+   ``harness.model-metadata`` : object : {}
+       Model metadata by exact model name: context_window, a positive token count, and reasoning, a boolean. Reef binds it only for an adapter whose model binding writes {model_metadata}, such as codex. Without an entry for the model, such an adapter's binding reads the provider's /models.
+
+   ``harness.state-dir`` : string : .reef/harness
+       The directory of each scenario's history and job records. A relative path resolves against the working directory of the Reef process.
+
+   ``harness.executor`` : string : local
+       Where tasks run: local, sandbox, e2b, modal, or the package.module:ClassName of another cloud sandbox provider (a RemoteExecutor subclass).
+
+   ``harness.sandbox`` : object : unset
+       The sandbox settings of the run executor: egress_hosts, limits and env_from for sandbox; the provider's options, forward_ports and env_from for a cloud sandbox.
+
+   ``harness.agent`` : object : unset
+       The coding agent a method runs: adapter, binary, sandbox and timeout_s. sandbox is bwrap or seatbelt (the host's local sandbox), none, e2b, modal or a package.module:ClassName as for executor. An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no agent, and a job whose method needs one fails its check.
+
 Harness evolution
 -----------------
 
-The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvolutionRecipe``.
+The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvolutionRecipe``: what each job of the recipe runs with.
 
 **recipe.config.evolution.**
 
 .. container:: config
 
    ``recipe.config.evolution.method`` : plugin : unset
-       The HarnessAlgorithm that evolves the tree, a package.module:ClassName with its config. Required: the training service refuses to start without it.
-
-   ``recipe.config.evolution.adapter`` : string : pi
-       The harness adapter the tree renders for: pi, opencode, claude, codex, dsh, hermes, native, python, or an adapter of the reef.harness_adapters entry point.
+       The HarnessAlgorithm that evolves the tree, a package.module:ClassName with its config. Required: a harness recipe without one refuses to load.
 
    ``recipe.config.evolution.seed`` : string : unset
-       The directory of the first tree, relative to Reef's working directory; none starts empty. Startup refuses a tree that fails the adapter's validation, a symbolic link, and a file that is not UTF-8 text.
-
-   ``recipe.config.evolution.binary`` : string : unset
-       The harness binary; none installs the adapter's pinned one.
-
-   ``recipe.config.evolution.models`` : object : {}
-       The method's own models by name: url, model, optional api (openai, responses or anthropic), timeout_s, and api_key or api_key_env. The name served is refused.
-
-   ``recipe.config.evolution.model-metadata`` : object : {}
-       Model metadata by exact model name: context_window, a positive token count, and reasoning, a boolean. Reef binds it only for an adapter whose model binding writes {model_metadata}, such as codex. Without an entry for the model, such an adapter's binding reads the provider's /models.
-
-   ``recipe.config.evolution.state-dir`` : string : .reef/harness
-       The directory of each scenario's history and job records. A relative path resolves against the working directory of the Reef process.
+       The directory of the first tree, relative to Reef's working directory; none starts empty. Loading refuses a tree that fails the adapter's validation, a symbolic link, and a file that is not UTF-8 text.
 
    ``recipe.config.evolution.max-steps`` : integer : 0
        The most jobs before Reef skips automatic jobs; request, skipped and failed jobs count, and a training request still runs. 0 sets no limit.
@@ -679,15 +702,6 @@ The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvoluti
 
    ``recipe.config.evolution.max-runs-per-step`` : integer : 0
        The most runs a method's services.evaluate starts in one job; reused runs and the job's own evaluation do not count. 0 sets no limit.
-
-   ``recipe.config.evolution.executor`` : string : local
-       Where tasks run: local, sandbox, e2b, modal, or the package.module:ClassName of another cloud sandbox provider (a RemoteExecutor subclass).
-
-   ``recipe.config.evolution.sandbox`` : object : unset
-       The sandbox settings of the run executor: egress_hosts, limits and env_from for sandbox; the provider's options, forward_ports and env_from for a cloud sandbox.
-
-   ``recipe.config.evolution.agent`` : object : unset
-       The coding agent a method runs: adapter, binary, sandbox and timeout_s. sandbox is bwrap or seatbelt (the host's local sandbox), none, e2b, modal or a package.module:ClassName as for executor. Unset runs no agent, and startup refuses a method that needs one.
 
 **recipe.config.evolution.evaluation.**
 
@@ -752,7 +766,7 @@ The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvoluti
        The method folder: START.md, an optional RESUME.md, the agent's tree.
 
    ``recipe.config.evolution.method.config.model`` : string : served
-       The model the agent runs on: served, or an evolution.models name.
+       The model the agent runs on: served, or an harness.models name.
 
 Evaluation
 ----------

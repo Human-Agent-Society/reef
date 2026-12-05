@@ -46,7 +46,7 @@ from reef.samples.trajectories import TrajectorySettings
 from reef.storage.sql.data.store import PostgresDataStoreSettings
 from reef.storage.sql.scenario.postgres import PostgresStorageSettings
 from reef.train.harness_backend.agent.method import AgentMethodSettings
-from reef.train.harness_backend.settings import EvolutionSettings
+from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 from reef.train.jobs.base import JobsSettings
 from reef.train.jobs.traces import TraceJobDataSettings
 from reef.train.spindle_backend.settings import SpindleFullSettings
@@ -106,7 +106,7 @@ MANAGED_TIMEOUTS = {
 SECTIONS = (
     Section(
         "Server",
-        ("reef", "harness"),
+        ("reef",),
         "The Reef server: its address, authentication and scenario limits.",
         (
             Table(
@@ -194,9 +194,17 @@ SECTIONS = (
         ),
     ),
     Section(
+        "Harness",
+        ("harness",),
+        "The harness that the deployment's harness recipes evolve: the adapter, the models, where tasks run and the "
+        "coding agent. A training service builds the harness training component from this section.",
+        (Table("harness", HarnessDeploymentSettings),),
+    ),
+    Section(
         "Harness evolution",
         (),
-        "The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvolutionRecipe``.",
+        "The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvolutionRecipe``: what each job "
+        "of the recipe runs with.",
         (
             Table("recipe.config.evolution", EvolutionSettings),
             Table("recipe.config.evolution.evaluation", EvaluationSettings),

@@ -144,6 +144,9 @@ def load_composite_recipe(
     for component, section in raw.items():
         settings = component_recipe_config(str(component), section)
         settings["model"] = dict(config.get("model", {}))
+        if config.get("harness") is not None:
+            # The deployment's harness section: a harness component reads its adapter.
+            settings["harness"] = dict(config["harness"])
         if configured_mode is not None and configured_training_mode(settings) is None:
             # The composite's mode is every component's mode: a component sets its own only to disagree.
             settings["data"]["training_mode"] = configured_mode

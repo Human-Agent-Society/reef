@@ -5,7 +5,6 @@ Reef's inference service relays no multimodal call; only the agent's trials reac
 
 from __future__ import annotations
 
-
 import pytest
 
 from recipes.beta.reefine.multimodal import MultimodalSettings
@@ -52,7 +51,6 @@ def test_the_method_settles_its_gateway_key_against_the_served_model() -> None:
         "evolution": {
             "evaluation": {"tasks": ["[health] reply reef-ok"]},
             "method": {"config": {"multimodal": {"preset": "openrouter"}}},
-            "agent": None,
         }
     }
     recipe = load_recipe(ReefineRecipe, settings, {})

@@ -700,6 +700,15 @@ class ServiceSettings:
             path=("generator",),
         ),
     )
+    #: The deployment's ``harness`` section without ``inference_url``: what every harness job of the process runs
+    #: with. ``reef.train.harness_backend.settings.HarnessDeploymentSettings`` parses it.
+    harness_settings: Mapping[str, Any] | None = field(
+        default=None,
+        metadata=config_metadata(
+            ("The harness section as a JSON/YAML object on the command line; its keys are listed below."),
+            path=("harness",),
+        ),
+    )
     #: The flat ``reef`` config section, interpolated; recipes read their own
     #: config fields from it (see the class docstring).
     recipe_settings: Mapping[str, Any] = field(default_factory=dict, repr=False)
@@ -860,6 +869,7 @@ def service_owned_keys() -> frozenset[str]:
     non_reef_fields = {
         "activation_settings",
         "generator_settings",
+        "harness_settings",
         "pipeline_settings",
         "tracing_config",
         "training_settings",

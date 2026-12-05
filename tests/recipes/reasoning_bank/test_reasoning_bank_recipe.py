@@ -3,14 +3,13 @@ the samples stage, which makes one sample of each recorded run, and one run thro
 
 from __future__ import annotations
 
-import dataclasses
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
-from tests.support.harness_jobs import PI_SEED, configured_component, configured_live
+from tests.support.harness_jobs import PI_SEED, configured_live, configured_objects, rebuilt_recipe
 from tests.support.harness_methods import QueueChat, served_runtime
 from tests.support.harness_service import drive_job, harness_dispatcher
 from tests.support.samples_service import make_samples
@@ -78,10 +77,10 @@ def test_the_recipe_names_one_class_for_each_service_and_the_example_names_only_
     assert (type(pipeline.samples), type(pipeline.jobs)) == (RunSamples, TraceJobData)
     assert pipeline.jobs.job_samples == 1
     # training: the recipe's method, with the example's config.
-    method = configured_component(recipe).method
+    method = configured_objects(recipe).method
     assert type(method) is ReasoningBank and method.settings.max_items_per_trace == 3
     # evaluation: every valid tree is kept.
-    assert recipe.evaluation_settings.policy == "none" and recipe.harness_settings().policy is NoEvaluationPolicy
+    assert recipe.evaluation_settings.policy == "none" and recipe.publication_policy() is NoEvaluationPolicy
 
 
 def test_a_deployment_may_name_the_stage_of_reported_runs_and_no_other_method() -> None:
@@ -92,7 +91,7 @@ def test_a_deployment_may_name_the_stage_of_reported_runs_and_no_other_method() 
     # The method keeps its name in the package, so a deployment may still name it.
     named = recipe_config_from_file_layout(example_file())
     named["evolution"]["method"]["module"] = "recipes.reasoning_bank:ReasoningBank"
-    assert type(configured_component(load_recipe(ReasoningBankRecipe, named, {})).method) is ReasoningBank
+    assert type(configured_objects(load_recipe(ReasoningBankRecipe, named, {})).method) is ReasoningBank
     other = recipe_config_from_file_layout(example_file())
     other["evolution"]["method"] = "tests.support.harness_jobs:IdleMethod"
     with pytest.raises(RecipeConfigError, match="ReasoningBankRecipe runs the method ReasoningBank"):
@@ -135,15 +134,18 @@ def test_each_call_that_ends_a_run_is_one_sample_and_one_job_as_the_method_reads
 
 def test_one_recorded_run_goes_through_every_service_and_publishes_its_memory_item_as_a_skill(tmp_path: Path) -> None:
     config = recipe_config_from_file_layout(example_file())
-    config["evolution"]["state_dir"] = str(tmp_path / "harness")
     config["evolution"]["method"]["config"].update(judge_model="judge", extract_model="extract")
     judge = QueueChat(json.dumps({"reason": "the tests fail", "outcome": "failure"}))
     item = {"title": "Run the tests", "description": "Use when you fix code.", "content": "- Run them."}
     extractor = QueueChat(json.dumps({"items": [item]}))
-    recipe = dataclasses.replace(
-        load_recipe(ReasoningBankRecipe, config, {}), models={"judge": judge, "extract": extractor}
+    recipe = load_recipe(ReasoningBankRecipe, config, {})
+    recipe, live = rebuilt_recipe(
+        recipe,
+        configured_live(
+            recipe, LiveObjects(runtime=served_runtime()), harness={"state_dir": str(tmp_path / "harness")}
+        ),
+        models={"judge": judge, "extract": extractor},
     )
-    live = configured_live(recipe, LiveObjects(runtime=served_runtime()))
     dispatcher = harness_dispatcher(tmp_path, recipe, live, hold_local_cycles=True)
     try:
         scenario = dispatcher.get_or_create_scenario("demo")

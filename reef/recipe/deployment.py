@@ -27,12 +27,13 @@ def harness_recipe(recipe: Recipe) -> tuple[str | None, HarnessEvolutionRecipe] 
 
 def harness_adapter(recipe: Recipe) -> str | None:
     """The adapter that the deployment's harness artifacts render for, as ``GET /reef/harness`` serves them: the
-    ``evolution.adapter`` of the deployment's harness recipe; ``None`` for a deployment that evolves no harness.
+    ``harness.adapter`` of the deployment, which its harness recipe reads; ``None`` for a deployment that evolves no
+    harness.
 
     Every scenario of the process shares it, so the scenario list names it before a scenario loads.
     """
     harness = harness_recipe(recipe)
-    return None if harness is None else harness[1].evolution.adapter
+    return None if harness is None else harness[1].adapter
 
 
 def refuses_images(recipe: Recipe) -> bool:

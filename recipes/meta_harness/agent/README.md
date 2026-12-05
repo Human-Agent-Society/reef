@@ -11,17 +11,24 @@ per job, which sees an excerpt of the history in its prompt.
 `compare` policy on means selects:
 
 ```yaml
+# The recipe: recipe.config of the deployment file.
 training_mode: manual            # each POST /reef/train runs one job
 evolution:
   method:
     module: reef.train.harness_backend:AgentMethod
     config:
       prompts: recipes/meta_harness/agent
-      model: proposer              # an evolution.models entry, never the model under test
-  agent:
-    adapter: claude                # the coding agent that proposes
-    sandbox: bwrap
+      model: proposer              # a harness.models entry, never the model under test
   evaluation:
     policy: compare
     statistic: mean
+```
+
+The coding agent is the deployment's, in the `harness` section of the deployment file:
+
+```yaml
+harness:
+  agent:
+    adapter: claude                # the coding agent that proposes
+    sandbox: bwrap
 ```

@@ -30,13 +30,14 @@ def test_generic_sizing_drives_real_recipe(workers, backend):
     }
     recipe = load_recipe(HarnessEvolutionRecipe, config, {})
     live = LiveObjects(runtime=InferenceProxyRuntime(model_path="test", base_url="http://unused", api_key="dummy"))
-    scorer = configured_component(recipe, live).scorer
+    component = configured_component(recipe, live, execution=config)
+    scorer = component.job_objects(recipe.job_settings()).scorer
     assert scorer is not None
-    selected, needs = evaluation_selection(scorer, recipe.worker_executor)
+    selected, needs = evaluation_selection(scorer, component.worker_executor)
     assert selected.settings.backend == backend
     assert needs.workers == int(workers)
     assert needs.cpus_per_worker == 2
-    assert recipe.worker_executor.workers == int(workers)
+    assert component.worker_executor.workers == int(workers)
 
 
 @pytest.mark.parametrize("workers", [0, -1, True, 1.5, "many", None])

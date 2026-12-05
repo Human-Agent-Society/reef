@@ -17,7 +17,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from tests.support.harness_jobs import build_harness_backend, head_of, with_harness_component
+from tests.support.harness_jobs import TEST_METHOD, build_harness_backend, head_of, with_harness_component
 from tests.support.harness_render import (
     NATIVE_SEED_FILES,
     NATIVE_SEED_TOOLS,
@@ -70,7 +70,7 @@ from reef.harness.tree.checks import validate_native_agent, validate_native_grap
 from reef.inference.http import InferenceProxyRuntime
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.train.harness_backend.backend import HarnessBackend
-from reef.train.harness_backend.settings import EvolutionSettings
+from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.types import JobData
 
@@ -205,15 +205,19 @@ PASS_THROUGH_BWRAP = "import os, sys\nargv = sys.argv[sys.argv.index('--') + 1:]
 def native_backend(tmp_path: Path, model, method, score, tasks: tuple[str, ...]) -> HarnessBackend:
     """A native backend over the launcher, bound to ``model``, whose head is the seed's native files."""
     recipe = HarnessEvolutionRecipe(
-        evolution=EvolutionSettings(adapter="native", binary=_launcher(tmp_path), state_dir=str(tmp_path / "harness")),
+        evolution=EvolutionSettings(method=TEST_METHOD),
         evaluation_settings=EvaluationSettings(tasks=tasks),
         seed=HarnessTree(NATIVE_SEED_FILES),
+        adapter="native",
     )
     live = with_harness_component(
         recipe,
         method,
         score=score,
         live=LiveObjects(runtime=InferenceProxyRuntime(model_path="fake", base_url=model.base_url, api_key="dummy")),
+        deployment=HarnessDeploymentSettings(
+            adapter="native", binary=_launcher(tmp_path), state_dir=str(tmp_path / "harness")
+        ),
     )
     return build_harness_backend(recipe, live, "demo")
 

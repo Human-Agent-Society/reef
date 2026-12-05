@@ -37,7 +37,7 @@ class AgentOutcome:
 
     Values: ``exit_code`` is the agent's exit status, ``None`` when it did
     not exit by itself. ``timed_out`` is True when it ran past
-    ``evolution.agent.timeout_s``. ``error`` is why it could not start,
+    ``harness.agent.timeout_s``. ``error`` is why it could not start,
     ``None`` when it started. Exactly one holds: an exit code, a time out or
     an error. ``seconds`` ≥ 0 is how long the run took.
     Purpose: ``Services.run_agent`` returns it; the method decides what the run
@@ -106,7 +106,7 @@ class Services(ABC):
     @property
     @abstractmethod
     def models(self) -> ModelBindings:
-        """The model bindings: ``served`` (the model under test) and every ``evolution.models`` entry.
+        """The model bindings: ``served`` (the model under test) and every ``harness.models`` entry.
 
         Every call spends from the job's budget
         (``evolution.max_model_calls_per_step``) and lands in the job's call
@@ -121,7 +121,7 @@ class Services(ABC):
     @property
     @abstractmethod
     def agent(self) -> AgentExecution | None:
-        """The deployment's coding agent (``evolution.agent``), bound to its adapter for the job's scenario.
+        """The deployment's coding agent (``harness.agent``), bound to its adapter for the job's scenario.
 
         ``None`` when no agent runs for the method: the method does not set
         ``runs_agent``, or the deployment configures no agent. ``run_agent``
@@ -155,7 +155,7 @@ class Services(ABC):
 
     @abstractmethod
     def run_agent(self, prompt: str, *, tree: HarnessTree, model: str) -> AgentOutcome:
-        """Run the deployment's coding agent (``evolution.agent``) once in the job's workspace, and wait for it.
+        """Run the deployment's coding agent (``harness.agent``) once in the job's workspace, and wait for it.
 
         The agent works in the workspace's root: it may write ``harness/``,
         ``state/``, ``scratch/`` and ``output/``, and it reads ``material/``
@@ -166,7 +166,7 @@ class Services(ABC):
         loopback gateway that spends from the job's budget and records each
         call; the gateway also serves ``check`` and ``evaluate`` on the
         workspace's trees. Raise ``RuntimeError`` when no agent runs for the
-        method (it needs ``runs_agent`` and ``evolution.agent``), ``KeyError``
+        method (it needs ``runs_agent`` and ``harness.agent``), ``KeyError``
         when ``model`` names no binding, and ``ValueError`` when ``tree`` does
         not render for the agent's adapter.
         """
