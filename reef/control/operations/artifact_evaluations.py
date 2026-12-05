@@ -1498,13 +1498,19 @@ class ArtifactEvaluations:
             return current.store.evaluations.read(evaluation_id)
 
     def status_json(
-        self, scenario: str, evaluations: Sequence[StoredEvaluation], *, score_levels: bool = False
+        self,
+        scenario: str,
+        evaluations: Sequence[StoredEvaluation],
+        *,
+        score_levels: bool = False,
+        include_task_digests: bool = False,
     ) -> list[dict[str, object]]:
         """Each of ``evaluations`` as the status routes answer it: ``StoredEvaluation.to_json`` and its
         ``progress`` (``evaluation_progress``), null when the queue holds none of its rollouts. It reads the rollouts
         of these evaluations only, not those of the scenario's other evaluations, and not those of an ended
         evaluation whose progress, or lack of rollouts, ``ended_progress`` or the evaluation store keeps
-        (``EvaluationStore.keep_ended_progress``)."""
+        (``EvaluationStore.keep_ended_progress``). ``include_task_digests`` passes to ``StoredEvaluation.to_json``:
+        when it is true, the request of each evaluation that pinned its task files has ``task_digests``."""
         now = time.time()
         views: list[dict[str, object]] = []
         # The evaluation's end keeps its progress in the store (``EvaluationResults.keep_progress``), so a new process
@@ -1559,7 +1565,7 @@ class ArtifactEvaluations:
                     {key: value for key, value in benchmark.items() if key != "score_levels"}
                     for benchmark in benchmarks
                 ]
-            views.append({**stored.to_json(), "progress": progress})
+            views.append({**stored.to_json(include_task_digests=include_task_digests), "progress": progress})
         return views
 
     def summaries_json(self, scenario: str, *, limit: int = 50) -> list[dict[str, object]]:

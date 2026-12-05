@@ -1712,6 +1712,16 @@ def test_a_retry_after_a_task_replace_uses_the_configured_task_version(tmp_path:
             assert item.attempt_count == 2 and first.is_dir()
             assert (second == first) is pin_task_files
             assert (second_digest == first_digest) is pin_task_files
+            # The detail read gives the pinned digests; the list leaves them out.
+            saved = (await (await client.get(route, headers=AUTH)).json())["request"]
+            if pin_task_files:
+                assert saved["task_digests"] == [first_digest]
+            else:
+                assert "task_digests" not in saved
+            listed = (await (await client.get("/reef/scenarios/s/evaluations", headers=AUTH)).json())["evaluations"]
+            summaries = await client.get("/reef/scenarios/s/evaluations?summary=true", headers=AUTH)
+            listed += (await summaries.json())["evaluations"]
+            assert listed and all("task_digests" not in view["request"] for view in listed)
 
             new = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
             assert new.status == 202, await new.text()
@@ -1761,7 +1771,9 @@ def test_a_deferred_evaluation_task_uses_the_files_from_its_keyed_start(tmp_path
             assert "task_digests" not in evaluation["request"]
             detail = await client.get(f"{route}/{evaluation['evaluation_id']}", headers=AUTH)
             assert detail.status == 200
-            assert "task_digests" not in (await detail.json())["request"]
+            # The detail read gives the pinned digests; the start answer and the list leave them out.
+            pinned = [dispatcher.data_store.read("s", "add").digest, original.digest]
+            assert (await detail.json())["request"]["task_digests"] == pinned
             listing = await client.get(route, headers=AUTH)
             assert listing.status == 200
             [listed] = (await listing.json())["evaluations"]
@@ -1778,6 +1790,11 @@ def test_a_deferred_evaluation_task_uses_the_files_from_its_keyed_start(tmp_path
                 assert dispatcher.data_store.purge("s", "sort")
                 first_template = await take(TASK_TEMPLATE_KIND, "add")
                 queue.finish(EVALUATIONS_QUEUE, first_template.id, "w", {})
+            versions = await client.get(f"{route}/{evaluation['evaluation_id']}", headers=AUTH)
+            assert versions.status == 200
+            saved = (await versions.json())["request"]
+            assert saved["task_names"] == ["add", "sort"]
+            assert saved["task_digests"] == pinned
             first = await take(EVALUATION_ROLLOUT_KIND, "add")
             queue.finish(EVALUATIONS_QUEUE, first.id, "w", {"score": 1.0})
 

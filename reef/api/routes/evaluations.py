@@ -32,8 +32,13 @@ def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEval
         score_levels = request.query.get("score_levels", "false")
         if score_levels not in ("true", "false"):
             raise ValueError("score_levels is true or false")
+        # The detail read of one evaluation gives its pinned task digests; the list and the summaries stay compact.
         [view] = await asyncio.to_thread(
-            evaluations.status_json, scenario, [stored], score_levels=score_levels == "true"
+            evaluations.status_json,
+            scenario,
+            [stored],
+            score_levels=score_levels == "true",
+            include_task_digests=True,
         )
         return web.json_response(view, headers={"Cache-Control": "no-store"})
 
