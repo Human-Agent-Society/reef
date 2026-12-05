@@ -33,21 +33,23 @@ from reef.core.evaluation import (
 )
 from reef.core.messages import MessageError
 from reef.evaluation.activation import EvaluatedActivation
-from reef.evaluation.service.worker import (
-    CAPACITY_WAIT_ERROR,
+from reef.evaluation.service.messages import (
     EVALUATION_ROLLOUT_KIND,
-    EVALUATION_ROLLOUT_KIND_CONTRACT,
-    EVALUATIONS_QUEUE,
-    RETRY_STOP_METADATA,
-    RETRY_WAIT_METADATA,
     TASK_TEMPLATE_KIND,
-    TASK_TEMPLATE_KIND_CONTRACT,
     EvaluationRollout,
     RolloutResult,
     item_position,
     rollout_item_id,
-    rollout_of,
     template_item_id,
+)
+from reef.evaluation.service.worker import (
+    CAPACITY_WAIT_ERROR,
+    EVALUATION_ROLLOUT_KIND_CONTRACT,
+    EVALUATIONS_QUEUE,
+    RETRY_STOP_METADATA,
+    RETRY_WAIT_METADATA,
+    TASK_TEMPLATE_KIND_CONTRACT,
+    rollout_of,
 )
 from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem
 from reef.storage.scenario.evaluations import EvaluationStore, KeyedEvaluationStore, StoredEvaluation
