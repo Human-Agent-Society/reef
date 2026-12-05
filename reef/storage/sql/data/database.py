@@ -1,0 +1,276 @@
+"""The database of the SQL data store (``SQLDataDatabase``): its tables and state, the hooks of each SQL database,
+and the row reads and segment writes that the operations of the store share."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import time
+import uuid
+from abc import ABC, abstractmethod
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Literal
+
+from sqlalchemy import Table, insert, select
+from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.sql.elements import ColumnElement
+
+from reef.core.errors import ReefError
+from reef.core.trajectory.payloads import provider_payload
+from reef.storage.data.segments import (
+    LocalSegmentStore,
+    SegmentLine,
+    SegmentNotFoundError,
+    SegmentPartition,
+    SegmentStore,
+    segment_lines,
+)
+from reef.storage.data.store import JOB_DIRECTORY_TTL_SECONDS, StoredItem
+from reef.storage.data.tasks import TaskFileStore
+from reef.storage.sql.data.trajectory_nodes import TrajectoryNodes, row_line
+from reef.storage.sql.tables import ScopedTable, batches
+
+
+class SQLDataDatabase(ABC):
+    """The database of a SQL data store: its tables, its task files, segments and job directories, its transactions,
+    and the reads and writes of rows that the operations of the store share.
+
+    Values: the tables are those of ``data_tables``, in its order, each as ``<name>_table``. ``segments`` is None, or
+    the segment store that keeps the content of trajectory items and nodes in the partition of each owner.
+    ``job_directories`` keeps the job data directories: ``job_directories`` when given, else ``segments``, else a
+    local segment store in a new temporary directory, ``private_job_directory``, that the store removes when it
+    closes. ``job_directory_ttl_seconds`` is how long the store keeps a job data directory that no job used. A
+    subclass gives ``transaction``, ``write_new_items``, the column expressions of its dialect and, where
+    transactions run at once, ``lock_scenarios`` and ``pack_lock``.
+
+    Purpose: ``SQLDataStore`` is one, and gives itself to the objects of its operations (``ItemReads``,
+    ``ItemWrites`` and the others), which run their SQL in its transactions.
+    """
+
+    def __init__(
+        self,
+        tables: tuple[
+            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
+        ],
+        task_files: TaskFileStore,
+        segments: SegmentStore | None,
+        job_directories: SegmentStore | None = None,
+        job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+    ) -> None:
+        (
+            self.items_table,
+            self.uses_table,
+            self.nodes_table,
+            self.segment_table,
+            self.job_directory_table,
+            self.generations_table,
+            self.losses_table,
+            self.collections_table,
+            self.holds_table,
+            self.item_sets_table,
+            self.deleted_table,
+            self.call_totals_table,
+            self.call_total_fill_table,
+            self.task_digest_moves_table,
+            self.task_digest_cursor_table,
+        ) = tables
+        self.task_files = task_files
+        self.segments = segments
+        self.private_job_directory: Path | None = None
+        if job_directories is not None:
+            self.job_directories = job_directories
+        elif segments is not None:
+            self.job_directories = segments
+        else:
+            self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
+            self.job_directories = LocalSegmentStore(self.private_job_directory)
+        self.job_directory_ttl_seconds = job_directory_ttl_seconds
+
+    @abstractmethod
+    @contextmanager
+    def transaction(
+        self, *, read_only: bool = False, segment_access: Literal["read", "reclaim"] | None = None
+    ) -> Iterator[Connection]:
+        """One transaction: commit when the block ends, roll back when it raises.
+
+        A ``read_only`` transaction reads one snapshot in all its statements, so a concurrent ``delete`` cannot
+        remove a row between two of them. A segment read protects its selected files through that snapshot.
+        Reclamation excludes those readers and rechecks the catalog before deleting a file."""
+
+    @abstractmethod
+    def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+        """Insert the ``data_item`` rows ``values`` in one statement, each unless the owner has its ID already; return
+        the sequence of each row that it inserted, by item ID.
+
+        The insert never fails on the unique ``(owner, item_id)``: a row that another transaction inserts first wins,
+        and the caller compares digests after the insert.
+        """
+
+    def lock_scenarios(
+        self, connection: Connection, owner: str, scenarios: Iterable[str], *, shared: Iterable[str] = ()
+    ) -> None:
+        """Serialize the writes that name each of ``scenarios`` of ``owner``, until the transaction ends. Take the locks
+        in sorted order, so that writers do not deadlock.
+
+        Sequence order is then commit order, so a reader that pages with ``after`` misses no item. ``shared`` names
+        the scenarios that this write locks shared (``shared_scenarios``): such writes do not wait for each other,
+        and each waits for the writes that lock that scenario alone. The default does nothing, for a store whose
+        transactions already run one at a time.
+        """
+        return
+
+    @abstractmethod
+    def metadata_string(self, key: str) -> ColumnElement[str]:
+        """The string under ``key`` in the ``metadata_json`` of an item row, or NULL when the value there is not a
+        string. ``key`` passes ``GROUP_KEY``."""
+
+    @abstractmethod
+    def evaluation_id(self) -> ColumnElement[Any]:
+        """The ``evaluation_id`` of the metadata of an item row, as the index ``data_item_by_evaluation_sequence``
+        holds it (``item_evaluation_id``)."""
+
+    @abstractmethod
+    def has_id_prefix(self, prefix: str) -> ColumnElement[bool]:
+        """The condition that the ``item_id`` of an item row starts with ``prefix``, in the form of an index
+        (``item_id_prefix``)."""
+
+    @abstractmethod
+    def use_has_id_prefix(self, prefix: str) -> ColumnElement[bool]:
+        """The condition that the ``item_id`` of a use row starts with ``prefix``, in a form that no index of the
+        uses serves (``use_id_prefix``)."""
+
+    @abstractmethod
+    def is_inference(self) -> ColumnElement[bool]:
+        """The condition that an item row is a record item of the source ``inference``, which ``prune_records``
+        counts and deletes (``item_is_inference``)."""
+
+    @contextmanager
+    def pack_lock(self, owner: str) -> Iterator[bool]:
+        """Try to take the lock that lets one caller at a time ``pack`` the content of ``owner``; yield whether it
+        took it. The lock holds until the block ends. The default always takes it, for a store whose transactions
+        already run one at a time."""
+        yield True
+
+    def partition(self, owner: str) -> SegmentPartition | None:
+        """The segment partition of ``owner``, or None without a segment store."""
+        return None if self.segments is None else SegmentPartition(self.segments, owner)
+
+    def trajectory_nodes(self, owner: str) -> TrajectoryNodes:
+        """The trajectory nodes of the record items of ``owner``."""
+        return TrajectoryNodes(ScopedTable(self.nodes_table, {"owner": owner}), self.partition(owner))
+
+    def rows(
+        self, connection: Connection, owner: str, item_ids: Sequence[str], *, lock: bool = False
+    ) -> dict[str, RowMapping]:
+        """The rows of ``item_ids`` by item ID. With ``lock``, the transaction holds them until it ends, in item ID
+        order, so that two transactions that lock the same rows do not deadlock."""
+        statement = select(self.items_table).where(
+            self.items_table.c.owner == owner, self.items_table.c.item_id.in_(list(item_ids))
+        )
+        if lock:
+            statement = statement.order_by(self.items_table.c.item_id).with_for_update()
+        return {row["item_id"]: row for row in connection.execute(statement).mappings()}
+
+    def stored_items(
+        self, connection: Connection, owner: str, rows: Sequence[RowMapping], *, content: bool = True
+    ) -> tuple[StoredItem, ...]:
+        """The items of the ``data_item`` rows ``rows`` of ``owner``. With ``content``, each has its content: from
+        its segment line, or from the row, with a record payload rendered from its trajectory node. Without, each
+        item's content is None."""
+        if not content:
+            return tuple(
+                StoredItem(
+                    row["sequence"], row["owner"], row["item_id"], json.loads(row["metadata_json"]), row["digest"]
+                )
+                for row in rows
+            )
+        contents = self.trajectory_nodes(owner).contents(
+            connection, (int(row["sequence"]) for row in rows if row["message_field"] is not None)
+        )
+        packed = {int(row["sequence"]): line for row in rows if (line := row_line(row)) is not None}
+        partition = self.partition(owner)
+        if packed and partition is None:
+            raise ReefError("an item's content is in a segment, but the data store has no segment store")
+        texts = (
+            dict(zip(packed, partition.read_text(list(packed.values())), strict=True))
+            if packed and partition is not None
+            else {}
+        )
+        items: list[StoredItem] = []
+        for row in rows:
+            text = texts.get(int(row["sequence"]), row["content_json"])
+            item_content = None if text is None else json.loads(text)
+            if item_content is not None and row["message_field"] is not None:
+                item_content["payload"] = provider_payload(contents[int(row["sequence"])].atif_call())
+            items.append(
+                StoredItem(
+                    row["sequence"],
+                    row["owner"],
+                    row["item_id"],
+                    json.loads(row["metadata_json"]),
+                    row["digest"],
+                    item_content,
+                )
+            )
+        return tuple(items)
+
+    def metadata_of(self, connection: Connection, owner: str, sequences: Sequence[int]) -> dict[int, dict[str, Any]]:
+        """The metadata of the items of ``owner`` with ``sequences``, by sequence."""
+        items = self.items_table
+        return {
+            int(sequence): json.loads(text)
+            for sequence, text in connection.execute(
+                select(items.c.sequence, items.c.metadata_json).where(
+                    items.c.owner == owner, items.c.sequence.in_(list(sequences))
+                )
+            )
+        }
+
+    def check_segments(self, connection: Connection, owner: str, segment_ids: Iterable[str]) -> None:
+        """Keep each staged file available until its publication commits.
+
+        Cleanup can unlink a file and then lose its database transaction. Its catalog entry survives that rollback.
+        Check one byte of each file while holding the row locks that exclude cleanup.
+        """
+        segment = self.segment_table
+        for batch in batches(sorted(set(segment_ids))):
+            held = connection.scalars(
+                select(segment.c.segment_id)
+                .where(segment.c.owner == owner, segment.c.segment_id.in_(batch))
+                .order_by(segment.c.segment_id)
+                .with_for_update(read=True)
+            )
+            missing = set(batch).difference(held)
+            if missing:
+                raise SegmentNotFoundError(f"segment {min(missing)!r} of {owner!r} was reclaimed before publication")
+            if self.segments is None:
+                raise ReefError("a segment pointer needs a segment store")
+            self.segments.read(owner, [SegmentLine(segment_id, 0, 1) for segment_id in batch])
+
+    def write_segment(self, partition: SegmentPartition, lines: Sequence[str]) -> tuple[SegmentLine, ...]:
+        """Write ``lines`` as a new segment of ``partition``, and return the place of each line.
+
+        The ``data_segment`` row commits before the segment is written, so ``maintain`` deletes the segment later
+        when no row comes to use it.
+        """
+        segment_id = uuid.uuid4().hex
+        data, places = segment_lines(segment_id, lines)
+        with self.transaction() as connection:
+            connection.execute(
+                insert(self.segment_table).values(
+                    owner=partition.partition, segment_id=segment_id, created_at=time.time(), byte_count=len(data)
+                )
+            )
+        with self.transaction() as connection:
+            segment = self.segment_table
+            staged = connection.scalar(
+                select(segment.c.segment_id)
+                .where(segment.c.owner == partition.partition, segment.c.segment_id == segment_id)
+                .with_for_update(read=True)
+            )
+            if staged is None:
+                raise SegmentNotFoundError(f"segment {segment_id!r} was reclaimed before its write")
+            partition.store.write(partition.partition, segment_id, data)
+        return places
