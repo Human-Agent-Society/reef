@@ -119,10 +119,6 @@ Reads one evaluation.
 
 **Request:** query ``score_levels=true`` adds score counts.
 
-When the evaluation pinned its task files, ``request.task_digests`` lists the accepted file digest of each task:
-entry ``i`` is the digest of ``request.task_names[i]``. An evaluation without file pins has no ``task_digests``.
-The list of evaluations and the summaries leave it out.
-
 **Response:** 200:
 
 .. container:: config
@@ -131,7 +127,10 @@ The list of evaluations and the summaries leave it out.
        ``queued``, ``running``, ``finished`` or ``failed``.
 
    ``request``, ``created_at``, ``finished_at`` : object, number
-       The normalized request, and Unix seconds.
+       The normalized request, and Unix seconds. When the evaluation pinned its task files,
+       ``request.task_digests`` lists the accepted file digest of each task: entry ``i`` is the digest of
+       ``request.task_names[i]``. An evaluation without file pins has no ``task_digests``. The list of evaluations
+       and the summaries leave it out.
 
    ``policy_evaluation`` : object
        ``{harness, model, scores}`` when finished.
