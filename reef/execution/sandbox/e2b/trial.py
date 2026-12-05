@@ -198,6 +198,9 @@ CAPACITY_WAIT_SHARE = 0.8
 #: The first and the longest pause between two create calls of a verifier environment that waits for capacity.
 VERIFIER_CAPACITY_FIRST_PAUSE_SECONDS = 15.0
 VERIFIER_CAPACITY_MAX_PAUSE_SECONDS = 120.0
+#: The first and the longest pause before a hosted create call is sent again while an earlier one still runs.
+IN_PROGRESS_FIRST_PAUSE_SECONDS = 1.0
+IN_PROGRESS_MAX_PAUSE_SECONDS = 15.0
 
 
 def sandbox_create_key(session_id: str, refused_count: int) -> str:
@@ -668,11 +671,13 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
         With ``creates_on_agentenv``, ``create_sandbox`` sends E2B's create call with the body that the SDK sends for
         the call below, by ``create_deadline``, and the SDK then connects to the new sandbox. That raises what
         ``create_sandbox`` raises, and ``SandboxCreateError`` when the connect fails, after it deleted the sandbox.
-        Else the SDK sends the call, with its own request timeout and retries, and ``create_deadline`` is not read.
-        The call and each retry carry the same idempotency key (``sandbox_create_key``). When E2B answers that the
-        outcome of an earlier call with the key is unknown (HTTP 422), the environment takes the running sandbox
-        whose metadata names this session, as if the call had made it, or raises ``SandboxCreateError`` without one:
-        a sandbox can still start, so the call is not sent again."""
+        Else the SDK sends the call, with its own request timeout and retries. The call and each retry carry the same
+        idempotency key (``sandbox_create_key``). While E2B answers that an earlier call with the key still runs
+        (HTTP 409), the call is sent again with the key after a growing pause, until ``create_deadline``. When E2B
+        answers that the outcome of an earlier call with the key is unknown (HTTP 422), or still answers 409 at
+        ``create_deadline``, the environment takes the running sandbox whose metadata names this session, as if the
+        call had made it, or raises ``SandboxCreateError`` without one: a sandbox can still start, so the call is not
+        sent again."""
         if self.creates_on_agentenv:
             body: dict[str, object] = {
                 "templateID": template,
@@ -709,51 +714,66 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
             ServiceBusyException,
         )
 
-        try:
-            self._sandbox = await AsyncSandbox.create(
-                template=template,
-                metadata={"environment_name": self.environment_name, "session_id": self.session_id},
-                envs=self._startup_env(),
-                timeout=self._sandbox_timeout,
-                allow_internet_access=self.network_policy.network_mode != NetworkMode.NO_NETWORK,
-                network=self._sandbox_create_network_options(),
-                lifecycle={"on_timeout": "kill"},
-                idempotency_key=sandbox_create_key(self.session_id, self.refused_create_count),
-            )
-        except (ServiceBusyException, RateLimitException) as exc:
-            # E2B keeps a refusal for its key and gives it again to each later call with the key.
-            self.refused_create_count += 1
-            raise SandboxCapacityError(f"the sandbox service has no capacity now: {exc}") from exc
-        except httpx.TimeoutException as exc:
-            # The service holds the create call while it places the sandbox. A service that adds workers can place
-            # it later than the SDK waits.
-            raise SandboxCapacityError(f"the sandbox service did not place the sandbox in time: {exc}") from exc
-        except json.JSONDecodeError as exc:
-            # The SDK reads each answer of the create call as JSON. A gateway that timed out before the service placed
-            # the sandbox answers 504 with an HTML body, and the SDK then fails here.
-            raise SandboxCapacityError(
-                "the sandbox service gave no JSON answer, as its gateway does when it times out"
-            ) from exc
-        except SandboxException as exc:
-            # The SDK keeps the HTTP status of the service's answer. A bad request is definite and final. A 422 says
-            # that an earlier call with the key has no recorded outcome, and that E2B did not run this call: the
-            # earlier call can have made the sandbox, with this session's metadata. The other answers, such as a
-            # credential error, stay the SDK's.
-            if exc.status_code == 422:
-                query = SandboxQuery(metadata={"session_id": self.session_id}, state=[SandboxState.RUNNING])
-                sandboxes = await AsyncSandbox.list(query=query).next_items()
-                if not sandboxes:
-                    raise SandboxCreateError(
-                        f"the sandbox service does not know the outcome of the create call, and has no running "
-                        f"sandbox of the session {self.session_id}: {exc}",
-                        422,
-                    ) from exc
-                await self.attach_sandbox(sandboxes[0].sandbox_id)
+        pause_seconds = IN_PROGRESS_FIRST_PAUSE_SECONDS
+        while True:
+            try:
+                self._sandbox = await AsyncSandbox.create(
+                    template=template,
+                    metadata={"environment_name": self.environment_name, "session_id": self.session_id},
+                    envs=self._startup_env(),
+                    timeout=self._sandbox_timeout,
+                    allow_internet_access=self.network_policy.network_mode != NetworkMode.NO_NETWORK,
+                    network=self._sandbox_create_network_options(),
+                    lifecycle={"on_timeout": "kill"},
+                    idempotency_key=sandbox_create_key(self.session_id, self.refused_create_count),
+                )
                 return
-            if exc.status_code != 400:
-                raise
-            self.refused_create_count += 1
-            raise SandboxRequestError(f"the sandbox service refused the sandbox's request: {exc}") from exc
+            except (ServiceBusyException, RateLimitException) as exc:
+                # E2B runs a call with the key again after a refusal that it marks retryable, and gives a refusal that
+                # it kept to each later call with the key. The next call gets a new key, so no kept refusal comes back.
+                self.refused_create_count += 1
+                raise SandboxCapacityError(f"the sandbox service has no capacity now: {exc}") from exc
+            except httpx.TimeoutException as exc:
+                # The service holds the create call while it places the sandbox. A service that adds workers can
+                # place it later than the SDK waits.
+                raise SandboxCapacityError(f"the sandbox service did not place the sandbox in time: {exc}") from exc
+            except json.JSONDecodeError as exc:
+                # The SDK reads each answer of the create call as JSON. A gateway that timed out before the service
+                # placed the sandbox answers 504 with an HTML body, and the SDK then fails here.
+                raise SandboxCapacityError(
+                    "the sandbox service gave no JSON answer, as its gateway does when it times out"
+                ) from exc
+            except SandboxException as exc:
+                # The SDK keeps the HTTP status of the service's answer. A bad request is definite and final. A 409
+                # says that an earlier call with the key still runs: the call waits for its outcome, which E2B then
+                # gives to a call with the key. A 422 says that an earlier call with the key has no recorded outcome,
+                # and that E2B did not run this call. After either, the earlier call can have made the sandbox, with
+                # this session's metadata. The other answers, such as a credential error, stay the SDK's.
+                if exc.status_code == 409 and time.monotonic() + pause_seconds < create_deadline:
+                    logger.info(
+                        "sandbox %s waits %.0f s for an earlier create call that still runs: %s",
+                        self.session_id,
+                        pause_seconds,
+                        exc,
+                    )
+                    await asyncio.sleep(pause_seconds)
+                    pause_seconds = min(2 * pause_seconds, IN_PROGRESS_MAX_PAUSE_SECONDS)
+                    continue
+                if exc.status_code in (409, 422):
+                    query = SandboxQuery(metadata={"session_id": self.session_id}, state=[SandboxState.RUNNING])
+                    sandboxes = await AsyncSandbox.list(query=query).next_items()
+                    if not sandboxes:
+                        raise SandboxCreateError(
+                            f"the sandbox service gave no outcome of the create call, and has no running sandbox of "
+                            f"the session {self.session_id}: {exc}",
+                            exc.status_code,
+                        ) from exc
+                    await self.attach_sandbox(sandboxes[0].sandbox_id)
+                    return
+                if exc.status_code != 400:
+                    raise
+                self.refused_create_count += 1
+                raise SandboxRequestError(f"the sandbox service refused the sandbox's request: {exc}") from exc
 
     @override
     async def start_from_template(self, template_id: str) -> bool:

@@ -17,8 +17,11 @@ from aiohttp.test_utils import TestServer
 #: - ``dropped-reply`` makes a sandbox, keeps its 201 for the key, and closes the connection without an answer;
 #: - ``capacity`` keeps a 503 refusal for want of capacity for the key, and answers it;
 #: - ``unknown`` makes a sandbox, keeps no outcome for the key, and answers 502;
-#: - ``unknown-nothing`` makes no sandbox, keeps no outcome for the key, and answers 502.
-CreateRun = Literal["create", "lost-reply", "dropped-reply", "capacity", "unknown", "unknown-nothing"]
+#: - ``unknown-nothing`` makes no sandbox, keeps no outcome for the key, and answers 502;
+#: - ``in-progress`` makes a sandbox and answers 504 with an HTML page, as a gateway that timed out; the call still
+#:   runs for the next ``in_progress_calls`` calls with the key, which get 409 ``idempotency_in_progress``, and then
+#:   keeps its 201 for the key.
+CreateRun = Literal["create", "lost-reply", "dropped-reply", "capacity", "unknown", "unknown-nothing", "in-progress"]
 #: The API key that the stand-in accepts.
 API_KEY = "e2b_key"
 
@@ -32,11 +35,14 @@ class FakeE2BApi:
     ``keys`` holds the ``Idempotency-Key`` header of each create call (None without one), in order, and
     ``sandboxes`` maps the ID of each sandbox that the stand-in made to its metadata. ``listed`` holds the metadata
     filter of each list call. ``kept`` maps each seen key to its kept answer, ``(status, body)``, or to None for a
-    key without an outcome. Each request must carry ``API_KEY``.
+    key without an outcome. ``running`` maps the key of each call that still runs to the number of calls with the key
+    that still get 409. Each request must carry ``API_KEY``.
     """
 
-    def __init__(self, runs: Sequence[CreateRun]) -> None:
+    def __init__(self, runs: Sequence[CreateRun], in_progress_calls: int = 0) -> None:
         self.runs = list(runs)
+        self.in_progress_calls = in_progress_calls
+        self.running: dict[str, int] = {}
         self.keys: list[str | None] = []
         self.sandboxes: dict[str, dict[str, str]] = {}
         self.listed: list[dict[str, str]] = []
@@ -51,6 +57,10 @@ class FakeE2BApi:
             body = await request.json()
             key = request.headers.get("Idempotency-Key")
             self.keys.append(key)
+            if key is not None and self.running.get(key, 0) > 0:
+                self.running[key] -= 1
+                in_progress = {"code": 409, "message": "in progress", "error_code": "idempotency_in_progress"}
+                return web.json_response(in_progress, status=409, headers={"Should-Retry": "true"})
             if key is not None and key in self.kept:
                 kept = self.kept[key]
                 if kept is None:
@@ -73,6 +83,10 @@ class FakeE2BApi:
                 answer = None if run == "unknown" else (201, self.sandbox_body(sandbox_id))
             if key is not None:
                 self.kept[key] = answer
+            if run == "in-progress":
+                assert key is not None
+                self.running[key] = self.in_progress_calls
+                return web.Response(status=504, text="<html>504 Gateway Time-out</html>", content_type="text/html")
             if run in ("lost-reply", "unknown", "unknown-nothing"):
                 return web.Response(status=502, text="<html>502 Bad Gateway</html>", content_type="text/html")
             if run == "dropped-reply":
