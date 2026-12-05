@@ -26,6 +26,23 @@ from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 DATASET_SOURCE_PATH = "reef.train.slime_backend.dataset_source.ReefDatasetSource"
 #: The data source that Slime's parser selects when none is named.
 SLIME_DEFAULT_SOURCE_PATH = "slime.data.data_source.RolloutDataSourceWithBuffer"
+#: Slime's built-in rollout function, which returns ``rollout_batch_size`` groups of ``n_samples_per_prompt`` samples.
+SLIME_SYNC_ROLLOUT_PATH = "slime.rollout.sglang_rollout.generate_rollout"
+
+
+def check_rollout_fills_steps(args: Namespace) -> None:
+    """Raise ``ValueError`` unless ``global_batch_size`` divides the samples of a rollout of Slime's own loop.
+
+    Slime's built-in rollout function returns ``rollout_batch_size * n_samples_per_prompt`` samples. Slime trains
+    them in optimizer steps of ``global_batch_size`` samples and drops the samples after the last full step.
+    """
+    samples = args.rollout_batch_size * args.n_samples_per_prompt
+    if samples % args.global_batch_size:
+        raise ValueError(
+            f"--global-batch-size ({args.global_batch_size}) must divide the samples of each rollout, "
+            f"--rollout-batch-size times --n-samples-per-prompt ({samples}): Slime drops the samples after the last "
+            "full optimizer step"
+        )
 
 
 class SlimeNativeAlgorithm(SlimeAlgorithm):
@@ -34,8 +51,10 @@ class SlimeNativeAlgorithm(SlimeAlgorithm):
     A job names it ``slime_dataset``; its loss family is ``slime``. Reef prepares no job of it (``prepare_job``).
     Slime's own loop trains only the actor, so the worker options must name no critic. Validation raises
     ``RuntimeError`` unless ``compute_advantages_and_returns`` is true, ``advantage_estimator`` is not ``"ppo"``
-    and ``use_critic`` is false. ``configure_backend_args`` sets ``data_source_path`` to ``DATASET_SOURCE_PATH``
-    when it is unset, Slime's default or that path, and raises ``ValueError`` for another source.
+    and ``use_critic`` is false. With Slime's built-in rollout function, it raises ``ValueError`` unless the optimizer
+    steps divide each rollout (``check_rollout_fills_steps``). ``configure_backend_args`` sets ``data_source_path``
+    to ``DATASET_SOURCE_PATH`` when it is unset, Slime's default or that path, and raises ``ValueError`` for another
+    source.
     """
 
     name = "slime_dataset"
@@ -66,6 +85,9 @@ class SlimeNativeAlgorithm(SlimeAlgorithm):
                 f"{source} cannot train a critic in Slime's dataset or task loop. "
                 "Use an estimator that needs no critic, such as --advantage-estimator grpo."
             )
+        # Another rollout function can return any sample count, which Reef cannot know before the rollout.
+        if args.rollout_function_path == SLIME_SYNC_ROLLOUT_PATH:
+            check_rollout_fills_steps(args)
 
 
-__all__ = ["DATASET_SOURCE_PATH", "SlimeNativeAlgorithm"]
+__all__ = ["DATASET_SOURCE_PATH", "SLIME_SYNC_ROLLOUT_PATH", "SlimeNativeAlgorithm", "check_rollout_fills_steps"]

@@ -44,7 +44,11 @@ from reef.storage.durable_files import read_json
 from reef.train import task_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE, save_root
 from reef.train.slime_backend.engine_chat import EngineChat, TrialEngineChat
-from reef.train.slime_backend.objectives.native import DATASET_SOURCE_PATH, SLIME_DEFAULT_SOURCE_PATH
+from reef.train.slime_backend.objectives.native import (
+    DATASET_SOURCE_PATH,
+    SLIME_DEFAULT_SOURCE_PATH,
+    SLIME_SYNC_ROLLOUT_PATH,
+)
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.task_rollouts import ROLLOUT_SCENARIO, ChatEndpoint, HarborSettings, rollout_assembly, rollout_sample
 
@@ -58,8 +62,6 @@ LOCK_POLL_SECONDS = 0.2
 LOGGING_FLUSH_SECONDS = 10.0
 #: The Slime generate function of a task job's prompts.
 GENERATE_FUNCTION_PATH = "reef.train.slime_backend.rollouts.generate_task_rollout"
-#: The only rollout function that runs a prompt's generate function with these failure and abort rules.
-SLIME_SYNC_ROLLOUT_PATH = "slime.rollout.sglang_rollout.generate_rollout"
 #: The estimators for which Slime subtracts each prompt group's mean reward (``BatchBuilder._post_process_rewards``).
 GROUP_BASELINE_ESTIMATORS = ("grpo", "gspo", "cispo", "reinforce_plus_plus_baseline")
 
@@ -78,7 +80,11 @@ def head_count(args: SlimeArguments) -> int:
 
 
 def check_task_job_options(args: SlimeArguments) -> None:
-    """Raise ``ValueError`` for each option of Slime's parsed ``args`` that a task job cannot work with."""
+    """Raise ``ValueError`` for each option of Slime's parsed ``args`` that a task job cannot work with.
+
+    The slime family's startup check refuses a ``--global-batch-size`` that would drop trials
+    (``check_rollout_fills_steps``).
+    """
     if args.loss_family != "slime":
         raise ValueError("a task job needs the 'slime' loss family: Slime computes its advantages and trains its loss")
     for refused, message in (
@@ -107,11 +113,6 @@ def check_task_job_options(args: SlimeArguments) -> None:
     ):
         if refused:
             raise ValueError(f"a task job cannot run with {message}")
-    trials = args.rollout_batch_size * args.n_samples_per_prompt
-    if trials % args.global_batch_size:
-        raise ValueError(
-            f"--global-batch-size ({args.global_batch_size}) must divide the number of trials per rollout ({trials})"
-        )
     if has_group_baseline(args) and args.n_samples_per_prompt < 2:
         raise ValueError(
             f"a task job with --advantage-estimator {args.advantage_estimator} needs --n-samples-per-prompt of at "

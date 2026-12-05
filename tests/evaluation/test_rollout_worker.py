@@ -24,6 +24,7 @@ import pytest
 from reef_client.serve import CapturedTurn
 from sqlalchemy.exc import OperationalError
 from tests.support.polling import wait_until
+from tests.support.provider_streams import STREAMS, folded
 
 from reef.artifact.artifact import Artifact
 from reef.control.candidates import ScenarioCandidates
@@ -412,7 +413,7 @@ class AnsweringEndpoints(OpenEndpoints):
             """One request handler, constructed by this endpoint's server with only ``BaseHTTPRequestHandler`` state.
 
             ``do_POST`` accepts a body with a nonnegative integer ``Content-Length``, or an empty body without that header.
-            It reads that many bytes and returns HTTP 200 with JSON body ``{"choices": []}``.
+            It reads that many bytes and returns HTTP 200 with the JSON body of ``ANSWER``.
             The response has ``Content-Type: application/json`` and the body's byte length as ``Content-Length``.
             Invalid length conversion and I/O errors propagate. ``log_message`` ignores its arguments and writes nothing.
             Other request handling follows ``BaseHTTPRequestHandler``.
@@ -420,7 +421,7 @@ class AnsweringEndpoints(OpenEndpoints):
 
             def do_POST(self) -> None:
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                body = b'{"choices": []}'
+                body = json.dumps(ANSWER[1]).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -1202,7 +1203,7 @@ def timed_turn(
         request["tools"] = with_tools
     elif with_tools:
         request["tools"] = [{"type": "function", "function": {"name": "bash"}}]
-    response: dict[str, object] | None = None
+    response: dict[str, object] | None = ANSWER[1] if status == 200 else None
     if status == 402:
         response = {"error": {"code": "payment_required"}}
     elif status == 429:
@@ -1325,6 +1326,27 @@ def test_rollout_calls_name_a_service_failure_that_took_the_last_call_or_much_of
         calls.call_captured(timed_turn(status, 1000.0 + started_at, duration_s))
     calls.close()
     assert calls.service_failure() == failure
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ending", ["complete", "error", "cut"])
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/messages", "/v1/responses"])
+def test_a_stream_that_ends_before_its_terminal_event_is_a_failed_call_of_the_service(route, ending):
+    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
+    request = {"messages": [], "stream": True, "tools": [{"type": "function", "function": {"name": "bash"}}]}
+    calls.call_captured(timed_turn(200, 1000.0, 10.0, with_tools=True))
+    calls.call_captured(
+        CapturedTurn("", route, 200, request, folded(STREAMS[route, ending]), None, True, 1.0, at=1011.0)
+    )
+    calls.close()
+    if ending == "complete":
+        assert (calls.answered, calls.service_failure()) == (2, None)
+    else:
+        assert calls.answered == 1
+        assert calls.service_failure() == (
+            "the inference service failed 1 of 2 model calls, the last one among them, which took 1 s of 11 s of "
+            "model calls; the rollout has no score"
+        )
 
 
 @pytest.mark.unit
