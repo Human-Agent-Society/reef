@@ -10,7 +10,7 @@ What the tests prove, and what they do not:
 - ``weight_bytes_in`` reads every file under control's directory and looks for the bytes of the weight files. It
   finds bytes that any thread or subprocess of control wrote there, in a checkout, an LFS object or a copy. It does
   not find a file that control only read from the training service's directory.
-- Control's ``evolution.state_dir`` is another directory than the training service's, and the tests check that
+- Control's ``harness.state_dir`` is another directory than the training service's, and the tests check that
   control wrote nothing there and still serves the step's records and progress: it has them from the store.
 - The tests do not prove that control opens no path of the training service. Both run in one process here, so no
   check of file access can tell them apart.
@@ -430,7 +430,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
 def test_a_harness_scenario_trains_shows_its_step_and_is_deleted_with_no_directory_that_control_shares(
     tmp_path: Path, real_lfs: None
 ) -> None:
-    # The two services read one configuration, and each resolves ``evolution.state_dir`` on its own disk.
+    # The two services read one configuration, and each resolves ``harness.state_dir`` on its own disk.
     for service in ("control", "training"):
         (tmp_path / service).mkdir()
     recipe, control_live = harness_recipe(tmp_path / "control", changing_rules)

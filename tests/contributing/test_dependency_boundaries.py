@@ -969,7 +969,7 @@ KEPT_LIVE_OBJECT_METHODS: dict[tuple[str, str, str], str] = {
         "configuration"
     ),
     ("reef/recipe/harness.py", "HarnessEvolutionRecipe", "build_components"): (
-        "pure configuration: the harness component of the adapter that evolution.adapter names"
+        "pure configuration: the harness component of the adapter that harness.adapter names"
     ),
     ("reef/recipe/harness.py", "HarnessEvolutionRecipe", "default_start"): (
         "pure configuration: the seed tree that evolution.seed names"

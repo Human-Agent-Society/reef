@@ -668,7 +668,7 @@ def test_recipe_builds_the_stages_its_pipeline_section_names(tmp_path: Path) -> 
 
 
 def test_recipe_selects_the_run_executor(monkeypatch: pytest.MonkeyPatch) -> None:
-    """evolution.executor selects the executor; local is the default, and a sandbox that cannot isolate refuses
+    """harness.executor selects the executor; local is the default, and a sandbox that cannot isolate refuses
     when the harness training component is built."""
     assert type(harness_component(from_config(evolution_config())[1]).executor).__name__ == "LocalExecutor"
     local = harness_component(from_config(evolution_config(executor="local"))[1])

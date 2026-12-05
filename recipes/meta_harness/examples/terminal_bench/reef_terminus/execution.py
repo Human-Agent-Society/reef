@@ -32,7 +32,7 @@ class TerminusExecutionValidator(ExecutionValidator):
             if credentials is None:
                 raise ProgramLaunchError(
                     "terminus Docker cannot run under harness.executor: sandbox; set REEF_TERMINUS_ENVIRONMENT to "
-                    f"a remote task environment ({remote}) and include it in evolution.sandbox.env_from"
+                    f"a remote task environment ({remote}) and include it in harness.sandbox.env_from"
                 )
             if not executor.egress_hosts or not all(executor.env.get(name) for name in credentials):
                 raise ProgramLaunchError(

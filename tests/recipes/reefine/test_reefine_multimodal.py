@@ -22,7 +22,7 @@ def test_multimodal_settings_read_the_preset_address_and_key() -> None:
         "sk-or",
     )
     assert "sk-or" not in repr(settings)
-    # A variable instead, as evolution.models take one; a literal wins.
+    # A variable instead, as harness.models take one; a literal wins.
     assert MultimodalSettings.from_config({"api_key_env": "MM_KEY"}, {"MM_KEY": "sk-env"}).api_key == "sk-env"
     assert (
         MultimodalSettings.from_config({"api_key": "sk-lit", "api_key_env": "MM_KEY"}, {"MM_KEY": "x"}).api_key
