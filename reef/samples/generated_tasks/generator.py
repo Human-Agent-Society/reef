@@ -233,6 +233,11 @@ class TaskGenerator(Plugin, ABC):
 
         Preserve the request's source record ids in each task's
         ``source_agent_record_ids``. An exception stops the round.
+
+        The recipe calls it for ``request.generation`` again until it saved
+        the tasks of one call, also after a failed save or a restart, and
+        calls it for another generation only after that. A call again can
+        hold fewer source records, or none, when retention deleted some.
         """
 
     @abstractmethod

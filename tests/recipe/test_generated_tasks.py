@@ -1542,3 +1542,113 @@ def test_a_generation_outcome_that_is_incomplete_holds_no_task_and_names_its_err
         GenerationOutcome(receipt="generation-00000", generation=0, tasks=(), is_complete=False, error="")
     with pytest.raises(ValueError, match="non-negative"):
         GenerationJob(receipt="generation-x", generation=-1)
+
+
+# ------------------------------------------------------------------------------- incomplete generations finish
+
+#: One attempt for each round, and a round for each waiting session or two.
+ONE_ATTEMPT = {**SOURCES, "rounds": 5, "generation_attempts": 1, "min_source_records_per_round": 1}
+
+
+def stop_after_one_attempt(tmp_path: Path, task_generator: ScriptedGenerator, store_fails: bool = False) -> None:
+    """Run one attempt of generation 0 on session a, then stop the process before a retry. With ``store_fails``, the
+    save of the generation's candidates fails after ``generate`` returned them."""
+    worker = DeferredWorker()
+    p, _ = rounds(tmp_path, task_generator, worker=worker, **ONE_ATTEMPT)
+    store = p.stage.task_store
+
+    def failing_write_candidates(*, generation: int, directories: tuple[Path, ...]) -> Any:
+        raise OSError(28, "No space left on device")
+
+    if store_fails:
+        store.write_candidates = failing_write_candidates
+    sessions(p, "a")
+    p.ready(BATCH_SIZE)
+    worker.finish()
+    p.ready(BATCH_SIZE)
+    p.close()
+
+
+def restart_with_a_and_b(tmp_path: Path, task_generator: ScriptedGenerator) -> TrainingPipeline:
+    """Restart: the replay gives session a again, and session b, which arrived meanwhile, so one round could take
+    both. Train the first round's task, then look for the next round's."""
+    restarted, _ = rounds(tmp_path, task_generator, **ONE_ATTEMPT)
+    sessions(restarted, "a", "b")
+    looked(restarted)
+    assert train_job(restarted) == ["harbor-00000-000"]
+    looked(restarted)
+    return restarted
+
+
+def test_a_generation_whose_checks_never_ran_is_finished_after_a_restart_with_other_sessions(tmp_path: Path) -> None:
+    # The checks of generation 0 cannot run (Docker is down) on its only attempt.
+    stop_after_one_attempt(tmp_path, ScriptedGenerator([generated(0, 0)], failing="harbor-00000-000"))
+    task_generator = ScriptedGenerator([generated(1, 0)])
+    restarted = restart_with_a_and_b(tmp_path, task_generator)
+    store = restarted.stage.task_store
+    state = store.generation(0)
+    assert state is not None and state.is_complete, "the restart finished generation 0 from its saved candidates"
+    assert [source_ids(request) for request in task_generator.requests] == [["rec-b", "rep-b"]]
+    assert [task.name for task in store.tasks()] == ["harbor-00000-000", "harbor-00001-000"]
+    assert handed_out_names(restarted) == ["harbor-00001-000"], "each task is handed out once"
+    assert {"rec-a", "rep-a"} <= restarted.stage.releasable_record_ids(), "generation 0 no longer holds session a"
+    assert task_generator.result_generations == [0]
+    restarted.close()
+
+
+def test_a_generation_whose_candidates_were_not_saved_is_generated_again_before_any_other(tmp_path: Path) -> None:
+    # The generator offered its tasks, then the save of the generation's last attempt fails.
+    task_generator = ScriptedGenerator([generated(0, 0)])
+    stop_after_one_attempt(tmp_path, task_generator, store_fails=True)
+    restarted_generator = ScriptedGenerator([generated(0, 0), generated(1, 0)])
+    restarted = restart_with_a_and_b(tmp_path, restarted_generator)
+    requests = [*task_generator.requests, *restarted_generator.requests]
+    assert [request.generation for request in requests] == [0, 0, 1], "no generate call skips generation 0"
+    assert [source_ids(request) for request in requests] == [
+        ["rec-a", "rep-a"],
+        ["rec-a", "rep-a"],
+        ["rec-b", "rep-b"],
+    ]
+    assert [task.name for task in restarted.stage.task_store.tasks()] == ["harbor-00000-000", "harbor-00001-000"]
+    restarted.close()
+
+
+@pytest.mark.parametrize("candidates_saved", [False, True], ids=["generate-failed", "checks-failed"])
+def test_a_generation_keeps_its_number_when_retention_deleted_one_of_its_sessions(
+    tmp_path: Path, candidates_saved: bool
+) -> None:
+    task_generator = (
+        ScriptedGenerator([generated(0, 0)], failing="harbor-00000-000") if candidates_saved else FailingGenerator()
+    )
+    worker = DeferredWorker()
+    trainer, _, counted = counted_trainer(tmp_path, task_generator, worker, generation_attempts=1, **SOURCES)
+    # Scenario other of the same owner recorded the sessions x and y, which scenario tasks uses.
+    data, owner = counted.data, counted.owner
+    other = ItemRecordStore(data, owner, "other", data.scenario_generation(owner, "other"))
+    for name in ("x", "y"):
+        calls = [dataclasses.replace(call, scenario="other") for call in source_calls(name, 2)]
+        records = [*calls, dataclasses.replace(source_report(name, calls), scenario="other")]
+        other.append_many(records)
+        for record in records:
+            data.update(owner, [f"other/{record.agent_record_id}"], {"scenarios": {"tasks": "train"}})
+    trainer.produce_samples()
+    worker.finish()
+    # Before the retry, scenario tasks stops using a call of session x, as retention deletes it.
+    data.update(owner, ["other/x-1"], {"scenarios": {"tasks": None}})
+    task_generator.failing = None
+    trainer.produce_samples()
+    first, retried = worker.submitted
+    assert isinstance(first, GenerationJob) and isinstance(retried, GenerationJob)
+    assert (first.generation, retried.generation) == (0, 0)
+    store = generated_task_stage(trainer).task_store
+    state = store.generation(0)
+    assert state is not None and len(state.source_record_ids) == 6, "the generation keeps the sources it began with"
+    if candidates_saved:
+        assert retried.source_records == (), "the saved candidates need no session"
+        worker.finish()
+        trainer.produce_samples()
+        assert store.generation(0).is_complete
+    else:
+        retried_ids = [record.agent_record_id for record in retried.source_records]
+        assert retried_ids == ["other/y-1", "other/y-2", "other/rep-y"], "session x is left out"
+    trainer.close()

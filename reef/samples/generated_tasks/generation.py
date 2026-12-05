@@ -83,15 +83,12 @@ def assigned_split(store: TaskStore, task: HarborTask, *, seed: int, eval_fracti
 # ---------------------------------------------------------------- store lookups
 
 
-def find_generation(store: TaskStore, source_record_ids: tuple[str, ...]) -> GenerationState | None:
-    """Return the generation made from exactly these source records, if one exists.
+def oldest_incomplete_generation(store: TaskStore) -> GenerationState | None:
+    """Return the incomplete generation with the lowest number, or None when every generation is complete.
 
-    Without source records, return the newest incomplete description-only generation, so the next round finishes it.
+    The next round finishes it before a new generation starts, whatever sessions wait.
     """
-    if not source_record_ids:
-        incomplete = [state for state in store.generations() if not state.source_record_ids and not state.is_complete]
-        return max(incomplete, key=lambda state: state.generation, default=None)
-    return next((state for state in store.generations() if state.source_record_ids == source_record_ids), None)
+    return next((state for state in store.generations() if not state.is_complete), None)
 
 
 def completed_source_record_ids(store: TaskStore) -> frozenset[str]:
@@ -168,7 +165,9 @@ class GenerationJob(SupportsReceipt):
 
     Values: ``receipt`` is ``generation-<generation>``. ``generation`` is a non-negative generation number of
     the task store. ``source_records`` holds the records of the round's source sessions that no complete
-    generation used, each record once; it is empty for a description-only generation.
+    generation used, each record once; it is empty for a description-only generation. For a generation that the
+    store holds, the records are those of its saved source record IDs that the stage still holds, in the saved
+    order, and none when its candidates are saved.
     Purpose: ``GeneratedTaskStage.start_round`` makes it; its worker runs it in ``run_generation``.
     """
 
@@ -345,13 +344,19 @@ class GenerationRunner(BackgroundJobRunner):
         )
 
     async def generated(self, job: GenerationJob) -> None:
-        """One attempt: continue from the saved candidates and validation outcomes, then complete the generation."""
+        """One attempt: continue from the saved candidates and validation outcomes, then complete the generation.
+
+        A generation that the store holds keeps the source record IDs that it began with, also when the job gives
+        fewer of their records, such as after retention deleted a session.
+        """
         if self.task_generator is None or self.task_store is None:
             raise RuntimeError("a generation needs a task generator and a task store")
-        generation = self.task_store.begin_generation(
-            generation=job.generation,
-            source_record_ids=tuple(record.agent_record_id for record in job.source_records),
-        )
+        generation = self.task_store.generation(job.generation)
+        if generation is None:
+            generation = self.task_store.begin_generation(
+                generation=job.generation,
+                source_record_ids=tuple(record.agent_record_id for record in job.source_records),
+            )
         if generation.candidates is None:
             generated = await self.task_generator.generate(
                 TaskGenerationRequest(job.source_records, self.description, generation=job.generation)
