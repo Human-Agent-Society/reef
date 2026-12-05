@@ -485,12 +485,16 @@ def test_build_dispatcher_requires_the_model_path(stub_repository, tmp_path) -> 
 
 
 class HeldJobComponent(StubTrainingComponent):
-    """A component whose submitted jobs run until :meth:`finish_jobs` ends them."""
+    """A component whose submitted jobs run until :meth:`finish_jobs` ends them.
+
+    A job enters ``submitted`` after its status: the test waits on ``submitted`` from another thread and then calls
+    :meth:`finish_jobs`, which reads the status and would otherwise find it missing or see a late ``running`` undo it.
+    """
 
     def submit(self, job: TrainingJob) -> None:
         if job.job_id not in self.statuses:
-            self.submitted.append(job)
             self.statuses[job.job_id] = JobStatus(job.job_id, "running")
+            self.submitted.append(job)
 
     def finish_jobs(self) -> None:
         for job in self.submitted:
