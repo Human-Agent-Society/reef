@@ -783,7 +783,7 @@ Evaluation service and Harbor task imports.
        Run each e2b evaluation rollout only from the templates that its task's template item prepared; a trial then builds no template. A rollout whose template item failed reports that error and runs no trial.
 
    ``evaluation.pin-task-files`` : boolean : false
-       Use the task files selected at evaluation acceptance for all attempts of that evaluation. Startup refuses true with an evaluation.task-template-builder that does not override build_for_version.
+       Use the task files selected at evaluation acceptance for all attempts of that evaluation.
 
    ``task-import.manifest`` : string : unset
        Split manifest of the Harbor tasks that each scenario imports into its samples. Set it together with task-import.tasks-root.
