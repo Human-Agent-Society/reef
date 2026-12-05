@@ -683,6 +683,31 @@ def test_moving_task_digests_moves_several_items_at_once(store, tmp_path, monkey
     assert store.task_digest_cursor() == items[-1][0].sequence
 
 
+def test_a_slow_task_item_does_not_stop_the_moves_of_the_next_items(store, tmp_path, monkeypatch):
+    items = [older_task_item(store, tmp_path, f"task-{index}") for index in range(5)]
+    monkeypatch.setattr(data_module, "TASK_DIGEST_MOVE_BATCH", 2)
+    monkeypatch.setattr(data_module, "TASK_DIGEST_MOVERS", 2)
+    slow = items[0][0].digest
+    others_read = threading.Semaphore(0)
+    read = store.task_files.path
+
+    def path(partition, digest):
+        if digest == slow:
+            # The first item ends only after the four next items were read: a batch barrier would wait forever.
+            for _ in range(4):
+                assert others_read.acquire(timeout=10)
+        else:
+            others_read.release()
+        return read(partition, digest)
+
+    monkeypatch.setattr(store.task_files, "path", path)
+
+    assert store.move_task_digests(60) == len(items)
+    for item, task in items:
+        assert store.read("acme", item.item_id).digest == files_digest(task)
+    assert store.task_digest_cursor() == items[-1][0].sequence
+
+
 def test_one_data_service_at_a_time_moves_task_digests(postgres_config, tmp_path):
     url, schema = postgres_config
     task_files = LocalTaskFileStore(tmp_path / "task-files")
