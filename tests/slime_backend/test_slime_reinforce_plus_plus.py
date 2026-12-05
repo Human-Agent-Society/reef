@@ -4,7 +4,6 @@ import ast
 import importlib.util
 import sys
 from argparse import Namespace
-from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -12,8 +11,6 @@ import pytest
 torch = pytest.importorskip("torch")
 
 pytestmark = pytest.mark.unit
-
-PATCH = Path(__file__).resolve().parents[2] / "docker/patch/slime_reinforce_plus_plus_masks.patch"
 
 
 def test_reinforce_plus_plus_ignores_a_fully_masked_response(patched_slime, monkeypatch):

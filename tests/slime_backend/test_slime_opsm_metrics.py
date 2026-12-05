@@ -4,7 +4,6 @@ import ast
 import math
 from argparse import Namespace
 from collections.abc import Callable
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +11,6 @@ import pytest
 torch = pytest.importorskip("torch")
 
 pytestmark = pytest.mark.unit
-PATCH = Path(__file__).resolve().parents[2] / "docker/patch/slime_opsm_clip_fraction.patch"
 
 
 @pytest.fixture

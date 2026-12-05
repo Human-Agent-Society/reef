@@ -3,7 +3,6 @@
 import ast
 from argparse import Namespace
 from collections.abc import Callable
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -12,7 +11,6 @@ import pytest
 torch = pytest.importorskip("torch")
 
 pytestmark = pytest.mark.unit
-PATCH = Path(__file__).resolve().parents[2] / "docker/patch/slime_mismatch_metrics.patch"
 
 
 def test_mismatch_metrics_keep_the_policy_gradient_without_tis(patched_slime):

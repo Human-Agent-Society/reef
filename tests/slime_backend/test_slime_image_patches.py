@@ -39,7 +39,8 @@ def test_every_image_patch_applies_in_dockerfile_order(installed_slime):
 
 
 def test_a_patch_that_does_not_apply_fails_with_its_name(installed_slime):
-    # A patch applied twice finds its change in place of its context, as a patch does after a conflicting one.
+    # A patch applied twice finds its change in place of its context, as a patch does after a conflicting one. In
+    # the image, whose Slime has every patch, the second removal of the patch fails in the same way.
     mismatch_patch = next(patch for patch in image_patches() if patch.name == "slime_mismatch_metrics.patch")
 
     with pytest.raises(PatchRejectedError, match=r"^slime_mismatch_metrics\.patch: error: patch failed"):
