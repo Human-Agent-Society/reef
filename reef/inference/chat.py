@@ -15,6 +15,7 @@ native request and parses the native response into a
 from __future__ import annotations
 
 import json
+import logging
 import math
 import time
 import uuid
@@ -25,11 +26,13 @@ from typing import Any
 
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
-from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, is_reasoning_pre_opened, split_reasoning
+from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.core.values import JsonValue, require_integer
 from reef.inference.anthropic import NATIVE_REQUEST_KEYS, anthropic_request, anthropic_response
 from reef.inference.http import HttpInferenceHandler, RequestHeadersFactory
 from reef.inference.interfaces import InferenceArtifact, InferenceStream, parse_full_weight_name
+
+logger = logging.getLogger(__name__)
 
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 ANTHROPIC_MESSAGES_PATH = "/v1/messages"
@@ -61,6 +64,13 @@ class CapturedGeneration:
             raise ValueError("captured response has no sampled tokens")
         if self.finish_reason not in {"stop", "length", "abort"}:
             raise ValueError(f"captured finish reason must be stop, length or abort, got {self.finish_reason!r}")
+
+
+def engine_request_id(meta: Mapping[str, Any]) -> str | None:
+    """The engine's ID of a request in its public metadata ``meta`` (``CapturedGeneration.public_meta``): SGLang's
+    ``id`` or vLLM's ``request_id``, as a string; None when ``meta`` names neither."""
+    value = meta.get("id") or meta.get("request_id")
+    return None if value is None else str(value)
 
 
 class NativeGenerateClient(ABC):
@@ -335,7 +345,8 @@ class _AnthropicEventWriter(_StreamWriter):
     ``start`` emits the header. ``thinking`` and ``text`` use the current block when its kind matches. Otherwise
     they close it and open a block for the new kind. ``tool_call`` opens a block for a new call. An argument
     fragment for an announced call requires its block to remain open. ``finish`` closes the block and emits the
-    stop reason, stop sequence, and output token count before ``message_stop``.
+    stop reason, stop sequence, output token count, and the ``meta_info`` of an aborted message before
+    ``message_stop``.
     """
 
     def __init__(self, message_id: str, *, model: str, input_tokens: int) -> None:
@@ -414,6 +425,9 @@ class _AnthropicEventWriter(_StreamWriter):
                     "delta": {"stop_reason": response["stop_reason"], "stop_sequence": response["stop_sequence"]},
                     "usage": {"output_tokens": output_tokens},
                     **{field: response[field] for field in ANTHROPIC_TOKEN_FIELDS if field in response},
+                    # Anthropic has no stop reason for an engine abort: the message names it in meta_info, which
+                    # a client's fold keeps, so a capture sees the abort (inference_aborted).
+                    **({"meta_info": response["meta_info"]} if "meta_info" in response else {}),
                 }
             ),
             _sse_event({"type": "message_stop"}),
@@ -432,7 +446,9 @@ class ChatStreamRelay:
 
     ``reconcile`` takes the completed assistant message. It emits missing suffixes and assigns the streamed IDs
     to matching completed calls. It raises ``ValueError`` if any emitted field and its completed value disagree
-    or the protocol cannot append to an earlier block. The caller sends a terminal event only on success.
+    or the protocol cannot append to an earlier block. When the completed message has tool calls, its text may
+    lack the leading and trailing whitespace of the streamed text: a tool parser can strip the text before a call.
+    The caller sends a terminal event only on success.
     """
 
     def __init__(self, writer: _StreamWriter, stream_tool_parser: StreamingToolParser | None) -> None:
@@ -497,6 +513,12 @@ class ChatStreamRelay:
         ):
             final = message.get(field) or ""
             emitted = "".join(fragments)
+            if field == "content" and tool_calls and not final.startswith(emitted):
+                # A tool parser can strip the text before a call in the completed parse (SGLang's ``detect_and_parse``
+                # does), after the stream sent that text's whitespace. Only that whitespace may differ.
+                emitted = emitted.lstrip()
+                if emitted.rstrip() == final:
+                    emitted = final
             if not final.startswith(emitted):
                 raise ValueError(f"streamed {name} differs from the completed response")
             if len(final) > len(emitted):
@@ -662,6 +684,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         # Chat template arguments for a request that omits them, for example
         # {"enable_thinking": false}. A request's own chat_template_kwargs win key by key.
         self._chat_template_kwargs = template_kwargs_of(chat_template_kwargs, "chat_template_kwargs")
+        self.closing_tag_warning = ClosingTagWarning()
 
     @property
     def client(self) -> NativeGenerateClient:
@@ -760,19 +783,18 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             tool_parser=self._configured_tool_parser(request),
         )
 
-    def _response_from_capture(
-        self, call: ChatCall, captured: CapturedGeneration, tool_parser: Any, *, infer_from_closing_tag: bool = True
-    ) -> dict[str, Any]:
+    def _response_from_capture(self, call: ChatCall, captured: CapturedGeneration, tool_parser: Any) -> dict[str, Any]:
         """The OpenAI-shaped response of one exact sample."""
         text = captured.text
         if text is None:
             text = self._require_tokenizer().decode(captured.output_ids, skip_special_tokens=True)
-        message, parsed_tool_calls = self._assistant_message(
-            text,
-            tool_parser,
-            force_reasoning=self.reasoning_is_pre_opened(call.prompt_ids),
-            infer_from_closing_tag=infer_from_closing_tag,
-        )
+        pre_opened = self.reasoning_is_pre_opened(call.prompt_ids)
+        message, parsed_tool_calls = self._assistant_message(text, tool_parser, force_reasoning=pre_opened)
+        response_id = f"chatcmpl-{uuid.uuid4().hex}"
+        if self.SPLIT_REASONING:
+            self.closing_tag_warning.check(
+                text, pre_opened=pre_opened, request_id=engine_request_id(captured.public_meta) or response_id
+            )
         # Tool parsing must not hide an engine abort from the service's abort check.
         if parsed_tool_calls and captured.finish_reason != "abort":
             finish_reason = "tool_calls"
@@ -791,7 +813,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         if return_token_ids:
             choice["token_ids"] = list(captured.output_ids)
         response: dict[str, Any] = {
-            "id": f"chatcmpl-{uuid.uuid4().hex}",
+            "id": response_id,
             "object": "chat.completion",
             "created": int(time.time()),
             "model": str(call.request.get("model", self._model_path)),
@@ -841,10 +863,22 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         message_id: str,
         created: int,
     ) -> tuple[dict[str, Any], list[bytes]]:
-        """Reconcile the canonical response with what streamed; return the record and closing frames."""
+        """Reconcile the canonical response with what streamed; return the record and closing frames.
+
+        A reconcile failure is logged as a warning that names the stream's ``chat_id`` and the engine's request ID,
+        then raised: the stream ends without its terminal event."""
         response["id"] = chat_id
         response["created"] = created
-        frames = relay.reconcile(response["choices"][0]["message"])
+        try:
+            frames = relay.reconcile(response["choices"][0]["message"])
+        except ValueError as exc:
+            logger.warning(
+                "the stream %s (engine request %s) does not reconcile with its completed response: %s",
+                chat_id,
+                engine_request_id(response["choices"][0]["meta_info"]),
+                exc,
+            )
+            raise
         output_tokens = response["usage"]["completion_tokens"]
         if call.anthropic:
             provider_response = anthropic_response(call.payload, response)
@@ -982,16 +1016,18 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         return normalized
 
     def reasoning_is_pre_opened(self, prompt_ids: list[int]) -> bool:
-        """Whether the rendered prompt ends with an open ``<think>`` for the model.
+        """Whether the reply to the rendered prompt ``prompt_ids`` starts in reasoning.
 
-        Some templates end the generation prompt with ``<think>``: Qwen3.5 and
-        Qwen3.8 by default, Qwen3-*-Thinking always. The sample then carries
-        only the closing tag, so a sample without one is truncated reasoning.
-        Hybrid templates close the tag at once for ``enable_thinking: false``,
-        so a sample without a tag is then the answer. The check reads the
-        request's own prompt, so it follows its ``chat_template_kwargs``,
-        tools and messages. An explicit ``force_reasoning`` in the handler
-        config wins.
+        ``force_reasoning`` decides when the handler config sets it. Otherwise
+        the result is ``is_reasoning_pre_opened`` of the prompt's last
+        ``PROMPT_TAIL_TOKEN_COUNT`` tokens: true when the prompt ends with an
+        open ``<think>``, as Qwen3.5, Kimi-K2.5, GLM-4.7 and MiniMax-M2 render
+        it by default. The sample then carries only the closing tag, so a
+        sample without one is cut reasoning. A template that closes the tag
+        (``enable_thinking: false``) or opens none (Qwen3, GLM-4.5) starts the
+        reply in its answer. The check reads the request's own prompt, so it
+        follows its ``chat_template_kwargs``, tools and messages. This handler
+        renders no assistant prefill, so the tail decides alone.
         """
         if self.force_reasoning is not None:
             return self.force_reasoning
@@ -1005,15 +1041,11 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         tool_parser: Any,
         *,
         force_reasoning: bool = False,
-        infer_from_closing_tag: bool = True,
     ) -> tuple[dict[str, Any], bool]:
-        # A buffered reply can infer reasoning from a closing tag. The live stream has already sent
-        # unmarked text in the answer channel by the time it sees a closing tag.
+        # The rule of ``split_reasoning``, which the live stream follows too.
         reasoning = ""
         if cls.SPLIT_REASONING:
-            reasoning, text = split_reasoning(
-                text, pre_opened=force_reasoning, infer_from_closing_tag=infer_from_closing_tag
-            )
+            reasoning, text = split_reasoning(text, pre_opened=force_reasoning)
         message: dict[str, Any] = {"role": "assistant", "content": text}
         if reasoning:
             message["reasoning_content"] = reasoning

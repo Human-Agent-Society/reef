@@ -23,7 +23,7 @@ from typing import Any
 from reef_client.provider_protocol import MODEL_CALL_ROUTES
 from reef_client.serve import CapturedTurn, CaptureStore, ServeConfig, build_handler
 
-from reef.core.errors import InternalError
+from reef.core.errors import InternalError, inference_aborted
 from reef.core.records_types import ROLLOUT_HEADER
 
 
@@ -74,29 +74,38 @@ class ProxyTags(MutableMapping[str, str]):
         return len(self.tag_values)
 
 
-def call_answered(status: int, response: object) -> bool:
+def call_answered(status: int, response: object, *, streamed: bool) -> bool:
     """Whether a captured model call has a complete answer.
 
     ``status`` is the HTTP status of the call. ``response`` is the body that the capture keeps: the JSON body of a
-    buffered answer, or the answer that a stream adds up to (``SSEAccumulator``). The call is answered exactly when
-    ``status`` is 200 and ``response`` holds the terminal field of its API:
+    buffered answer, or the answer that a stream adds up to (``StreamFold``). ``streamed`` is true when the client
+    asked for a stream (``CapturedTurn.client_stream``). The call is answered exactly when ``status`` is 200,
+    ``response`` reports no engine abort (``inference_aborted``), ``streamed`` is false or ``response`` has no
+    top-level ``error``, and ``response`` holds the terminal field of its API:
 
-    - a chat completion: a nonempty ``choices`` list in which each choice has a nonempty ``finish_reason``;
+    - a chat completion: a nonempty ``choices`` list in which each choice has a nonempty ``finish_reason`` other
+      than ``error``;
     - an Anthropic message (``type`` ``message``): a nonempty ``stop_reason``;
     - an OpenAI response (``object`` ``response``): ``status`` ``completed``, or ``status`` ``incomplete`` with
       ``incomplete_details``.
 
     A stream sets these fields only in its terminal event: the last chunk of a chat completion, ``message_delta``
-    of a message, and ``response.completed`` or ``response.incomplete`` of a response. A stream that an error event
-    or a closed connection ends before that event is therefore not answered, although its status is 200. Any other
-    body is not answered.
+    of a message, and ``response.completed`` or ``response.incomplete`` of a response. A stream that a closed
+    connection ends before that event is therefore not answered, although its status is 200. A stream that sends an
+    error event, before or after that event, is not answered either: the fold gives its answer the top-level
+    ``error``, and the OpenAI and Anthropic SDKs raise on that event. A buffered 200 body keeps the rule of its
+    terminal field, whatever else it holds. Any other body is not answered.
     """
-    if status != 200 or not isinstance(response, Mapping):
+    if status != 200 or not isinstance(response, Mapping) or inference_aborted(response):
+        return False
+    if streamed and response.get("error") is not None:
         return False
     choices = response.get("choices")
     if isinstance(choices, list):
         return bool(choices) and all(
-            isinstance(choice, Mapping) and isinstance(choice.get("finish_reason"), str) and choice["finish_reason"]
+            isinstance(choice, Mapping)
+            and isinstance(choice.get("finish_reason"), str)
+            and choice["finish_reason"] not in ("", "error")
             for choice in choices
         )
     if response.get("type") == "message":
@@ -142,7 +151,7 @@ class TaggedStore(CaptureStore):
         self.guard = threading.Lock()
 
     def add(self, turn: CapturedTurn) -> None:
-        answered = call_answered(turn.status, turn.response)
+        answered = call_answered(turn.status, turn.response, streamed=turn.client_stream)
         kept = turn if self.keeps_bodies else replace(turn, request=None, response=None if answered else turn.response)
         with self.guard:
             super().add(kept)

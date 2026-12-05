@@ -1349,8 +1349,7 @@ def test_rollout_calls_name_a_service_failure_that_took_the_last_call_or_much_of
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("ending", ["complete", "error", "cut"])
-@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/messages", "/v1/responses"])
+@pytest.mark.parametrize(("route", "ending"), list(STREAMS))
 def test_a_stream_that_ends_before_its_terminal_event_is_a_failed_call_of_the_service(route, ending):
     calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
     request = {"messages": [], "stream": True, "tools": [{"type": "function", "function": {"name": "bash"}}]}

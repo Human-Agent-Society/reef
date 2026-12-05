@@ -288,8 +288,11 @@ class RetrySelectionConflictError(EvaluationStateConflictError, ValueError):
     Values: an error belongs to the type if and only if ``ArtifactEvaluations.retry`` raised it for an
     ``expected_attempts`` mapping in which each ID is a rollout ID of the evaluation (``rollout_item_id`` with a
     task index and a repeat in the evaluation's range), that passes the other input checks of ``retry``, and in which
-    at least one ID with a count of 1 or more names a rollout that the queue no longer holds. Retention deleted that
-    rollout after the caller read it. The error adds no field to its base classes.
+    at least one ID with a count of 1 or more names a rollout that the queue no longer holds, while it holds a later
+    rollout of the same run (the rollout's task on e2b, else the evaluation). Settle adds the rollouts of a run in
+    order, so that rollout was added and then lost: retention deleted it after the caller read it. A rollout with no
+    later held rollout in its run was never added, and ``retry`` refuses its selection with a plain ``ValueError``.
+    The error adds no field to its base classes.
     Purpose: ``retry`` raises it before any change, so the evaluation and its queue items stay as they were. A caller
     reads it as a conflict with the current state: it reads the rollouts again and makes a new selection. It is also
     a ``ValueError``, so that a caller that catches the errors of a bad selection still catches it. A selected count
@@ -481,9 +484,9 @@ class ArtifactEvaluations:
         Each ID must belong to this evaluation. Each count must be a non-negative int and cannot exceed its stored count.
         The mapping must not be empty. These checks precede every change. ``ValueError`` for an ID that is not a
         rollout of this evaluation, a count above the stored count, a count of 0 for a rollout that the queue does not
-        hold, or an ended attempt that did not fail.
-        ``RetrySelectionConflictError`` when the queue no longer holds a selected rollout with a count of 1 or more:
-        retention deleted it after the caller read it.
+        hold, a rollout that was never added to the queue, or an ended attempt that did not fail.
+        ``RetrySelectionConflictError`` when the queue no longer holds a selected rollout with a count of 1 or more,
+        but holds a later rollout of its run: retention deleted it after the caller read it.
 
         ``EvaluationStateConflictError`` for an unbounded retry with no failed rollout. ``run_again`` gives the rest.
         """
@@ -626,10 +629,26 @@ class ArtifactEvaluations:
                     rollout_ids = {
                         rollout_item_id(evaluation_id, *divmod(position, per_task)) for position in range(total)
                     }
-                    # A selected rollout that the queue no longer holds is checked after these input errors.
+                    # Settle adds the rollouts of a run (a task on e2b, else the evaluation) in order. A selected
+                    # rollout that the queue does not hold below the highest held one of its run was added and lost;
+                    # one above it was never added. A lost rollout is checked after these input errors.
+                    e2b = request.environment == "e2b"
+                    run_positions: dict[str, tuple[int, int]] = {}
+                    for item_id in by_id.keys() | (expected_attempts.keys() & rollout_ids):
+                        index, repeat = item_position(item_id)[1:]
+                        run_positions[item_id] = (index, repeat) if e2b else (0, index * per_task + repeat)
+                    highest: dict[int, int] = {}
+                    for item_id in by_id:
+                        run, position = run_positions[item_id]
+                        highest[run] = max(highest.get(run, -1), position)
+                    lost = {
+                        key
+                        for key in expected_attempts.keys() & rollout_ids - by_id.keys()
+                        if run_positions[key][1] < highest.get(run_positions[key][0], -1)
+                    }
                     if any(
                         key not in rollout_ids
-                        or (key not in by_id and count == 0)
+                        or (key not in by_id and (count == 0 or key not in lost))
                         or (
                             key in by_id
                             and (
@@ -644,8 +663,7 @@ class ArtifactEvaluations:
                         for key, count in expected_attempts.items()
                     ):
                         raise ValueError("the expected attempts must belong to failed rollouts of this evaluation")
-                    deleted = sorted(key for key, count in expected_attempts.items() if key not in by_id and count > 0)
-                    if deleted:
+                    if deleted := sorted(lost):
                         raise RetrySelectionConflictError(
                             f"evaluation {evaluation_id!r}: Reef no longer keeps the selected rollouts {deleted}"
                         )

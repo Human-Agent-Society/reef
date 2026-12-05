@@ -1,9 +1,9 @@
 """Slime's per-token loss divisor counts only the tokens with loss.
 
 ``docker/Dockerfile.reef`` applies ``docker/patch/slime_active_token_count.patch`` to Slime's
-``slime/backends/megatron_utils/loss.py`` and ``slime/observability/train_metric_utils.py``. These tests apply the
-patch to copies of the installed files, or read the installed files when the image build already applied it. They
-skip when Slime is missing.
+``slime/backends/megatron_utils/loss.py`` and ``slime/observability/train_metric_utils.py``. These tests read
+a copy of the installed Slime with every patch of the image (the ``patched_slime`` fixture). They skip when Slime is
+missing.
 
 Both modules import packages that Reef's CI does not install (Megatron, wandb), so the tests run only the patched
 statement and function.
@@ -14,10 +14,6 @@ Remove these tests with the patch when the Slime pin has a fix.
 from __future__ import annotations
 
 import ast
-import importlib.util
-import shlex
-import shutil
-import subprocess
 import types
 from pathlib import Path
 
@@ -27,38 +23,8 @@ torch = pytest.importorskip("torch")
 
 pytestmark = pytest.mark.unit
 
-DOCKER = Path(__file__).resolve().parents[2] / "docker"
-PATCH = DOCKER / "patch" / "slime_active_token_count.patch"
 LOSS = Path("slime/backends/megatron_utils/loss.py")
 METRICS = Path("slime/observability/train_metric_utils.py")
-
-
-def test_training_image_applies_the_active_token_patch() -> None:
-    dockerfile = (DOCKER / "Dockerfile.reef").read_text().replace("\\\n", " ")
-    commands = [
-        shlex.split(command)
-        for line in dockerfile.splitlines()
-        if line.startswith("RUN ")
-        for command in line[4:].split("&&")
-        if command.strip().startswith("git ")
-    ]
-    assert ["git", "-C", "$SLIME_SITE", "apply", f"$PWD/docker/patch/{PATCH.name}"] in commands
-
-
-@pytest.fixture
-def patched_slime(tmp_path) -> Path:
-    """A directory with the two patched Slime files at their paths in the Slime package."""
-    spec = importlib.util.find_spec("slime")
-    if spec is None:
-        pytest.skip("Slime is not installed")
-    site = Path(spec.origin).parents[1]
-    for path in (LOSS, METRICS):
-        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(site / path, tmp_path / path)
-    applied = subprocess.run(["git", "apply", "--reverse", "--check", str(PATCH)], cwd=tmp_path, capture_output=True)
-    if applied.returncode:
-        subprocess.run(["git", "apply", str(PATCH)], cwd=tmp_path, check=True)
-    return tmp_path
 
 
 def function_node(path: Path, name: str) -> ast.FunctionDef:
