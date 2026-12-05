@@ -200,6 +200,13 @@ VERIFIER_CAPACITY_FIRST_PAUSE_SECONDS = 15.0
 VERIFIER_CAPACITY_MAX_PAUSE_SECONDS = 120.0
 
 
+def sandbox_create_key(session_id: str, refused_count: int) -> str:
+    """The idempotency key of E2B's create call for the sandbox of the session ``session_id`` after ``refused_count``
+    refused create calls: the lowercase hex SHA-256 of ``"{session_id}:{refused_count}"``. E2B accepts 1 to 255
+    characters of ``[a-z0-9-]``; the digest has 64."""
+    return hashlib.sha256(f"{session_id}:{refused_count}".encode()).hexdigest()
+
+
 class TemplateNotPreparedError(InternalError):
     """A trial that builds no template (``KillOnTimeoutE2BEnvironment.builds_templates`` false) found its template
     missing, or not ready on AgentENV; or the prepared images of a task have no image of one of its environments."""
@@ -251,7 +258,10 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
     When ``creates_on_agentenv`` holds, Reef sends the sandbox's create call to AgentENV itself (``create_sandbox`` of
     ``reef.execution.sandbox.agentenv.images``), with the E2B SDK's body, and then connects the SDK to the sandbox.
     The call waits for capacity for ``CAPACITY_WAIT_SHARE`` of the start time limit, and is not sent again after an
-    answer that can leave a sandbox. Else the SDK sends it, as Harbor's class does.
+    answer that can leave a sandbox. Else the SDK sends it, as Harbor's class does, with the idempotency key
+    ``sandbox_create_key(session_id, refused_create_count)``. ``refused_create_count`` is the number of create calls
+    that E2B refused for want of capacity or as a bad request; such a refusal made no sandbox. A call whose outcome is
+    not known keeps the key, so that E2B gives the sandbox of the first call with the key to each later call.
 
     Purpose: Harbor's ``EnvironmentFactory`` makes one for an ``e2b`` trial whose environment config names this class
     as its ``import_path``, and one for each separate verifier environment of the trial, from the same config.
@@ -281,6 +291,7 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
         self.builds_templates = builds_templates
         #: The ``time.monotonic()`` value when ``start`` began, or None before it.
         self.started_at: float | None = None
+        self.refused_create_count = 0
         self.dockerfile_build = dockerfile_build(os.environ)
         runs_compose = compose_mode(os.environ) == "aenv"
         if runs_compose and self.dockerfile_build != "aenv":
@@ -587,7 +598,8 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
         )
 
     # Harbor 0.25.0 names this method and the attributes that it reads; an override cannot rename them. The decorator
-    # preserves Harbor's retry for transient failures. Bad requests and capacity refusals fail immediately:
+    # preserves Harbor's retry for transient failures; on hosted E2B the retry keeps the idempotency key of the first
+    # call, so that it cannot make a second sandbox. Bad requests and capacity refusals fail immediately:
     # verifiers already wait for capacity inside this method, and agent rollouts defer in the queue. On AgentENV, an
     # answer that can leave a sandbox (``SandboxCreateError``) and a failed cold start fail immediately too: each
     # create call is sent once (``create_sandbox``), because a sandbox can still start after an unreadable,
@@ -656,7 +668,11 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
         With ``creates_on_agentenv``, ``create_sandbox`` sends E2B's create call with the body that the SDK sends for
         the call below, by ``create_deadline``, and the SDK then connects to the new sandbox. That raises what
         ``create_sandbox`` raises, and ``SandboxCreateError`` when the connect fails, after it deleted the sandbox.
-        Else the SDK sends the call, with its own request timeout, and ``create_deadline`` is not read."""
+        Else the SDK sends the call, with its own request timeout and retries, and ``create_deadline`` is not read.
+        The call and each retry carry the same idempotency key (``sandbox_create_key``). When E2B answers that the
+        outcome of an earlier call with the key is unknown (HTTP 422), the environment takes the running sandbox
+        whose metadata names this session, as if the call had made it, or raises ``SandboxCreateError`` without one:
+        a sandbox can still start, so the call is not sent again."""
         if self.creates_on_agentenv:
             body: dict[str, object] = {
                 "templateID": template,
@@ -684,7 +700,14 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
             return
         # Keep these optional SDK imports inside sandbox creation.
         import httpx
-        from e2b import AsyncSandbox, RateLimitException, SandboxException, ServiceBusyException
+        from e2b import (
+            AsyncSandbox,
+            RateLimitException,
+            SandboxException,
+            SandboxQuery,
+            SandboxState,
+            ServiceBusyException,
+        )
 
         try:
             self._sandbox = await AsyncSandbox.create(
@@ -695,8 +718,11 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
                 allow_internet_access=self.network_policy.network_mode != NetworkMode.NO_NETWORK,
                 network=self._sandbox_create_network_options(),
                 lifecycle={"on_timeout": "kill"},
+                idempotency_key=sandbox_create_key(self.session_id, self.refused_create_count),
             )
         except (ServiceBusyException, RateLimitException) as exc:
+            # E2B keeps a refusal for its key and gives it again to each later call with the key.
+            self.refused_create_count += 1
             raise SandboxCapacityError(f"the sandbox service has no capacity now: {exc}") from exc
         except httpx.TimeoutException as exc:
             # The service holds the create call while it places the sandbox. A service that adds workers can place
@@ -709,10 +735,24 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
                 "the sandbox service gave no JSON answer, as its gateway does when it times out"
             ) from exc
         except SandboxException as exc:
-            # The SDK keeps the HTTP status of the service's answer. Only a bad request is definite and final; the
-            # other answers, such as a credential error, stay the SDK's.
+            # The SDK keeps the HTTP status of the service's answer. A bad request is definite and final. A 422 says
+            # that an earlier call with the key has no recorded outcome, and that E2B did not run this call: the
+            # earlier call can have made the sandbox, with this session's metadata. The other answers, such as a
+            # credential error, stay the SDK's.
+            if exc.status_code == 422:
+                query = SandboxQuery(metadata={"session_id": self.session_id}, state=[SandboxState.RUNNING])
+                sandboxes = await AsyncSandbox.list(query=query).next_items()
+                if not sandboxes:
+                    raise SandboxCreateError(
+                        f"the sandbox service does not know the outcome of the create call, and has no running "
+                        f"sandbox of the session {self.session_id}: {exc}",
+                        422,
+                    ) from exc
+                await self.attach_sandbox(sandboxes[0].sandbox_id)
+                return
             if exc.status_code != 400:
                 raise
+            self.refused_create_count += 1
             raise SandboxRequestError(f"the sandbox service refused the sandbox's request: {exc}") from exc
 
     @override
