@@ -114,6 +114,7 @@ from reef.storage.data.store import (
     ScenarioArchivedError,
     ScenarioHold,
     StoredItem,
+    TaskDigestMove,
     check_deleted_listing,
     check_filters,
     check_groups,
@@ -283,10 +284,14 @@ def item_columns() -> list[Column[Any]]:
 
 def data_tables(
     metadata: MetaData, *, sqlite: bool
-) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
+) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
     """Define ``data_item``, ``data_item_use``, ``data_record_node``, ``data_segment``, ``data_job_directory``,
     ``data_scenario``, ``data_record_loss``, ``data_collection``, ``data_scenario_hold``, ``data_item_set``,
-    ``data_deleted_item``, ``data_evaluation_call_total`` and ``data_evaluation_call_total_fill`` in ``metadata``.
+    ``data_deleted_item``, ``data_evaluation_call_total``, ``data_evaluation_call_total_fill``,
+    ``data_task_digest_move`` and ``data_task_digest_cursor`` in ``metadata``. ``data_task_digest_move`` has one row
+    for each ``TaskDigestMove``, with the time of the move; ``data_task_digest_cursor`` has at most one row, ``id`` 1,
+    with ``through_sequence``, the cursor of ``move_task_digests``. The partial index ``data_item_task_by_sequence``
+    orders the task items by sequence for it.
     ``data_evaluation_call_total`` has one row for each attempt and ``Caller`` of an evaluation rollout with a counted
     call: the key ``CALL_TOTAL_KEY``, where ``scenario`` is the origin of the calls, and the ``EvaluationCallTotals``
     of these calls in ``CALL_TOTAL_COLUMNS``, with ``call_count`` from 1. ``data_evaluation_call_total_fill`` has at
@@ -337,6 +342,8 @@ def data_tables(
         # SQLite reuses the largest rowid after a delete without it; other dialects ignore the option.
         sqlite_autoincrement=sqlite,
     )
+    is_task = items.c.kind == "task"
+    Index("data_item_task_by_sequence", items.c.sequence, sqlite_where=is_task, postgresql_where=is_task)
     uses = Table(
         USES_TABLE,
         metadata,
@@ -473,6 +480,22 @@ def data_tables(
         Column("end_sequence", BigInteger, nullable=False),
         Column("through_sequence", BigInteger, nullable=False),
     )
+    task_digest_moves = Table(
+        "data_task_digest_move",
+        metadata,
+        Column("owner", Text, nullable=False),
+        Column("item_id", Text, nullable=False),
+        Column("older_digest", String(64), nullable=False),
+        Column("digest", String(64), nullable=False),
+        Column("moved_at", Float, nullable=False),
+        PrimaryKeyConstraint("owner", "item_id", "older_digest"),
+    )
+    task_digest_cursor = Table(
+        "data_task_digest_cursor",
+        metadata,
+        Column("id", Integer, primary_key=True, autoincrement=False),
+        Column("through_sequence", BigInteger, nullable=False),
+    )
     return (
         items,
         uses,
@@ -487,6 +510,8 @@ def data_tables(
         deleted,
         call_totals,
         call_total_fill,
+        task_digest_moves,
+        task_digest_cursor,
     )
 
 
@@ -715,6 +740,20 @@ class DeletedItems(SchemaStep):
         return None
 
 
+class TaskDigestMoves(SchemaStep):
+    """Version 7 to 8 of the data tables: ``data_task_digest_move`` and ``data_task_digest_cursor``, which
+    ``upgrade_schema`` makes, empty, and the partial index ``data_item_task_by_sequence`` of the task items, which the
+    step makes. ``move_task_digests`` reads and writes them. An earlier Reef refuses the tables: it would give a moved
+    task item's files under the older digest again, and the data store would refuse its retried create."""
+
+    def apply(self, connection: Connection, schema: str | None) -> None:
+        items = Table("data_item", MetaData(schema=schema), Column("sequence", BigInteger), Column("kind", String(16)))
+        is_task = items.c.kind == "task"
+        Index("data_item_task_by_sequence", items.c.sequence, sqlite_where=is_task, postgresql_where=is_task).create(
+            connection, checkfirst=True
+        )
+
+
 #: The steps of the data tables, in the order of their versions: step ``n`` upgrades version ``n``.
 DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     UsesWithHeldSets(),
@@ -723,6 +762,7 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     UseItemSequences(),
     RetentionIndexes(),
     DeletedItems(),
+    TaskDigestMoves(),
 )
 
 
@@ -804,7 +844,9 @@ class SQLDataStore(DataStore):
 
     def __init__(
         self,
-        tables: tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table],
+        tables: tuple[
+            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
+        ],
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directories: SegmentStore | None = None,
@@ -824,6 +866,8 @@ class SQLDataStore(DataStore):
             self.deleted_table,
             self.call_totals_table,
             self.call_total_fill_table,
+            self.task_digest_moves_table,
+            self.task_digest_cursor_table,
         ) = tables
         self.task_files = task_files
         self.segments = segments
@@ -2128,6 +2172,77 @@ class SQLDataStore(DataStore):
         end = int(connection.execute(select(func.coalesce(func.max(self.items_table.c.sequence), 0))).scalar_one())
         connection.execute(insert(fill).values(id=1, end_sequence=end, through_sequence=0))
 
+    def start_task_digest_cursor(self, connection: Connection) -> None:
+        """Give ``data_task_digest_cursor`` its row, at sequence 0, when it has none. The caller holds the lock of the
+        stores that open the database together."""
+        cursor = self.task_digest_cursor_table
+        if connection.execute(select(cursor.c.id)).first() is None:
+            connection.execute(insert(cursor).values(id=1, through_sequence=0))
+
+    def task_items_after(self, sequence: int, limit: int) -> tuple[StoredItem, ...]:
+        items = self.items_table
+        with self.transaction() as connection:
+            rows = connection.execute(
+                select(items.c.sequence, items.c.owner, items.c.item_id, items.c.metadata_json, items.c.digest)
+                .where(items.c.kind == "task", items.c.sequence > sequence)
+                .order_by(items.c.sequence)
+                .limit(limit)
+            ).all()
+        return tuple(
+            StoredItem(row.sequence, row.owner, row.item_id, json.loads(row.metadata_json), row.digest) for row in rows
+        )
+
+    def move_task_digest(self, owner: str, item_id: str, older_digest: str, digest: str) -> bool:
+        move = TaskDigestMove(owner, item_id, older_digest, digest)
+        items = self.items_table
+        with self.transaction() as connection:
+            changed = connection.execute(
+                update(items)
+                .where(
+                    items.c.owner == owner,
+                    items.c.item_id == item_id,
+                    items.c.kind == "task",
+                    items.c.digest == older_digest,
+                )
+                .values(digest=digest)
+            ).rowcount
+            if changed != 1:
+                return False
+            connection.execute(
+                insert(self.task_digest_moves_table).values(
+                    owner=move.owner,
+                    item_id=move.item_id,
+                    older_digest=move.older_digest,
+                    digest=move.digest,
+                    moved_at=time.time(),
+                )
+            )
+        return True
+
+    def task_digest_moves(self) -> tuple[TaskDigestMove, ...]:
+        moves = self.task_digest_moves_table
+        with self.transaction() as connection:
+            rows = connection.execute(
+                select(moves.c.owner, moves.c.item_id, moves.c.older_digest, moves.c.digest).order_by(
+                    moves.c.moved_at, moves.c.owner, moves.c.item_id
+                )
+            ).all()
+        return tuple(TaskDigestMove(row.owner, row.item_id, row.older_digest, row.digest) for row in rows)
+
+    def task_digest_cursor(self) -> int:
+        cursor = self.task_digest_cursor_table
+        with self.transaction() as connection:
+            return int(connection.execute(select(cursor.c.through_sequence).where(cursor.c.id == 1)).scalar_one())
+
+    def advance_task_digest_cursor(self, sequence: int) -> None:
+        cursor = self.task_digest_cursor_table
+        with self.transaction() as connection:
+            connection.execute(
+                update(cursor)
+                .where(cursor.c.id == 1, cursor.c.through_sequence < sequence)
+                .values(through_sequence=sequence)
+            )
+
     def call_fill_state(self, connection: Connection, *, lock: bool = False) -> tuple[int, int]:
         """``(end_sequence, through_sequence)`` of ``data_evaluation_call_total_fill``. With ``lock``, the row stays
         locked shared until the transaction ends, so that no fill counts a page meanwhile."""
@@ -2897,6 +3012,7 @@ class SQLiteDataStore(SQLDataStore):
                 self.connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
             )
             self.start_call_total_fill(self.connection)
+            self.start_task_digest_cursor(self.connection)
 
     @classmethod
     def from_config(
@@ -3010,6 +3126,7 @@ class PostgresDataStore(SQLDataStore):
                 connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
             )
             self.start_call_total_fill(connection)
+            self.start_task_digest_cursor(connection)
 
     @classmethod
     def from_config(

@@ -38,6 +38,7 @@ from reef.storage.data.store import (
     ScenarioArchivedError,
     ScenarioHold,
     StoredItem,
+    TaskDigestMove,
 )
 from reef.storage.data.task_collections import TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import FilesDigest, LocalTaskFileStore, TaskFilesNotFoundError, files_digest
@@ -608,6 +609,63 @@ def test_a_legacy_task_retry_reuses_its_digest_only_with_the_same_executable_fla
     assert (store.task_path_for_digest("acme", changed.digest) / script.name).stat().st_mode & 0o111
     assert (store.task_path_for_digest("acme", old_digest) / script.name).stat().st_mode & 0o111 == 0
     assert store.replace_task("acme", task.name, task) == changed
+
+
+def older_task_item(store, tmp_path, name: str = "fix-bug") -> tuple[StoredItem, str]:
+    """A task item of ``acme`` used by ``coding``, stored under the older content-only digest of its files, as a
+    store before #1504 stored it; and the directory of its files."""
+    task = tmp_path / name
+    task.mkdir()
+    body = b"#!/bin/sh\nexit 0\n"
+    (task / "run.sh").write_bytes(body)
+    older = FilesDigest(task.name)
+    older.add_file("run.sh", len(body))
+    older.update(body)
+    shutil.copytree(task, store.task_files.scenario_directory(task_partition("acme")) / older.hexdigest() / task.name)
+    metadata = {"kind": "task", "scenarios": {"coding": "train"}}
+    (item,) = store.create("acme", [NewItem(task.name, TaskFilesReference(older.hexdigest()), metadata)])
+    return item, task
+
+
+def test_maintain_moves_a_task_item_to_its_current_digest_and_keeps_its_uses(store, tmp_path):
+    item, task = older_task_item(store, tmp_path)
+    current = files_digest(task)
+    assert item.digest != current
+    use = store.scenario_items("acme", "coding", kinds=("task",))[0].sequence
+
+    store.maintain()
+
+    moved = store.read("acme", item.item_id)
+    assert moved.digest == current and moved.sequence == item.sequence
+    assert store.task_digest_moves() == (TaskDigestMove("acme", item.item_id, item.digest, current),)
+    # The files do not change, so a trainer does not read the task again.
+    assert store.scenario_items("acme", "coding", kinds=("task",))[0].sequence == use
+    # A pinned evaluation or a sample that names the older digest still reads its files.
+    assert (store.task_path_for_digest("acme", item.digest) / "run.sh").read_bytes() == (task / "run.sh").read_bytes()
+    # A retried create of the item gives the moved item, not an ItemConflictError.
+    metadata = {"kind": "task", "scenarios": {"coding": "train"}}
+    assert store.create("acme", [NewItem(task.name, task, metadata)])[0].digest == current
+    assert store.task_digest_cursor() == item.sequence
+    assert store.move_task_digests(10) == 0
+
+
+def test_moving_task_digests_passes_an_item_at_its_current_digest_and_one_without_files(store, tmp_path):
+    current = tmp_path / "current"
+    (current / "add").mkdir(parents=True)
+    (current / "add" / "task.toml").write_text("")
+    metadata = {"kind": "task", "scenarios": {"coding": "train"}}
+    (kept,) = store.create("acme", [NewItem("add", current / "add", metadata)])
+    lost, _ = older_task_item(store, tmp_path, "lost")
+    shutil.rmtree(store.task_files.scenario_directory(task_partition("acme")) / lost.digest)
+    moving, task = older_task_item(store, tmp_path)
+
+    assert store.move_task_digests(10) == 1
+    assert store.read("acme", "add").digest == kept.digest
+    assert store.read("acme", "lost").digest == lost.digest
+    assert store.read("acme", "fix-bug").digest == files_digest(task)
+    assert store.task_digest_cursor() == moving.sequence
+    # A move names the digest that the item still has, so a stale one changes nothing.
+    assert store.move_task_digest("acme", "fix-bug", moving.digest, kept.digest) is False
 
 
 def test_a_task_names_its_benchmarks_and_a_query_keeps_the_tasks_of_one(store, tmp_path):
@@ -2131,7 +2189,7 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
             nodes = {index["name"] for index in tables.get_indexes("data_record_node", schema=schema)}
             assert "data_record_node_scenario_bytes" in nodes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(7,)]
+            assert versions.fetchall() == [(8,)]
         # A new use after the upgrade has its item's sequence too.
         store.create("acme", calls(3))
         assert read(store)[1] == ["coding/call-1", "coding/call-2", "coding/call-3"]
@@ -2197,10 +2255,11 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
                 assert not tables.has_table("data_item_scenario", schema=schema)
                 indexes = {index["name"] for index in tables.get_indexes("data_item", schema=schema)}
                 assert ("data_item_by_item_id" in indexes) == (connection.dialect.name == "postgresql")
+                assert "data_item_task_by_sequence" in indexes
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(7,)]
+                assert versions.fetchall() == [(8,)]
     with closing(open_durable_store()) as store, store.transaction() as connection:
-        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 8")
+        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 9")
     with pytest.raises(ReefError, match="a later Reef wrote them"):
         open_durable_store()
 
