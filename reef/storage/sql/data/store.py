@@ -41,19 +41,11 @@ from typing import Any, Literal, Self
 
 from sqlalchemy import (
     URL,
-    BigInteger,
     Column,
     Float,
     FromClause,
-    Identity,
-    Index,
-    Integer,
     MetaData,
-    PrimaryKeyConstraint,
-    String,
     Table,
-    Text,
-    UniqueConstraint,
     and_,
     bindparam,
     case,
@@ -63,10 +55,7 @@ from sqlalchemy import (
     exists,
     func,
     insert,
-    inspect,
     literal,
-    literal_column,
-    or_,
     select,
     update,
 )
@@ -134,6 +123,18 @@ from reef.storage.data.store import (
 )
 from reef.storage.data.task_collections import TaskCollection
 from reef.storage.data.tasks import TaskFileStore
+from reef.storage.sql.data.schema import (
+    CALL_TOTAL_COLUMNS,
+    CALL_TOTAL_KEY,
+    DATA_SCHEMA_STEPS,
+    VERSION_TABLE,
+    data_tables,
+    item_evaluation_id,
+    item_id_prefix,
+    item_is_inference,
+    node_of_scenario_call,
+    use_id_prefix,
+)
 from reef.storage.sql.data.trajectory_nodes import (
     SEGMENT_COLUMNS,
     EvictionSizes,
@@ -142,10 +143,9 @@ from reef.storage.sql.data.trajectory_nodes import (
     node_call_json,
     node_line,
     row_line,
-    trajectory_node_table,
 )
-from reef.storage.sql.schema_upgrades import SchemaStep, upgrade_schema
-from reef.storage.sql.setup import enable_wal, postgres_url, prefix_range, validate_postgres_schema
+from reef.storage.sql.schema_upgrades import upgrade_schema
+from reef.storage.sql.setup import enable_wal, postgres_url, validate_postgres_schema
 from reef.storage.sql.tables import ScopedTable, batches
 
 #: The content bytes that an owner's rows hold before ``maintain`` moves them into one segment.
@@ -161,23 +161,10 @@ UNUSED_SEGMENT_SECONDS = 24 * 3600
 PRUNE_PAGE_SIZE = 256
 #: The most items that one transaction of a group commit writes.
 GROUP_COMMIT_ITEMS = 200
-#: The table of the uses of items by scenarios.
-USES_TABLE = "data_item_use"
 #: The item sequences that one transaction of ``fill_call_totals`` reads.
 CALL_TOTAL_FILL_SEQUENCES = 20_000
 #: The seconds that one ``maintain`` gives ``fill_call_totals``; the next call goes on where it stopped.
 CALL_TOTAL_FILL_SECONDS = 240.0
-#: The columns of ``data_evaluation_call_total`` that a call adds to, and the field of ``EvaluationCallTotals`` of each.
-CALL_TOTAL_COLUMNS = (
-    ("call_count", "count"),
-    ("failed_count", "failed"),
-    ("prompt_tokens", "prompt_tokens"),
-    ("completion_tokens", "completion_tokens"),
-)
-#: The key of a row of ``data_evaluation_call_total``.
-CALL_TOTAL_KEY = ("owner", "scenario", "evaluation_id", "task_index", "repeat", "attempt", "caller")
-#: The table of the version of the data tables (``reef.storage.sql.schema_upgrades``).
-VERSION_TABLE = "data_schema_version"
 #: The name of the lock that serializes the writes of the holds of an owner and of the benchmarks of its items. No
 #: scenario has this name.
 HOLDS_LOCK = "\x00benchmark-holds"
@@ -196,574 +183,6 @@ def trajectory_batches[T](values: Iterable[tuple[T, int]]) -> Iterator[list[T]]:
             size = 0
     if batch:
         yield batch
-
-
-def item_evaluation_id(items: Table, *, sqlite: bool) -> ColumnElement[Any]:
-    """The ``evaluation_id`` of the metadata of an item row, in the form of the index
-    ``data_item_by_evaluation_sequence``.
-
-    The JSON path is a literal, not a parameter, so that a query with the same expression can use the index.
-    """
-    if sqlite:
-        return func.json_extract(items.c.metadata_json, literal_column("'$.evaluation_id'"))
-    return cast(items.c.metadata_json, JSONB).op("->>")(literal_column("'evaluation_id'"))
-
-
-def item_id_prefix(items: Table, prefix: str, *, sqlite: bool) -> ColumnElement[bool]:
-    """The condition that the ``item_id`` of an item row starts with ``prefix``, in the form of an index: on SQLite
-    the unique index of (``owner``, ``item_id``), on PostgreSQL ``data_item_by_item_id``.
-
-    The condition is the range of the IDs that start with ``prefix`` in code point order (``prefix_range``), not
-    ``LIKE``: PostgreSQL uses an index for ``LIKE`` only under the "C" collation, and SQLite only when ``LIKE`` is
-    case-sensitive. Without an index, a query of one prefix reads every row of the table.
-    """
-    return prefix_range(items.c.item_id if sqlite else items.c.item_id.collate("C"), prefix)
-
-
-def use_id_prefix(uses: Table, prefix: str, *, sqlite: bool) -> ColumnElement[bool]:
-    """The condition that the ``item_id`` of a row of ``data_item_use`` starts with ``prefix``, in a form that no
-    index of the table serves.
-
-    A query of the uses of one scenario then reads them from ``data_item_use_by_item`` in item order and checks the
-    ID of each (``SQLDataStore.filtered``). On PostgreSQL the condition is the range of ``prefix_range`` in the "C"
-    collation, which no index of the table has. On SQLite that range would use the unique index of the uses, so the
-    condition compares the first ``len(prefix)`` characters of the ID with ``prefix`` instead. SQLite counts these
-    characters in code points, as Python does, and compares strings by their bytes, so it keeps the same rows.
-    """
-    if sqlite:
-        return func.substr(uses.c.item_id, 1, len(prefix)) == prefix
-    return prefix_range(uses.c.item_id.collate("C"), prefix)
-
-
-def item_is_inference(items: Table, *, sqlite: bool) -> ColumnElement[bool]:
-    """The condition that an item row is a record item of the source ``inference``
-    (``reef.storage.data.store.record_source``), in the form of the predicate of the partial index ``data_item_of_inference``.
-
-    The condition holds only literals, not parameters, so that the database can prove that a query with the same
-    condition reads only rows of the index, also in a prepared statement.
-    """
-    source: ColumnElement[str] = (
-        func.json_extract(items.c.metadata_json, literal_column("'$.origin.source'"))
-        if sqlite
-        else cast(items.c.metadata_json, JSONB).op("#>>", return_type=Text)(literal_column("'{origin,source}'"))
-    )
-    return and_(
-        items.c.kind == literal_column("'record'"),
-        func.coalesce(source, literal_column("'inference'")) == literal_column("'inference'"),
-    )
-
-
-def node_of_scenario_call(nodes: Table) -> ColumnElement[bool]:
-    """The condition that a row of ``data_record_node`` is the node of a scenario's own call, not of an evaluation
-    call, in the form of the predicate of the partial index ``data_record_node_scenario_bytes``.
-
-    The scenario of a node is the link scope of its record (``record_link_scope``): the origin scenario of a
-    scenario's own call, and ``<scenario>/<rollout>`` for an evaluation call. A scenario name has no ``/``, so only
-    the node of an evaluation call has one. The pattern is a literal for the same reason as in
-    ``item_is_inference``.
-    """
-    return nodes.c.scenario.not_like(literal_column("'%/%'"))
-
-
-def item_columns() -> list[Column[Any]]:
-    """New columns of an item row but ``sequence``, which ``data_item`` and ``data_deleted_item`` both have."""
-    return [
-        Column("owner", Text, nullable=False),
-        Column("item_id", Text, nullable=False),
-        Column("kind", String(16), nullable=False),
-        Column("digest", String(64), nullable=False),
-        Column("metadata_json", Text, nullable=False),
-        Column("content_json", Text, nullable=True),
-        Column("message_field", Text, nullable=True),
-        Column("request_type", String(16), nullable=True),
-        Column("segment_id", Text, nullable=True),
-        Column("segment_offset", BigInteger, nullable=True),
-        Column("segment_length", BigInteger, nullable=True),
-    ]
-
-
-def data_tables(
-    metadata: MetaData, *, sqlite: bool
-) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
-    """Define ``data_item``, ``data_item_use``, ``data_record_node``, ``data_segment``, ``data_job_directory``,
-    ``data_scenario``, ``data_record_loss``, ``data_collection``, ``data_scenario_hold``, ``data_item_set``,
-    ``data_deleted_item``, ``data_evaluation_call_total``, ``data_evaluation_call_total_fill``,
-    ``data_task_digest_move`` and ``data_task_digest_cursor`` in ``metadata``. ``data_task_digest_move`` has one row
-    for each ``TaskDigestMove``, with the time of the move; ``data_task_digest_cursor`` has at most one row, ``id`` 1,
-    with ``through_sequence``, the cursor of ``move_task_digests``. The partial index ``data_item_task_by_sequence``
-    orders the task items by sequence for it.
-    ``data_evaluation_call_total`` has one row for each attempt and ``Caller`` of an evaluation rollout with a counted
-    call: the key ``CALL_TOTAL_KEY``, where ``scenario`` is the origin of the calls, and the ``EvaluationCallTotals``
-    of these calls in ``CALL_TOTAL_COLUMNS``, with ``call_count`` from 1. ``data_evaluation_call_total_fill`` has at
-    most one row, ``id`` 1: ``end_sequence``, the largest item sequence when a store first kept the totals, and
-    ``through_sequence``, from 0 to ``end_sequence``, up to which ``fill_call_totals`` counted the earlier calls. A
-    call is counted when its sequence is at most ``through_sequence`` or above ``end_sequence``. ``data_deleted_item`` has the columns of ``data_item`` and
-    ``deleted_at``, one row per deleted item (``DataStore.delete``): the row that the item had, and the time of the
-    delete in seconds since the epoch. Its ``sequence`` is the item's, not a new one. ``data_item_set`` has one row
-    for each set that an item is in (``held_sets``): the owner, the
-    set's kind and name, and the item's sequence and ID. It changes with the item's metadata in one transaction.
-    ``data_scenario_hold`` has one row per hold of a set by a scenario of an owner, with the set's kind and name and
-    the hold's split (``DataStore.hold``); a scenario can hold one benchmark in both splits. ``data_collection`` has one row
-    per ``TaskCollection`` of an owner, with its JSON. ``data_scenario`` has the current generation of each
-    scenario of an owner (``DataStore.scenario_generation``). ``data_record_loss`` has the ``RecordLoss`` of each
-    origin scenario of an owner whose record items ``prune_records`` deleted. ``data_job_directory`` has the key of each job data directory and the time that a job last used it.
-
-    ``sequence`` orders the items as they arrived. ``data_item_use`` has one row per use of an item by a
-    scenario, with its split and its held set: the name of the held benchmark or trajectory set that gives the use,
-    or "" for the use of the item's own ``scenarios`` metadata. Its own ``sequence`` orders the uses as they began, and a use whose split
-    changes is a new row (``DataStore.scenario_items``). ``item_sequence`` is the ``sequence`` of the used item, so
-    that a query of the items that a scenario uses reads them in item order from the index ``data_item_use_by_item``.
-    ``content_json`` is the canonical JSON of a trajectory's or a
-    record's content, and NULL for a task. ``message_field`` names the message list of a record payload that the
-    item's trajectory node keeps (``call_shape``); the content then holds an empty payload. It is NULL for an
-    item without one. ``request_type`` is a record's request type, from its content, and NULL for another kind.
-    ``metadata_json`` is the item's metadata. ``data_record_node`` is the node table of ``TrajectoryNodes``,
-    scoped by ``owner``; a node's sequence is its item's, and its scenario the item's link scope
-    (``record_link_scope``).
-
-    The ``SEGMENT_COLUMNS`` of ``data_item`` and ``data_record_node`` are NULL, or the segment line that holds the
-    content of the row: then ``content_json`` of the item, or the JSON columns of the node, are NULL.
-    ``data_segment`` has one row per segment that the store wrote: its owner, ID, creation time in seconds since the
-    epoch and size.
-    """
-    sequence = (
-        Column("sequence", Integer, primary_key=True)
-        if sqlite
-        else Column("sequence", BigInteger, Identity(), primary_key=True)
-    )
-    items = Table(
-        "data_item",
-        metadata,
-        sequence,
-        *item_columns(),
-        UniqueConstraint("owner", "item_id"),
-        Index("data_item_by_segment", "owner", "segment_id"),
-        Index("data_item_by_kind", "owner", "kind", "sequence"),
-        # SQLite reuses the largest rowid after a delete without it; other dialects ignore the option.
-        sqlite_autoincrement=sqlite,
-    )
-    is_task = items.c.kind == "task"
-    Index("data_item_task_by_sequence", items.c.sequence, sqlite_where=is_task, postgresql_where=is_task)
-    uses = Table(
-        USES_TABLE,
-        metadata,
-        (
-            Column("sequence", Integer, primary_key=True)
-            if sqlite
-            else Column("sequence", BigInteger, Identity(), primary_key=True)
-        ),
-        Column("owner", Text, nullable=False),
-        Column("item_id", Text, nullable=False),
-        Column("scenario", Text, nullable=False),
-        Column("held_set", Text, nullable=False),
-        Column("split", String(8), nullable=False),
-        Column("item_sequence", BigInteger, nullable=False),
-        UniqueConstraint("owner", "item_id", "scenario", "held_set", "split"),
-        Index("data_item_use_by_scenario", "owner", "scenario", "sequence"),
-        Index("data_item_use_by_item", "owner", "scenario", "item_sequence"),
-        sqlite_autoincrement=sqlite,
-    )
-    holds = Table(
-        "data_scenario_hold",
-        metadata,
-        Column("owner", Text, nullable=False),
-        Column("scenario", Text, nullable=False),
-        Column("kind", String(16), nullable=False),
-        Column("name", Text, nullable=False),
-        Column("split", String(8), nullable=False),
-        PrimaryKeyConstraint("owner", "scenario", "kind", "name", "split"),
-        Index("data_scenario_hold_by_set", "owner", "kind", "name"),
-    )
-    nodes = trajectory_node_table(metadata, "data_record_node", Column("owner", Text, primary_key=True), segments=True)
-    segments = Table(
-        "data_segment",
-        metadata,
-        Column("owner", Text, nullable=False),
-        Column("segment_id", Text, nullable=False),
-        Column("created_at", Float, nullable=False),
-        Column("byte_count", BigInteger, nullable=False),
-        PrimaryKeyConstraint("owner", "segment_id"),
-    )
-    job_directories = Table(
-        "data_job_directory",
-        metadata,
-        Column("key", String(64), primary_key=True),
-        Column("last_used_at", Float, nullable=False),
-    )
-    generations = Table(
-        "data_scenario",
-        metadata,
-        Column("owner", Text, nullable=False),
-        Column("scenario", Text, nullable=False),
-        Column("generation", String(32), nullable=False),
-        PrimaryKeyConstraint("owner", "scenario"),
-    )
-    losses = Table(
-        "data_record_loss",
-        metadata,
-        Column("owner", Text, nullable=False),
-        Column("scenario", Text, nullable=False),
-        Column("record_count", BigInteger, nullable=False),
-        Column("body_bytes", BigInteger, nullable=False),
-        Column("first_sequence", BigInteger, nullable=False),
-        Column("last_sequence", BigInteger, nullable=False),
-        PrimaryKeyConstraint("owner", "scenario"),
-    )
-    # The calls of one evaluation are read by their evaluation_id, a page at a time in sequence order
-    # (``SQLDataStore.query``). With ``sequence`` in the index, a page reads only its own rows, not every row of the
-    # evaluation.
-    Index(
-        "data_item_by_evaluation_sequence",
-        items.c.owner,
-        item_evaluation_id(items, sqlite=sqlite),
-        items.c.sequence,
-    )
-    if not sqlite:
-        # A query of an ID prefix reads the range of its IDs in code point order (``item_id_prefix``). The unique
-        # index of (owner, item_id) has the database's collation, whose order is another one.
-        Index("data_item_by_item_id", items.c.owner, items.c.item_id.collate("C"))
-    # Record retention (``SQLDataStore.prune_records``) counts the bytes of the record items of the source inference
-    # and of the nodes of the scenarios' own calls, then reads those items in sequence order. The partial indexes
-    # hold only these rows, so that the counts parse no metadata and read no row of an evaluation call.
-    inference = item_is_inference(items, sqlite=sqlite)
-    Index("data_item_of_inference", items.c.sequence, sqlite_where=inference, postgresql_where=inference)
-    own_calls = node_of_scenario_call(nodes)
-    Index("data_record_node_scenario_bytes", nodes.c.body_bytes, sqlite_where=own_calls, postgresql_where=own_calls)
-    collections = Table(
-        "data_collection",
-        metadata,
-        Column("owner", Text, nullable=False),
-        Column("name", Text, nullable=False),
-        Column("collection_json", Text, nullable=False),
-        PrimaryKeyConstraint("owner", "name"),
-    )
-    # A page of a set reads its rows in item order, and a delete of an item finds the rows of its sets.
-    item_sets = Table(
-        "data_item_set",
-        metadata,
-        Column("owner", Text, nullable=False),
-        Column("kind", String(16), nullable=False),
-        Column("name", Text, nullable=False),
-        Column("sequence", BigInteger, nullable=False),
-        Column("item_id", Text, nullable=False),
-        PrimaryKeyConstraint("owner", "kind", "name", "sequence"),
-        Index("data_item_set_by_item", "owner", "item_id"),
-    )
-    deleted = Table(
-        "data_deleted_item",
-        metadata,
-        Column("sequence", BigInteger, nullable=False),
-        *item_columns(),
-        Column("deleted_at", Float, nullable=False),
-        PrimaryKeyConstraint("owner", "item_id"),
-        Index("data_deleted_item_by_sequence", "owner", "sequence"),
-        Index("data_deleted_item_by_segment", "owner", "segment_id"),
-        Index("data_deleted_item_by_time", "deleted_at"),
-    )
-    call_totals = Table(
-        "data_evaluation_call_total",
-        metadata,
-        Column("owner", Text, nullable=False),
-        Column("scenario", Text, nullable=False),
-        Column("evaluation_id", Text, nullable=False),
-        Column("task_index", Integer, nullable=False),
-        Column("repeat", Integer, nullable=False),
-        Column("attempt", Integer, nullable=False),
-        Column("caller", String(16), nullable=False),
-        *(Column(name, BigInteger, nullable=False) for name, _ in CALL_TOTAL_COLUMNS),
-        PrimaryKeyConstraint(*CALL_TOTAL_KEY),
-    )
-    call_total_fill = Table(
-        "data_evaluation_call_total_fill",
-        metadata,
-        Column("id", Integer, primary_key=True, autoincrement=False),
-        Column("end_sequence", BigInteger, nullable=False),
-        Column("through_sequence", BigInteger, nullable=False),
-    )
-    task_digest_moves = Table(
-        "data_task_digest_move",
-        metadata,
-        Column("owner", Text, nullable=False),
-        Column("item_id", Text, nullable=False),
-        Column("older_digest", String(64), nullable=False),
-        Column("digest", String(64), nullable=False),
-        Column("moved_at", Float, nullable=False),
-        PrimaryKeyConstraint("owner", "item_id", "older_digest"),
-    )
-    task_digest_cursor = Table(
-        "data_task_digest_cursor",
-        metadata,
-        Column("id", Integer, primary_key=True, autoincrement=False),
-        Column("through_sequence", BigInteger, nullable=False),
-    )
-    return (
-        items,
-        uses,
-        nodes,
-        segments,
-        job_directories,
-        generations,
-        losses,
-        collections,
-        holds,
-        item_sets,
-        deleted,
-        call_totals,
-        call_total_fill,
-        task_digest_moves,
-        task_digest_cursor,
-    )
-
-
-class UsesWithHeldSets(SchemaStep):
-    """Version 1 to 2 of the data tables (RFC #1420): the uses of items by scenarios move from
-    ``data_item_scenario`` to ``data_item_use``, which also has the held set of a use.
-
-    Version 1 had one use for each item and scenario, of the item's own ``scenarios`` metadata, so each copied use
-    has no held set. The sequences are new, and their order is the earlier one, so a trainer reads its samples in
-    the same order. Each copied use has the sequence of its item (``UseItemSequences``); a use of no item gives no
-    row, as no query found its item.
-    """
-
-    def apply(self, connection: Connection, schema: str | None) -> None:
-        tables = MetaData(schema=schema)
-        earlier = Table(
-            "data_item_scenario",
-            tables,
-            Column("sequence", BigInteger),
-            Column("owner", Text),
-            Column("item_id", Text),
-            Column("scenario", Text),
-            Column("split", String(8)),
-        )
-        uses = Table(
-            USES_TABLE,
-            tables,
-            Column("owner", Text),
-            Column("item_id", Text),
-            Column("scenario", Text),
-            Column("held_set", Text),
-            Column("split", String(8)),
-            Column("item_sequence", BigInteger),
-        )
-        items = Table(
-            "data_item", tables, Column("sequence", BigInteger), Column("owner", Text), Column("item_id", Text)
-        )
-        rows = select(
-            earlier.c.owner, earlier.c.item_id, earlier.c.scenario, literal(""), earlier.c.split, items.c.sequence
-        ).join(items, (items.c.owner == earlier.c.owner) & (items.c.item_id == earlier.c.item_id))
-        connection.execute(
-            insert(uses).from_select(
-                ["owner", "item_id", "scenario", "held_set", "split", "item_sequence"],
-                rows.order_by(earlier.c.sequence),
-            )
-        )
-        earlier.drop(connection)
-
-
-class ItemIdIndex(SchemaStep):
-    """Version 2 to 3 of the data tables: on PostgreSQL, ``data_item`` gets the index ``data_item_by_item_id`` of
-    (``owner``, ``item_id`` in the "C" collation), so that a query of an ID prefix reads only the rows of its range
-    (``item_id_prefix``). On SQLite nothing changes: the unique index of (``owner``, ``item_id``) is in that order.
-    """
-
-    def apply(self, connection: Connection, schema: str | None) -> None:
-        if connection.dialect.name == "sqlite":
-            return
-        items = Table("data_item", MetaData(schema=schema), Column("owner", Text), Column("item_id", Text))
-        Index("data_item_by_item_id", items.c.owner, items.c.item_id.collate("C")).create(connection)
-
-
-class ItemSets(SchemaStep):
-    """Version 3 to 4 of the data tables: a trajectory can be in many trajectory sets, as a task in many benchmarks,
-    and ``data_item_set`` holds the sets of each item.
-
-    The ``set_id`` of a trajectory's metadata, when it is a non-empty string, becomes ``trajectory_sets``, a list of
-    that one name, and leaves the metadata. A trajectory sample that a scenario's stage made from its records
-    (``origin`` with a ``component``) joins the set ``samples:<scenario>`` (``record_samples_set``).
-    ``data_item_set`` then gets one row for each set of each task and trajectory: the names of its ``benchmarks`` or
-    ``trajectory_sets``. The step reads the items a page at a time, and parses only the metadata whose text has one
-    of these keys.
-    """
-
-    def apply(self, connection: Connection, schema: str | None) -> None:
-        tables = MetaData(schema=schema)
-        items = Table(
-            "data_item",
-            tables,
-            Column("sequence", BigInteger),
-            Column("owner", Text),
-            Column("item_id", Text),
-            Column("kind", String(16)),
-            Column("metadata_json", Text),
-        )
-        item_sets = Table(
-            "data_item_set",
-            tables,
-            Column("owner", Text),
-            Column("kind", String(16)),
-            Column("name", Text),
-            Column("sequence", BigInteger),
-            Column("item_id", Text),
-        )
-        set_keys = {"task": ("benchmark", "benchmarks"), "trajectory": ("trajectory_set", "trajectory_sets")}
-        keyed = or_(
-            *(
-                items.c.metadata_json.contains(f'"{key}"')
-                for key in ("set_id", "benchmarks", "trajectory_sets", "component")
-            )
-        )
-        after = 0
-        while rows := connection.execute(
-            select(items.c.sequence, items.c.owner, items.c.item_id, items.c.kind, items.c.metadata_json)
-            .where(items.c.sequence > after, items.c.kind.in_(list(set_keys)), keyed)
-            .order_by(items.c.sequence)
-            .limit(MAX_QUERY_LIMIT)
-        ).all():
-            rewritten: list[dict[str, Any]] = []
-            members: list[dict[str, Any]] = []
-            for row in rows:
-                metadata = json.loads(row.metadata_json)
-                joined: list[str] = []
-                if row.kind == "trajectory":
-                    name, origin = metadata.get("set_id"), metadata.get("origin")
-                    if isinstance(name, str) and name:
-                        metadata.pop("set_id")
-                        joined.append(name)
-                    if isinstance(origin, dict) and "component" in origin:
-                        joined.append(f"samples:{origin['scenario']}")
-                if joined:
-                    metadata["trajectory_sets"] = joined
-                    rewritten.append({"row_sequence": row.sequence, "metadata_json": canonical_json(metadata)})
-                set_kind, key = set_keys[row.kind]
-                names = metadata.get(key)
-                members.extend(
-                    {
-                        "owner": row.owner,
-                        "kind": set_kind,
-                        "name": name,
-                        "sequence": row.sequence,
-                        "item_id": row.item_id,
-                    }
-                    for name in dict.fromkeys(names if isinstance(names, list) else [])
-                    if isinstance(name, str) and name
-                )
-            if rewritten:
-                connection.execute(
-                    update(items)
-                    .where(items.c.sequence == bindparam("row_sequence"))
-                    .values(metadata_json=bindparam("metadata_json")),
-                    rewritten,
-                )
-            if members:
-                connection.execute(insert(item_sets), members)
-            after = rows[-1].sequence
-
-
-class UseItemSequences(SchemaStep):
-    """Version 4 to 5 of the data tables: each row of ``data_item_use`` gets ``item_sequence``, the sequence of its
-    item, and the index ``data_item_use_by_item`` of (``owner``, ``scenario``, ``item_sequence``). A query of the
-    items that a scenario uses then reads them in item order from that index (``SQLDataStore.filtered``), and no
-    longer reads every item of the owner that the other filters give.
-
-    The step deletes the uses of no item first: no query found their items. A table that this upgrade made at the
-    current layout, from version 1, has the column and the index already, and the step changes nothing in it.
-    SQLite adds a ``NOT NULL`` column only with a default, so there the column has the default 0, which no write
-    uses.
-    """
-
-    def apply(self, connection: Connection, schema: str | None) -> None:
-        if any(column["name"] == "item_sequence" for column in inspect(connection).get_columns(USES_TABLE, schema)):
-            return
-        tables = MetaData(schema=schema)
-        uses = Table(
-            USES_TABLE,
-            tables,
-            Column("owner", Text),
-            Column("item_id", Text),
-            Column("scenario", Text),
-            Column("item_sequence", BigInteger),
-        )
-        items = Table(
-            "data_item", tables, Column("sequence", BigInteger), Column("owner", Text), Column("item_id", Text)
-        )
-        item_of_use = (items.c.owner == uses.c.owner) & (items.c.item_id == uses.c.item_id)
-        connection.execute(delete(uses).where(~exists().where(item_of_use)))
-        name = connection.dialect.identifier_preparer.format_table(uses)
-        sqlite = connection.dialect.name == "sqlite"
-        connection.exec_driver_sql(
-            f"ALTER TABLE {name} ADD COLUMN item_sequence BIGINT" + (" NOT NULL DEFAULT 0" if sqlite else "")
-        )
-        connection.execute(
-            update(uses).values(item_sequence=select(items.c.sequence).where(item_of_use).scalar_subquery())
-        )
-        if not sqlite:
-            connection.exec_driver_sql(f"ALTER TABLE {name} ALTER COLUMN item_sequence SET NOT NULL")
-        Index("data_item_use_by_item", uses.c.owner, uses.c.scenario, uses.c.item_sequence).create(connection)
-
-
-class RetentionIndexes(SchemaStep):
-    """Version 5 to 6 of the data tables: the partial indexes ``data_item_of_inference`` of the record items of the
-    source inference (``item_is_inference``) and ``data_record_node_scenario_bytes`` of the nodes of the scenarios'
-    own calls (``node_of_scenario_call``). Record retention counts and reads these rows from them. ``data_item``
-    is in every version. A database of version 1 can lack ``data_record_node``: this upgrade then made it at the
-    current layout, with its index, and the step leaves that index.
-    """
-
-    def apply(self, connection: Connection, schema: str | None) -> None:
-        sqlite = connection.dialect.name == "sqlite"
-        tables = MetaData(schema=schema)
-        items = Table(
-            "data_item",
-            tables,
-            Column("sequence", BigInteger),
-            Column("kind", String(16)),
-            Column("metadata_json", Text),
-        )
-        nodes = Table("data_record_node", tables, Column("scenario", Text), Column("body_bytes", BigInteger))
-        inference = item_is_inference(items, sqlite=sqlite)
-        own_calls = node_of_scenario_call(nodes)
-        Index("data_item_of_inference", items.c.sequence, sqlite_where=inference, postgresql_where=inference).create(
-            connection
-        )
-        Index(
-            "data_record_node_scenario_bytes", nodes.c.body_bytes, sqlite_where=own_calls, postgresql_where=own_calls
-        ).create(connection, checkfirst=True)
-
-
-class DeletedItems(SchemaStep):
-    """Version 6 to 7 of the data tables: a delete keeps the item in ``data_deleted_item``, which ``upgrade_schema``
-    makes, empty. The step moves no row. The version changes all the same, so that an earlier Reef refuses the
-    tables: it would delete the segments that only deleted items use."""
-
-    def apply(self, connection: Connection, schema: str | None) -> None:
-        return None
-
-
-class TaskDigestMoves(SchemaStep):
-    """Version 7 to 8 of the data tables: ``data_task_digest_move`` and ``data_task_digest_cursor``, which
-    ``upgrade_schema`` makes, empty, and the partial index ``data_item_task_by_sequence`` of the task items, which the
-    step makes. ``move_task_digests`` reads and writes them. An earlier Reef refuses the tables: it would give a moved
-    task item's files under the older digest again, and the data store would refuse its retried create."""
-
-    def apply(self, connection: Connection, schema: str | None) -> None:
-        items = Table("data_item", MetaData(schema=schema), Column("sequence", BigInteger), Column("kind", String(16)))
-        is_task = items.c.kind == "task"
-        Index("data_item_task_by_sequence", items.c.sequence, sqlite_where=is_task, postgresql_where=is_task).create(
-            connection, checkfirst=True
-        )
-
-
-#: The steps of the data tables, in the order of their versions: step ``n`` upgrades version ``n``.
-DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
-    UsesWithHeldSets(),
-    ItemIdIndex(),
-    ItemSets(),
-    UseItemSequences(),
-    RetentionIndexes(),
-    DeletedItems(),
-    TaskDigestMoves(),
-)
 
 
 def deleted_item(row: RowMapping) -> DeletedItem:
@@ -3247,5 +2666,4 @@ __all__ = [
     "PostgresDataStoreSettings",
     "SQLDataStore",
     "SQLiteDataStore",
-    "data_tables",
 ]
