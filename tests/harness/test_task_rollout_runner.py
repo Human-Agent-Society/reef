@@ -34,6 +34,7 @@ from reef.harness.harbor.rollouts import (
     TaskRolloutError,
     TaskRolloutRunner,
     bound_agent,
+    call_aborted,
     main,
     rewards_of,
     rollout_reward,
@@ -755,6 +756,21 @@ def test_call_answered_refuses_a_stream_error_an_abort_and_an_error_finish(
     response: dict[str, object], streamed: bool, answered: bool
 ) -> None:
     assert call_answered(200, response, streamed=streamed) is answered
+
+
+@pytest.mark.parametrize(
+    ("response", "aborted"),
+    [
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "abort"}]}, True),
+        ({**MESSAGE_ANSWER, "meta_info": {"finish_reason": "abort"}}, True),
+        # vLLM ends an aborted OpenAI response with the status cancelled.
+        ({**RESPONSE_ANSWER, "status": "cancelled"}, True),
+        ({**RESPONSE_ANSWER, "status": "failed"}, False),
+        (CHAT_ANSWER, False),
+    ],
+)
+def test_a_call_is_aborted_when_its_response_names_an_engine_abort(response: dict[str, object], aborted: bool) -> None:
+    assert call_aborted(response) is aborted
 
 
 def test_a_chat_stream_with_an_error_event_after_its_last_chunk_is_not_answered() -> None:

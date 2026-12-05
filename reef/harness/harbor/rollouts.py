@@ -222,10 +222,18 @@ def task_identity(task_path: Path) -> dict[str, str]:
     return identity
 
 
+def call_aborted(response: Mapping[str, object]) -> bool:
+    """Whether the captured ``response`` of a model call reports an engine abort: ``inference_aborted``, or an OpenAI
+    response (``object`` ``response``) with ``status`` ``cancelled``, which is how vLLM ends an aborted one."""
+    return inference_aborted(response) or (
+        response.get("object") == "response" and response.get("status") == "cancelled"
+    )
+
+
 def unanswered_ending(turn: Mapping[str, object]) -> str:
     """How a captured call that answered 200 but is not ``answered`` ended: an engine abort, or no complete answer."""
     response = turn.get("response")
-    if isinstance(response, Mapping) and inference_aborted(response):
+    if isinstance(response, Mapping) and call_aborted(response):
         return "answered 200 and the engine aborted it"
     return "answered 200 and ended without a complete answer"
 
@@ -298,8 +306,8 @@ class TaskRollout:
     all calls. If the trial returned an error, the final call also counts. ``model_calls_answered`` has one entry
     for each status: whether that call is answered (``call_answered``). Other runners leave both tuples empty.
 
-    ``aborted_calls`` counts the captured calls whose response reports an engine abort (``inference_aborted``), an
-    int of at least 0. Such a call is not answered, so it is not in ``turns``; training reads the count because an
+    ``aborted_calls`` counts the captured calls whose response reports an engine abort (``call_aborted``), an int
+    of at least 0. Such a call is not answered, so it is not in ``turns``; training reads the count because an
     abort anywhere in the rollout, not only in its final call, means the engine stopped the rollout's policy.
     """
 
@@ -658,7 +666,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         else:
             statuses, calls_answered = (), ()
         aborted_calls = sum(
-            isinstance(turn.get("response"), Mapping) and inference_aborted(turn["response"]) for turn in turns
+            isinstance(turn.get("response"), Mapping) and call_aborted(turn["response"]) for turn in turns
         )
         return TaskRollout(
             task_path=task_path,
