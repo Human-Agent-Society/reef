@@ -728,12 +728,8 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
                 )
                 return
             except (ServiceBusyException, RateLimitException) as exc:
-                # E2B keeps no outcome for a refusal that it marks retryable (Should-Retry: true), such as "no nodes
-                # available", and runs the next call with the key again. A later call keeps the key: an earlier call
-                # with it can have made the sandbox, for example one whose reply a gateway lost before a 503 of E2B's
-                # idempotency store. E2B then gives that sandbox, and makes no second one. E2B gives a refusal that it
-                # kept (Should-Retry: false) to each later call with the key. E2B keeps it because its call can have
-                # made a change, so a call with a new key could make a second sandbox.
+                # A later call keeps the key: an earlier call with it can have made the sandbox, as one whose reply a
+                # gateway lost before a 503 of E2B's idempotency store. E2B runs a retryable refusal again.
                 raise SandboxCapacityError(f"the sandbox service has no capacity now: {exc}") from exc
             except httpx.TimeoutException as exc:
                 # The service holds the create call while it places the sandbox. A service that adds workers can

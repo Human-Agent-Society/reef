@@ -13,7 +13,7 @@ from aiohttp.test_utils import TestServer
 
 #: What the stand-in does for a create call:
 #: - ``unavailable`` answers 503 with ``Should-Retry: true``, whatever the call's key, and runs nothing, as E2B does
-#:   when its idempotency store fails before it reads the key; the other values are for a call that the stand-in runs;
+#:   when its idempotency store cannot reserve the key; the other values are for a call that the stand-in runs;
 #: - ``create`` makes a sandbox and answers 201;
 #: - ``lost-reply`` makes a sandbox, keeps its 201 for the key, and answers 502, as a gateway that lost the reply;
 #: - ``dropped-reply`` makes a sandbox, keeps its 201 for the key, and closes the connection without an answer;
