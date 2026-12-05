@@ -1,8 +1,9 @@
 """The tables of the SQL data store (``SQLDataStore``) and the steps that upgrade them.
 
-``data_tables`` defines the tables of the store and their indexes. The column expressions here (``item_evaluation_id``,
-``item_id_prefix``, ``use_id_prefix``, ``item_is_inference`` and ``node_of_scenario_call``) have the form of an index,
-so that the queries of the store and the index definitions use the same expression. ``DATA_SCHEMA_STEPS`` upgrades
+``data_tables`` defines the tables of the store and their indexes. The column expressions here match these indexes.
+The index definitions and the queries of the store use the same ``item_evaluation_id``, ``item_is_inference`` and
+``node_of_scenario_call``, so that a query uses its index. ``item_id_prefix`` gives a condition that an index of the
+item IDs serves, and ``use_id_prefix`` a condition that no index of the uses serves. ``DATA_SCHEMA_STEPS`` upgrades
 the tables of an earlier version (``reef.storage.sql.schema_upgrades``).
 """
 
