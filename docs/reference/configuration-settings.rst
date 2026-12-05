@@ -614,6 +614,9 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.samples.generation-failure-limit`` : integer : 9
        The failed attempts of one generation, over all its rounds and restarts, that end it as failed: its pending candidates are rejected, and the next round starts a new generation.
 
+   ``recipe.samples.generation-retry-seconds`` : number : 300
+       The seconds that a round waits, after a round whose generation stayed incomplete, before it tries the generation again; a restart tries it at once.
+
    ``recipe.samples.generation-deadline-seconds`` : number : 1800
        The seconds that all attempts of one generation may take.
 

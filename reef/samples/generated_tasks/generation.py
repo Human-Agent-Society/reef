@@ -95,8 +95,8 @@ def newest_incomplete_generation(store: TaskStore) -> GenerationState | None:
     """Return the incomplete generation with the highest number, or None when every generation is complete.
 
     The next round finishes it before a new generation starts, whatever sessions wait. A store holds at most one
-    incomplete generation, except a store that older Reef wrote: its newest incomplete generation is the one that the
-    generator was called for last, so it goes first.
+    incomplete generation, except a store that older Reef wrote. There the newest one is usually the one that the
+    generator was called for last, whose offer a call for another generation would take as kept, so it goes first.
     """
     # The store returns its generations in generation order.
     return next((state for state in reversed(store.generations()) if not state.is_complete), None)
@@ -390,10 +390,12 @@ class GenerationRunner(BackgroundJobRunner):
         )
 
     def end_generation(self, job: GenerationJob, errors: tuple[str, ...]) -> GenerationOutcome:
-        """End the generation after its failed attempts ``errors``: save empty candidates if it has none, reject each
-        pending candidate with the reason, save the reason as ``ended/<g>``, and complete the generation. A candidate
-        that an earlier check published stays published, and its train tasks come back in the outcome. A repeated call
-        changes nothing."""
+        """End the generation as failed after its failed attempts ``errors``.
+
+        Save empty candidates if it has none, reject each pending candidate with the reason, save the reason as
+        ``ended/<g>``, and complete the generation. A candidate that an earlier check published stays published, and
+        its train tasks come back in the outcome. A repeated call changes nothing.
+        """
         if self.task_store is None:
             raise RuntimeError("a generation needs a task store")
         store, generation = self.task_store, job.generation

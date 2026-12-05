@@ -50,8 +50,11 @@ call reads each offer: an offer of another generation was kept, and its items be
 called generation was not kept, and its items go out again. A call that a deadline cancels, or that fails, writes no
 offer, and the next generate call takes its tasks again. Each item is in at most one offer, so no two generations
 keep it. A generation that ends after its failed attempts without saved candidates gets results of no task, before the
-next generate call; ``record_results`` then removes its offer, so its items go out again. Only if that delivery fails
-until the next generate call does that call take the offer as kept.
+next generate call; ``record_results`` then removes its offer, so its items go out again. If that delivery fails until
+the next generate call, that call takes the offer as kept. One case still loses an offer: a generation that saved its
+candidates and ended before their checks passed. Reef rejects them, so ``record_results`` gets their results and the
+next generate call takes the offer as kept, although no check ran. Telling those rejections apart needs a change of
+the ``TaskGenerator`` contract.
 
 Each start carries a request ID that the attempt gives: the SHA-256 of the generator, the run's source (the window
 of sessions) and the attempt (``start_request_id``). The service gives the run of an earlier start with the same

@@ -87,8 +87,10 @@ DEFAULT_REFILL_TASKS = 1
 DEFAULT_EVAL_FRACTION = 0.0
 DEFAULT_SPLIT_SEED = 0
 DEFAULT_GENERATION_ATTEMPTS = 3
-#: The failed attempts that end a generation: three rounds of the default attempts.
+#: The failed attempts that end a generation: three rounds of the default attempts, with a retry wait between them.
 DEFAULT_GENERATION_FAILURE_LIMIT = 9
+#: The wait before a round retries an incomplete generation, so that a short outage does not use up its attempts.
+DEFAULT_GENERATION_RETRY_SECONDS = 300.0
 DEFAULT_GENERATION_DEADLINE_SECONDS = 1800.0
 
 
@@ -151,6 +153,7 @@ class GeneratedTaskSettings(PluginSettings):
       ``name=value``.
     * ``min_source_records_per_round`` is an int from 0 to ``source_records_per_round``.
     * ``collect_interval_seconds`` is a non-negative number; 0 turns collection rounds off.
+    * ``generation_retry_seconds`` is a non-negative number.
     * ``generator`` is ``None`` or a ``TaskGenerator`` reference ``{module, config}``.
     * ``eval_fraction`` is a number in [0, 1]; ``split_seed`` an int.
     * ``generation_attempts``, ``generation_failure_limit`` and ``generation_deadline_seconds`` are positive.
@@ -231,6 +234,13 @@ class GeneratedTaskSettings(PluginSettings):
             "pending candidates are rejected, and the next round starts a new generation."
         ),
     )
+    generation_retry_seconds: float = config_option(
+        DEFAULT_GENERATION_RETRY_SECONDS,
+        help=(
+            "The seconds that a round waits, after a round whose generation stayed incomplete, before it tries the "
+            "generation again; a restart tries it at once."
+        ),
+    )
     generation_deadline_seconds: float = config_option(
         DEFAULT_GENERATION_DEADLINE_SECONDS, help="The seconds that all attempts of one generation may take."
     )
@@ -284,6 +294,8 @@ class GeneratedTaskSettings(PluginSettings):
             raise ValueError("generation_attempts and generation_deadline_seconds must be positive")
         if self.generation_failure_limit < 1:
             raise ValueError("generation_failure_limit must be positive")
+        if self.generation_retry_seconds < 0:
+            raise ValueError("generation_retry_seconds must be non-negative")
         if isinstance(self.eval_fraction, bool) or not 0 <= self.eval_fraction <= 1:
             raise ValueError("eval_fraction must be between 0 and 1")
         if isinstance(self.split_seed, bool) or not isinstance(self.split_seed, int):
@@ -592,7 +604,9 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
     records of its saved sources that the stage still holds and that no complete generation used. There can be fewer
     of them, or none: after retention, after the rounds limit released them, or in a store of older Reef. So after a
     ``generate`` call for a generation, the generator gets no call for another generation until the store saved the
-    candidates of that generation. Each round of an incomplete generation counts toward ``rounds``. After
+    candidates of that generation. After a round that left its generation incomplete, the next round waits
+    ``generation_retry_seconds`` (``next_due``), so a short outage does not use up the generation's attempts; a
+    restart tries at once. Each round of an incomplete generation counts toward ``rounds``. After
     ``generation_failure_limit`` failed attempts, over all its rounds and restarts, a generation ends as failed: its
     pending candidates are rejected, its sessions are released, and the status shows the reason
     (``task_generation.ended``). The next round starts a new generation.
@@ -626,6 +640,10 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
         self.collect_interval_seconds = settings.collect_interval_seconds
         # The monotonic time of the last round's end, or of the first advance; a collection round counts from it.
         self.last_round_ended_at: float | None = None
+        self.retry_seconds = settings.generation_retry_seconds
+        #: The monotonic time before which no round tries an incomplete generation again, after a round left it
+        #: incomplete; None when no round waits so.
+        self.retry_after: float | None = None
         self.running_round: TaskGenerationRound | None = None
         # The first round after a start is due at once.
         self.follow_at_once = True
@@ -683,6 +701,9 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
         #: Whether the task store holds an incomplete generation, which the next round finishes. The stage reads it
         #: from the store at a start and after each generation job.
         self.has_incomplete_generation = store is not None and newest_incomplete_generation(store) is not None
+        #: The generations that ended after their failed attempts, with the reason, read from the store at a start
+        #: and after each generation job.
+        self.ended_generations = {} if store is None else ended_generations(store)
         if store is not None:
             saved = rollout_results(store)
             stored = {} if self.trainer_samples is None else task_items(self.trainer_samples)
@@ -750,6 +771,8 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
         """Whether the next round should start at the monotonic time ``now``."""
         if self.rounds_stopped or self.running_round is not None:
             return False
+        if self.retry_after is not None and now < self.retry_after:
+            return False
         # A round that finishes an incomplete generation does not wait for new sessions. A collection round does not
         # either: it takes the tasks that the generator made since the last round.
         collection_due = (
@@ -781,6 +804,8 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
             self.follow_at_once = not result.made_train_tasks
             if result.counts:
                 self.completed_rounds += 1
+            if result.retry:
+                self.retry_after = now + self.retry_seconds
             if result.retry and finished is not None and not self.rounds_stopped:
                 # The sessions wait again, before the later ones, for the round that finishes the generation.
                 self.waiting_sources = [*finished.sources, *self.waiting_sources]
@@ -805,6 +830,7 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
             return
         self.waiting_sources = [source for source in self.waiting_sources if source not in sources]
         self.running_round = generation_round
+        self.retry_after = None
         self.next_round += 1
         self.follow_at_once = False
         # The task jobs of the round's tasks count toward the next one.
@@ -832,6 +858,12 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
     def background_jobs_running(self) -> bool:
         """Return True while a round runs: its end can start the next round without a new record."""
         return self.running_round is not None or super().background_jobs_running()
+
+    def next_due(self) -> float | None:
+        """The time at which a round may try an incomplete generation again, while no round runs; else None."""
+        if self.rounds_stopped or self.running_round is not None:
+            return None
+        return self.retry_after
 
     def made_samples(self) -> tuple[tuple[str, TaskSample], ...]:
         """The samples of published train tasks that the pipeline has not stored, each named by ``sample_name``:
@@ -905,6 +937,7 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
             self.generation_in_flight = None
             if self.task_store is not None:
                 self.has_incomplete_generation = newest_incomplete_generation(self.task_store) is not None
+                self.ended_generations = ended_generations(self.task_store)
             if isinstance(outcome, Failed):
                 self.last_error = f"{outcome.receipt} did not finish; see the service log"
                 logger.error("generated-task %s failed on scenario %r", outcome.receipt, self.scenario)
@@ -954,7 +987,7 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
                 "completed": self.completed_rounds,
                 "of": self.rounds,
                 "last_error": self.last_error,
-                "ended": {} if store is None else ended_generations(store),
+                "ended": self.ended_generations,
             },
             **self.task_training.status(),
         }

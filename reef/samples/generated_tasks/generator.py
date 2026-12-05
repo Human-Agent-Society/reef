@@ -238,11 +238,11 @@ class TaskGenerator(Plugin, ABC):
         the tasks of one call, also after a failed save or a restart, and
         calls it for another generation only after that. The exception is a
         generation that ends after ``generation_failure_limit`` failed
-        attempts: :meth:`record_results` gets the results of its candidates,
-        none when it saved no candidate, before the next call unless that
-        delivery fails. A call again can
-        hold fewer source records, or none: after retention deleted some, or
-        after the rounds limit released them.
+        attempts without saved candidates: :meth:`record_results` gets no
+        result for it, before the next call unless that delivery fails. An
+        ended generation's saved candidates that no check passed are rejected.
+        A call again can hold fewer source records, or none: after retention
+        deleted some, or after the rounds limit released them.
         """
 
     @abstractmethod

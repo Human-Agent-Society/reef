@@ -92,7 +92,9 @@ deadline cancels, or that fails, gives its tasks to the next generation call, an
 Reef calls the generator for another generation only after it saved the candidates of the last one, also after a
 failed save or a restart. So the generator takes a generation's tasks as saved when the next call is for another
 generation. A generation that ends after `generation-failure-limit` failed attempts without saved candidates gets
-results of no task first, so the generator releases its tasks and they go out again.
+results of no task first, so the generator releases its tasks and they go out again. One case still loses tasks: a
+generation that saved its candidates but ended before their checks passed. Reef rejects those candidates, and the
+generator takes them as delivered. `generation-retry-seconds` makes this need a long outage of the checks.
 
 A start that fails stops only its own generation. The start of an earlier generation that is still pending is tried
 again at each look after a failure that can pass. A refusal (4xx) ends it with an error in the log, and its sessions

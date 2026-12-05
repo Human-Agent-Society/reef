@@ -824,7 +824,7 @@ def replaying_trainer(
     rounds. A second call with the same ``tmp_path`` is a restart."""
     scenario_store, samples = scenario_session(tmp_path)
     sample_settings, batch_settings = stage_settings(
-        {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, **config}
+        {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, "generation_retry_seconds": 0, **config}
     )
 
     def stages(context: PipelineContext) -> TrainingPipeline:
@@ -1726,3 +1726,18 @@ def test_a_generation_at_its_failure_limit_ends_without_an_attempt_and_without_c
     assert task_generator.result_generations[0] == 0 and task_generator.results[0] == (), "no candidate, no result"
     assert [request.generation for request in task_generator.requests] == [1]
     restarted.close()
+
+
+def test_a_round_waits_the_retry_time_before_it_tries_an_incomplete_generation_again(tmp_path: Path) -> None:
+    task_generator = FailingGenerator()
+    p, _ = rounds(tmp_path, task_generator, generation_attempts=1, generation_retry_seconds=60)
+    stage = p.stage
+    assert isinstance(stage, GeneratedTaskStage)
+    stage.advance(1000.0)
+    stage.advance(1001.0)
+    assert len(task_generator.requests) == 1 and stage.next_due() == 1061.0
+    stage.advance(1060.0)
+    assert len(task_generator.requests) == 1, "a short outage does not use up the attempts"
+    stage.advance(1061.0)
+    assert len(task_generator.requests) == 2 and stage.next_due() is None
+    p.close()
