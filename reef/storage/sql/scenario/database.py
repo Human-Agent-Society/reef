@@ -47,7 +47,8 @@ class SQLScenarioDatabase(Closeable):
         result without assuming that every driver gives the INSERT rowcount."""
 
     def read_settings(self) -> ScenarioSettings:
-        """The scenario's settings; defaults when none are stored."""
+        """The scenario's settings; defaults when none are stored. ``samples_config`` is read under its key
+        ``samples_config``, or under ``record2sample_config``, where a Reef before RFC #1918 stored it."""
         table = self._settings.table
         with self._transaction(write=False) as connection:
             rows = connection.execute(select(table.c.name, table.c.value_json).where(self._settings.condition()))
@@ -59,12 +60,14 @@ class SQLScenarioDatabase(Closeable):
             owner=values.get("owner"),
             serving_config=ServingConfig.from_json(values.get("serving_config", {})),
             serves=values.get("serves", True),
-            samples_config=values.get("record2sample_config", {}),
+            samples_config=values.get("samples_config", values.get("record2sample_config", {})),
         )
 
     def write_settings(self, settings: ScenarioSettings) -> None:
         """Replace the stored settings in one transaction; a ``None`` setting, a true ``serves`` and an empty
-        ``samples_config`` are not stored, under its key ``record2sample_config``."""
+        ``samples_config`` are not stored. ``samples_config`` is stored under its key and under
+        ``record2sample_config``, so that a Reef before RFC #1918, which reads only the older key, reads it during a
+        rolling upgrade."""
         table = self._settings.table
         values = {
             "training_mode": settings.training_mode,
@@ -75,6 +78,7 @@ class SQLScenarioDatabase(Closeable):
             "owner": settings.owner,
             "serving_config": settings.serving_config.to_json() or None,
             "serves": None if settings.serves else False,
+            "samples_config": dict(settings.samples_config) or None,
             "record2sample_config": dict(settings.samples_config) or None,
         }
         rows = [
