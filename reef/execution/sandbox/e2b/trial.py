@@ -653,7 +653,8 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
         """Ask the sandbox service for the sandbox once: from the prepared image when the environment has one, by the
         end of the start time limit (``build_timeout_sec``) counted from ``start``, or from now before it
         (``start_prepared_image``); else from the environment's template (``create_from_template``). On AgentENV, each
-        create call waits for capacity and for its answer until ``create_deadline``, a ``time.monotonic()`` time."""
+        create call waits for capacity and for its answer until ``create_deadline``, a ``time.monotonic()`` time. On
+        hosted E2B, a create call waits until then for an earlier call with its key that still runs."""
         if self.prepared_image is None:
             await self.create_from_template(self._template_name, create_deadline)
             return
