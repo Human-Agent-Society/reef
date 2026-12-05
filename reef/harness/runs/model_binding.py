@@ -402,10 +402,24 @@ class ModelBinding:
 
 
 def writes_model_metadata(descriptor: AdapterDescriptor) -> bool:
-    """Whether a template of ``descriptor``'s model binding writes ``{model_metadata}``, the metadata of the bound
-    models by name, as the model catalog of ``codex`` does. Only then does a run's binding read the metadata."""
+    """Whether a key or a string value of a template of ``descriptor``'s model binding holds ``{model_metadata}``,
+    the metadata of the bound models by name, as the model catalog of ``codex`` does.
+
+    ``HarnessModels.served`` binds the configured metadata, or reads the provider's ``/models``, only for such an
+    adapter.
+    """
+
+    def holds_placeholder(value: Any) -> bool:
+        if isinstance(value, str):
+            return "{model_metadata}" in value
+        if isinstance(value, Mapping):
+            return any(holds_placeholder(key) or holds_placeholder(item) for key, item in value.items())
+        if isinstance(value, list):
+            return any(holds_placeholder(item) for item in value)
+        return False
+
     return any(
-        "{model_metadata}" in json.dumps(template["data"])
+        holds_placeholder(template["data"])
         for templates in descriptor.model_binding.values()
         for template in templates
     )

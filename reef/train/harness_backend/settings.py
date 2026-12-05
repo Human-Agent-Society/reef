@@ -84,8 +84,8 @@ class EvolutionSettings(Settings):
         default_factory=dict,
         help=(
             "Model metadata by exact model name: context_window, a positive token count, and reasoning, a"
-            " boolean. Only an adapter whose model binding writes {model_metadata}, such as codex, reads it, before"
-            " provider discovery."
+            " boolean. Reef binds it only for an adapter whose model binding writes {model_metadata}, such as"
+            " codex. Without an entry, Reef reads the metadata from the provider's /models."
         ),
     )
     state_dir: str = config_option(
