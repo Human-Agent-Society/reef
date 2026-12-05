@@ -100,13 +100,9 @@ def rollout_failed(item: WorkItem) -> bool:
 
 
 def rollout_cancelled(item: WorkItem) -> bool:
-    """Whether a cancel or a stop of its evaluation ended ``item``, and not the rollout's own work: also a rollout
-    that the cancel or the stop found parked for want of capacity (``CAPACITY_WAIT_ERROR``)."""
-    return (
-        rollout_ended(item)
-        and item.state == "failed"
-        and item.error in (CANCELLED_ERROR, FAILURES_ERROR, CAPACITY_WAIT_ERROR)
-    )
+    """Whether a cancel or a stop of its evaluation ended ``item``, and not the rollout's own work. A rollout that the
+    cancel or the stop found parked for want of capacity gets its error too (``clear_wait_marks``)."""
+    return rollout_ended(item) and item.state == "failed" and item.error in (CANCELLED_ERROR, FAILURES_ERROR)
 
 
 def rollout_waits(item: WorkItem) -> bool:
@@ -337,13 +333,20 @@ class EvaluationResults:
             if not changes:
                 self.stopped.wait(RESULT_POLL_SECONDS)
 
-    def clear_wait_marks(self, scenario: str, evaluation_id: str) -> None:
+    def clear_wait_marks(self, scenario: str, evaluation_id: str, error: str) -> None:
         """Take ``RETRY_WAIT_METADATA`` off each rollout of an evaluation whose items a cancel or a stop just ended
-        (``WorkQueue.cancel_items``), so that none of them waits. The rollouts are read after the cancel: a worker
-        parks only a rollout that it holds (``EvaluationRolloutWorker.defer``), and a cancelled one is final, so
-        this read finds every rollout that a worker parked before the cancel."""
+        with ``error`` (``WorkQueue.cancel_items``), so that none of them waits. A rollout that a retry or a resume
+        chose keeps the error of its last attempt. A rollout parked for want of capacity (``CAPACITY_WAIT_ERROR``)
+        gets ``error`` in the same change (``WorkQueue.relabel_failed``), as if the cancel had ended it queued, so
+        that ``rollout_cancelled`` and the evaluation's error say what ended it. The rollouts are read after the
+        cancel: a worker parks only a rollout that it holds (``EvaluationRolloutWorker.defer``), and a cancelled one
+        is final, so this read finds every rollout that a worker parked before the cancel."""
         for item in self.rollouts(evaluation_id, scenario, payload=False):
-            if item.metadata.get(RETRY_WAIT_METADATA) is True:
+            if item.metadata.get(RETRY_WAIT_METADATA) is not True:
+                continue
+            if item.error == CAPACITY_WAIT_ERROR:
+                self.queue.relabel_failed(EVALUATIONS_QUEUE, item.id, error, {RETRY_WAIT_METADATA: False})
+            else:
                 self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
 
     def settle_after(self, scenario: str, evaluation_id: str, due_at: float) -> None:
@@ -498,7 +501,7 @@ class EvaluationResults:
                 self.queue.cancel_items(
                     EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], ROLLOUTS_LOST_ERROR
                 )
-                self.clear_wait_marks(scenario, evaluation_id)
+                self.clear_wait_marks(scenario, evaluation_id, ROLLOUTS_LOST_ERROR)
                 lost = current.store.evaluations.fail(
                     evaluation_id, error=ROLLOUTS_LOST_ERROR, finished_at=time.time()
                 )
@@ -529,7 +532,7 @@ class EvaluationResults:
                 self.queue.cancel_items(
                     EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], FAILURES_ERROR
                 )
-                self.clear_wait_marks(scenario, evaluation_id)
+                self.clear_wait_marks(scenario, evaluation_id, FAILURES_ERROR)
                 stopped = current.store.evaluations.fail(evaluation_id, error=error, finished_at=time.time())
                 self.keep_progress(scenario, current.store.evaluations, stopped)
                 return

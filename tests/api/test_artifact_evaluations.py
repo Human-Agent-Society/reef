@@ -2111,6 +2111,46 @@ def test_a_resume_gives_parked_rollouts_a_fresh_deferral_count_also_when_they_wa
     asyncio.run(run())
 
 
+def test_a_retry_after_a_cancel_that_found_a_parked_rollout_ends_as_cancelled(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
+    evaluations = ArtifactEvaluations(dispatcher)
+    queue = dispatcher.queue
+    worker = EvaluationRolloutWorker(queue, LocalCandidateEndpoints(dispatcher.candidates), worker_id="w")
+
+    async def taken(evaluation_id: str) -> WorkItem:
+        for _ in range(200):
+            item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+            if item is not None:
+                return item
+            evaluations.results.settle("s", evaluation_id)
+            await asyncio.sleep(0.05)
+        raise AssertionError("no rollout entered the queue")
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
+            evaluation_id = evaluations.start("s", body).evaluation_id
+            # The first rollout fails; the second finds no capacity and waits. Then a client cancels.
+            first = await taken(evaluation_id)
+            queue.fail(EVALUATIONS_QUEUE, first.id, "w", "boom", retryable=False)
+            second = await taken(evaluation_id)
+            worker.defer(second, "waiting for sandbox capacity: full")
+            assert evaluations.cancel("s", evaluation_id).error == CANCELLED_ERROR
+            parked = queue.read(EVALUATIONS_QUEUE, second.id)
+            assert (parked.error, parked.metadata[RETRY_WAIT_METADATA]) == (CANCELLED_ERROR, False)
+            # A retry runs the failed rollout; the evaluation ends again as the cancel ended it.
+            route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
+            assert (await client.post(f"{route}/retry", headers=AUTH)).status == 202
+            again = await taken(evaluation_id)
+            assert again.id == first.id
+            queue.finish(EVALUATIONS_QUEUE, again.id, "w", {"score": RolloutScore(1.0).to_json()})
+            ended = await finished(client, evaluation_id)
+            assert (ended["state"], ended["error"]) == ("failed", CANCELLED_ERROR)
+
+    asyncio.run(run())
+
+
 def test_a_cancel_and_a_resume_right_after_a_park_leave_the_resumed_rollout_queued(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

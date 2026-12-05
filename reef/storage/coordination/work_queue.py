@@ -452,6 +452,15 @@ class WorkQueue(ABC):
         item, which takes one transaction for each item."""
 
     @abstractmethod
+    def relabel_failed(
+        self, queue: str, item_id: str, error: str, metadata: Mapping[str, JsonValue]
+    ) -> WorkItem | None:
+        """Give a ``failed`` item ``error``, a non-empty text, and set the keys of ``metadata`` in its metadata, in one
+        change, for the producer that added it: the producer learns later what ended the item. The state, payload,
+        progress, result, attempt counts and times do not change. Return the item, or None when it does not exist;
+        an item that is not ``failed`` does not change."""
+
+    @abstractmethod
     def retry(
         self,
         queue: str,

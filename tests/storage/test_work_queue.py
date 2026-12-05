@@ -272,6 +272,11 @@ def test_a_deferred_give_back_counts_apart_and_only_for_the_attempt_that_holds_t
     assert (parked.stopped_attempt_count, parked.deferred_attempt_count, parked.metadata["x"]) == (3, 2, True)
     # A retry resets the count, unless its producer keeps the deferrals of an item that waited for capacity. It sets
     # the metadata that its producer gives in the same change.
+    # Its producer can give the failed item another error and metadata in one change.
+    relabelled = queue.relabel_failed("jobs", "a", "stopped", {"x": False})
+    assert (relabelled.state, relabelled.error, relabelled.metadata["x"]) == ("failed", "stopped", False)
+    assert relabelled.ended_at == 102 and queue.relabel_failed("jobs", "missing", "stopped", {}) is None
+    queue.write_metadata("jobs", "a", "x", True)
     retried = queue.retry("jobs", "a", now=103, keep_deferrals=True, metadata={"x": False})
     assert (retried.state, retried.deferred_attempt_count, retried.metadata["x"]) == ("queued", 2, False)
     queue.take("jobs", "w", ["training_job:tinker"], now=104)

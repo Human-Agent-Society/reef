@@ -1415,6 +1415,25 @@ class SQLWorkQueue(WorkQueue):
                 metadata_json=canonical_json(written),
             )
 
+    def relabel_failed(
+        self, queue: str, item_id: str, error: str, metadata: Mapping[str, JsonValue]
+    ) -> WorkItem | None:
+        require_text(error, "error")
+        if RUN_SCOPE in metadata:
+            raise ValueError(f"{RUN_SCOPE} is reserved for queue assignments")
+        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+            item = self.row(connection, queue, item_id, lock=True)
+            if item is None or item.state != "failed":
+                return item
+            return self.write_item(
+                connection,
+                counter,
+                item,
+                time.time(),
+                error=error,
+                metadata_json=canonical_json({**item.metadata, **metadata}),
+            )
+
     def cancel(self, queue: str, item_id: str, error: str) -> WorkItem | None:
         require_text(error, "error")
         moment = time.time()
