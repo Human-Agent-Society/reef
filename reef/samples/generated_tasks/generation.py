@@ -83,12 +83,15 @@ def assigned_split(store: TaskStore, task: HarborTask, *, seed: int, eval_fracti
 # ---------------------------------------------------------------- store lookups
 
 
-def oldest_incomplete_generation(store: TaskStore) -> GenerationState | None:
-    """Return the incomplete generation with the lowest number, or None when every generation is complete.
+def newest_incomplete_generation(store: TaskStore) -> GenerationState | None:
+    """Return the incomplete generation with the highest number, or None when every generation is complete.
 
-    The next round finishes it before a new generation starts, whatever sessions wait.
+    The next round finishes it before a new generation starts, whatever sessions wait. A store holds at most one
+    incomplete generation, except a store that older Reef wrote: its newest incomplete generation is the one that the
+    generator was called for last, so it goes first.
     """
-    return next((state for state in store.generations() if not state.is_complete), None)
+    # The store returns its generations in generation order.
+    return next((state for state in reversed(store.generations()) if not state.is_complete), None)
 
 
 def completed_source_record_ids(store: TaskStore) -> frozenset[str]:

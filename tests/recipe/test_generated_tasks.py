@@ -62,7 +62,7 @@ from reef.samples.generated_tasks.samples import GeneratedTaskSamples, StoredGen
 from reef.samples.generated_tasks.training import train_task_names
 from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import TaskStorage
+from reef.storage.data.tasks import GenerationState, TaskStorage
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import ItemRecordStore, used_records_named
 from reef.storage.scenario.records import RecordStore
@@ -1550,18 +1550,19 @@ def test_a_generation_outcome_that_is_incomplete_holds_no_task_and_names_its_err
 ONE_ATTEMPT = {**SOURCES, "rounds": 5, "generation_attempts": 1, "min_source_records_per_round": 1}
 
 
-def stop_after_one_attempt(tmp_path: Path, task_generator: ScriptedGenerator, store_fails: bool = False) -> None:
-    """Run one attempt of generation 0 on session a, then stop the process before a retry. With ``store_fails``, the
+def stop_after_one_attempt(
+    tmp_path: Path, task_generator: ScriptedGenerator, monkeypatch: pytest.MonkeyPatch | None = None
+) -> None:
+    """Run one attempt of generation 0 on session a, then stop the process before a retry. With ``monkeypatch``, the
     save of the generation's candidates fails after ``generate`` returned them."""
     worker = DeferredWorker()
     p, _ = rounds(tmp_path, task_generator, worker=worker, **ONE_ATTEMPT)
-    store = p.stage.task_store
 
-    def failing_write_candidates(*, generation: int, directories: tuple[Path, ...]) -> Any:
+    def failing_write_candidates(*, generation: int, directories: tuple[Path, ...]) -> GenerationState:
         raise OSError(28, "No space left on device")
 
-    if store_fails:
-        store.write_candidates = failing_write_candidates
+    if monkeypatch is not None:
+        monkeypatch.setattr(p.stage.task_store, "write_candidates", failing_write_candidates)
     sessions(p, "a")
     p.ready(BATCH_SIZE)
     worker.finish()
@@ -1596,10 +1597,12 @@ def test_a_generation_whose_checks_never_ran_is_finished_after_a_restart_with_ot
     restarted.close()
 
 
-def test_a_generation_whose_candidates_were_not_saved_is_generated_again_before_any_other(tmp_path: Path) -> None:
+def test_a_generation_whose_candidates_were_not_saved_is_generated_again_before_any_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # The generator offered its tasks, then the save of the generation's last attempt fails.
     task_generator = ScriptedGenerator([generated(0, 0)])
-    stop_after_one_attempt(tmp_path, task_generator, store_fails=True)
+    stop_after_one_attempt(tmp_path, task_generator, monkeypatch)
     restarted_generator = ScriptedGenerator([generated(0, 0), generated(1, 0)])
     restarted = restart_with_a_and_b(tmp_path, restarted_generator)
     requests = [*task_generator.requests, *restarted_generator.requests]
@@ -1652,3 +1655,22 @@ def test_a_generation_keeps_its_number_when_retention_deleted_one_of_its_session
         retried_ids = [record.agent_record_id for record in retried.source_records]
         assert retried_ids == ["other/y-1", "other/y-2", "other/rep-y"], "session x is left out"
     trainer.close()
+
+
+def test_a_store_of_older_reef_finishes_its_newest_incomplete_generation_first(tmp_path: Path) -> None:
+    # Older Reef left generation 0 incomplete, then started generation 1 on other sessions; neither saved candidates.
+    store = task_storage(tmp_path).open("generated-tasks")
+    store.begin_generation(generation=0, source_record_ids=("rec-a", "rep-a"))
+    store.begin_generation(generation=1, source_record_ids=("rec-a", "rep-a", "rec-b", "rep-b"))
+    task_generator = ScriptedGenerator([generated(1, 0), generated(0, 0)])
+    restarted, _ = rounds(tmp_path, task_generator, **ONE_ATTEMPT)
+    sessions(restarted, "a", "b")
+    looked(restarted)
+    train_job(restarted)
+    looked(restarted)
+    # The generator was called for generation 1 last, so it gets the next call, with both of its sessions.
+    assert [(request.generation, source_ids(request)) for request in task_generator.requests] == [
+        (1, ["rec-a", "rep-a", "rec-b", "rep-b"]),
+        (0, []),
+    ], "generation 0 gets no session that the complete generation 1 used"
+    restarted.close()

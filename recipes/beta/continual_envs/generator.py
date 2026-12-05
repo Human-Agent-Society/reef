@@ -44,7 +44,7 @@ generation:
 A task counts as delivered only after its generation kept it. A generate call writes ``offered/<generation>`` just
 before it returns, and the recipe saves the returned tasks as the generation's candidates before it can stop. The
 recipe calls generate for a generation only while the generation has no candidates, and for another generation only
-after it saved them: it finishes the oldest incomplete generation first, also after a restart. So the next generate
+after it saved them: it finishes an incomplete generation first, also after a restart. So the next generate
 call reads each offer: an offer of another generation was kept, and its items become ``delivered``; an offer of the
 called generation was not kept, and its items go out again. A call that a deadline cancels, or that fails, writes no
 offer, and the next generate call takes its tasks again. Each item is in at most one offer, so no two generations

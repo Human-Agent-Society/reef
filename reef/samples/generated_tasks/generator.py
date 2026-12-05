@@ -237,7 +237,8 @@ class TaskGenerator(Plugin, ABC):
         The recipe calls it for ``request.generation`` again until it saved
         the tasks of one call, also after a failed save or a restart, and
         calls it for another generation only after that. A call again can
-        hold fewer source records, or none, when retention deleted some.
+        hold fewer source records, or none: after retention deleted some, or
+        after the rounds limit released them.
         """
 
     @abstractmethod

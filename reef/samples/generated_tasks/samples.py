@@ -58,8 +58,8 @@ from reef.samples.generated_tasks.generation import (
     complete_generation_count,
     completed_source_record_ids,
     deliverable_generations,
+    newest_incomplete_generation,
     next_generation,
-    oldest_incomplete_generation,
     task_counts,
 )
 from reef.samples.generated_tasks.generator import GeneratorState, TaskGenerator
@@ -400,19 +400,27 @@ class SourceSession:
 class TaskGenerationRound:
     """One task-generation round.
 
-    Values: ``incomplete`` is None for a round that starts a new generation, and
-    ``sources`` then holds at most ``source_records_per_round`` source
-    sessions, in arrival order. ``incomplete`` is otherwise the oldest
-    incomplete generation of the task store, which the round finishes, and
-    ``sources`` holds the waiting sessions whose report is one of its source
-    records, in arrival order; it can hold fewer than the generation began
-    with, or none.
+    Values: ``incomplete_generation`` is None for a round that starts a new
+    generation, and ``sources`` then holds at most
+    ``source_records_per_round`` source sessions, in arrival order.
+    ``incomplete_generation`` is otherwise the incomplete generation of the
+    task store that the round finishes (``newest_incomplete_generation``), and
+    each session of ``sources`` has its report among the generation's source
+    record IDs; ``sources`` can hold fewer sessions than the generation began
+    with, or none. The constructor checks that condition.
     Purpose: ``GeneratedTaskStage`` makes it when a round is due.
     ``GeneratedTaskStage`` runs it.
     """
 
     sources: tuple[SourceSession, ...]
-    incomplete: GenerationState | None = None
+    incomplete_generation: GenerationState | None = None
+
+    def __post_init__(self) -> None:
+        generation = self.incomplete_generation
+        if generation is not None and any(
+            source.report.agent_record_id not in generation.source_record_ids for source in self.sources
+        ):
+            raise ValueError("a round that finishes a generation takes only sessions of that generation")
 
     def record_ids(self) -> frozenset[str]:
         """Return the IDs of the records of the sources, which the stage holds while the round runs."""
@@ -565,12 +573,15 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
     retried up to ``generation_attempts`` times within ``generation_deadline_seconds``. ``finished_rounds`` hands
     back each round with its published train tasks.
 
-    No generation starts while the task store holds an incomplete one: each round finishes the oldest incomplete
-    generation first, also after a restart, whatever sessions wait. The store, not the stage, says which generation
-    that is. A generation whose candidates are saved finishes from them and needs no source session. A generation
-    without saved candidates is generated again, under its number, from the records of its saved sources that the
-    stage still holds; retention can leave fewer of them, or none. So after a ``generate`` call for a generation, the
-    generator gets no call for another generation until the store saved the candidates of that generation.
+    No generation starts while the task store holds an incomplete one: each round finishes it first, also after a
+    restart, whatever sessions wait. The store, not the stage, says which generation that is. A store that older Reef
+    wrote can hold several; the newest goes first. A generation whose candidates are saved finishes from them and
+    needs no source session. A generation without saved candidates is generated again, under its number, from the
+    records of its saved sources that the stage still holds and that no complete generation used. There can be fewer
+    of them, or none: after retention, after the rounds limit released them, or in a store of older Reef. So after a
+    ``generate`` call for a generation, the generator gets no call for another generation until the store saved the
+    candidates of that generation. A generation that never completes holds back every later one, and each of its
+    rounds counts toward ``rounds``.
 
     **Tasks.** The stage hands each published train task of a complete generation to the pipeline
     (``made_samples``), which saves it as a task item; a start hands back each one that the scenario's items do
@@ -656,7 +667,7 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
         self.completed_rounds = complete_generation_count(store) if store is not None else 0
         #: Whether the task store holds an incomplete generation, which the next round finishes. The stage reads it
         #: from the store at a start and after each generation job.
-        self.has_incomplete_generation = store is not None and oldest_incomplete_generation(store) is not None
+        self.has_incomplete_generation = store is not None and newest_incomplete_generation(store) is not None
         if store is not None:
             saved = rollout_results(store)
             stored = {} if self.trainer_samples is None else task_items(self.trainer_samples)
@@ -764,7 +775,7 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
             self.stop_rounds()
             return
         incomplete = (
-            oldest_incomplete_generation(self.task_store)
+            newest_incomplete_generation(self.task_store)
             if self.has_incomplete_generation and self.task_store is not None
             else None
         )
@@ -773,7 +784,7 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
         else:
             record_ids = frozenset(incomplete.source_record_ids)
             sources = tuple(source for source in self.waiting_sources if source.report.agent_record_id in record_ids)
-        generation_round = TaskGenerationRound(sources=sources, incomplete=incomplete)
+        generation_round = TaskGenerationRound(sources=sources, incomplete_generation=incomplete)
         if not self.start_round(generation_round):
             self.stop_rounds()
             return
@@ -833,7 +844,7 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
         """
         if self.task_store is None:
             raise RuntimeError("a round needs the task storage of a scenario session")
-        incomplete = generation_round.incomplete
+        incomplete = generation_round.incomplete_generation
         found: dict[str, AgentRecord] = {}
         if incomplete is None or incomplete.candidates is None:
             completed = completed_source_record_ids(self.task_store)
@@ -878,7 +889,7 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
                 continue
             self.generation_in_flight = None
             if self.task_store is not None:
-                self.has_incomplete_generation = oldest_incomplete_generation(self.task_store) is not None
+                self.has_incomplete_generation = newest_incomplete_generation(self.task_store) is not None
             if isinstance(outcome, Failed):
                 self.last_error = f"{outcome.receipt} did not finish; see the service log"
                 logger.error("generated-task %s failed on scenario %r", outcome.receipt, self.scenario)
