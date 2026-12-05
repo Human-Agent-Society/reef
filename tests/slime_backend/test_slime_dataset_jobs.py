@@ -172,10 +172,10 @@ def test_native_job_options_reject_rollouts_that_the_steps_do_not_divide(global_
     # full step.
     args = native_args(rollout_batch_size=4, n_samples_per_prompt=4, global_batch_size=global_batch_size)
     with pytest.raises(ValueError, match=rf"--global-batch-size \({global_batch_size}\) must divide.*\(16\)"):
-        SlimeNativeAlgorithm().validate_backend_args(args, recipe="dataset")
+        SlimeNativeAlgorithm().validate_backend_args(args)
     # Reef cannot know the sample count of another rollout function before the rollout.
     args.rollout_function_path = "my.rollout"
-    SlimeNativeAlgorithm().validate_backend_args(args, recipe="dataset")
+    SlimeNativeAlgorithm().validate_backend_args(args)
 
 
 @pytest.mark.unit
