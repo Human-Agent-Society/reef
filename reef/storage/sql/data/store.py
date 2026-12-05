@@ -883,6 +883,12 @@ class SQLDataStore(DataStore):
         self.group_lock = Lock()
         self.waiting: dict[tuple[str, frozenset[str]], list[PendingCreate]] = {}
 
+    def release_private_job_directory(self) -> None:
+        """Delete the job directory that this store made for itself, if it made one. A second call does nothing."""
+        if self.private_job_directory is not None:
+            shutil.rmtree(self.private_job_directory)
+            self.private_job_directory = None
+
     def write_job_directory_use(self, key: str, time: float) -> None:
         """Keep the greater of ``time`` and the stored time as the last use of ``key``, in one statement, so two
         writers at once never move the time back."""
@@ -2988,31 +2994,36 @@ class SQLiteDataStore(SQLDataStore):
         if directory is not None and segments is None and job_directories is None:
             job_directories = LocalSegmentStore(directory / "job-directories")
         super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds)
-        if directory is None:
-            database = ":memory:"
-        else:
-            directory.mkdir(parents=True, exist_ok=True)
-            database = str(directory / "data-store.sqlite3")
-        self.engine = create_engine(
-            URL.create("sqlite+pysqlite", database=database),
-            connect_args={"timeout": 30, "check_same_thread": False},
-            poolclass=NullPool,
-            hide_parameters=True,
-        )
-        self.lock = RLock()
-        self.connection: Connection | None = self.engine.connect()
-        if database != ":memory:":
-            # The services of one host open the same file at once; the first switches it to WAL.
-            enable_wal(self.connection, database, timeout_seconds=30.0, retry_seconds=0.01)
-            self.connection.commit()
-        with self.connection.begin():
-            # Serialize the table creation of concurrent openers.
-            self.connection.exec_driver_sql("BEGIN IMMEDIATE")
-            upgrade_schema(
-                self.connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
+        try:
+            if directory is None:
+                database = ":memory:"
+            else:
+                directory.mkdir(parents=True, exist_ok=True)
+                database = str(directory / "data-store.sqlite3")
+            self.engine = create_engine(
+                URL.create("sqlite+pysqlite", database=database),
+                connect_args={"timeout": 30, "check_same_thread": False},
+                poolclass=NullPool,
+                hide_parameters=True,
             )
-            self.start_call_total_fill(self.connection)
-            self.start_task_digest_cursor(self.connection)
+            self.lock = RLock()
+            self.connection: Connection | None = self.engine.connect()
+            if database != ":memory:":
+                # The services of one host open the same file at once; the first switches it to WAL.
+                enable_wal(self.connection, database, timeout_seconds=30.0, retry_seconds=0.01)
+                self.connection.commit()
+            with self.connection.begin():
+                # Serialize the table creation of concurrent openers.
+                self.connection.exec_driver_sql("BEGIN IMMEDIATE")
+                upgrade_schema(
+                    self.connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
+                )
+                self.start_call_total_fill(self.connection)
+                self.start_task_digest_cursor(self.connection)
+        except BaseException:
+            # No caller gets this store, so no caller can close it: release its private directory here.
+            self.release_private_job_directory()
+            raise
 
     @classmethod
     def from_config(
@@ -3081,8 +3092,7 @@ class SQLiteDataStore(SQLDataStore):
                 self.engine.dispose()
                 if self.segments is not None:
                     self.segments.close()
-                if self.private_job_directory is not None:
-                    shutil.rmtree(self.private_job_directory)
+                self.release_private_job_directory()
 
 
 @dataclass(frozen=True)
@@ -3111,22 +3121,29 @@ class PostgresDataStore(SQLDataStore):
         tables = data_tables(metadata, sqlite=False)
         super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds)
         try:
-            self.engine: Engine | None = create_engine(
-                postgres_url(database_url), pool_pre_ping=True, hide_parameters=True
+            try:
+                self.engine: Engine | None = create_engine(
+                    postgres_url(database_url), pool_pre_ping=True, hide_parameters=True
+                )
+            except ModuleNotFoundError:
+                raise ReefError("the PostgreSQL data store requires the reef-infra[postgres] extra") from None
+            key = int.from_bytes(
+                hashlib.sha256(f"reef-data-schema:{schema}".encode()).digest()[:8], "big", signed=True
             )
-        except ModuleNotFoundError:
-            raise ReefError("the PostgreSQL data store requires the reef-infra[postgres] extra") from None
-        key = int.from_bytes(hashlib.sha256(f"reef-data-schema:{schema}".encode()).digest()[:8], "big", signed=True)
-        self.schema = schema
-        with self.engine.begin() as connection:
-            # Serialize the check-then-create of the schema across deployments that start together.
-            connection.execute(select(func.pg_advisory_xact_lock(key)))
-            connection.execute(CreateSchema(schema, if_not_exists=True))
-            upgrade_schema(
-                connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
-            )
-            self.start_call_total_fill(connection)
-            self.start_task_digest_cursor(connection)
+            self.schema = schema
+            with self.engine.begin() as connection:
+                # Serialize the check-then-create of the schema across deployments that start together.
+                connection.execute(select(func.pg_advisory_xact_lock(key)))
+                connection.execute(CreateSchema(schema, if_not_exists=True))
+                upgrade_schema(
+                    connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
+                )
+                self.start_call_total_fill(connection)
+                self.start_task_digest_cursor(connection)
+        except BaseException:
+            # No caller gets this store, so no caller can close it: release its private directory here.
+            self.release_private_job_directory()
+            raise
 
     @classmethod
     def from_config(
@@ -3227,8 +3244,7 @@ class PostgresDataStore(SQLDataStore):
             self.engine = None
             if self.segments is not None:
                 self.segments.close()
-            if self.private_job_directory is not None:
-                shutil.rmtree(self.private_job_directory)
+            self.release_private_job_directory()
 
 
 __all__ = [
