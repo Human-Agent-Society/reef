@@ -39,12 +39,14 @@ from reef.storage.data.store import (
     replaced_trajectory_digest,
 )
 from reef.storage.sql.data.call_totals import CallTotals
-from reef.storage.sql.data.database import CREATE_SEGMENT_BYTES, SQLDataDatabase
+from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.deletes import ItemDeletes
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
 from reef.storage.sql.data.trajectory_nodes import NewNode, node_call_json
 from reef.storage.sql.data.uses import ItemUses, scenarios_of
 
+#: The content bytes of the new trajectory items of one ``create`` call from which the call writes them as a segment.
+CREATE_SEGMENT_BYTES = 2**20
 #: The most items that one transaction of a group commit writes.
 GROUP_COMMIT_ITEMS = 200
 

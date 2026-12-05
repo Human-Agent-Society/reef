@@ -9,17 +9,17 @@ in the task file store, in each owner's partition.
 
 With a segment store, the content of a trajectory item, and the content of a trajectory node, can live in a segment
 line instead (``reef.storage.data.segments``). ``create`` writes the content of new trajectory items as one segment
-when it is at least ``CREATE_SEGMENT_BYTES``. ``maintain`` moves the rest into segments once an owner has
-``PACK_BYTES`` of it, merges the segments of small writes (``merge_small_segments``), and deletes the segments
-that no row uses. ``data_segment`` lists each segment that the store wrote, so that ``maintain`` finds the unused
-ones.
+when it is at least ``writes.CREATE_SEGMENT_BYTES``. ``maintain`` moves the rest into segments once an owner has
+``compaction.PACK_BYTES`` of it, merges the segments of small writes (``SegmentCompaction.merge_small_segments``),
+and deletes the segments that no row uses. ``data_segment`` lists each segment that the store wrote, so that
+``maintain`` finds the unused ones.
 
 A delete moves the item's row from ``data_item`` into ``data_deleted_item``, and a restore moves it back. A deleted
 item keeps its trajectory node and its segment line until a purge removes its row.
 
 ``data_evaluation_call_total`` keeps the call totals of each evaluation rollout (RFC #1770), so that a read of the
 rollouts of an evaluation reads no call. The writes of the calls change it in their transaction. The calls that the
-database kept before the table are added by ``maintain`` (``fill_call_totals``).
+database kept before the table are added by ``maintain`` (``CallTotals.fill_call_totals``).
 
 ``SQLDataStore`` is the database of these operations (``SQLDataDatabase``), and gives each operation of ``DataStore``
 to the object of its module: ``reads``, ``writes``, ``deletes``, ``uses``, ``sets``, ``call_totals``, ``retention``,
@@ -70,7 +70,7 @@ from reef.storage.data.store import (
 )
 from reef.storage.data.task_collections import TaskCollection
 from reef.storage.data.tasks import TaskFileStore
-from reef.storage.sql.data.call_totals import CALL_TOTAL_FILL_SECONDS, CallTotals
+from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.compaction import SegmentCompaction
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.deletes import ItemDeletes
@@ -94,15 +94,19 @@ from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import enable_wal, postgres_url, validate_postgres_schema
 
 
+#: The seconds that one ``maintain`` gives ``CallTotals.fill_call_totals``; the next call goes on where it stopped.
+CALL_TOTAL_FILL_SECONDS = 240.0
+
+
 class SQLDataStore(DataStore, SQLDataDatabase):
     """A data store in the tables of ``data_tables``, whose operations are objects that share its database.
 
     Values: the store is its own database (``SQLDataDatabase``): a subclass gives the tables, ``transaction`` (one
-    database transaction on one connection), ``write_new_items`` (an insert that leaves an existing ID alone) and, where
-    transactions run at once, ``lock_scenarios``. Each operation of ``DataStore`` is a method of one object of the
-    store, which runs its SQL in the store's transactions: ``item_reads``, ``item_writes``, ``item_deletes``,
+    database transaction on one connection), ``write_new_items`` (an insert that leaves an existing ID alone) and,
+    where transactions run at once, ``lock_scenarios``. Each operation of ``DataStore`` is a method of one object of
+    the store, which runs its SQL in the store's transactions: ``item_reads``, ``item_writes``, ``item_deletes``,
     ``item_uses``, ``item_sets``, ``call_totals``, ``record_retention``, ``segment_compaction``, ``task_digests`` and
-    ``job_directory_uses``.
+    ``job_directory_records``.
 
     Item changes and their scenario uses commit together. A job directory's first use commits before publication.
     A failed publication can leave a use record and files. Expiration removes both after their last use.
@@ -128,7 +132,7 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
     ) -> None:
         SQLDataDatabase.__init__(self, tables, task_files, segments, job_directories, job_directory_ttl_seconds)
-        self.job_directory_uses = JobDirectoryUses(self)
+        self.job_directory_records = JobDirectoryUses(self)
         self.item_sets = ItemSets(self)
         self.item_uses = ItemUses(self, self.item_sets)
         self.call_totals = CallTotals(self)
@@ -140,16 +144,16 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         self.task_digests = TaskDigests(self)
 
     def write_job_directory_use(self, key: str, time: float) -> None:
-        return self.job_directory_uses.write_job_directory_use(key, time)
+        return self.job_directory_records.write_job_directory_use(key, time)
 
     def delete_expired_job_directory(self, key: str, cutoff: float) -> bool:
-        return self.job_directory_uses.delete_expired_job_directory(key, cutoff)
+        return self.job_directory_records.delete_expired_job_directory(key, cutoff)
 
     def job_directories_unused_since(self, time: float) -> tuple[str, ...]:
-        return self.job_directory_uses.job_directories_unused_since(time)
+        return self.job_directory_records.job_directories_unused_since(time)
 
     def delete_job_directory_record(self, key: str) -> None:
-        return self.job_directory_uses.delete_job_directory_record(key)
+        return self.job_directory_records.delete_job_directory_record(key)
 
     def groups(
         self,

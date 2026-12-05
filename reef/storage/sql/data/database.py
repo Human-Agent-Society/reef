@@ -1,5 +1,5 @@
-"""The database of the SQL data store (``SQLDataDatabase``): its tables and state, the hooks of each SQL database, and the row
-reads and segment writes that the operations of the store share."""
+"""The database of the SQL data store (``SQLDataDatabase``): its tables and state, the hooks of each SQL database,
+and the row reads and segment writes that the operations of the store share."""
 
 from __future__ import annotations
 
@@ -31,9 +31,6 @@ from reef.storage.data.store import JOB_DIRECTORY_TTL_SECONDS, StoredItem
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.trajectory_nodes import TrajectoryNodes, row_line
 from reef.storage.sql.tables import ScopedTable, batches
-
-#: The content bytes of the new trajectory items of one ``create`` call from which the call writes them as a segment.
-CREATE_SEGMENT_BYTES = 2**20
 
 
 class SQLDataDatabase(ABC):

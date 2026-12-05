@@ -20,8 +20,6 @@ from reef.storage.sql.data.schema import CALL_TOTAL_COLUMNS, CALL_TOTAL_KEY
 
 #: The item sequences that one transaction of ``fill_call_totals`` reads.
 CALL_TOTAL_FILL_SEQUENCES = 20_000
-#: The seconds that one ``maintain`` gives ``fill_call_totals``; the next call goes on where it stopped.
-CALL_TOTAL_FILL_SECONDS = 240.0
 
 
 class CallTotals:

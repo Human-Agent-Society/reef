@@ -9,8 +9,9 @@ from sqlalchemy.engine import RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
 from reef.storage.data.segments import SegmentLine
-from reef.storage.sql.data.database import CREATE_SEGMENT_BYTES, SQLDataDatabase
+from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.trajectory_nodes import SEGMENT_COLUMNS, node_line
+from reef.storage.sql.data.writes import CREATE_SEGMENT_BYTES
 
 #: The content bytes that an owner's rows hold before ``maintain`` moves them into one segment.
 PACK_BYTES = 64 * 2**20
