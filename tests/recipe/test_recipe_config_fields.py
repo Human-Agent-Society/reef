@@ -316,8 +316,8 @@ def test_the_recipes_algorithm_options_reach_each_job_that_trains_its_algorithm(
 def test_a_recipe_without_algorithm_options_keeps_its_job_parameters_and_job_ids() -> None:
     from tests.support.runtime_stubs import StubTrainingComponent
 
+    from reef.control.trainers.job_loop import JobLoop, JobLoopState
     from reef.core.job_data import JobData
-    from reef.train.jobs import JobLoop, JobLoopState
 
     recipe = load_recipe(SftRecipe, {"data": {}}, {})
     assert recipe.algorithm_options == {}
