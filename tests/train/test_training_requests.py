@@ -8,16 +8,16 @@ from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent
 from tests.support.samples_service import make_samples
 from tests.support.trainers import give_requests
 
+from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core.messages import MessageError
 from reef.core.training_request import TrainingRequest
-from reef.jobs import Jobs
 from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.coordination.store import memory_coordination
-from reef.train.jobs import JobLoop
+from reef.train.jobs import Jobs
 from reef.train.training_requests import (
     REQUEST_CANCELLED_ERROR,
     TRAINING_REQUEST_KIND_CONTRACT,

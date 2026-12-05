@@ -21,6 +21,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
+from reef.control.trainers.job_loop import JobLoopState
 from reef.evaluation.harness import History
 from reef.harness.adapters import get_adapter
 from reef.harness.tree import HarnessTree, render_tree
@@ -31,7 +32,6 @@ from reef.recipe.loading import build_recipe
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HISTORY_DIR, HarnessTrainingComponent
-from reef.train.jobs import JobLoopState
 
 HERE = Path(__file__).resolve().parent
 SCENARIO = "terminal-bench"

@@ -58,8 +58,6 @@ from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.sync import HARNESS_COMPONENT, HarnessFiles
 from reef.harness.tree import HarnessTree, validate_tree
-from reef.jobs.base import Jobs
-from reef.jobs.traces import TraceJobData, TrainTaskJobData
 from reef.recipe.base import Recipe
 from reef.recipe.config_fields import ConfigReader, reader_field, section_field
 from reef.recipe.errors import RecipeConfigError
@@ -68,6 +66,8 @@ from reef.samples.base import Samples
 from reef.samples.traces import TraceSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessSettings, configured_tasks
+from reef.train.jobs.base import Jobs
+from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
 from reef.train.objectives import class_reference
 
 

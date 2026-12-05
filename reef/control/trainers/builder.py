@@ -13,6 +13,7 @@ from functools import partial
 from typing import Any
 
 from reef.artifact.components import ScenarioComponents
+from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.core.components import RECORDS_COMPONENT
@@ -26,7 +27,6 @@ from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleStore, TrainerSamples
 from reef.train.backend import CommittedArtifacts, ComponentArtifacts
 from reef.train.component import ScenarioRoot, TrainingComponent, component_root
-from reef.train.jobs import JobLoop
 
 
 @dataclass(frozen=True, kw_only=True)

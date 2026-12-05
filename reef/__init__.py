@@ -35,7 +35,7 @@ export_modules = {
     "RequestHeaders": "reef.api.wire",
     "RequestType": "reef.core",
     "SCENARIO_METADATA_KEY": "reef.storage.scenario.commits",
-    "Jobs": "reef.jobs",
+    "Jobs": "reef.train",
     "Scenario": "reef.control.scenario",
     "SelectionDecision": "reef.evaluation",
     "Trainer": "reef.control.trainers.trainer",

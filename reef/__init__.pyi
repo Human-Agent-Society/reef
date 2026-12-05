@@ -18,10 +18,10 @@ from reef.evaluation import (
     UpdateCandidate,
 )
 from reef.inference.interfaces import InferenceRuntime
-from reef.jobs import Jobs
 from reef.recipe import Recipe, RecipeConfigError
 from reef.storage.scenario.commits import SCENARIO_METADATA_KEY
 from reef.storage.scenario.records import RecordStore
+from reef.train import Jobs
 from reef.train.component import TrainingComponent, TrainingJob
 
 __all__ = [

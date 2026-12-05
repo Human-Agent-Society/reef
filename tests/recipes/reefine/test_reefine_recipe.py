@@ -24,11 +24,11 @@ from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
-from reef.jobs.traces import TraceJobData
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.samples.traces import TraceSamples
+from reef.train.jobs.traces import TraceJobData
 
 HEALTH = "[health] Run `echo reef-ok` and reply with its output."
 

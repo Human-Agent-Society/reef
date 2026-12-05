@@ -13,9 +13,9 @@ from typing import Any, Self
 from reef.core.job_data import JobData, Sample
 from reef.core.plugins import NoSettings
 from reef.core.values import deep_merge
-from reef.jobs.base import Jobs
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
+from reef.train.jobs.base import Jobs
 
 
 class DatasetJobData(Jobs):

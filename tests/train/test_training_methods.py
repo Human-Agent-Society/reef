@@ -14,11 +14,11 @@ from tests.support.staged_recipe import StagedRecipe
 from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import policy_trajectory
 
+from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.core.job_data import JobOutcome, TaskFiles, TaskSample
 from reef.recipe.stages import PipelineSettings
 from reef.storage.scenario.samples import SampleKind
 from reef.train.component import job_id_for
-from reef.train.jobs import JobLoop, JobLoopState
 from reef.train.learning_rate import (
     LearningRateSchedule,
     LearningRateScheduleState,

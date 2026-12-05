@@ -19,8 +19,6 @@ from reef.core.plugins import PluginConfigError
 from reef.core.reports import TeacherContextReport
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import TokenizerChatTemplate, render_trajectory, rendered_job_data
-from reef.jobs import DistillJobData
-from reef.jobs.sft import SFTJobData
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
@@ -29,6 +27,8 @@ from reef.samples.sft import SFTSamples, SFTSettings
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.store import NewItem
 from reef.train import PipelineContext
+from reef.train.jobs import DistillJobData
+from reef.train.jobs.sft import SFTJobData
 from reef.train.objectives import NO_RECIPE_OBJECTIVES
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective

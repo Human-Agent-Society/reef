@@ -43,8 +43,6 @@ from reef.core.plugins import NoSettings, PluginSettings
 from reef.core.reports import Report, TeacherContextReport
 from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import SupportsReceipt
-from reef.jobs import DistillJobData, Jobs, JobsSettings
-from reef.jobs.traces import TraceJobData
 from reef.recipe.stages import PipelineSpec
 from reef.samples import (
     GroupDecision,
@@ -62,6 +60,8 @@ from reef.samples.traces import TraceSamples
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train import PipelineContext
+from reef.train.jobs import DistillJobData, Jobs, JobsSettings
+from reef.train.jobs.traces import TraceJobData
 from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
 

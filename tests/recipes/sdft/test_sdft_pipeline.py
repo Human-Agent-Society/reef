@@ -26,12 +26,12 @@ from reef.core.plugins import PluginConfigError
 from reef.core.reports import TeacherContextReport
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
-from reef.jobs import DistillJobData
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.samples.distill import student_call
 from reef.train import PipelineContext
+from reef.train.jobs import DistillJobData
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family

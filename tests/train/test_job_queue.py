@@ -27,6 +27,7 @@ from reef.artifact import (
 from reef.artifact.components import ComponentChecks
 from reef.artifact.repository import StoredFiles
 from reef.control.scenario.live_objects import RecipeChecks
+from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError
@@ -53,7 +54,6 @@ from reef.train.component import (
     SnapshotStart,
     TrainingJob,
 )
-from reef.train.jobs import JobLoop, JobLoopState, RunningJob
 from reef.train.local_jobs import LocalJobComponent
 from reef.train.service.messages import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
 from reef.train.service.worker import (

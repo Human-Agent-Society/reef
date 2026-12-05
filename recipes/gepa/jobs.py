@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from reef.core.plugins import PluginConfigError
-from reef.jobs.traces import TraceJobData
 from reef.samples.context import PipelineContext
+from reef.train.jobs.traces import TraceJobData
 
 
 class MinibatchJobData(TraceJobData):

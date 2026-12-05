@@ -19,7 +19,6 @@ from tests.support.trajectory_uploads import dispatcher_for
 from reef.api.app import create_app
 from reef.core.plugins import PluginReference
 from reef.core.tasks import write_harbor_task
-from reef.jobs import Jobs
 from reef.recipe import Recipe
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.loading import load_recipe
@@ -27,6 +26,7 @@ from reef.recipe.stages import PipelineSettings
 from reef.samples import NoSamples
 from reef.storage.data.item_kinds import task_partition
 from reef.train import JobData
+from reef.train.jobs import Jobs
 
 TOKEN = "task-upload-test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -195,7 +195,7 @@ def test_a_train_use_needs_a_recipe_that_reads_imported_tasks_and_an_eval_use_do
         dispatcher.close()
 
 
-OFFLINE_STAGE = {"pipeline": {"sample2job": {"module": "reef.jobs.traces:TrainTaskJobData"}}}
+OFFLINE_STAGE = {"pipeline": {"sample2job": {"module": "reef.train.jobs.traces:TrainTaskJobData"}}}
 
 
 @pytest.mark.parametrize(

@@ -43,7 +43,7 @@ artifact that training makes serves. The contract lives in
 ``reef.core.activation``; the built-in rules live in ``reef.evaluation``.
 
 The built-in recipes are the modules ``sft``, ``dataset`` and ``generated_tasks``; their samples classes live in
-``reef.samples`` and their jobs classes in ``reef.jobs``. Other learning methods live outside the core
+``reef.samples`` and their jobs classes in ``reef.train.jobs``. Other learning methods live outside the core
 package. The repository's sibling
 ``recipes`` tree contains cookbook implementations, but Reef neither imports
 them at boot nor ships them in its wheel. Deployments select one explicitly by
@@ -67,7 +67,6 @@ consumes recipes. Recipes depend on ``train``, ``harness``, ``artifact`` and
 from reef.core.activation import ActivationRule
 from reef.core.evaluation import Evaluation, VersionScores
 from reef.core.reports import Report
-from reef.jobs import Jobs
 from reef.recipe.base import Recipe, WeightTrainingRecipe
 from reef.recipe.composite import CompositeRecipe
 from reef.recipe.config import load_recipe_config
@@ -77,6 +76,7 @@ from reef.recipe.loading import build_recipe, load_recipe, named_recipe_config
 from reef.recipe.registry import recipe_class_for
 from reef.samples import ReportSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm
+from reef.train.jobs import Jobs
 from reef.train.objectives import WeightAlgorithm
 
 __all__ = [

@@ -2,7 +2,7 @@
 
 A trainer pages records into its pipeline. A trainer that trains hands each
 ready job's data to its ``JobLoop``, which submits training jobs and turns their
-saved checkpoints into commits (``reef.train.jobs``): weight jobs, and the
+saved checkpoints into commits (``reef.control.trainers.job_loop``): weight jobs, and the
 harness steps of the harness training component. Consumption progress is
 committed before pipeline memory is released. Storage owns disk eviction
 independently; new training commits never retire record bodies.
@@ -19,6 +19,7 @@ from threading import Lock
 from typing import Any
 
 from reef.artifact.artifact import Artifact
+from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
@@ -38,7 +39,6 @@ from reef.storage.scenario.record_items import used_record, used_records, used_r
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleStore, TrainerSamples, memory_samples
 from reef.train.component import JobCheckPendingError, ScenarioRoot
-from reef.train.jobs import JobLoop, JobLoopState
 from reef.train.types import JobData, PreparedCommit, TrainingCommit
 
 

@@ -35,8 +35,8 @@ on ``reef.core``, ``reef.observability`` and ``reef.samples``, the stage before 
 ``Jobs.from_config`` receives.
 """
 
-from reef.jobs.base import Jobs, JobsSettings, NoJobData
-from reef.jobs.distill import DistillJobData
+from reef.train.jobs.base import Jobs, JobsSettings, NoJobData
+from reef.train.jobs.distill import DistillJobData
 
 __all__ = [
     "DistillJobData",

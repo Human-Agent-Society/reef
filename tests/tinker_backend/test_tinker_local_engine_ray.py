@@ -37,13 +37,13 @@ from tests.support.stub_engine import adapter_weights_id
 from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import UpstreamStatusError
 from reef.core.served_models import ScenarioModel, ServedArtifact
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.interfaces import InferenceArtifact, InferenceOwnerLostError, RuntimeLoadId, full_weight_name
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
-from reef.train.jobs import JobLoopState
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL = "Qwen/Qwen3-8B"

@@ -87,7 +87,6 @@ from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree, TreePatch
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
 from reef.inference.interfaces import InferenceRuntime
-from reef.jobs.traces import TraceJobData, TrainTaskJobData
 from reef.recipe import RecipeConfigError
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.loading import load_recipe
@@ -103,6 +102,7 @@ from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.harness_backend.state import HarnessState
+from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
 from reef.train.types import JobData, TrainingCommit
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
@@ -574,7 +574,7 @@ def test_each_step_evaluates_on_the_eval_split_of_the_imported_tasks_as_the_step
 
 def test_offline_runs_need_task_directories_to_evaluate_on_and_a_scorer() -> None:
     """A prompt adapter's offline steps play train task directories, so its evaluation tasks are directories too."""
-    offline = {"pipeline": {"sample2job": {"module": "reef.jobs.traces:TrainTaskJobData"}}}
+    offline = {"pipeline": {"sample2job": {"module": "reef.train.jobs.traces:TrainTaskJobData"}}}
     store = {"tasks": [], "imported_tasks": True}
     built, _ = from_config({**evolution_config(evaluation=store), **offline}, runtime=runtime())
     assert built.stages().sample2job.plugin_class is TrainTaskJobData and built.runs_offline()

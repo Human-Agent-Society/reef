@@ -319,7 +319,7 @@ def test_task_source_fills_a_rollout_that_spans_multiple_task_epochs(tmp_path, m
 
 @pytest.mark.unit
 def test_the_dataset_stage_makes_a_requests_job_with_its_parameters() -> None:
-    from reef.jobs.dataset import DatasetJobData
+    from reef.train.jobs.dataset import DatasetJobData
 
     stage = DatasetJobData.__new__(DatasetJobData)
     stage.context = SimpleNamespace(job_parameters={"trajectory": {"objective": OBJECTIVE, "save_interval": 4}})
@@ -331,7 +331,7 @@ def test_the_dataset_stage_makes_a_requests_job_with_its_parameters() -> None:
 
 @pytest.mark.unit
 def test_the_dataset_stage_has_the_job_size_a_weight_trainer_requires() -> None:
-    from reef.jobs.dataset import DatasetJobData
+    from reef.train.jobs.dataset import DatasetJobData
 
     # The stage sets its own job size, so its config needs none.
     stage = DatasetJobData(SimpleNamespace(scenario="s"))

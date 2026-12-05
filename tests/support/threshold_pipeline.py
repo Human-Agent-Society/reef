@@ -8,11 +8,11 @@ from typing import Any, Self
 
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.config import config_option
-from reef.jobs import Jobs, JobsSettings
 from reef.samples import ReportContext, ReportGrouping, ReportSamples, Samples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts, lags_behind
+from reef.train.jobs import Jobs, JobsSettings
 from reef.train.types import JobData, Sample, TrajectorySample
 
 

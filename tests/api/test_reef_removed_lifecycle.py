@@ -5,7 +5,7 @@ import importlib.util
 import pytest
 
 import reef
-from reef import jobs
+from reef.train import jobs
 
 
 @pytest.mark.unit

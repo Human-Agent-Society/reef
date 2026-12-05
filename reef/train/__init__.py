@@ -3,7 +3,7 @@
 One package, mirroring how a well-scoped training subsystem is usually
 organized. Control's trainer (``reef.control.trainers.trainer``) turns a
 scenario's records into job data and submits each job's data to a training
-component through ``reef.train.jobs.JobLoop``; a harness evolution step is a
+component through ``reef.control.trainers.job_loop.JobLoop``; a harness evolution step is a
 job of the harness training component (``reef.train.harness_backend.component``).
 The GPU stack is reached by full path so importing ``reef.train`` itself stays light.
 
@@ -43,10 +43,12 @@ packages.
 
 from reef.samples.context import PipelineContext
 from reef.train.backend import PreparedHarnessJob
+from reef.train.jobs import Jobs
 from reef.train.types import JobData, Sample, TaskSample, TrainingCommit, TrajectorySample
 
 __all__ = [
     "JobData",
+    "Jobs",
     "PipelineContext",
     "PreparedHarnessJob",
     "Sample",

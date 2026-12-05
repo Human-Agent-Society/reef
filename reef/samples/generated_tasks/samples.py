@@ -7,7 +7,7 @@ task with its train/eval split in the scenario's task store (``generation.py``).
 
 The stage hands each train task of a complete generation to the pipeline
 (``made_samples``), which saves it as a task item that the scenario uses (``stage_item_id``). The
-tasks then train like any other sample: ``GeneratedTaskJobData`` (``reef.jobs.generated_tasks``) makes
+tasks then train like any other sample: ``GeneratedTaskJobData`` (``reef.train.jobs.generated_tasks``) makes
 one task job of the next job's tasks, and the commit that submits the job counts them trained. The training
 component rolls the tasks out on its own sampler and trains on their rollouts; Reef runs no rollout of them. When
 the job's end commits, the stage saves the result of each task of that job, and of an earlier job that a new training start

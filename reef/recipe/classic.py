@@ -20,7 +20,6 @@ from typing import Any
 from reef.core.activation import ActivationRule
 from reef.core.job_data import SAMPLE_KINDS, JobData, Sample, TaskSample, TrajectorySample, WrittenSamples
 from reef.core.training_request import TrainingRequest
-from reef.jobs import Jobs
 from reef.recipe.base import Recipe
 from reef.recipe.interface import (
     Activate,
@@ -52,6 +51,7 @@ from reef.recipe.interface import (
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
+from reef.train.jobs import Jobs
 
 logger = logging.getLogger(__name__)
 

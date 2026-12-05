@@ -665,11 +665,11 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_bare_name_n
     assert "report" not in components["records"]
     assert components["weights"]["config"]["pipeline"] == {
         "samples": {"module": "reef.samples.sft:SFTSamples"},
-        "jobs": {"module": "reef.jobs.sft:SFTJobData", "config": {"job_samples": 8}},
+        "jobs": {"module": "reef.train.jobs.sft:SFTJobData", "config": {"job_samples": 8}},
     }
     assert components["records"]["config"]["pipeline"] == {
         "samples": {"module": "reef.samples.base:NoSamples"},
-        "jobs": {"module": "reef.jobs.base:NoJobData"},
+        "jobs": {"module": "reef.train.jobs.base:NoJobData"},
     }
     # A bare name is the record-only recipe or a preset, which sets its stages in its own file.
     assert (

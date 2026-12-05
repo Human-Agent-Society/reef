@@ -45,7 +45,6 @@ from reef.core.errors import ReefError, ScenarioDeletedError
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import Report, shared_report_type
 from reef.core.snapshot import SELECTION_VIEW_PREFIX, ItemIdentity, RootSource
-from reef.jobs import NoJobData
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import CommitExperimentObserver, ExperimentReportQueue, training_starts
 from reef.recipe.base import Recipe, WeightTrainingRecipe
@@ -66,6 +65,7 @@ from reef.storage.scenario.commits import (
 )
 from reef.storage.scenario.store import ScenarioStorage, ScenarioStore
 from reef.train.component import ScenarioRoot
+from reef.train.jobs import NoJobData
 from reef.train.training_requests import TrainingRequestQueue
 
 

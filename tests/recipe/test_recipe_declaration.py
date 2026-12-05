@@ -25,7 +25,6 @@ from reef.core.job_data import JobData, Sample, SampleKind
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.reports import Report, TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
-from reef.jobs import DistillJobData, Jobs, JobsSettings, NoJobData
 from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
 from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.errors import RecipeConfigError
@@ -33,6 +32,7 @@ from reef.recipe.stages import PipelineSpec
 from reef.samples import GroupDecision, NoSamples, ReportContext, ReportGrouping, ReportSamples, SkippedReport
 from reef.samples.context import PipelineContext
 from reef.testing import OfflinePipeline
+from reef.train.jobs import DistillJobData, Jobs, JobsSettings, NoJobData
 from reef.train.objectives import RecipeObjectives, declared_algorithms
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm

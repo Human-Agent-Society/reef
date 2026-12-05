@@ -23,7 +23,6 @@ from reef.core import AgentRecord, RequestType
 from reef.evaluation.activation import activation_reference
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
-from reef.jobs import Jobs
 from reef.observability import ExperimentTracker, NullExperimentLogger
 from reef.recipe import CompositeRecipe, Recipe
 from reef.recipe.base import WeightTrainingRecipe
@@ -33,6 +32,7 @@ from reef.samples import Samples
 from reef.storage.sql.coordination.store import open_coordination
 from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob
 from reef.train.harness_backend.settings import EvolutionSettings
+from reef.train.jobs import Jobs
 from reef.train.service.worker import CHECKS_QUEUE, JobQueueComponent
 
 WEIGHTS = "weights"

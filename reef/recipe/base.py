@@ -20,11 +20,11 @@ from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports import Report
 from reef.evaluation.activation import AlwaysActivate, EvaluationActivation, build_activation_rule
-from reef.jobs import DistillJobData, Jobs, NoJobData
 from reef.recipe.config_fields import config_field
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.samples import NoSamples, Samples
+from reef.train.jobs import DistillJobData, Jobs, NoJobData
 from reef.train.objectives import AlgorithmDeclaration, RecipeObjectives, declared_algorithms
 
 
@@ -330,7 +330,7 @@ class WeightTrainingRecipe(Recipe):
 
         The pipeline's jobs class gives a job the parameters of its samples' kind, with its request's
         parameters merged in (``Jobs.job_parameters``). The job loop puts the training component's own defaults,
-        such as its learning rate, under them when it submits the job (``reef.train.jobs.JobLoop.submit``). The
+        such as its learning rate, under them when it submits the job (``reef.control.trainers.job_loop.JobLoop.submit``). The
         result must be the same at every call: it is part of each job's identity.
         """
         return type(self).configured_parameters(self.job_parameters)
