@@ -300,8 +300,8 @@ class HttpInferenceHandler(InferenceHandler):
         and fails with ``ServerDisconnectedError`` or ``ClientOSError`` before its response headers arrive is sent
         once more, on another connection, within the time left. A server that closes an idle kept-alive connection as
         a call starts has not read the call. A call on a new connection, a call that followed a redirect, and a call
-        through a session without that pool are not sent again: a provider may have read it. Any other failure, and a failure of the second send,
-        propagates.
+        through a session without that pool are not sent again: a provider may have read it. Any other failure, and
+        a failure of the second send, propagates.
         """
         deadline = time.monotonic() + self._timeout_s
         use = ConnectionUse()

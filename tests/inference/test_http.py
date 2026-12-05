@@ -489,12 +489,13 @@ def test_a_pooled_call_that_followed_a_redirect_is_not_sent_again() -> None:
     async def run() -> int:
         target = ClosingProvider(answers_per_connection=0)
         async with target as target_url:
-            redirects = iter([False, True])
+            answered = []
 
             async def answer(request: web.Request) -> web.StreamResponse:
                 await request.read()
-                if next(redirects):
+                if answered:
                     raise web.HTTPTemporaryRedirect(f"{target_url}{CHAT_PATH}")
+                answered.append(True)
                 return web.json_response({"choices": []})
 
             app = web.Application()
