@@ -1,6 +1,6 @@
 """The Git work tree of the Git LFS repository backend (``reef.artifact.git_lfs``).
 
-``_GitWorkspace`` runs the Git commands of the backend in one work tree: clone, checkout, the commits of trees and
+``GitWorkspace`` runs the Git commands of the backend in one work tree: clone, checkout, the commits of trees and
 of LFS pointers, fetch and push. ``RefLayout`` names the refs of the backend in the repository. ``LocalLFSObjects``
 holds the LFS objects of a local repository, with the lock and the write log that make their removal safe.
 ``local_directory`` finds the directory of a local repository. ``sole_name``, ``same_file`` and ``write_fresh`` are
@@ -28,8 +28,9 @@ from reef.artifact.git_client import GitClient
 
 #: How many commits one ``git fetch`` names: 40 hexadecimal digits each stay far below the limit of a command line.
 FETCH_BATCH_COMMITS = 1000
-_LFS_PATTERNS = ("*.safetensors", "*.bin", "*.pt", "*.pth", "*.ckpt")
-_LFS_ATTRIBUTES = "".join(f"{pattern} filter=lfs diff=lfs merge=lfs -text\n" for pattern in _LFS_PATTERNS)
+#: The file name patterns that Git LFS stores, and the ``.gitattributes`` text that names them.
+LFS_PATTERNS = ("*.safetensors", "*.bin", "*.pt", "*.pth", "*.ckpt")
+LFS_ATTRIBUTES = "".join(f"{pattern} filter=lfs diff=lfs merge=lfs -text\n" for pattern in LFS_PATTERNS)
 #: The text of an LFS pointer, as the LFS clean filter writes it for a file that is not empty.
 LFS_POINTER = "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n"
 #: Most files that one ``write_tree`` hashes at the same time.
@@ -187,7 +188,7 @@ HUB_REFS = RefLayout("refs/heads/reef/", "refs/tags/reef/")
 REF_LAYOUTS = {"reef": REEF_REFS, "branches-and-tags": HUB_REFS}
 
 
-class _GitWorkspace:
+class GitWorkspace:
     """Manage one git working tree shared by scenario backend instances.
 
     Encapsulates git clone/checkout/commit/push so the backend does not
@@ -228,7 +229,7 @@ class _GitWorkspace:
         # patterns also live in the repository's attributes, which take precedence over the tree's.
         repository_attributes = self.clone_dir / ".git" / "info" / "attributes"
         repository_attributes.parent.mkdir(exist_ok=True)
-        write_fresh(repository_attributes, _LFS_ATTRIBUTES)
+        write_fresh(repository_attributes, LFS_ATTRIBUTES)
 
     def _install_lfs(self, repository: Path) -> None:
         # Keep LFS hooks separate from global hooks and hooks copied by Git templates.
@@ -292,7 +293,7 @@ class _GitWorkspace:
                     raise ArtifactSourceError(f"artifact contains a broken symlink: {child}") from exc
 
     def write_lfs_attributes(self) -> None:
-        write_fresh(self.clone_dir / ".gitattributes", _LFS_ATTRIBUTES)
+        write_fresh(self.clone_dir / ".gitattributes", LFS_ATTRIBUTES)
 
     def source_files(self, source: Path) -> tuple[str, ...]:
         """The files ``git add -A`` would take from ``source``, relative to it; nothing is hashed."""
