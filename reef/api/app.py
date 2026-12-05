@@ -35,6 +35,8 @@ from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
+from reef.control.operations.evaluation_reads import EvaluationReads
+from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.inference.interfaces import InferenceHandler
@@ -196,7 +198,7 @@ def create_data_app(
     register_data_service_routes(
         app,
         request_handling=request_handling,
-        evaluations=ArtifactEvaluations(dispatcher),
+        evaluation_reads=EvaluationReads(dispatcher, EvaluationResults(dispatcher)),
         max_task_archive_bytes=max_task_archive_bytes,
     )
     maintain_data_store(app, dispatcher)
@@ -275,9 +277,11 @@ def create_app(
     no verified router runtime; its owner publishes one and opens admission
     through the control application stored under ``CONTROL_APPLICATION``.
 
-    ``evaluations`` runs the artifact evaluations of the evaluation routes, and
-    the automatic ones while the app runs; None runs the routes' evaluations
-    with reef-eval's Harbor lab and evaluates no new artifact.
+    ``evaluations`` runs the artifact evaluations of the evaluation write routes,
+    and the automatic ones while the app runs; None runs the routes' evaluations
+    with reef-eval's Harbor lab and evaluates no new artifact. The evaluation
+    read routes read through an ``EvaluationReads`` that the app makes with the
+    ``results`` of ``evaluations``.
     ``artifact_imports`` reads and holds artifact imports; None reads the
     built-in sources into the system's temporary directory.
     ``harness_inference_url`` is ``harness.inference_url``: where a client's harness layer sends its model calls.
@@ -379,6 +383,7 @@ def create_app(
                 else None
             ),
             evaluations=artifact_evaluations,
+            evaluation_reads=EvaluationReads(dispatcher, artifact_evaluations.results),
             imports=(
                 ArtifactImports(
                     ArtifactSources.from_setting(()), Path(tempfile.gettempdir()) / "reef-artifact-imports"

@@ -1214,7 +1214,7 @@ class EvaluationCallTotals:
     not 200, from 0 to ``count``. ``prompt_tokens`` and ``completion_tokens`` are the sums of the known token counts
     of the calls, integers from 0; a call whose count is None adds nothing.
 
-    Purpose: ``ArtifactEvaluations.rollouts_json`` adds up the calls of each rollout into one; the rollouts route
+    Purpose: ``EvaluationReads.rollouts_json`` adds up the calls of each rollout into one; the rollouts route
     answers it with ``to_json``.
     """
 
