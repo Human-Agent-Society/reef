@@ -29,7 +29,6 @@ export_modules = {
     "RecordStore": "reef.storage.scenario.records",
     "ReefError": "reef.core",
     "Report": "reef.core",
-    "ReportBase": "reef.core",
     "ReportPayload": "reef.api.wire",
     "ReportValidationError": "reef.core",
     "RequestHeaders": "reef.api.wire",

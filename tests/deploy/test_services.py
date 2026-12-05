@@ -716,15 +716,6 @@ def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monke
 
 
 @pytest.mark.unit
-def test_reef_serve_takes_the_older_name_of_the_service_flag() -> None:
-    parser = build_serve_parser()
-    assert parser.parse_args(["--component", "evaluation"]).service == "evaluation"
-    with pytest.raises(SystemExit):
-        parser.parse_args(["--component", "router"])
-    assert "--component" not in parser.format_help()
-
-
-@pytest.mark.unit
 def test_control_and_data_load_a_scenario_without_activating_its_engine(tmp_path: Path) -> None:
     initial = tmp_path / "initial"
     initial.mkdir()

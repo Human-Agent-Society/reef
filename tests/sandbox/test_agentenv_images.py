@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import aiohttp
 import pytest
-from tests.support.agentenv import CAPACITY_REFUSAL, LEGACY_CAPACITY_REFUSAL, ColdAnswer, FakeAgentEnvApi, serving
+from tests.support.agentenv import CAPACITY_REFUSAL, ColdAnswer, FakeAgentEnvApi, serving
 
 from reef.execution.sandbox.agentenv.images import ColdSandbox, SandboxCreateError, is_missing_snapshot
 from reef.execution.sandbox.process import SandboxCapacityError, SandboxRequestError
@@ -163,15 +163,15 @@ def test_a_cold_start_does_not_resend_after_payload_error_on_201() -> None:
     ("answer", "raised", "match"),
     [
         # Refusals that prove that AgentENV made no sandbox: a rate limit, and a capacity refusal with its
-        # ``error_code`` or, from an older gateway, only its ``message``.
+        # ``error_code``.
         ((429, {"message": "too many requests"}), SandboxCapacityError, "HTTP 429"),
         (CAPACITY_REFUSAL, SandboxCapacityError, "HTTP 503"),
-        (LEGACY_CAPACITY_REFUSAL, SandboxCapacityError, "no nodes available"),
         ((400, {"message": "cpuCount must be at most 16"}), SandboxRequestError, "at most 16"),
         # Any other 503 proves nothing: a proxy can answer it after AgentENV began to make the sandbox.
         ((503, "<html>503 Service Temporarily Unavailable</html>"), SandboxCreateError, "HTTP 503"),
         ((503, {"message": "upstream connect error or disconnect/reset before headers"}), SandboxCreateError, "503"),
         ((503, {"message": "no nodes available", "error_code": "upstream_reset"}), SandboxCreateError, "503"),
+        ((503, {"code": 503, "message": "no nodes available"}), SandboxCreateError, "503"),
         # A gateway or proxy stopped waiting, or the connection dropped: AgentENV can still start the sandbox, so the
         # caller sends the request once and raises SandboxCreateError instead of leaking another sandbox or deferring
         # forever.
@@ -191,11 +191,11 @@ def test_a_cold_start_does_not_resend_after_payload_error_on_201() -> None:
     ids=[
         "rate",
         "capacity",
-        "legacy-capacity",
         "bad-request",
         "proxy-503",
         "other-503",
         "other-503-code",
+        "503-without-code",
         "bad-gateway",
         "gateway",
         "proxy-500",

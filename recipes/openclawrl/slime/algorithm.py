@@ -14,13 +14,13 @@ from __future__ import annotations
 import math
 from argparse import Namespace
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from numbers import Real
 from typing import Any
 
 from reef.core.job_data import JobData, TrajectorySample, trajectories
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
-from reef.train.slime_backend.objectives.base import OLDER_FLAGS, SlimeAlgorithm
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
@@ -47,14 +47,11 @@ class OpenclawrlSettings:
     match the paper launcher.
     """
 
-    # The flags of the first five options were spelled --openclaw-topk-* before.
-    w_rl: float = field(default=1.0, metadata={OLDER_FLAGS: ("--openclaw-topk-w-rl",)})
-    w_opd: float = field(default=1.0, metadata={OLDER_FLAGS: ("--openclaw-topk-w-opd",)})
-    adv_diff_clip: float = field(default=1.0, metadata={OLDER_FLAGS: ("--openclaw-topk-adv-diff-clip",)})
-    hint_selection: str = field(
-        default="sequence_optimal", metadata={OLDER_FLAGS: ("--openclaw-topk-hint-selection",)}
-    )
-    subset_mode: str = field(default="student", metadata={OLDER_FLAGS: ("--openclaw-topk-subset-mode",)})
+    w_rl: float = 1.0
+    w_opd: float = 1.0
+    adv_diff_clip: float = 1.0
+    hint_selection: str = "sequence_optimal"
+    subset_mode: str = "student"
     topk: int = 4
 
     def __post_init__(self) -> None:

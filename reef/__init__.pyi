@@ -5,7 +5,7 @@ from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario import Scenario
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
-from reef.core import AgentRecord, ReefError, Report, ReportBase, ReportValidationError, RequestType
+from reef.core import AgentRecord, ReefError, Report, ReportValidationError, RequestType
 from reef.core.version import __version__
 from reef.evaluation import (
     ActivationRule,
@@ -41,7 +41,6 @@ __all__ = [
     "RecordStore",
     "ReefError",
     "Report",
-    "ReportBase",
     "ReportPayload",
     "ReportValidationError",
     "RequestHeaders",

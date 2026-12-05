@@ -50,8 +50,6 @@ TEMPLATE_STATUS_WAIT_SECONDS = 5.0
 #: The ``error_code`` of AgentENV's HTTP 503 when no worker can place a sandbox now. AgentENV gives it before it
 #: allocates, so the refusal made no sandbox, and a later create can pass.
 CAPACITY_ERROR_CODE = "sandbox_capacity_unavailable"
-#: The ``message`` of the same refusal from an AgentENV gateway that gives no ``error_code``.
-LEGACY_CAPACITY_MESSAGE = "no nodes available"
 #: The seconds before a create call's deadline at which AgentENV's hold of the call ends (``Prefer: wait``): the
 #: time for AgentENV's refusal, or for a sandbox placed at the end of the hold, to reach Reef before Reef stops
 #: waiting.
@@ -85,17 +83,14 @@ def is_capacity_refusal(status: int, answer: object) -> bool:
     """Whether AgentENV's answer to a create call, with the HTTP status ``status`` and the JSON value ``answer`` of its
     body (None for a body that is not JSON), refused the sandbox for want of capacity now, before it allocated one.
 
-    That holds for HTTP 429, and for HTTP 503 with a JSON object whose ``error_code`` is ``CAPACITY_ERROR_CODE``. An
-    object without ``error_code`` holds only with the ``message`` ``LEGACY_CAPACITY_MESSAGE``. Only these fields are
-    read. Any other answer is no proof, such as a proxy's 503 page or a 503 for a reset upstream connection: a proxy
+    That holds for HTTP 429, and for HTTP 503 with a JSON object whose ``error_code`` is ``CAPACITY_ERROR_CODE``. Only
+    that field is read. Any other answer is no proof, such as a proxy's 503 page or a 503 for a reset upstream connection: a proxy
     can give it after AgentENV began to make the sandbox."""
     if status == 429:
         return True
     if status != 503 or not isinstance(answer, dict):
         return False
-    if "error_code" in answer:
-        return answer["error_code"] == CAPACITY_ERROR_CODE
-    return answer.get("message") == LEGACY_CAPACITY_MESSAGE
+    return answer.get("error_code") == CAPACITY_ERROR_CODE
 
 
 def network_body(network: Mapping[str, object]) -> dict[str, object]:
@@ -396,7 +391,6 @@ __all__ = [
     "ANSWER_MARGIN_SECONDS",
     "CAPACITY_ERROR_CODE",
     "DEFAULT_READY_SECONDS",
-    "LEGACY_CAPACITY_MESSAGE",
     "NETWORK_FIELDS",
     "READY_LIMIT_SECONDS",
     "READY_POLL_SECONDS",
