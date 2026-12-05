@@ -611,9 +611,11 @@ class RecordLink:
 JOB_DIRECTORY_TTL_SECONDS = 7 * 24 * 3600.0
 #: How long a data store keeps a deleted item before ``maintain`` purges it: 30 days.
 DELETED_ITEM_TTL_SECONDS = 30 * 24 * 3600.0
-#: The task items that one ``maintain`` pass moves to their current digest at most (``move_task_digests``). Each
-#: move reads the files of the item, so a pass stays short.
-TASK_DIGEST_MOVES_PER_PASS = 20
+#: The seconds that one ``maintain`` pass moves task items to their current digest at most (``move_task_digests``).
+#: Each move reads the files of the item; a pass ends the move that is running when the time is up.
+TASK_DIGEST_MOVE_SECONDS = 60.0
+#: The task items that ``move_task_digests`` reads at a time, after its cursor.
+TASK_DIGEST_MOVE_BATCH = 50
 
 
 class DataStore(Plugin, JobDataReader, ABC):
@@ -1080,16 +1082,17 @@ class DataStore(Plugin, JobDataReader, ABC):
 
     def maintain(self) -> None:
         """Do the store's periodic work: delete the job data directories that no job used for the time to live, purge
-        the items deleted ``DELETED_ITEM_TTL_SECONDS`` ago or earlier, and move the next
-        ``TASK_DIGEST_MOVES_PER_PASS`` task items to their current digest."""
+        the items deleted ``DELETED_ITEM_TTL_SECONDS`` ago or earlier, and move task items to their current digest for
+        ``TASK_DIGEST_MOVE_SECONDS``."""
         now = time.time()
         self.delete_unused_job_directories(now - self.job_directory_ttl_seconds)
         self.purge_deleted(now - DELETED_ITEM_TTL_SECONDS)
-        self.move_task_digests(TASK_DIGEST_MOVES_PER_PASS)
+        self.move_task_digests(TASK_DIGEST_MOVE_SECONDS)
 
-    def move_task_digests(self, limit: int) -> int:
-        """Move the next ``limit`` task items after ``task_digest_cursor()`` to the current digest of their files, and
-        return the number moved.
+    def move_task_digests(self, seconds: float) -> int:
+        """Move the task items after ``task_digest_cursor()`` to the current digest of their files for ``seconds``, and
+        return the number moved. The call ends when the time is up, after the move that is running then, or when no
+        task item is left after the cursor. It reads ``TASK_DIGEST_MOVE_BATCH`` items at a time.
 
         A task item made before #1504 has the older content-only digest of its files. For each item in sequence
         order, the store reads its files, and when ``files_digest`` of them differs from the item's digest, it saves
@@ -1098,8 +1101,21 @@ class DataStore(Plugin, JobDataReader, ABC):
         whose files the store cannot read is logged and passed. The cursor then passes the item, so a later call
         goes on after it.
         """
+        deadline = time.monotonic() + seconds
         moved = 0
-        for item in self.task_items_after(self.task_digest_cursor(), limit):
+        while time.monotonic() < deadline and (
+            items := self.task_items_after(self.task_digest_cursor(), TASK_DIGEST_MOVE_BATCH)
+        ):
+            moved += self.move_task_items(items, deadline)
+        return moved
+
+    def move_task_items(self, items: Sequence[StoredItem], deadline: float) -> int:
+        """Move each task item of ``items``, in order, until ``time.monotonic()`` reaches ``deadline``, and return the
+        number moved (``move_task_digests``)."""
+        moved = 0
+        for item in items:
+            if time.monotonic() >= deadline:
+                break
             partition = task_partition(item.owner)
             try:
                 path = self.task_files.path(partition, item.digest)
