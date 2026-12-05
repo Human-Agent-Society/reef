@@ -33,7 +33,6 @@ from pathlib import Path
 from aiohttp import web
 
 from reef.api.app import create_data_app, create_harness_app
-from reef.api.inference.service import adapter_stream_rewrites
 from reef.api.assembly.server import (
     build_app,
     build_artifact_backend,
@@ -50,7 +49,12 @@ from reef.api.assembly.server import (
 )
 from reef.api.auth import evaluation_token_for
 from reef.api.inference.routed import ReplicaRecords, add_replica_routing
-from reef.api.inference.service import ServedModelsCache, add_inference_routes, deployment_replica
+from reef.api.inference.service import (
+    ServedModelsCache,
+    adapter_stream_rewrites,
+    add_inference_routes,
+    deployment_replica,
+)
 from reef.api.web import service_application
 from reef.config.settings import ServiceSettings
 from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, deployment_checks, harness_adapter
