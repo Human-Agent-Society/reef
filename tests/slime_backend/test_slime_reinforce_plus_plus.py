@@ -2,8 +2,6 @@
 
 import ast
 import importlib.util
-import shutil
-import subprocess
 import sys
 from argparse import Namespace
 from pathlib import Path
@@ -18,19 +16,8 @@ pytestmark = pytest.mark.unit
 PATCH = Path(__file__).resolve().parents[2] / "docker/patch/slime_reinforce_plus_plus_masks.patch"
 
 
-def test_reinforce_plus_plus_ignores_a_fully_masked_response(tmp_path, monkeypatch):
-    pytest.importorskip("slime")
-    import slime
+def test_reinforce_plus_plus_ignores_a_fully_masked_response(patched_slime, monkeypatch):
     from slime.utils.distributed_utils import distributed_masked_whiten
-
-    source = Path(next(iter(slime.__path__)))
-    for relative_path in ("slime/utils/ppo_utils.py", "slime/backends/megatron_utils/loss.py"):
-        target = tmp_path / relative_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source.parent / relative_path, target)
-    check = subprocess.run(["git", "apply", "--reverse", "--check", str(PATCH)], cwd=tmp_path, capture_output=True)
-    if check.returncode != 0:
-        subprocess.run(["git", "apply", str(PATCH)], cwd=tmp_path, check=True)
 
     # Supply single-rank Megatron state and keep Slime's return and whitening math.
     mpu = SimpleNamespace(
@@ -43,12 +30,12 @@ def test_reinforce_plus_plus_ignores_a_fully_masked_response(tmp_path, monkeypat
     monkeypatch.setitem(sys.modules, "megatron.core", megatron_core)
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, *, group: None)
 
-    utility_path = tmp_path / "slime/utils/ppo_utils.py"
+    utility_path = patched_slime / "slime/utils/ppo_utils.py"
     spec = importlib.util.spec_from_file_location("slime_ppo_utils", utility_path)
     utility = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(utility)
     # The rest of the loss module imports the GPU training stack.
-    loss_path = tmp_path / "slime/backends/megatron_utils/loss.py"
+    loss_path = patched_slime / "slime/backends/megatron_utils/loss.py"
     tree = ast.parse(loss_path.read_text())
     dispatch = next(
         node

@@ -1,7 +1,6 @@
 """Check the pinned Slime policy loss with mismatch diagnostics and IcePop."""
 
 import ast
-import subprocess
 from argparse import Namespace
 from collections.abc import Callable
 from pathlib import Path
@@ -16,18 +15,11 @@ pytestmark = pytest.mark.unit
 PATCH = Path(__file__).resolve().parents[2] / "docker/patch/slime_mismatch_metrics.patch"
 
 
-def test_mismatch_metrics_keep_the_policy_gradient_without_tis(tmp_path):
-    slime = pytest.importorskip("slime")
+def test_mismatch_metrics_keep_the_policy_gradient_without_tis(patched_slime):
     from slime.utils.ppo_utils import compute_policy_loss, get_pg_loss_type, importance_weights
 
-    source = Path(next(iter(slime.__path__))) / "backends/megatron_utils"
-    relative_path = Path("slime/backends/megatron_utils/loss.py")
-    target = tmp_path / relative_path
-    target.parent.mkdir(parents=True)
-    target.write_bytes((source / "loss.py").read_bytes())
-    check = subprocess.run(["git", "apply", "--reverse", "--check", str(PATCH)], cwd=tmp_path, capture_output=True)
-    if check.returncode != 0:
-        subprocess.run(["git", "apply", str(PATCH)], cwd=tmp_path, check=True)
+    source = patched_slime / "slime/backends/megatron_utils"
+    target = source / "loss.py"
 
     def score(logits, **kwargs):
         return None, {"log_probs": [logits.log_softmax(-1)[:, 0]], "entropy": [logits.new_zeros(2)]}
