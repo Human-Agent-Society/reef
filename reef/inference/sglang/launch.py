@@ -22,6 +22,7 @@ from reef.inference.process import (
 )
 from reef.inference.sglang.config import SGLangSettings
 from reef.inference.sglang.engine import ReefSGLangEngine
+from reef.inference.sglang.option_types import coerce_option_values, option_field_types
 from reef.inference.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
 from reef.inference.sglang.process import launch_router, node_address_and_port, wait_ready
 
@@ -155,7 +156,11 @@ class SGLangCluster:
 
         configured_port = self.config.router_port
         names = {item.name for item in fields(RouterArgs)}
-        options = {key: value for key, value in self.config.router_options.items() if key in names}
+        options = coerce_option_values(
+            {key: value for key, value in self.config.router_options.items() if key in names},
+            option_field_types(RouterArgs),
+            source="SGLang router options",
+        )
         start_port, metrics_start_port, attempt = 3000, 4000, 1
         while True:
             host, probed_port = node_address_and_port(start_port=start_port)

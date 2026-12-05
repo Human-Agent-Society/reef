@@ -1,0 +1,110 @@
+"""Quoted numbers in ``inference.options`` reach SGLang as the types its argument fields declare."""
+
+from __future__ import annotations
+
+import sys
+import types
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+
+from reef.inference.sglang.config import SGLangSettings
+from reef.inference.sglang.engine import ReefSGLangEngine
+from reef.inference.sglang.option_types import coerce_option_values, option_field_types
+
+
+@dataclass
+class FakeServerArgs:
+    model_path: str = ""
+    port: int = 30000
+    context_length: int | None = None
+    mem_fraction_static: float = 0.9
+    enable_memory_saver: bool = False
+
+
+class FakeStructArgs:
+    """The msgspec Struct shape SGLang 0.5.21 uses: it names its fields and annotates them."""
+
+    __struct_fields__ = ("model_path", "port", "context_length")
+
+    model_path: str
+    port: int
+    context_length: int | None
+
+
+def engine(options: dict[str, Any]) -> ReefSGLangEngine:
+    settings = SGLangSettings(
+        model_path="Qwen/Qwen3-8B", num_gpus=1, gpus_per_engine=1, gpus_per_node=1, options=options
+    )
+    return ReefSGLangEngine(settings, rank=0)
+
+
+def server_options(options: dict[str, Any]) -> dict[str, Any]:
+    return engine(options)._server_options("10.0.0.1:12345", 30000, None, "10.0.0.1")
+
+
+@pytest.fixture
+def fake_server_args(monkeypatch):
+    module = types.ModuleType("sglang.srt.server_args")
+    module.ServerArgs = FakeServerArgs  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sglang", types.ModuleType("sglang"))
+    monkeypatch.setitem(sys.modules, "sglang.srt", types.ModuleType("sglang.srt"))
+    monkeypatch.setitem(sys.modules, "sglang.srt.server_args", module)
+    return FakeServerArgs
+
+
+def test_quoted_numbers_reach_server_args_as_numbers(fake_server_args):
+    options = server_options({"context-length": "18944", "mem-fraction-static": "0.5"})
+    assert options["context_length"] == 18944
+    assert options["mem_fraction_static"] == 0.5
+
+
+def test_quoted_boolean_reaches_server_args_as_a_boolean(fake_server_args):
+    assert server_options({"enable-memory-saver": "false"})["enable_memory_saver"] is False
+
+
+def test_a_value_the_field_cannot_accept_names_the_option(fake_server_args):
+    with pytest.raises(ValueError, match="SGLang engine options reads option 'context_length' as an integer"):
+        server_options({"context-length": "18944MB"})
+
+
+def test_a_quoted_router_port_becomes_the_port_the_router_binds():
+    settings = SGLangSettings(
+        model_path="Qwen/Qwen3-8B",
+        num_gpus=1,
+        gpus_per_engine=1,
+        gpus_per_node=1,
+        router_port="23002",
+    )
+    assert settings.router_port == 23002
+
+
+def test_a_router_port_that_is_not_a_number_names_the_setting():
+    with pytest.raises(ValueError, match="router_port must be an integer"):
+        SGLangSettings(
+            model_path="Qwen/Qwen3-8B",
+            num_gpus=1,
+            gpus_per_engine=1,
+            gpus_per_node=1,
+            router_port="23002/tcp",
+        )
+
+
+def test_router_options_use_the_same_conversion():
+    field_types = {"port": int, "worker_type": str}
+    assert coerce_option_values(
+        {"port": "23002", "worker_type": "regular"}, field_types, source="SGLang router options"
+    ) == {"port": 23002, "worker_type": "regular"}
+
+
+def test_option_field_types_read_a_dataclass_and_a_msgspec_struct():
+    assert option_field_types(FakeServerArgs)["context_length"] == int | None
+    assert option_field_types(FakeStructArgs)["port"] is int
+
+
+def test_types_that_need_no_conversion_stay_as_configured():
+    field_types = {"model_path": str, "payload": list}
+    assert coerce_option_values(
+        {"model_path": "Qwen/Qwen3-8B", "payload": ["a"]}, field_types, source="test options"
+    ) == {"model_path": "Qwen/Qwen3-8B", "payload": ["a"]}
