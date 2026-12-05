@@ -58,7 +58,8 @@ def test_four_reports_make_one_job_of_the_sdft_algorithm(pipeline) -> None:
 
     reported_call(pipeline, "What is 3 + 1?", "It is 4.", "Answer: 4")
     job = pipeline.next_job()
-    assert job is not None and job.parameters == {"objective": "sdft"}
+    # The quickstart's recipe.algorithm reaches each job of the algorithm.
+    assert job is not None and job.parameters == {"objective": "sdft", "algorithm_options": {"divergence": "forward"}}
     signal = pipeline.prepare(job, "slime")
     assert (signal.action, signal.metrics) == ("train", {"steps": 1, "samples": 4})
 

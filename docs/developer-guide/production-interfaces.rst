@@ -476,7 +476,7 @@ then ``status`` until the job ends. The other services read only the backend's f
      - ``reef-infra[tinker]``
      - ``TINKER_API_KEY``
      - LoRA only. A recipe trains on it when its algorithm has a Tinker class: the built-in ``sft``, and
-       TTT-Discover. Takes no ``recipe.algorithm`` options.
+       TTT-Discover. Refuses a job with ``algorithm_options``, so a deployment sets no ``recipe.algorithm``.
      - Fake: `tests/tinker_backend/ <../../tests/tinker_backend>`__ replaces the Tinker SDK. Real, opt-in:
        `tutorials/tinker/smoke.py <../../tutorials/tinker/smoke.py>`__ trains one step, and costs Tinker credits.
    * - ``spindle_full``
@@ -484,7 +484,7 @@ then ``status`` until the job ends. The other services read only the backend's f
      - ``reef-infra[tinker]`` and ``reef-infra[modal]``
      - The Spindle key in ``TINKER_API_KEY``, ``MODAL_TOKEN_ID``, ``MODAL_TOKEN_SECRET``, ``HF_TOKEN``
      - All parameters. One engine and one scenario for each base model. Each job pays for the GPU startup and
-       the export.
+       the export. Refuses a job with ``algorithm_options``, as Tinker does.
      - Fake: `test_spindle_full.py <../../tests/spindle_backend/test_spindle_full.py>`__ replaces the SDK, Modal
        and the Hugging Face Hub
 
@@ -543,7 +543,8 @@ factory builds (`reef/train/component.py <../../reef/train/component.py>`__).
    * - ``TrainingComponent.check_job(job)``
      - No
      - Before a job enters the queue
-     - Nothing; a raise refuses the job, and the job uses no sample
+     - Nothing; a raise refuses the job, and the job uses no sample. A backend that cannot apply the job's
+       ``algorithm_options`` parameter, the options of the job's algorithm, refuses the job here
    * - ``TrainingBackendFacts.job_defaults(kind)``
      - No
      - Before each job of that kind is submitted

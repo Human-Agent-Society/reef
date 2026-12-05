@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from reef.storage.data.job_data import JobDataKind
@@ -36,8 +36,11 @@ class SlimeJobParameters:
     Harbor rollouts of a task job's tasks, or is None. It reads nothing of ``objective``, which says only how the
     samples train. ``load_optimizer_state`` says whether the workers load the optimizer state of the checkpoint that
     the job continues: True loads it (the checkpoint must hold it), False starts Adam again, and None loads it when
-    the checkpoint holds it (``check_start_checkpoint``). Purpose: ``from_parameters`` makes it from a job's parameters; ``SlimeJobs.job_parameters`` checks
-    the objective, and ``SlimeJobs.check_job`` and ``SlimeJobRunner.run`` read it.
+    the checkpoint holds it (``check_start_checkpoint``). ``algorithm_options`` maps each option name of the
+    objective's algorithm, without the loss family's prefix, to a string, a number or a boolean; the job's driver
+    gives each one to the workers as the flag ``--<loss_family>-<name>`` (``job_family_arguments``). Purpose:
+    ``from_parameters`` makes it from a job's parameters; ``SlimeJobs.job_parameters`` checks the objective, and
+    ``SlimeJobs.check_job``, ``start_slime_runner`` and ``SlimeJobRunner.run`` read it.
     """
 
     objective: str
@@ -47,8 +50,15 @@ class SlimeJobParameters:
     dataset: DatasetSettings | None
     harbor: HarborSettings | None
     load_optimizer_state: bool | None = None
+    algorithm_options: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        options = self.algorithm_options
+        if not isinstance(options, Mapping) or not all(
+            isinstance(name, str) and name and isinstance(value, str | int | float | bool)
+            for name, value in options.items()
+        ):
+            raise ValueError("algorithm_options must map non-empty option names to strings, numbers or booleans")
         if self.load_optimizer_state is not None and not isinstance(self.load_optimizer_state, bool):
             raise ValueError("load_optimizer_state must be true, false or null")
         interval = self.save_interval
@@ -75,6 +85,7 @@ class SlimeJobParameters:
             DatasetSettings.from_parameters(parameters) if "dataset" in parameters else None,
             harbor_settings(parameters) if "harbor" in parameters else None,
             parameters.get("load_optimizer_state"),
+            parameters.get("algorithm_options", {}),
         )
 
 
@@ -146,6 +157,15 @@ def slime_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
         "learning_rate_schedule": LEARNING_RATE_SCHEDULE_SCHEMA,
         "scheduling": SCHEDULING_SCHEMA,
         "save_interval": {"type": ["integer", "null"], "minimum": 1},
+        "algorithm_options": {
+            "type": "object",
+            "description": (
+                "The options of the objective's algorithm, by name without the loss family's prefix: each option "
+                "becomes the Slime flag --<loss_family>-<name>."
+            ),
+            "propertyNames": {"minLength": 1},
+            "additionalProperties": {"type": ["string", "number", "boolean"]},
+        },
         "load_optimizer_state": {
             "type": ["boolean", "null"],
             "description": (

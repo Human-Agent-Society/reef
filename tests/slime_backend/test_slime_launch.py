@@ -76,10 +76,10 @@ def test_slime_trains_and_the_inference_section_serves_its_checkpoints_on_an_inf
         "ray://head:10001",
     )
     # The config names no loss family: it holds the recipe's Slime objectives, through which the component
-    # resolves each job's objective, and the algorithm's options by name.
+    # resolves each job's objective. Each job's parameters give the algorithm's options.
     assert "loss_family" not in runtime
     assert runtime["objectives"] == SAO_OBJECTIVES["slime"].to_json()
-    assert runtime["algorithm_options"] == {}
+    assert "algorithm_options" not in runtime
     assert "loss-type" not in runtime["settings"]["training_backend_options"]
     # Slime and the serving engines read the one resolved model path; Slime gets no serving settings.
     assert runtime["settings"]["training_backend_options"]["hf-checkpoint"] == MODEL
@@ -137,7 +137,7 @@ def test_the_factory_builds_only_the_training_component(tmp_path, created_compon
     assert (settings.ray_address, settings.train_timeout_s) == ("ray://head:10001", 600)
     # The drivers resolve each job's objective through the recipe's declaration.
     assert settings.objectives == SAO_OBJECTIVES["slime"]
-    assert (settings.algorithm_options, settings.teacher_options) == ({}, {})
+    assert settings.teacher_options == {}
     # The deployment's execution sections select the training workers' executor.
     assert settings.execution == runtime["execution"]
     assert "--global-batch-size=4" in settings.arguments
@@ -147,22 +147,16 @@ def test_the_factory_builds_only_the_training_component(tmp_path, created_compon
 
 
 def test_the_factory_hands_the_drivers_the_teacher_engines_options_by_name(tmp_path, created_components) -> None:
-    settings = {**settings_of(deployment_config(tmp_path)), "algorithm_options": {"divergence": "forward"}}
-    runtime = SlimeDeployment().component_config(settings, objectives={})
+    runtime = SlimeDeployment().component_config(settings_of(deployment_config(tmp_path)), objectives={})
     runtime["settings"] = {**runtime["settings"], "teacher_model_path": "/models/teacher", "teacher_timeout": 60.0}
     component_factory(runtime, MODEL, {TEACHER_URL_ENV: "http://teacher:30000"})
     (built,) = created_components["settings"]
     # A job's driver gives each option the prefix of the job's loss family.
-    assert built.algorithm_options == {"divergence": "forward"}
     assert built.teacher_options == {
         "teacher-url": "http://teacher:30000",
         "teacher-model-path": "/models/teacher",
         "teacher-timeout": 60.0,
     }
-    # The teacher section sets these options: recipe.algorithm cannot set them too.
-    runtime["algorithm_options"] = {"teacher-checkpoint": "/models/other"}
-    with pytest.raises(ValueError, match="the teacher section sets the teacher URL"):
-        component_factory(runtime, MODEL, {TEACHER_URL_ENV: "http://teacher:30000"})
 
 
 @pytest.mark.parametrize("value", [0, -1])

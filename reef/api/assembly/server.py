@@ -53,6 +53,7 @@ from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.inference.registry import RuntimeRegistry
 from reef.observability import build_experiment_tracker, build_record_observer
 from reef.recipe import Recipe, WeightTrainingRecipe
+from reef.recipe.base import ALGORITHM_SECTION
 from reef.recipe.composite import CompositeRecipe
 from reef.recipe.config_fields import resolve_config_field_values
 from reef.recipe.deployment import harness_adapter, harness_recipe
@@ -174,8 +175,9 @@ def weight_recipe_config(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The config of a weight-training recipe in a deployment, and its fields' values resolved against ``env``.
 
-    The config holds the recipe's own settings (``recipe.config``), the model path and the deployment's
-    ``activation`` and ``pipeline`` sections. ``load_recipe(recipe_type, config, env, field_values=values)`` builds
+    The config holds the recipe's own settings (``recipe.config``), the model path, the deployment's
+    ``activation`` and ``pipeline`` sections, and the options of the recipe's algorithm (``recipe.algorithm``) as its
+    ``algorithm`` section. ``load_recipe(recipe_type, config, env, field_values=values)`` builds
     the recipe from the result, as each service does. ``ValueError``: ``reef.model_path`` is empty.
     ``RecipeConfigError``: a setting is not a field of the recipe.
     """
@@ -187,6 +189,8 @@ def weight_recipe_config(
         recipe_config["pipeline"] = dict(settings.pipeline_settings)
     if settings.report_setting is not None:
         recipe_config["report"] = settings.report_setting
+    if settings.algorithm_options:
+        recipe_config[ALGORITHM_SECTION] = dict(settings.algorithm_options)
     return recipe_config, resolve_config_field_values(recipe_type, recipe_config.get("data", {}), env)
 
 
@@ -236,7 +240,8 @@ def composed_training_recipe(
     ``runs_training``.
 
     The deployment's model path is every component's model, and a top level evaluation section
-    belongs to the component that trains.
+    belongs to the component that trains. The deployment's ``pipeline`` section and the options of its algorithm
+    (``recipe.algorithm``) go into that component's config.
     """
     model_path = _require_non_empty(settings.model_path, "reef.model_path")
     if config.get("runtime"):
@@ -256,15 +261,17 @@ def composed_training_recipe(
         runs_training=runs_training,
     )
     config = {**config, "model": {**dict(config.get("model", {})), "path": model_path}}
+    weight_sections: dict[str, Any] = {}
     if settings.pipeline_settings is not None:
-        # The component that trains weights keeps the pipeline section under its own config.
+        weight_sections["pipeline"] = dict(settings.pipeline_settings)
+    if settings.algorithm_options:
+        weight_sections[ALGORITHM_SECTION] = dict(settings.algorithm_options)
+    if weight_sections:
+        # The component that trains weights keeps these sections under its own config.
         components = dict(config["components"])
         for name, section in components.items():
             if recipe_class_for(section["implementation"]) is weight_type:
-                components[name] = {
-                    **section,
-                    "config": {**section.get("config", {}), "pipeline": dict(settings.pipeline_settings)},
-                }
+                components[name] = {**section, "config": {**section.get("config", {}), **weight_sections}}
         config = {**config, "components": components}
     if settings.activation_settings is not None:
         # The composite activates the artifacts of all its components with one rule.

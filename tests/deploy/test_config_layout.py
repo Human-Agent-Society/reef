@@ -313,16 +313,6 @@ def test_the_older_key_recipe_objective_still_sets_the_algorithm_s_options(tmp_p
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
-def test_a_backend_without_algorithm_options_refuses_them(tmp_path):
-    raw = {
-        "inference": {"model-path": "Qwen/Qwen3-8B"},
-        "recipe": {"implementation": "recipes.minimal.recipe:MinimalRecipe", "algorithm": {"label-smoothing": 0.1}},
-        "training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "tinker")}},
-    }
-    with pytest.raises(DeployConfigError, match=r"tinker takes no recipe\.algorithm options"):
-        orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
-
-
 @pytest.mark.parametrize(
     ("guide", "least_blocks"),
     [("user-guide/production.rst", 4), ("developer-guide/production-interfaces.rst", 9)],

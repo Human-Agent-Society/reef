@@ -15,12 +15,13 @@ from reef.artifact.artifact import Artifact, ArtifactValidator
 from reef.artifact.components import AcceptAnyArtifact, ComponentSpec, ScenarioComponents
 from reef.artifact.repository import DefaultStart
 from reef.core.activation import ActivationRule
+from reef.core.config import Settings
 from reef.core.evaluation import Evaluation
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports import Report
 from reef.evaluation.activation import AlwaysActivate, EvaluationActivation, build_activation_rule
-from reef.recipe.config_fields import config_field
+from reef.recipe.config_fields import ConfigReader, config_field, reader_field
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.samples import NoSamples, Samples
@@ -188,6 +189,16 @@ class Recipe:
 
 #: The component of a weight-training recipe's weights.
 WEIGHTS_COMPONENT = "weights"
+#: The config section that holds a weight recipe's ``algorithm_options``.
+ALGORITHM_SECTION = "algorithm"
+
+
+class AlgorithmOptionsReader(ConfigReader):
+    """Reads a weight recipe's ``algorithm_options``: the ``algorithm`` section of its flat config, or no options
+    without one. ``WeightTrainingRecipe.__post_init__`` checks the value."""
+
+    def read(self, config: Mapping[str, Any], environ: Mapping[str, str], sections: Mapping[str, Settings]) -> object:
+        return config.get(ALGORITHM_SECTION) or {}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -206,6 +217,12 @@ class WeightTrainingRecipe(Recipe):
     :meth:`configured_parameters` adds the ``job_parameters`` config; the service
     passes it to the backend when it connects the training component, so a backend
     that starts with one method reads it there.
+
+    ``algorithm_options`` are the options of the recipe's :attr:`algorithm`, from the ``algorithm`` section of the
+    config (the deployment's ``recipe.algorithm``): a mapping from a non-empty option name to a string, a number or a
+    boolean. :meth:`parameters_by_kind` puts them in the parameters of each job that trains that algorithm, as
+    ``algorithm_options``, and the job's training component applies them. A recipe without an algorithm takes no
+    options.
 
     ``pipeline_stages`` is framework-owned configuration derived from an
     optional top-level ``pipeline`` section: each stage's class, the recipe's
@@ -226,6 +243,7 @@ class WeightTrainingRecipe(Recipe):
             "component refuses a parameter it does not take."
         ),
     )
+    algorithm_options: Mapping[str, object] = reader_field(AlgorithmOptionsReader(), default_factory=dict)
 
     jobs: ClassVar[type[Jobs]] = DistillJobData
     """The data of one job: the samples as they come, unless the recipe names another class (``Recipe.jobs``)."""
@@ -248,6 +266,8 @@ class WeightTrainingRecipe(Recipe):
     current version, so the class does not name that side. The default, ``AlwaysActivate``, serves every version at
     once. Reef builds the class without arguments. The deployment's ``activation`` section names a rule, with its
     config, in place of this class, and a scenario can select a built-in rule for itself."""
+
+    config_sections: ClassVar[tuple[str, ...]] = (ALGORITHM_SECTION,)
 
     objectives: ClassVar[Mapping[str, RecipeObjectives]] = {}
     """The algorithms that the recipe provides, by backend: ``slime`` for the Slime backend, and ``tinker`` for the
@@ -282,8 +302,24 @@ class WeightTrainingRecipe(Recipe):
             )
 
     def __post_init__(self) -> None:
-        """Check the fields of ``Recipe``, and that :attr:`evaluation` builds without config."""
+        """Check the fields of ``Recipe``, ``algorithm_options``, and that :attr:`evaluation` builds without config.
+
+        ``RecipeConfigError``: the options are malformed, or the recipe names no algorithm and sets options.
+        """
         super().__post_init__()
+        options = self.algorithm_options
+        if not isinstance(options, Mapping) or not all(
+            isinstance(name, str) and name and isinstance(value, str | int | float | bool)
+            for name, value in options.items()
+        ):
+            raise RecipeConfigError(
+                "recipe.algorithm maps each option name of the recipe's algorithm to a string, a number or a boolean"
+            )
+        if options and declared_algorithms(type(self).algorithm)[0] is None:
+            raise RecipeConfigError(
+                f"{type(self).__name__} names no algorithm, so recipe.algorithm has no algorithm to configure: "
+                "remove recipe.algorithm, or give the options in each request's algorithm_options"
+            )
         self.activation_rule()
 
     def activation_rule(self, reference: PluginReference | None = None) -> ActivationRule:
@@ -326,14 +362,30 @@ class WeightTrainingRecipe(Recipe):
         return {kind: {**defaults.get(kind, {}), **(job_parameters or {})} for kind in SAMPLE_KINDS}
 
     def parameters_by_kind(self) -> Mapping[SampleKind, Mapping[str, Any]]:
-        """This recipe's ``configured_parameters``.
+        """This recipe's ``configured_parameters``, with ``algorithm_options`` in each kind that trains the recipe's
+        :attr:`algorithm`.
+
+        A kind trains the algorithm when its ``objective`` parameter is the algorithm's name. Its parameters then
+        hold the options as ``algorithm_options``, unless the ``job_parameters`` config gives that key itself. The
+        parameters of a recipe without options are ``configured_parameters`` alone.
 
         The pipeline's jobs class gives a job the parameters of its samples' kind, with its request's
         parameters merged in (``Jobs.job_parameters``). The job loop puts the training component's own defaults,
         such as its learning rate, under them when it submits the job (``reef.control.trainers.job_loop.JobLoop.submit``). The
         result must be the same at every call: it is part of each job's identity.
         """
-        return type(self).configured_parameters(self.job_parameters)
+        parameters = type(self).configured_parameters(self.job_parameters)
+        if not self.algorithm_options:
+            return parameters
+        name, _ = declared_algorithms(type(self).algorithm)
+        return {
+            kind: (
+                {"algorithm_options": dict(self.algorithm_options), **values}
+                if values.get("objective") == name
+                else values
+            )
+            for kind, values in parameters.items()
+        }
 
     def build_components(self, scenario: str) -> ScenarioComponents:
         """One component, ``weights``. Its kind and its layout are not configuration yet: the runtime and the

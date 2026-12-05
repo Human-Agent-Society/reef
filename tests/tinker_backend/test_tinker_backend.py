@@ -299,6 +299,8 @@ def test_job_parameters_fill_the_configured_defaults_and_jobs_of_several_scenari
     assert parameters == TinkerJobParameters(
         objective.name, None, StepScheduling(), config.batch_size, config.learning_rate, 0.2, None, None
     )
+    # An empty algorithm_options asks for nothing that Tinker cannot apply.
+    assert component.job_parameters({**method, "kl_coef": 0.2, "algorithm_options": {}}) == parameters
     assert component.shares_scenarios is True
 
 
@@ -308,6 +310,7 @@ def test_job_parameters_fill_the_configured_defaults_and_jobs_of_several_scenari
         ({"lora_rank": 8}, r"accept no parameters \['lora_rank'\]"),
         ({"method": "sft"}, r"accept no parameters \['method'\]"),
         ({"harbor": {"rollouts_per_task": 2}}, r"accept no parameters \['harbor'\]"),
+        ({"algorithm_options": {"beta": 0.1}}, r"take no algorithm_options: .* remove recipe\.algorithm"),
         ({"objective": ""}, "needs the objective parameter"),
         ({"objective": "slime_dataset"}, "unknown Tinker objective"),
         ({"learning_rate_schedule": {"name": "s"}}, "unknown or missing fields"),

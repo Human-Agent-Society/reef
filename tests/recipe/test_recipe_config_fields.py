@@ -290,6 +290,69 @@ def test_the_default_recipe_sends_the_configured_job_parameters_with_every_job()
     assert other.parameters_by_kind()["trajectory"] == {"objective": "other"}
 
 
+@dataclass(frozen=True)
+class SftRecipe(StagedRecipe):
+    """A staged recipe that names its algorithm, so it takes the algorithm's options."""
+
+    algorithm = "sft"
+
+
+@pytest.mark.unit
+def test_the_recipes_algorithm_options_reach_each_job_that_trains_its_algorithm() -> None:
+    options = {"label-smoothing": 0.1, "skip-response-tokens": "3", "normalize": True}
+    recipe = load_recipe(SftRecipe, {"data": {}, "algorithm": options}, {})
+    assert recipe.algorithm_options == options
+    expected = {"objective": "sft", "algorithm_options": options}
+    assert recipe.parameters_by_kind() == {"trajectory": expected, "task": expected}
+    # The options belong to the recipe's algorithm: a kind that the config gives another objective has none.
+    other = SftRecipe(job_parameters={"objective": "other"}, algorithm_options=options)
+    assert other.parameters_by_kind()["trajectory"] == {"objective": "other"}
+    # The job_parameters config may give the options itself.
+    configured = SftRecipe(job_parameters={"algorithm_options": {"normalize": False}}, algorithm_options=options)
+    assert configured.parameters_by_kind()["task"] == {"objective": "sft", "algorithm_options": {"normalize": False}}
+
+
+@pytest.mark.unit
+def test_a_recipe_without_algorithm_options_keeps_its_job_parameters_and_job_ids() -> None:
+    from tests.support.runtime_stubs import StubTrainingComponent
+
+    from reef.control.trainers.job_loop import JobLoop, JobLoopState
+    from reef.core.job_data import JobData
+
+    recipe = load_recipe(SftRecipe, {"data": {}}, {})
+    assert recipe.algorithm_options == {}
+    assert (
+        recipe.parameters_by_kind()
+        == SftRecipe.configured_parameters(None)
+        == {
+            "trajectory": {"objective": "sft"},
+            "task": {"objective": "sft"},
+        }
+    )
+    loop, state, data = JobLoop(StubTrainingComponent(), scenario="s"), JobLoopState("w0"), JobData("s:1")
+    parameters = recipe.parameters_by_kind()["trajectory"]
+    assert loop.job_id(state, "w0", data, parameters) == loop.job_id(state, "w0", data, {"objective": "sft"})
+    with_options = SftRecipe(algorithm_options={"label-smoothing": 0.1}).parameters_by_kind()["trajectory"]
+    assert loop.job_id(state, "w0", data, with_options) != loop.job_id(state, "w0", data, parameters)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("recipe_class", "options", "message"),
+    [
+        (StagedRecipe, {"label-smoothing": 0.1}, r"StagedRecipe names no algorithm, so recipe\.algorithm"),
+        (SftRecipe, ["label-smoothing"], "maps each option name"),
+        (SftRecipe, {"label-smoothing": [0.1]}, "maps each option name"),
+        (SftRecipe, {"": 0.1}, "maps each option name"),
+    ],
+)
+def test_malformed_algorithm_options_or_options_without_an_algorithm_are_refused(
+    recipe_class, options, message
+) -> None:
+    with pytest.raises(RecipeConfigError, match=message):
+        load_recipe(recipe_class, {"data": {}, "algorithm": options}, {})
+
+
 @pytest.mark.unit
 def test_a_weight_recipe_without_job_samples_fails_its_build() -> None:
     with pytest.raises(PluginConfigError, match=r"set recipe\.jobs\.job-samples"):

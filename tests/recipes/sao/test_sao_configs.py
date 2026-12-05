@@ -306,9 +306,8 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     recipe_type = recipe_class_for(recipe)
     weight_type = None if recipe_type is None else selected_weight_training(recipe_type, config)
     assert weight_type is not None, f"reef.recipe {recipe!r} must train weights"
-    runtime = SlimeDeployment().component_config(
-        asdict(service_config_from_mapping(config)), objectives=weight_type.objectives
-    )
+    settings = service_config_from_mapping(config)
+    runtime = SlimeDeployment().component_config(asdict(settings), objectives=weight_type.objectives)
     # The example's jobs name the recipe's default objective, with the deployment's job_parameters over it.
     default_parameters = weight_type.configured_parameters(config["reef"].get("job_parameters"))
     objective = next(
@@ -318,11 +317,12 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     )
     objectives = RecipeObjectives.from_json(runtime["objectives"])
     loss_family = resolve_objective(objective, objectives).loss_family
-    # As a job's driver does (job_family_arguments): the family's loss type and its options as its flags. The
-    # teacher's address reaches the Reef server as an environment variable once its service is up.
+    # As a job's driver does (job_family_arguments): the family's loss type, and as its flags the algorithm's
+    # options, which the recipe puts in each job's parameters, and the teacher's. The teacher's address reaches the
+    # Reef server as an environment variable once its service is up.
     environ = {TEACHER_URL_ENV: "http://127.0.0.1:30010"}
     arguments = slime_arguments(runtime["settings"])
-    options = {**runtime["algorithm_options"], **teacher_options(runtime["settings"], environ)}
+    options = {**settings.algorithm_options, **teacher_options(runtime["settings"], environ)}
     flags = native_arguments({f"{loss_family}-{name}": value for name, value in options.items()})
     loss_type = resolve_loss_family(loss_family, objectives).loss_type
     written = any(argument.startswith("--loss-type") for argument in arguments)

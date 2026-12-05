@@ -75,6 +75,7 @@ class TinkerJobParameters:
     the rollouts of one optimizer step; ``learning_rate`` is finite and positive; ``kl_coef`` is finite and
     non-negative; ``save_interval`` is a positive int, the optimizer steps between two saved checkpoints, or None for
     one checkpoint when the job ends; ``rollout`` is the rollouts of a task job, or None for a job of trajectories.
+    A job takes no ``algorithm_options``: its parameters may hold only an empty one.
     Purpose: ``from_parameters`` makes it when a Tinker component checks and when it runs a job; the run reads it.
     """
 
@@ -103,8 +104,14 @@ class TinkerJobParameters:
 
     @classmethod
     def from_parameters(cls, parameters: Mapping[str, Any], config: TinkerServiceSettings) -> TinkerJobParameters:
-        """``parameters`` over the defaults of ``config``. ``ValueError``: a key is unknown, or a value is malformed."""
-        unknown = set(parameters) - set(cls.__dataclass_fields__)
+        """``parameters`` over the defaults of ``config``. ``ValueError``: a key is unknown, a value is malformed, or
+        ``algorithm_options`` is not empty."""
+        if parameters.get("algorithm_options"):
+            raise ValueError(
+                "Tinker and Spindle jobs take no algorithm_options: they apply no options of an algorithm, so "
+                "remove recipe.algorithm (only Slime takes it) and the request's algorithm_options"
+            )
+        unknown = set(parameters) - set(cls.__dataclass_fields__) - {"algorithm_options"}
         if unknown:
             raise ValueError(f"Tinker jobs accept no parameters {sorted(unknown)}")
         objective = parameters.get("objective")
@@ -185,6 +192,11 @@ def tinker_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
             "learning_rate": {"type": "number", "exclusiveMinimum": 0},
             "kl_coef": {"type": "number", "minimum": 0},
             "save_interval": {"type": ["integer", "null"], "minimum": 1},
+            "algorithm_options": {
+                "type": "object",
+                "maxProperties": 0,
+                "description": "Tinker applies no options of an algorithm: the object is empty when present.",
+            },
             "rollout": rollout if kind == "task" else {"type": "null"},
         },
     }

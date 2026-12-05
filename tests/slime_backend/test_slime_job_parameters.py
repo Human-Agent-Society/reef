@@ -69,6 +69,10 @@ def test_the_parameters_of_a_dataset_job_parse_into_their_typed_value() -> None:
         ({"harbor": {"n_samples_per_prompt": 4}}, r"harbor parameter takes no \['n_samples_per_prompt'\]"),
         ({"harbor": {"rollouts_per_task": 4}}, r"harbor parameter takes no \['rollouts_per_task'\]"),
         ({"harbor": {"concurrency": 0}}, "concurrency must be an int of at least 1"),
+        ({"algorithm_options": ["lambda-alpha"]}, "algorithm_options must map non-empty option names"),
+        ({"algorithm_options": {"": 1}}, "algorithm_options must map non-empty option names"),
+        ({"algorithm_options": {"lambda-alpha": [1, 2]}}, "to strings, numbers or booleans"),
+        ({"algorithm_options": {"lambda-alpha": None}}, "to strings, numbers or booleans"),
     ],
 )
 def test_a_malformed_parameter_is_refused(overrides: dict[str, Any], message: str) -> None:
@@ -88,9 +92,13 @@ def test_the_schema_of_a_kind_says_what_the_parser_takes() -> None:
         "harbor": HARBOR,
         "save_interval": 2,
         "load_optimizer_state": False,
+        "algorithm_options": {"lambda-alpha": 0.5, "length-adaptive-lambda": True, "divergence": "jsd"},
     }
     assert task.is_valid(complete)
-    assert SlimeJobParameters.from_parameters(complete).load_optimizer_state is False
+    parsed = SlimeJobParameters.from_parameters(complete)
+    assert parsed.load_optimizer_state is False
+    assert parsed.algorithm_options == complete["algorithm_options"]
+    assert SlimeJobParameters.from_parameters({"objective": "sft"}).algorithm_options == {}
     dataset = {"objective": "slime_dataset", "dataset": {"path": "/d.jsonl", "epochs": 2}, "scheduling": {}}
     assert trajectory.is_valid(dataset)
     SlimeJobParameters.from_parameters(dataset)
@@ -103,6 +111,8 @@ def test_the_schema_of_a_kind_says_what_the_parser_takes() -> None:
     assert not task.is_valid({**complete, "harbor": {"rollouts_per_task": 4}}), "n-samples-per-prompt gives the count"
     assert task.is_valid({"objective": "slime_dataset", "harbor": {}}), "every harbor key has a default"
     assert not trajectory.is_valid({"save_interval": 2}), "a job needs its objective"
+    assert not task.is_valid({**complete, "algorithm_options": {"lambda-alpha": [1]}}), "an option is a scalar"
+    assert not task.is_valid({**complete, "algorithm_options": {"": 1}}), "an option has a name"
 
 
 def test_harbor_and_the_objective_are_independent() -> None:

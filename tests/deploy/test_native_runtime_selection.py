@@ -72,7 +72,7 @@ def test_slime_without_serving_builds_the_component_and_a_null_runtime(created):
         assert settings.arguments == ("--global-batch-size=8", f"--hf-checkpoint={Path.cwd() / 'model'}")
         # The recipe's objectives reach the drivers, which resolve each job's objective through them.
         assert settings.objectives == SAORecipe.objectives["slime"]
-        assert (settings.algorithm_options, settings.teacher_options) == ({}, {})
+        assert settings.teacher_options == {}
         assert (settings.ray_address, settings.namespace) == ("ray://head:10001", "training-cluster")
         assert settings.train_timeout_s == 14400.0
         # The deployment's execution section selects the workers' executors.
@@ -82,7 +82,7 @@ def test_slime_without_serving_builds_the_component_and_a_null_runtime(created):
         component.close()
 
 
-def test_the_algorithm_s_options_are_its_flags(created):
+def test_the_component_holds_no_algorithm_options(created):
     options = {"global-batch-size": 8, "hf-checkpoint": "model", "loss-type": "policy_loss"}
     component, runtime = connect_training_objects(
         training_settings(training_backend_options=options, algorithm_options={"lambda_alpha": 0.5}),
@@ -91,8 +91,7 @@ def test_the_algorithm_s_options_are_its_flags(created):
     )
     try:
         [(settings, _)] = created
-        # The options stay apart, by name: a job's driver gives them the prefix of the job's loss family.
-        assert settings.algorithm_options == {"lambda-alpha": 0.5}
+        # The algorithm's options travel in each job's parameters: the component's arguments hold none of them.
         assert settings.arguments.count("--loss-type=policy_loss") == 1
         assert not any(argument.startswith("--sao-") for argument in settings.arguments)
     finally:

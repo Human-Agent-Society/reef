@@ -344,7 +344,10 @@ A recipe names its algorithm in one of three ways:
 Slime and Tinker.
 
 **Classes that Reef has.** ``sft`` on both backends, and ``slime_dataset`` on Slime: Slime's own rollouts and loss
-on a prompt dataset or on tasks. A deployment sets the options of an algorithm under ``recipe.algorithm``.
+on a prompt dataset or on tasks. A deployment sets the options of the recipe's algorithm under
+``recipe.algorithm``. The recipe puts them in the parameters of each job of its algorithm, as
+``algorithm_options``, and the training backend applies them to that job. A recipe whose ``algorithm`` is
+``None`` refuses them.
 
 4. The evaluation (evaluation)
 ------------------------------
@@ -513,7 +516,7 @@ No other registration exists. The sections beside it set the settings of the cla
    * - ``recipe.jobs``
      - The size of a job, ``job-samples``, and the settings of a ``jobs`` class
    * - ``recipe.algorithm``
-     - The class ``algorithm``
+     - The class ``algorithm``, through the ``algorithm_options`` parameter of each job of that class
    * - ``activation``
      - Another rule in place of the class ``evaluation``, with the settings of that rule
 
