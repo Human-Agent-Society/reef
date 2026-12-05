@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 import yaml
 from tests.routing.routing_fakes import routing_manifest
+from tests.support.polling import written_pid
 
 from reef.routing.managed.containers import (
     BUILD_RECIPE_LABEL,
@@ -717,11 +718,7 @@ def test_command_loses_owner_and_reaps_child(tmp_path: Path) -> None:
         ],
         30,
     )
-    deadline = time.monotonic() + 5
-    while not pid_path.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert pid_path.exists()
-    child_pid = int(pid_path.read_text())
+    child_pid = written_pid(pid_path)
     command.close()
     assert command.process.returncode != 0
     with pytest.raises(ProcessLookupError):
