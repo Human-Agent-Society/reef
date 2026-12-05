@@ -192,12 +192,8 @@ class TreeHarness:
 
 __all__ = [
     "AGENT_TIMEOUT_ENV",
-    "AGENT_TIMEOUT_MULTIPLIER_ENV",
-    "TREE_AGENT_TIMEOUT_S",
     "TreeHarness",
     "agent_harness",
-    "agent_timeout_multiplier",
     "agent_timeout_seconds",
     "harbor_agent",
-    "task_agent_timeout_seconds",
 ]

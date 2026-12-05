@@ -22,8 +22,9 @@ of a rollout while it runs. After each attempt, it also keeps the model calls an
 wrote to ``/logs/verifier/judge/`` (``verifier_output``, RFC #1293), and gives the trial to the deployment's
 ``TrialObserver``, when it names one.
 
-The messages of the queue are in ``reef.evaluation.service.messages``, the endpoints in
-``reef.evaluation.service.endpoints``, and the kept calls in ``reef.evaluation.service.calls``.
+The messages of the queue are in ``reef.evaluation.service.messages``, the harness of a rollout in
+``reef.evaluation.service.harnesses``, the endpoints in ``reef.evaluation.service.endpoints``, and the kept calls in
+``reef.evaluation.service.calls``.
 """
 
 from __future__ import annotations
