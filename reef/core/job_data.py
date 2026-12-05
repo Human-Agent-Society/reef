@@ -328,7 +328,7 @@ class JobData:
         """The training request as JSON values, as ``to_dict`` holds it under ``request``; None without a request.
 
         A caller that names the data without its samples, such as the identity of a training job
-        (``reef.train.jobs.JobLoop.job_id``), reads the request with it and holds no sample.
+        (``reef.control.trainers.job_loop.JobLoop.job_id``), reads the request with it and holds no sample.
         """
         if self.request is None:
             return None

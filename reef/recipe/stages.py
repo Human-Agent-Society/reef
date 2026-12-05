@@ -15,7 +15,7 @@ from typing import Any
 
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.samples import NoSamples, Samples
-from reef.train.sample2job import Jobs, NoJobData
+from reef.train.jobs import Jobs, NoJobData
 
 #: The keys of the deployment's ``pipeline`` section, one for each stage: the recipe's samples class and its jobs
 #: class.

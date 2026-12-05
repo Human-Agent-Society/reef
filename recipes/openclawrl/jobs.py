@@ -23,7 +23,7 @@ from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import Jobs, JobsSettings
+from reef.train.jobs import Jobs, JobsSettings
 from reef.train.types import JobData, Sample, TrajectorySample
 
 logger = logging.getLogger(__name__)

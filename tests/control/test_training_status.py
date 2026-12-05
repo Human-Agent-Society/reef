@@ -27,6 +27,7 @@ from tests.support.threshold_pipeline import ThresholdJobData
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.training_errors import TrainingErrors, local_error_source
 from reef.control.workers import training as training_workers
 from reef.control.workers.training import LocalBackendWorker, LocalTrainingWorkers
@@ -38,7 +39,6 @@ from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import stage_item_id
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.jobs import JobLoop, JobLoopState, RunningJob
 from reef.train.types import Sample
 
 pytestmark = pytest.mark.unit

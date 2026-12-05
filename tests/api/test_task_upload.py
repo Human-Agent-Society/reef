@@ -26,7 +26,7 @@ from reef.recipe.stages import PipelineSettings
 from reef.samples import NoSamples
 from reef.storage.data.item_kinds import task_partition
 from reef.train import JobData
-from reef.train.sample2job import Jobs
+from reef.train.jobs import Jobs
 
 TOKEN = "task-upload-test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -195,7 +195,7 @@ def test_a_train_use_needs_a_recipe_that_reads_imported_tasks_and_an_eval_use_do
         dispatcher.close()
 
 
-OFFLINE_STAGE = {"pipeline": {"sample2job": {"module": "reef.train.sample2job.traces:TrainTaskJobData"}}}
+OFFLINE_STAGE = {"pipeline": {"sample2job": {"module": "reef.train.jobs.traces:TrainTaskJobData"}}}
 
 
 @pytest.mark.parametrize(

@@ -1037,7 +1037,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             stepping = current.stepping_trainers()[0].trainer
             job_parameters = stepping.pipeline.sample2job.context.job_parameters
             # The job loop reads the component's defaults again when it submits a job, and they are not part of a
-            # job's ID (``reef.train.jobs.JobLoop.submit``). Here they tell a client what a job would train with.
+            # job's ID (``reef.control.trainers.job_loop.JobLoop.submit``). Here they tell a client what a job would train with.
             component = None if stepping.job_loop is None else stepping.job_loop.component
             return {
                 "scenario": scenario,

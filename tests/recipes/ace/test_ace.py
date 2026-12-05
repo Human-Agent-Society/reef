@@ -42,7 +42,7 @@ from reef.train.harness_backend import HarnessJob, Workspace
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import JobOutput
-from reef.train.sample2job.traces import TraceJobData
+from reef.train.jobs.traces import TraceJobData
 from reef.train.types import JobData
 
 PI = get_adapter("pi")

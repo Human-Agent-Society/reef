@@ -15,6 +15,7 @@ from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.factory import ItemStart
 from reef.control.scenario.registry import InstanceState
+from reef.control.trainers.job_loop import JobLoopState
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginReference
 from reef.core.snapshot import ItemIdentity, RootSource
@@ -28,8 +29,7 @@ from reef.storage.scenario.commits import SCENARIO_METADATA_KEY
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingComponent
-from reef.train.jobs import JobLoopState
-from reef.train.sample2job import NoJobData
+from reef.train.jobs import NoJobData
 
 
 def test_dispatcher_constructor_has_no_redundant_scenario_binding_stores() -> None:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from reef.core.job_data import JobData, Sample
-from reef.train.sample2job.base import Jobs
+from reef.train.jobs.base import Jobs
 
 
 class DistillJobData(Jobs):

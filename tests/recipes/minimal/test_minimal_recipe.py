@@ -18,7 +18,7 @@ from reef.core.job_data import TrajectorySample
 from reef.core.reports import ReportValidationError
 from reef.deploy import orchestrator
 from reef.testing import OfflinePipeline
-from reef.train.sample2job import DistillJobData
+from reef.train.jobs import DistillJobData
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLES = REPO_ROOT / "recipes" / "minimal" / "examples"

@@ -25,7 +25,7 @@ from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import trajectory_reward
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import Jobs
+from reef.train.jobs import Jobs
 from reef.train.types import JobData, Sample, trajectories
 
 

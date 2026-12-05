@@ -70,7 +70,7 @@ from reef.train.backend import ComponentArtifacts
 from reef.train.harness_backend import AgentMethod
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.state import HarnessState
-from reef.train.sample2job.traces import TraceJobData
+from reef.train.jobs.traces import TraceJobData
 from reef.train.types import JobData, TrainingCommit
 
 #: A tree without the marker: it scores 0 like the seed, so compare rejects it.

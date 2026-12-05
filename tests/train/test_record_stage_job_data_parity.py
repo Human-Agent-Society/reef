@@ -60,8 +60,8 @@ from reef.samples.traces import TraceSamples
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train import PipelineContext
-from reef.train.sample2job import DistillJobData, Jobs, JobsSettings
-from reef.train.sample2job.traces import TraceJobData
+from reef.train.jobs import DistillJobData, Jobs, JobsSettings
+from reef.train.jobs.traces import TraceJobData
 from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
 

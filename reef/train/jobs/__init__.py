@@ -1,8 +1,10 @@
-"""Sample to job: the stage that sizes a job and shapes the samples of the next job into the job's data.
+"""Jobs: the classes that size a job and shape the samples of the next job into the job's data.
 
 Reef reuses records in a pipeline of two stages::
 
-    record ─► record2sample ─► sample ─► sample2job ─► job data
+    record ─► samples ─► sample ─► jobs ─► job data
+
+The samples stage is ``reef.samples``; this package is the jobs stage.
 
 The training pipeline (``reef.control.trainers.pipeline.TrainingPipeline``) stores the
 samples of each ready record set unit as data items that the scenario uses. In
@@ -29,19 +31,16 @@ and names the class in its attribute ``jobs``; every other recipe keeps the defa
 
 Everything numeric about a method, such as advantages and the loss family,
 lives in its backend training objective, not here. The package depends only
-on ``reef.core``, ``reef.observability``, ``reef.samples.context``,
-``reef.storage.scenario.samples``, and the two earlier stage
-packages, whose classes ``Jobs.from_config`` receives.
+on ``reef.core``, ``reef.observability`` and ``reef.samples``, the stage before it, whose samples class
+``Jobs.from_config`` receives.
 """
 
-from reef.train.sample2job.base import Jobs, JobsSettings, NoJobData, Sample2Job, Sample2JobSettings
-from reef.train.sample2job.distill import DistillJobData
+from reef.train.jobs.base import Jobs, JobsSettings, NoJobData
+from reef.train.jobs.distill import DistillJobData
 
 __all__ = [
     "DistillJobData",
     "Jobs",
     "JobsSettings",
     "NoJobData",
-    "Sample2Job",
-    "Sample2JobSettings",
 ]

@@ -21,7 +21,7 @@ from reef.inference.interfaces import InferenceRuntime
 from reef.recipe import Recipe, RecipeConfigError
 from reef.storage.scenario.commits import SCENARIO_METADATA_KEY
 from reef.storage.scenario.records import RecordStore
-from reef.train import Jobs, Sample2Job
+from reef.train import Jobs
 from reef.train.component import TrainingComponent, TrainingJob
 
 __all__ = [
@@ -46,7 +46,6 @@ __all__ = [
     "ReportValidationError",
     "RequestHeaders",
     "RequestType",
-    "Sample2Job",
     "Scenario",
     "SelectionDecision",
     "Trainer",

@@ -31,7 +31,7 @@ from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
 from reef.samples.traces import TraceSamples
 from reef.train.harness_backend import Workspace
-from reef.train.sample2job.traces import TraceJobData
+from reef.train.jobs.traces import TraceJobData
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "recipes" / "reasoning_bank" / "examples" / "serve.yaml"
 

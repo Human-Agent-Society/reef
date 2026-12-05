@@ -447,7 +447,7 @@ jobs:
           assert {
               "reef/inference/interfaces.py", "reef/inference/registry.py", "reef/inference/serving.py",
               "reef/inference/http.py", "reef/inference/null.py", "reef/inference/remote/runtime.py",
-              "reef/train/component.py", "reef/train/jobs.py", "reef/train/local_jobs.py",
+              "reef/train/component.py", "reef/control/trainers/job_loop.py", "reef/train/local_jobs.py",
               "reef/train/slime_backend/component.py", "reef/execution/executor/base.py",
           } <= installed_files
           assert not any(path.startswith("reef/train/slime_backend/reef_adapters/sglang/") for path in installed_files)

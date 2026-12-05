@@ -32,6 +32,7 @@ from reef.artifact import InMemoryRepositoryBackend, SnapshotRef
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.dispatcher import Dispatcher
 from reef.control.trainers.builder import TrainerSpec, build_trainers
+from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import ComponentTrainer, PendingTrainingResult, Trainer
 from reef.core import AgentRecord, RequestType
@@ -52,7 +53,6 @@ from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import PipelineContext
 from reef.train.component import ScenarioRoot
-from reef.train.jobs import JobLoop, JobLoopState
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData, PreparedCommit, TrainingCommit

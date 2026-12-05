@@ -14,7 +14,7 @@ from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.recipe.loading import build_recipe
 from reef.samples.context import PipelineContext
 from reef.samples.distill import DistillSamplesSettings
-from reef.train.sample2job import DistillJobData
+from reef.train.jobs import DistillJobData
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.distill import settings_from_args

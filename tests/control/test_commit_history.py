@@ -31,6 +31,7 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from reef.artifact import InMemoryRepositoryBackend, SnapshotRef
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario import Scenario
+from reef.control.trainers.job_loop import JobLoopState
 from reef.control.workers import training as training_workers
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import ReefError
@@ -43,7 +44,6 @@ from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 from reef.train import TrainingCommit
 from reef.train.component import SavedCheckpoint, SnapshotStart, TrainingJob
-from reef.train.jobs import JobLoopState
 
 
 def sample_record(

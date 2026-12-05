@@ -12,7 +12,7 @@ from reef.samples import ReportContext, ReportGrouping, ReportSamples, Samples
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts, lags_behind
-from reef.train.sample2job import Jobs, JobsSettings
+from reef.train.jobs import Jobs, JobsSettings
 from reef.train.types import JobData, Sample, TrajectorySample
 
 

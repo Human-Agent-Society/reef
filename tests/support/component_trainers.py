@@ -32,7 +32,7 @@ from reef.samples import Samples
 from reef.storage.sql.coordination.store import open_coordination
 from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.sample2job import Jobs
+from reef.train.jobs import Jobs
 from reef.train.service.worker import CHECKS_QUEUE, JobQueueComponent
 
 WEIGHTS = "weights"

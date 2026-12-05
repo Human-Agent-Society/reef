@@ -58,7 +58,7 @@ The features: training methods, training, evaluation, serving and agents.
   - `generator/`: the generator, a process that `reef serve` starts beside the services. It writes Harbor tasks, checks them and runs them.
 - **`train/`**: runs training. It sends the data of each job to a backend.
   - `service/`: the training service.
-  - `sample2job/`: puts samples together into the data of one training job.
+  - `jobs/`: puts samples together into the data of one training job: the jobs class that a recipe writes.
   - `slime_backend/`: trains weights with Slime.
   - `tinker_backend/`: trains LoRA weights on Tinker.
   - `spindle_backend/`: trains all the weights on Spindle, with Tinker's job loop.

@@ -18,6 +18,7 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples,
 from tests.support.trajectories import policy_trajectory
 
 from reef.artifact import Artifact
+from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
@@ -31,8 +32,7 @@ from reef.samples.context import PipelineContext
 from reef.storage.data.store import NewItem
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.train.component import JobStatus, SavedCheckpoint, ScenarioRoot, TrainingComponent, TrainingJob
-from reef.train.jobs import JobLoop, JobLoopState, RunningJob
-from reef.train.sample2job import Jobs
+from reef.train.jobs import Jobs
 from reef.train.types import JobData
 
 

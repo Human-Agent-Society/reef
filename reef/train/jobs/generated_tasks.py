@@ -13,7 +13,7 @@ from reef.core.plugins import PluginConfigError
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples
-from reef.train.sample2job import DistillJobData
+from reef.train.jobs import DistillJobData
 
 DEFAULT_BUFFER_SIZE = 4
 

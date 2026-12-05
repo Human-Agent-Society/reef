@@ -46,6 +46,7 @@ from reef.control.operations.data_service import DataJob, DataWorker
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.scenario_files import artifact_directory
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects, scenario_components
+from reef.control.trainers.job_loop import JobLoopState
 from reef.control.workers.data_sync import DataSyncWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.control.workers.served_models import ServedModelsPublisher
@@ -69,7 +70,6 @@ from reef.storage.sql.coordination.store import memory_coordination, open_coordi
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobCheckPendingError, SnapshotStart, TrainingArtifactLayout, TrainingJob
 from reef.train.harness_backend.component import HarnessTrainingComponent
-from reef.train.jobs import JobLoopState
 from reef.train.service.worker import JOBS_QUEUE, JobQueueComponent, TrainingJobWorker
 from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.launch import TinkerComponentFactory

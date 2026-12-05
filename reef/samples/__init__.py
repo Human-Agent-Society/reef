@@ -5,7 +5,7 @@ Reef reuses records in a pipeline of two steps::
     record ─► samples ─► sample ─► jobs ─► job data
 
 This package reads records and makes samples. A sample is a ``Sample``: a ``TrajectorySample`` that trains
-directly, or a ``TaskSample`` that the algorithm rolls out. A recipe's ``Jobs`` (``reef.train.sample2job``) shapes
+directly, or a ``TaskSample`` that the algorithm rolls out. A recipe's ``Jobs`` (``reef.train.jobs``) shapes
 the samples into job data, and ``reef.control.trainers.pipeline.TrainingPipeline`` drives both stages.
 
 Entry point: ``Samples`` in ``base.py``.
@@ -78,7 +78,6 @@ from reef.samples.base import (
     NoSamples,
     NoStage,
     ReadyUnit,
-    Record2Sample,
     SampleResult,
     Samples,
     SampleStage,
@@ -108,7 +107,6 @@ __all__ = [
     "NoSamples",
     "NoStage",
     "ReadyUnit",
-    "Record2Sample",
     "RecordJudging",
     "RecordSet",
     "RecordSetUnit",

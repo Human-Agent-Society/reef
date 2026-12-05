@@ -47,8 +47,8 @@ from reef.storage.sql.data.store import PostgresDataStoreSettings
 from reef.storage.sql.scenario.postgres import PostgresStorageSettings
 from reef.train.harness_backend.agent.method import AgentMethodSettings
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.sample2job.base import JobsSettings
-from reef.train.sample2job.traces import TraceJobDataSettings
+from reef.train.jobs.base import JobsSettings
+from reef.train.jobs.traces import TraceJobDataSettings
 from reef.train.spindle_backend.settings import SpindleFullSettings
 from reef.train.tinker_backend.settings import TinkerServiceSettings, TinkerSettings
 

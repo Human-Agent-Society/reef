@@ -27,9 +27,9 @@ from reef.samples.sft import SFTSamples, SFTSettings
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.store import NewItem
 from reef.train import PipelineContext
+from reef.train.jobs import DistillJobData
+from reef.train.jobs.sft import SFTJobData
 from reef.train.objectives import NO_RECIPE_OBJECTIVES
-from reef.train.sample2job import DistillJobData
-from reef.train.sample2job.sft import SFTJobData
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family

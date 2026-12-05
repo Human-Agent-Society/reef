@@ -28,7 +28,7 @@ from reef.recipe.errors import RecipeConfigError
 from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.samples.traces import TraceSamples
-from reef.train.sample2job.traces import TraceJobData
+from reef.train.jobs.traces import TraceJobData
 
 HEALTH = "[health] Run `echo reef-ok` and reply with its output."
 

@@ -1,7 +1,7 @@
 """A jobs class gives each job the parameters of its samples' kind, with its request's merged in.
 
 The job loop then puts the training component's own defaults under them, and leaves them out of the job's ID
-(``reef.train.jobs.JobLoop.submit``).
+(``reef.control.trainers.job_loop.JobLoop.submit``).
 """
 
 from __future__ import annotations
@@ -11,12 +11,12 @@ from pathlib import Path
 import pytest
 from tests.support.runtime_stubs import StubTrainingComponent
 
+from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.core.job_data import JobData, TaskSample, TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingRequest
 from reef.samples.context import PipelineContext
-from reef.train.jobs import JobLoop, JobLoopState
-from reef.train.sample2job import DistillJobData
+from reef.train.jobs import DistillJobData
 
 TRAJECTORY = TrajectorySample({"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1}]})
 TASK = TaskSample(Path("task-a"))

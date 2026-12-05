@@ -51,7 +51,7 @@ from reef.recipe.interface import (
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
-from reef.train.sample2job import Jobs
+from reef.train.jobs import Jobs
 
 logger = logging.getLogger(__name__)
 

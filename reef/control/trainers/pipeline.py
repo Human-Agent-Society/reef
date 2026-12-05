@@ -75,7 +75,7 @@ from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.store import MAX_QUERY_LIMIT
 from reef.storage.scenario.samples import StoredSample, consumed_sample_id, memory_samples
-from reef.train.sample2job import Jobs, NoJobData
+from reef.train.jobs import Jobs, NoJobData
 from reef.train.types import JobData, Sample, TrajectorySample
 
 

@@ -130,10 +130,6 @@ class Samples(ABC, Plugin):
         return trajectory
 
 
-#: The older name of ``Samples``.
-Record2Sample = Samples
-
-
 @dataclass(frozen=True)
 class ReadyUnit:
     """A record set unit that became ready, with the samples of each of its record sets.

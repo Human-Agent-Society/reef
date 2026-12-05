@@ -42,7 +42,7 @@
 <rect x="374" y="448" width="157" height="164" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
 <text x="388" y="470" font-size="14" font-weight="600" fill="#1f2328">train</text>
 <text x="388" y="492" font-size="13" fill="#59636e">service/</text>
-<text x="388" y="510" font-size="13" fill="#59636e">sample2job/</text>
+<text x="388" y="510" font-size="13" fill="#59636e">jobs/</text>
 <text x="388" y="528" font-size="13" fill="#59636e">slime_backend/</text>
 <text x="388" y="546" font-size="13" fill="#59636e">tinker_backend/</text>
 <text x="388" y="564" font-size="13" fill="#59636e">spindle_backend/</text>

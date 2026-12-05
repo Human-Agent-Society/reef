@@ -27,7 +27,7 @@ from reef.recipe.loading import build_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import NoJobData
+from reef.train.jobs import NoJobData
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.types import JobData
 

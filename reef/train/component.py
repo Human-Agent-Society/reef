@@ -428,7 +428,7 @@ class TrainingBackendFacts(ABC):
         the component answers the same.
 
         Purpose: the job loop merges the result under the parameters of each job that it submits
-        (``reef.train.jobs.JobLoop.submit``), so a job's parameters name every value that trains it. They stay out
+        (``reef.control.trainers.job_loop.JobLoop.submit``), so a job's parameters name every value that trains it. They stay out
         of the job's ID (``JobLoop.job_id``).
         """
         return {}

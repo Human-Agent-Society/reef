@@ -585,7 +585,7 @@ def test_training_jobs_and_serving_import_require_no_model_framework() -> None:
         "sys.modules.update(dict.fromkeys(('ray', 'torch', 'slime', 'sglang', 'megatron'))); "
         "from reef.train.component import TrainingComponent, TrainingJob; "
         "from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime; "
-        "from reef.train.jobs import JobLoop; "
+        "from reef.control.trainers.job_loop import JobLoop; "
         "from reef.train.local_jobs import LocalJobComponent"
     )
 
@@ -776,7 +776,7 @@ def test_task_to_job_stage_depends_only_on_contracts_below_training() -> None:
         "reef.samples",
         "reef.storage.scenario.samples",
         "reef.storage.data.tasks",
-        "reef.train.sample2job",
+        "reef.train.jobs",
     )
     paths = [
         *sorted((REPO_ROOT / "reef" / "train" / "sample2job").rglob("*.py")),

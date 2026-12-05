@@ -29,7 +29,7 @@ from reef.samples.traces import InferenceSamples, TraceSamples
 from reef.storage.data.store import NewItem
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id
-from reef.train.sample2job.traces import TraceJobData, TrainTaskJobData
+from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
 from reef.train.types import JobData
 
 

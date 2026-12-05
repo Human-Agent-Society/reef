@@ -59,6 +59,7 @@ from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.scenario import Scenario
 from reef.control.scenario.live_objects import LiveObjects, RecipeChecks
 from reef.control.scenario.scenario import validate_component_trainers
+from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.workers.work_retention import EndedWorkSweeper
@@ -86,8 +87,7 @@ from reef.storage.scenario.commits import (
 )
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.train.component import JobStatus, SnapshotStart, TrainingJob
-from reef.train.jobs import JobLoopState
-from reef.train.sample2job.traces import TraceJobData
+from reef.train.jobs.traces import TraceJobData
 from reef.train.service.worker import (
     CHECKS_QUEUE,
     JOBS_QUEUE,

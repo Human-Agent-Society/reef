@@ -26,7 +26,7 @@ from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.stages import PipelineSettings
 from reef.samples.traces import TraceSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm
-from reef.train.sample2job.traces import TraceJobData, TraceJobDataSettings
+from reef.train.jobs.traces import TraceJobData, TraceJobDataSettings
 
 
 @dataclass(frozen=True)

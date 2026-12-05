@@ -31,7 +31,7 @@ from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.samples.distill import student_call
 from reef.train import PipelineContext
-from reef.train.sample2job import DistillJobData
+from reef.train.jobs import DistillJobData
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family

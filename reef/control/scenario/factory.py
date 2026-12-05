@@ -65,7 +65,7 @@ from reef.storage.scenario.commits import (
 )
 from reef.storage.scenario.store import ScenarioStorage, ScenarioStore
 from reef.train.component import ScenarioRoot
-from reef.train.sample2job import NoJobData
+from reef.train.jobs import NoJobData
 from reef.train.training_requests import TrainingRequestQueue
 
 

@@ -5,7 +5,7 @@ import importlib.util
 import pytest
 
 import reef
-from reef.train import sample2job
+from reef.train import jobs
 
 
 @pytest.mark.unit
@@ -225,7 +225,7 @@ def test_online_grpo_objective_and_recipe_are_removed() -> None:
 def test_noop_naming_is_removed_in_favor_of_recipe() -> None:
     assert not hasattr(reef, "NoopRecipe")
     assert not hasattr(reef.Dispatcher, "noop")
-    assert not hasattr(sample2job, "NoopProcessor")
+    assert not hasattr(jobs, "NoopProcessor")
     assert importlib.util.find_spec("reef.noop") is None
 
 
@@ -243,7 +243,7 @@ def test_pairing_interlock_surface_is_replaced_by_the_engine_spec() -> None:
     from reef.samples import assembly
 
     for name in ("DataProcessor", "ReportedFeedbackProcessor", "ComputedFeedbackProcessor"):
-        assert not hasattr(sample2job, name)
+        assert not hasattr(jobs, name)
         assert not hasattr(reef, name)
     assert importlib.util.find_spec("reef.train.processors") is None
     assert not hasattr(assembly, "PairedCandidate")

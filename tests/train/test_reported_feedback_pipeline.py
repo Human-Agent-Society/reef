@@ -14,7 +14,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.reports import Report, ReportValidationError
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import Jobs
+from reef.train.jobs import Jobs
 from reef.train.types import JobData, Sample, TrajectorySample
 
 

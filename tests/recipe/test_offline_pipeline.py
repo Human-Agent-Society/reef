@@ -15,7 +15,7 @@ from reef.core.trajectory.atif import trajectory_reward
 from reef.recipe import WeightTrainingRecipe, load_recipe
 from reef.samples import ReportContext, ReportSamples, SkippedReport
 from reef.testing import OfflinePipeline
-from reef.train.sample2job import DistillJobData
+from reef.train.jobs import DistillJobData
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 from reef.train.tinker_backend.signals import TrainingSignal
 

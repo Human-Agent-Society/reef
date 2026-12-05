@@ -3,7 +3,7 @@
 A deployment selects the recipe as ``reef.recipe.dataset:DatasetRecipe`` on the Slime backend, with
 ``data.training_mode: manual``. The loop starts at a training request, not at a report: each request
 (``POST /reef/train``) whose ``parameters`` hold ``dataset`` becomes one dataset job
-(``reef.train.sample2job.dataset``). Slime rolls the dataset's prompts out, rewards them and trains them with its
+(``reef.train.jobs.dataset``). Slime rolls the dataset's prompts out, rewards them and trains them with its
 own options in ``training.options``.
 
 The ``slime_dataset`` algorithm belongs to Slime
@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from reef.evaluation.activation import AlwaysActivate
 from reef.recipe.base import WeightTrainingRecipe
 from reef.samples import NoSamples
-from reef.train.sample2job.dataset import DatasetJobData
+from reef.train.jobs.dataset import DatasetJobData
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -31,8 +31,8 @@ from reef.recipe.loading import load_recipe
 from reef.recipe.stages import PipelineSettings, PipelineSpec, pipeline_section
 from reef.samples import NoSamples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import NoJobData
-from reef.train.sample2job.traces import TraceJobData, TraceJobDataSettings
+from reef.train.jobs import NoJobData
+from reef.train.jobs.traces import TraceJobData, TraceJobDataSettings
 
 
 @dataclass(frozen=True)

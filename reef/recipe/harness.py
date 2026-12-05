@@ -66,9 +66,9 @@ from reef.samples.base import Samples
 from reef.samples.traces import TraceSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessSettings, configured_tasks
+from reef.train.jobs.base import Jobs
+from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
 from reef.train.objectives import class_reference
-from reef.train.sample2job.base import Jobs
-from reef.train.sample2job.traces import TraceJobData, TrainTaskJobData
 
 
 @dataclass(frozen=True)

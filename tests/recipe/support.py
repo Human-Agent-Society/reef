@@ -29,8 +29,8 @@ from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStore
-from reef.train.sample2job import JobsSettings
-from reef.train.sample2job.generated_tasks import GeneratedTaskJobData
+from reef.train.jobs import JobsSettings
+from reef.train.jobs.generated_tasks import GeneratedTaskJobData
 
 DESCRIPTION = "shell tasks with hidden state under /var and /etc"
 
