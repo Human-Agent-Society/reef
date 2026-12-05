@@ -202,7 +202,7 @@ def test_reefs_e2b_sandbox_is_created_as_harbors_and_asks_to_be_deleted_at_its_t
     # idempotency key of the session, which the retry after an unknown outcome keeps.
     from reef.execution.sandbox.e2b.trial import sandbox_create_key
 
-    key = sandbox_create_key("t__env", 0)
+    key = sandbox_create_key("t__env")
     assert calls["reef"][0]["idempotency_key"] == key and re.fullmatch(r"[a-z0-9-]{1,255}", key)
     assert calls["reef"][-1] == {**harbor_call, "lifecycle": {"on_timeout": "kill"}, "idempotency_key": key}
 
@@ -387,8 +387,19 @@ def test_a_reefs_e2b_create_whose_reply_is_lost_gets_the_sandbox_of_the_first_ca
 
 
 @pytest.mark.unit
-def test_a_reefs_e2b_verifier_refused_for_want_of_capacity_sends_a_new_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "runs",
+    [
+        # The SDK sends a refused call 3 more times; then the verifier waits for capacity and sends it again.
+        ["capacity"] * 4 + ["create"],
+        # The first call made the sandbox, but a gateway lost its reply; E2B's idempotency store then fails for each
+        # retry of the SDK. The call after the verifier's wait gets the sandbox of the first call.
+        ["lost-reply"] + ["unavailable"] * 3 + ["create"],
+    ],
+    ids=["capacity", "lost-reply-then-store-unavailable"],
+)
+def test_a_reefs_e2b_verifier_refused_with_a_retryable_answer_keeps_its_key_and_makes_one_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runs: list[CreateRun]
 ) -> None:
     pytest.importorskip("e2b")
     from reef.execution.sandbox.e2b import trial as reef_e2b
@@ -396,17 +407,19 @@ def test_a_reefs_e2b_verifier_refused_for_want_of_capacity_sends_a_new_key(
     environment = harbor_e2b_environments(tmp_path)["reef"]
     environment.session_id = "t__verifier__tests"
     environment.started_at = 1000.0
+    slept: list[float] = []
 
     async def sleep(seconds: float) -> None:
-        pass
+        slept.append(seconds)
 
     monkeypatch.setattr(reef_e2b, "asyncio", SimpleNamespace(sleep=sleep))
     monkeypatch.setattr(reef_e2b, "time", SimpleNamespace(monotonic=lambda: 1000.0))
-    api = FakeE2BApi(["capacity", "capacity", "create"])
+    api = FakeE2BApi(runs)
     created_on_e2b(environment, api, monkeypatch)
-    # E2B keeps a refusal for its key: a call with the same key would get the refusal again.
-    assert api.keys == [reef_e2b.sandbox_create_key("t__verifier__tests", count) for count in range(3)]
     assert list(api.sandboxes) == ["sandbox-1"] and environment._sandbox.sandbox_id == "sandbox-1"
+    assert slept == [reef_e2b.VERIFIER_CAPACITY_FIRST_PAUSE_SECONDS]
+    # E2B keeps no outcome for a retryable refusal, so each call has the session's key.
+    assert api.keys == [reef_e2b.sandbox_create_key("t__verifier__tests")] * 5
 
 
 @pytest.mark.unit
