@@ -355,12 +355,22 @@ class TaskFileStore(Plugin, ABC):
     def write(self, scenario: str, source: Path) -> str:
         """Save a copy of the task directory ``source`` and return the digest of its files.
 
-        The digest is ``files_digest(source)``. A store that already holds the same files, with the same executable
-        flags, under their legacy digest (``FilesDigest``) can return that digest instead. Read the copy by the
-        digest that the method returns.
+        The digest is ``files_digest(source)`` when the store holds that digest or holds no older copy. A store that
+        holds the same files, with the same executable flags, only under their older content-only digest
+        (``FilesDigest``) returns that digest: a task item made before the current digest names it, and a retried
+        create of the item must give it again. Read the copy by the digest that the method returns.
 
         The copy is durable when the method returns. Raises ``TaskStoreError``
         if ``source`` holds an entry that is not a file or a directory.
+        """
+
+    @abstractmethod
+    def write_current(self, scenario: str, source: Path) -> str:
+        """Save a copy of the task directory ``source`` under ``files_digest(source)`` and return that digest.
+
+        Unlike ``write``, it never returns an older digest. The data store calls it when it moves a task item to its
+        current digest (``DataStore.move_task_digests``). The copy is durable when the method returns. Raises
+        ``TaskStoreError`` if ``source`` holds an entry that is not a file or a directory.
         """
 
     @abstractmethod
@@ -659,12 +669,20 @@ class LocalTaskFileStore(TaskFileStore):
     def write(self, scenario: str, source: Path) -> str:
         computed = task_directory_digest(source)
         scenario_dir = self.scenario_directory(scenario)
-        legacy_digest = computed.content.hexdigest()
-        legacy = scenario_dir / legacy_digest / source.name
-        if legacy.is_dir() and task_file_executable_flags(legacy) == task_file_executable_flags(source):
-            return legacy_digest
-        digest = computed.hexdigest()
-        target = scenario_dir / digest
+        if (scenario_dir / computed.hexdigest()).exists():
+            return computed.hexdigest()
+        older_digest = computed.content.hexdigest()
+        older = scenario_dir / older_digest / source.name
+        if older.is_dir() and task_file_executable_flags(older) == task_file_executable_flags(source):
+            return older_digest
+        return self.copy_under(scenario, source, computed.hexdigest())
+
+    def write_current(self, scenario: str, source: Path) -> str:
+        return self.copy_under(scenario, source, files_digest(source))
+
+    def copy_under(self, scenario: str, source: Path, digest: str) -> str:
+        """Copy ``source`` into ``scenario`` under ``digest``, unless that copy exists, and return ``digest``."""
+        target = self.scenario_directory(scenario) / digest
         if target.exists():
             return digest
         staging = self.directory / ".staging" / uuid.uuid4().hex
