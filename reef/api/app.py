@@ -15,7 +15,7 @@ from aiohttp import web
 from reef.api.auth import normalize_tokens
 from reef.api.cors import configure_browser_access
 from reef.api.inference.routed_chat import register_routed_chat
-from reef.api.inference.service import deployment_replica
+from reef.api.inference.service import adapter_stream_rewrites, deployment_replica
 from reef.api.lifecycle import (
     LifecycleSettings,
     PendingWrites,
@@ -41,7 +41,6 @@ from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.inference.interfaces import InferenceHandler
 from reef.recipe import Recipe
-from reef.recipe.deployment import harness_adapter
 from reef.routing.manifest import RoutingAdapter, RoutingRequestError, RoutingSnapshot, check_policy_change
 from reef.routing.preview import PreviewSettings, RoutingPreviewClient
 from reef.storage.scenario.records import RecordRetention
@@ -375,7 +374,7 @@ def create_app(
                     dispatcher.live.runtime,
                     upstream_api_key=upstream_api_key,
                     inference_timeout_s=inference_timeout_s,
-                    for_codex=harness_adapter(dispatcher.recipe) == "codex",
+                    stream_rewrites=adapter_stream_rewrites(dispatcher.recipe),
                     inference_handler=inference_handler,
                     connection_limit=inference_connection_limit,
                 )

@@ -17,7 +17,7 @@ from aiohttp import web
 from aiohttp.typedefs import Handler
 
 from reef.api.inference.routed_chat import serve_routed_chat
-from reef.api.inference.service import ServedModelsCache
+from reef.api.inference.service import ServedModelsCache, adapter_stream_rewrites
 from reef.api.lifecycle import PendingWrites
 from reef.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
 from reef.config.settings import ServiceSettings
@@ -26,7 +26,6 @@ from reef.core.records_types import SCENARIO_HEADER, AgentRecord
 from reef.inference.interfaces import ProviderConnections
 from reef.observability.operations import OperationMetrics
 from reef.recipe import Recipe
-from reef.recipe.deployment import harness_adapter
 from reef.routing.managed.policy import RouterManagementClient, RouterPolicyError
 from reef.routing.managed.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV
 from reef.routing.manifest import RoutingAdapter, RoutingRequestError, RoutingSnapshot, is_router_config_hash
@@ -180,7 +179,7 @@ def add_replica_routing(
         selector,
         RouterManagementClient(policy.sr_management_port, environment[MANAGEMENT_TOKEN_ENV]),
     )
-    for_codex = harness_adapter(recipe) == "codex"
+    stream_rewrites = adapter_stream_rewrites(recipe)
 
     @web.middleware
     async def route_manifest_scenarios(request: web.Request, handler: Handler) -> web.StreamResponse:
@@ -190,7 +189,7 @@ def add_replica_routing(
             and request.path == "/v1/chat/completions"
             and any(name in routing.snapshot.scenarios for name in names)
         ):
-            return await serve_routed_chat(request, router.routing, router.routed, for_codex=for_codex)
+            return await serve_routed_chat(request, router.routing, router.routed, stream_rewrites=stream_rewrites)
         return await handler(request)
 
     async def readiness(request: web.Request) -> web.Response:

@@ -65,9 +65,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from reef.api.streaming import (
     chat_completion_chunk_identity,
-    frame_for_codex,
     is_terminal_sse_event,
     receipt_sse_events,
+    rewrite_stream_frame,
     sse_failure,
     stream_record,
 )
@@ -78,6 +78,7 @@ from reef.core.messages import MessageError
 from reef.core.records_types import ROLLOUT_HEADER, AgentRecord, RequestType
 from reef.core.served_models import ACTIVE, CACHE_SECONDS, ServedArtifact
 from reef.core.values import JsonValue
+from reef.harness.adapters import get_adapter
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.interfaces import (
     EngineClients,
@@ -92,6 +93,8 @@ from reef.inference.interfaces import (
     StartupSteps,
 )
 from reef.inference.startup import STARTUP_FAILED_PREFIX, reported_steps
+from reef.recipe import Recipe
+from reef.recipe.deployment import harness_adapter
 from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, ServedModels, is_recovery
 from reef.storage.scenario.store import ScenarioStorage
 
@@ -340,19 +343,26 @@ def provider_response(response: Mapping[str, Any]) -> dict[str, Any]:
 class SSERelay:
     """Relays an engine's SSE frames to the client, holding back the terminal event.
 
-    Values: ``path`` is the route; ``response`` the client's stream; ``for_codex`` whether frames are rewritten for
-    a Codex client; ``chat_identity`` the chat-completion identity of the first frame that carries one; ``terminal``
-    the held-back terminal frame, once it arrived. ``captured_stream`` requires consuming and checking bytes
+    Values: ``path`` is the route; ``response`` the client's stream; ``stream_rewrites`` the named rewrites applied
+    to each frame before delivery; ``chat_identity`` the chat-completion identity of the first frame that carries one;
+    ``terminal`` the held-back terminal frame, once it arrived. ``captured_stream`` requires consuming and checking bytes
     after that frame; an opaque proxy instead ends at the first terminal frame, regardless of chunk boundaries.
     ``error`` is None until a decoded frame reports failure, then retains the first failure description.
 
     Purpose: the replica writes the record's receipt frames before the terminal event.
     """
 
-    def __init__(self, path: str, response: web.StreamResponse, *, for_codex: bool, captured_stream: bool) -> None:
+    def __init__(
+        self,
+        path: str,
+        response: web.StreamResponse,
+        *,
+        stream_rewrites: tuple[str, ...] = (),
+        captured_stream: bool,
+    ) -> None:
         self.path = path
         self.response = response
-        self.for_codex = for_codex
+        self.stream_rewrites = stream_rewrites
         self.captured_stream = captured_stream
         self.decoder = SSEFrameDecoder()
         self.chat_identity: dict[str, Any] = {}
@@ -384,8 +394,8 @@ class SSERelay:
                     continue
                 raise ValueError("the engine sent data after its terminal event")
             self.error = self.error or sse_failure(frame)
-            if self.for_codex:
-                frame = frame_for_codex(frame)
+            if self.stream_rewrites:
+                frame = rewrite_stream_frame(frame, self.stream_rewrites)
             if is_terminal_sse_event(self.path, frame):
                 self.terminal = frame
                 continue
@@ -401,7 +411,7 @@ class InferenceReplica:
 
     Values: ``cache`` reads ``served_models``; ``storage`` holds each scenario's records and commit history;
     ``engines`` gives the handler of each row's engine; ``timeout_seconds`` is the positive time that the replica
-    waits for an engine; ``for_codex`` is whether streams are rewritten for a Codex client. ``connections`` is the
+    waits for an engine; ``stream_rewrites`` are the named rewrites applied to SSE streams. ``connections`` is the
     replica's own outbound session (``ProviderConnections``), which it gives to each handler that answers a request.
 
     Purpose: ``add_inference_routes`` routes model requests to ``answer`` and status reads to ``startup_status``, and
@@ -412,7 +422,7 @@ class InferenceReplica:
     storage: ScenarioStorage
     engines: EngineClients
     timeout_seconds: float = 300.0
-    for_codex: bool = False
+    stream_rewrites: tuple[str, ...] = ()
     connections: ProviderConnections = field(default_factory=ProviderConnections)
 
     def __post_init__(self) -> None:
@@ -846,7 +856,7 @@ class InferenceReplica:
             response = web.StreamResponse(status=upstream.status, headers=headers)
             await response.prepare(request)
             relay = (
-                SSERelay(path, response, for_codex=self.for_codex, captured_stream=captured_stream)
+                SSERelay(path, response, stream_rewrites=self.stream_rewrites, captured_stream=captured_stream)
                 if "text/event-stream" in content_type.lower()
                 else None
             )
@@ -1034,6 +1044,12 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
     )
 
 
+def adapter_stream_rewrites(recipe: Recipe) -> tuple[str, ...]:
+    """Stream rewrites declared by ``recipe``'s harness adapter, or ``()`` when the recipe has none."""
+    adapter = harness_adapter(recipe)
+    return () if adapter is None else get_adapter(adapter).stream_rewrites
+
+
 def deployment_replica(
     served_models: ServedModels,
     storage: ScenarioStorage,
@@ -1041,7 +1057,7 @@ def deployment_replica(
     *,
     upstream_api_key: str | None,
     inference_timeout_s: float,
-    for_codex: bool,
+    stream_rewrites: tuple[str, ...] = (),
     inference_handler: InferenceHandler | None = None,
     connection_limit: int | None = None,
 ) -> InferenceReplica:
@@ -1065,7 +1081,7 @@ def deployment_replica(
         storage,
         engines,
         timeout_seconds,
-        for_codex,
+        stream_rewrites,
         ProviderConnections(connection_limit),
     )
 
@@ -1079,7 +1095,7 @@ def build_inference_app(
     evaluation_tokens: str | tuple[str, ...] | None = None,
     max_cache_age_seconds: float = 300.0,
     timeout_seconds: float = 300.0,
-    for_codex: bool = False,
+    stream_rewrites: tuple[str, ...] = (),
 ) -> web.Application:
     """The inference HTTP app: model routes, startup status, and ``/healthz`` behind the service tokens."""
     replica = InferenceReplica(
@@ -1087,7 +1103,7 @@ def build_inference_app(
         storage,
         engines,
         timeout_seconds,
-        for_codex,
+        stream_rewrites,
     )
     app = service_application(tokens, evaluation_tokens=evaluation_tokens)
     add_inference_routes(app, replica)

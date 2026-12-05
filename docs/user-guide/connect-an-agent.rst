@@ -657,6 +657,9 @@ The loader requires six keys, and refuses a key that it does not know:
    * - ``run.layer``
      - No, but ``harness connect`` needs it
      - How a person's machine runs the agent
+   * - ``run.stream_rewrites``
+     - No
+     - Named SSE frame rewrites Reef applies when relaying model streams to the agent (e.g. ``openrouter_web_search``)
 
 The docstring of `descriptor.py <../../reef/harness/adapters/descriptor.py>`__ describes every key, with the other
 optional ones. `Harness adapter <../developer-guide/production-interfaces.rst#harness-adapter>`__ says when Reef

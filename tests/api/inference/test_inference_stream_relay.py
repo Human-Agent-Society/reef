@@ -23,6 +23,7 @@ from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from reef.api.inference.service import InferenceReplica, ServedModelsCache, add_inference_routes
 from reef.api.streaming import frame_for_codex
+from reef.harness.adapters import get_adapter
 from reef.api.wire import parse_request_headers
 from reef.artifact.artifact import Artifact
 from reef.core import RequestType
@@ -148,7 +149,9 @@ class ScriptedStreamHandler(InferenceHandler):
         return InferenceStream(status=200, headers={"content-type": "text/event-stream"}, chunks=chunks())
 
 
-def _relay_client(tmp_path: Path, *, for_codex: bool) -> tuple[TestClient, SQLiteScenarioStorage]:
+def _relay_client(
+    tmp_path: Path, *, stream_rewrites: tuple[str, ...] = ()
+) -> tuple[TestClient, SQLiteScenarioStorage]:
     storage = SQLiteScenarioStorage(tmp_path / "records")
     coordination = memory_coordination()
     table = coordination.served_models
@@ -159,7 +162,10 @@ def _relay_client(tmp_path: Path, *, for_codex: bool) -> tuple[TestClient, SQLit
         control_lease_number=number,
     )
     replica = InferenceReplica(
-        ServedModelsCache(table), storage, FixedEngineClients(ScriptedStreamHandler()), for_codex=for_codex
+        ServedModelsCache(table),
+        storage,
+        FixedEngineClients(ScriptedStreamHandler()),
+        stream_rewrites=stream_rewrites,
     )
     app = web.Application()
     add_inference_routes(app, replica)
@@ -189,7 +195,7 @@ def _post_codex_stream(client: TestClient) -> Any:
 @pytest.mark.unit
 def test_codex_deployment_reads_web_search_call_and_reef_keeps_the_raw_item(tmp_path: Path) -> None:
     async def run() -> None:
-        client, storage = _relay_client(tmp_path, for_codex=True)
+        client, storage = _relay_client(tmp_path, stream_rewrites=get_adapter("codex").stream_rewrites)
         async with client:
             response = await _post_codex_stream(client)
             assert response.status == 200
@@ -219,7 +225,7 @@ def test_codex_deployment_reads_web_search_call_and_reef_keeps_the_raw_item(tmp_
 @pytest.mark.unit
 def test_non_codex_deployment_reads_the_raw_item(tmp_path: Path) -> None:
     async def run() -> None:
-        client, storage = _relay_client(tmp_path, for_codex=False)
+        client, storage = _relay_client(tmp_path, stream_rewrites=get_adapter("pi").stream_rewrites)
         async with client:
             response = await _post_codex_stream(client)
             assert response.status == 200
