@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from contextlib import closing
 
 import pytest
@@ -58,6 +60,21 @@ def test_settings_default_replace_and_stay_per_scenario(open_storage):
     assert open_storage().read_settings("code") == ScenarioSettings()
     storage.write_settings("math", ScenarioSettings(training_mode="auto"))
     assert open_storage().read_settings("math") == ScenarioSettings(training_mode="auto")
+
+
+def test_a_samples_config_is_stored_under_both_names_and_read_from_either(tmp_path):
+    # A Reef before RFC #1918 reads only record2sample_config, and stored only that key. During a rolling upgrade
+    # both Reefs share the database, so a write keeps both keys and a read takes either.
+    storage = SQLiteScenarioStorage(tmp_path)
+    config = {"records": {"window": 2}}
+    storage.write_settings("math", ScenarioSettings(samples_config=config))
+    (database,) = tmp_path.glob("*.sqlite3")
+    with closing(sqlite3.connect(database)) as connection:
+        stored = dict(connection.execute("SELECT name, value_json FROM scenario_setting"))
+        assert json.loads(stored["samples_config"]) == json.loads(stored["record2sample_config"]) == config
+        with connection:
+            connection.execute("DELETE FROM scenario_setting WHERE name = 'samples_config'")
+    assert SQLiteScenarioStorage(tmp_path).read_settings("math").samples_config == config
 
 
 @pytest.mark.parametrize(
