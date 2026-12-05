@@ -32,7 +32,8 @@ from reef.artifact import (
 )
 from reef.artifact.composite import compose_snapshot, link_or_copy
 from reef.artifact.git_client import GitClient
-from reef.artifact.git_lfs import HUB_REFS, LocalLFSObjects, _GitWorkspace, local_directory, same_file, token_config
+from reef.artifact.git_lfs import token_config
+from reef.artifact.git_lfs_workspace import HUB_REFS, GitWorkspace, LocalLFSObjects, local_directory, same_file
 from reef.core.plugins import PluginConfigError
 
 
@@ -1290,9 +1291,9 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
             )
 
     pushing, release = Event(), Event()
-    push, push_with_lease = _GitWorkspace.push, _GitWorkspace.force_push_with_lease
+    push, push_with_lease = GitWorkspace.push, GitWorkspace.force_push_with_lease
 
-    def pause(workspace: _GitWorkspace) -> None:
+    def pause(workspace: GitWorkspace) -> None:
         if workspace.work_dir != writer_work_dir:
             return
         # The LFS pre push hook uploads the clone's objects: the repository holds them, and no ref yet.
@@ -1305,12 +1306,12 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
         pushing.set()
         assert release.wait(30)
 
-    def paused_push(workspace: _GitWorkspace, *refs: str, uploads_lfs: bool = True) -> None:
+    def paused_push(workspace: GitWorkspace, *refs: str, uploads_lfs: bool = True) -> None:
         if not any(ref.startswith(":") for ref in refs):
             pause(workspace)
         push(workspace, *refs, uploads_lfs=uploads_lfs)
 
-    def paused_push_with_lease(workspace: _GitWorkspace, lease: str, *refs: str, uploads_lfs: bool = True) -> None:
+    def paused_push_with_lease(workspace: GitWorkspace, lease: str, *refs: str, uploads_lfs: bool = True) -> None:
         pause(workspace)
         push_with_lease(workspace, lease, *refs, uploads_lfs=uploads_lfs)
 
@@ -1342,8 +1343,8 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
             return listed
 
     lfs_objects = LocalLFSObjects(remote)
-    monkeypatch.setattr(_GitWorkspace, "push", paused_push)
-    monkeypatch.setattr(_GitWorkspace, "force_push_with_lease", paused_push_with_lease)
+    monkeypatch.setattr(GitWorkspace, "push", paused_push)
+    monkeypatch.setattr(GitWorkspace, "force_push_with_lease", paused_push_with_lease)
     with ThreadPoolExecutor(1) as pool:
         if starts == "before the pass":
             started = pool.submit(write)

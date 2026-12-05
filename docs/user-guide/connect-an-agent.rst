@@ -653,7 +653,8 @@ The loader requires six keys, and refuses a key that it does not know:
    * - ``model``
      - No, but a run needs it
      - For each provider API, the config that points the agent at the model: ``{base_url}``, ``{api_key}``,
-       ``{model}``
+       ``{model}``. ``{model_metadata}`` is the window and the reasoning of each model; Reef reads it from the
+       deployment or the provider only for an adapter that writes it.
    * - ``install``
      - No
      - The pinned version of the agent, which Reef's runs and ``harness connect`` install

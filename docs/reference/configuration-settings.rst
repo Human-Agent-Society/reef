@@ -663,7 +663,7 @@ The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvoluti
        The method's own models by name: url, model, optional api (openai, responses or anthropic), timeout_s, and api_key or api_key_env. The name served is refused.
 
    ``recipe.config.evolution.model-metadata`` : object : {}
-       Model metadata by exact model name: context_window, a positive token count, and reasoning, a boolean. Only the codex adapter reads it, before provider discovery.
+       Model metadata by exact model name: context_window, a positive token count, and reasoning, a boolean. Reef binds it only for an adapter whose model binding writes {model_metadata}, such as codex. Without an entry for the model, such an adapter's binding reads the provider's /models.
 
    ``recipe.config.evolution.state-dir`` : string : .reef/harness
        The directory of each scenario's history and job records. A relative path resolves against the working directory of the Reef process.

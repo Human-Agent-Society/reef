@@ -16,7 +16,7 @@ from tests.support.harness_jobs import evolution_config
 
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.model_metadata import ModelMetadata
-from reef.harness.adapters import get_adapter
+from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.runs.model_binding import (
     DEFAULT_CONTEXT_WINDOW,
     NO_KEY_PLACEHOLDER,
@@ -24,6 +24,7 @@ from reef.harness.runs.model_binding import (
     ModelBindingError,
     ModelBindings,
     token_limits,
+    writes_model_metadata,
 )
 from reef.harness.tree import HarnessTree, render_tree
 from reef.inference.http import InferenceProxyRuntime
@@ -538,6 +539,18 @@ def test_recipe_binds_the_model_metadata_of_the_served_model() -> None:
     }
     codex = load_recipe(HarnessEvolutionRecipe, config, {})
     assert harness_models(codex, LiveObjects(runtime=runtime)).served().metadata.context_window == 640_000
+
+
+def test_only_an_adapter_whose_binding_writes_the_metadata_binds_it() -> None:
+    assert [name for name in BUILTIN_ADAPTERS if writes_model_metadata(get_adapter(name))] == ["codex"]
+    runtime = InferenceProxyRuntime(model_path="small", base_url="http://up")
+    config = {
+        "model": {"path": "small"},
+        **evolution_config(adapter="pi", model_metadata={"small": {"context_window": 640_000, "reasoning": True}}),
+    }
+    pi = load_recipe(HarnessEvolutionRecipe, config, {})
+    # pi writes no metadata, so its binding neither takes the configured one nor reads the provider's /models.
+    assert harness_models(pi, LiveObjects(runtime=runtime)).served().metadata is None
 
 
 def test_unknown_api_is_refused() -> None:
