@@ -91,7 +91,7 @@ def use_id_prefix(uses: Table, prefix: str, *, sqlite: bool) -> ColumnElement[bo
     index of the table serves.
 
     A query of the uses of one scenario then reads them from ``data_item_use_by_item`` in item order and checks the
-    ID of each (``SQLDataStore.filtered``). On PostgreSQL the condition is the range of ``prefix_range`` in the "C"
+    ID of each (``ItemReads.filtered``). On PostgreSQL the condition is the range of ``prefix_range`` in the "C"
     collation, which no index of the table has. On SQLite that range would use the unique index of the uses, so the
     condition compares the first ``len(prefix)`` characters of the ID with ``prefix`` instead. SQLite counts these
     characters in code points, as Python does, and compares strings by their bytes, so it keeps the same rows.
@@ -276,7 +276,7 @@ def data_tables(
         PrimaryKeyConstraint("owner", "scenario"),
     )
     # The calls of one evaluation are read by their evaluation_id, a page at a time in sequence order
-    # (``SQLDataStore.query``). With ``sequence`` in the index, a page reads only its own rows, not every row of the
+    # (``ItemReads.query``). With ``sequence`` in the index, a page reads only its own rows, not every row of the
     # evaluation.
     Index(
         "data_item_by_evaluation_sequence",
@@ -288,7 +288,7 @@ def data_tables(
         # A query of an ID prefix reads the range of its IDs in code point order (``item_id_prefix``). The unique
         # index of (owner, item_id) has the database's collation, whose order is another one.
         Index("data_item_by_item_id", items.c.owner, items.c.item_id.collate("C"))
-    # Record retention (``SQLDataStore.prune_records``) counts the bytes of the record items of the source inference
+    # Record retention (``RecordRetention.prune_records``) counts the bytes of the record items of the source inference
     # and of the nodes of the scenarios' own calls, then reads those items in sequence order. The partial indexes
     # hold only these rows, so that the counts parse no metadata and read no row of an evaluation call.
     inference = item_is_inference(items, sqlite=sqlite)
@@ -529,7 +529,7 @@ class ItemSets(SchemaStep):
 class UseItemSequences(SchemaStep):
     """Version 4 to 5 of the data tables: each row of ``data_item_use`` gets ``item_sequence``, the sequence of its
     item, and the index ``data_item_use_by_item`` of (``owner``, ``scenario``, ``item_sequence``). A query of the
-    items that a scenario uses then reads them in item order from that index (``SQLDataStore.filtered``), and no
+    items that a scenario uses then reads them in item order from that index (``ItemReads.filtered``), and no
     longer reads every item of the owner that the other filters give.
 
     The step deletes the uses of no item first: no query found their items. A table that this upgrade made at the

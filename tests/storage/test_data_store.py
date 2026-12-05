@@ -163,7 +163,7 @@ def test_a_sql_create_commits_the_items_and_receipt_together(open_durable_store,
                 return ids, list(connection.scalars(select(receipts.c.sequence)))
 
         decision = nullcontext() if accept else pytest.raises(ValueError, match="job cancelled")
-        with decision, writer.create_transaction("acme", [existing, task]) as (connection, items):
+        with decision, writer.item_writes.create_transaction("acme", [existing, task]) as (connection, items):
             prior, added = items
             assert prior.sequence == original.sequence and not prior.inserted
             connection.execute(receipts.insert().values(sequence=added.sequence))
@@ -172,15 +172,15 @@ def test_a_sql_create_commits_the_items_and_receipt_together(open_durable_store,
                 raise ValueError("job cancelled")
         assert visible() == ((["earlier", "example"], [added.sequence]) if accept else (["earlier"], []))
         if accept:
-            with writer.create_transaction("acme", [task]) as (_, replay):
+            with writer.item_writes.create_transaction("acme", [task]) as (_, replay):
                 assert replay[0].sequence == added.sequence and not replay[0].inserted
         with (
             pytest.raises(ItemConflictError),
-            writer.create_transaction("acme", [trajectory("discard"), trajectory("earlier", "changed")]),
+            writer.item_writes.create_transaction("acme", [trajectory("discard"), trajectory("earlier", "changed")]),
         ):
             pytest.fail("The caller received a conflicting batch")
         assert reader.read("acme", "discard") is None
-        with writer.create_transaction("acme", []) as (_, empty):
+        with writer.item_writes.create_transaction("acme", []) as (_, empty):
             assert empty == ()
 
 
@@ -995,7 +995,7 @@ def test_creates_that_wait_for_one_scenario_share_a_transaction(postgres_config,
 
         def until(waiting_count):
             deadline = time.monotonic() + 10
-            while len(store.waiting.get(("acme", frozenset({"s1"})), [None])) != waiting_count:
+            while len(store.item_writes.waiting.get(("acme", frozenset({"s1"})), [None])) != waiting_count:
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
 
@@ -1023,7 +1023,7 @@ def test_creates_that_wait_for_one_scenario_share_a_transaction(postgres_config,
         # Two creates of one ID in one transaction: only the first stores it.
         futures = held("h", "i", "i")
         assert sorted(future.result(timeout=10)[0].inserted for future in futures[1:]) == [False, True]
-        assert not store.waiting
+        assert not store.item_writes.waiting
 
 
 def test_removing_a_scenario_drops_all_its_uses_and_keeps_the_items(store):
@@ -1693,7 +1693,7 @@ def test_the_store_adds_up_the_calls_of_each_rollout_as_they_are_written(store):
 
 
 def test_a_store_counts_the_calls_that_it_kept_before_it_kept_their_totals(open_durable_store, monkeypatch):
-    monkeypatch.setattr("reef.storage.sql.data.store.CALL_TOTAL_FILL_SEQUENCES", 2)
+    monkeypatch.setattr("reef.storage.sql.data.call_totals.CALL_TOTAL_FILL_SEQUENCES", 2)
     with closing(open_durable_store()) as store:
         store.create("acme", [rollout_call(1, 1, index) for index in range(3)])
         store.create("acme", [trajectory("t1"), rollout_call(2, 1, 0), rollout_call(1, 1, 0, scenario="other")])
@@ -1707,14 +1707,14 @@ def test_a_store_counts_the_calls_that_it_kept_before_it_kept_their_totals(open_
         # Calls that this Reef writes count at once, and the fill does not count them again.
         later = rollout_call(1, 1, 3)
         store.create("acme", [later])
-        assert not store.fill_call_totals(0.0), "a fill stops after a page when its time is up"
+        assert not store.call_totals.fill_call_totals(0.0), "a fill stops after a page when its time is up"
         assert store.delete("acme", later.item_id) and store.restore("acme", [later.item_id])
-        assert store.fill_call_totals(60.0)
+        assert store.call_totals.fill_call_totals(60.0)
         assert store.rollout_call_totals("acme", "coding", "e1", None) == {
             (1, 0): totals((1, "agent", 4, 0, 12, 8)),
             (2, 0): totals((1, "agent", 1, 0, 3, 2)),
         }
-        assert store.fill_call_totals(60.0), "a complete fill reads nothing"
+        assert store.call_totals.fill_call_totals(60.0), "a complete fill reads nothing"
     with closing(open_durable_store()) as store:
         assert store.rollout_call_totals("acme", "other", "e1", None) == {(1, 0): totals((1, "agent", 1, 0, 3, 2))}
 

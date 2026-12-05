@@ -1,0 +1,280 @@
+"""The deletes of the SQL data store: of items, which it keeps until a purge, and of scenarios."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Sequence
+from contextlib import AbstractContextManager
+
+from sqlalchemy import Float, bindparam, delete, exists, insert, literal, select, update
+from sqlalchemy.engine import Connection, RowMapping
+
+from reef.core.values import canonical_json
+from reef.storage.data.store import (
+    MAX_QUERY_LIMIT,
+    DeletedItem,
+    ItemConflictError,
+    ItemKind,
+    ItemNotFoundError,
+    StoredItem,
+    check_deleted_listing,
+    check_owner,
+)
+from reef.storage.sql.data.call_totals import CallTotals
+from reef.storage.sql.data.database import SQLDataDatabase
+from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
+from reef.storage.sql.data.uses import ItemUses, scenarios_of
+from reef.storage.sql.tables import batches
+
+
+def deleted_item(row: RowMapping) -> DeletedItem:
+    """The ``DeletedItem`` of a row of ``data_deleted_item``, without content."""
+    return DeletedItem(
+        StoredItem(row["sequence"], row["owner"], row["item_id"], json.loads(row["metadata_json"]), row["digest"]),
+        float(row["deleted_at"]),
+    )
+
+
+class ItemDeletes:
+    """The deletes, restores and purges of the items of a data store, and the delete of a scenario.
+
+    Values: ``database`` is the data store's database; ``item_uses``, ``item_sets`` and ``call_totals`` are the uses,
+    sets and call totals that a delete or a restore changes in its transaction. ``data_deleted_item`` has one row for
+    each deleted item: the row that it had in ``data_item`` and the time of the delete.
+
+    Purpose: ``SQLDataStore`` delegates ``delete``, ``deleted_items``, ``read_deleted``, ``restore``, ``purge``,
+    ``purge_deleted`` and ``delete_scenario`` of ``DataStore`` to it. ``ItemWrites.replace_trajectories`` deletes the
+    previous items with ``delete_item`` in its own transaction.
+    """
+
+    def __init__(
+        self, database: SQLDataDatabase, item_uses: ItemUses, item_sets: ItemSets, call_totals: CallTotals
+    ) -> None:
+        self.database = database
+        self.item_uses = item_uses
+        self.item_sets = item_sets
+        self.call_totals = call_totals
+
+    def delete_scenario(self, owner: str, scenario: str) -> int:
+        check_owner(owner)
+        items, uses = self.database.items_table, self.database.uses_table
+        with self.database.transaction() as connection:
+            # No write of an item's benchmarks gives the scenario a use while its holds end.
+            self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
+            self.database.lock_scenarios(connection, owner, [scenario])
+            generations = self.database.generations_table
+            connection.execute(
+                delete(generations).where(generations.c.owner == owner, generations.c.scenario == scenario)
+            )
+            holds = self.database.holds_table
+            connection.execute(delete(holds).where(holds.c.owner == owner, holds.c.scenario == scenario))
+            # The rows stay locked, so that a concurrent patch of another scenario reads after this one commits.
+            rows = connection.execute(
+                select(items.c.item_id, items.c.metadata_json)
+                .where(
+                    items.c.owner == owner,
+                    exists().where(
+                        uses.c.owner == owner,
+                        uses.c.item_id == items.c.item_id,
+                        uses.c.scenario == scenario,
+                        uses.c.held_set == "",
+                    ),
+                )
+                .order_by(items.c.item_id)
+                .with_for_update(of=items)
+            ).all()
+            connection.execute(delete(uses).where(uses.c.owner == owner, uses.c.scenario == scenario))
+            deleted = self.database.deleted_table
+            # A scenario name is in the text of each metadata that names it, so the condition reads fewer rows.
+            named = connection.execute(
+                select(deleted.c.item_id, deleted.c.metadata_json).where(
+                    deleted.c.owner == owner, deleted.c.metadata_json.contains(json.dumps(scenario), autoescape=True)
+                )
+            ).all()
+            rewritten = []
+            for item_id, text in named:
+                metadata = json.loads(text)
+                if metadata["scenarios"].pop(scenario, None) is not None:
+                    rewritten.append({"row_item_id": item_id, "metadata_json": canonical_json(metadata)})
+            if rewritten:
+                connection.execute(
+                    update(deleted)
+                    .where(deleted.c.owner == owner, deleted.c.item_id == bindparam("row_item_id"))
+                    .values(metadata_json=bindparam("metadata_json")),
+                    rewritten,
+                )
+            if not rows:
+                return 0
+            values = []
+            for item_id, text in rows:
+                metadata = json.loads(text)
+                metadata["scenarios"].pop(scenario, None)
+                values.append({"row_owner": owner, "row_item_id": item_id, "metadata_json": canonical_json(metadata)})
+            connection.execute(
+                update(items)
+                .where(items.c.owner == bindparam("row_owner"), items.c.item_id == bindparam("row_item_id"))
+                .values(metadata_json=bindparam("metadata_json")),
+                values,
+            )
+            return len(rows)
+
+    def delete(self, owner: str, item_id: str) -> bool:
+        return self.delete_item(owner, item_id, self.database.transaction())
+
+    def delete_item(self, owner: str, item_id: str, transaction: AbstractContextManager[Connection]) -> bool:
+        check_owner(owner)
+        items, deleted = self.database.items_table, self.database.deleted_table
+        with transaction as connection:
+            row = self.database.rows(connection, owner, [item_id]).get(item_id)
+            if row is None:
+                return False
+            # A deleted item with the same ID goes for good, and its record's node is released under its lock too.
+            earlier = list(self.deleted_rows(connection, owner, [item_id]).values())
+            self.item_uses.lock_uses(
+                connection, owner, [json.loads(found["metadata_json"]) for found in [row, *earlier]]
+            )
+            self.purge_rows(connection, owner, earlier)
+            connection.execute(
+                delete(self.database.uses_table).where(
+                    self.database.uses_table.c.owner == owner, self.database.uses_table.c.item_id == item_id
+                )
+            )
+            connection.execute(
+                delete(self.database.item_sets_table).where(
+                    self.database.item_sets_table.c.owner == owner, self.database.item_sets_table.c.item_id == item_id
+                )
+            )
+            names = [column.name for column in items.columns]
+            connection.execute(
+                insert(deleted).from_select(
+                    [*names, "deleted_at"],
+                    select(*items.columns, literal(time.time(), Float)).where(
+                        items.c.owner == owner, items.c.item_id == item_id
+                    ),
+                )
+            )
+            connection.execute(delete(items).where(items.c.owner == owner, items.c.item_id == item_id))
+            if row["kind"] == "record" and self.call_totals.counts_call(connection, int(row["sequence"])):
+                self.call_totals.add_call_totals(connection, owner, [json.loads(row["metadata_json"])], sign=-1)
+        return True
+
+    def deleted_rows(self, connection: Connection, owner: str, item_ids: Sequence[str]) -> dict[str, RowMapping]:
+        """The rows of ``data_deleted_item`` of ``item_ids`` by item ID."""
+        deleted = self.database.deleted_table
+        found: dict[str, RowMapping] = {}
+        for batch in batches(list(dict.fromkeys(item_ids))):
+            statement = select(deleted).where(deleted.c.owner == owner, deleted.c.item_id.in_(batch))
+            found.update({row["item_id"]: row for row in connection.execute(statement).mappings()})
+        return found
+
+    def purge_rows(self, connection: Connection, owner: str, rows: Sequence[RowMapping]) -> None:
+        """Delete the rows ``rows`` of ``data_deleted_item`` of ``owner`` and release their trajectory nodes. The
+        caller holds the locks of the scenarios of their metadata (``scenarios_of``)."""
+        deleted = self.database.deleted_table
+        for batch in batches([row["item_id"] for row in rows]):
+            connection.execute(delete(deleted).where(deleted.c.owner == owner, deleted.c.item_id.in_(batch)))
+        self.database.trajectory_nodes(owner).release(
+            connection, [int(row["sequence"]) for row in rows if row["message_field"] is not None]
+        )
+
+    def deleted_items(
+        self, owner: str, *, kind: ItemKind | None = None, before: int | None = None, limit: int = MAX_QUERY_LIMIT
+    ) -> tuple[DeletedItem, ...]:
+        check_deleted_listing(owner, kind, before, limit)
+        deleted = self.database.deleted_table
+        statement = select(
+            deleted.c.sequence,
+            deleted.c.owner,
+            deleted.c.item_id,
+            deleted.c.metadata_json,
+            deleted.c.digest,
+            deleted.c.deleted_at,
+        ).where(deleted.c.owner == owner)
+        if kind is not None:
+            statement = statement.where(deleted.c.kind == kind)
+        if before is not None:
+            statement = statement.where(deleted.c.sequence < before)
+        with self.database.transaction(read_only=True) as connection:
+            rows = connection.execute(statement.order_by(deleted.c.sequence.desc()).limit(limit)).mappings().all()
+        return tuple(deleted_item(row) for row in rows)
+
+    def read_deleted(self, owner: str, item_ids: Sequence[str]) -> tuple[DeletedItem, ...]:
+        check_owner(owner)
+        with self.database.transaction(read_only=True) as connection:
+            rows = self.deleted_rows(connection, owner, item_ids)
+        return tuple(deleted_item(rows[item_id]) for item_id in dict.fromkeys(item_ids) if item_id in rows)
+
+    def restore(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+        check_owner(owner)
+        wanted = list(dict.fromkeys(item_ids))
+        if not wanted:
+            return ()
+        items, deleted = self.database.items_table, self.database.deleted_table
+        with self.database.transaction() as connection:
+            rows = self.deleted_rows(connection, owner, wanted)
+            missing = [item_id for item_id in wanted if item_id not in rows]
+            if missing:
+                raise ItemNotFoundError(f"{owner!r} has no deleted item {missing[0]!r}")
+            metadata = {item_id: json.loads(rows[item_id]["metadata_json"]) for item_id in wanted}
+            holds = self.item_uses.lock_uses(connection, owner, metadata.values())
+            # The archive of a scenario rewrites the metadata of deleted items under the scenario's lock.
+            if {
+                item_id: json.loads(row["metadata_json"])
+                for item_id, row in self.deleted_rows(connection, owner, wanted).items()
+            } != metadata:
+                raise ItemConflictError("a deleted item changed while it was being restored; try again")
+            taken = [item_id for batch in batches(wanted) for item_id in self.database.rows(connection, owner, batch)]
+            if taken:
+                raise ItemConflictError(f"{owner!r} stores an item {taken[0]!r}, so its deleted item cannot come back")
+            names = [column.name for column in items.columns]
+            for batch in batches(wanted):
+                chosen = (deleted.c.owner == owner, deleted.c.item_id.in_(batch))
+                connection.execute(
+                    insert(items).from_select(names, select(*(deleted.c[name] for name in names)).where(*chosen))
+                )
+                connection.execute(delete(deleted).where(*chosen))
+            restored = {item_id: (int(rows[item_id]["sequence"]), metadata[item_id]) for item_id in wanted}
+            self.item_uses.write_uses(connection, owner, restored, holds)
+            self.item_sets.insert_sets(connection, owner, restored)
+            counted = [
+                value
+                for sequence, value in restored.values()
+                if value["kind"] == "record" and self.call_totals.counts_call(connection, sequence)
+            ]
+            self.call_totals.add_call_totals(connection, owner, counted)
+        return tuple(deleted_item(rows[item_id]).item for item_id in wanted)
+
+    def purge(self, owner: str, item_id: str) -> bool:
+        check_owner(owner)
+        with self.database.transaction() as connection:
+            row = self.deleted_rows(connection, owner, [item_id]).get(item_id)
+            if row is None:
+                return False
+            self.database.lock_scenarios(connection, owner, scenarios_of([json.loads(row["metadata_json"])]))
+            self.purge_rows(connection, owner, [row])
+        return True
+
+    def purge_deleted(self, time: float) -> int:
+        deleted = self.database.deleted_table
+        with self.database.transaction(read_only=True) as connection:
+            found = connection.execute(
+                select(deleted.c.owner, deleted.c.item_id).where(deleted.c.deleted_at < time).order_by(deleted.c.owner)
+            ).all()
+        by_owner: dict[str, list[str]] = {}
+        for owner, item_id in found:
+            by_owner.setdefault(owner, []).append(item_id)
+        purged = 0
+        for owner, item_ids in by_owner.items():
+            for batch in batches(item_ids):
+                with self.database.transaction() as connection:
+                    # A restore or a purge can take a row first.
+                    rows = [
+                        row for row in self.deleted_rows(connection, owner, batch).values() if row["deleted_at"] < time
+                    ]
+                    self.database.lock_scenarios(
+                        connection, owner, scenarios_of(json.loads(row["metadata_json"]) for row in rows)
+                    )
+                    self.purge_rows(connection, owner, rows)
+                    purged += len(rows)
+        return purged

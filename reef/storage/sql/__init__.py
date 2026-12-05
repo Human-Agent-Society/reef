@@ -6,7 +6,8 @@ Each subpackage implements the contracts of the storage package with the same na
   (``database``), its commit, training state, task and evaluation tables, and the scenario storage of each database
   (``sqlite``, ``postgres``).
 - ``data`` implements the data store (``reef.storage.data``): ``schema`` defines its tables, ``store`` holds
-  ``SQLiteDataStore`` and ``PostgresDataStore``, and ``trajectory_nodes`` the trajectory nodes of the record items.
+  ``SQLiteDataStore`` and ``PostgresDataStore``, a module for each group of operations holds its object, and
+  ``trajectory_nodes`` holds the trajectory nodes of the record items.
 - ``coordination`` implements the coordination tables (``reef.storage.coordination``) in ``store``.
 
 The modules at this level are shared by the three. ``setup`` holds the connection setup, ``tables`` the table
