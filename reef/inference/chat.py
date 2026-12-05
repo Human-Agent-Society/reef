@@ -433,7 +433,8 @@ class ChatStreamRelay:
     ``reconcile`` takes the completed assistant message. It emits missing suffixes and assigns the streamed IDs
     to matching completed calls. It raises ``ValueError`` if any emitted field and its completed value disagree
     or the protocol cannot append to an earlier block. When the completed message has tool calls, its text may
-    lack the leading and trailing whitespace of the streamed text: a tool parser can strip the text before a call. The caller sends a terminal event only on success.
+    lack the leading and trailing whitespace of the streamed text: a tool parser can strip the text before a call.
+    The caller sends a terminal event only on success.
     """
 
     def __init__(self, writer: _StreamWriter, stream_tool_parser: StreamingToolParser | None) -> None:
