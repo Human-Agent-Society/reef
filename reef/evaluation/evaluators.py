@@ -8,10 +8,9 @@ side against a floor score.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from dataclasses import dataclass
 
-from reef.core.evaluation import RolloutScore, RolloutScores
+from reef.core.evaluation import RolloutScores, pair_rollouts
 
 
 @dataclass(frozen=True)
@@ -33,18 +32,6 @@ class ScoreComparison:
 
     def counts(self) -> tuple[int, int, int, int]:
         return self.wins, self.losses, self.ties, self.dropped
-
-
-def pair_rollouts(candidate: RolloutScores, current: RolloutScores) -> Iterator[tuple[RolloutScore, RolloutScore]]:
-    """Pair each candidate rollout with the current rollout for the same task and repeat.
-
-    Raise ``ValueError`` if the task order or repeat count differs.
-    """
-    if [task for task, _ in candidate.tasks] != [
-        task for task, _ in current.tasks
-    ] or candidate.count != current.count:
-        raise ValueError("compared artifacts run the same tasks the same number of times")
-    return zip(candidate.rollouts(), current.rollouts(), strict=True)
 
 
 def compare_scores(candidate: RolloutScores, current: RolloutScores) -> ScoreComparison:

@@ -33,13 +33,13 @@ from reef.core.evaluation import (
     CandidateEvaluationPlugin,
     Evaluation,
     EvaluationResult,
+    PairedMeans,
     RolloutScores,
     SelectionDecision,
     UpdateCandidate,
     VersionScores,
-    mean_score,
 )
-from reef.evaluation.evaluators import check_floor, compare_scores, pair_rollouts
+from reef.evaluation.evaluators import check_floor, compare_scores
 from reef.evaluation.harness.evaluator import EVALUATION_SIDES, HarnessCandidateEvaluator
 
 #: The ``evolution.evaluation.policy`` names, and the ``statistic`` names of ``compare``.
@@ -153,17 +153,11 @@ class ComparePolicy(TaskScorePolicy):
             if comparison.dropped:
                 reason += f"; {comparison.dropped} pairings with a failed run were dropped"
             return SelectionDecision(selected, "compare", reason, evaluation, metrics)
-        complete_pairs = [
-            (mine, theirs)
-            for mine, theirs in pair_rollouts(candidate_scores, current_scores)
-            if not mine.is_failed and not theirs.is_failed
-        ]
-        paired = len(complete_pairs)
-        dropped = len(candidate_scores.tasks) * candidate_scores.count - paired
-        metrics.update({"paired": paired, "dropped": dropped})
-        candidate_mean = mean_score(mine for mine, _ in complete_pairs)
-        current_mean = mean_score(theirs for _, theirs in complete_pairs)
-        if candidate_mean is None or current_mean is None:
+        means = PairedMeans.of(candidate_scores, current_scores)
+        dropped = means.dropped
+        metrics.update({"paired": means.paired, "dropped": dropped})
+        difference = means.difference
+        if difference is None:
             return SelectionDecision(
                 False,
                 "compare",
@@ -171,9 +165,10 @@ class ComparePolicy(TaskScorePolicy):
                 evaluation,
                 metrics,
             )
+        candidate_mean, current_mean = means.candidate_mean, means.current_mean
         metrics.update({"candidate_mean": candidate_mean, "current_mean": current_mean})
-        selected = candidate_mean - current_mean > self.min_margin
-        reason = f"candidate scored {candidate_mean:.4f} against {current_mean:.4f} over {paired} rollout pairs"
+        selected = difference > self.min_margin
+        reason = f"candidate scored {candidate_mean:.4f} against {current_mean:.4f} over {means.paired} rollout pairs"
         if dropped:
             reason += f". Dropped {dropped} pairs."
         return SelectionDecision(selected, "compare", reason, evaluation, metrics)
