@@ -33,6 +33,7 @@ from pathlib import Path
 from aiohttp import web
 
 from reef.api.app import create_data_app, create_harness_app
+from reef.api.inference.service import adapter_stream_rewrites
 from reef.api.assembly.server import (
     build_app,
     build_artifact_backend,
@@ -112,7 +113,7 @@ class InferenceApp(ServiceApp):
                 runtime,
                 upstream_api_key=settings.upstream_api_key,
                 inference_timeout_s=settings.inference_timeout_s,
-                for_codex=deployment_adapter(settings) == "codex",
+                stream_rewrites=adapter_stream_rewrites(deployment_adapter(settings)),
                 connection_limit=settings.inference_connection_limit,
             ),
         )
