@@ -58,6 +58,7 @@ from reef.samples.generated_tasks.generation import (
     complete_generation_count,
     completed_source_record_ids,
     deliverable_generations,
+    ended_generations,
     newest_incomplete_generation,
     next_generation,
     task_counts,
@@ -86,6 +87,8 @@ DEFAULT_REFILL_TASKS = 1
 DEFAULT_EVAL_FRACTION = 0.0
 DEFAULT_SPLIT_SEED = 0
 DEFAULT_GENERATION_ATTEMPTS = 3
+#: The failed attempts that end a generation: three rounds of the default attempts.
+DEFAULT_GENERATION_FAILURE_LIMIT = 9
 DEFAULT_GENERATION_DEADLINE_SECONDS = 1800.0
 
 
@@ -150,7 +153,7 @@ class GeneratedTaskSettings(PluginSettings):
     * ``collect_interval_seconds`` is a non-negative number; 0 turns collection rounds off.
     * ``generator`` is ``None`` or a ``TaskGenerator`` reference ``{module, config}``.
     * ``eval_fraction`` is a number in [0, 1]; ``split_seed`` an int.
-    * ``generation_attempts`` and ``generation_deadline_seconds`` are positive.
+    * ``generation_attempts``, ``generation_failure_limit`` and ``generation_deadline_seconds`` are positive.
     * ``pool_capacity`` is a non-negative int; 0 trains each train task once, and above 0 each one trains again until
       a review retires it.
     * Each ``review_*`` value is None, for the default of its ``PoolReviewRule`` field, or a value of that field. A
@@ -221,6 +224,13 @@ class GeneratedTaskSettings(PluginSettings):
     generation_attempts: int = config_option(
         DEFAULT_GENERATION_ATTEMPTS, help="The attempts of a generation whose generator or checks fail to run."
     )
+    generation_failure_limit: int = config_option(
+        DEFAULT_GENERATION_FAILURE_LIMIT,
+        help=(
+            "The failed attempts of one generation, over all its rounds and restarts, that end it as failed: its "
+            "pending candidates are rejected, and the next round starts a new generation."
+        ),
+    )
     generation_deadline_seconds: float = config_option(
         DEFAULT_GENERATION_DEADLINE_SECONDS, help="The seconds that all attempts of one generation may take."
     )
@@ -272,6 +282,8 @@ class GeneratedTaskSettings(PluginSettings):
             raise ValueError("rounds must be non-negative")
         if self.generation_attempts < 1 or self.generation_deadline_seconds <= 0:
             raise ValueError("generation_attempts and generation_deadline_seconds must be positive")
+        if self.generation_failure_limit < 1:
+            raise ValueError("generation_failure_limit must be positive")
         if isinstance(self.eval_fraction, bool) or not 0 <= self.eval_fraction <= 1:
             raise ValueError("eval_fraction must be between 0 and 1")
         if isinstance(self.split_seed, bool) or not isinstance(self.split_seed, int):
@@ -580,8 +592,10 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
     records of its saved sources that the stage still holds and that no complete generation used. There can be fewer
     of them, or none: after retention, after the rounds limit released them, or in a store of older Reef. So after a
     ``generate`` call for a generation, the generator gets no call for another generation until the store saved the
-    candidates of that generation. A generation that never completes holds back every later one, and each of its
-    rounds counts toward ``rounds``.
+    candidates of that generation. Each round of an incomplete generation counts toward ``rounds``. After
+    ``generation_failure_limit`` failed attempts, over all its rounds and restarts, a generation ends as failed: its
+    pending candidates are rejected, its sessions are released, and the status shows the reason
+    (``task_generation.ended``). The next round starts a new generation.
 
     **Tasks.** The stage hands each published train task of a complete generation to the pipeline
     (``made_samples``), which saves it as a task item; a start hands back each one that the scenario's items do
@@ -640,6 +654,7 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
             task_generator,
             description=settings.description,
             generation_attempts=settings.generation_attempts,
+            generation_failure_limit=settings.generation_failure_limit,
             generation_deadline_seconds=settings.generation_deadline_seconds,
             eval_fraction=settings.eval_fraction,
             split_seed=settings.split_seed,
@@ -939,6 +954,7 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
                 "completed": self.completed_rounds,
                 "of": self.rounds,
                 "last_error": self.last_error,
+                "ended": {} if store is None else ended_generations(store),
             },
             **self.task_training.status(),
         }

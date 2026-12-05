@@ -48,7 +48,12 @@ from reef.recipe.loading import load_recipe
 from reef.samples import NoSamples, NoStage, RecordSet, SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks import GeneratedTaskStage
-from reef.samples.generated_tasks.generation import DeliveryJob, GenerationJob, GenerationOutcome
+from reef.samples.generated_tasks.generation import (
+    DeliveryJob,
+    GenerationJob,
+    GenerationOutcome,
+    failed_attempt_errors,
+)
 from reef.samples.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
@@ -1673,4 +1678,51 @@ def test_a_store_of_older_reef_finishes_its_newest_incomplete_generation_first(t
         (1, ["rec-a", "rep-a", "rec-b", "rep-b"]),
         (0, []),
     ], "generation 0 gets no session that the complete generation 1 used"
+    assert restarted.status()["task_generation"]["ended"] == {}, "older Reef saved no failed attempt"
+    restarted.close()
+
+
+def test_a_generation_whose_checks_always_fail_ends_at_its_failure_limit_across_a_restart(tmp_path: Path) -> None:
+    config = {**ONE_ATTEMPT, "generation_failure_limit": 3}
+    worker = DeferredWorker()
+    p, _ = rounds(tmp_path, ScriptedGenerator([generated(0, 0)], failing="harbor-00000-000"), worker=worker, **config)
+    sessions(p, "a")
+    # Two rounds fail one attempt each, then the process stops.
+    for _ in range(2):
+        p.ready(BATCH_SIZE)
+        worker.finish()
+    p.ready(BATCH_SIZE)
+    p.close()
+    assert failed_attempt_errors(p.stage.task_store, 0) == ("the checks could not run",) * 2
+    task_generator = ScriptedGenerator([generated(1, 0)], failing="harbor-00000-000")
+    restarted, _ = rounds(tmp_path, task_generator, **config)
+    sessions(restarted, "a", "b")
+    looked(restarted)
+    store = restarted.stage.task_store
+    reason = "generation 0 ended after 3 failed attempts: the checks could not run"
+    state = store.generation(0)
+    assert state is not None and state.is_complete and state.candidates is not None
+    assert [candidate.error for candidate in state.candidates] == [reason], "the pending candidate is rejected"
+    assert restarted.status()["task_generation"]["ended"] == {0: reason}
+    # Generation 0 released session a, and the next round started generation 1 on session b alone.
+    assert {"rec-a", "rep-a"} <= restarted.stage.releasable_record_ids()
+    assert [source_ids(request) for request in task_generator.requests] == [["rec-b", "rep-b"]]
+    assert [task.name for task in store.tasks()] == ["harbor-00001-000"], "generation 0 published nothing"
+    assert task_generator.result_generations == [0] and isinstance(task_generator.results[0][0], RejectedTask)
+    restarted.close()
+
+
+def test_a_generation_at_its_failure_limit_ends_without_an_attempt_and_without_candidates(tmp_path: Path) -> None:
+    # The process stopped after it saved the last failed attempt of generation 0, before the end.
+    store = task_storage(tmp_path).open("generated-tasks")
+    store.begin_generation(generation=0, source_record_ids=())
+    for attempt in range(2):
+        store.write_document(key=f"failed-attempt/00000/{attempt:05d}", document="the generator is down")
+    task_generator = ScriptedGenerator([generated(1, 0)])
+    restarted, _ = rounds(tmp_path, task_generator, rounds=3, generation_failure_limit=2)
+    looked(restarted)
+    state = restarted.stage.task_store.generation(0)
+    assert state is not None and state.is_complete and state.candidates == ()
+    assert task_generator.result_generations[0] == 0 and task_generator.results[0] == (), "no candidate, no result"
+    assert [request.generation for request in task_generator.requests] == [1]
     restarted.close()

@@ -236,7 +236,11 @@ class TaskGenerator(Plugin, ABC):
 
         The recipe calls it for ``request.generation`` again until it saved
         the tasks of one call, also after a failed save or a restart, and
-        calls it for another generation only after that. A call again can
+        calls it for another generation only after that. The exception is a
+        generation that ends after ``generation_failure_limit`` failed
+        attempts: :meth:`record_results` gets the results of its candidates,
+        none when it saved no candidate, before the next call unless that
+        delivery fails. A call again can
         hold fewer source records, or none: after retention deleted some, or
         after the rounds limit released them.
         """
