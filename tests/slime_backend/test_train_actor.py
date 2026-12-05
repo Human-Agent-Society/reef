@@ -6,8 +6,10 @@ the Megatron LoRA helpers, so the tests run without a GPU or Megatron.
 
 from __future__ import annotations
 
+import ast
 import importlib
 import importlib.util
+import logging
 import sys
 import types
 from contextlib import contextmanager, nullcontext
@@ -440,7 +442,9 @@ def test_a_step_plan_that_drops_converted_samples_trains_with_a_warning(monkeypa
 
 @pytest.mark.unit
 def test_slimes_rollout_logger_reports_the_dropped_samples(monkeypatch) -> None:
-    train_metric_utils = pytest.importorskip("slime.observability.train_metric_utils")
+    slime = pytest.importorskip("slime")
+    from slime.observability.metric_utils import compute_rollout_step
+
     module = _load_train_actor(monkeypatch)
     loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[1], raw_reward_count=3)
     loaded.update(response_lengths=[3], total_lengths=[5])
@@ -454,16 +458,25 @@ def test_slimes_rollout_logger_reports_the_dropped_samples(monkeypatch) -> None:
     )
     _stub_module(monkeypatch, "megatron.core", mpu=mpu)
     _stub_module(monkeypatch, "slime.backends.megatron_utils.cp_utils", get_sum_of_sample_mean=None)
-    # One data-parallel rank: Slime reduces each (sum, count) pair to sum / count.
-    monkeypatch.setattr(
-        train_metric_utils,
-        "gather_and_reduce_log_dict",
-        lambda log_dict, **kwargs: {key: total / count for key, (total, count) in log_dict.items()},
-    )
     logged: list[dict] = []
-    monkeypatch.setattr(
-        train_metric_utils.logging_utils, "log", lambda args, metrics, step_key: logged.append(metrics)
-    )
+    namespace = {
+        "torch": torch,
+        "logger": logging.getLogger(__name__),
+        "compute_rollout_step": compute_rollout_step,
+        # One data-parallel rank: Slime reduces each (sum, count) pair to sum / count.
+        "gather_and_reduce_log_dict": lambda log_dict, **kwargs: {
+            key: total / count for key, (total, count) in log_dict.items()
+        },
+        "logging_utils": types.SimpleNamespace(log=lambda args, metrics, step_key: logged.append(metrics)),
+    }
+    # Run Slime's rollout logger without its trackers: CI does not install wandb.
+    source = Path(next(iter(slime.__path__))) / "observability/train_metric_utils.py"
+    functions = [
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name in ("gather_log_data", "log_rollout_data")
+    ]
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
     args = types.SimpleNamespace(
         ci_test=False,
         wandb_always_use_train_step=False,
@@ -472,7 +485,7 @@ def test_slimes_rollout_logger_reports_the_dropped_samples(monkeypatch) -> None:
         log_correct_samples=False,
     )
 
-    train_metric_utils.log_rollout_data(7, args, loaded)
+    namespace["log_rollout_data"](7, args, loaded)
 
     assert logged[0]["rollout/dropped_samples"] == 1.0
     assert logged[0]["rollout/step"] == 7
