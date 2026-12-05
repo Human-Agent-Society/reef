@@ -22,8 +22,10 @@ def option_field_types(args_class: type) -> dict[str, Any]:
     if is_dataclass(args_class):
         return {item.name: _resolve(hints.get(item.name, item.type)) for item in fields(args_class)}
     # SGLang 0.5.21 represents its arguments as a msgspec Struct, which names its own fields.
+    # A field whose annotation does not resolve stays untyped (`Any`) rather than being
+    # dropped: a caller that already filtered by name must keep the configured value.
     names = getattr(args_class, "__struct_fields__", ())
-    return {name: _resolve(hints[name]) for name in names if name in hints}
+    return {name: _resolve(hints.get(name, Any)) for name in names}
 
 
 def coerce_option_values(options: Mapping[str, Any], field_types: Mapping[str, Any], *, source: str) -> dict[str, Any]:

@@ -108,3 +108,16 @@ def test_types_that_need_no_conversion_stay_as_configured():
     assert coerce_option_values(
         {"model_path": "Qwen/Qwen3-8B", "payload": ["a"]}, field_types, source="test options"
     ) == {"model_path": "Qwen/Qwen3-8B", "payload": ["a"]}
+
+
+def test_a_struct_without_annotations_keeps_its_configured_values():
+    class BareStructArgs:
+        __struct_fields__ = ("mem_fraction_static", "tp_size")
+
+    types = option_field_types(BareStructArgs)
+
+    assert coerce_option_values(
+        {"mem_fraction_static": 0.5, "tp_size": "1"},
+        types,
+        source="SGLang engine options",
+    ) == {"mem_fraction_static": 0.5, "tp_size": "1"}
