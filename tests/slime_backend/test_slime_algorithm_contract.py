@@ -265,10 +265,7 @@ def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
     assert (args.openclawrl_hint_selection, args.openclawrl_subset_mode) == ("shortest", "teacher")
     assert args.openclawrl_topk == 8
 
-    # The deprecated --openclaw-topk-* spellings still parse; an argv naming
-    # none of them stamps the paper defaults rather than leaving args bare.
-    legacy, _ = topk.parse_driver_options(["--openclaw-topk-subset-mode=overlap"])
-    assert legacy.subset_mode == "overlap"
+    # An argv naming none of the options stamps the paper defaults rather than leaving args bare.
     defaults = SimpleNamespace()
     topk.apply_driver_options(defaults, None)
     assert defaults.openclawrl_w_rl == 1.0
@@ -423,8 +420,6 @@ def test_sao_config_freezes_critic_attention_only_for_moe() -> None:
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ADAPTERS_ROOT = _REPO_ROOT / "reef" / "train" / "slime_backend" / "reef_adapters"
 _BUNDLED_FAMILIES = ("opd", "openclawrl", "sao", "sdft", "sdpo", "tttd")
-#: Deprecated flag spellings allowed alongside the canonical --<pkg>-* form.
-_DEPRECATED_FLAG_PREFIXES = ("--openclaw-topk-",)
 #: Argument of a worker function -> required function name for package <pkg>.
 _OBJECTIVE_ENTRY_NAMES = {
     "custom_loss_function_path": "{pkg}_loss",
@@ -564,7 +559,7 @@ def test_family_flags_carry_the_package_prefix() -> None:
                     flag = argument.value
                     if not flag.startswith("--"):
                         continue
-                    if flag.startswith(canonical) or flag.startswith(_DEPRECATED_FLAG_PREFIXES):
+                    if flag.startswith(canonical):
                         continue
                     offenders.append(f"{path.relative_to(_REPO_ROOT)}:{node.lineno} {flag}")
     assert offenders == []

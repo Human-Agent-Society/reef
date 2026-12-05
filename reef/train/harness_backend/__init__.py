@@ -35,15 +35,7 @@ publication policies are ``reef.evaluation.harness``.
 
 from reef.harness.gateway import ModelCalls
 from reef.train.harness_backend.agent.method import AgentMethod
-from reef.train.harness_backend.contract import (
-    AgentExecution,
-    AgentOutcome,
-    HarnessAlgorithm,
-    HarnessJob,
-    Method,
-    MethodJob,
-    Services,
-)
+from reef.train.harness_backend.contract import AgentExecution, AgentOutcome, HarnessAlgorithm, HarnessJob, Services
 from reef.train.harness_backend.workspace import Trace, Workspace
 
 __all__ = [
@@ -52,8 +44,6 @@ __all__ = [
     "AgentOutcome",
     "HarnessAlgorithm",
     "HarnessJob",
-    "Method",
-    "MethodJob",
     "ModelCalls",
     "Services",
     "Trace",

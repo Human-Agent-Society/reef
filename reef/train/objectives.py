@@ -27,7 +27,7 @@ class TrainingSignal:
     component does not keep its ``next_algorithm_state``. ``metrics`` is the algorithm's telemetry, which the job
     reports in its metrics. ``advantages`` has one value for each trajectory, in the order of the job's data, or
     is None for a loss that reads none.
-    Purpose: ``BackendAlgorithm.prepare_job`` of each backend returns it, and the backend's component reads it
+    Purpose: ``WeightAlgorithm.prepare_job`` of each backend returns it, and the backend's component reads it
     before it trains the job. The Slime and the Tinker backend use this one type.
     """
 
@@ -102,11 +102,6 @@ class WeightAlgorithm:
         """
         steps = next_steps(state)
         return TrainingSignal("train", {"steps": steps}, {"steps": steps, "samples": len(trajectories(data))})
-
-
-#: The older names of ``WeightAlgorithm``.
-Algorithm = WeightAlgorithm
-BackendAlgorithm = WeightAlgorithm
 
 
 def next_steps(state: Mapping[str, Any]) -> int:

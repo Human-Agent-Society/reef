@@ -28,8 +28,6 @@ TEMPLATE_SANDBOX = {
 }
 #: AgentENV's refusal of a create call when no worker can place the sandbox, which ends with a newline.
 CAPACITY_REFUSAL = (503, '{"code":503,"message":"no nodes available","error_code":"sandbox_capacity_unavailable"}\n')
-#: The same refusal of an AgentENV gateway that gives no ``error_code``.
-LEGACY_CAPACITY_REFUSAL = (503, {"code": 503, "message": "no nodes available"})
 
 
 class FakeAgentEnvApi:
@@ -141,7 +139,6 @@ async def serving(api: FakeAgentEnvApi) -> AsyncIterator[AgentEnvTemplates]:
 __all__ = [
     "API_KEY",
     "CAPACITY_REFUSAL",
-    "LEGACY_CAPACITY_REFUSAL",
     "TEMPLATE_SANDBOX",
     "ColdAnswer",
     "FakeAgentEnvApi",

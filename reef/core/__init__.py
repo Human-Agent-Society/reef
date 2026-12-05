@@ -33,14 +33,13 @@ so storage locators can be shared without pulling in backend implementations, an
 
 from reef.core.errors import ReefError, ScenarioNotFoundError
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import Report, ReportBase, ReportValidationError
+from reef.core.reports import Report, ReportValidationError
 from reef.core.snapshot import SnapshotRef
 
 __all__ = [
     "AgentRecord",
     "ReefError",
     "Report",
-    "ReportBase",
     "ReportValidationError",
     "RequestType",
     "ScenarioNotFoundError",

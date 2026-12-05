@@ -223,8 +223,4 @@ class HarnessAlgorithm(ConfiguredPlugin, ABC):
         """
 
 
-#: The older names of ``HarnessAlgorithm`` and ``HarnessJob``.
-Method = HarnessAlgorithm
-MethodJob = HarnessJob
-
-__all__ = ["AgentExecution", "AgentOutcome", "HarnessAlgorithm", "HarnessJob", "Method", "MethodJob", "Services"]
+__all__ = ["AgentExecution", "AgentOutcome", "HarnessAlgorithm", "HarnessJob", "Services"]
