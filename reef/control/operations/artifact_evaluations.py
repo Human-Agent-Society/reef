@@ -185,8 +185,8 @@ class ArtifactEvaluations(EvaluationReads):
     Purpose: the evaluation routes call ``start``, ``cancel``, ``retry`` and ``resume``, and the reads of
     ``EvaluationReads``; the scenario update route calls ``configure``. ``open`` starts ``results`` and the reader of
     ``new_artifacts``; ``close`` stops them.
-    Every method but ``start``, ``cancel``, ``retry``, ``resume``, ``run_again``, ``configure``, ``open`` and
-    ``close`` only reads.
+    The methods that change evaluations are ``start``, ``cancel``, ``retry``, ``resume``, ``run_again``,
+    ``configure``, ``accept``, ``evaluate_new``, ``read_new_artifacts``, ``open`` and ``close``.
     """
 
     def __init__(

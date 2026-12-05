@@ -60,7 +60,7 @@ from reef.storage.scenario.record_items import (
 )
 
 #: The seconds after the end of a rollout item after which a reader takes its kept calls as complete, though the store
-#: misses some (``ArtifactEvaluations.rollout_calls_kept``): a worker keeps its calls within seconds, so a call that is
+#: misses some (``EvaluationReads.rollout_calls_kept``): a worker keeps its calls within seconds, so a call that is
 #: still missing then was lost.
 CALLS_SETTLE_SECONDS = 1800.0
 
@@ -90,7 +90,7 @@ class EndedProgress:
     and every one of ``items``, its rollouts, ended; else it keeps nothing. Above ``ENDED_PROGRESS_ENTRIES``, the
     least recently used key goes.
 
-    Purpose: ``ArtifactEvaluations.status_json`` reads an entry before it reads an evaluation's rollouts, and adds
+    Purpose: ``EvaluationReads.status_json`` reads an entry before it reads an evaluation's rollouts, and adds
     one after it computed the progress of an ended evaluation.
     """
 
@@ -131,7 +131,7 @@ def agent_counts(totals: RolloutCallTotals) -> dict[int, int]:
 
 
 def evaluation_summary(view: Mapping[str, object]) -> dict[str, object]:
-    """``view``, the status of one evaluation (``ArtifactEvaluations.status_json``), as a list of summaries gives it.
+    """``view``, the status of one evaluation (``EvaluationReads.status_json``), as a list of summaries gives it.
 
     A request can name thousands of tasks, and a result holds a score for each rollout. The summary has neither:
     ``request`` has no ``task_names``, its ``collection`` has no ``benchmarks``, and ``policy_evaluation`` keeps only
@@ -170,7 +170,7 @@ class EvaluationReads:
     Purpose: ``ArtifactEvaluations`` is one, with the operations that change evaluations. The evaluation read routes
     call ``get``, ``newest``, ``newest_for_list``, ``status_json``, ``summaries_json``, ``rollout_page_json``,
     ``rollouts_json``, ``calls_json``, ``call_json``, ``trajectories_json``, ``exported_rollouts`` and
-    ``rollout_trajectories``. No method changes an evaluation or a rollout. ``status_json`` keeps the progress of an
+    ``rollout_trajectories``. No method of this class changes an evaluation or a rollout. ``status_json`` keeps the progress of an
     ended evaluation that it computed, and ``rollout_views`` the call totals of an ended rollout.
     """
 
