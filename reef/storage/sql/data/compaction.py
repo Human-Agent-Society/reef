@@ -14,12 +14,8 @@ from reef.storage.sql.data.trajectory_nodes import SEGMENT_COLUMNS, node_line
 
 #: The content bytes that an owner's rows hold before ``maintain`` moves them into one segment.
 PACK_BYTES = 64 * 2**20
-
-
 #: The rows that ``pack`` reads from the database at a time.
 PACK_READ_ROWS = 16
-
-
 #: The age in seconds after which ``maintain`` deletes a segment that no row uses. A new segment has no rows
 #: until the transaction that writes them commits.
 UNUSED_SEGMENT_SECONDS = 24 * 3600
