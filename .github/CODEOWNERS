@@ -46,7 +46,7 @@
 /reef/inference/registry.py @hanfeiyu @MikeZheng777
 /reef/inference/serving.py @hanfeiyu @MikeZheng777
 /reef/inference/residency.py @hanfeiyu @MikeZheng777
-/reef/inference/recovery.py @hanfeiyu @MikeZheng777
+/reef/inference/engines/recovery.py @hanfeiyu @MikeZheng777
 /reef/artifact/ @hanfeiyu @MikeZheng777
 /reef/artifact/components.py @Benjamin-eecs @quao627
 /recipes/openclawrl/examples/openclawrl/serve.yaml @hanfeiyu @MikeZheng777

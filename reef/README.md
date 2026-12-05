@@ -68,8 +68,8 @@ The features: training methods, training, evaluation, serving and agents.
   - `service/`: the evaluation service.
   - `harness/`: scores harness candidates and keeps their scores.
 - **`inference/`**: serves model requests with the published weights.
-  - `sglang/`: runs SGLang engines.
-  - `vllm/`: runs vLLM engines.
+  - `engines/`: runs serving engines on this machine: `sglang/` and `vllm/`, on a shared engine control, worker
+    and process launch.
   - `remote/`: controls engines on another machine.
 - **`routing/`**: sends each request to the model that Semantic Router picks.
   - `managed/`: starts, watches and stops the Semantic Router of a managed deployment.
@@ -122,7 +122,7 @@ subpackage, or change what a package does:
    of the same kind keep one layout:
    - the samples worker and the training and evaluation services define their queues in `<package>/service/worker.py`;
    - `storage/sql/` has one subpackage for each storage package;
-   - every serving engine under `inference/` has the same module for each role;
+   - every serving engine under `inference/engines/` has the same module for each role;
    - the Slime and Tinker training backends have the same module for each role.
 
 To move a package to another layer, move its line to that layer and fix the imports that the new layer does not allow.

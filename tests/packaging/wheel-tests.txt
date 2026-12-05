@@ -46,8 +46,8 @@ tests/harness/test_native_loop.py
 tests/harness/test_native_serve.py
 tests/harness/test_task_rollout_runner.py
 tests/harness/test_tree_checks.py
-tests/inference/sglang/test_inference_control.py
-tests/inference/sglang/test_sglang_chat_capture.py
+tests/inference/engines/sglang/test_inference_control.py
+tests/inference/engines/sglang/test_sglang_chat_capture.py
 tests/inference/test_adapter_names.py
 tests/inference/test_adapter_residency.py
 tests/inference/test_chat_stream.py
@@ -57,7 +57,7 @@ tests/inference/test_inference_features.py
 tests/inference/test_inference_recovery.py
 tests/inference/test_runtime_kinds.py
 tests/inference/test_runtime_load_id.py
-tests/inference/vllm/test_vllm_chat_capture.py
+tests/inference/engines/vllm/test_vllm_chat_capture.py
 tests/observability/test_record_tracing.py
 tests/observability/test_wandb_tracking.py
 tests/recipes/ace/test_ace.py

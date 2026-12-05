@@ -290,14 +290,14 @@ goes to a version, and every inference process answers requests through the runt
        `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__
      - None
      - Serves full weights and PEFT adapters
-     - Fake: `tests/inference/sglang/ <../../tests/inference/sglang>`__ runs CPU stand-ins for the engines.
+     - Fake: `tests/inference/engines/sglang/ <../../tests/inference/engines/sglang>`__ runs CPU stand-ins for the engines.
        Real, opt-in: ``python -m tests.smoke.native_inference`` on a GPU host.
    * - vLLM: ``inference.backend: vllm``
      - The GPUs of this host
      - ``reef-infra[vllm]``, and vLLM in the GPU environment
      - None
      - Serves full weights only. One engine: ``inference.num-gpus`` equals ``inference.tensor-parallel-size``.
-     - Fake: `tests/inference/vllm/ <../../tests/inference/vllm>`__ answers vLLM's HTTP routes with a stand-in.
+     - Fake: `tests/inference/engines/vllm/ <../../tests/inference/engines/vllm>`__ answers vLLM's HTTP routes with a stand-in.
        Real, opt-in: ``python -m tests.smoke.native_inference`` on a GPU host.
    * - A remote GPU host: ``inference.remote.url``
      - A host that runs ``python -m reef.inference.remote``, with SGLang or vLLM

@@ -50,7 +50,7 @@ RUN curl -fsSL "https://github.com/sst/opencode/releases/download/v${OPENCODE_VE
 # Reef's serving engines run the base image's SGLang, with Slime's own patch:
 # they load each published checkpoint from disk (full weights or a LoRA
 # adapter) and report the runtime load ID through Reef's SGLang plugin
-# (reef.inference.sglang.plugin), which also opens the weight-update session
+# (reef.inference.engines.sglang.plugin), which also opens the weight-update session
 # that this SGLang requires around Slime's weight transfer.
 
 # FlashInfer 0.7.2.post1 over the base image's 0.6.18. Before 0.7.0

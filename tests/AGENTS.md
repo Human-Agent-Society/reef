@@ -33,7 +33,7 @@ Two suites group related modules in subdirectories:
 
 | Subdirectory | Responsibility |
 | --- | --- |
-| `inference/sglang/`, `inference/vllm/` | Behavior of one serving engine |
+| `inference/engines/sglang/`, `inference/engines/vllm/` | Behavior of one serving engine |
 | `api/harness/` | Harness routes, the evolution recipe, client sync, and vendor installs |
 | `api/inference/` | Inference routes, served artifacts, traffic weights, and streams |
 

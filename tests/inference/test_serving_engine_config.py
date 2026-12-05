@@ -9,12 +9,12 @@ import sys
 import pytest
 
 from reef.core.weight_layout import ArtifactFormat
+from reef.inference.engines.sglang import config as sglang_config
+from reef.inference.engines.sglang.launch import engine_environment
+from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
+from reef.inference.engines.sglang.service import SGLangInferenceService
+from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.remote.runtime import serving_engine_config
-from reef.inference.sglang import config as sglang_config
-from reef.inference.sglang.launch import engine_environment
-from reef.inference.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
-from reef.inference.sglang.service import SGLangInferenceService
-from reef.inference.vllm.config import VLLMSettings
 
 FULL = ArtifactFormat("full")
 ADAPTER = ArtifactFormat("adapter", 8, ("q_proj", "v_proj"))
@@ -174,7 +174,7 @@ values = serving_engine_config('sglang', model_path='model', num_gpus=1, tensor_
     executor='auto', executor_options={}, environ={})
 json.dumps(values)
 assert 'ray' not in sys.modules
-assert {name for name in sys.modules if name.startswith('reef.inference.sglang.')} <= {'reef.inference.sglang.chat'}
+assert {name for name in sys.modules if name.startswith('reef.inference.engines.sglang.')} <= {'reef.inference.engines.sglang.chat'}
 """,
         ],
         capture_output=True,

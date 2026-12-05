@@ -87,6 +87,7 @@ from reef.core.weight_layout import ArtifactFormat
 from reef.inference.checkpoint_slots import CheckpointSlotsRuntime
 from reef.inference.deployment import BUILTIN_ENGINES
 from reef.inference.engine_clients import DeploymentEngineClients
+from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
 from reef.inference.http import InferenceProxyRuntime, ProviderRequestHeaders
 from reef.inference.interfaces import (
     InferenceHandler,
@@ -105,7 +106,6 @@ from reef.inference.remote.config import (
 from reef.inference.remote.runtime import ComponentEngines, serving_engine_config
 from reef.inference.remote.service import HEALTH_TIMEOUT_S, RemoteInferenceBackend, RemoteInferenceService
 from reef.inference.serving import HEALTH_INTERVAL_S, FullWeightServingRuntime
-from reef.inference.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
 from reef.recipe.base import WEIGHTS_COMPONENT, Recipe
 from reef.routing.manifest import (
     DEFAULT_RULE,

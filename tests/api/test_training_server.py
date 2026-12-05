@@ -48,7 +48,7 @@ def test_configured_handler_rejects_a_function() -> None:
     with pytest.raises(ValueError, match="must name a class that inherits InferenceHandler"):
         inference_handler_factory_for("reef.inference.http:provider_request_headers")
     with pytest.raises(ValueError, match=r"must be 'package\.module:ClassName'"):
-        inference_handler_factory_for("reef.inference.sglang.chat.SGLangInferenceHandler")
+        inference_handler_factory_for("reef.inference.engines.sglang.chat.SGLangInferenceHandler")
 
 
 class _Process:
@@ -433,7 +433,7 @@ def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured
     from reef.api.assembly.serving import serving_runtime_config
     from reef.config.training import training_deployment_for
     from reef.core.weight_layout import ArtifactFormat
-    from reef.inference.sglang.chat import SGLangInferenceHandler
+    from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 
     settings = service_settings(
         training_backend="slime",
@@ -441,7 +441,7 @@ def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured
         inference_num_gpus=1,
         tensor_parallel_size=1,
         inference_remote={"url": "http://inference:8000"},
-        inference_handler_factory="reef.inference.sglang.chat:SGLangInferenceHandler",
+        inference_handler_factory="reef.inference.engines.sglang.chat:SGLangInferenceHandler",
         inference_handler_config={"tool_call_parser": "qwen25"},
     )
     backend = training_deployment_for("slime")
