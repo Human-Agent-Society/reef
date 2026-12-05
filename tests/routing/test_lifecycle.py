@@ -57,6 +57,7 @@ from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
 from reef.config.settings import ServiceSettings
 from reef.core import AgentRecord
+from reef.execution.listener import bind_listener
 from reef.routing.managed.deployment_controller import RoutingDeploymentController
 from reef.routing.managed.reef_lifecycle_client import (
     CANDIDATE_CHECK_PATH,
@@ -840,10 +841,9 @@ def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_g
         directory = Path(tempfile.mkdtemp(prefix="reef-ctl-"))
         directory.chmod(0o700)
         control_socket = directory / "control.sock"
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.bind(("127.0.0.1", 0))
+        # The server serves on this bound listener, as on the one that reef serve passes for reef.port 0.
+        listener = bind_listener("127.0.0.1", 0)
         port = listener.getsockname()[1]
-        listener.close()
         async with TestServer(provider_app) as provider, contextlib.AsyncExitStack() as stack:
             adapter = routing_adapter(tmp_path, str(provider.make_url("")))
             dispatcher = routing_dispatcher(tmp_path)
@@ -869,6 +869,7 @@ def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_g
                     port=port,
                     control_socket=control_socket,
                     shutdown_timeout_seconds=1,
+                    listener=listener,
                 )
             )
             try:

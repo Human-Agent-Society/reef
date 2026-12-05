@@ -11,10 +11,10 @@ import sys
 import threading
 import time
 from pathlib import Path
-from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 import pytest
+from tests.support.polling import reef_server_url
 
 import reef
 from reef.cli import main
@@ -95,7 +95,7 @@ def test_model_is_resolved_once_and_shared_with_the_children(tmp_path, monkeypat
         (["--inference.backend", "unknown"], "supports"),
         (["--inference.upstream-url", "http://localhost:8000"], "cannot be combined"),
         (["--inference.upstream-model", "remote"], "cannot be combined"),
-        (["--reef.port", "0"], "valid --reef.port"),
+        (["--reef.port", "65536"], "valid --reef.port"),
     ],
 )
 def test_local_invalid_settings_fail_before_downloads(monkeypatch, capsys, extra, match):
@@ -170,17 +170,17 @@ def test_managed_lifecycle_with_cpu_engine_standin(tmp_path, mode):
     env["PYTHONPATH"] = os.pathsep.join((str(tmp_path), str(Path(reef.__file__).resolve().parents[1])))
     if mode == "interrupt_startup":
         env["FAKE_SGLANG_WAIT"] = "1"
-    with socket.socket() as reserved:
-        reserved.bind(("127.0.0.1", 0))
-        port = reserved.getsockname()[1]
-        if mode != "reef_failure":
-            reserved.close()
-        else:
+    with socket.socket() as held:
+        # reef serve binds a free port for port 0 before it starts any process, so no other process can take it.
+        port = 0
+        if mode == "reef_failure":
             # Reef cannot bind the held port. Each readiness probe that reaches it is closed at once, so the probe
             # fails now instead of after its own timeout, and the next probe sees that Reef exited.
-            reserved.listen()
-            reserved.settimeout(0.05)
-            threading.Thread(target=close_connections, args=(reserved,), daemon=True).start()
+            held.bind(("127.0.0.1", 0))
+            port = held.getsockname()[1]
+            held.listen()
+            held.settimeout(0.05)
+            threading.Thread(target=close_connections, args=(held,), daemon=True).start()
         log_path = tmp_path / "launch.log"
         with log_path.open("w") as log:
             process = subprocess.Popen(
@@ -203,30 +203,19 @@ def test_managed_lifecycle_with_cpu_engine_standin(tmp_path, mode):
                 _wait_file(tmp_path / "engine.json", process, log_path)
                 engine = json.loads((tmp_path / "engine.json").read_text())
                 if mode == "serve":
-                    deadline = time.monotonic() + 20
-                    while True:
-                        assert process.poll() is None, log_path.read_text()
-                        try:
-                            with urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1):
-                                break
-                        except (OSError, URLError):
-                            assert time.monotonic() < deadline, log_path.read_text()
-                            time.sleep(0.1)
+                    base_url = reef_server_url(process, log_path, timeout_seconds=20)
+                    assert base_url.startswith("http://127.0.0.1:") and not base_url.endswith(":0")
                     payload = {"model": str(model), "messages": [{"role": "user", "content": "hello"}]}
                     headers = {"Content-Type": "application/json", "x-reef-scenario": "local"}
                     # An inference call never creates a scenario: create it first.
                     with urlopen(
-                        Request(
-                            f"http://127.0.0.1:{port}/reef/scenarios", json.dumps({"name": "local"}).encode(), headers
-                        ),
+                        Request(f"{base_url}/reef/scenarios", json.dumps({"name": "local"}).encode(), headers),
                         timeout=10,
                     ) as response:
                         assert response.status == 201
                     deadline = time.monotonic() + 20
                     while True:
-                        with urlopen(
-                            f"http://127.0.0.1:{port}/reef/scenarios/local/inference/status", timeout=1
-                        ) as response:
+                        with urlopen(f"{base_url}/reef/scenarios/local/inference/status", timeout=1) as response:
                             startup = json.load(response)
                         if startup["state"] == "ready":
                             break
@@ -234,7 +223,7 @@ def test_managed_lifecycle_with_cpu_engine_standin(tmp_path, mode):
                         assert time.monotonic() < deadline, log_path.read_text()
                         time.sleep(0.1)
                     with urlopen(
-                        Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(payload).encode(), headers),
+                        Request(f"{base_url}/v1/chat/completions", json.dumps(payload).encode(), headers),
                         timeout=10,
                     ) as response:
                         assert response.headers["x-reef-agent-record-id"]

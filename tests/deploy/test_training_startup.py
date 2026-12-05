@@ -1,5 +1,6 @@
 """Weight recipes assemble their inference component and Reef server process through the shared config path."""
 
+import errno
 import json
 import os
 import subprocess
@@ -28,6 +29,7 @@ from reef.deploy.inference import (
     local_inference_component,
 )
 from reef.deploy.orchestrator import _Stack, resolve_deployment_config
+from reef.execution.listener import bind_listener
 from reef.train.slime_backend.launch import SlimeDeployment, global_batch_size, slime_arguments
 
 RECIPE = "recipes.sao.recipe:SAORecipe"
@@ -324,7 +326,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-HTTPServer(('127.0.0.1', config['reef']['port']), Handler).serve_forever()
+# Serve on the listener that reef serve bound for reef.port 0, as the Reef server does.
+server = HTTPServer(('127.0.0.1', 0), Handler, bind_and_activate=False)
+server.socket.close()
+server.socket = socket.socket(fileno=int(os.environ['REEF_LISTENER_FD']))
+assert server.socket.getsockname()[1] == config['reef']['port']
+server.serve_forever()
 """
 
 
@@ -341,7 +348,8 @@ def test_generated_processes_share_tokens_and_ray_cluster_and_clean_up(
 
     monkeypatch.setattr(orchestrator, "acquire_ray_runtime", acquire)
     raw = training_config()
-    raw["reef"] = {"port": free_loopback_port(0), "ready-timeout": 15}
+    listener = bind_listener("127.0.0.1", 0)
+    raw["reef"] = {"port": listener.getsockname()[1], "ready-timeout": 15}
     raw["training"].update({"ray-namespace": "test-namespace", "ready-timeout": 15})
     if external_cluster:
         raw["training"]["ray-address"] = "127.0.0.1:6380"
@@ -355,7 +363,14 @@ def test_generated_processes_share_tokens_and_ray_cluster_and_clean_up(
         service["cwd"] = str(tmp_path)
     run_dir = tmp_path / "stack"
     run_dir.mkdir()
-    stack = _Stack(config, validate_processes(config, "test.yaml"), run_dir, 15, tmp_path / "serve.yaml")
+    stack = _Stack(
+        config,
+        validate_processes(config, "test.yaml"),
+        run_dir,
+        15,
+        tmp_path / "serve.yaml",
+        listeners={"reef": listener},
+    )
     try:
         if inference_fails:
             with pytest.raises(RuntimeError, match=r"inference.*exited"):
@@ -363,6 +378,8 @@ def test_generated_processes_share_tokens_and_ray_cluster_and_clean_up(
             assert not (tmp_path / "http.json").exists()
         else:
             stack.start()
+            # Only the Reef server holds its port: this process closed its own copy once the server started.
+            assert listener.fileno() == -1
             started = json.loads((tmp_path / "inference.json").read_text())
             child = json.loads((tmp_path / "http.json").read_text())
             cluster = "127.0.0.1:6380" if external_cluster else "127.0.0.1:6379"
@@ -376,6 +393,8 @@ def test_generated_processes_share_tokens_and_ray_cluster_and_clean_up(
             assert started["env"][CONTROL_TOKEN_ENV] != started["env"][INFERENCE_TOKEN_ENV]
     finally:
         stack.shutdown(grace=1)
+    # A listener whose server never started is closed with the stack.
+    assert listener.fileno() == -1
     assert released == ([] if external_cluster else [True])
     for path in run_dir.glob("*.worker.json"):
         for pid in json.loads(path.read_text())["pids"].values():
@@ -436,10 +455,12 @@ def test_local_inference_component_refuses_one_token_for_control_and_inference(m
         local_inference_component({"reef": {}}, ServiceSettings(recipe=RECIPE))
 
 
-def test_free_loopback_port_skips_the_reserved_port(monkeypatch):
-    class Listener:
-        ports = iter((8900, 41000))
+def test_free_loopback_port_is_outside_the_ephemeral_ports_and_skips_reserved_and_held_ports(monkeypatch):
+    # The ports a socket bound to port 0 gets are ephemeral: Linux's start at 32768, macOS's and Windows's at 49152.
+    assert free_loopback_port(0) in range(20000, 32768)
+    held = {20001}
 
+    class Probe:
         def __enter__(self):
             return self
 
@@ -447,14 +468,15 @@ def test_free_loopback_port_skips_the_reserved_port(monkeypatch):
             return None
 
         def bind(self, address):
-            assert address == ("127.0.0.1", 0)
+            if address[1] in held:
+                raise OSError(errno.EADDRINUSE, "address already in use")
 
-        def getsockname(self):
-            return ("127.0.0.1", next(self.ports))
-
-    assert free_loopback_port(8900) != 8900
-    monkeypatch.setattr(inference_deploy.socket, "socket", Listener)
-    assert free_loopback_port(8900) == 41000
+    monkeypatch.setattr(inference_deploy.socket, "socket", Probe)
+    monkeypatch.setattr(inference_deploy.random, "sample", lambda population, count: [20000, 20001, 20002])
+    assert free_loopback_port(20000) == 20002
+    held.add(20002)
+    with pytest.raises(DeployConfigError, match="no free loopback port in 20000-32767"):
+        free_loopback_port(20000)
 
 
 @pytest.mark.parametrize(

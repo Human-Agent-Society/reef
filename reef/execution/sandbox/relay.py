@@ -243,8 +243,12 @@ class Relay:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, required=True, help="the loopback port the sandbox's processes call")
-    parser.add_argument("--tunnel-port", type=int, required=True, help="the port Reef polls from outside")
+    parser.add_argument(
+        "--port", type=int, required=True, help="the loopback port the sandbox's processes call; 0 binds a free port"
+    )
+    parser.add_argument(
+        "--tunnel-port", type=int, required=True, help="the port Reef polls from outside; 0 binds a free port"
+    )
     parser.add_argument("--secret-file", required=True)
     parser.add_argument("--tunnel-host", default="0.0.0.0")
     args = parser.parse_args()
@@ -253,7 +257,8 @@ def main() -> None:
     tunnel = ThreadingHTTPServer((args.tunnel_host, args.tunnel_port), relay.tunnel_handler())
     local.daemon_threads = tunnel.daemon_threads = True
     threading.Thread(target=local.serve_forever, daemon=True).start()
-    print("relay ready", flush=True)
+    # Port 0 binds a free port: the line names the bound ports.
+    print(f"relay ready port={local.server_address[1]} tunnel-port={tunnel.server_address[1]}", flush=True)
     tunnel.serve_forever()
 
 

@@ -21,8 +21,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
-import socket
 import subprocess
 import sys
 import textwrap
@@ -207,10 +207,6 @@ def inference_component(tmp_path):
     engines with request pinning; after that, the test gives the client the owner's sequence."""
     from reef.inference.remote.service import RemoteControl
 
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    url = f"http://127.0.0.1:{port}"
     log_path = tmp_path / "component.log"
     env = {key: value for key, value in os.environ.items() if not key.startswith(("REEF_", "RAY_"))}
     # The component's Ray session declares two pretend GPUs and the stand-in runs no CUDA code. Ray refuses that
@@ -218,14 +214,21 @@ def inference_component(tmp_path):
     env.pop("CUDA_VISIBLE_DEVICES", None)
     env.update(TOKENS, PYTHONPATH=os.pathsep.join([str(REPO_ROOT), env.get("PYTHONPATH", "")]))
     command = [sys.executable, "-m", "reef.inference.remote", "--engine", ENGINE, "--host", "127.0.0.1"]
-    command += ["--port", str(port), "--work-dir", str(tmp_path / "remote-work"), "--ray-num-gpus", "2"]
+    # The component binds a free port before it names it, so no other process can take the port.
+    command += ["--port", "0", "--work-dir", str(tmp_path / "remote-work"), "--ray-num-gpus", "2"]
     with log_path.open("w") as log:
         component = subprocess.Popen(
             command, cwd=REPO_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
         )
-    control = RemoteControl(url, TOKENS["REEF_REMOTE_CONTROL_TOKEN"])
     try:
         deadline = time.monotonic() + 120
+        while (listening := re.search(r"^listening on 127\.0\.0\.1:(\d+)$", log_path.read_text(), re.M)) is None:
+            assert component.poll() is None, log_path.read_text()[-4000:]
+            assert time.monotonic() < deadline, "component did not bind:\n" + log_path.read_text()[-4000:]
+            time.sleep(0.05)
+        assert int(listening[1]) != 0
+        url = f"http://127.0.0.1:{listening[1]}"
+        control = RemoteControl(url, TOKENS["REEF_REMOTE_CONTROL_TOKEN"])
         while True:
             assert component.poll() is None, log_path.read_text()[-4000:]
             try:

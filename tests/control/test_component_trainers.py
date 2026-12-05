@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import socket
 import threading
 import time
 from collections.abc import Hashable, Iterator, Mapping, Sequence
@@ -14,6 +13,7 @@ from pathlib import Path
 from typing import Any, Self
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 from tests.support.component_trainers import (
     HARNESS,
@@ -68,6 +68,7 @@ from reef.core.errors import ReefError
 from reef.core.requirements import required_by
 from reef.core.snapshot import RootSource
 from reef.execution.jobs import SupportsReceipt
+from reef.execution.listener import bind_listener
 from reef.execution.workers import SERVICE_NAMES
 from reef.recipe import CompositeRecipe, Recipe
 from reef.recipe.stages import PipelineSpec
@@ -525,19 +526,19 @@ def test_held_local_cycles_run_nothing_until_the_service_answers(tmp_path: Path,
 def test_the_app_opens_held_local_cycles_once_it_listens(tmp_path: Path, dispatchers: _Dispatchers) -> None:
     dispatcher, backends = dispatchers.open(hold_local_cycles=True)
     _scenario(dispatcher, 1)
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    app = create_app(dispatcher, open_local_cycles_at=f"http://127.0.0.1:{port}")
+    # The app serves on the listener it names, which stays bound, so no other process can answer its probe.
+    listener = bind_listener("127.0.0.1", 0)
+    app = create_app(dispatcher, open_local_cycles_at=f"http://127.0.0.1:{listener.getsockname()[1]}")
 
     async def serve() -> None:
-        server = TestServer(app, host="127.0.0.1", port=port)
-        await server.start_server()
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.SockSite(runner, listener).start()
         try:
             # Waited for off the loop, which has to answer the app's own probe.
             await asyncio.to_thread(became_true, lambda: backends[HARNESS].prepared > 0)
         finally:
-            await server.close()
+            await runner.cleanup()
 
     asyncio.run(serve())
     assert backends[HARNESS].prepared == 1

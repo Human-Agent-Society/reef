@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -678,6 +679,32 @@ def test_reef_serve_names_one_service_with_service() -> None:
     assert parser.parse_args([]).service is None
     with pytest.raises(SystemExit):
         parser.parse_args(["--service", "router"])
+
+
+@pytest.mark.unit
+def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monkeypatch) -> None:
+    from aiohttp import web
+
+    from reef.deploy import orchestrator
+
+    built: dict[str, object] = {}
+    monkeypatch.setattr(service_apps, "build_service_app", lambda service, settings: built.update(settings=settings))
+    monkeypatch.setattr(web, "run_app", lambda app, **options: built.update(options))
+    for key in [key for key in os.environ if key.startswith("REEF_")]:
+        monkeypatch.delenv(key)
+    overrides = {
+        "inference.upstream-url": "http://127.0.0.1:9",
+        "inference.upstream-model": "demo",
+        "reef.host": "127.0.0.1",
+        "reef.port": "0",
+    }
+    assert orchestrator.run_one_service(None, overrides, "evaluation") == 0
+    with built["sock"] as listener:
+        port = listener.getsockname()[1]
+        # The app's own address (its served URL) names the port that the listener holds.
+        assert port != 0 and built["settings"].port == port
+        with socket.create_connection(("127.0.0.1", port), timeout=5):
+            pass
 
 
 @pytest.mark.unit
