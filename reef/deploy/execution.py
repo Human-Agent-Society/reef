@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import socket
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -70,13 +71,22 @@ def process_executor_config(
     *,
     selection: ExecutorSelection | None = None,
     source_root: Path | None = None,
+    listener: socket.socket | None = None,
 ) -> ExecutorLaunch:
+    """The launch of the executor that runs ``process``; ``listener`` is the socket it serves on, or None.
+
+    A listener passes to the process as an inherited descriptor, so a process with one runs in this
+    process's executor (uni). Raise ``ValueError`` when the selected executor or the process options are
+    invalid.
+    """
     selected = selection or process_executor_selection(config, process)
     settings = selected.settings
     backend = Executor.get_class(settings.backend)
     resources = process_resources(settings, process)
     if issubclass(backend, UniProcExecutor) and (settings.options or resources):
         raise ValueError("local process execution uses cuda for visibility; resource reservations require Ray/custom")
+    if listener is not None and not issubclass(backend, UniProcExecutor):
+        raise ValueError("a process that inherits its listening socket must run on uni execution")
     if issubclass(backend, RayExecutor):
         if process.get("cuda") is not None or "CUDA_VISIBLE_DEVICES" in (process.get("env") or {}):
             raise ValueError("Ray processes must use resources.num_gpus, not cuda/CUDA_VISIBLE_DEVICES")
@@ -95,7 +105,10 @@ def process_executor_config(
             WorkerSpec(
                 worker_class,
                 args=(dict(config), [dict(process)], run_dir, timeout, config_path),
-                kwargs={"source_root": source_root},
+                kwargs={
+                    "source_root": source_root,
+                    **({"listeners": {process["name"]: listener}} if listener is not None else {}),
+                },
                 options=resources,
             ),
         ),

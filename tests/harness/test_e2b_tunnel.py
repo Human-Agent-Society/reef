@@ -5,7 +5,9 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import re
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -110,12 +112,6 @@ def test_reconnecting_does_not_extend_the_command_deadline(tmp_path, monkeypatch
     sandbox.commands.kill.assert_called_once_with(42)
 
 
-def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
-
-
 class Gateway:
     """The Reef-side port the tunnel reaches: a JSON answer, a stream held open between pieces, and a request that
     waits for another to arrive, as a trial waits on the model calls it makes. ``received`` holds the headers of each
@@ -190,7 +186,6 @@ class Gateway:
 def tunnel(tmp_path: Path):
     """A gateway, the relay in front of it on another port, and a pump between them."""
     gateway = Gateway()
-    local_port, tunnel_port = free_port(), free_port()
     secret_file = tmp_path / "secret"
     secret_file.write_text("s3cret")
     relay = subprocess.Popen(
@@ -198,9 +193,9 @@ def tunnel(tmp_path: Path):
             sys.executable,
             str(RELAY_SCRIPT),
             "--port",
-            str(local_port),
+            "0",
             "--tunnel-port",
-            str(tunnel_port),
+            "0",
             "--tunnel-host",
             "127.0.0.1",
             "--secret-file",
@@ -209,7 +204,12 @@ def tunnel(tmp_path: Path):
         stdout=subprocess.PIPE,
         text=True,
     )
-    assert relay.stdout is not None and relay.stdout.readline().strip() == "relay ready"
+    # The relay binds both ports before it names them, so no other process can take them.
+    assert relay.stdout is not None
+    ready = re.fullmatch(r"relay ready port=(\d+) tunnel-port=(\d+)", relay.stdout.readline().strip())
+    assert ready is not None
+    local_port, tunnel_port = int(ready[1]), int(ready[2])
+    assert 0 not in (local_port, tunnel_port) and local_port != tunnel_port
     pump = TunnelPump(f"http://127.0.0.1:{tunnel_port}", "s3cret", gateway.port, pollers=3)
     pump.start(timeout=10)
     try:
@@ -342,6 +342,37 @@ def test_a_request_that_expires_before_polling_releases_its_body(monkeypatch) ->
         for server in (local_server, tunnel_server):
             server.shutdown()
             server.server_close()
+
+
+@pytest.mark.unit
+def test_a_poller_that_leaves_before_its_answer_ends_the_poll_without_a_traceback(monkeypatch, capfd) -> None:
+    # A pump that stops leaves its long polls open. A traceback for each of them would reach the relay's log, or
+    # the error output of another test in the process that served this relay.
+    monkeypatch.setattr(relay_module, "POLL_SECONDS", 0.2)
+    relay = Relay("test-secret")
+    polling = threading.Event()
+    take = relay.take
+
+    def noted_take() -> dict[str, str | dict[str, str]] | None:
+        polling.set()
+        return take()
+
+    monkeypatch.setattr(relay, "take", noted_take)
+    tunnel_server = ThreadingHTTPServer(("127.0.0.1", 0), relay.tunnel_handler())
+    # The close of the server then waits for the thread of the poll.
+    tunnel_server.daemon_threads = False
+    threading.Thread(target=tunnel_server.serve_forever, daemon=True).start()
+    try:
+        with socket.create_connection(("127.0.0.1", tunnel_server.server_port)) as poller:
+            poller.sendall(b"GET /next HTTP/1.1\r\nHost: relay\r\nx-relay-secret: test-secret\r\n\r\n")
+            # The poll runs before the server stops, so its answer is what the test checks.
+            assert polling.wait(5), "the relay did not take the poll"
+            # Close with a reset, so that the answer at the end of the poll finds the connection gone.
+            poller.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    finally:
+        tunnel_server.shutdown()
+        tunnel_server.server_close()
+    assert "Traceback" not in capfd.readouterr().err
 
 
 @pytest.mark.unit

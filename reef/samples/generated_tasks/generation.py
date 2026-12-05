@@ -10,6 +10,12 @@ job with ``GenerationRunner``, off the trainer's thread. A generation job:
 When every train task of a generation has a result, the next job sends the generation's results to the generator:
 a generation job, or a ``DeliveryJob`` that the stage submits at a start and after each task job's end.
 
+A generation's failed attempts are counted in the store's documents, so the count survives a restart: each failed
+attempt ``n`` (from 0) of generation ``g`` is the document ``failed-attempt/<g>/<n>``, which holds its error. A store
+of older Reef has none, so its count starts at 0. After ``generation_failure_limit`` failed attempts, the generation
+ends as failed: its pending candidates are rejected with the reason, the document ``ended/<g>`` holds the reason, and
+the generation is complete with the tasks that earlier checks published. The next round starts a new generation.
+
 The lookups read the generations of the task store. The stage reads them to choose the generation of a round and
 for its status, and the runner reads them to deliver results.
 """
@@ -45,6 +51,8 @@ from reef.storage.data.tasks import GenerationState, SplitName, TaskConflictErro
 logger = logging.getLogger(__name__)
 
 DELIVERY_RECEIPT = "delivery"
+FAILED_ATTEMPT_KEY_PREFIX = "failed-attempt/"
+ENDED_KEY_PREFIX = "ended/"
 
 
 def split_source_ids(task: HarborTask) -> tuple[str, ...]:
@@ -83,15 +91,31 @@ def assigned_split(store: TaskStore, task: HarborTask, *, seed: int, eval_fracti
 # ---------------------------------------------------------------- store lookups
 
 
-def find_generation(store: TaskStore, source_record_ids: tuple[str, ...]) -> GenerationState | None:
-    """Return the generation made from exactly these source records, if one exists.
+def newest_incomplete_generation(store: TaskStore) -> GenerationState | None:
+    """Return the incomplete generation with the highest number, or None when every generation is complete.
 
-    Without source records, return the newest incomplete description-only generation, so the next round finishes it.
+    The next round finishes it before a new generation starts, whatever sessions wait. A store holds at most one
+    incomplete generation, except a store that older Reef wrote. There the newest one is usually the one that the
+    generator was called for last, whose offer a call for another generation would take as kept, so it goes first.
     """
-    if not source_record_ids:
-        incomplete = [state for state in store.generations() if not state.source_record_ids and not state.is_complete]
-        return max(incomplete, key=lambda state: state.generation, default=None)
-    return next((state for state in store.generations() if state.source_record_ids == source_record_ids), None)
+    # The store returns its generations in generation order.
+    return next((state for state in reversed(store.generations()) if not state.is_complete), None)
+
+
+def failed_attempt_errors(store: TaskStore, generation: int) -> tuple[str, ...]:
+    """The errors of the failed attempts of ``generation``, in attempt order; empty in a store of older Reef."""
+    prefix = f"{FAILED_ATTEMPT_KEY_PREFIX}{generation:05d}/"
+    documents = store.documents()
+    return tuple(documents[key] for key in sorted(documents) if key.startswith(prefix))
+
+
+def ended_generations(store: TaskStore) -> dict[int, str]:
+    """Each generation that ended after its failed attempts, with the reason."""
+    return {
+        int(key.removeprefix(ENDED_KEY_PREFIX)): document
+        for key, document in store.documents().items()
+        if key.startswith(ENDED_KEY_PREFIX)
+    }
 
 
 def completed_source_record_ids(store: TaskStore) -> frozenset[str]:
@@ -168,7 +192,9 @@ class GenerationJob(SupportsReceipt):
 
     Values: ``receipt`` is ``generation-<generation>``. ``generation`` is a non-negative generation number of
     the task store. ``source_records`` holds the records of the round's source sessions that no complete
-    generation used, each record once; it is empty for a description-only generation.
+    generation used, each record once; it is empty for a description-only generation. For a generation that the
+    store holds, the records are those of its saved source record IDs that the stage still holds, in the saved
+    order, and none when its candidates are saved.
     Purpose: ``GeneratedTaskStage.start_round`` makes it; its worker runs it in ``run_generation``.
     """
 
@@ -186,7 +212,8 @@ class GenerationOutcome(SupportsReceipt):
 
     Values: ``receipt`` and ``generation`` are those of the job. ``is_complete`` says whether the generation
     is complete in the task store. A complete generation holds in ``tasks`` its published train tasks, and its
-    ``error`` is empty or names a delivery to the generator that failed. An
+    ``error`` is empty, names a delivery to the generator that failed, or names why the generation ended after its
+    failed attempts. An
     incomplete generation ran out of attempts: it holds no task, and ``error`` names the last failure.
     Purpose: the worker hands it back from ``run``; ``GeneratedTaskStage.finished_rounds`` turns it into a
     ``RoundResult``.
@@ -230,7 +257,8 @@ class GenerationRunner(BackgroundJobRunner):
     ``task_generator`` is a TaskGenerator or None. ``run``, ``generated`` and ``deliver_results`` require both
     dependencies and raise RuntimeError otherwise. ``run_generation`` requires the store; a missing generator
     exhausts its attempts and returns an incomplete outcome. Result saving requires the store alone.
-    ``generation_attempts`` is a positive int.
+    ``generation_attempts`` is a positive int: the attempts of one job. ``generation_failure_limit`` is a positive
+    int: the failed attempts of one generation, over all its jobs, that end it.
     ``generation_deadline_seconds`` is a positive number, including infinity for no time limit.
     ``validation_concurrency`` is a positive int: the candidates that one generation checks at once.
     ``eval_fraction`` is a number in [0, 1], and
@@ -253,6 +281,7 @@ class GenerationRunner(BackgroundJobRunner):
         *,
         description: str,
         generation_attempts: int,
+        generation_failure_limit: int,
         generation_deadline_seconds: float,
         eval_fraction: float,
         split_seed: int,
@@ -268,6 +297,7 @@ class GenerationRunner(BackgroundJobRunner):
             raise TypeError("task_generator must be a TaskGenerator or None")
         if not isinstance(generation_attempts, int) or generation_attempts < 1:
             raise ValueError("generation_attempts must be a positive integer")
+        require_integer(generation_failure_limit, "generation_failure_limit", minimum=1)
         if not isinstance(generation_deadline_seconds, (int, float)) or not generation_deadline_seconds > 0:
             raise ValueError("generation_deadline_seconds must be positive")
         if (
@@ -284,6 +314,7 @@ class GenerationRunner(BackgroundJobRunner):
         self.task_generator = task_generator
         self.description = description
         self.generation_attempts = generation_attempts
+        self.generation_failure_limit = generation_failure_limit
         self.generation_deadline_seconds = generation_deadline_seconds
         self.eval_fraction = eval_fraction
         self.split_seed = split_seed
@@ -306,9 +337,17 @@ class GenerationRunner(BackgroundJobRunner):
         raise TypeError(f"the round worker takes GenerationJob or DeliveryJob, not {type(job).__name__}")
 
     async def run_generation(self, job: GenerationJob) -> GenerationOutcome:
-        """Generate, validate and save one generation; retry a failure to run within the attempts and deadline."""
+        """Generate, validate and save one generation; retry a failure to run within the attempts and deadline.
+
+        Each failed attempt is saved. At ``generation_failure_limit`` saved failures, also from earlier jobs, the
+        generation ends as failed (``end_generation``) instead of trying again.
+        """
         if self.task_store is None:
             raise RuntimeError("a generation needs a task store")
+        errors = failed_attempt_errors(self.task_store, job.generation)
+        if len(errors) >= self.generation_failure_limit:
+            # A stop came between the last failure's save and the end.
+            return self.end_generation(job, errors)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.generation_deadline_seconds
         error = ""
@@ -327,6 +366,12 @@ class GenerationRunner(BackgroundJobRunner):
                     attempt,
                     self.scenario,
                 )
+                self.task_store.write_document(
+                    key=f"{FAILED_ATTEMPT_KEY_PREFIX}{job.generation:05d}/{len(errors):05d}", document=error
+                )
+                errors = (*errors, error)
+                if len(errors) >= self.generation_failure_limit:
+                    return self.end_generation(job, errors)
                 continue
             tasks = tuple(
                 task_item(self.task_store, generation, stored)
@@ -344,14 +389,52 @@ class GenerationRunner(BackgroundJobRunner):
             error=error or "the generation deadline passed",
         )
 
+    def end_generation(self, job: GenerationJob, errors: tuple[str, ...]) -> GenerationOutcome:
+        """End the generation as failed after its failed attempts ``errors``.
+
+        Save empty candidates if it has none, reject each pending candidate with the reason, save the reason as
+        ``ended/<g>``, and complete the generation. A candidate that an earlier check published stays published, and
+        its train tasks come back in the outcome. A repeated call changes nothing.
+        """
+        if self.task_store is None:
+            raise RuntimeError("a generation needs a task store")
+        store, generation = self.task_store, job.generation
+        reason = f"generation {generation} ended after {len(errors)} failed attempts: {errors[-1]}"
+        logger.error("generated-task %s on scenario %r", reason, self.scenario)
+        state = store.generation(generation)
+        if state is None:
+            state = store.begin_generation(
+                generation=generation, source_record_ids=tuple(record.agent_record_id for record in job.source_records)
+            )
+        if state.candidates is None:
+            state = store.write_candidates(generation=generation, directories=())
+        for index in state.pending_indices:
+            store.reject_task(generation=generation, index=index, reason=reason)
+        store.write_document(key=f"{ENDED_KEY_PREFIX}{generation:05d}", document=reason)
+        store.complete_generation(generation=generation)
+        tasks = tuple(
+            task_item(store, published_generation, stored)
+            for published_generation, stored in published_train_tasks(store)
+            if published_generation == generation
+        )
+        return GenerationOutcome(
+            receipt=job.receipt, generation=generation, tasks=tasks, is_complete=True, error=reason
+        )
+
     async def generated(self, job: GenerationJob) -> None:
-        """One attempt: continue from the saved candidates and validation outcomes, then complete the generation."""
+        """One attempt: continue from the saved candidates and validation outcomes, then complete the generation.
+
+        A generation that the store holds keeps the source record IDs that it began with, also when the job gives
+        fewer of their records, such as after retention deleted a session.
+        """
         if self.task_generator is None or self.task_store is None:
             raise RuntimeError("a generation needs a task generator and a task store")
-        generation = self.task_store.begin_generation(
-            generation=job.generation,
-            source_record_ids=tuple(record.agent_record_id for record in job.source_records),
-        )
+        generation = self.task_store.generation(job.generation)
+        if generation is None:
+            generation = self.task_store.begin_generation(
+                generation=job.generation,
+                source_record_ids=tuple(record.agent_record_id for record in job.source_records),
+            )
         if generation.candidates is None:
             generated = await self.task_generator.generate(
                 TaskGenerationRequest(job.source_records, self.description, generation=job.generation)

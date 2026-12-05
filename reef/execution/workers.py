@@ -323,9 +323,7 @@ class QueueWorker(ServiceWorker):
         ``fail`` does: else the give-back raises, and the item stays held until its lease expires and uses an
         attempt."""
         reason = reason.strip() or "waiting for capacity"
-        # The item can wait without limit, so the exponent has a bound: a float holds no ``2**1024``.
-        doublings = min(item.deferred_attempt_count, 32)
-        delay_seconds = min(self.first_deferral_seconds * 2**doublings, self.max_deferral_seconds)
+        delay_seconds = self.deferral_seconds(item)
         logger.info("worker %s gives %s back for %.0f s: %s", self.worker_id, item.id, delay_seconds, reason)
         try:
             self.queue.give_back(
@@ -339,6 +337,13 @@ class QueueWorker(ServiceWorker):
             )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
+
+    def deferral_seconds(self, item: WorkItem) -> float:
+        """The wait of ``item`` after a refusal for want of capacity: ``first_deferral_seconds``, doubled for each
+        earlier deferral of the item (``WorkItem.deferred_attempt_count``), at most ``max_deferral_seconds``."""
+        # The item can wait without limit, so the exponent has a bound: a float holds no ``2**1024``.
+        doublings = min(item.deferred_attempt_count, 32)
+        return min(self.first_deferral_seconds * 2**doublings, self.max_deferral_seconds)
 
     def fail(self, item: WorkItem, error: str, *, retryable: bool) -> None:
         """Fail ``item`` with ``error`` (``WorkQueue.fail``) and log a warning when it failed for good; nothing

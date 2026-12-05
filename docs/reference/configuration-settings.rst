@@ -23,7 +23,7 @@ The Reef server: its address, authentication and scenario limits.
        HTTP bind address.
 
    ``reef.port`` : integer : 8900
-       HTTP bind port.
+       HTTP bind port. With 0, reef serve binds a free port that the system chooses before it starts any process, and its 'reef: ready at' line names the port; reef.host must then be an IP address.
 
    ``reef.tokens`` : list : []
        Accepted bearer tokens as a JSON/YAML list.
@@ -277,6 +277,9 @@ Request providers and engines that serve trained weights.
 
    ``inference.timeout-s`` : number : 300
        Inference request timeout in seconds; a positive number.
+
+   ``inference.connection-limit`` : integer : unset
+       Most provider connections in use at once in one connection pool; a positive integer. An inference service has one pool for its model routes and, with a routing manifest, one for routed calls. Idle connections do not count. A call waits for a free connection within its own timeout. Default: no limit.
 
    ``inference.handler-factory`` : string : unset
        InferenceHandler subclass as package.module:ClassName. Engine serving accepts only the built-in handler of inference.backend.
@@ -607,6 +610,12 @@ Recipe selection, artifact activation and pipeline stages.
 
    ``recipe.samples.generation-attempts`` : integer : 3
        The attempts of a generation whose generator or checks fail to run.
+
+   ``recipe.samples.generation-failure-limit`` : integer : 9
+       The failed attempts of one generation, over all its rounds and restarts, that end it as failed: its pending candidates are rejected, and the next round starts a new generation.
+
+   ``recipe.samples.generation-retry-seconds`` : number : 300
+       The seconds that a round waits, after a round whose generation stayed incomplete, before it tries the generation again; a restart tries it at once.
 
    ``recipe.samples.generation-deadline-seconds`` : number : 1800
        The seconds that all attempts of one generation may take.

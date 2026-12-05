@@ -78,14 +78,19 @@ def check_step_counts(step_counts: Sequence[int], global_batch_sizes: Sequence[i
     """Raise ``RuntimeError`` when a step of Slime's plan of a rollout trains no token.
 
     ``step_counts`` is the sum of ``rank_step_counts`` over the data-parallel ranks, and ``global_batch_sizes``
-    holds the rollouts of each step. A removed sample has no token with loss: Slime zeroes its loss mask.
+    holds the rollouts of each step. A removed sample has no token with loss: Slime zeroes its loss mask. The
+    message names the Slime settings that remove samples, select them or mask their tokens.
     """
     steps = [step_counts[index : index + 3] for index in range(0, len(step_counts), 3)]
     for step, ((samples, without_loss, tokens), rollouts) in enumerate(zip(steps, global_batch_sizes, strict=True)):
         if tokens == 0:
             raise RuntimeError(
                 f"optimizer step {step} of the rollout trains nothing: it has {rollouts} rollouts and "
-                f"{samples} samples, {without_loss} of them removed or fully masked, and 0 tokens with loss"
+                f"{samples} samples, {without_loss} of them removed or fully masked, and 0 tokens with loss. "
+                "Check the settings that remove, select or mask samples: --rollout-sample-filter-path (the "
+                "samples that it removes), --dynamic-sampling-filter-path (the groups that it keeps, from batches "
+                "of --over-sampling-batch-size prompts), --rollout-max-response-len (responses with no generated "
+                "token), and --mask-offpolicy-in-partial-rollout (tokens generated before a partial rollout resumed)"
             )
 
 

@@ -58,7 +58,14 @@ class ServiceSettings:
         ),
     )
     host: str = config_option("0.0.0.0", public_path=("reef", "host"), help="HTTP bind address.")
-    port: int = config_option(8900, public_path=("reef", "port"), help="HTTP bind port.")
+    port: int = config_option(
+        8900,
+        public_path=("reef", "port"),
+        help=(
+            "HTTP bind port. With 0, reef serve binds a free port that the system chooses before it starts any"
+            " process, and its 'reef: ready at' line names the port; reef.host must then be an IP address."
+        ),
+    )
     tokens: tuple[str, ...] = config_option(
         (), public_path=("reef", "tokens"), help="Accepted bearer tokens as a JSON/YAML list."
     )
@@ -291,6 +298,15 @@ class ServiceSettings:
     )
     inference_timeout_s: float = config_option(
         300.0, public_path=("inference", "timeout_s"), help="Inference request timeout in seconds; a positive number."
+    )
+    inference_connection_limit: int | None = config_option(
+        None,
+        public_path=("inference", "connection_limit"),
+        help=(
+            "Most provider connections in use at once in one connection pool; a positive integer. An inference "
+            "service has one pool for its model routes and, with a routing manifest, one for routed calls. Idle "
+            "connections do not count. A call waits for a free connection within its own timeout. Default: no limit."
+        ),
     )
     train_timeout_s: float | None = config_option(
         None,
@@ -720,6 +736,11 @@ class ServiceSettings:
                 "ServiceSettings.execution_config holds only the execution and executors sections, got "
                 + ", ".join(sorted(map(str, unknown_execution_keys)))
             )
+        connection_limit = self.inference_connection_limit
+        if connection_limit is not None and (
+            isinstance(connection_limit, bool) or not isinstance(connection_limit, int) or connection_limit < 1
+        ):
+            raise ValueError("inference.connection_limit must be a positive integer")
         if self.scenario_idle_unload_s is not None and self.scenario_idle_unload_s <= 0:
             raise ValueError("reef.scenario_idle_unload_s must be positive")
         adapters = self.inference_max_loaded_adapters

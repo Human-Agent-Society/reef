@@ -1,10 +1,8 @@
-"""Check the pinned Slime policy loss with mismatch diagnostics and IcePop."""
+"""Check the pinned Slime policy loss with mismatch diagnostics, IcePop, and a TIS function that rejects tokens."""
 
 import ast
-import subprocess
 from argparse import Namespace
 from collections.abc import Callable
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,21 +11,13 @@ import pytest
 torch = pytest.importorskip("torch")
 
 pytestmark = pytest.mark.unit
-PATCH = Path(__file__).resolve().parents[2] / "docker/patch/slime_mismatch_metrics.patch"
 
 
-def test_mismatch_metrics_keep_the_policy_gradient_without_tis(tmp_path):
-    slime = pytest.importorskip("slime")
+def test_mismatch_metrics_keep_the_policy_gradient_without_tis(patched_slime):
     from slime.utils.ppo_utils import compute_policy_loss, get_pg_loss_type, importance_weights
 
-    source = Path(next(iter(slime.__path__))) / "backends/megatron_utils"
-    relative_path = Path("slime/backends/megatron_utils/loss.py")
-    target = tmp_path / relative_path
-    target.parent.mkdir(parents=True)
-    target.write_bytes((source / "loss.py").read_bytes())
-    check = subprocess.run(["git", "apply", "--reverse", "--check", str(PATCH)], cwd=tmp_path, capture_output=True)
-    if check.returncode != 0:
-        subprocess.run(["git", "apply", str(PATCH)], cwd=tmp_path, check=True)
+    source = patched_slime / "slime/backends/megatron_utils"
+    target = source / "loss.py"
 
     def score(logits, **kwargs):
         return None, {"log_probs": [logits.log_softmax(-1)[:, 0]], "entropy": [logits.new_zeros(2)]}
@@ -59,7 +49,21 @@ def test_mismatch_metrics_keep_the_policy_gradient_without_tis(tmp_path):
         ]
         exec(compile(ast.Module(body=definitions, type_ignores=[]), str(path), "exec"), namespace)
 
-    for diagnostics, use_tis in ((False, False), (True, False), (False, True)):
+    def reject_every_token(pg_loss, loss_masks, **kwargs):
+        # A TIS function that rejects tokens through the masks, which a custom reducer then reads.
+        metrics = {"tis": torch.full_like(pg_loss, 4.0), "tis_clipfrac": torch.ones_like(pg_loss)}
+        return pg_loss, [torch.zeros_like(mask) for mask in loss_masks], metrics
+
+    def reduce_with_masks(total_lengths, response_lengths, loss_masks, calculate_per_token_loss):
+        return namespace["get_sum_of_sample_mean"](total_lengths, response_lengths, loss_masks)
+
+    namespace.update(reject_every_token=reject_every_token, reduce_with_masks=reduce_with_masks)
+    cases = [
+        (tis_function, reducer_path, diagnostics, use_tis)
+        for tis_function, reducer_path in (("icepop_function", None), ("reject_every_token", "reduce_with_masks"))
+        for diagnostics, use_tis in ((False, False), (True, False), (False, True))
+    ]
+    for tis_function, reducer_path, diagnostics, use_tis in cases:
         args = Namespace(
             advantage_estimator="grpo",
             use_rollout_logprobs=False,
@@ -70,7 +74,8 @@ def test_mismatch_metrics_keep_the_policy_gradient_without_tis(tmp_path):
             get_mismatch_metrics=diagnostics,
             use_tis=use_tis,
             use_kl_loss=False,
-            custom_tis_function_path="icepop_function",
+            custom_tis_function_path=tis_function,
+            custom_pg_loss_reducer_function_path=reducer_path,
             calculate_per_token_loss=False,
             entropy_coef=0.0,
             tis_clip_low=0.5,

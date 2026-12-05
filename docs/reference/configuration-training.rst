@@ -9,7 +9,7 @@ Slime's training options
 Set native flags under ``training.options``, without the leading ``--``.
 Malformed options fail startup. Worker-specific errors fail the first job.
 
-- Set ``global-batch-size`` explicitly. It counts samples per optimizer step. A step with zero tokens contributing to loss fails the job before the iteration trains.
+- Set ``global-batch-size`` explicitly. It counts samples per optimizer step. A step with zero tokens contributing to loss fails the job before the iteration trains. The error names the Slime options that remove, select or mask samples.
 - ``hf-checkpoint`` must match ``inference.model-path``. Explicit architecture flags override the model's Hugging Face config.
 - ``actor-num-nodes`` and ``actor-num-gpus-per-node`` allocate training GPUs. ``num-gpus-per-node`` gives each node's physical GPU count.
 - ``rollout-num-gpus``, ``colocate``, ``sglang-*`` and ``router-*`` configure Slime's rollout engines. Configure serving engines under ``inference.options``.
@@ -67,6 +67,7 @@ Use these training and recipe options:
   Both require an estimator without a critic, such as ``grpo``. They refuse ``advantage-estimator: ppo`` and ``use-critic``.
   With Slime's built-in rollout function, ``global-batch-size`` must divide ``rollout-batch-size * n-samples-per-prompt``, or startup fails.
   Otherwise Slime would drop the samples after the last full optimizer step.
+  With another rollout function, the workers report the samples that Slime drops as the ``rollout/dropped_samples`` metric, and warn when the count is not zero.
 - Each job runs ``ceil(tasks / rollout-batch-size)`` rollout iterations. The last batch repeats tasks to fill it. ``save_interval`` counts iterations.
 - Engines accept system, user and assistant text only. Slime supplies temperature, top-p, top-k, stop conditions and the trial seed.
   Trial settings override matching agent options. The smallest agent, trial or job response-token limit applies.

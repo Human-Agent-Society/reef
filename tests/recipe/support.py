@@ -198,7 +198,7 @@ def rounds(
         training_mode=str(config.pop("training_mode", "auto")),
     )
     sample_settings, batch_settings = stage_settings(
-        {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, **config}
+        {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, "generation_retry_seconds": 0, **config}
     )
     generation = GeneratedTaskSamples(
         context, sample_settings, task_generator=task_generator, generator_client=service, worker=worker

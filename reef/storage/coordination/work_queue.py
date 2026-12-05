@@ -424,13 +424,18 @@ class WorkQueue(ABC):
         deferred: bool = False,
         attempt: int | None = None,
         claim: WorkItem | None = None,
+        final: bool = False,
+        metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem:
         """End the held attempt without a result: the item becomes ``queued`` with ``error``, a non-empty text, and one
         more ``stopped_attempt_count``. A worker takes it again from ``available_at``, a finite time, or at once when
         it is None. The attempt does not count toward the attempts that the queue allows. A worker that stops gives
         an item back with the defaults. With ``deferred``, the work found no capacity, and the same change also adds
-        one to ``metadata[DEFERRED_ATTEMPTS]`` (``WorkItem.deferred_attempt_count``). Raise ``WorkLeaseLostError``
-        unless ``worker_id`` holds the item and, if specified, ``attempt`` equals its attempt count."""
+        one to ``metadata[DEFERRED_ATTEMPTS]`` (``WorkItem.deferred_attempt_count``). With ``final``, the item becomes
+        ``failed`` and ended now in place of ``queued``, and keeps ``available_at``: no worker takes it until its
+        producer queues it again (``retry``). ``metadata`` sets those keys in the same change. Raise
+        ``WorkLeaseLostError`` unless ``worker_id`` holds the item and, if specified, ``attempt`` equals its attempt
+        count."""
 
     @abstractmethod
     def cancel(self, queue: str, item_id: str, error: str) -> WorkItem | None:
@@ -447,12 +452,32 @@ class WorkQueue(ABC):
         item, which takes one transaction for each item."""
 
     @abstractmethod
-    def retry(self, queue: str, item_id: str, *, now: float | None = None) -> WorkItem | None:
+    def relabel_failed(
+        self, queue: str, item_id: str, error: str, metadata: Mapping[str, JsonValue]
+    ) -> WorkItem | None:
+        """Give a ``failed`` item ``error``, a non-empty text, and set the keys of ``metadata`` in its metadata, in one
+        change, for the producer that added it: the producer learns later what ended the item. The state, payload,
+        progress, result, attempt counts and times do not change. Return the item, or None when it does not exist;
+        an item that is not ``failed`` does not change. The queue reserves RUN_SCOPE for take: a ``metadata`` with it
+        raises ValueError."""
+
+    @abstractmethod
+    def retry(
+        self,
+        queue: str,
+        item_id: str,
+        *,
+        now: float | None = None,
+        keep_deferrals: bool = False,
+        metadata: Mapping[str, JsonValue] | None = None,
+    ) -> WorkItem | None:
         """Make a final item ``queued`` again, for the producer that added it, so that a worker takes it once more.
 
         The item keeps its payload, its progress, its ``started_at``, its attempt counts and its metadata except
         ``metadata[DEFERRED_ATTEMPTS]``: the retry can wait for capacity as often as a new item
-        (``WorkItem.deferred_attempt_count`` is 0 again). It loses its result and its ``ended_at``, keeps the error
+        (``WorkItem.deferred_attempt_count`` is 0 again). With ``keep_deferrals``, it keeps that key too, in the same
+        change: a producer that queues again an item that waited for capacity keeps its waits growing. ``metadata``
+        sets those keys in the same change. It loses its result and its ``ended_at``, keeps the error
         of a failed item as its last error, and is available at ``now``. A worker can take it whatever its ``attempt_count`` is, so the item gets at least one more attempt;
         a retryable failure of that attempt queues it again only while ``has_attempts_left``. Return the item, or
         None when it does not exist; an item that is not final does not change.

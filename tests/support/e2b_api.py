@@ -11,14 +11,22 @@ from typing import Literal
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-#: What the stand-in does when it runs a create call:
+#: What the stand-in does for a create call:
+#: - ``unavailable`` answers 503 with ``Should-Retry: true``, whatever the call's key, and runs nothing, as E2B does
+#:   when its idempotency store cannot reserve the key; the other values are for a call that the stand-in runs;
 #: - ``create`` makes a sandbox and answers 201;
 #: - ``lost-reply`` makes a sandbox, keeps its 201 for the key, and answers 502, as a gateway that lost the reply;
 #: - ``dropped-reply`` makes a sandbox, keeps its 201 for the key, and closes the connection without an answer;
-#: - ``capacity`` keeps a 503 refusal for want of capacity for the key, and answers it;
+#: - ``capacity`` answers a 503 refusal for want of capacity with ``Should-Retry: true``, and keeps no outcome for the
+#:   key, as E2B does for a refusal that it marks retryable: the next call with the key runs;
 #: - ``unknown`` makes a sandbox, keeps no outcome for the key, and answers 502;
-#: - ``unknown-nothing`` makes no sandbox, keeps no outcome for the key, and answers 502.
-CreateRun = Literal["create", "lost-reply", "dropped-reply", "capacity", "unknown", "unknown-nothing"]
+#: - ``unknown-nothing`` makes no sandbox, keeps no outcome for the key, and answers 502;
+#: - ``in-progress`` makes a sandbox and answers 504 with an HTML page, as a gateway that timed out; the call still
+#:   runs for the next ``in_progress_calls`` calls with the key, which get 409 ``idempotency_in_progress``, and then
+#:   keeps its 201 for the key.
+CreateRun = Literal[
+    "unavailable", "create", "lost-reply", "dropped-reply", "capacity", "unknown", "unknown-nothing", "in-progress"
+]
 #: The API key that the stand-in accepts.
 API_KEY = "e2b_key"
 
@@ -26,17 +34,22 @@ API_KEY = "e2b_key"
 class FakeE2BApi:
     """The E2B API of one test, with E2B's idempotency rules for ``POST /v2/sandboxes``.
 
-    Values: ``runs`` holds what the stand-in does for each create call that it runs, in order. It runs a call whose
-    ``Idempotency-Key`` it has not seen, and a call without a key. A call with a seen key is not run: the stand-in
-    answers the kept answer of the key, or 422 ``idempotency_outcome_unknown`` for a key without an outcome.
-    ``keys`` holds the ``Idempotency-Key`` header of each create call (None without one), in order, and
-    ``sandboxes`` maps the ID of each sandbox that the stand-in made to its metadata. ``listed`` holds the metadata
-    filter of each list call. ``kept`` maps each seen key to its kept answer, ``(status, body)``, or to None for a
-    key without an outcome. Each request must carry ``API_KEY``.
+    Values: ``runs`` holds, in order, what the stand-in does for each create call that its idempotency store refuses
+    (``unavailable``) or that it runs. When the next entry is ``unavailable``, the stand-in takes it for the next
+    call, whatever its key. Else it runs a call whose ``Idempotency-Key`` is not in ``kept``, and a call without a
+    key. A call whose key is in ``kept`` is not run: the stand-in answers the kept answer of the key, or 422
+    ``idempotency_outcome_unknown`` for a key without an outcome. ``keys`` holds the ``Idempotency-Key`` header of
+    each create call (None without one), in order, and ``sandboxes`` maps the ID of each sandbox that the stand-in
+    made to its metadata. ``listed`` holds the metadata filter of each list call. ``kept`` maps the key of each call
+    that the stand-in ran, other than a ``capacity`` refusal, to its kept answer, ``(status, body)``, or to None for a
+    key without an outcome. ``running`` maps the key of each call that still runs to the number of calls with the key
+    that still get 409. Each request must carry ``API_KEY``.
     """
 
-    def __init__(self, runs: Sequence[CreateRun]) -> None:
+    def __init__(self, runs: Sequence[CreateRun], in_progress_calls: int = 0) -> None:
         self.runs = list(runs)
+        self.in_progress_calls = in_progress_calls
+        self.running: dict[str, int] = {}
         self.keys: list[str | None] = []
         self.sandboxes: dict[str, dict[str, str]] = {}
         self.listed: list[dict[str, str]] = []
@@ -51,6 +64,14 @@ class FakeE2BApi:
             body = await request.json()
             key = request.headers.get("Idempotency-Key")
             self.keys.append(key)
+            if self.runs and self.runs[0] == "unavailable":
+                self.runs.pop(0)
+                unavailable = {"code": 503, "message": "Request result is unavailable"}
+                return web.json_response(unavailable, status=503, headers={"Should-Retry": "true"})
+            if key is not None and self.running.get(key, 0) > 0:
+                self.running[key] -= 1
+                in_progress = {"code": 409, "message": "in progress", "error_code": "idempotency_in_progress"}
+                return web.json_response(in_progress, status=409, headers={"Should-Retry": "true"})
             if key is not None and key in self.kept:
                 kept = self.kept[key]
                 if kept is None:
@@ -62,10 +83,11 @@ class FakeE2BApi:
                     return web.json_response(outcome_unknown, status=422, headers={"Should-Retry": "false"})
                 return web.json_response(kept[1], status=kept[0], headers={"Should-Retry": "false"})
             run = self.runs.pop(0)
-            answer: tuple[int, dict[str, object]] | None
             if run == "capacity":
-                answer = (503, {"code": 503, "message": "no nodes available"})
-            elif run == "unknown-nothing":
+                capacity = {"code": 503, "message": "no nodes available"}
+                return web.json_response(capacity, status=503, headers={"Should-Retry": "true"})
+            answer: tuple[int, dict[str, object]] | None
+            if run == "unknown-nothing":
                 answer = None
             else:
                 sandbox_id = f"sandbox-{len(self.sandboxes) + 1}"
@@ -73,6 +95,10 @@ class FakeE2BApi:
                 answer = None if run == "unknown" else (201, self.sandbox_body(sandbox_id))
             if key is not None:
                 self.kept[key] = answer
+            if run == "in-progress":
+                assert key is not None
+                self.running[key] = self.in_progress_calls
+                return web.Response(status=504, text="<html>504 Gateway Time-out</html>", content_type="text/html")
             if run in ("lost-reply", "unknown", "unknown-nothing"):
                 return web.Response(status=502, text="<html>502 Bad Gateway</html>", content_type="text/html")
             if run == "dropped-reply":

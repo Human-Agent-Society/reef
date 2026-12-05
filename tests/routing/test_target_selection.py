@@ -10,6 +10,7 @@ from tests.routing.routing_fakes import routing_adapter
 
 from reef.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
 from reef.core.records_types import AgentRecord
+from reef.inference.interfaces import ProviderConnections
 from reef.routing.manifest import DEFAULT_RULE, RoutingAdapter, RoutingDecision, RoutingScenario
 from reef.routing.selection import READINESS_TEXT, TargetSelector
 
@@ -55,7 +56,7 @@ def test_routed_inference_asks_the_selector_only_for_automatic_requests(tmp_path
     routing = routing_adapter(tmp_path, "http://127.0.0.1:9")
     scenario = routing.snapshot.scenarios["coding"]
     selector = DefaultTargetSelector()
-    routed = RoutedInference(NoRecords(), selector, InferenceRetryPolicy(), None)
+    routed = RoutedInference(NoRecords(), selector, InferenceRetryPolicy(), None, ProviderConnections())
 
     automatic = asyncio.run(routed.select_route(routing, scenario, {"model": "auto", "messages": []}))
     pinned = asyncio.run(routed.select_route(routing, scenario, {"model": "teacher", "messages": []}))

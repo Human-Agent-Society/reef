@@ -26,8 +26,11 @@ trained policy. [`generator.py`](generator.py) gives the flow and its restart ru
 ## Requirements
 
 - A Reef Platform whose generation Cell runs a spec with a mine stage that reads the run source `traffic` (one folder
-  `<report ID>/session.json` for each session) and a build stage named by `stage`. Each task that the build stage
+  `<session folder>/session.json` for each session) and a build stage named by `stage`. Each task that the build stage
   publishes names its session's folder among its source records.
+- The Platform's generation API with keyed starts (`request_id`), the publications of a run, and the archive of one
+  published task revision. The Platform must keep a start's request ID with its run as long as a generation can
+  start again.
 - A workspace access token with the scope `generators:write`, in `REEF_ACCESS_TOKEN`.
 - For the example: one Linux node with 8 GPUs of 80 GB in the Reef image ([docker/README.md](../../../docker/README.md)),
   4 for the actor, 3 for Slime's rollout engines and 1 for Reef's serving engine, and a local copy of `Qwen/Qwen3.5-9B`.
@@ -73,6 +76,33 @@ The stage's keys, in `recipe.samples`: `source-tag` (`source=traffic`), and `sou
 the tasks that the runs made since the last round train. `generation-deadline-seconds` bounds one generation's wait for
 `min_tasks`. The example also trains each task again in a training pool (`pool-capacity` and the `review-*` keys). See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst)
 and the [settings reference](../../../docs/reference/configuration-settings.rst#recipe).
+
+### Restarts
+
+Each start carries a request ID that follows from the generator, the generation's window of sessions and the
+generation's attempt. After a lost answer or a restart, the generator sends the same start again and gets the same
+run. A run that ends before it publishes a task ends the attempt, and the next attempt starts a new run. A run keeps
+the build stage that it started with, also after `stage` changes.
+
+If `spec`, `params` or `targets` change after a start whose answer was lost, the service refuses the start again
+(409). That ends the attempt, and the next attempt starts a new run; the run of the lost answer is not collected.
+
+A task counts as delivered only after the generation that took it saved it as a candidate. A generation that its
+deadline cancels, or that fails, gives its tasks to the next generation call, and no two generations save one task.
+Reef calls the generator for another generation only after it saved the candidates of the last one, also after a
+failed save or a restart. So the generator takes a generation's tasks as saved when the next call is for another
+generation. A generation that ends after `generation-failure-limit` failed attempts without saved candidates gets
+results of no task first, so the generator releases its tasks and they go out again. One case still loses tasks: a
+generation that saved its candidates but ended before their checks passed. Reef rejects those candidates, and the
+generator takes them as delivered. `generation-retry-seconds` makes this need a long outage of the checks.
+
+A start that fails stops only its own generation. The start of an earlier generation that is still pending is tried
+again at each look after a failure that can pass. A refusal (4xx) ends it with an error in the log, and its sessions
+build no task.
+
+A `run/<generation>` record of an older version resumes directly. An older `starting/<generation>` record without a
+run record names no run: that generation fails until you write the verified run ID to `run/<generation>` as
+`{"run_id": "<ID>"}`, or remove `starting/<generation>` if the service queued no run for it (as after a 429).
 
 ## Results
 
