@@ -946,7 +946,7 @@ def test_a_request_reads_its_samples_in_batches_and_a_poll_does_not_read_them_ag
     read_many, reads = data.read_many, []
 
     def counted(owner: str, item_ids: Any, **options: Any) -> Any:
-        reads.append(len(item_ids))
+        reads.append((len(item_ids), options.get("content", True)))
         return read_many(owner, item_ids, **options)
 
     monkeypatch.setattr(data, "read_many", counted)
@@ -958,14 +958,13 @@ def test_a_request_reads_its_samples_in_batches_and_a_poll_does_not_read_them_ag
 
     monkeypatch.setattr(SampleStore, "read", counted_read)
     request = training_request(*names)
-    whole, rest = divmod(len(names), REQUEST_BATCH_SAMPLES)
-    batches = [REQUEST_BATCH_SAMPLES] * whole + ([rest] if rest else [])
+    pages = [(MAX_QUERY_LIMIT, False), (1, False)]
     processor.check_request(request)
-    assert reads == batches
+    assert reads == pages, "the check reads the listing of the samples, one page at a time, without content"
     processor.queue_requests([request])
     assert processor.holds_job_data(None) and processor.holds_job_data(None)
-    assert reads == batches * 2, "the pipeline decides once whether it takes a queued request"
-    assert held == batches * 2, "a check holds the content of one batch of samples at a time"
+    assert reads == pages * 2, "the pipeline decides once whether it takes a queued request"
+    assert held == [], "a check reads no sample content"
     # A sample that left the scenario does not stop the pipeline from taking the request.
     gone = replace(training_request("gone", names[0]), id="with-gone")
     processor.consume_request(request.id)
@@ -999,10 +998,10 @@ def test_a_batching_stage_writes_a_requests_job_data_in_batches_and_holds_one(
     processor.queue_requests([training_request(*names)])
     data = processor.build_job_data(None)
 
-    # The check of the queued request reads its batches first; then the recipe reads them to plan the job, and the
+    # The check of the queued request reads no content. The recipe reads the samples to plan the job, and the
     # pipeline reads them again to write the plan's rows.
     assert max(held) <= REQUEST_BATCH_SAMPLES, "every read holds one small batch of samples at a time"
-    assert sum(held) == 3 * len(names), "the check, the recipe's plan and the written rows each read the samples once"
+    assert sum(held) == 2 * len(names), "the recipe's plan and the written rows each read the samples once"
     assert data.samples == (), "the rows are written, so the data holds none of them"
     assert data.written_samples == WrittenSamples("trajectory", len(names))
     assert (data.sample_count, data.sample_kind) == (len(names), "trajectory")

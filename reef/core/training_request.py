@@ -66,12 +66,60 @@ def request_from_parameters(parameters: Mapping[str, Any]) -> TrainingRequest | 
 
 
 @dataclass(frozen=True)
+class TrainingRequestSet:
+    """A trajectory set that the body of ``POST /reef/train`` names in ``sets``.
+
+    Values: ``name`` is a non-empty set name. ``scenario`` is None or a non-empty scenario name. The value stands for
+    the trajectory items of the training scenario's owner whose metadata ``trajectory_sets`` holds ``name``, only
+    those that ``scenario`` uses when it is not None.
+
+    JSON keys:
+
+    - ``name`` (string): the set's name; not empty.
+    - ``scenario`` (string): the scenario whose items of the set count. Missing, null or empty reads as None.
+
+    Purpose: ``request_sets`` reads them from the body, and ``reef.control.ingest.file_request`` adds the IDs of their
+    items to the request's ``samples``. A queued request holds no set, only the samples.
+    """
+
+    name: str
+    scenario: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise MessageError("a set's name must be a non-empty string")
+        if self.scenario == "":
+            raise MessageError("a set's scenario must be None or a non-empty string")
+
+
+def request_sets(value: object) -> tuple[TrainingRequestSet, ...]:
+    """The sets of the ``sets`` key of a ``POST /reef/train`` body: none for a missing or null value, else a non-empty
+    list of distinct ``TrainingRequestSet`` objects in JSON. Raise ``MessageError`` for another value."""
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not value:
+        raise MessageError("sets must be a non-empty list of {name, scenario?}")
+    sets: list[TrainingRequestSet] = []
+    for chosen in value:
+        if not isinstance(chosen, Mapping) or not isinstance(chosen.get("name"), str):
+            raise MessageError("each set must be {name, scenario?} with a string name")
+        scenario = chosen.get("scenario")
+        if scenario is not None and not isinstance(scenario, str):
+            raise MessageError("a set's scenario must be a string")
+        sets.append(TrainingRequestSet(chosen["name"], scenario or None))
+    if len(set(sets)) != len(sets):
+        raise MessageError("sets must not name one set twice")
+    return tuple(sets)
+
+
+@dataclass(frozen=True)
 class TrainingRequest(Message):
     """The payload of a ``training_requests`` item: what a person asks one training of the scenario to change.
 
     The JSON holds every field but ``id``, the request ID, because the item ID is the request ID; ``request_of`` sets
     it, and it is empty when the caller gave none. ``from_json`` also checks the body of ``POST /reef/train``: it
-    ignores keys that are not listed here, such as an ``id`` that a client sent.
+    ignores keys that are not listed here, such as an ``id`` that a client sent, and ``sets``, which control reads
+    with ``request_sets`` and adds to ``samples`` before it queues the request.
 
     JSON keys:
 

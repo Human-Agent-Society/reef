@@ -841,7 +841,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             current = self.get_or_create_scenario(scenario, allow_implicit_creation=False)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            item = ingest.file_request(current, request_id or uuid.uuid4().hex, payload)
+            samples = self.storage.sample_store(scenario, current.store)
+            item = ingest.file_request(current, request_id or uuid.uuid4().hex, payload, samples)
             self.local_workers.wake(current)
             return item
 

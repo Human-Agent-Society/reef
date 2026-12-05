@@ -74,7 +74,7 @@ from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.store import MAX_QUERY_LIMIT
-from reef.storage.scenario.samples import StoredSample, consumed_sample_id, memory_samples
+from reef.storage.scenario.samples import ListedSample, StoredSample, consumed_sample_id, memory_samples
 from reef.train.jobs import Jobs, NoJobData
 from reef.train.types import JobData, Sample, TrajectorySample
 
@@ -578,6 +578,17 @@ class TrainingPipeline:
             )
             return None
 
+    def listed_trains(self, listed: ListedSample) -> bool:
+        """Whether this trainer trains the sample of ``listed``, as ``trainable`` decides from the content: a sample of
+        a component when it is this trainer's, an imported task when it is in ``train`` and the jobs class accepts
+        imported tasks, and an upload when the jobs class accepts uploads. It does not render an upload, so an upload
+        that ``trainable`` skips can pass."""
+        if listed.component is not None:
+            return listed.component == self.store.trainer
+        if listed.kind == "task":
+            return listed.split == "train" and self.accepts_imported_tasks
+        return self.accepts_trajectories
+
     def has_unread_samples(self) -> bool:
         """Whether the store holds samples after the store cursor that this trainer reads."""
         return self.training_mode == "auto" and bool(self.store.page(after_sequence=self.store_sequence, limit=1))
@@ -625,22 +636,24 @@ class TrainingPipeline:
             raise ValueError(f"one job's data holds at most {limit} samples")
 
     def count_request_entries(self, request: TrainingRequest, *, all_stored: bool) -> int:
-        """The number of samples that ``request_entries`` gives for ``request``; raise ``ValueError`` as it does.
-        With ``all_stored``, raise ``ValueError`` first when the store lacks a sample that ``request`` names.
+        """The number of the samples of ``request`` that this trainer trains (``listed_trains``); raise ``ValueError``
+        as ``request_entries`` does for a sample that it does not train. With ``all_stored``, raise ``ValueError``
+        first when the store lacks a sample that ``request`` names.
 
-        It reads ``REQUEST_BATCH_SAMPLES`` samples at a time and keeps none: a request can name tens of thousands
-        of trajectories, whose content is gigabytes.
+        It reads the listing of the samples (``SampleStore.listed``), not their content: a request can name tens of
+        thousands of trajectories, whose content is gigabytes. So it does not render an upload: the recipe leaves an
+        upload that the samples class cannot render out of the request's job, as it does for an automatic job
+        (``ClassicRecipe.job``).
         """
         stored_ids: set[str] = set()
         untrainable: list[str] = []
         kinds: set[SampleKind] = set()
-        for sample_ids in batched(dict.fromkeys(request.samples), REQUEST_BATCH_SAMPLES):
-            for stored in self.store.read(sample_ids):
-                stored_ids.add(stored.sample_id)
-                if self.trainable(stored) is None:
-                    untrainable.append(stored.sample_id)
-                else:
-                    kinds.add(stored.kind)
+        for listed in self.store.listed(request.samples):
+            stored_ids.add(listed.sample_id)
+            if self.listed_trains(listed):
+                kinds.add(listed.kind)
+            else:
+                untrainable.append(listed.sample_id)
         unknown = sorted(set(request.samples) - stored_ids)
         if all_stored and unknown:
             raise ValueError(f"the scenario holds no samples {unknown}")
