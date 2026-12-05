@@ -113,6 +113,7 @@ class InferenceApp(ServiceApp):
                 upstream_api_key=settings.upstream_api_key,
                 inference_timeout_s=settings.inference_timeout_s,
                 for_codex=harness_adapter(recipe) == "codex",
+                connection_limit=settings.inference_connection_limit,
             ),
         )
         if settings.routing_manifest is not None:
