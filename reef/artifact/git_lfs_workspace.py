@@ -3,6 +3,8 @@
 ``_GitWorkspace`` runs the Git commands of the backend in one work tree: clone, checkout, the commits of trees and
 of LFS pointers, fetch and push. ``RefLayout`` names the refs of the backend in the repository. ``LocalLFSObjects``
 holds the LFS objects of a local repository, with the lock and the write log that make their removal safe.
+``local_directory`` finds the directory of a local repository. ``sole_name``, ``same_file`` and ``write_fresh`` are
+the file helpers of the work tree.
 """
 
 from __future__ import annotations
