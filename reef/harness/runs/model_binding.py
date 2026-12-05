@@ -205,7 +205,7 @@ class ModelBinding:
                 selected = provider_model_metadata(self.base_url, self.model, self.api_key)
             except (IncompleteRead, OSError, ValueError):
                 logging.getLogger(__name__).warning(
-                    "Could not read metadata for model %r; configure evolution.model_metadata for Codex", self.model
+                    "Could not read metadata for model %r; configure evolution.model_metadata", self.model
                 )
         return replace(self, metadata=selected)
 
@@ -401,6 +401,30 @@ class ModelBinding:
         )
 
 
+def writes_model_metadata(descriptor: AdapterDescriptor) -> bool:
+    """Whether a key or a string value of a template of ``descriptor``'s model binding holds ``{model_metadata}``,
+    the metadata of the bound models by name, as the model catalog of ``codex`` does.
+
+    ``HarnessModels.served`` binds the configured metadata, or reads the provider's ``/models``, only for such an
+    adapter.
+    """
+
+    def holds_placeholder(value: Any) -> bool:
+        if isinstance(value, str):
+            return "{model_metadata}" in value
+        if isinstance(value, Mapping):
+            return any(holds_placeholder(key) or holds_placeholder(item) for key, item in value.items())
+        if isinstance(value, list):
+            return any(holds_placeholder(item) for item in value)
+        return False
+
+    return any(
+        holds_placeholder(template["data"])
+        for templates in descriptor.model_binding.values()
+        for template in templates
+    )
+
+
 def token_limits(env: Mapping[str, str]) -> tuple[int | None, int | None]:
     """The ``(context window, reply budget)`` in tokens that ``env`` sets with ``CONTEXT_WINDOW_ENV`` and
     ``MAX_OUTPUT_TOKENS_ENV``, None for a variable it does not set. ``ValueError`` for a value that is not a positive
@@ -504,4 +528,5 @@ __all__ = [
     "ModelBindingError",
     "ModelBindings",
     "token_limits",
+    "writes_model_metadata",
 ]
