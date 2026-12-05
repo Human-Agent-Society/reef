@@ -132,7 +132,7 @@ class SaoAlgorithm(SlimeAlgorithm):
     Values: the attributes of ``SlimeAlgorithm``; ``name`` is ``sao``, the loss is Slime's ``policy_loss``
     with SAO's per-token term, and a job may train its data more than once. An instance that ``bind`` made holds
     ``schedule``, the ``SaoSchedule`` of the run.
-    Purpose: ``SAORecipe.algorithm`` names it, and a job's ``objective`` parameter ``sao`` selects it. ``train``
+    Purpose: ``SAORecipe.algorithm`` names it, and a job's ``objective`` parameter selects it by its reference. ``train``
     runs the critic's updates and then the actor's update of each rollout, as ``schedule`` plans them. Each
     worker imports the two functions that the class names: the advantages from the critic's values
     (``token_advantages``), and the per-token term of the policy loss (``token_loss``).

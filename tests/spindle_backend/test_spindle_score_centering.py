@@ -9,7 +9,6 @@ import urllib.request
 
 import pytest
 from tests.support.job_data import job_data_ref
-from tests.support.objectives import TINKER_OBJECTIVES
 from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient
 
 from recipes.tttd.tinker import TttdTinkerAlgorithm
@@ -18,7 +17,7 @@ from reef.core.evaluation import RolloutScore, RolloutScores
 from reef.core.job_data import JobData, TaskSample, TrajectorySample
 from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.train.component import TrainingJob
-from reef.train.objectives import RecipeObjectives
+from reef.train.objectives import class_reference
 from reef.train.spindle_backend.component import SpindleFullTrainingComponent
 from reef.train.spindle_backend.launch import spindle_full_settings
 from reef.train.spindle_backend.settings import SpindleFullSettings
@@ -77,13 +76,6 @@ class TttdObjective(TttdTinkerAlgorithm):
         return TrainingSignal("train", {}, advantages=tuple(1.0 for _ in batch.samples))
 
 
-#: The declaration of a recipe that provides the test objectives, with the cookbook's ``tttd`` loss family.
-OBJECTIVES = RecipeObjectives(
-    {value.name: f"{__name__}:{value.__name__}" for value in (Objective, SftObjective, TttdObjective)},
-    TINKER_OBJECTIVES.loss_families,
-)
-
-
 @pytest.fixture
 def objectives():
     return Objective(), SftObjective(), TttdObjective()
@@ -92,13 +84,12 @@ def objectives():
 def prepare(objective: ImportanceSamplingLoss | CrossEntropyLoss | TttdTinkerAlgorithm, *items: TrajectorySample):
     return prepare_tinker_job(
         JobData("d", items),
-        objective.name,
+        class_reference(type(objective)),
         {},
         StepScheduling(),
         batch_size=len(items),
         kl_coef=0.0,
         score_centering=CENTERING,
-        objectives=OBJECTIVES,
     )
 
 
@@ -271,7 +262,6 @@ def test_a_task_job_samples_the_head_and_trains_score_centered_cispo(tmp_path, m
         client,
         Exporter(),
         sampler=client,
-        objectives=OBJECTIVES,
     )
     component.start_jobs()
     try:
@@ -279,7 +269,7 @@ def test_a_task_job_samples_the_head_and_trains_score_centered_cispo(tmp_path, m
         task.mkdir()
         (task / "task.toml").write_text('version = "1.0"\n')
         parameters = {
-            "objective": Objective.name,
+            "objective": class_reference(Objective),
             "rollout": {"rollouts_per_task": 2},
             "batch_size": 2,
         }

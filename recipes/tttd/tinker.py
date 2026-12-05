@@ -27,8 +27,8 @@ class TttdTinkerAlgorithm(TinkerAlgorithm):
     """The ``tttd`` algorithm on Tinker: adaptive-entropic advantages on Tinker's ``importance_sampling`` loss,
     with a centered KL penalty to the frozen base model.
 
-    Values: the attributes of ``TinkerAlgorithm``; ``name`` is ``tttd``, the value of a job's
-    ``objective`` parameter that selects the algorithm. ``loss_fn`` is Tinker's ``importance_sampling``. A job
+    Values: the attributes of ``TinkerAlgorithm``; ``name`` is ``tttd``. A job's ``objective`` parameter selects
+    the class by its reference. ``loss_fn`` is Tinker's ``importance_sampling``. A job
     trains its data once.
     Purpose: ``TTTDRecipe.algorithm`` and ``CoralRecipe.algorithm`` name it. The training service calls
     ``prepare_job`` once for each job and ``inputs`` for each optimizer step. With a ``kl_coef`` above 0, the

@@ -50,7 +50,7 @@ class SdpoAlgorithm(DistillAlgorithm):
 
     Values: the attributes of ``DistillAlgorithm``; ``name`` is ``sdpo``, the settings are
     ``SdpoSettings``, and a job trains its data once.
-    Purpose: ``SDPORecipe.algorithm`` names it, and a job's ``objective`` parameter ``sdpo`` selects it. Each
+    Purpose: ``SDPORecipe.algorithm`` names it, and a job's ``objective`` parameter selects it by its reference. Each
     worker imports the two functions that the class names: the self-teacher's pass before the worker trains the
     job's samples (``before_train``), and the loss of each optimizer step (``loss``). A sample whose teacher read no demonstration and no feedback has the weight 0 in its row.
     """

@@ -18,26 +18,14 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import Checkpoi
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
 from tests.support.job_data import job_data_ref
-from tests.support.objectives import SLIME_OBJECTIVES
 from tests.support.slime_component import FakeTrainGroup, RecordingBatchProcessor, checkpoint_storage, finished
 from tests.support.trajectories import policy_trajectory
 
 from reef.train.component import TrainingJob
 from reef.train.learning_rate import LearningRateSchedule
-from reef.train.objectives import RecipeObjectives
 from reef.train.slime_backend.component import SlimeJobRunner
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY
 from reef.train.types import JobData
-
-#: The suite's families and this module's test family, as one recipe declaration.
-OBJECTIVES = RecipeObjectives(
-    SLIME_OBJECTIVES.objectives,
-    {
-        **SLIME_OBJECTIVES.loss_families,
-        "test-critic-warmup": "tests.slime_backend.test_slime_component:CriticWarmupFamily",
-        "test-chunked-sft": "tests.slime_backend.test_slime_component:ChunkedFamily",
-    },
-)
 
 
 def worker_args(tmp_path: Path, **overrides: object) -> SlimeArguments:
@@ -144,7 +132,6 @@ class Stack:
             storage=self.storage,
             lora=lora,
             loss_family=loss_family,
-            objectives=OBJECTIVES,
             train_timeout_s=train_timeout_s,
             rollout_group=rollout_group,
         )

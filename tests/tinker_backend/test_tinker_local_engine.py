@@ -28,7 +28,7 @@ from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
 from reef.integration.tinker.weights import TinkerSamplerWeights
 from reef.train.component import TrainingJob, job_id_for
-from reef.train.objectives import RecipeObjectives
+from reef.train.objectives import class_reference
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.component import TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment
@@ -124,10 +124,6 @@ class SampleObjective(ImportanceSamplingLoss):
         return TrainingSignal(
             "train", {"steps": state.get("steps", 0) + 1}, advantages=tuple(1.0 for _ in batch.samples)
         )
-
-
-#: The declaration of a recipe that provides ``SampleObjective`` on Tinker.
-OBJECTIVES = {"tinker": RecipeObjectives({SampleObjective.name: f"{__name__}:SampleObjective"})}
 
 
 @pytest.fixture
@@ -228,11 +224,7 @@ def build(config, monkeypatch, engines):
         return runtime
 
     monkeypatch.setattr(RemoteServingRuntimeFactory, "__call__", serve)
-    # The deployment names the test's algorithm in training.objectives, in place of the recipe's.
-    config = {**config, "reef": {**config["reef"], "training_objectives": {"tinker": OBJECTIVES["tinker"].to_json()}}}
-    component, inference = connect_training_objects(
-        service_config_from_mapping(config), model_path="Qwen/Qwen3-8B", objectives={}
-    )
+    component, inference = connect_training_objects(service_config_from_mapping(config), model_path="Qwen/Qwen3-8B")
     # The test runs the jobs in this process, as the training service does.
     component.start_jobs()
     return component, inference, seen
@@ -241,7 +233,7 @@ def build(config, monkeypatch, engines):
 def train(component, inference, objective, scenario, sample, start=None):
     """Run one job to its end, then serve its checkpoint for ``scenario``; return the checkpoint and its version."""
     data = JobData("b", (item(sample),))
-    parameters = {"objective": objective.name}
+    parameters = {"objective": class_reference(type(objective))}
     start = component.base_start if start is None else start
     job_id = job_id_for(component.name, start, data.to_dict()["samples"], parameters)
     component.submit(TrainingJob(job_id, component.name, start, job_data_ref(data), parameters, scenario="s"))

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE, PgAlgorithm
-from tests.support.objectives import SLIME_OBJECTIVES
+from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.trajectories import policy_trajectory
 
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
@@ -87,9 +87,7 @@ def grouped_policy_batch() -> JobData:
 
 def test_preparation_emits_framework_agnostic_sft_rows() -> None:
     for objective in ("sft", SFT_OBJECTIVE):
-        prepared = prepare_slime_job(
-            policy_batch(), objective, {}, StepScheduling(), step_size=1, objectives=SLIME_OBJECTIVES
-        )
+        prepared = prepare_slime_job(policy_batch(), objective, {}, StepScheduling(), step_size=1)
         assert prepared.payload is not None
         payload = prepared.payload
         assert payload["loss"] == "sft"
@@ -103,12 +101,12 @@ def test_preparation_emits_framework_agnostic_sft_rows() -> None:
 @pytest.mark.parametrize(
     ("batch", "objective", "advantages", "loss"),
     [
-        (policy_batch(), "openclawrl", (1.0, 0.5), "openclawrl"),
+        (policy_batch(), SLIME_ALGORITHMS["openclawrl"], (1.0, 0.5), "openclawrl"),
         (grouped_policy_batch(), GROUPED_PG_OBJECTIVE, (-1.0, 1.0), "pg"),
     ],
 )
 def test_preparation_keeps_the_objectives_policy_signals(batch, objective, advantages, loss) -> None:
-    prepared = prepare_slime_job(batch, objective, {}, StepScheduling(), step_size=1, objectives=SLIME_OBJECTIVES)
+    prepared = prepare_slime_job(batch, objective, {}, StepScheduling(), step_size=1)
     assert prepared.payload is not None
     assert prepared.payload["loss"] == loss
     assert prepared.payload["advantages"] == pytest.approx(advantages)
@@ -124,11 +122,11 @@ def test_preparation_keeps_the_objectives_policy_signals(batch, objective, advan
 )
 def test_preparation_rejects_unsupported_objective_batch_pairs(batch, objective, error, message) -> None:
     with pytest.raises(error, match=message):
-        prepare_slime_job(batch, objective, {}, StepScheduling(), step_size=1, objectives=SLIME_OBJECTIVES)
+        prepare_slime_job(batch, objective, {}, StepScheduling(), step_size=1)
 
 
 def test_slime_backend_preparation_emits_framework_agnostic_rows() -> None:
-    prepared = prepare_slime_job(policy_batch(), "sft", {}, StepScheduling(), step_size=1, objectives=SLIME_OBJECTIVES)
+    prepared = prepare_slime_job(policy_batch(), "sft", {}, StepScheduling(), step_size=1)
     assert prepared.payload is not None
     payload = prepared.payload
 
@@ -161,7 +159,7 @@ def test_slime_backend_preparation_emits_sao_rows_with_action_mask_and_source_fi
         ),
     )
 
-    prepared = prepare_slime_job(batch, "sao", {}, StepScheduling(), step_size=1, objectives=SLIME_OBJECTIVES)
+    prepared = prepare_slime_job(batch, SLIME_ALGORITHMS["sao"], {}, StepScheduling(), step_size=1)
     assert prepared.payload is not None
     payload = prepared.payload
 
@@ -197,7 +195,7 @@ def test_slime_backend_preparation_sao_rows_tolerate_missing_source_fields() -> 
         ),
     )
 
-    prepared = prepare_slime_job(batch, "sao", {}, StepScheduling(), step_size=1, objectives=SLIME_OBJECTIVES)
+    prepared = prepare_slime_job(batch, SLIME_ALGORITHMS["sao"], {}, StepScheduling(), step_size=1)
     assert prepared.payload is not None
     payload = prepared.payload
 
@@ -214,9 +212,7 @@ def test_preparation_repeats_every_row_for_each_scheduled_epoch() -> None:
             policy_trajectory("g2", (3, 4), (1,), (-0.2,), 0.8, artifact_id="v1"),
         ),
     )
-    prepared = prepare_slime_job(
-        batch, TWO_EPOCH_OBJECTIVE, {}, StepScheduling(epochs=2), step_size=1, objectives=SLIME_OBJECTIVES
-    )
+    prepared = prepare_slime_job(batch, TWO_EPOCH_OBJECTIVE, {}, StepScheduling(epochs=2), step_size=1)
     assert prepared.payload is not None
     assert [row[0] for row in prepared.payload["samples"]] == ["g1", "g2", "g1", "g2"]
     # Each wire row carries the producing artifact of the batch sample it repeats.

@@ -505,11 +505,11 @@ factory builds (`reef/train/component.py <../../reef/train/component.py>`__).
      - Yes
      - ``reef serve`` reads the deployment file, before it starts a process
      - The processes that the Reef server depends on; an empty tuple for a backend that runs in the Reef process
-   * - ``TrainingDeployment.component_config(settings, *, objectives)``
+   * - ``TrainingDeployment.component_config(settings)``
      - Yes
      - A Reef process builds the component or reads its facts
-     - The config of the component. Its ``type`` is the reference of the factory. ``objectives`` holds the
-       algorithms of the recipe, for a component that resolves their names.
+     - The config of the component. Its ``type`` is the reference of the factory. It names no algorithm of the
+       recipe: each job's ``objective`` parameter names the algorithm that trains it.
    * - ``default_serving``, ``trainer_serving_config(settings)``, ``engine_weights(settings)``
      - No
      - Reef selects the serving of a deployment that names none
@@ -545,6 +545,13 @@ factory builds (`reef/train/component.py <../../reef/train/component.py>`__).
      - Before a job enters the queue
      - Nothing; a raise refuses the job, and the job uses no sample. A backend that cannot apply the job's
        ``algorithm_options`` parameter, the options of the job's algorithm, refuses the job here
+   * - ``TrainingBackendFacts.algorithm_backend``
+     - No
+     - Reef mounts a weight recipe, and makes the parameters of each job
+     - The ``WeightAlgorithm.backend`` key of the algorithm classes that the backend runs: ``slime``, or
+       ``tinker`` for Tinker and Spindle. A job names the recipe's class of that key by its
+       ``package.module:Class`` reference, and the backend imports it. Reef refuses a recipe that has no class of
+       that key. The default, ``None``, is a backend that runs only its built-in algorithms
    * - ``TrainingBackendFacts.job_defaults(kind)``
      - No
      - Before each job of that kind is submitted

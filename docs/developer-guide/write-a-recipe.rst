@@ -336,9 +336,14 @@ A recipe names its algorithm in one of three ways:
      - Your algorithm, for the one backend that the recipe supports
      - ``algorithm = SdftAlgorithm`` in SDFT
    * - One class for each backend
-     - Your algorithm, for both backends. The classes have the same ``name``, and the deployment's
-       ``training.backend`` selects the class that runs
+     - Your algorithm, for both backends. The deployment's ``training.backend`` selects the class that runs
      - ``algorithm = (TttdAlgorithm, TttdTinkerAlgorithm)`` in TTT-Discover
+
+Each job of the recipe names its algorithm in its ``objective`` parameter. For a name, the ``objective`` is that
+name. For a class, the ``objective`` is the ``package.module:Class`` reference of the class for the deployment's
+training backend, for example ``recipes.sdft.slime.algorithm:SdftAlgorithm``. The training backend imports that
+class, so the class must be importable where the backend runs. Reef refuses to start a deployment whose backend
+has no class of the recipe: for example, SDFT on Tinker.
 
 `Write an algorithm <write-an-algorithm.rst>`__ lists every member of ``WeightAlgorithm`` and of its classes for
 Slime and Tinker.

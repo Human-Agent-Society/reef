@@ -23,7 +23,7 @@ from typing import Any
 from reef.execution.sandbox.task_environment import TASK_IMAGES_VARIABLE
 from reef.train.slime_backend.facts import option_values
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
-from reef.train.slime_backend.objectives.loss_families import loss_family_reference
+from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, loss_family_reference
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.executors.config import slime_executor_class
 from reef.train.slime_backend.reef_adapters.preflight import (
@@ -72,14 +72,14 @@ def prepare_slime_arguments(
 
 
 def loss_family_arguments(
-    args: SlimeArguments, family: SlimeAlgorithm, reference: str, arguments: Sequence[str]
+    args: SlimeArguments, family: SlimeAlgorithm, arguments: Sequence[str]
 ) -> tuple[SlimeArguments, object | None]:
     """Return the arguments of workers that train the loss family ``family``, and the family's driver config.
 
-    ``args`` are the result of ``prepare_slime_arguments``; this function changes a copy of them. ``reference`` is
-    the family's name or ``package.module:SPEC`` reference, which the workers import. ``arguments`` are the
-    native arguments that hold the family's options as ``--<loss_family>-<name>`` flags. The copy gets the
-    family's ``--loss-type`` unless ``arguments`` set one, the family's options, its reference, its wire keys and
+    ``args`` are the result of ``prepare_slime_arguments``; this function changes a copy of them. ``family`` is the
+    job's algorithm. ``arguments`` are the native arguments that hold the family's options as
+    ``--<loss_family>-<name>`` flags. The copy gets the family's ``--loss-type`` unless ``arguments`` set one, the
+    family's options, the reference by which the workers import it (``loss_family_reference``), its wire keys and
     backend arguments, and Reef's critic hook. Raise ``ValueError`` or ``RuntimeError`` when the family cannot run
     with the arguments, for example a family that needs the critic when ``--use-critic`` is off.
     """
@@ -88,7 +88,7 @@ def loss_family_arguments(
     if option_values(arguments, "--loss-type") is None:
         family_args.loss_type = family.loss_type
     family.apply_driver_options(family_args, family_config)
-    stamp_loss_family_reference(family_args, reference)
+    stamp_loss_family_reference(family_args, loss_family_reference(family))
     # Imported here: the argument module reaches the Megatron LoRA stack (test_dependency_boundaries).
     from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
 
@@ -234,8 +234,9 @@ def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_opt
 
 
 def stamp_loss_family_reference(args: SlimeArguments, reference: str) -> None:
-    """Carry a dotted family reference to the workers, which start without the recipe's declaration."""
-    dotted = reference if ":" in reference else loss_family_reference(reference)
+    """Carry the family's ``package.module:SPEC`` reference to the workers: ``reference`` itself, or the reference
+    of a built-in name (``loss_family_reference``). Nothing for another name."""
+    dotted = reference if ":" in reference else BUILTIN_LOSS_FAMILIES.get(reference)
     if dotted is not None:
         args.loss_family_ref = dotted
 

@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.objectives import SLIME_OBJECTIVES
+from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.samples import made_task
 from tests.support.trajectories import policy_trajectory, recorded_trajectory
 
@@ -78,10 +78,8 @@ def test_algorithms_consume_json_roundtripped_atif_with_identical_payloads(algor
     loaded = JobData(
         "batch", tuple(replace(item, trajectory=json.loads(json.dumps(item.trajectory))) for item in items)
     )
-    prepared = prepare_slime_job(loaded, algorithm, {}, SCHEDULING, step_size=STEP_SIZE, objectives=SLIME_OBJECTIVES)
-    assert prepared == prepare_slime_job(
-        original, algorithm, {}, SCHEDULING, step_size=STEP_SIZE, objectives=SLIME_OBJECTIVES
-    )
+    prepared = prepare_slime_job(loaded, SLIME_ALGORITHMS[algorithm], {}, SCHEDULING, step_size=STEP_SIZE)
+    assert prepared == prepare_slime_job(original, SLIME_ALGORITHMS[algorithm], {}, SCHEDULING, step_size=STEP_SIZE)
     assert loaded.samples[0].training["artifact_id"] == "weights-1"
 
 
@@ -185,7 +183,7 @@ def test_existing_algorithms_reject_tasks_without_consuming_or_changing_state(al
     batch = JobData("mixed", (replace(captured_trajectory(), group_id="a"), TaskSample(Path("tasks/example"))))
     state = {"steps": 3}
     with pytest.raises(TypeError, match="unsupported sample 1"):
-        prepare_slime_job(batch, algorithm, state, SCHEDULING, step_size=STEP_SIZE, objectives=SLIME_OBJECTIVES)
+        prepare_slime_job(batch, SLIME_ALGORITHMS[algorithm], state, SCHEDULING, step_size=STEP_SIZE)
     assert state == {"steps": 3}
     assert isinstance(batch.samples[1], TaskSample)
 
@@ -193,12 +191,13 @@ def test_existing_algorithms_reject_tasks_without_consuming_or_changing_state(al
 def test_policy_backend_reports_missing_training_data_without_inventing_tokens():
     item = atif_item()
     prepared = prepare_slime_job(
-        JobData("plain", (item,)), "sao", {}, SCHEDULING, step_size=STEP_SIZE, objectives=SLIME_OBJECTIVES
+        JobData("plain", (item,)), SLIME_ALGORITHMS["sao"], {}, SCHEDULING, step_size=STEP_SIZE
     )
     from reef.train.slime_backend.data_builder import to_slime_rollout_data
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     with pytest.raises(ValueError, match="training tensors"):
-        to_slime_rollout_data(prepared.payload, SLIME_OBJECTIVES)
+        to_slime_rollout_data(prepared.payload, resolve_loss_family(SLIME_ALGORITHMS["sao"]))
     assert item.training == {}
 
 
@@ -308,7 +307,7 @@ def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job(
 @pytest.mark.parametrize("algorithm", ["sao", "openclawrl"])
 def test_independent_algorithms_ignore_group_metadata(algorithm):
     batch = JobData("grouped", tuple(replace(captured_trajectory(str(index)), group_id="a") for index in range(2)))
-    result = prepare_slime_job(batch, algorithm, {}, SCHEDULING, step_size=STEP_SIZE, objectives=SLIME_OBJECTIVES)
+    result = prepare_slime_job(batch, SLIME_ALGORITHMS[algorithm], {}, SCHEDULING, step_size=STEP_SIZE)
     assert result.payload["rollout_ids"] == [0, 1]
     assert result.payload["producing_artifact_ids"] == ["weights-1", "weights-1"]
 

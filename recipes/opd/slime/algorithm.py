@@ -60,7 +60,7 @@ class OpdAlgorithm(DistillAlgorithm):
 
     Values: the attributes of ``DistillAlgorithm``; ``name`` is ``opd``, the settings are ``OpdSettings``,
     and a job trains its data once.
-    Purpose: ``OPDRecipe.algorithm`` names it, and a job's ``objective`` parameter ``opd`` selects it. Each
+    Purpose: ``OPDRecipe.algorithm`` names it, and a job's ``objective`` parameter selects it by its reference. Each
     worker imports the two functions that the class names: the teacher's scores before the worker trains the
     job's samples (``before_train``), and the loss of each optimizer step (``loss``).
     """

@@ -1093,12 +1093,12 @@ def training_live(component: TrainingComponent | None = None) -> LiveObjects:
 
 def test_the_recipe_binds_the_objective_and_its_stages() -> None:
     assert GeneratedTaskRecipe.pipeline_spec().jobs is GeneratedTaskJobData
-    assert GeneratedTaskRecipe.default_parameters() == {}, "the deployment names the objective"
+    assert GeneratedTaskRecipe.default_parameters("slime") == {}, "the deployment names the objective"
     assert GeneratedTaskRecipe.report is ScoredRolloutReport
     recipe = training_recipe()
     assert recipe.report_type is ScoredRolloutReport
     check_recipe_objects(recipe, training_live())
-    assert recipe.parameters_by_kind()["task"]["rollout"] == ROLLOUT, "every job is a task job"
+    assert recipe.parameters_by_kind("slime")["task"]["rollout"] == ROLLOUT, "every job is a task job"
     built = TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
     assert isinstance(built.samples, GeneratedTaskSamples) and built.stage.worker is None, "no round runs"
     assert isinstance(built.jobs, GeneratedTaskJobData)

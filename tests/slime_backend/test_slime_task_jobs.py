@@ -386,8 +386,7 @@ class ImportanceSamplingObjective(ImportanceSamplingAlgorithm):
 
 
 class ElsewhereObjective(SlimeAlgorithm):
-    """A method by reference whose loss family neither the recipe nor Slime's built-ins name, so that the driver
-    cannot find it by its family."""
+    """A method by reference whose loss family Slime's built-ins do not name: the workers import its own class."""
 
     name = "elsewhere"
     loss_family = "only-on-another-backend"
@@ -415,7 +414,8 @@ def test_a_job_names_an_objective_whose_loss_family_slime_trains(tmp_path) -> No
                 scenario="s",
             )
         )
-        with pytest.raises(ValueError, match="no loss family 'only-on-another-backend'"):
+        # Its family is its own class; these workers train another family.
+        with pytest.raises(ValueError, match="'importance_sampling', not 'only-on-another-backend'"):
             stack.component.submit(
                 TrainingJob(
                     "j",

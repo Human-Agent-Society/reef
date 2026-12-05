@@ -45,5 +45,5 @@ class TestPolicyRecipe(WeightTrainingRecipe):
         return PipelineSpec(ThresholdSamples, ThresholdJobData)
 
     @classmethod
-    def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
+    def default_parameters(cls, algorithm_backend: str | None) -> Mapping[SampleKind, Mapping[str, Any]]:
         return {kind: {"objective": "sft"} for kind in SAMPLE_KINDS}

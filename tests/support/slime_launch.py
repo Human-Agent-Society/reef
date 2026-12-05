@@ -5,19 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-from tests.support.objectives import SLIME_OBJECTIVES
+from tests.support.objectives import SLIME_ALGORITHMS
 
-from recipes.sao.recipe import SAORecipe
 from reef.config.parsing import service_config_from_mapping
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.train.slime_backend.objectives.loss_families import loss_family_reference
-
-SAO = {"trajectory": {"objective": "sao"}}
-
-
-#: The objectives that the SAO recipe provides, by backend.
-SAO_OBJECTIVES = SAORecipe.objectives
-
+from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES
 
 MODEL = "/models/demo"
 
@@ -61,5 +53,6 @@ def sao_args(**overrides: object) -> SimpleNamespace:
         "advantage_estimator": "grpo",
     }
     values.update(overrides)
-    values.setdefault("loss_family_ref", loss_family_reference(values["loss_family"], SLIME_OBJECTIVES))
+    family = values["loss_family"]
+    values.setdefault("loss_family_ref", SLIME_ALGORITHMS.get(family) or BUILTIN_LOSS_FAMILIES.get(family))
     return SimpleNamespace(**values)

@@ -161,7 +161,7 @@ def test_naming_unification_renames_are_complete() -> None:
     # A job names its algorithm in its parameter ``objective``. A recipe names its algorithm class in ``algorithm``,
     # none by default; the older recipe attribute ``objective`` is gone.
     assert not hasattr(WeightTrainingRecipe, "objective") and WeightTrainingRecipe.algorithm is None
-    assert WeightTrainingRecipe.default_parameters() == {}
+    assert WeightTrainingRecipe.default_parameters(None) == {}
     assert not hasattr(Trainer, "algorithm")
     assert not hasattr(Trainer, "objective")
     assert not hasattr(Scenario, "algorithm")
@@ -212,11 +212,10 @@ def test_online_grpo_objective_and_recipe_are_removed() -> None:
     data recipe, with nothing in it addressing drift on a continually updated
     policy."""
     from reef.recipe.registry import recipe_class_for
-    from reef.train.objectives import NO_RECIPE_OBJECTIVES
     from reef.train.slime_backend.objectives import resolve_objective
 
     with pytest.raises(ValueError, match="unknown Slime objective"):
-        resolve_objective("online_grpo", NO_RECIPE_OBJECTIVES)
+        resolve_objective("online_grpo")
     assert recipe_class_for("online_grpo") is None
     assert recipe_class_for("online_rft") is None
 

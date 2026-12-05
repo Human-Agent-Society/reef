@@ -6,7 +6,7 @@ import types
 from types import SimpleNamespace
 
 import pytest
-from tests.support.objectives import SLIME_OBJECTIVES
+from tests.support.objectives import SLIME_ALGORITHMS
 
 torch = pytest.importorskip("torch")
 
@@ -15,9 +15,7 @@ from reef.train.slime_backend.reef_adapters import worker_hooks
 
 def family_args(loss_family: str, **values: object) -> SimpleNamespace:
     """A worker's arguments for a recipe family: its name and the reference that the driver stamps."""
-    return SimpleNamespace(
-        loss_family=loss_family, loss_family_ref=SLIME_OBJECTIVES.loss_families[loss_family], **values
-    )
+    return SimpleNamespace(loss_family=loss_family, loss_family_ref=SLIME_ALGORITHMS[loss_family], **values)
 
 
 def _stub_module(monkeypatch: pytest.MonkeyPatch, name: str, **attributes):
@@ -85,7 +83,7 @@ def test_external_batch_and_step_size_hooks_are_idempotent(monkeypatch: pytest.M
     # reef_external_batch_keys.
     args = family_args(
         "openclawrl",
-        reef_external_batch_keys=resolve_loss_family("openclawrl", SLIME_OBJECTIVES).external_batch_keys,
+        reef_external_batch_keys=resolve_loss_family(SLIME_ALGORITHMS["openclawrl"]).external_batch_keys,
     )
     worker_hooks._install_external_batch_keys(args)
     wrapped_get_batch = model.get_batch
@@ -150,7 +148,7 @@ def test_metric_and_rollout_logging_hooks_keep_reef_fields_local(monkeypatch: py
 
     log_args = family_args(
         "openclawrl",
-        reef_rollout_log_skip_keys=resolve_loss_family("openclawrl", SLIME_OBJECTIVES).rollout_log_skip_keys,
+        reef_rollout_log_skip_keys=resolve_loss_family(SLIME_ALGORITHMS["openclawrl"]).rollout_log_skip_keys,
     )
     assert data.log_rollout_data(3, log_args, values) == "stored"
     assert "topk_log_probs" not in captured[0]

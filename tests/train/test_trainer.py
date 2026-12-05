@@ -11,7 +11,7 @@ from tests.support.chat_templates import CharTemplate
 from tests.support.conversations import conversation
 from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE as _GROUPED_PG_OBJECTIVE
 from tests.support.grouped_pg import ComparisonSetSamples, GroupedPolicyJobData, grouped_policy_pipeline
-from tests.support.objectives import SLIME_OBJECTIVES
+from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.records import item_records, memory_records, token_inference
 from tests.support.runtime_stubs import (
     STUB_ROOT,
@@ -375,9 +375,7 @@ def test_algorithms_consume_formatted_batches_and_keep_algorithm_state() -> None
     sft_processor = threshold_pipeline(PipelineContext("math"))
     sft_processor.push(token_inference("i1"))
     sft_processor.push(report("r1", "i1", 1.0))
-    sft_result = prepare_slime_job(
-        sft_processor.build_job_data(1), "sft", {}, StepScheduling(), step_size=1, objectives=SLIME_OBJECTIVES
-    )
+    sft_result = prepare_slime_job(sft_processor.build_job_data(1), "sft", {}, StepScheduling(), step_size=1)
     assert sft_result.next_algorithm_state == {"steps": 1}
 
     grpo_processor = grouped_policy_pipeline(PipelineContext("math"))
@@ -385,12 +383,7 @@ def test_algorithms_consume_formatted_batches_and_keep_algorithm_state() -> None
         grpo_processor.push(token_inference(rid))
         grpo_processor.push(report("r" + rid, rid, score, comparison_set="x"))
     result = prepare_slime_job(
-        grpo_processor.build_job_data(1),
-        _GROUPED_PG_OBJECTIVE,
-        {},
-        StepScheduling(),
-        step_size=1,
-        objectives=SLIME_OBJECTIVES,
+        grpo_processor.build_job_data(1), _GROUPED_PG_OBJECTIVE, {}, StepScheduling(), step_size=1
     )
     assert result.metrics["advantages"] == pytest.approx((-1.0, 1.0))
 
@@ -718,7 +711,7 @@ def test_a_grouped_recipe_trains_one_comparison_set_as_one_job(tmp_path) -> None
     # define-a-recipe guide describes, kept local to this suite.
     class GroupedPgRecipe(WeightTrainingRecipe):
         @classmethod
-        def default_parameters(cls):
+        def default_parameters(cls, algorithm_backend):
             return {kind: {"objective": _GROUPED_PG_OBJECTIVE} for kind in ("trajectory", "task")}
 
         @classmethod
@@ -749,9 +742,7 @@ def test_a_grouped_recipe_trains_one_comparison_set_as_one_job(tmp_path) -> None
     assert job.parameters == {"objective": _GROUPED_PG_OBJECTIVE}
     # The comparison set is one batch: the component computes its group-relative advantages from the job's data.
     assert [trajectory_reward(item) for item in job.read_data().samples] == [0.2, 0.8]
-    prepared = prepare_slime_job(
-        job.read_data(), _GROUPED_PG_OBJECTIVE, {}, StepScheduling(), step_size=1, objectives=SLIME_OBJECTIVES
-    )
+    prepared = prepare_slime_job(job.read_data(), _GROUPED_PG_OBJECTIVE, {}, StepScheduling(), step_size=1)
     assert prepared.payload is not None and prepared.payload["advantages"] == pytest.approx([-1.0, 1.0])
     assert scenario.repository.current_artifact == scenario.repository.checkpoint_artifact
     # After the root snapshot, the job's checkpoint is what the scenario serves.
@@ -775,7 +766,7 @@ def test_the_slime_sao_row_defaults_the_action_mask_to_the_loss_mask_of_a_render
     assert "action_mask" not in sample.training
     rendered, left_out = rendered_job_data(batch, CharTemplate())
     assert left_out == ()
-    prepared = prepare_slime_job(rendered, "sao", {}, StepScheduling(), step_size=1, objectives=SLIME_OBJECTIVES)
+    prepared = prepare_slime_job(rendered, SLIME_ALGORITHMS["sao"], {}, StepScheduling(), step_size=1)
     assert prepared.payload is not None
     (row,) = prepared.payload["samples"]
     loss_mask, action_mask, producing_artifact_id = row[2], row[5], row[6]
@@ -785,6 +776,7 @@ def test_the_slime_sao_row_defaults_the_action_mask_to_the_loss_mask_of_a_render
 
 def test_reported_samples_leave_rendering_and_tensor_validation_to_the_training_component() -> None:
     from reef.train.slime_backend.data_builder import to_slime_rollout_data
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     processor = sao_pipeline(PipelineContext("math"))
     processor.push(served_call("i1", 1))
@@ -793,10 +785,10 @@ def test_reported_samples_leave_rendering_and_tensor_validation_to_the_training_
     (sample,) = batch.samples
     # The stage stores the trajectory without tensors; a job that is prepared without rendering it fails explicitly.
     assert "tokens" not in sample.training
-    prepared = prepare_slime_job(batch, "sao", {}, StepScheduling(), step_size=1, objectives=SLIME_OBJECTIVES)
+    prepared = prepare_slime_job(batch, SLIME_ALGORITHMS["sao"], {}, StepScheduling(), step_size=1)
     assert prepared.payload is not None
     with pytest.raises(ValueError):
-        to_slime_rollout_data(prepared.payload, SLIME_OBJECTIVES)
+        to_slime_rollout_data(prepared.payload, resolve_loss_family(SLIME_ALGORITHMS["sao"]))
     assert processor.build_job_data(1) is batch
     # The job data trains nothing until it is acknowledged: released, the next job data holds the same sample.
     processor.release_job_data(batch.data_id)

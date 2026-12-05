@@ -43,7 +43,7 @@ class SdftAlgorithm(DistillAlgorithm):
     ``before_train`` and ``loss`` name the two functions of ``worker.py``. A job trains its data once: the teacher
     is the policy at the start of the job, so a second pass over the data would distil a teacher that the first
     pass already moved away from.
-    Purpose: ``SDFTRecipe.algorithm`` names it, and a job's ``objective`` parameter ``sdft`` selects it. Each
+    Purpose: ``SDFTRecipe.algorithm`` names it, and a job's ``objective`` parameter selects it by its reference. Each
     worker imports the two functions when it starts.
     """
 

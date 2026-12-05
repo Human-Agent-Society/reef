@@ -69,7 +69,7 @@ def sdpo() -> OfflinePipeline:
             "jobs": {"config": {"job_samples": 2}},
         }
     }
-    return OfflinePipeline(load_recipe(SDPORecipe, config, {}), scenario="science")
+    return OfflinePipeline(load_recipe(SDPORecipe, config, {}), backend="slime", scenario="science")
 
 
 def sdpo_steps(pipeline: OfflinePipeline) -> None:

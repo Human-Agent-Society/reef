@@ -432,11 +432,13 @@ def test_the_inference_service_alone_answers_the_model_routes_of_a_split_deploym
     asyncio.run(run())
 
 
-def weight_settings(tmp_path: Path, training: dict, inference: dict | None = None) -> ServiceSettings:
-    """The settings of a deployment that trains SAO's weights on the ``training`` section's backend, with its
-    stores under ``tmp_path``."""
+def weight_settings(
+    tmp_path: Path, training: dict, inference: dict | None = None, *, recipe: str = "recipes.sao.recipe:SAORecipe"
+) -> ServiceSettings:
+    """The settings of a deployment that trains the weights of ``recipe``, SAO by default, on the ``training``
+    section's backend, with its stores under ``tmp_path``."""
     raw = {
-        "recipe": {"implementation": "recipes.sao.recipe:SAORecipe"},
+        "recipe": {"implementation": recipe},
         "inference": {"model-path": "/models/test", **(inference or {})},
         "training": training,
         "pipeline": {"sample2job": {"config": {"job_samples": 1}}},
@@ -556,11 +558,17 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
         monkeypatch.setenv(name, "test-key")
     built: list[object] = []
     monkeypatch.setattr(TinkerComponentFactory, "__call__", lambda *arguments: built.append(arguments))
-    deployment = weight_settings(
-        tmp_path,
-        {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state"), "lora-rank": 16}},
-        {"model-path": "Qwen/Qwen3-8B", "backend": "sglang", "num-gpus": 2, "remote": {"url": "https://gpu.example"}},
-    )
+    training = {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state"), "lora-rank": 16}}
+    inference = {
+        "model-path": "Qwen/Qwen3-8B",
+        "backend": "sglang",
+        "num-gpus": 2,
+        "remote": {"url": "https://gpu.example"},
+    }
+    # SAO's algorithm has a Slime class only: Tinker cannot train it.
+    with pytest.raises(RecipeConfigError, match=r"SAORecipe cannot train on the tinker training backend"):
+        assembly.load_deployment(weight_settings(tmp_path, training, inference), {}, runs_training=False)
+    deployment = weight_settings(tmp_path, training, inference, recipe="recipes.tttd.recipe:TTTDRecipe")
     recipe, live = assembly.load_deployment(deployment, {}, runs_training=False)
     try:
         assert built == [] and live.training_component is None

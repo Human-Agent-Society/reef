@@ -43,8 +43,9 @@ The base class: ``WeightAlgorithm``
      - What it is
    * - ``name``
      - Yes
-     - The algorithm's name. The parameter ``objective`` of each job holds it. On Slime it is also the prefix of
-       the algorithm's flags.
+     - The algorithm's name. On Slime it is also the prefix of the algorithm's flags. A job selects a built-in
+       algorithm by this name, and your class by its reference: the parameter ``objective`` of each job of the
+       recipe holds ``package.module:Class``.
    * - ``prepare_job(data, state)``
      - No
      - Called once for each job, with all the samples of the job and the state that the job before returned.
@@ -278,6 +279,8 @@ Rules
 - The module of the class imports no torch, Ray, Slime or Tinker at module scope: a process without the GPU stack
   imports it, to read the algorithm's name and to check a job.
 - The class has a constructor without arguments: each process that needs it builds it from its reference.
+- The training backend imports the class by the reference in each job's ``objective``. Install the class's
+  package, or put it on ``PYTHONPATH``, where the training service runs. On Slime, the GPU workers import it too.
 - On Slime, name the algorithm's own flags ``--<name>-<option>``. A deployment sets a flag in one section only,
   ``recipe.algorithm`` or ``training.options``. The training service refuses a job whose ``algorithm_options``
   set a flag that ``training.options`` also sets.
@@ -293,7 +296,7 @@ Rules
 Test it
 -------
 
-- ``prepare_job`` without a GPU: ``OfflinePipeline.prepare(job, backend)``
+- ``prepare_job`` without a GPU: ``OfflinePipeline(recipe, backend="slime").prepare(job)``
   (`Write a recipe <write-a-recipe.rst#run-the-recipe>`__).
 - The loss on small tensors on a CPU, as `test_sdft_worker.py <../../tests/recipes/sdft/test_sdft_worker.py>`__
   does.

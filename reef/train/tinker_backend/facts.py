@@ -24,6 +24,7 @@ from reef.integration.tinker.checkpoint import MANIFEST
 from reef.storage.data.job_data import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
 from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
+from reef.train.tinker_backend.objectives.base import TinkerAlgorithm
 from reef.train.tinker_backend.parameters import TinkerJobDefaults, tinker_parameters_schema
 from reef.train.tinker_backend.settings import TinkerSettings
 
@@ -38,7 +39,8 @@ class TinkerServiceFacts(TrainingBackendFacts):
     The members are those of ``TrainingBackendFacts``, and three more. ``validated(checkpoint)`` returns
     ``checkpoint`` when this backend trains it, else raises ``ValueError``. ``checkpoint_in(directory)`` is the
     validated checkpoint of the manifest in ``directory``; it raises ``ValueError`` without a manifest. Every job
-    kind takes the Tinker job parameters (``parameters_schema``), with ``defaults`` (``job_defaults``).
+    kind takes the Tinker job parameters (``parameters_schema``), with ``defaults`` (``job_defaults``). The backend
+    runs the ``TinkerAlgorithm`` classes (``algorithm_backend`` is ``tinker``).
 
     Purpose: ``TinkerJobComponent`` holds one and answers from it; ``TinkerFacts`` and ``SpindleFullFacts`` are
     the subclasses.
@@ -47,6 +49,10 @@ class TinkerServiceFacts(TrainingBackendFacts):
     model: str
     service: str | None
     defaults: TinkerJobDefaults
+
+    @property
+    def algorithm_backend(self) -> str:
+        return TinkerAlgorithm.backend
 
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
         return tinker_parameters_schema(kind)

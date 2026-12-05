@@ -11,7 +11,6 @@ from reef.config.parsing import service_config_from_mapping
 from reef.deploy.execution import process_executor_selection, validate_processes
 from reef.deploy.inference import INFERENCE_COMPONENT_PROCESS
 from reef.execution.executor.config import role_executor_settings, select_executor
-from reef.recipe.registry import recipe_class_for
 from reef.train.slime_backend.launch import SlimeDeployment, slime_arguments
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -38,9 +37,7 @@ TRAINING_CONFIGS = (
 
 def slime_flags(config):
     """The ``--name=value`` arguments the Reef server gives Slime for a resolved example."""
-    settings = asdict(service_config_from_mapping(config))
-    recipe = recipe_class_for(settings["recipe"])
-    runtime = SlimeDeployment().component_config(settings, objectives=recipe.objectives)
+    runtime = SlimeDeployment().component_config(asdict(service_config_from_mapping(config)))
     arguments = slime_arguments(runtime["settings"])
     return dict(argument.removeprefix("--").split("=", 1) for argument in arguments if "=" in argument)
 

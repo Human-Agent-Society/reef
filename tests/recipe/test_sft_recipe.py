@@ -29,7 +29,6 @@ from reef.storage.data.store import NewItem
 from reef.train import PipelineContext
 from reef.train.jobs import DistillJobData
 from reef.train.jobs.sft import SFTJobData
-from reef.train.objectives import NO_RECIPE_OBJECTIVES
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
@@ -344,8 +343,10 @@ def test_sft_recipe_resolves_by_dotted_reference_and_builds_its_stages() -> None
     assert isinstance(recipe, SFTRecipe)
     assert recipe.name == "sft"
     assert recipe.report_type is TeacherContextReport
-    assert SFTRecipe.default_parameters() == {"trajectory": {"objective": "sft"}}
-    assert resolve_objective("sft", NO_RECIPE_OBJECTIVES).loss_family == "sft"
+    # The built-in name is the objective on every backend.
+    for backend in ("slime", "tinker", None):
+        assert SFTRecipe.default_parameters(backend) == {"trajectory": {"objective": "sft"}}
+    assert resolve_objective("sft").loss_family == "sft"
     assert SftAlgorithm.rollout_unit == "sample"
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
     assert isinstance(pipeline.samples, SFTSamples)
@@ -382,7 +383,7 @@ def test_algorithm_trains_every_batch_without_advantages_and_allows_several_epoc
     assert signal.metrics == {"steps": 3, "samples": 1}
     SftAlgorithm().validate_scheduling(StepScheduling(epochs=3))
     # Another recipe selects the algorithm for a job by its name.
-    assert type(resolve_objective("sft", NO_RECIPE_OBJECTIVES)) is SftAlgorithm
+    assert type(resolve_objective("sft")) is SftAlgorithm
 
 
 @pytest.mark.unit
@@ -393,13 +394,12 @@ def test_slime_payload_trains_the_target_tokens_without_log_probs(tokenizer: Tur
         {},
         StepScheduling(),
         step_size=1,
-        objectives=NO_RECIPE_OBJECTIVES,
     ).payload
 
     assert payload is not None
     assert payload["loss"] == "sft"
     assert "advantages" not in payload
-    data = to_slime_rollout_data(payload, NO_RECIPE_OBJECTIVES)
+    data = to_slime_rollout_data(payload, resolve_loss_family("sft"))
     target_length = len("100 C") + 1
     assert data["response_lengths"] == [target_length]
     assert data["loss_masks"] == [[1] * target_length]
@@ -550,5 +550,5 @@ def test_the_sft_recipe_takes_uploaded_trajectories_as_rendered_samples(tokenize
 
 def test_sft_configures_trajectory_jobs_and_trains_imported_tasks_only_by_request() -> None:
     recipe = SFTRecipe(job_parameters={"save_interval": 50})
-    assert recipe.parameters_by_kind() == {"trajectory": {"objective": "sft", "save_interval": 50}}
+    assert recipe.parameters_by_kind("slime") == {"trajectory": {"objective": "sft", "save_interval": 50}}
     assert SFTJobData.accepts_trajectories and SFTJobData.accepts_imported_tasks

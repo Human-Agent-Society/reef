@@ -25,14 +25,13 @@ from reef.recipe.stages import PipelineSpec
 from reef.samples import NoSamples
 from reef.train import PipelineContext
 from reef.train.jobs import JobsSettings
-from reef.train.objectives import RecipeObjectives
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import TrajectorySample, trajectory_groups
 
-#: The objectives and loss families that the TTT-Discover recipe provides on Slime.
-TTTD = TTTDRecipe.objectives["slime"]
+#: The reference of the TTT-Discover algorithm on Slime: each job's objective, and the workers' loss family.
+TTTD = "recipes.tttd.slime.algorithm:TttdAlgorithm"
 
 
 class _ExperimentLogger:
@@ -119,13 +118,10 @@ def test_tttd_recipe_names_one_class_for_each_service() -> None:
     # control: the report type. samples and control: the two stages.
     assert _recipe({"data": {}}).report_type is TTTDGroupedRolloutReport
     assert TTTDRecipe.pipeline_spec() == PipelineSpec(samples=TTTDSamples, jobs=TTTDJobData)
-    # training: each job names the algorithm as its objective, and each backend imports its class by reference.
-    assert TTTDRecipe.default_parameters() == {"trajectory": {"objective": "tttd"}, "task": {"objective": "tttd"}}
-    slime, tinker = "recipes.tttd.slime.algorithm:TttdAlgorithm", "recipes.tttd.tinker:TttdTinkerAlgorithm"
-    assert TTTDRecipe.objectives == {
-        "slime": RecipeObjectives({"tttd": slime}, {"tttd": slime}),
-        "tinker": RecipeObjectives({"tttd": tinker}, {"tttd": tinker}),
-    }
+    # training: each job names the class of the deployment's backend as its objective, which the backend imports.
+    for backend, reference in (("slime", TTTD), ("tinker", "recipes.tttd.tinker:TttdTinkerAlgorithm")):
+        objective = {"objective": reference}
+        assert TTTDRecipe.default_parameters(backend) == {"trajectory": objective, "task": objective}
     assert (TttdAlgorithm.loss_family, TttdTinkerAlgorithm.loss_family) == ("tttd", "tttd")
     assert TttdAlgorithm.worker_functions() == {
         "token_advantages": "recipes.tttd.slime.worker:tttd_advantages",
@@ -235,7 +231,7 @@ def test_tttd_backend_contract_owns_its_dynamic_function_paths() -> None:
     args = SimpleNamespace(
         loss_family="tttd",
         # The driver stamps the family's reference, which a worker imports.
-        loss_family_ref=TTTD.loss_families["tttd"],
+        loss_family_ref=TTTD,
         compute_advantages_and_returns=True,
         kl_coef=0.1,
     )
@@ -261,7 +257,7 @@ def test_tttd_backend_contract_owns_its_dynamic_function_paths() -> None:
     ],
 )
 def test_tttd_backend_contract_rejects_objective_drift(overrides, message) -> None:
-    tttd = resolve_loss_family("tttd", TTTD)
+    tttd = resolve_loss_family(TTTD)
     values = {
         "compute_advantages_and_returns": True,
         "kl_coef": 0.1,
@@ -276,7 +272,7 @@ def test_tttd_backend_contract_rejects_objective_drift(overrides, message) -> No
 def test_tttd_accepts_any_positive_kl_coef() -> None:
     # The paper's 0.1 is a default, not an invariant: any positive coefficient
     # keeps the reference-model group alive and scales the KL correction.
-    tttd = resolve_loss_family("tttd", TTTD)
+    tttd = resolve_loss_family(TTTD)
     tttd.validate_specific_args(
         SimpleNamespace(compute_advantages_and_returns=True, kl_coef=0.2),
         "reef.recipe=tttd",
@@ -475,7 +471,7 @@ def test_tttd_keeps_one_group_when_all_rewards_are_constant() -> None:
             processor.push(_report(0, group, rollout, 1.0))
 
     batch = processor.build_job_data(6)
-    result = prepare_slime_job(batch, "tttd", {}, StepScheduling(), step_size=6, objectives=TTTD)
+    result = prepare_slime_job(batch, TTTD, {}, StepScheduling(), step_size=6)
 
     assert len(trajectory_groups(batch)) == 1
     assert result.payload is not None
@@ -677,7 +673,7 @@ def test_tttd_objective_flags_a_batch_of_constant_groups() -> None:
     def sample(record_id: str, reward: float) -> TrajectorySample:
         return policy_trajectory(record_id, (5, 1), (1,), (-0.1,), reward)
 
-    algorithm = resolve_objective("tttd", TTTD)
+    algorithm = resolve_objective(TTTD)
     constant = JobData(
         "b",
         tuple(

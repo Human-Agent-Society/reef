@@ -8,7 +8,6 @@ import pytest
 from tests.support.config_helpers import connect_training_objects
 from tests.support.runtime_stubs import StubTrainingComponent
 
-from recipes.sao.recipe import SAORecipe
 from reef.config.settings import ServiceSettings
 from reef.core.errors import RuntimeConfigError
 from reef.inference.null import NullInferenceRuntime
@@ -60,9 +59,7 @@ def training_settings(**changes) -> ServiceSettings:
 
 
 def test_slime_without_serving_builds_the_component_and_a_null_runtime(created):
-    component, runtime = connect_training_objects(
-        training_settings(), model_path="model", objectives=SAORecipe.objectives
-    )
+    component, runtime = connect_training_objects(training_settings(), model_path="model")
     try:
         [(settings, built)] = created
         assert component is built
@@ -70,8 +67,6 @@ def test_slime_without_serving_builds_the_component_and_a_null_runtime(created):
         # A relative model path reaches the drivers as an absolute path, against this process's working directory.
         # The arguments name no loss family: each job's driver adds the family of the job's objective.
         assert settings.arguments == ("--global-batch-size=8", f"--hf-checkpoint={Path.cwd() / 'model'}")
-        # The recipe's objectives reach the drivers, which resolve each job's objective through them.
-        assert settings.objectives == SAORecipe.objectives["slime"]
         assert settings.teacher_options == {}
         assert (settings.ray_address, settings.namespace) == ("ray://head:10001", "training-cluster")
         assert settings.train_timeout_s == 14400.0
@@ -87,7 +82,6 @@ def test_the_component_holds_no_algorithm_options(created):
     component, runtime = connect_training_objects(
         training_settings(training_backend_options=options, algorithm_options={"lambda_alpha": 0.5}),
         model_path="model",
-        objectives=SAORecipe.objectives,
     )
     try:
         [(settings, _)] = created
@@ -102,11 +96,7 @@ def test_the_component_holds_no_algorithm_options(created):
 def test_slime_requires_a_ray_cluster_before_creating_the_component(created, monkeypatch):
     monkeypatch.delenv("RAY_ADDRESS", raising=False)
     with pytest.raises(RuntimeConfigError, match=r"training\.ray-address or RAY_ADDRESS"):
-        connect_training_objects(
-            training_settings(ray_address=None),
-            model_path="model",
-            objectives=SAORecipe.objectives,
-        )
+        connect_training_objects(training_settings(ray_address=None), model_path="model")
     assert created == []
 
 
@@ -122,6 +112,6 @@ def test_a_serving_factory_that_builds_no_inference_runtime_releases_the_trainin
 
     monkeypatch.setitem(BUILTIN_FACTORIES, "none", WrongServingFactory)
     with pytest.raises(TypeError, match="must build an InferenceRuntime, not ClosingComponent: a runtime serves"):
-        connect_training_objects(training_settings(), model_path="model", objectives=SAORecipe.objectives)
+        connect_training_objects(training_settings(), model_path="model")
     [(_, component)] = created
     assert component.closed

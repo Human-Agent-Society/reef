@@ -109,6 +109,10 @@ class LocalFacts(TrainingBackendFacts):
         return None
 
     @property
+    def algorithm_backend(self):
+        return "slime"
+
+    @property
     def start_files(self):
         return ()
 

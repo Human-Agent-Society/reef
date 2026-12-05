@@ -24,10 +24,11 @@ import pytest
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
 from tests.support.chat_templates import CharTemplate
-from tests.support.grouped_pg import PgAlgorithm
+from tests.support.grouped_pg import PG_FAMILY, PgAlgorithm
 from tests.support.job_data import job_data_ref
+from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.slime_component import FakeTrainGroup, RecordingBatchProcessor, checkpoint_storage, finished
-from tests.support.slime_stack import OBJECTIVES, Stack, batch_for, parameters, worker_args
+from tests.support.slime_stack import Stack, batch_for, parameters, worker_args
 from tests.support.trajectories import policy_trajectory
 
 from reef.artifact import Artifact, DirectoryFiles
@@ -321,7 +322,7 @@ def test_dynamic_admission_detects_alignment_after_native_packing() -> None:
 @pytest.mark.parametrize("last_reward", [1.0, 2.0])
 def test_admission_checks_the_custom_family_projection_of_each_save_chunk(tmp_path, stacks, last_reward) -> None:
     pytest.importorskip("slime.utils.dp_schedule")
-    stack = stacks(tmp_path, loss_family=ChunkedFamily.loss_family, global_batch_size=3)
+    stack = stacks(tmp_path, loss_family=CHUNKED_OBJECTIVE, global_batch_size=3)
     stack.processor.args.max_tokens_per_gpu = 6
     stack.processor.args.balance_by_flops = False
     stack.processor.args.balance_data = False
@@ -672,7 +673,7 @@ def test_a_job_of_another_objective_starts_with_an_empty_objective_state(tmp_pat
     stack.run("sft", step=0)
     stack.component.close()
     # The next job's driver starts workers of its own loss family, which continue the saved rollout.
-    warmup = stacks(tmp_path, loss_family=CriticWarmupFamily.loss_family, start_rollout_id=1)
+    warmup = stacks(tmp_path, loss_family=CRITIC_WARMUP_OBJECTIVE, start_rollout_id=1)
     second = warmup.run(CRITIC_WARMUP_OBJECTIVE, step=1)
     state = SlimeStart.read(Path(second.checkpoints[0].path))
     assert (state.objective, state.algorithm_state) == (CRITIC_WARMUP_OBJECTIVE, {"steps": 1})
@@ -879,7 +880,7 @@ def test_the_workers_of_a_runner_train_only_their_own_loss_family(tmp_path, stac
         supervised.component.submit(job)
     supervised.component.close()
     # The next job's driver starts workers of the job's family, which continue the saved rollout.
-    policy = stacks(tmp_path, loss_family="pg", start_rollout_id=1)
+    policy = stacks(tmp_path, loss_family=PG_FAMILY, start_rollout_id=1)
     assert policy.run(REWARD_OBJECTIVE, step=1).state == "finished"
     # Each job trained with its own family, and no job carried a worker switch.
     calls = [*supervised.processor.calls, *policy.processor.calls]
@@ -888,11 +889,15 @@ def test_the_workers_of_a_runner_train_only_their_own_loss_family(tmp_path, stac
 
 
 @pytest.mark.unit
-def test_a_jobs_objective_resolves_through_the_recipe_and_accepts_the_jobs_schedule(tmp_path, stacks) -> None:
+def test_a_jobs_objective_resolves_by_its_reference_and_accepts_the_jobs_schedule(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
-    assert stack.component.job_parameters({"objective": "sao", "scheduling": {"epochs": 2}}).objective == "sao"
+    sao = SLIME_ALGORITHMS["sao"]
+    assert stack.component.job_parameters({"objective": sao, "scheduling": {"epochs": 2}}).objective == sao
     with pytest.raises(ValueError, match="'tttd' does not support 2 epochs per job"):
-        stack.component.job_parameters({"objective": "tttd", "scheduling": {"epochs": 2}})
+        stack.component.job_parameters({"objective": SLIME_ALGORITHMS["tttd"], "scheduling": {"epochs": 2}})
+    # A recipe's algorithm is no name that the component knows.
+    with pytest.raises(ValueError, match="unknown Slime objective 'sao'"):
+        stack.component.job_parameters({"objective": "sao"})
     with pytest.raises(ValueError, match="unknown Slime objective 'nothing'"):
         stack.component.job_parameters({"objective": "nothing"})
 
@@ -965,7 +970,7 @@ def test_a_schedule_with_decoupled_lr_fails_the_job_before_training(tmp_path, st
 
 @pytest.mark.unit
 def test_a_critic_only_step_leaves_the_actor_schedule_where_it_was(tmp_path, stacks) -> None:
-    stack = stacks(tmp_path, loss_family="test-critic-warmup")
+    stack = stacks(tmp_path, loss_family=CRITIC_WARMUP_OBJECTIVE)
     first = stack.run(CRITIC_WARMUP_OBJECTIVE, step=0, schedule=WARMUP)
     assert "learning_rate" not in first.checkpoints[0].metrics
     assert SlimeStart.read(Path(first.checkpoints[0].path)).schedule_state == LearningRateScheduleState(WARMUP, 0)
@@ -986,8 +991,8 @@ def test_a_jobs_family_brings_its_loss_type_and_options_onto_a_copy_of_the_deplo
         offload_train=False,
         custom_critic_args_hook_path=None,
     )
-    tttd_family = resolve_loss_family("tttd", OBJECTIVES)
-    tttd, _ = startup.loss_family_arguments(deployment, tttd_family, OBJECTIVES.loss_families["tttd"], ["--lr=1e-06"])
+    tttd_family = resolve_loss_family(SLIME_ALGORITHMS["tttd"])
+    tttd, _ = startup.loss_family_arguments(deployment, tttd_family, ["--lr=1e-06"])
     assert (tttd.loss_family, tttd.loss_type) == ("tttd", "custom_loss")
     assert tttd.loss_family_ref == "recipes.tttd.slime.algorithm:TttdAlgorithm"
     # The family's checks run on its arguments: TTTD needs a positive --kl-coef.
@@ -995,19 +1000,15 @@ def test_a_jobs_family_brings_its_loss_type_and_options_onto_a_copy_of_the_deplo
         startup.loss_family_arguments(
             worker_args(tmp_path, loss_family=None, kl_coef=0.0, compute_advantages_and_returns=True),
             tttd_family,
-            OBJECTIVES.loss_families["tttd"],
             [],
         )
     # A loss type that the deployment writes stays, and must agree with the family's.
     with pytest.raises(RuntimeError, match="requires --loss-type custom_loss"):
-        startup.loss_family_arguments(
-            deployment, tttd_family, OBJECTIVES.loss_families["tttd"], ["--loss-type=policy_loss"]
-        )
+        startup.loss_family_arguments(deployment, tttd_family, ["--loss-type=policy_loss"])
     # The family's options come from its own flags.
     sao, sao_options = startup.loss_family_arguments(
         worker_args(tmp_path, loss_family=None, **vars(sao_backend_args(loss_type="sft_loss"))),
-        resolve_loss_family("sao", OBJECTIVES),
-        OBJECTIVES.loss_families["sao"],
+        resolve_loss_family(SLIME_ALGORITHMS["sao"]),
         ["--sao-lambda-alpha=2.0", "--lr=1e-06"],
     )
     assert (sao.loss_type, sao.sao_lambda_alpha, sao_options.lambda_alpha) == ("policy_loss", 2.0, 2.0)
@@ -1353,7 +1354,6 @@ def settings(*arguments: str, **changes: Any) -> SlimeSettings:
         ray_address="ray://head:10001",
         namespace="test",
         train_timeout_s=43200.0,
-        objectives=OBJECTIVES,
         **changes,
     )
 
@@ -1606,8 +1606,9 @@ def test_consecutive_jobs_of_two_loss_families_each_start_workers_of_their_own_f
         "pg",
         "policy_loss",
     )
-    # The workers, a new process, import the family by its reference.
-    assert policy.args.loss_family_ref == OBJECTIVES.loss_families["pg"]
+    # The workers, a new process, import the family by the reference of the job's algorithm class.
+    assert policy.args.loss_family_ref == REWARD_OBJECTIVE
+    assert supervised.args.loss_family_ref == "reef.train.slime_backend.objectives.sft:SftAlgorithm"
     assert build_calls["job_args"] is policy.args
     # The deployment's arguments name no family.
     assert build_calls["args"].loss_family is None
@@ -1618,7 +1619,7 @@ def test_a_driver_gives_the_algorithms_options_the_prefix_of_the_jobs_family(tmp
     for name, value in vars(sao_backend_args(loss_type="policy_loss")).items():
         setattr(build_calls["args"], name, value)
     # training.options can also set a flag of the family; the job's parameters give the algorithm's options.
-    job, directory = first_job(tmp_path, objective="sao")
+    job, directory = first_job(tmp_path, objective=SLIME_ALGORITHMS["sao"])
     job = replace(job, parameters={**job.parameters, "algorithm_options": {"lambda_alpha": 2.0}})
     runner = start_slime_runner(settings("--sao-length-adaptive-lambda"), job, directory)
     runner.close()
@@ -1635,18 +1636,17 @@ def test_a_driver_gives_the_algorithms_options_the_prefix_of_the_jobs_family(tmp
 def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_family(monkeypatch) -> None:
     received: list[tuple[str, list[str]]] = []
 
-    def apply(args, family, reference, arguments):
-        received.append((reference, arguments))
+    def apply(args, family, arguments):
+        received.append((family, arguments))
         return args, None
 
     monkeypatch.setattr(slime_component, "loss_family_arguments", apply)
     teacher = {"teacher-url": "http://teacher:30001", "teacher-model-path": "/models/teacher", "teacher-timeout": 60.0}
-    opd = resolve_loss_family("opd", OBJECTIVES)
+    opd = resolve_loss_family(SLIME_ALGORITHMS["opd"])
     deployment_args = SlimeArguments()
     slime_component.job_family_arguments(settings(teacher_options=teacher), deployment_args, opd, {})
-    [(reference, arguments)] = received
-    # The workers, a new process, import the recipe's family by its reference.
-    assert reference == OBJECTIVES.loss_families["opd"]
+    [(family, arguments)] = received
+    assert family is opd
     assert arguments[-3:] == [
         "--opd-teacher-url=http://teacher:30001",
         "--opd-teacher-model-path=/models/teacher",
@@ -1678,7 +1678,12 @@ def test_a_job_whose_family_needs_the_critic_is_refused_when_the_deployment_star
     component = checked_component(tmp_path, settings())
     try:
         sao = TrainingJob(
-            "job-0", "slime", component.base_start, job_data_ref(batch_for(0)), parameters("sao"), scenario="s"
+            "job-0",
+            "slime",
+            component.base_start,
+            job_data_ref(batch_for(0)),
+            parameters(SLIME_ALGORITHMS["sao"]),
+            scenario="s",
         )
         with pytest.raises(ValueError, match=r"'sao' of the job's objective cannot run .* requires a value model"):
             component.check_job(sao)
@@ -1706,13 +1711,13 @@ def test_a_job_whose_family_flag_both_sections_set_is_refused(tmp_path, build_ca
             "slime",
             component.base_start,
             job_data_ref(batch_for(0)),
-            {**parameters("sao"), **options},
+            {**parameters(SLIME_ALGORITHMS["sao"]), **options},
             scenario="s",
         )
         with pytest.raises(ValueError, match=r"both set sao-lambda-alpha; keep it in recipe\.algorithm"):
             component.check_job(sao)
         # Without options, the job runs with the same deployment.
-        component.check_job(replace(sao, parameters=parameters("sao")))
+        component.check_job(replace(sao, parameters=parameters(SLIME_ALGORITHMS["sao"])))
         # The supervised family's flag is --sft-lambda-alpha, which training.options does not set.
         component.check_job(replace(sao, parameters={**parameters("sft"), **options}))
     finally:
@@ -1768,9 +1773,9 @@ def test_slime_arguments_the_training_component_cannot_run_are_refused(overrides
         "actor_num_nodes": 1,
         "actor_num_gpus_per_node": 4,
     }
-    validate_slime_args(SlimeArguments(**values), resolve_loss_family("sft", OBJECTIVES))
+    validate_slime_args(SlimeArguments(**values), resolve_loss_family("sft"))
     with pytest.raises(ValueError, match=message):
-        validate_slime_args(SlimeArguments(**{**values, **overrides}), resolve_loss_family("sft", OBJECTIVES))
+        validate_slime_args(SlimeArguments(**{**values, **overrides}), resolve_loss_family("sft"))
 
 
 @pytest.mark.unit
@@ -1837,7 +1842,7 @@ def test_the_component_stamps_a_dotted_family_reference_for_the_workers() -> Non
     startup.stamp_loss_family_reference(builtin, "sft")
     assert builtin.loss_family_ref == "reef.train.slime_backend.objectives.sft:SftAlgorithm"
 
-    # A recipe's family name gets no reference: the factory hands the driver the family's reference instead.
+    # A cookbook family's name gets no reference: the driver stamps the reference of the job's algorithm class.
     unreferenced = SimpleNamespace(loss_family="sao")
     startup.stamp_loss_family_reference(unreferenced, "sao")
     assert vars(unreferenced) == {"loss_family": "sao"}
@@ -1992,15 +1997,15 @@ def test_the_next_driver_loads_the_optimizer_state_only_when_its_checkpoint_hold
 def test_reef_and_slime_objectives_must_match(loss_family, loss_type, use_rollout_logprobs, message) -> None:
     args = SimpleNamespace(loss_type=loss_type, use_rollout_logprobs=use_rollout_logprobs)
     if message is None:
-        resolve_loss_family(loss_family, OBJECTIVES).validate_backend_args(args)
+        resolve_loss_family(SLIME_ALGORITHMS.get(loss_family, loss_family)).validate_backend_args(args)
         return
     with pytest.raises(RuntimeError, match=message):
-        resolve_loss_family(loss_family, OBJECTIVES).validate_backend_args(args)
+        resolve_loss_family(SLIME_ALGORITHMS.get(loss_family, loss_family)).validate_backend_args(args)
 
 
 @pytest.mark.unit
 def test_the_tttd_custom_objective_is_accepted() -> None:
-    resolve_loss_family("tttd", OBJECTIVES).validate_backend_args(
+    resolve_loss_family(SLIME_ALGORITHMS["tttd"]).validate_backend_args(
         SimpleNamespace(
             loss_type="custom_loss", use_rollout_logprobs=False, compute_advantages_and_returns=True, kl_coef=0.1
         ),
@@ -2039,9 +2044,9 @@ def sao_backend_args(**overrides) -> SimpleNamespace:
     ],
 )
 def test_the_sao_backend_contract_is_checked(field, value, message) -> None:
-    resolve_loss_family("sao", OBJECTIVES).validate_backend_args(sao_backend_args())
+    resolve_loss_family(SLIME_ALGORITHMS["sao"]).validate_backend_args(sao_backend_args())
     with pytest.raises(RuntimeError, match=message):
-        resolve_loss_family("sao", OBJECTIVES).validate_backend_args(sao_backend_args(**{field: value}))
+        resolve_loss_family(SLIME_ALGORITHMS["sao"]).validate_backend_args(sao_backend_args(**{field: value}))
 
 
 @pytest.mark.unit
@@ -2051,7 +2056,7 @@ def test_sao_options_are_stripped_from_slimes_arguments_and_projected_onto_args(
     # args so the Megatron-side advantage function can observe them.
     from recipes.sao.slime.algorithm import SaoSettings
 
-    spec = resolve_loss_family("sao", OBJECTIVES)
+    spec = resolve_loss_family(SLIME_ALGORITHMS["sao"])
     settings_value, remaining = spec.parse_specific_options(
         ["--sao-length-adaptive-lambda", "--sao-lambda-alpha", "2.0", "--loss-type", "policy_loss"]
     )

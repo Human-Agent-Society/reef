@@ -6,7 +6,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-from tests.support.objectives import SLIME_OBJECTIVES
+from tests.support.objectives import SLIME_ALGORITHMS
 
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.slime_arguments import (
@@ -107,12 +107,12 @@ def test_finalize_arguments_rejects_nonpositive_critic_steps() -> None:
 @pytest.mark.unit
 def test_loss_family_projection_uses_public_slime_primitives() -> None:
     # The driver stamps a recipe family's reference beside its name.
-    sao = slime_args(loss_family="sao", loss_family_ref=SLIME_OBJECTIVES.loss_families["sao"])
+    sao = slime_args(loss_family="sao", loss_family_ref=SLIME_ALGORITHMS["sao"])
     configure_reef_loss_args(sao)
     assert sao.advantage_estimator == "cispo"
     assert sao.compute_advantages_and_returns is True
 
-    topk = slime_args(loss_family="openclawrl", loss_family_ref=SLIME_OBJECTIVES.loss_families["openclawrl"])
+    topk = slime_args(loss_family="openclawrl", loss_family_ref=SLIME_ALGORITHMS["openclawrl"])
     configure_reef_loss_args(topk)
     assert topk.compute_advantages_and_returns is True
 

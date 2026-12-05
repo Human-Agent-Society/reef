@@ -78,7 +78,6 @@ from reef.train.component import build_training_component, training_backend_fact
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.manager import TrainingManager
-from reef.train.objectives import RecipeObjectives
 
 
 def _training_recipe_type(name: str) -> type[WeightTrainingRecipe] | None:
@@ -120,7 +119,6 @@ def connect_weight_objects(
     settings: ServiceSettings,
     *,
     model_path: str,
-    objectives: Mapping[str, RecipeObjectives],
     runs_training: bool,
 ) -> LiveObjects:
     """The runtime and the training objects of a weight-training deployment in one process.
@@ -128,20 +126,11 @@ def connect_weight_objects(
     The result holds the facts of the selected training backend, which come from the component config alone
     (``training_backend_facts``), and the serving runtime, which comes from the deployment's ``inference``
     settings and the facts' ``artifact_format`` (``reef.api.assembly.serving``). With ``runs_training``, the
-    process is a training service, and the result also holds the training component, built for the ``objectives``
-    that the recipe provides. No other process builds it: control reads the facts and asks the training service
-    through the jobs queue (``reef.train.service.worker``). The deployment's ``training.objectives``
-    (``ServiceSettings.training_objectives``) replace ``objectives`` when it sets them. ``ValueError``: a backend's
-    entry of ``training.objectives`` is not a ``RecipeObjectives`` JSON object.
+    process is a training service, and the result also holds the training component. No other process builds it:
+    control reads the facts and asks the training service through the jobs queue (``reef.train.service.worker``).
     """
-    if settings.training_objectives is not None:
-        objectives = {}
-        for name, value in settings.training_objectives.items():
-            if not isinstance(value, Mapping):
-                raise ValueError(f"training.objectives.{name} must be an object with objectives and loss_families")
-            objectives[name] = RecipeObjectives.from_json(value)
     backend = training_deployment_for(settings.training_backend)
-    config = backend.component_config(asdict(settings), objectives=objectives)
+    config = backend.component_config(asdict(settings))
     facts = training_backend_facts(config, model_path=model_path)
     component = build_training_component(config, model_path=model_path) if runs_training else None
     try:
@@ -209,7 +198,6 @@ def _training_recipe(
     live = connect_weight_objects(
         settings,
         model_path=recipe_config["model"]["path"],
-        objectives=recipe_type.objectives,
         runs_training=runs_training,
     )
     try:
@@ -257,7 +245,6 @@ def composed_training_recipe(
     live = connect_weight_objects(
         settings,
         model_path=model_path,
-        objectives=weight_type.objectives,
         runs_training=runs_training,
     )
     config = {**config, "model": {**dict(config.get("model", {})), "path": model_path}}

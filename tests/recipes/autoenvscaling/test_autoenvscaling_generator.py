@@ -71,7 +71,6 @@ from reef.samples.generated_tasks.samples import DEFAULT_GENERATION_DEADLINE_SEC
 from reef.samples.generator import DuplicateTaskError, GeneratorError, WrittenTask
 from reef.samples.generator.harbor import ORACLE_TIMEOUT_S
 from reef.samples.generator.inputs import TaskGenerationRequest
-from reef.train.objectives import NO_RECIPE_OBJECTIVES
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.tinker_backend.objectives import resolve_objective
@@ -978,7 +977,7 @@ def test_an_examples_calibration_and_training_agents_match_and_cap_each_reply(na
     # A training rollout that fills the context ends and is scored.
     assert rollout_agent["import_path"] == "reef.samples.generator.terminus:VerifiedTerminus2"
     # Each rollout's advantage is its reward minus its task's mean reward.
-    algorithm = resolve_objective(config["recipe"]["config"]["job_parameters"]["objective"], NO_RECIPE_OBJECTIVES)
+    algorithm = resolve_objective(config["recipe"]["config"]["job_parameters"]["objective"])
     assert isinstance(algorithm, AutoEnvScalingAlgorithm)
     # The official solver's cap of one reply; on chat completions, model_info caps nothing.
     assert kwargs["llm_kwargs"]["max_tokens"] == 16384
@@ -1044,10 +1043,8 @@ def test_the_slime_example_trains_with_slimes_own_qwen35_loss() -> None:
     options = config["training"]["options"]
     # REINFORCE with truncated importance sampling and score centering, each token weighing the same. Reef sets
     # loss-type to the loss family's.
-    objective = slime_objectives.resolve_objective(
-        config["recipe"]["config"]["job_parameters"]["objective"], NO_RECIPE_OBJECTIVES
-    )
-    assert resolve_loss_family(objective.loss_family, NO_RECIPE_OBJECTIVES).loss_type == "policy_loss"
+    objective = slime_objectives.resolve_objective(config["recipe"]["config"]["job_parameters"]["objective"])
+    assert resolve_loss_family(objective.loss_family).loss_type == "policy_loss"
     assert "loss-type" not in options and options["pg-loss-type"] == "reinforce"
     assert options["use-tis"] is True and (float(options["tis-clip-low"]), float(options["tis-clip"])) == (0.0, 2.0)
     assert options["use-score-centering"] is True and int(options["score-centering-top-k"]) == 128

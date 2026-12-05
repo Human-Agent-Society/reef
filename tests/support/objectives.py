@@ -1,8 +1,10 @@
-"""The objectives and loss families that tests name, as one recipe declaration for each backend.
+"""The references of the algorithms that tests name, by the algorithm's name.
 
-``SLIME_OBJECTIVES`` holds the Slime declarations of the cookbook recipes and the test family ``pg``
-(``tests.support.grouped_pg.PgAlgorithm``): Slime's ``policy_loss`` with one advantage for each sample.
-``TINKER_OBJECTIVES`` holds the Tinker declarations of the cookbook recipes.
+A job names an algorithm class by its ``package.module:Name`` reference (``reef.train.objectives.job_objective``),
+and Slime's workers import a loss family by the same reference. ``SLIME_ALGORITHMS`` maps the name of the Slime
+algorithm of each cookbook recipe, and the test family ``pg`` (``tests.support.grouped_pg.PgAlgorithm``: Slime's
+``policy_loss`` with one advantage for each sample), to that reference. ``TINKER_ALGORITHMS`` maps the names of the
+Tinker algorithms of the cookbook recipes.
 """
 
 from __future__ import annotations
@@ -15,19 +17,16 @@ from recipes.sao.recipe import SAORecipe
 from recipes.sdft.recipe import SDFTRecipe
 from recipes.sdpo.recipe import SDPORecipe
 from recipes.tttd.recipe import TTTDRecipe
-from reef.train.objectives import RecipeObjectives
+from reef.train.objectives import class_reference, declared_classes
 
 COOKBOOK_RECIPES = (OPDRecipe, OpenClawRLRecipe, SAORecipe, SDFTRecipe, SDPORecipe, TTTDRecipe)
 
 
-def merged(backend: str, **loss_families: str) -> RecipeObjectives:
-    """The declarations of ``backend`` of every cookbook recipe, with ``loss_families`` added."""
-    declared = [recipe.objectives[backend] for recipe in COOKBOOK_RECIPES if backend in recipe.objectives]
-    return RecipeObjectives(
-        {name: reference for one in declared for name, reference in one.objectives.items()},
-        {**{name: reference for one in declared for name, reference in one.loss_families.items()}, **loss_families},
-    )
+def algorithm_references(backend: str) -> dict[str, str]:
+    """The reference of the ``backend`` class of each cookbook recipe's algorithm, by the class's name."""
+    classes = [declared_classes(recipe.algorithm).get(backend) for recipe in COOKBOOK_RECIPES]
+    return {declared.objective_name(): class_reference(declared) for declared in classes if declared is not None}
 
 
-SLIME_OBJECTIVES = merged("slime", pg=PG_FAMILY)
-TINKER_OBJECTIVES = merged("tinker")
+SLIME_ALGORITHMS = {**algorithm_references("slime"), "pg": PG_FAMILY}
+TINKER_ALGORITHMS = algorithm_references("tinker")

@@ -18,7 +18,6 @@ from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
 from tests.support.slime_stack import batch_for, parameters, worker_args
 
-from recipes.tttd.recipe import TTTDRecipe
 from reef.core.job_data import JobData, TaskSample
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import TrainingJob
@@ -43,7 +42,6 @@ SETTINGS = SlimeSettings(
     execution={"execution": {"training": "ray"}},
     ray_address="ray://head:10001",
     namespace="test",
-    objectives=TTTDRecipe.objectives["slime"],
 )
 #: A driver that records one checkpoint of rollout 0 and the job's metrics, as ``SlimeJobRunner`` does.
 SAVING_DRIVER = """
@@ -91,9 +89,7 @@ def parsed(tmp_path, monkeypatch):
 
     monkeypatch.setattr(slime_component, "prepare_slime_arguments", prepare)
     # The job's loss family keeps the parsed arguments as they are.
-    monkeypatch.setattr(
-        slime_component, "loss_family_arguments", lambda args, family, reference, arguments: (args, None)
-    )
+    monkeypatch.setattr(slime_component, "loss_family_arguments", lambda args, family, arguments: (args, None))
     monkeypatch.setattr(slime_component, "prepare_checkpoint_storage", lambda args, retention: None)
     # The LoRA module loads Megatron's LoRA stack; the component reads only whether the actor trains one.
     lora = types.ModuleType("reef.train.slime_backend.reef_adapters.megatron.lora")
@@ -359,8 +355,6 @@ def test_the_driver_uses_the_serving_session_for_a_task_job_and_while_one_runs(
 
     driver.main([str(directory)])
 
-    # The driver resolves the job's names through the recipe's declaration, which it reads from the job's directory.
-    assert calls["settings"].objectives == SETTINGS.objectives
     arguments = calls["settings"].arguments
     # A trajectory job without a session starts no rollout engines; a job on the session keeps the
     # deployment's options, which the session's engines started with.

@@ -26,7 +26,7 @@ from reef.recipe.errors import RecipeConfigError
 from reef.recipe.stages import PipelineSettings, PipelineSpec
 from reef.samples import NoSamples, Samples
 from reef.train.jobs import DistillJobData, Jobs, NoJobData
-from reef.train.objectives import AlgorithmDeclaration, RecipeObjectives, declared_algorithms
+from reef.train.objectives import AlgorithmDeclaration, declared_classes, job_objective
 
 
 @dataclass(frozen=True)
@@ -214,9 +214,9 @@ class WeightTrainingRecipe(Recipe):
     none of them. :meth:`default_parameters` gives the recipe's own default
     parameters by sample kind, normally the method as ``objective``. The class
     method keeps the dataclass fields as the recipe's instance configuration.
-    :meth:`configured_parameters` adds the ``job_parameters`` config; the service
-    passes it to the backend when it connects the training component, so a backend
-    that starts with one method reads it there.
+    :meth:`configured_parameters` adds the ``job_parameters`` config. Both take
+    the ``algorithm_backend`` of the deployment's training backend: a job names
+    an algorithm class by the reference of the class for that backend.
 
     ``algorithm_options`` are the options of the recipe's :attr:`algorithm`, from the ``algorithm`` section of the
     config (the deployment's ``recipe.algorithm``): a mapping from a non-empty option name to a string, a number or a
@@ -256,7 +256,9 @@ class WeightTrainingRecipe(Recipe):
     """Training: the algorithm that trains each job, an ``WeightAlgorithm`` class. A built-in name such as ``sft``, one
     algorithm class, or one class for each backend (``SlimeAlgorithm``, ``TinkerAlgorithm``). Once for each job,
     its ``prepare_job`` decides whether the job trains, and gives the advantages and the algorithm's state; at each
-    optimizer step, the class gives the loss and what the loss needs. None gives a job no default algorithm."""
+    optimizer step, the class gives the loss and what the loss needs. None gives a job no default algorithm.
+    A job names a built-in algorithm by its name, and a class by the reference of the class for the deployment's
+    backend (``reef.train.objectives.job_objective``); the backend imports that class."""
 
     evaluation: ClassVar[type[Evaluation]] = AlwaysActivate
     """Evaluation: the class that decides whether a version that training made serves, an ``Evaluation`` class.
@@ -269,12 +271,6 @@ class WeightTrainingRecipe(Recipe):
 
     config_sections: ClassVar[tuple[str, ...]] = (ALGORITHM_SECTION,)
 
-    objectives: ClassVar[Mapping[str, RecipeObjectives]] = {}
-    """The algorithms that the recipe provides, by backend: ``slime`` for the Slime backend, and ``tinker`` for the
-    Tinker and Spindle backends. The service passes the selected backend's value to its training component, which
-    resolves a job's ``objective`` parameter through it before its built-in names. The class derives it from
-    :attr:`algorithm`; a class that still writes the table itself keeps its own."""
-
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         declared = vars(cls)
@@ -283,16 +279,7 @@ class WeightTrainingRecipe(Recipe):
                 f"{cls.__name__} sets objective, which was removed: name the algorithm class, whose prepare_job "
                 "prepares each job, in algorithm"
             )
-        if "algorithm" in declared:
-            # The classes that the recipe names become the references that each backend imports.
-            _, provided_by_backend = declared_algorithms(cls.algorithm)
-            if "objectives" not in declared:
-                cls.objectives = provided_by_backend
-        if not isinstance(cls.objectives, Mapping) or not all(
-            isinstance(backend, str) and isinstance(provided, RecipeObjectives)
-            for backend, provided in cls.objectives.items()
-        ):
-            raise TypeError(f"{cls.__name__}.objectives must map a backend name to its RecipeObjectives")
+        declared_classes(cls.algorithm)
         if not (isinstance(cls.evaluation, type) and issubclass(cls.evaluation, Evaluation)):
             raise TypeError(f"{cls.__name__}.evaluation is an Evaluation class, not {cls.evaluation!r}")
         if "current" in cls.evaluation.sides:
@@ -315,7 +302,7 @@ class WeightTrainingRecipe(Recipe):
             raise RecipeConfigError(
                 "recipe.algorithm maps each option name of the recipe's algorithm to a string, a number or a boolean"
             )
-        if options and declared_algorithms(type(self).algorithm)[0] is None:
+        if options and type(self).algorithm is None:
             raise RecipeConfigError(
                 f"{type(self).__name__} names no algorithm, so recipe.algorithm has no algorithm to configure: "
                 "remove recipe.algorithm, or give the options in each request's algorithm_options"
@@ -339,49 +326,55 @@ class WeightTrainingRecipe(Recipe):
         return super().activation_rule(reference)
 
     @classmethod
-    def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
-        """The recipe's own parameters of a training job, by the kind of the job's samples.
+    def default_parameters(cls, algorithm_backend: str | None) -> Mapping[SampleKind, Mapping[str, Any]]:
+        """The recipe's own parameters of a training job, by the kind of the job's samples, on a training backend
+        whose ``TrainingBackendFacts.algorithm_backend`` is ``algorithm_backend``.
 
-        The default names :attr:`algorithm` as the ``objective`` parameter of every kind, and is empty without
-        one. Each value belongs to the
-        training component, and Reef passes it unread. A recipe whose kinds train other methods, or that gives
-        other parameters, overrides it.
+        The default gives every kind the ``objective`` of :attr:`algorithm` on that backend (``job_objective``), and
+        is empty without an algorithm. ``ValueError``: the algorithm has no class for that backend. Each value
+        belongs to the training component, and Reef passes it unread. A recipe whose kinds train other methods, or
+        that gives other parameters, overrides it.
         """
-        name, _ = declared_algorithms(cls.algorithm)
-        return {} if name is None else {kind: {"objective": name} for kind in SAMPLE_KINDS}
+        objective = job_objective(cls.algorithm, algorithm_backend)
+        return {} if objective is None else {kind: {"objective": objective} for kind in SAMPLE_KINDS}
 
     @classmethod
-    def configured_parameters(cls, job_parameters: Mapping[str, Any] | None) -> Mapping[SampleKind, Mapping[str, Any]]:
-        """The parameters of each training job, by the kind of the job's samples, for the ``job_parameters`` config.
+    def configured_parameters(
+        cls, job_parameters: Mapping[str, Any] | None, algorithm_backend: str | None
+    ) -> Mapping[SampleKind, Mapping[str, Any]]:
+        """The parameters of each training job, by the kind of the job's samples, for the ``job_parameters`` config
+        on a backend whose ``algorithm_backend`` is ``algorithm_backend``.
 
         The default is :meth:`default_parameters` with ``job_parameters`` over it, key by key, for every kind. A kind
-        that a result leaves out trains only for a request that gives its parameters. The service reads this hook
-        before it constructs the recipe, and passes the result to the backend when it connects the training component.
+        that a result leaves out trains only for a request that gives its parameters. ``ValueError``: as
+        :meth:`default_parameters`.
         """
-        defaults = cls.default_parameters()
+        defaults = cls.default_parameters(algorithm_backend)
         return {kind: {**defaults.get(kind, {}), **(job_parameters or {})} for kind in SAMPLE_KINDS}
 
-    def parameters_by_kind(self) -> Mapping[SampleKind, Mapping[str, Any]]:
-        """This recipe's ``configured_parameters``, with ``algorithm_options`` in each kind that trains the recipe's
-        :attr:`algorithm`.
+    def parameters_by_kind(self, algorithm_backend: str | None) -> Mapping[SampleKind, Mapping[str, Any]]:
+        """This recipe's ``configured_parameters`` on a backend whose ``algorithm_backend`` is ``algorithm_backend``,
+        with ``algorithm_options`` in each kind that trains the recipe's :attr:`algorithm`.
 
-        A kind trains the algorithm when its ``objective`` parameter is the algorithm's name. Its parameters then
-        hold the options as ``algorithm_options``, unless the ``job_parameters`` config gives that key itself. The
-        parameters of a recipe without options are ``configured_parameters`` alone.
+        ``algorithm_backend`` is the ``TrainingBackendFacts.algorithm_backend`` of the deployment's training backend.
+        A kind trains the algorithm when its ``objective`` parameter is the algorithm's objective on that backend
+        (``job_objective``). Its parameters then hold the options as ``algorithm_options``, unless the
+        ``job_parameters`` config gives that key itself. The parameters of a recipe without options are
+        ``configured_parameters`` alone. ``ValueError``: the algorithm has no class for that backend.
 
         The pipeline's jobs class gives a job the parameters of its samples' kind, with its request's
         parameters merged in (``Jobs.job_parameters``). The job loop puts the training component's own defaults,
         such as its learning rate, under them when it submits the job (``reef.control.trainers.job_loop.JobLoop.submit``). The
         result must be the same at every call: it is part of each job's identity.
         """
-        parameters = type(self).configured_parameters(self.job_parameters)
+        parameters = type(self).configured_parameters(self.job_parameters, algorithm_backend)
         if not self.algorithm_options:
             return parameters
-        name, _ = declared_algorithms(type(self).algorithm)
+        objective = job_objective(type(self).algorithm, algorithm_backend)
         return {
             kind: (
                 {"algorithm_options": dict(self.algorithm_options), **values}
-                if values.get("objective") == name
+                if values.get("objective") == objective
                 else values
             )
             for kind, values in parameters.items()

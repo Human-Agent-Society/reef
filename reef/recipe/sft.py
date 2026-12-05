@@ -80,12 +80,14 @@ class SFTRecipe(WeightTrainingRecipe):
     evaluation = AlwaysActivate
 
     @classmethod
-    def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
+    def default_parameters(cls, algorithm_backend: str | None) -> Mapping[SampleKind, Mapping[str, Any]]:
         # The override stays, because ``algorithm`` names the objective of every sample kind and SFT names it for
         # trajectory jobs only: a task job takes its objective and its rollouts from its request.
-        return {"trajectory": super().default_parameters()["trajectory"]}
+        return {"trajectory": super().default_parameters(algorithm_backend)["trajectory"]}
 
     @classmethod
-    def configured_parameters(cls, job_parameters: Mapping[str, Any] | None) -> Mapping[SampleKind, Mapping[str, Any]]:
+    def configured_parameters(
+        cls, job_parameters: Mapping[str, Any] | None, algorithm_backend: str | None
+    ) -> Mapping[SampleKind, Mapping[str, Any]]:
         """SFT trains trajectories: a task job takes its parameters from its request."""
-        return {"trajectory": super().configured_parameters(job_parameters)["trajectory"]}
+        return {"trajectory": super().configured_parameters(job_parameters, algorithm_backend)["trajectory"]}

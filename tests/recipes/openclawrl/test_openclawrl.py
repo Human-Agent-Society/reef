@@ -34,8 +34,8 @@ from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 
-#: The objectives and loss families that the OpenClaw-RL recipe provides on Slime.
-OPENCLAWRL = OpenClawRLRecipe.objectives["slime"]
+#: The reference of the OpenClaw-RL algorithm on Slime: each job's objective, and the workers' loss family.
+OPENCLAWRL = "recipes.openclawrl.slime.algorithm:OpenclawrlAlgorithm"
 
 
 class FakeWorker:
@@ -322,7 +322,7 @@ def test_backend_passes_raw_rewards_through_without_normalization() -> None:
         for index, reward in enumerate((1.0, -1.0, 0.0, 1.0))
     )
     batch = JobData("s:openclawrl:1", tuple(sample for sample in samples))
-    result = prepare_slime_job(batch, "openclawrl", {}, StepScheduling(), step_size=4, objectives=OPENCLAWRL)
+    result = prepare_slime_job(batch, OPENCLAWRL, {}, StepScheduling(), step_size=4)
     assert result.payload is not None
     assert result.payload["advantages"] == [1.0, -1.0, 0.0, 1.0]
     assert result.payload["loss"] == "openclawrl"
@@ -337,7 +337,7 @@ def test_recipe_serves_loaded_weights_and_builds_a_trainer() -> None:
     assert components.loaded_component == "weights"
     trainer = recipe_trainer(recipe, live, "s", memory_records("s"), root=STUB_ROOT)
     assert trainer.job_loop is not None
-    assert trainer.pipeline.context.job_parameters["trajectory"]["objective"] == "openclawrl"
+    assert trainer.pipeline.context.job_parameters["trajectory"]["objective"] == OPENCLAWRL
     trainer.close()
 
 

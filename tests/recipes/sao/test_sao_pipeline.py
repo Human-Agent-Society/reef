@@ -57,12 +57,13 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import PipelineContext
 from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 
-#: The objectives and loss families that the SAO recipe provides on Slime.
-SAO = SAORecipe.objectives["slime"]
+#: The reference of the SAO algorithm on Slime: each job's objective, and the workers' loss family.
+SAO = "recipes.sao.slime.algorithm:SaoAlgorithm"
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "recipes" / "sao" / "examples"
 
@@ -257,19 +258,17 @@ def test_processor_reads_the_producing_artifact_from_the_payload_of_a_record_wit
 def test_backend_keeps_an_explicit_observation_boundary_and_defaults_the_action_mask_to_the_loss_mask() -> None:
     # Response tokens: action, observation, action. loss_mask trains only the action tokens.
     explicit = prepare_slime_job(
-        _sao_job(loss_mask=[1, 0, 1], action_mask=[1, 0, 1]), "sao", {}, StepScheduling(), step_size=1, objectives=SAO
+        _sao_job(loss_mask=[1, 0, 1], action_mask=[1, 0, 1]), SAO, {}, StepScheduling(), step_size=1
     )
     assert explicit.payload is not None
     (row,) = explicit.payload["samples"]
     assert (row[2], row[5]) == ([1, 0, 1], [1, 0, 1])
     # A rendered sample has no action mask: its actions are the tokens that it trains.
-    rendered = prepare_slime_job(
-        _sao_job(loss_mask=[1, 0, 1], action_mask=[]), "sao", {}, StepScheduling(), step_size=1, objectives=SAO
-    )
+    rendered = prepare_slime_job(_sao_job(loss_mask=[1, 0, 1], action_mask=[]), SAO, {}, StepScheduling(), step_size=1)
     assert rendered.payload is not None
     (row,) = rendered.payload["samples"]
     assert row[5] == [1, 0, 1]
-    to_slime_rollout_data(rendered.payload, SAO)
+    to_slime_rollout_data(rendered.payload, resolve_loss_family(SAO))
 
 
 @pytest.mark.unit
@@ -284,9 +283,9 @@ def test_backend_keeps_an_explicit_observation_boundary_and_defaults_the_action_
     ],
 )
 def test_backend_rejects_malformed_rollout_tensors(training: dict[str, Any]) -> None:
-    prepared = prepare_slime_job(_sao_job(**training), "sao", {}, StepScheduling(), step_size=1, objectives=SAO)
+    prepared = prepare_slime_job(_sao_job(**training), SAO, {}, StepScheduling(), step_size=1)
     with pytest.raises(ValueError):
-        to_slime_rollout_data(prepared.payload, SAO)
+        to_slime_rollout_data(prepared.payload, resolve_loss_family(SAO))
 
 
 @pytest.mark.unit
@@ -338,7 +337,7 @@ def test_backend_declares_sao_and_defers_model_dependent_advantages() -> None:
         (policy_trajectory("i1", (5, 1), (1,), (-0.1,), 0.5, action_mask=(1,)),),
     )
 
-    result = prepare_slime_job(batch, "sao", {}, StepScheduling(), step_size=1, objectives=SAO)
+    result = prepare_slime_job(batch, SAO, {}, StepScheduling(), step_size=1)
 
     assert result.payload is not None and result.payload["loss"] == "sao"
     assert "advantages" not in result.payload
@@ -352,8 +351,8 @@ def test_backend_preparation_advances_step_state() -> None:
         (policy_trajectory("i1", (5, 1), (1,), (-0.1,), 0.5, action_mask=(1,)),),
     )
 
-    first = prepare_slime_job(batch, "sao", {}, StepScheduling(), step_size=1, objectives=SAO)
-    second = prepare_slime_job(batch, "sao", first.next_algorithm_state, StepScheduling(), step_size=1, objectives=SAO)
+    first = prepare_slime_job(batch, SAO, {}, StepScheduling(), step_size=1)
+    second = prepare_slime_job(batch, SAO, first.next_algorithm_state, StepScheduling(), step_size=1)
 
     assert first.next_algorithm_state == {"steps": 1}
     assert second.next_algorithm_state == {"steps": 2}
@@ -384,7 +383,6 @@ class _SAOComponent(StubTrainingComponent):
             {},
             StepScheduling(**job.parameters.get("scheduling", {})),
             step_size=1,
-            objectives=SAO,
         )
         assert prepared.payload is not None
         self.payloads.append(dict(prepared.payload))
@@ -443,9 +441,9 @@ def _checkpoint_commits(dispatcher: Dispatcher) -> list[CommitRecord]:
 
 @pytest.mark.unit
 def test_sao_submits_every_batch_with_the_sao_objective() -> None:
-    parameters = SAORecipe().parameters_by_kind()["trajectory"]
+    parameters = SAORecipe().parameters_by_kind("slime")["trajectory"]
 
-    assert parameters == {"objective": "sao"}, "the training component owns the step schedule"
+    assert parameters == {"objective": SAO}, "the training component owns the step schedule"
 
 
 @pytest.mark.integration
@@ -605,7 +603,7 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
             session.records,
             pipeline_factory=lambda context: sao_processor(context, job_samples=1),
             job_loop=JobLoop(store_checkpoints(component, "math", None), scenario="math"),
-            job_parameters=SAORecipe().parameters_by_kind(),
+            job_parameters=SAORecipe().parameters_by_kind("slime"),
             root=STUB_ROOT,
             algorithm_state=algorithm_state,
             samples=sample_store(storage, "math", session).for_trainer(""),

@@ -18,7 +18,7 @@ class StagedRecipe(WeightTrainingRecipe):
     name: str = "staged"
 
     @classmethod
-    def default_parameters(cls):
+    def default_parameters(cls, algorithm_backend):
         return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}
 
     @classmethod

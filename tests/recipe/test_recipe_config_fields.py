@@ -17,6 +17,8 @@ from tests.support.staged_recipe import StagedRecipe
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import recipe_trainer
 
+from recipes.tttd.slime.algorithm import TttdAlgorithm
+from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.config.layout import translate_override_key
 from reef.config.training import training_recipe_config
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -47,7 +49,7 @@ class ConfiguredRecipe(WeightTrainingRecipe):
     name: str = "configured"
 
     @classmethod
-    def default_parameters(cls):
+    def default_parameters(cls, algorithm_backend):
         return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}
 
 
@@ -284,10 +286,10 @@ def test_the_default_recipe_sends_the_configured_job_parameters_with_every_job()
         "save_interval": 50,
         "objective": "sft",
     }
-    assert recipe.parameters_by_kind() == {"trajectory": expected, "task": expected}
+    assert recipe.parameters_by_kind("slime") == {"trajectory": expected, "task": expected}
     # Reef reads no parameter: the configured parameters win over the recipe's, key by key.
     other = StagedRecipe(job_parameters={"objective": "other"})
-    assert other.parameters_by_kind()["trajectory"] == {"objective": "other"}
+    assert other.parameters_by_kind("slime")["trajectory"] == {"objective": "other"}
 
 
 @dataclass(frozen=True)
@@ -297,19 +299,39 @@ class SftRecipe(StagedRecipe):
     algorithm = "sft"
 
 
+@dataclass(frozen=True, kw_only=True)
+class ClassAlgorithmRecipe(WeightTrainingRecipe):
+    """A recipe whose algorithm is one class for each backend."""
+
+    algorithm = (TttdAlgorithm, TttdTinkerAlgorithm)
+
+
 @pytest.mark.unit
 def test_the_recipes_algorithm_options_reach_each_job_that_trains_its_algorithm() -> None:
     options = {"label-smoothing": 0.1, "skip-response-tokens": "3", "normalize": True}
     recipe = load_recipe(SftRecipe, {"data": {}, "algorithm": options}, {})
     assert recipe.algorithm_options == options
     expected = {"objective": "sft", "algorithm_options": options}
-    assert recipe.parameters_by_kind() == {"trajectory": expected, "task": expected}
+    assert recipe.parameters_by_kind("slime") == {"trajectory": expected, "task": expected}
     # The options belong to the recipe's algorithm: a kind that the config gives another objective has none.
     other = SftRecipe(job_parameters={"objective": "other"}, algorithm_options=options)
-    assert other.parameters_by_kind()["trajectory"] == {"objective": "other"}
+    assert other.parameters_by_kind("slime")["trajectory"] == {"objective": "other"}
     # The job_parameters config may give the options itself.
     configured = SftRecipe(job_parameters={"algorithm_options": {"normalize": False}}, algorithm_options=options)
-    assert configured.parameters_by_kind()["task"] == {"objective": "sft", "algorithm_options": {"normalize": False}}
+    assert configured.parameters_by_kind("slime")["task"] == {
+        "objective": "sft",
+        "algorithm_options": {"normalize": False},
+    }
+    # A class algorithm's options go with the reference of the backend's class, which each job names.
+    classes = ClassAlgorithmRecipe(algorithm_options=options)
+    for backend, algorithm in (("slime", TttdAlgorithm), ("tinker", TttdTinkerAlgorithm)):
+        reference = f"{algorithm.__module__}:{algorithm.__qualname__}"
+        assert classes.parameters_by_kind(backend)["trajectory"] == {
+            "objective": reference,
+            "algorithm_options": options,
+        }
+    named = ClassAlgorithmRecipe(job_parameters={"objective": "tttd"}, algorithm_options=options)
+    assert named.parameters_by_kind("slime")["trajectory"] == {"objective": "tttd"}
 
 
 @pytest.mark.unit
@@ -321,19 +343,25 @@ def test_a_recipe_without_algorithm_options_keeps_its_job_parameters_and_job_ids
 
     recipe = load_recipe(SftRecipe, {"data": {}}, {})
     assert recipe.algorithm_options == {}
-    assert (
-        recipe.parameters_by_kind()
-        == SftRecipe.configured_parameters(None)
-        == {
-            "trajectory": {"objective": "sft"},
-            "task": {"objective": "sft"},
-        }
-    )
+    # A built-in name is the objective on every backend: its jobs keep their parameters and their IDs.
+    for backend in ("slime", "tinker", None):
+        assert (
+            recipe.parameters_by_kind(backend)
+            == SftRecipe.configured_parameters(None, backend)
+            == {
+                "trajectory": {"objective": "sft"},
+                "task": {"objective": "sft"},
+            }
+        )
     loop, state, data = JobLoop(StubTrainingComponent(), scenario="s"), JobLoopState("w0"), JobData("s:1")
-    parameters = recipe.parameters_by_kind()["trajectory"]
+    parameters = recipe.parameters_by_kind("tinker")["trajectory"]
     assert loop.job_id(state, "w0", data, parameters) == loop.job_id(state, "w0", data, {"objective": "sft"})
-    with_options = SftRecipe(algorithm_options={"label-smoothing": 0.1}).parameters_by_kind()["trajectory"]
+    with_options = SftRecipe(algorithm_options={"label-smoothing": 0.1}).parameters_by_kind("slime")["trajectory"]
     assert loop.job_id(state, "w0", data, with_options) != loop.job_id(state, "w0", data, parameters)
+    # A class algorithm's jobs name the backend's class: the job of each backend is another job.
+    classes = ClassAlgorithmRecipe()
+    slime, tinker = (classes.parameters_by_kind(backend)["trajectory"] for backend in ("slime", "tinker"))
+    assert loop.job_id(state, "w0", data, slime) != loop.job_id(state, "w0", data, tinker)
 
 
 @pytest.mark.unit
@@ -368,7 +396,7 @@ def test_default_build_requires_a_jobs_stage() -> None:
         jobs = NoJobData
 
         @classmethod
-        def default_parameters(cls):
+        def default_parameters(cls, algorithm_backend):
             return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}
 
     with pytest.raises(TypeError, match=r"names the jobs class NoJobData.*keep the default$"):
