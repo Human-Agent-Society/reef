@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from reef_client.serve import CapturedTurn
-from tests.support.provider_streams import STREAMS
+from tests.support.provider_streams import STREAMS, events, folded
 from tests.support.stand_in_reef import StandInReef
 
 from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest, RolloutScore
@@ -24,7 +24,7 @@ from reef.execution.sandbox.task_environment import (
     HARBOR_MODAL_ENVIRONMENT,
     environment_config,
 )
-from reef.harness.capture import CaptureObserver, TaggedStore
+from reef.harness.capture import CaptureObserver, TaggedStore, call_answered
 from reef.harness.harbor.rollouts import (
     DEFAULT_AGENT,
     ReefEvalLab,
@@ -34,6 +34,7 @@ from reef.harness.harbor.rollouts import (
     TaskRolloutError,
     TaskRolloutRunner,
     bound_agent,
+    call_aborted,
     main,
     rewards_of,
     rollout_reward,
@@ -700,7 +701,7 @@ def test_refused_model_calls_are_named_in_the_error_whether_or_not_the_rollout_i
     assert unrecorded_ran.error.startswith("2 model calls failed; the first answered 401")
 
 
-@pytest.mark.parametrize("ending", ["complete", "error", "cut"])
+@pytest.mark.parametrize("ending", ["complete", "error", "cut", "abort"])
 def test_a_streamed_call_that_ends_before_its_last_chunk_is_a_failed_call(tmp_path: Path, ending: str) -> None:
     task_path = written_task(tmp_path / "tasks", "t1")
     with contextlib.closing(StandInReef(chat_stream=STREAMS["/v1/chat/completions", ending])) as reef:
@@ -711,13 +712,72 @@ def test_a_streamed_call_that_ends_before_its_last_chunk_is_a_failed_call(tmp_pa
     if ending == "complete":
         assert (recorded.receipts, recorded.failed_calls, recorded.error) == (("rec-1", "rec-2"), 0, "")
         assert len(unrecorded.turns) == 2 and unrecorded.failed_calls == 0
-        assert unrecorded.model_calls_answered == (True, True)
+        assert unrecorded.model_calls_answered == (True, True) and unrecorded.aborted_calls == 0
         return
-    failure = "2 model calls failed; the first answered 200 and ended without a complete answer"
+    ending_text = "the engine aborted it" if ending == "abort" else "ended without a complete answer"
+    failure = f"2 model calls failed; the first answered 200 and {ending_text}"
     assert (recorded.receipts, recorded.failed_calls, recorded.error) == ((), 2, failure)
     assert recorded.report_agent_record_ids == () and reef.reports == []
     assert (unrecorded.turns, unrecorded.failed_calls, unrecorded.error) == ((), 2, failure)
     assert unrecorded.model_call_statuses == (200, 200) and unrecorded.model_calls_answered == (False, False)
+    assert unrecorded.aborted_calls == (2 if ending == "abort" else 0)
+
+
+ERROR = {"type": "api_error", "message": "the engine stopped"}
+CHAT_ANSWER = {"object": "chat.completion", "choices": [{"index": 0, "message": {}, "finish_reason": "stop"}]}
+MESSAGE_ANSWER = {"type": "message", "role": "assistant", "content": [], "stop_reason": "end_turn"}
+RESPONSE_ANSWER = {"object": "response", "status": "completed", "error": None, "output": []}
+
+
+@pytest.mark.parametrize(
+    ("response", "streamed", "answered"),
+    [
+        # The answer that a stream folds into when an error event follows its terminal event (StreamFold).
+        ({**CHAT_ANSWER, "error": ERROR}, True, False),
+        ({**MESSAGE_ANSWER, "error": ERROR}, True, False),
+        ({**RESPONSE_ANSWER, "error": ERROR}, True, False),
+        # A buffered 200 body keeps the rule of its terminal field.
+        ({**CHAT_ANSWER, "error": ERROR}, False, True),
+        ({**MESSAGE_ANSWER, "error": ERROR}, False, True),
+        ({**RESPONSE_ANSWER, "error": ERROR}, False, True),
+        # A Responses body names no error with null.
+        (RESPONSE_ANSWER, True, True),
+        # Engine aborts: vLLM and SGLang finish a chat choice with abort; Reef's message names it in meta_info.
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "abort"}]}, True, False),
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "abort"}]}, False, False),
+        ({**MESSAGE_ANSWER, "meta_info": {"finish_reason": "abort"}}, True, False),
+        ({**RESPONSE_ANSWER, "status": "cancelled"}, True, False),
+        # A choice that an engine error finished.
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "error"}]}, False, False),
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "error"}]}, True, False),
+    ],
+)
+def test_call_answered_refuses_a_stream_error_an_abort_and_an_error_finish(
+    response: dict[str, object], streamed: bool, answered: bool
+) -> None:
+    assert call_answered(200, response, streamed=streamed) is answered
+
+
+@pytest.mark.parametrize(
+    ("response", "aborted"),
+    [
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "abort"}]}, True),
+        ({**MESSAGE_ANSWER, "meta_info": {"finish_reason": "abort"}}, True),
+        # vLLM ends an aborted OpenAI response with the status cancelled.
+        ({**RESPONSE_ANSWER, "status": "cancelled"}, True),
+        ({**RESPONSE_ANSWER, "status": "failed"}, False),
+        (CHAT_ANSWER, False),
+    ],
+)
+def test_a_call_is_aborted_when_its_response_names_an_engine_abort(response: dict[str, object], aborted: bool) -> None:
+    assert call_aborted(response) is aborted
+
+
+def test_a_chat_stream_with_an_error_event_after_its_last_chunk_is_not_answered() -> None:
+    complete = STREAMS["/v1/chat/completions", "complete"]
+    stream = complete[: complete.rindex(b"data: ")] + events(("error", {"error": ERROR}))
+
+    assert not call_answered(200, folded(stream), streamed=True)
 
 
 def test_an_agent_that_ends_before_its_first_call_is_named_with_its_exit_code_and_output(tmp_path: Path) -> None:

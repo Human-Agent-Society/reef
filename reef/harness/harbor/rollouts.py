@@ -34,7 +34,7 @@ from typing import Any
 
 from reef_client.client import ReefClient, ReefClientError
 
-from reef.core.errors import InternalError
+from reef.core.errors import InternalError, inference_aborted
 from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest, RolloutRunner, RolloutScore
 from reef.core.tasks import HarborTaskError, TaskSplitError, manifest_task_paths, primary_reward, read_harbor_task
 from reef.execution.sandbox.prepared_images import TaskImages
@@ -222,6 +222,22 @@ def task_identity(task_path: Path) -> dict[str, str]:
     return identity
 
 
+def call_aborted(response: Mapping[str, object]) -> bool:
+    """Whether the captured ``response`` of a model call reports an engine abort: ``inference_aborted``, or an OpenAI
+    response (``object`` ``response``) with ``status`` ``cancelled``, which is how vLLM ends an aborted one."""
+    return inference_aborted(response) or (
+        response.get("object") == "response" and response.get("status") == "cancelled"
+    )
+
+
+def unanswered_ending(turn: Mapping[str, object]) -> str:
+    """How a captured call that answered 200 but is not ``answered`` ended: an engine abort, or no complete answer."""
+    response = turn.get("response")
+    if isinstance(response, Mapping) and call_aborted(response):
+        return "answered 200 and the engine aborted it"
+    return "answered 200 and ended without a complete answer"
+
+
 def call_failure(turns: Sequence[Mapping[str, object]]) -> str:
     """Why no model call got a receipt: the count of failed calls and what the service answered the first one.
 
@@ -232,7 +248,7 @@ def call_failure(turns: Sequence[Mapping[str, object]]) -> str:
         return ""
     first = failed[0]
     if first.get("status") == 200 and not first["answered"]:
-        return f"{len(failed)} model calls failed; the first answered 200 and ended without a complete answer"
+        return f"{len(failed)} model calls failed; the first {unanswered_ending(first)}"
     response = first.get("response")
     if isinstance(response, Mapping):
         error = response.get("error")
@@ -250,7 +266,7 @@ def unrecorded_call_failure(turns: Sequence[Mapping[str, object]]) -> str:
         return "the agent made no model call"
     first = failed[0]
     if first.get("status") == 200:
-        return f"{len(failed)} model calls failed; the first answered 200 and ended without a complete answer"
+        return f"{len(failed)} model calls failed; the first {unanswered_ending(first)}"
     response = first.get("response")
     detail = json.dumps(response)[:200] if isinstance(response, Mapping) else str(response or "no body")[:200]
     return f"{len(failed)} model calls failed; the first answered {first.get('status')}: {detail}"
@@ -289,6 +305,10 @@ class TaskRollout:
     through 599 in completion order, including failed calls. It selects tool-bearing calls if any exist, otherwise
     all calls. If the trial returned an error, the final call also counts. ``model_calls_answered`` has one entry
     for each status: whether that call is answered (``call_answered``). Other runners leave both tuples empty.
+
+    ``aborted_calls`` counts the captured calls whose response reports an engine abort (``call_aborted``), an int
+    of at least 0. Such a call is not answered, so it is not in ``turns``; training reads the count because an
+    abort anywhere in the rollout, not only in its final call, means the engine stopped the rollout's policy.
     """
 
     task_path: Path
@@ -304,8 +324,11 @@ class TaskRollout:
     turns: tuple[RolloutTurn, ...] = ()
     model_call_statuses: tuple[int, ...] = ()
     model_calls_answered: tuple[bool, ...] = ()
+    aborted_calls: int = 0
 
     def __post_init__(self) -> None:
+        if isinstance(self.aborted_calls, bool) or not isinstance(self.aborted_calls, int) or self.aborted_calls < 0:
+            raise ValueError("the count of aborted model calls must be an integer of at least 0")
         if not isinstance(self.model_call_statuses, tuple) or any(
             not isinstance(status, int) or not 100 <= status <= 599 for status in self.model_call_statuses
         ):
@@ -642,6 +665,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             calls_answered = tuple(turn["answered"] for turn in (tool_calls or turns))
         else:
             statuses, calls_answered = (), ()
+        aborted_calls = sum(
+            isinstance(turn.get("response"), Mapping) and call_aborted(turn["response"]) for turn in turns
+        )
         return TaskRollout(
             task_path=task_path,
             name=task_path.name,
@@ -656,6 +682,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             turns=answered,
             model_call_statuses=statuses,
             model_calls_answered=calls_answered,
+            aborted_calls=aborted_calls,
         )
 
     def report(

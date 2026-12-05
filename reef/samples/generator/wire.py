@@ -191,6 +191,7 @@ def rollout_document(rollout: TaskRollout) -> dict[str, object]:
         "error": rollout.error,
         "receipts": list(rollout.receipts),
         "failed_calls": rollout.failed_calls,
+        "aborted_calls": rollout.aborted_calls,
         "report_agent_record_ids": list(rollout.report_agent_record_ids),
         "trial_uri": rollout.trial_uri,
         "turns": [{"request": dict(turn.request), "response": dict(turn.response)} for turn in rollout.turns],
@@ -207,6 +208,9 @@ def rollout_from_document(document: object) -> TaskRollout:
     failed_calls = fields.get("failed_calls", 0)
     if isinstance(failed_calls, bool) or not isinstance(failed_calls, int):
         raise WireError("a rollout's failed_calls must be an integer")
+    aborted_calls = fields.get("aborted_calls", 0)
+    if isinstance(aborted_calls, bool) or not isinstance(aborted_calls, int) or aborted_calls < 0:
+        raise WireError("a rollout's aborted_calls must be an integer of at least 0")
     trial_uri = fields.get("trial_uri")
     error = fields.get("error", "")
     if (trial_uri is not None and not isinstance(trial_uri, str)) or not isinstance(error, str):
@@ -231,4 +235,5 @@ def rollout_from_document(document: object) -> TaskRollout:
         report_agent_record_ids=tuple(reports),
         trial_uri=trial_uri,
         turns=tuple(RolloutTurn(turn["request"], turn["response"]) for turn in turns),
+        aborted_calls=aborted_calls,
     )
