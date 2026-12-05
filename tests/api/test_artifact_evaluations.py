@@ -43,11 +43,13 @@ from reef.control.operations.evaluation_results import (
     CANCELLED_ERROR,
     FAILURE_CHECK_ROLLOUTS,
     FAILURES_ERROR,
+    ROLLOUTS_LOST_ERROR,
     STOPPED_ERROR,
     rollout_work,
 )
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.snapshots import ScenarioSnapshots
+from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ReefError, UpstreamLimit, UpstreamStatusError
 from reef.core.evaluation import (
@@ -1907,6 +1909,78 @@ def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(tmp
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("first_outcome", ["failed", "finished"])
+def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_lost_one(
+    tmp_path: Path, first_outcome: str
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
+    evaluations = ArtifactEvaluations(dispatcher)
+    queue = dispatcher.queue
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            accepted = evaluations.start(
+                "s", {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
+            )
+            evaluation_id = accepted.evaluation_id
+            first = queue.take(EVALUATIONS_QUEUE, "first", [EVALUATION_ROLLOUT_KIND])
+            if first_outcome == "failed":
+                queue.fail(EVALUATIONS_QUEUE, first.id, "first", "provider unavailable", retryable=False)
+            else:
+                queue.finish(EVALUATIONS_QUEUE, first.id, "first", {"score": RolloutScore(1.0).to_json()})
+            evaluations.results.settle("s", evaluation_id)
+            peer = queue.take(EVALUATIONS_QUEUE, "peer", [EVALUATION_ROLLOUT_KIND])
+            evaluations.results.settle("s", evaluation_id)
+            # The queue loses the first rollout while its evaluation runs, as an older retention did (issue #1888).
+            queue.delete_final(finished_before=time.time() + 1)
+            queue.finish(EVALUATIONS_QUEUE, peer.id, "peer", {"score": RolloutScore(1.0).to_json()})
+            evaluations.results.settle("s", evaluation_id)
+            assert queue.take(EVALUATIONS_QUEUE, "again", [EVALUATION_ROLLOUT_KIND]) is None
+            assert queue.read(EVALUATIONS_QUEUE, first.id) is None
+            ended = evaluations.get("s", evaluation_id)
+            assert (ended.state, ended.error) == ("failed", ROLLOUTS_LOST_ERROR)
+
+    asyncio.run(run())
+
+
+def test_retention_keeps_the_items_of_an_evaluation_until_the_retention_after_its_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
+    evaluations = ArtifactEvaluations(dispatcher)
+    queue = dispatcher.queue
+    sweeper = dispatcher.sweeper
+    sweeper.retention_seconds = 100.0
+
+    def sweep_at(now: float) -> set[str]:
+        monkeypatch.setattr(work_retention, "time", SimpleNamespace(time=lambda: now))
+        sweeper.sweep()
+        return {item.id for item in queue.items(EVALUATIONS_QUEUE, scenario="s")}
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            accepted = evaluations.start(
+                "s", {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
+            )
+            evaluation_id = accepted.evaluation_id
+            first = queue.take(EVALUATIONS_QUEUE, "first", [EVALUATION_ROLLOUT_KIND])
+            queue.fail(EVALUATIONS_QUEUE, first.id, "first", "provider unavailable", retryable=False)
+            evaluations.results.settle("s", evaluation_id)
+            peer = queue.take(EVALUATIONS_QUEUE, "peer", [EVALUATION_ROLLOUT_KIND])
+            # The first rollout ended long before the retention, but its evaluation runs.
+            assert sweep_at(time.time() + 1000) == {first.id, peer.id}
+            queue.finish(EVALUATIONS_QUEUE, peer.id, "peer", {"score": RolloutScore(1.0).to_json()})
+            evaluations.results.settle("s", evaluation_id)
+            ended = evaluations.get("s", evaluation_id)
+            assert ended.state == "finished"
+            assert sweep_at(ended.finished_at + 50) == {first.id, peer.id}
+            assert sweep_at(ended.finished_at + 150) == set()
+
+    asyncio.run(run())
+
+
 def test_a_retried_evaluation_rollout_gets_a_fresh_deferral_budget_and_keeps_attempt_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2481,8 +2555,17 @@ def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(
 
             assert (await client.post(f"{route}/retry", headers=AUTH)).status == 202
             if expire_completed:
+                # The queue lost the scored rollout of the running evaluation: the next settle fails the evaluation,
+                # and no rollout runs on (issue #1888).
                 queue.delete_final(finished_before=cutoff)
-            retained = failed_ids if expire_completed else failed_ids | {completed.id}
+                item = await taken()
+                queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
+                lost = await finished(client, evaluation_id)
+                assert (lost["state"], lost["error"]) == ("failed", ROLLOUTS_LOST_ERROR)
+                assert all(item.final for item in queue.items(EVALUATIONS_QUEUE, scenario="s"))
+                assert (await client.post(f"{route}/resume", headers=AUTH)).status == 409
+                return
+            retained = failed_ids | {completed.id}
             for _ in range(FAILURE_CHECK_ROLLOUTS - 1):
                 item = await taken()
                 assert item.id in failed_ids and item.attempt_count == 2
@@ -2499,9 +2582,6 @@ def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(
             assert (settled["progress"]["scored"], settled["progress"]["cancelled"]) == (len(retained), 0)
             assert (settled["progress"]["total"], settled["progress"]["ended"]) == (12, len(retained))
 
-            if expire_completed:
-                assert (await client.post(f"{route}/resume", headers=AUTH)).status == 409
-                return
             assert (await client.post(f"{route}/resume", headers=AUTH)).status == 202
             for _ in range(2):
                 item = await taken()

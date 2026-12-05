@@ -344,6 +344,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                 backend_factory,
                 retention_seconds=work_retention_seconds,
                 deletions=deletions,
+                scenarios=self.access,
             )
             self.workers.add(self.sweeper)
             if training_manager is not None:
