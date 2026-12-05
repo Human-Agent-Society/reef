@@ -3266,7 +3266,7 @@ def test_the_end_of_an_evaluation_keeps_its_progress_and_a_list_reads_no_rollout
         with dispatcher.locked_scenario("s") as current:
             return dict(current.store.evaluations.ended_progress([evaluation_id]))
 
-    def counted(service: ArtifactEvaluations) -> list[str]:
+    def counted(service: ArtifactEvaluations | EvaluationReads) -> list[str]:
         reads: list[str] = []
         read_rollouts = service.results.rollouts
 

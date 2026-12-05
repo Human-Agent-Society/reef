@@ -187,8 +187,8 @@ class ArtifactEvaluations:
     ``resume``, and the scenario update route calls ``configure``. The app gives ``results`` to the
     ``EvaluationReads`` of the evaluation read routes. ``open`` starts ``results`` and the reader of
     ``new_artifacts``; ``close`` stops them. No method reads through ``EvaluationReads``.
-    The methods that change evaluations are ``start``, ``cancel``, ``retry``, ``resume``, ``run_again``,
-    ``configure``, ``accept``, ``evaluate_new``, ``read_new_artifacts``, ``open`` and ``close``.
+    The methods that change evaluations or their settings are ``start``, ``cancel``, ``retry``, ``resume``,
+    ``run_again``, ``configure``, ``accept``, ``evaluate_new`` and ``read_new_artifacts``.
     """
 
     def __init__(
