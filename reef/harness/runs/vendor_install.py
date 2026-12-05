@@ -67,14 +67,14 @@ def resolve_binary(descriptor: AdapterDescriptor, *, prefix: Path | None = None)
     root = prefix if prefix is not None else install_prefix(descriptor)
     binary = root / install.binary_path
     with tempfile.TemporaryDirectory(prefix="reef-probe-") as probe_root:
-        pinned = _is_pinned(install, binary, root, env=version_probe_env(descriptor, Path(probe_root)))
+        pinned = is_pinned(install, binary, root, env=version_probe_env(descriptor, Path(probe_root)))
     if pinned:
         return str(binary)
     root.mkdir(parents=True, exist_ok=True)
-    _install(install, root)
+    install_pinned(install, root)
     if not os.access(binary, os.X_OK):
         raise VendorInstallError(
-            f"installing {_pin(install)} left no executable at {binary}; "
+            f"installing {pin_label(install)} left no executable at {binary}; "
             f"install the harness binary yourself and set evolution.binary to its path"
         )
     return str(binary)
@@ -122,14 +122,14 @@ def version_probe_env(descriptor: AdapterDescriptor, root: Path) -> dict[str, st
     return {key: value.replace("{root}", str(root)) for key, value in descriptor.env.items()}
 
 
-def _pin(install: InstallSpec) -> str:
+def pin_label(install: InstallSpec) -> str:
     """The pin as an operator reads it: a package at a version, a repository at a ref."""
     if install.kind == "git":
         return f"{install.repository}@{install.ref}"
     return f"{install.package}@{install.version}"
 
 
-def _is_pinned(install: InstallSpec, binary: Path, prefix: Path, *, env: Mapping[str, str]) -> bool:
+def is_pinned(install: InstallSpec, binary: Path, prefix: Path, *, env: Mapping[str, str]) -> bool:
     """Whether the installed binary already answers the descriptor's pin.
 
     An executable at the expected path whose ``--version`` reports the
@@ -137,9 +137,9 @@ def _is_pinned(install: InstallSpec, binary: Path, prefix: Path, *, env: Mapping
     """
     if not os.access(binary, os.X_OK):
         return False
-    if install.kind == "git" and _installed_ref(prefix) != _pin(install):
+    if install.kind == "git" and installed_ref(prefix) != pin_label(install):
         return False
-    reported = f" {_reported_version(binary, env=env)} "
+    reported = f" {reported_version(binary, env=env)} "
     if install.kind == "git":
         # A Python CLI prints its version inside a label ("Hermes Agent
         # v0.21.0"), so the match is a substring.
@@ -147,14 +147,14 @@ def _is_pinned(install: InstallSpec, binary: Path, prefix: Path, *, env: Mapping
     return f" {install.version} " in reported
 
 
-def _installed_ref(prefix: Path) -> str:
+def installed_ref(prefix: Path) -> str:
     try:
         return prefix.joinpath(PIN_FILE).read_text(encoding="utf-8").rstrip("\n")
     except OSError:
         return ""
 
 
-def _reported_version(binary: Path, *, env: Mapping[str, str]) -> str:
+def reported_version(binary: Path, *, env: Mapping[str, str]) -> str:
     """What ``--version`` prints, or ``""`` when the binary cannot answer."""
     try:
         completed = subprocess.run(
@@ -170,25 +170,27 @@ def _reported_version(binary: Path, *, env: Mapping[str, str]) -> str:
     return completed.stdout.rstrip("\n")
 
 
-def _install(install: InstallSpec, prefix: Path) -> None:
+def install_pinned(install: InstallSpec, prefix: Path) -> None:
     if install.kind == "git":
-        _install_git(install, prefix)
+        install_git(install, prefix)
         return
     if install.kind == "uv":
-        _install_uv(install, prefix)
+        install_uv(install, prefix)
         return
-    _run(["npm", "install", "--prefix", str(prefix), f"{install.package}@{install.version}"])
+    run_install_command(["npm", "install", "--prefix", str(prefix), f"{install.package}@{install.version}"])
 
 
-def _install_uv(install: InstallSpec, prefix: Path) -> None:
+def install_uv(install: InstallSpec, prefix: Path) -> None:
     """uv from PyPI at the pinned version, in a venv of its own that the interpreter running Reef builds."""
     venv = prefix / "venv"
     shutil.rmtree(venv, ignore_errors=True)
-    _run([sys.executable, "-m", "venv", str(venv)])
-    _run([str(venv / "bin" / "python"), "-m", "pip", "install", "--quiet", f"{install.package}=={install.version}"])
+    run_install_command([sys.executable, "-m", "venv", str(venv)])
+    run_install_command(
+        [str(venv / "bin" / "python"), "-m", "pip", "install", "--quiet", f"{install.package}=={install.version}"]
+    )
 
 
-def _install_git(install: InstallSpec, prefix: Path) -> None:
+def install_git(install: InstallSpec, prefix: Path) -> None:
     """A checkout at the pinned ref, installed editable into its own venv.
 
     The recorded ref goes first, so an interrupted install never reads back
@@ -202,14 +204,16 @@ def _install_git(install: InstallSpec, prefix: Path) -> None:
     venv = prefix / "venv"
     shutil.rmtree(source, ignore_errors=True)
     shutil.rmtree(venv, ignore_errors=True)
-    _run(["git", "clone", "--quiet", "--depth", "1", "--branch", install.ref, install.repository, str(source)])
+    run_install_command(
+        ["git", "clone", "--quiet", "--depth", "1", "--branch", install.ref, install.repository, str(source)]
+    )
     shutil.rmtree(source / ".git", ignore_errors=True)
-    _run([sys.executable, "-m", "venv", str(venv)])
-    _run([str(venv / "bin" / "python"), "-m", "pip", "install", "--quiet", "-e", str(source)])
-    prefix.joinpath(PIN_FILE).write_text(f"{_pin(install)}\n", encoding="utf-8")
+    run_install_command([sys.executable, "-m", "venv", str(venv)])
+    run_install_command([str(venv / "bin" / "python"), "-m", "pip", "install", "--quiet", "-e", str(source)])
+    prefix.joinpath(PIN_FILE).write_text(f"{pin_label(install)}\n", encoding="utf-8")
 
 
-def _run(command: Sequence[str]) -> None:
+def run_install_command(command: Sequence[str]) -> None:
     """Run one install step, raising with the vendor's own last words on failure."""
     try:
         completed = subprocess.run(
