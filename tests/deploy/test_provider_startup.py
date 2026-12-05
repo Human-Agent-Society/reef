@@ -415,3 +415,5 @@ def test_port_zero_resolves_to_a_bound_port_for_serving_and_to_a_free_example_fo
         assert loaded.resolved["reef"]["port"] == listener.getsockname()[1] != 0
     with pytest.raises(DeployConfigError, match="needs an IP address"):
         orchestrator.load_deployment(str(tmp_path / "reef.yaml"), {"reef.host": "localhost"})
+    with pytest.raises(DeployConfigError, match=r"needs reef\.host to be an IP address"):
+        orchestrator.resolve_deployment_config(raw, {"reef.host": "localhost"}, tmp_path / "reef.yaml")

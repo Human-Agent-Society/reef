@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import logging
 import os
 import sys
@@ -74,6 +75,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         tokens.append(token)
     if tokens[0] == tokens[1]:
         parser.error("the control and inference tokens must differ")
+    if arguments.port == 0:
+        try:
+            ipaddress.ip_address(arguments.host)
+        except ValueError:
+            parser.error(f"--port 0 needs --host to be an IP address, not {arguments.host!r}")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
     import ray

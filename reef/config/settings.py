@@ -63,7 +63,7 @@ class ServiceSettings:
         public_path=("reef", "port"),
         help=(
             "HTTP bind port. With 0, reef serve binds a free port that the system chooses before it starts any"
-            " process, and its 'reef: ready at' line names the port."
+            " process, and its 'reef: ready at' line names the port; reef.host must then be an IP address."
         ),
     )
     tokens: tuple[str, ...] = config_option(

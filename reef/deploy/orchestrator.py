@@ -9,6 +9,7 @@ lives in :mod:`reef.api.assembly.server`; CLI syntax lives in :mod:`reef.deploy.
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import os
 import signal
@@ -505,13 +506,18 @@ def resolve_deployment_config(
     It starts no process and downloads no model. Raise ``DeployConfigError`` as ``resolve_config`` does, or when
     the processes cannot be assembled.
 
-    It serves nothing, so for ``reef.port`` 0 it names a port that was free when it checked, as an example: ``reef
-    serve`` binds its own (``load_deployment``).
+    It serves nothing, so for ``reef.port`` 0 it checks that ``reef.host`` is an IP address and names a loopback
+    port that was free when it checked, as an example: ``reef serve`` binds its own (``load_deployment``).
     """
     resolved = resolve_config(config, overrides, source)
-    listener = bind_reef_port(resolved)
-    if listener is not None:
-        listener.close()
+    settings = service_config_from_mapping(resolved.config)
+    if settings.port == 0:
+        try:
+            ipaddress.ip_address(settings.host.strip() or "0.0.0.0")
+        except ValueError as exc:
+            raise DeployConfigError(f"reef.port 0 needs reef.host to be an IP address, not {settings.host!r}") from exc
+        with bind_listener("127.0.0.1", 0) as example:
+            resolved.config["reef"]["port"] = example.getsockname()[1]
     assemble_processes(resolved, source)
     return resolved.config, resolved.source_root
 
