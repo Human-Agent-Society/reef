@@ -18,6 +18,7 @@ from reef.api.streaming import stream_record
 from reef.artifact import Artifact
 from reef.core.errors import inference_aborted
 from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
+from reef.harness.capture import call_answered
 from reef.inference.chat import ChatStreamRelay, _AnthropicEventWriter, remaining_tool_arguments, sse_json_events
 from reef.inference.interfaces import FixedEngineClients, InferenceArtifact, full_weight_name
 from reef.inference.sglang.chat import NativeStreamCapture, SGLangGenerateClient, SGLangInferenceHandler
@@ -1075,11 +1076,13 @@ def test_streaming_records_an_engine_abort_that_the_service_detects(path) -> Non
                     "stream": True,
                 },
             )
-            [chunk async for chunk in stream.chunks]
+            sent = [chunk async for chunk in stream.chunks]
         finally:
             await server.close()
 
         assert inference_aborted(stream.record_response)
+        # The reply that the client folds names the abort too, so a capture does not count the call as answered.
+        assert not call_answered(200, fold_stream(stream_events(sent)), streamed=True)
 
     asyncio.run(run())
 

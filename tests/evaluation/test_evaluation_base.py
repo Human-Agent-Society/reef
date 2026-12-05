@@ -16,6 +16,7 @@ from reef.core.evaluation import (
     EVALUATION_SIDES,
     Evaluation,
     EvaluationResult,
+    PairedMeans,
     RolloutScore,
     RolloutScores,
     UpdateCandidate,
@@ -57,13 +58,13 @@ class HalfOrMore(Evaluation):
 
 
 class BetterMean(Evaluation):
-    """Accept a version whose mean score is above the mean of the version that it would replace."""
+    """Accept a tree whose mean score is above the current tree's, on the runs that both scored."""
 
     sides = EVALUATION_SIDES
 
     def accepts(self, scores: VersionScores) -> bool:
-        mine, theirs = scores.mean_score, scores.current_mean_score
-        return mine is not None and theirs is not None and mine > theirs
+        means = scores.paired_means()
+        return means is not None and means.difference is not None and means.difference > 0
 
 
 class ScoresOnRequest:
@@ -152,6 +153,41 @@ def test_the_same_evaluation_class_decides_for_a_harness_recipe() -> None:
     # A class that reads scores keeps nothing when no task was scored.
     unscored = policy_of(HalfOrMore(), evaluator).decide(candidate, EvaluationResult("fixed", "1", {}))
     assert (unscored.selected, unscored.reason) == (False, "no evaluation task was scored")
+
+
+def one_task(*values: float | None) -> RolloutScores:
+    return RolloutScores.by_task(["task"], [RolloutScore(value) for value in values])
+
+
+@pytest.mark.unit
+def test_a_mean_comparison_covers_the_rollout_pairs_that_both_versions_scored() -> None:
+    # One task, three repeats. Only the first pair has two scores: 0.5 against 0.6.
+    probe = VersionScores(one_task(0.5, 1.0, None), one_task(0.6, None, 0.0))
+    assert probe.paired_means() == PairedMeans(0.5, 0.6, paired=1, dropped=2)
+    assert not BetterMean().accepts(probe)
+    assert not ComparePolicy(cast(HarnessCandidateEvaluator, None), statistic="mean").accepts(probe)
+    # The score of each version stays the mean of its own scored runs.
+    assert (probe.mean_score, probe.current_mean_score) == (pytest.approx(0.75), pytest.approx(0.3))
+
+    # Without a complete pair there are no means, and the comparison accepts nothing.
+    disjoint = VersionScores(one_task(1.0, None), one_task(None, 0.0))
+    assert disjoint.paired_means() == PairedMeans(None, None, paired=0, dropped=2)
+    assert not BetterMean().accepts(disjoint)
+
+    # A side that did not run has no comparison; sides that do not pair raise.
+    assert VersionScores(one_task(1.0)).paired_means() is None
+    with pytest.raises(ValueError, match="same tasks the same number of times"):
+        VersionScores(one_task(1.0, 1.0), one_task(0.0)).paired_means()
+
+
+@pytest.mark.unit
+def test_paired_means_hold_finite_means_exactly_when_a_pair_is_complete() -> None:
+    with pytest.raises(ValueError, match="without a complete pair are None"):
+        PairedMeans(0.5, None, paired=0, dropped=1)
+    with pytest.raises(ValueError, match="finite numbers"):
+        PairedMeans(0.5, None, paired=1, dropped=0)
+    with pytest.raises(ValueError, match="integer from 0"):
+        PairedMeans(None, None, paired=-1, dropped=0)
 
 
 @pytest.mark.unit

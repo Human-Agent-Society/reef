@@ -1,9 +1,8 @@
 """Slime's THD context-parallel index map with context parallel size 1.
 
 ``docker/Dockerfile.reef`` applies ``docker/patch/slime_thd_cp1_indices.patch`` to Slime's
-``slime_plugins/models/qwen3_5_vl_utils.py`` (THUDM/slime#2376). These tests apply the patch to a copy of the
-installed file, or read the installed file when the image build already applied it. They skip when Slime is
-missing.
+``slime_plugins/models/qwen3_5_vl_utils.py`` (THUDM/slime#2376). These tests load the file from a copy of the
+installed Slime with every patch of the image (the ``patched_slime`` fixture). They skip when Slime is missing.
 
 Remove these tests with the patch when the Slime pin has a fix.
 """
@@ -11,9 +10,6 @@ Remove these tests with the patch when the Slime pin has a fix.
 from __future__ import annotations
 
 import importlib.util
-import shutil
-import subprocess
-from pathlib import Path
 
 import pytest
 
@@ -21,18 +17,10 @@ torch = pytest.importorskip("torch")
 
 pytestmark = pytest.mark.unit
 
-PATCH = Path(__file__).resolve().parents[2] / "docker" / "patch" / "slime_thd_cp1_indices.patch"
-
 
 @pytest.fixture
-def get_packed_cp_local_indices(tmp_path):
-    if importlib.util.find_spec("slime_plugins") is None:
-        pytest.skip("Slime is not installed")
-    installed = Path(importlib.util.find_spec("slime_plugins.models.qwen3_5_vl_utils").origin)
-    patched = tmp_path / "qwen3_5_vl_utils.py"
-    shutil.copy(installed, patched)
-    if "if cp_size == 1:" not in patched.read_text():
-        subprocess.run(["git", "apply", "-p3", str(PATCH)], cwd=tmp_path, check=True)
+def get_packed_cp_local_indices(patched_slime):
+    patched = patched_slime / "slime_plugins/models/qwen3_5_vl_utils.py"
     spec = importlib.util.spec_from_file_location("patched_qwen3_5_vl_utils", patched)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

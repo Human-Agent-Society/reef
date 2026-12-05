@@ -101,8 +101,10 @@ class S3PrefixFiles(SourceFiles):
     Raise ``ValueError``, before any download, if two distinct keys map to paths that are equal after Unicode
     canonical caseless matching (NFD, ``casefold``, NFD), such as ``weights`` and ``./weights``, ``Weights`` and
     ``weights``, or the NFC and NFD forms of ``é``. A case-insensitive or normalizing filesystem would store
-    those paths as one file, and ``copy_into`` would overwrite one object with the other. Also raise
-    ``ValueError`` if a path is both a file and a folder, or the prefix has no files.
+    those paths as one file, and ``copy_into`` would overwrite one object with the other. For the same reason,
+    raise ``ValueError`` if a folder and another folder or a file, such as ``A/x`` and ``a/y`` or ``Sub`` and
+    ``sub/w.bin``, have names that are equal after this matching. Also raise ``ValueError`` if a path is both a
+    file and a folder, or the prefix has no files.
 
     ``paths()`` lists normalized paths in component order. ``key(path)`` returns the mapped raw key.
     ``read_bytes(path)`` reads that object's bytes. Both raise ``FileNotFoundError`` for paths absent from
@@ -150,6 +152,18 @@ class S3PrefixFiles(SourceFiles):
         folders = {parent.as_posix() for path in self.keys for parent in PurePosixPath(path).parents}
         if both := sorted(folders & set(self.keys)):
             raise ValueError(f"{uri} holds a key that is both a file and a folder: {prefix}{both[0]}")
+        # Two files with one caseless path were refused above. Here, the names of folders, and of a file and a
+        # folder, must not be equal after the same matching either.
+        caseless_names: dict[str, str] = {}
+        for name in sorted(folders | set(self.keys)):
+            earlier = caseless_names.setdefault(
+                unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold()), name
+            )
+            if earlier != name:
+                raise ValueError(
+                    f"{uri} holds {prefix}{earlier} and {prefix}{name}, which differ only by letter case or Unicode "
+                    "normalization. One filesystem can store them as one file or folder"
+                )
         self.listed = tuple(sorted(self.keys, key=path_order))
         self.etag_version = hashlib.sha256(json.dumps(sorted(etags)).encode()).hexdigest()
 

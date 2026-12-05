@@ -23,6 +23,7 @@ from reef.api.routed_inference import InferenceRetryPolicy, RoutedInference, Rou
 from reef.config.settings import ServiceSettings
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.records_types import SCENARIO_HEADER, AgentRecord
+from reef.inference.interfaces import ProviderConnections
 from reef.observability.operations import OperationMetrics
 from reef.recipe import Recipe
 from reef.recipe.deployment import harness_adapter
@@ -167,6 +168,7 @@ def add_replica_routing(
         )
     )
     writes = PendingWrites()
+    connections = ProviderConnections(settings.inference_connection_limit)
     retry = InferenceRetryPolicy(
         initial_s=settings.inference_retry_initial_s,
         max_s=settings.inference_retry_max_s,
@@ -174,7 +176,7 @@ def add_replica_routing(
     )
     router = ReplicaRouter(
         routing,
-        RoutedInference(records, selector, retry, writes),
+        RoutedInference(records, selector, retry, writes, connections),
         selector,
         RouterManagementClient(policy.sr_management_port, environment[MANAGEMENT_TOKEN_ENV]),
     )
@@ -210,6 +212,8 @@ def add_replica_routing(
     # After authentication and error translation, so a routed request gets both.
     app.middlewares.append(route_manifest_scenarios)
     app.router.add_get("/readyz", readiness)
+    # Cleanup contexts end in reverse order: the routed calls' connections close after their writes end.
+    app.cleanup_ctx.append(connections.while_app_runs)
     app.cleanup_ctx.append(run_router_checks)
 
 

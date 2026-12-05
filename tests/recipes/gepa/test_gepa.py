@@ -603,8 +603,8 @@ def test_a_recipe_runs_an_evaluation_class_of_its_own_as_its_policy(tmp_path: Pa
         sides = ("candidate", "current")
 
         def accepts(self, scores: VersionScores) -> bool:
-            mine, theirs = scores.mean_score, scores.current_mean_score
-            return mine is not None and theirs is not None and mine > theirs
+            means = scores.paired_means()
+            return means is not None and means.difference is not None and means.difference > 0
 
     class OwnEvaluationGEPA(GEPARecipe):
         evaluation = BetterMean

@@ -235,7 +235,8 @@ def test_the_evaluation_class_decides_whether_a_new_version_serves() -> None:
         sides = ("candidate", "current")
 
         def accepts(self, scores: VersionScores) -> bool:
-            return (scores.mean_score or 0.0) > (scores.current_mean_score or 0.0)
+            means = scores.paired_means()
+            return means is not None and (means.difference or 0.0) > 0
 
     # Reef scores only the new version of a weight recipe.
     with pytest.raises(TypeError, match=r"Compared\.evaluation reads the scores of the current version"):

@@ -338,7 +338,8 @@ class _AnthropicEventWriter(_StreamWriter):
     ``start`` emits the header. ``thinking`` and ``text`` use the current block when its kind matches. Otherwise
     they close it and open a block for the new kind. ``tool_call`` opens a block for a new call. An argument
     fragment for an announced call requires its block to remain open. ``finish`` closes the block and emits the
-    stop reason, stop sequence, and output token count before ``message_stop``.
+    stop reason, stop sequence, output token count, and the ``meta_info`` of an aborted message before
+    ``message_stop``.
     """
 
     def __init__(self, message_id: str, *, model: str, input_tokens: int) -> None:
@@ -417,6 +418,9 @@ class _AnthropicEventWriter(_StreamWriter):
                     "delta": {"stop_reason": response["stop_reason"], "stop_sequence": response["stop_sequence"]},
                     "usage": {"output_tokens": output_tokens},
                     **{field: response[field] for field in ANTHROPIC_TOKEN_FIELDS if field in response},
+                    # Anthropic has no stop reason for an engine abort: the message names it in meta_info, which
+                    # a client's fold keeps, so a capture sees the abort (inference_aborted).
+                    **({"meta_info": response["meta_info"]} if "meta_info" in response else {}),
                 }
             ),
             _sse_event({"type": "message_stop"}),
@@ -435,7 +439,9 @@ class ChatStreamRelay:
 
     ``reconcile`` takes the completed assistant message. It emits missing suffixes and assigns the streamed IDs
     to matching completed calls. It raises ``ValueError`` if any emitted field and its completed value disagree
-    or the protocol cannot append to an earlier block. The caller sends a terminal event only on success.
+    or the protocol cannot append to an earlier block. When the completed message has tool calls, its text may
+    lack the leading and trailing whitespace of the streamed text: a tool parser can strip the text before a call.
+    The caller sends a terminal event only on success.
     """
 
     def __init__(self, writer: _StreamWriter, stream_tool_parser: StreamingToolParser | None) -> None:
@@ -500,6 +506,12 @@ class ChatStreamRelay:
         ):
             final = message.get(field) or ""
             emitted = "".join(fragments)
+            if field == "content" and tool_calls and not final.startswith(emitted):
+                # A tool parser can strip the text before a call in the completed parse (SGLang's ``detect_and_parse``
+                # does), after the stream sent that text's whitespace. Only that whitespace may differ.
+                emitted = emitted.lstrip()
+                if emitted.rstrip() == final:
+                    emitted = final
             if not final.startswith(emitted):
                 raise ValueError(f"streamed {name} differs from the completed response")
             if len(final) > len(emitted):

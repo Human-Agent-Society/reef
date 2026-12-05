@@ -789,8 +789,12 @@ def test_the_wire_forms_round_trip(tmp_path: Path) -> None:
         task_from_document({**task_document(task), "files": {"data.bin": {"base64": "%%"}}})
     with pytest.raises(ValueError, match="must be a JSON object"):
         task_from_document("task")
-    rollout = TaskRollout(tmp_path / "t", "t", "e1", None, {"score": 0.5}, "the trial raised", (), 2, (), None)
+    rollout = TaskRollout(
+        tmp_path / "t", "t", "e1", None, {"score": 0.5}, "the trial raised", (), 2, (), None, aborted_calls=1
+    )
     assert rollout_from_document(rollout_document(rollout)) == rollout
+    with pytest.raises(WireError, match="aborted_calls"):
+        rollout_from_document({**rollout_document(rollout), "aborted_calls": -1})
     with pytest.raises(ValueError, match="failed_calls"):
         rollout_from_document({**rollout_document(rollout), "failed_calls": "2"})
     with pytest.raises(WireError, match="rewards must map names to numbers"):

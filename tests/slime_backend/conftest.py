@@ -2,10 +2,24 @@
 
 from __future__ import annotations
 
+import importlib.util
 from argparse import Namespace
 from pathlib import Path
 
 import pytest
+
+from tests.support.slime_image_patches import apply_image_patches, copy_installed_slime, image_patches
+
+
+@pytest.fixture
+def patched_slime(tmp_path) -> Path:
+    """A copy of the installed Slime source with every patch of the training image, in the Dockerfile order."""
+    spec = importlib.util.find_spec("slime")
+    if spec is None:
+        pytest.skip("Slime is not installed")
+    copy_installed_slime(Path(spec.origin).parents[1], tmp_path)
+    apply_image_patches(tmp_path, image_patches())
+    return tmp_path
 
 
 @pytest.fixture

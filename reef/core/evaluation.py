@@ -13,7 +13,7 @@ import heapq
 import math
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -82,7 +82,7 @@ class RolloutScores:
     Values: ``tasks`` is a non-empty tuple of ``(task, scores)`` pairs, in run order. ``task`` is a non-empty
     string; a task may appear more than once. ``scores`` is a non-empty tuple of ``RolloutScore`` values, one
     for each run of the task, and every task has the same number of them (``count``). Purpose: an evaluation
-    gives it; a publication policy reads it, such as ``compare_scores`` and ``check_floor``.
+    gives it; a publication policy reads it, such as ``compare_scores``, ``PairedMeans`` and ``check_floor``.
     """
 
     tasks: tuple[tuple[str, tuple[RolloutScore, ...]], ...]
@@ -152,6 +152,69 @@ def mean_score(scores: Iterable[RolloutScore]) -> float | None:
     """The mean of the rollouts that did not fail; None when every rollout failed."""
     values = [score.value for score in scores if score.value is not None]
     return math.fsum(values) / len(values) if values else None
+
+
+def pair_rollouts(candidate: RolloutScores, current: RolloutScores) -> Iterator[tuple[RolloutScore, RolloutScore]]:
+    """Pair each candidate rollout with the current rollout for the same task and repeat.
+
+    Raise ``ValueError`` if the task order or repeat count differs.
+    """
+    if [task for task, _ in candidate.tasks] != [
+        task for task, _ in current.tasks
+    ] or candidate.count != current.count:
+        raise ValueError("compared artifacts run the same tasks the same number of times")
+    return zip(candidate.rollouts(), current.rollouts(), strict=True)
+
+
+@dataclass(frozen=True)
+class PairedMeans:
+    """The mean scores of two versions over the rollout pairs that both versions scored.
+
+    Values: ``paired`` and ``dropped`` are non-negative ints. ``paired`` counts the complete pairs: the pairs of
+    ``pair_rollouts`` in which neither rollout failed. ``dropped`` counts the other pairs. ``candidate_mean`` and
+    ``current_mean`` are the means of each side's scores on the complete pairs: finite numbers when ``paired`` is
+    positive, and both None when it is 0.
+    Operations: ``of(candidate, current)`` is the value for two ``RolloutScores``; ``ValueError`` when
+    ``pair_rollouts`` cannot pair them. ``difference`` is ``candidate_mean - current_mean``, or None when ``paired``
+    is 0.
+    Purpose: the one mean comparison of two versions. ``VersionScores.paired_means`` and the ``compare`` policy
+    with ``statistic: mean`` make it, and an ``Evaluation`` reads it. Each side's mean over its own scored rollouts
+    (``mean_score``) is no comparison, because the two sides can cover different tasks.
+    """
+
+    candidate_mean: float | None
+    current_mean: float | None
+    paired: int
+    dropped: int
+
+    def __post_init__(self) -> None:
+        for count in (self.paired, self.dropped):
+            require_integer(count, "a paired count", minimum=0)
+        means = (self.candidate_mean, self.current_mean)
+        if self.paired == 0:
+            if means != (None, None):
+                raise ValueError("paired means without a complete pair are None")
+        elif any(
+            isinstance(mean, bool) or not isinstance(mean, (int, float)) or not math.isfinite(mean) for mean in means
+        ):
+            raise ValueError("paired means over complete pairs are finite numbers")
+
+    @classmethod
+    def of(cls, candidate: RolloutScores, current: RolloutScores) -> PairedMeans:
+        pairs = list(pair_rollouts(candidate, current))
+        complete_pairs = [(mine, theirs) for mine, theirs in pairs if not mine.is_failed and not theirs.is_failed]
+        return cls(
+            mean_score(mine for mine, _ in complete_pairs),
+            mean_score(theirs for _, theirs in complete_pairs),
+            len(complete_pairs),
+            len(pairs) - len(complete_pairs),
+        )
+
+    @property
+    def difference(self) -> float | None:
+        if self.candidate_mean is None or self.current_mean is None:
+            return None
+        return self.candidate_mean - self.current_mean
 
 
 def mean_benchmark_score(benchmark_means: Iterable[float | None]) -> float | None:
@@ -891,8 +954,12 @@ class VersionScores:
 
     Values: ``candidate`` holds the score of each evaluation run of the new version, or None when no task ran
     with it. ``current`` holds the scores of the version that the new one would replace, on the same tasks, or
-    None when the evaluation did not run that version. ``mean_score`` and ``current_mean_score`` are the mean
-    of each, or None for a side without a run that has a score.
+    None when the evaluation did not run that version.
+    Operations: ``mean_score`` and ``current_mean_score`` are ``mean_score`` of each side's rollouts: the score of
+    one version, or None for a side that is None or has no scored run. The two means are no comparison: each side
+    averages its own scored runs, so they can cover different tasks. ``paired_means()`` is the comparison:
+    ``PairedMeans.of(candidate, current)``, or None when a side is None; ``ValueError`` when the sides do not run
+    the same tasks the same number of times.
     Purpose: Reef makes it from an evaluation of a new version, and ``Evaluation.accepts`` reads it.
     """
 
@@ -911,6 +978,11 @@ class VersionScores:
     @property
     def current_mean_score(self) -> float | None:
         return None if self.current is None else mean_score(self.current.rollouts())
+
+    def paired_means(self) -> PairedMeans | None:
+        if self.candidate is None or self.current is None:
+            return None
+        return PairedMeans.of(self.candidate, self.current)
 
 
 class Evaluation(ABC):
@@ -1188,6 +1260,7 @@ __all__ = [
     "EvaluationCollection",
     "EvaluationResult",
     "EvaluationTrajectory",
+    "PairedMeans",
     "PolicyEvaluation",
     "PolicyHarness",
     "PolicyModel",
@@ -1199,4 +1272,5 @@ __all__ = [
     "UpdateCandidate",
     "mean_benchmark_score",
     "mean_score",
+    "pair_rollouts",
 ]

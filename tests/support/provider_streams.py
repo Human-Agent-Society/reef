@@ -3,7 +3,9 @@
 ``STREAMS`` maps ``(route, ending)`` to the bytes of one streamed reply of ``route``. ``ending`` is ``complete``
 (the stream sends its terminal event), ``error`` (an ``error`` event follows some text, after the 200 head), or
 ``cut`` (the connection closes after some text, with no terminal event and no error, as Reef's relay ends a failed
-stream). ``folded`` gives the answer that the capture proxy keeps for such a stream.
+stream). The chat route also has ``abort``: some text, then the terminal chunk of an engine abort (``finish_reason``
+``abort``) without ``[DONE]``, as Reef's relay ends an aborted stream. ``folded`` gives the answer that the capture
+proxy keeps for such a stream.
 """
 
 from __future__ import annotations
@@ -63,6 +65,7 @@ STREAMS: dict[tuple[str, str], bytes] = {
     ),
     ("/v1/chat/completions", "error"): events(*CHAT_START, ("error", {"error": {"message": "the engine stopped"}})),
     ("/v1/chat/completions", "cut"): events(*CHAT_START),
+    ("/v1/chat/completions", "abort"): events(*CHAT_START, (None, chat_chunk({"content": "s"}, "abort"))),
     ("/v1/messages", "complete"): events(
         *MESSAGE_START,
         ("content_block_stop", {"type": "content_block_stop", "index": 0}),

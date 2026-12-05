@@ -937,7 +937,8 @@ def test_an_evaluation_on_e2b_adds_the_rollouts_of_each_task_whose_template_item
 
     async def run() -> None:
         # No worker runs: the test takes and ends each item itself.
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        evaluations = ArtifactEvaluations(dispatcher)
+        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {
@@ -972,6 +973,11 @@ def test_an_evaluation_on_e2b_adds_the_rollouts_of_each_task_whose_template_item
                 ("sort", 0, "queued"),
                 ("sort", 1, "queued"),
             ]
+            # The rollouts of a task are a run of their own: the held rollouts of the later task do not make a
+            # rollout of the earlier task, which waits for its template, a lost one.
+            with pytest.raises(ValueError) as refusal:
+                evaluations.retry("s", evaluation_id, expected_attempts={rollout_item_id(evaluation_id, 0, 0): 1})
+            assert not isinstance(refusal.value, EvaluationStateConflictError)
             # The rollouts of the earlier task start once its template is ready and the limit lets them.
             queue.finish(EVALUATIONS_QUEUE, add_template.id, "w", {})
             await asyncio.sleep(0.3)
@@ -1877,6 +1883,12 @@ def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(tmp
             )
             evaluation_id = accepted.evaluation_id
             first = queue.take(EVALUATIONS_QUEUE, "first", [EVALUATION_ROLLOUT_KIND])
+            # The limit has not added the second rollout yet. Its selection is a bad one, not a conflict.
+            never_added = rollout_item_id(evaluation_id, 1, 0)
+            assert queue.read(EVALUATIONS_QUEUE, never_added) is None
+            with pytest.raises(ValueError) as refusal:
+                evaluations.retry("s", evaluation_id, expected_attempts={never_added: 1})
+            assert not isinstance(refusal.value, EvaluationStateConflictError)
             queue.fail(EVALUATIONS_QUEUE, first.id, "first", "provider unavailable", retryable=False)
             expected = {first.id: first.attempt_count}
             evaluations.results.settle("s", evaluation_id)

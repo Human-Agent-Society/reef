@@ -410,6 +410,35 @@ def test_a_reefs_e2b_verifier_refused_for_want_of_capacity_sends_a_new_key(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("in_progress_calls", [6, 10**6], ids=["ends-in-time", "outlasts-the-wait"])
+def test_a_reefs_e2b_create_whose_first_call_still_runs_waits_and_gets_its_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_progress_calls: int
+) -> None:
+    pytest.importorskip("e2b")
+    from reef.execution.sandbox.e2b import trial as reef_e2b
+
+    environment = harbor_e2b_environments(tmp_path)["reef"]
+    clock = {"seconds": 1000.0}
+    environment.started_at = clock["seconds"]
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        clock["seconds"] += seconds
+
+    monkeypatch.setattr(reef_e2b, "asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(reef_e2b, "time", SimpleNamespace(monotonic=lambda: clock["seconds"]))
+    # The gateway timed out (504) while E2B still placed the sandbox; the SDK's retries get 409 in progress.
+    api = FakeE2BApi(["in-progress"], in_progress_calls=in_progress_calls)
+    created_on_e2b(environment, api, monkeypatch)
+    # One sandbox, and every call with one key. A wait that outlasts the start time limit takes the session's
+    # running sandbox.
+    assert list(api.sandboxes) == ["sandbox-1"] and environment._sandbox.sandbox_id == "sandbox-1"
+    assert len(set(api.keys)) == 1 and slept[0] == reef_e2b.IN_PROGRESS_FIRST_PAUSE_SECONDS
+    assert api.listed == ([] if in_progress_calls < 10 else [{"session_id": "t__env"}])
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("run", ["unknown", "unknown-nothing"])
 def test_a_reefs_e2b_create_with_an_unknown_outcome_takes_the_sessions_sandbox(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: CreateRun
