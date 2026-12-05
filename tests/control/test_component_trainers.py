@@ -1740,9 +1740,11 @@ def test_service_start_notification_cannot_reopen_stopping_workers(dispatchers: 
 
 
 class HeldJobs(WeightsJobComponent):
-    """The weights job component whose jobs run until the test finishes them: ``submit`` leaves a job running. A job
-    enters ``submitted`` after its status: the test waits on ``submitted`` from another thread and then finishes the
-    job, which a later ``running`` status would undo."""
+    """The weights job component whose jobs run until the test finishes them: ``submit`` leaves a job running.
+
+    A job enters ``submitted`` after its status: the test waits on ``submitted`` from another thread and then finishes
+    or cancels the job, which a later ``running`` status would undo.
+    """
 
     def submit(self, job: TrainingJob) -> None:
         if job.job_id in self.statuses:
