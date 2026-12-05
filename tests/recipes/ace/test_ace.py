@@ -303,7 +303,7 @@ def test_the_recipe_class_names_one_class_for_each_service() -> None:
     # control and samples: one reported run is one trace, and one trace is one step.
     assert (ACERecipe.report, recipe.report_type) == (ScoredRolloutReport, ScoredRolloutReport)
     stages = recipe.stages()
-    assert (stages.samples.plugin_class, stages.sample2job.plugin_class) == (TraceSamples, TraceJobData)
+    assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (TraceSamples, TraceJobData)
     assert (ACERecipe.samples, ACERecipe.jobs, recipe.training_mode) == (TraceSamples, TraceJobData, "auto")
     # training: the recipe's method, with the settings' defaults.
     component = configured_component(recipe)

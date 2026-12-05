@@ -60,10 +60,10 @@ def _processor() -> TrainingPipeline:
 
 def test_the_default_stages_train_reports_and_the_inference_stages_train_records() -> None:
     reported = TrainingPipeline.of(harness_stages(buffer_size=6, job_samples=2), PipelineContext("s"))
-    assert (type(reported.samples), type(reported.sample2job)) == (TraceSamples, TraceJobData)
+    assert (type(reported.samples), type(reported.jobs)) == (TraceSamples, TraceJobData)
     assert reported.buffer_size == 6
     recorded = TrainingPipeline.of(harness_stages(inference=True, job_samples=2), PipelineContext("s"))
-    assert (type(recorded.samples), type(recorded.sample2job)) == (InferenceSamples, TraceJobData)
+    assert (type(recorded.samples), type(recorded.jobs)) == (InferenceSamples, TraceJobData)
     assert recorded.buffer_size == 2, "the buffer takes one job's data"
 
 
@@ -248,7 +248,7 @@ def add_tasks(samples: SampleStore, root: Path, split: str, *names: str) -> None
 def offline_pipeline(samples: SampleStore, *, job_samples: int, buffer_size: int | None = None) -> TrainingPipeline:
     """An offline pipeline of the scenario whose samples are ``samples``, in ``auto``."""
     context = PipelineContext("offline", samples=samples.for_trainer(""))
-    return TrainingPipeline(context, sample2job=TrainTaskJobData(context, buffer_size, job_samples))
+    return TrainingPipeline(context, jobs=TrainTaskJobData(context, buffer_size, job_samples))
 
 
 def task_names(data: JobData) -> list[str]:
@@ -286,7 +286,7 @@ def test_one_job_holds_traces_or_train_tasks_never_both(tmp_path: Path) -> None:
     pipeline = TrainingPipeline(
         context,
         samples=TraceSamples(context),
-        sample2job=TrainTaskJobData(context, 4, 1),
+        jobs=TrainTaskJobData(context, 4, 1),
     )
     pipeline.push(_inference("inf-1", {"messages": []}))
     pipeline.push(_report("rep-1", 0.0, ["inf-1"]))

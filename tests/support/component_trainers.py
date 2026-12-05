@@ -224,16 +224,16 @@ MAX_ARTIFACT_LAG = 100
 
 
 def component_stages(
-    record2sample: type[Samples] = ThresholdSamples,
-    sample2job: type[Jobs] = ThresholdJobData,
+    samples: type[Samples] = ThresholdSamples,
+    jobs: type[Jobs] = ThresholdJobData,
     *,
-    record2sample_config: Mapping[str, Any] | None = None,
+    samples_config: Mapping[str, Any] | None = None,
 ) -> PipelineSettings:
     """The stages of one trainer of the two trainer recipe: ``record2sample`` with ``record2sample_config``, by
     default the threshold stage with the lag bound ``MAX_ARTIFACT_LAG``, and ``sample2job`` with jobs of one
     sample."""
-    config = {"max_artifact_lag": MAX_ARTIFACT_LAG} if record2sample_config is None else dict(record2sample_config)
-    return job_sized_stages(PipelineSpec(record2sample, sample2job), {"samples": {"config": config}})
+    config = {"max_artifact_lag": MAX_ARTIFACT_LAG} if samples_config is None else dict(samples_config)
+    return job_sized_stages(PipelineSpec(samples, jobs), {"samples": {"config": config}})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -304,7 +304,7 @@ def two_trainer_recipe(
     ``weights`` (a ``WeightsRecipe`` by default) on the deployment's training component, and ``harness`` (a
     ``harness_recipe()`` by default) on its harness component. The trainer of each of ``auto_only_components``
     takes no training request. The activation rule does not activate a checkpoint that changes the ``HELD`` part."""
-    auto_only = component_stages(sample2job=AutoOnlyThresholdJobData)
+    auto_only = component_stages(jobs=AutoOnlyThresholdJobData)
     if weights is None:
         weights = WeightsRecipe(
             pipeline_stages=auto_only if WEIGHTS in auto_only_components else None, training_mode=training_mode

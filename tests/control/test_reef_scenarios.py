@@ -671,9 +671,7 @@ def test_an_item_root_is_checked_by_the_layout_and_the_training_start_before_it_
 def test_a_stage_that_refuses_its_config_fails_the_scenario_with_a_recipe_config_error(tmp_path: Path) -> None:
     """The scenario factory builds the trainers from the recipe's stages, and reports a stage's refusal as an error
     of the recipe's config."""
-    stages = PipelineSettings(
-        samples=PluginReference(NoSamples, {"typo": 1}), sample2job=PluginReference(NoJobData, {})
-    )
+    stages = PipelineSettings(samples=PluginReference(NoSamples, {"typo": 1}), jobs=PluginReference(NoJobData, {}))
     dispatcher = Dispatcher(
         Recipe(pipeline_stages=stages),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),

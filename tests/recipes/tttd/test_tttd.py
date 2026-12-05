@@ -97,11 +97,11 @@ def _processor(experiment_logger=None, job_samples=None) -> TrainingPipeline:
         report_type=TTTDGroupedRolloutReport,
         experiment_logger=experiment_logger or _ExperimentLogger(),
     )
-    record2sample = TTTDSamples(context, TTTDSettings(groups_per_step=2, rollouts_per_group=3))
+    samples = TTTDSamples(context, TTTDSettings(groups_per_step=2, rollouts_per_group=3))
     return TrainingPipeline(
         context,
-        samples=record2sample,
-        sample2job=TTTDJobData(context, record2sample, None, job_samples),
+        samples=samples,
+        jobs=TTTDJobData(context, samples, None, job_samples),
     )
 
 
@@ -118,7 +118,7 @@ def test_tttd_recipe_names_one_class_for_each_service() -> None:
 
     # control: the report type. samples and control: the two stages.
     assert _recipe({"data": {}}).report_type is TTTDGroupedRolloutReport
-    assert TTTDRecipe.pipeline_spec() == PipelineSpec(samples=TTTDSamples, sample2job=TTTDJobData)
+    assert TTTDRecipe.pipeline_spec() == PipelineSpec(samples=TTTDSamples, jobs=TTTDJobData)
     # training: each job names the algorithm as its objective, and each backend imports its class by reference.
     assert TTTDRecipe.default_parameters() == {"trajectory": {"objective": "tttd"}, "task": {"objective": "tttd"}}
     slime, tinker = "recipes.tttd.slime.algorithm:TttdAlgorithm", "recipes.tttd.tinker:TttdTinkerAlgorithm"
@@ -149,27 +149,27 @@ def test_tttd_pipeline_section_sets_the_grid_once_for_every_stage() -> None:
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("discovery", report_type=recipe.report_type))
 
     assert isinstance(pipeline.samples, TTTDSamples)
-    assert isinstance(pipeline.sample2job, TTTDJobData)
+    assert isinstance(pipeline.jobs, TTTDJobData)
     grouping = pipeline.samples.grouping
     assert isinstance(grouping, TTTDGrouping)
     assert (grouping.groups_per_step, grouping.rollouts_per_group) == (2, 3)
-    assert (pipeline.sample2job.groups_per_step, pipeline.sample2job.rollouts_per_group) == (2, 3)
+    assert (pipeline.jobs.groups_per_step, pipeline.jobs.rollouts_per_group) == (2, 3)
     assert pipeline.samples.exclusive_sources, "each report owns its inference record"
     assert pipeline.samples.settings.accept_multi_turn_policy_samples
-    assert pipeline.sample2job.max_job_samples == 6
+    assert pipeline.jobs.max_job_samples == 6
     # Each stage keeps its parsed settings.
     assert pipeline.samples.settings == TTTDSettings(
         groups_per_step=2, rollouts_per_group=3, accept_multi_turn_policy_samples=True
     )
-    assert pipeline.sample2job.settings == JobsSettings()
+    assert pipeline.jobs.settings == JobsSettings()
 
 
 @pytest.mark.unit
 def test_tttd_default_grid_is_the_paper_grid() -> None:
     pipeline = TrainingPipeline.of(_recipe({"data": {}}).stages(), PipelineContext("discovery"))
 
-    assert isinstance(pipeline.sample2job, TTTDJobData)
-    assert (pipeline.sample2job.groups_per_step, pipeline.sample2job.rollouts_per_group) == (8, 64)
+    assert isinstance(pipeline.jobs, TTTDJobData)
+    assert (pipeline.jobs.groups_per_step, pipeline.jobs.rollouts_per_group) == (8, 64)
 
 
 @pytest.mark.unit
@@ -224,7 +224,7 @@ def test_the_trainer_refuses_tttd_job_samples_above_one_grid() -> None:
 @pytest.mark.unit
 def test_tttd_job_data_needs_the_tttd_sample_stage() -> None:
     with pytest.raises(PluginConfigError, match="TTTDJobData needs TTTDSamples"):
-        TTTDJobData.from_config({}, context=PipelineContext("discovery"), record2sample=NoSamples(), environ={})
+        TTTDJobData.from_config({}, context=PipelineContext("discovery"), samples=NoSamples(), environ={})
 
 
 @pytest.mark.unit

@@ -75,8 +75,8 @@ def test_the_recipe_names_one_class_for_each_service_and_the_example_names_only_
     # control and samples: a report with a score, one sample for each recorded run, and one run for each job.
     assert recipe.report_type is ScoredRolloutReport
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
-    assert (type(pipeline.samples), type(pipeline.sample2job)) == (RunSamples, TraceJobData)
-    assert pipeline.sample2job.job_samples == 1
+    assert (type(pipeline.samples), type(pipeline.jobs)) == (RunSamples, TraceJobData)
+    assert pipeline.jobs.job_samples == 1
     # training: the recipe's method, with the example's config.
     method = configured_component(recipe).method
     assert type(method) is ReasoningBank and method.settings.max_items_per_trace == 3

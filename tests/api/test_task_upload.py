@@ -37,7 +37,7 @@ class TaskReadingJobData(Jobs):
     accepts_imported_tasks = True
 
     @classmethod
-    def from_config(cls, config, *, context, record2sample, environ):
+    def from_config(cls, config, *, context, samples, environ):
         return cls(context, None, None)
 
     def make_job_data(self, samples, data_id):
@@ -48,12 +48,10 @@ class RecordOnlyJobData(TaskReadingJobData):
     accepts_imported_tasks = False
 
 
-def task_recipe(sample2job: type[Jobs] = TaskReadingJobData) -> Recipe:
+def task_recipe(jobs: type[Jobs] = TaskReadingJobData) -> Recipe:
     """A recipe that trains nothing, whose jobs class is ``sample2job``."""
     return Recipe(
-        pipeline_stages=PipelineSettings(
-            samples=PluginReference(NoSamples, {}), sample2job=PluginReference(sample2job, {})
-        )
+        pipeline_stages=PipelineSettings(samples=PluginReference(NoSamples, {}), jobs=PluginReference(jobs, {}))
     )
 
 

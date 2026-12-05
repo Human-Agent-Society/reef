@@ -85,15 +85,15 @@ class GEPARecipe(HarnessEvolutionRecipe):
         Raise ``RecipeConfigError`` when ``recipe.jobs.job-samples`` gives another size.
         """
         stages = super().stages()
-        sample2job = stages.sample2job
-        stage_class = sample2job.plugin_class
+        jobs = stages.jobs
+        stage_class = jobs.plugin_class
         try:
             method = HarnessAlgorithm.reference(self.evolution.method, setting="evolution.method")
             if method.plugin_class is not GEPA or not issubclass(stage_class, TraceJobData):
                 # ``check_method`` refuses another method; a stage of another kind keeps its own job size.
                 return stages
             minibatch_size = GEPASettings.parse(method.config, plugin_class=GEPA).minibatch_size
-            configured = TraceJobDataSettings.parse(sample2job.config, plugin_class=stage_class).job_samples
+            configured = TraceJobDataSettings.parse(jobs.config, plugin_class=stage_class).job_samples
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
         if configured is not None and configured != minibatch_size:
@@ -103,5 +103,5 @@ class GEPARecipe(HarnessEvolutionRecipe):
                 "sets it from minibatch_size"
             )
         # The stage's config takes the hyphen and the field spelling of a key; the size goes in once.
-        config = {key: value for key, value in sample2job.config.items() if key.replace("-", "_") != "job_samples"}
-        return replace(stages, sample2job=replace(sample2job, config={**config, "job_samples": minibatch_size}))
+        config = {key: value for key, value in jobs.config.items() if key.replace("-", "_") != "job_samples"}
+        return replace(stages, jobs=replace(jobs, config={**config, "job_samples": minibatch_size}))

@@ -47,12 +47,12 @@ class TTTDJobData(Jobs):
     def __init__(
         self,
         context: PipelineContext,
-        record2sample: TTTDSamples,
+        samples: TTTDSamples,
         buffer_size: int | None,
         job_samples: int | None,
     ) -> None:
-        self.groups_per_step = record2sample.settings.groups_per_step
-        self.rollouts_per_group = record2sample.settings.rollouts_per_group
+        self.groups_per_step = samples.settings.groups_per_step
+        self.rollouts_per_group = samples.settings.rollouts_per_group
         super().__init__(
             context, buffer_size, job_samples, max_job_samples=self.groups_per_step * self.rollouts_per_group
         )
@@ -63,15 +63,15 @@ class TTTDJobData(Jobs):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Samples,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = cls.settings_type.parse(config, plugin_class=cls)
-        if not isinstance(record2sample, TTTDSamples):
+        if not isinstance(samples, TTTDSamples):
             raise PluginConfigError(
-                f"{cls.__name__} needs TTTDSamples as record2sample, not {type(record2sample).__name__}"
+                f"{cls.__name__} needs TTTDSamples as its samples class, not {type(samples).__name__}"
             )
-        stage = cls(context, record2sample, settings.buffer_size, settings.job_samples)
+        stage = cls(context, samples, settings.buffer_size, settings.job_samples)
         stage.settings = settings
         return stage
 

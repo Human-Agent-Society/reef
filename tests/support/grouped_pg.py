@@ -104,7 +104,7 @@ class GroupedPolicyJobData(Jobs):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Samples,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = JobsSettings.parse(config, plugin_class=cls)
@@ -121,5 +121,5 @@ def grouped_policy_pipeline(
     return TrainingPipeline(
         context,
         samples=ComparisonSetSamples(context),
-        sample2job=GroupedPolicyJobData(context, buffer_size, job_samples),
+        jobs=GroupedPolicyJobData(context, buffer_size, job_samples),
     )

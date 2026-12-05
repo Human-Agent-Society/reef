@@ -53,9 +53,7 @@ class OpenClawRLJobData(Jobs):
 
     settings_type: ClassVar[type[OpenClawRLJobSettings]] = OpenClawRLJobSettings
 
-    def __init__(
-        self, context: PipelineContext, settings: OpenClawRLJobSettings, record2sample: OpenClawRLSamples
-    ) -> None:
+    def __init__(self, context: PipelineContext, settings: OpenClawRLJobSettings, samples: OpenClawRLSamples) -> None:
         super().__init__(context, settings.buffer_size, settings.job_samples)
         self.settings = settings
         # What the judge actually saw goes to the PRM record file, one line
@@ -64,7 +62,7 @@ class OpenClawRLJobData(Jobs):
         # no logging, so anything below WARNING is discarded.
         record_file = settings.prm_record_file.strip()
         self.record_path = pathlib.Path(record_file) if record_file else None
-        self.openclawrl_judging = record2sample.openclawrl_judging
+        self.openclawrl_judging = samples.openclawrl_judging
 
     @classmethod
     def from_config(
@@ -72,15 +70,15 @@ class OpenClawRLJobData(Jobs):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Samples,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = cls.settings_type.parse(config, plugin_class=cls)
-        if not isinstance(record2sample, OpenClawRLSamples):
+        if not isinstance(samples, OpenClawRLSamples):
             raise PluginConfigError(
-                f"{cls.__name__} needs OpenClawRLSamples as record2sample, not {type(record2sample).__name__}"
+                f"{cls.__name__} needs OpenClawRLSamples as its samples class, not {type(samples).__name__}"
             )
-        return cls(context, settings, record2sample)
+        return cls(context, settings, samples)
 
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
         turns = tuple(sample for sample in samples if isinstance(sample, TrajectorySample))

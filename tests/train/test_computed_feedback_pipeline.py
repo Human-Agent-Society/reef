@@ -113,7 +113,7 @@ class _ToyProcessor(TrainingPipeline):
         super().__init__(
             context,
             samples=_ToySamples(_ToyJudging(), worker),
-            sample2job=ToyJobData(context, None, None),
+            jobs=ToyJobData(context, None, None),
         )
 
 

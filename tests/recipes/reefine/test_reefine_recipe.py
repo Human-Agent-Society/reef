@@ -62,7 +62,7 @@ def test_the_recipe_class_names_one_class_for_each_service() -> None:
     built = load_recipe(ReefineRecipe, {"evolution": evolution(agent=None)}, {})
     assert isinstance(built, ReefineRecipe) and built.report_type is ScoredRolloutReport
     stages = built.stages()
-    assert (stages.samples.plugin_class, stages.sample2job.plugin_class) == (TraceSamples, TraceJobData)
+    assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (TraceSamples, TraceJobData)
     assert isinstance(configured_component(built).method, ReefineMethod)
     assert built.harness_settings().policy is FloorPolicy
     # The policy is a default: a deployment that sets compare gets Reef's compare policy, with Reefine's scorer.
@@ -125,7 +125,7 @@ def test_evolution_overrides_and_training_fields_remain_available(tmp_path: Path
         {},
     )
     assert isinstance(built, ReefineRecipe)
-    assert built.training_mode == "manual" and built.stages().sample2job.config == {"batch_size": 3}
+    assert built.training_mode == "manual" and built.stages().jobs.config == {"batch_size": 3}
     assert built.seed == HarnessTree({"rules.md": "Answer in one line.\n"})
     assert isinstance(built.activation_rule(), NeverActivate)
     assert built.evaluation_settings.policy == "compare" and isinstance(

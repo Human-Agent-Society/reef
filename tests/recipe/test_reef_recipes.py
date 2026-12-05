@@ -109,7 +109,7 @@ def test_dotted_recipe_rejects_bad_references(reference: str, match: str) -> Non
 
 
 @pytest.mark.parametrize(
-    ("recipe", "name", "sample2job_type", "objective", "report_type"),
+    ("recipe", "name", "jobs_type", "objective", "report_type"),
     [
         (Recipe(), "recipe", NoJobData, None, None),
         (
@@ -140,14 +140,14 @@ def test_dotted_recipe_rejects_bad_references(reference: str, match: str) -> Non
     ],
 )
 def test_concrete_recipe_builds_its_processor_objective_and_report_type(
-    recipe, name, sample2job_type, objective, report_type
+    recipe, name, jobs_type, objective, report_type
 ) -> None:
     trainer = recipe_trainer(recipe, live_objects(), "math", memory_records("math"), root=STUB_ROOT)
 
     assert recipe.name == name
     assert recipe.report_type is report_type
     assert type(trainer.pipeline) is TrainingPipeline
-    assert isinstance(trainer.pipeline.sample2job, sample2job_type)
+    assert isinstance(trainer.pipeline.jobs, jobs_type)
     if objective is None:
         assert trainer.job_loop is None
     else:
@@ -279,8 +279,8 @@ def test_recipe_factory_keeps_method_configuration_inside_recipe() -> None:
     )
 
     assert isinstance(recipe, TTTDRecipe)
-    record2sample = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).samples
-    assert (record2sample.settings.groups_per_step, record2sample.settings.rollouts_per_group) == (2, 3)
+    samples = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).samples
+    assert (samples.settings.groups_per_step, samples.settings.rollouts_per_group) == (2, 3)
 
 
 def test_recipe_factory_refuses_a_stage_setting_in_the_recipe_config() -> None:
@@ -308,7 +308,7 @@ def test_recipe_config_routes_sections_to_their_consumers() -> None:
     )
     recipe = build_recipe(settings["implementation"], {}, config=settings)
 
-    assert recipe.stages().sample2job.config == {"buffer_size": 4}
+    assert recipe.stages().jobs.config == {"buffer_size": 4}
 
 
 def test_recipe_config_requires_implementation(tmp_path) -> None:
@@ -429,7 +429,7 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
         expected_family = resolve_objective(
             recipe_type.default_parameters()["trajectory"]["objective"], declared
         ).loss_family
-        assert recipe_type.pipeline_spec().sample2job is not NoJobData
+        assert recipe_type.pipeline_spec().jobs is not NoJobData
         if recipe_type is TTTDRecipe:
             batch = JobData(
                 "b",
@@ -467,5 +467,5 @@ def test_opd_recipe_uses_configured_runtime() -> None:
         },
     )
     assert isinstance(recipe, OPDRecipe)
-    sample2job = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).sample2job
-    assert (sample2job.job_samples, sample2job.buffer_size) == (4, 16)
+    jobs = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).jobs
+    assert (jobs.job_samples, jobs.buffer_size) == (4, 16)

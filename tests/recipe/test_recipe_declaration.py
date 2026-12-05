@@ -184,7 +184,7 @@ def test_the_declared_classes_are_what_each_service_reads() -> None:
     # control: the report type.
     assert recipe.report_type is ScoredReport
     # samples and control: the two stages.
-    assert DeclaredRecipe.pipeline_spec() == PipelineSpec(samples=KeptRuns, sample2job=NewestFirst)
+    assert DeclaredRecipe.pipeline_spec() == PipelineSpec(samples=KeptRuns, jobs=NewestFirst)
     # training: each job names the algorithm, and each backend imports its class by reference.
     assert DeclaredRecipe.default_parameters() == {"trajectory": {"objective": "mine"}, "task": {"objective": "mine"}}
     assert DeclaredRecipe.objectives == {
@@ -324,7 +324,7 @@ def test_a_stage_reads_its_settings_without_a_constructor_of_its_own() -> None:
     }
     pipeline = OfflinePipeline(load_recipe(DeclaredRecipe, config, {}))
     assert pipeline.pipeline.samples.settings == KeptRunsSettings(min_score=0.8)
-    assert pipeline.pipeline.sample2job.settings == NewestFirstSettings(job_samples=2)
+    assert pipeline.pipeline.jobs.settings == NewestFirstSettings(job_samples=2)
     for question, score in (("a", 0.9), ("b", 0.7), ("c", 1.0)):
         receipt = pipeline.call([{"role": "user", "content": question}], "answer")
         pipeline.report([receipt], score=score)
@@ -372,8 +372,8 @@ def test_a_stage_refuses_a_setting_that_its_settings_type_does_not_have() -> Non
 
 def test_a_recipe_without_declarations_makes_no_sample_and_names_no_algorithm() -> None:
     # The data of a job has a default, the samples as they come: a recipe names a jobs class only to arrange them.
-    assert WeightTrainingRecipe.pipeline_spec() == PipelineSpec(samples=NoSamples, sample2job=DistillJobData)
-    assert Recipe.pipeline_spec() == PipelineSpec(samples=NoSamples, sample2job=NoJobData)
+    assert WeightTrainingRecipe.pipeline_spec() == PipelineSpec(samples=NoSamples, jobs=DistillJobData)
+    assert Recipe.pipeline_spec() == PipelineSpec(samples=NoSamples, jobs=NoJobData)
     assert WeightTrainingRecipe.default_parameters() == {}
     assert WeightTrainingRecipe.objectives == {}
 
@@ -391,13 +391,13 @@ def test_a_hook_that_a_recipe_still_overrides_wins() -> None:
 
         @classmethod
         def pipeline_spec(cls) -> PipelineSpec:
-            return PipelineSpec(samples=ReportSamples, sample2job=DistillJobData)
+            return PipelineSpec(samples=ReportSamples, jobs=DistillJobData)
 
         @classmethod
         def default_parameters(cls) -> Mapping[SampleKind, Mapping[str, Any]]:
             return {"trajectory": {"objective": "other"}}
 
-    assert OldStyle.pipeline_spec().sample2job is DistillJobData
+    assert OldStyle.pipeline_spec().jobs is DistillJobData
     assert OldStyle.default_parameters() == {"trajectory": {"objective": "other"}}
     assert OldStyle.objectives == {"slime": RecipeObjectives({"other": "pkg.module:Other"})}
 

@@ -104,8 +104,8 @@ def test_the_example_loads_the_recipe_s_stages_and_the_sft_objective(environment
     assert pipeline.recipe.report_type is RunReport
     assert isinstance(pipeline.pipeline.samples, PassedRuns)
     assert pipeline.pipeline.samples.settings.min_score == 1.0
-    assert isinstance(pipeline.pipeline.sample2job, DistillJobData)
-    assert pipeline.pipeline.sample2job.job_samples == 4
+    assert isinstance(pipeline.pipeline.jobs, DistillJobData)
+    assert pipeline.pipeline.jobs.job_samples == 4
 
 
 @pytest.mark.unit

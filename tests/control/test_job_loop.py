@@ -539,7 +539,7 @@ def test_the_pipeline_learns_a_jobs_outcome_exactly_when_the_commit_of_its_end_s
         return TrainingPipeline(
             context,
             samples=stages[-1],
-            sample2job=ThresholdJobData(context, None, 1),
+            jobs=ThresholdJobData(context, None, 1),
         )
 
     trainer = Trainer.build(
@@ -618,9 +618,7 @@ def test_an_sft_job_and_then_an_rl_job_each_take_the_parameters_of_their_request
     trainer = Trainer.build(
         "math",
         session.records,
-        pipeline_factory=lambda context: TrainingPipeline(
-            context, sample2job=TrajectoryAndTaskJobData(context, None, 1)
-        ),
+        pipeline_factory=lambda context: TrainingPipeline(context, jobs=TrajectoryAndTaskJobData(context, None, 1)),
         # The job's tasks are in the task file store of the samples' data store, so the job loop reads them there.
         job_loop=JobLoop(component, scenario="math", data_store=samples.data),
         training_mode="manual",
@@ -659,9 +657,7 @@ def test_a_task_in_a_train_benchmark_and_an_eval_benchmark_trains_once(component
     trainer = Trainer.build(
         "math",
         session.records,
-        pipeline_factory=lambda context: TrainingPipeline(
-            context, sample2job=TrajectoryAndTaskJobData(context, None, 1)
-        ),
+        pipeline_factory=lambda context: TrainingPipeline(context, jobs=TrajectoryAndTaskJobData(context, None, 1)),
         job_loop=JobLoop(component, scenario="math", data_store=data),
         samples=samples.for_trainer(""),
         job_parameters={"task": {"objective": "provided:Objective"}},

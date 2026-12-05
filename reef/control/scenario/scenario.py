@@ -59,15 +59,13 @@ class Scenario:
         recovered_head_record: CommitRecord | None = None,
         experiment_observer: CommitExperimentObserver | None = None,
         training_requests: ScenarioTrainingRequests | None = None,
-        record2sample_config: Mapping[str, Mapping[str, Any]] | None = None,
+        samples_config: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         #: The scenario's training requests; None for a scenario built without a training request queue, which takes
         #: no request.
         self.training_requests = training_requests
-        #: The scenario's ``ScenarioSettings.record2sample_config`` that its trainers were built with.
-        self.record2sample_config: Mapping[str, Mapping[str, Any]] = (
-            {} if record2sample_config is None else record2sample_config
-        )
+        #: The scenario's ``ScenarioSettings.samples_config`` that its trainers were built with.
+        self.samples_config: Mapping[str, Mapping[str, Any]] = {} if samples_config is None else samples_config
         self.operations = OperationMetrics(
             ("ingest/write", "serve/request"),
             counters=(
@@ -275,7 +273,7 @@ class Scenario:
             raise ValueError("training_mode must be 'auto' or 'manual'")
         stepping = self.stepping_trainers()
         unsupported = [
-            f"{component_trainer.component} ({type(component_trainer.trainer.pipeline.sample2job).__name__})"
+            f"{component_trainer.component} ({type(component_trainer.trainer.pipeline.jobs).__name__})"
             for component_trainer in stepping
             if training_mode not in component_trainer.trainer.pipeline.supported_training_modes
         ]

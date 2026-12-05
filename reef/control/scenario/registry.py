@@ -369,8 +369,8 @@ class ScenarioRegistry:
             current.set_serving_config(config)
             return current
 
-    def set_record2sample_config(self, scenario: str, config: Mapping[str, Mapping[str, Any]]) -> Scenario:
-        """Store ``config`` as the ``ScenarioSettings.record2sample_config`` of an existing scenario, and load the
+    def set_samples_config(self, scenario: str, config: Mapping[str, Mapping[str, Any]]) -> Scenario:
+        """Store ``config`` as the ``ScenarioSettings.samples_config`` of an existing scenario, and load the
         scenario again, so that its trainers build their samples classes with it.
 
         The new instance recovers as a restart does: each trainer reads the records after its committed progress
@@ -383,18 +383,18 @@ class ScenarioRegistry:
         """
         with self.lock_for(scenario):
             settings = self._storage.read_settings(scenario)
-            changed = replace(settings, record2sample_config=config)
+            changed = replace(settings, samples_config=config)
             try:
                 current = self.require(scenario)
             except (PluginConfigError, RecipeConfigError):
-                return self.replace_refused_record2sample_config(scenario, settings, changed)
+                return self.replace_refused_samples_config(scenario, settings, changed)
             trainers = {component_trainer.component for component_trainer in current.trainers}
-            unknown = sorted(set(changed.record2sample_config) - trainers)
+            unknown = sorted(set(changed.samples_config) - trainers)
             if unknown:
                 raise ValueError(
-                    f"record2sample_config names {unknown}; scenario {scenario!r} has trainers for {sorted(trainers)}"
+                    f"samples_config names {unknown}; scenario {scenario!r} has trainers for {sorted(trainers)}"
                 )
-            if changed.record2sample_config == current.record2sample_config:
+            if changed.samples_config == current.samples_config:
                 return current
             self._storage.write_settings(scenario, changed)
             try:
@@ -404,10 +404,10 @@ class ScenarioRegistry:
                 # A stored config that no instance builds with would fail every later load.
                 self._storage.write_settings(scenario, settings)
                 if isinstance(exc, RecipeConfigError):
-                    raise ValueError(f"scenario {scenario!r} refused record2sample_config: {exc}") from exc
+                    raise ValueError(f"scenario {scenario!r} refused samples_config: {exc}") from exc
                 raise
 
-    def replace_refused_record2sample_config(
+    def replace_refused_samples_config(
         self, scenario: str, settings: ScenarioSettings, changed: ScenarioSettings
     ) -> Scenario:
         """Store ``changed`` in place of ``settings``, whose samples config the scenario refuses to load
@@ -419,16 +419,16 @@ class ScenarioRegistry:
             current = self.require(scenario)
         except (PluginConfigError, RecipeConfigError) as exc:
             self._storage.write_settings(scenario, settings)
-            raise ValueError(f"scenario {scenario!r} refused record2sample_config: {exc}") from exc
+            raise ValueError(f"scenario {scenario!r} refused samples_config: {exc}") from exc
         trainers = {component_trainer.component for component_trainer in current.trainers}
-        unknown = sorted(set(changed.record2sample_config) - trainers)
+        unknown = sorted(set(changed.samples_config) - trainers)
         if unknown:
             self._storage.write_settings(scenario, settings)
             dropped = self.remove(scenario)
             if dropped is not None:
                 dropped.close()
             raise ValueError(
-                f"record2sample_config names {unknown}; scenario {scenario!r} has trainers for {sorted(trainers)}"
+                f"samples_config names {unknown}; scenario {scenario!r} has trainers for {sorted(trainers)}"
             )
         return current
 

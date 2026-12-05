@@ -393,7 +393,7 @@ def test_manual_runs_the_request_of_a_stage_that_reads_requests(records, build, 
             return JobData(data_id, tuple(samples))
 
     def request_pipeline(context, job_samples=None):
-        return TrainingPipeline(context, sample2job=RequestJobData(context, None, job_samples))
+        return TrainingPipeline(context, jobs=RequestJobData(context, None, job_samples))
 
     with pytest.raises(NotImplementedError, match="training_mode='auto'"):
         request_pipeline(PipelineContext("s"))
@@ -424,7 +424,7 @@ def test_missing_mode_implementation_fails_at_processor_initialization():
 
     context = PipelineContext("s", training_mode="manual")
     with pytest.raises(NotImplementedError, match="AutoOnlyJobData does not implement training_mode='manual'"):
-        TrainingPipeline(context, sample2job=AutoOnlyJobData(context, None, None))
+        TrainingPipeline(context, jobs=AutoOnlyJobData(context, None, None))
     # The default job data trains nothing, so it is automatic only and a manual recipe has to name its own.
     with pytest.raises(NotImplementedError, match="does not implement training_mode='manual'"):
         TrainingPipeline(context)
@@ -442,7 +442,7 @@ def test_a_weight_stage_in_manual_trains_the_samples_that_a_request_names():
     pipeline = TrainingPipeline(
         context,
         samples=InferenceSamples(),
-        sample2job=WeightJobData(context, None, None),
+        jobs=WeightJobData(context, None, None),
     )
     pipeline.push(inference("a"))
     pipeline.push(inference("b"))
@@ -486,7 +486,7 @@ def test_status_shows_how_far_a_partly_filled_batch_still_has_to_go():
     pipeline = TrainingPipeline(
         context,
         samples=InferenceSamples(),
-        sample2job=CountedJobData(context, 6, None),
+        jobs=CountedJobData(context, 6, None),
     )
     assert pipeline.status() == {"ready_samples": 0, "buffer_size": 6}
     for index in range(3):
@@ -513,7 +513,7 @@ def test_processor_uses_shared_data_and_one_batch_assembly_hook(records, build, 
         return TrainingPipeline(
             context,
             samples=InferenceSamples(),
-            sample2job=TrajectoryJobData(context, None, job_samples),
+            jobs=TrajectoryJobData(context, None, job_samples),
         )
 
     backend = RecordingComponent()

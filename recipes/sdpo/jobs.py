@@ -83,14 +83,12 @@ class SDPOJobData(Jobs):
     settings_type = SDPODemonstrationSettings
     settings: SDPODemonstrationSettings
 
-    def __init__(
-        self, context: PipelineContext, settings: SDPODemonstrationSettings, record2sample: SDPOSamples
-    ) -> None:
-        grid = record2sample.settings.groups_per_step * record2sample.settings.rollouts_per_group
+    def __init__(self, context: PipelineContext, settings: SDPODemonstrationSettings, samples: SDPOSamples) -> None:
+        grid = samples.settings.groups_per_step * samples.settings.rollouts_per_group
         # One job's data is one grid: a larger job_samples would mix the coordinates of two grids.
         super().__init__(context, settings.buffer_size, settings.job_samples, max_job_samples=grid)
         self.settings = settings
-        self.samples_settings = record2sample.settings
+        self.samples_settings = samples.settings
 
     @classmethod
     def from_config(
@@ -98,15 +96,15 @@ class SDPOJobData(Jobs):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Samples,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = cls.settings_type.parse(config, plugin_class=cls)
-        if not isinstance(record2sample, SDPOSamples):
+        if not isinstance(samples, SDPOSamples):
             raise PluginConfigError(
-                f"{cls.__name__} needs SDPOSamples as record2sample, not {type(record2sample).__name__}"
+                f"{cls.__name__} needs SDPOSamples as its samples class, not {type(samples).__name__}"
             )
-        return cls(context, settings, record2sample)
+        return cls(context, settings, samples)
 
     def demonstration(self, sample: TrajectorySample, samples: Sequence[TrajectorySample]) -> str | None:
         """The demonstration for ``sample``: the reply of the first correct attempt at the same question, in

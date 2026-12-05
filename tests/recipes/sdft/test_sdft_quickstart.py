@@ -74,4 +74,4 @@ def test_a_report_with_a_demonstration_of_another_type_is_refused(pipeline) -> N
 @pytest.mark.unit
 def test_the_client_reports_as_many_calls_for_a_step_as_a_job_holds(pipeline) -> None:
     client = (QUICKSTART / "client.py").read_text(encoding="utf-8")
-    assert f"REPORTS_PER_STEP = {pipeline.pipeline.sample2job.job_samples}" in client
+    assert f"REPORTS_PER_STEP = {pipeline.pipeline.jobs.job_samples}" in client

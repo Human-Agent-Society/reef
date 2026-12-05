@@ -144,7 +144,7 @@ def _samples(**config: Any) -> SFTSamples:
 
 def _pipeline(**config: Any) -> TrainingPipeline:
     context = PipelineContext("science", TeacherContextReport)
-    return TrainingPipeline(context, samples=_samples(**config), sample2job=DistillJobData(context, 1, None))
+    return TrainingPipeline(context, samples=_samples(**config), jobs=DistillJobData(context, 1, None))
 
 
 def _pipeline_with_report() -> TrainingPipeline:
@@ -351,8 +351,8 @@ def test_sft_recipe_resolves_by_dotted_reference_and_builds_its_stages() -> None
     assert isinstance(pipeline.samples, SFTSamples)
     assert pipeline.samples.settings == SFTSettings(target="response", max_tokens=8)
     assert (pipeline.samples.target, pipeline.samples.max_tokens) == ("response", 8)
-    assert isinstance(pipeline.sample2job, DistillJobData)
-    assert pipeline.sample2job.buffer_size == 256
+    assert isinstance(pipeline.jobs, DistillJobData)
+    assert pipeline.jobs.buffer_size == 256
 
 
 @pytest.mark.unit
@@ -532,12 +532,12 @@ def test_a_long_sample_is_left_out_and_a_template_that_changes_earlier_turns_tra
 
 @pytest.mark.unit
 def test_the_sft_recipe_takes_uploaded_trajectories_as_rendered_samples(tokenizer: TurnTokenizer) -> None:
-    assert SFTRecipe.pipeline_spec().sample2job is SFTJobData and SFTJobData.accepts_trajectories
+    assert SFTRecipe.pipeline_spec().jobs is SFTJobData and SFTJobData.accepts_trajectories
     context = PipelineContext("science", TeacherContextReport)
     pipeline = TrainingPipeline(
         context,
         samples=_samples(),
-        sample2job=SFTJobData(context, None, 1),
+        jobs=SFTJobData(context, None, 1),
     )
     samples = pipeline.store.store
     metadata = {"kind": "trajectory", "scenarios": {"science": "train"}}

@@ -43,7 +43,7 @@ def test_the_recipe_binds_processor_and_grouped_machinery():
     from recipes.beta.coral.jobs import CoralJobData
     from recipes.beta.coral.samples import CoralSamples
 
-    assert (stages.samples, stages.sample2job) == (CoralSamples, CoralJobData)
+    assert (stages.samples, stages.jobs) == (CoralSamples, CoralJobData)
     assert recipe_cls.default_parameters()["trajectory"] == {"objective": "tttd"}
 
 
@@ -74,10 +74,10 @@ def test_example_pipeline_section_builds_the_coral_stages():
     assert pipeline.samples.grouping.group_size == 2
     assert pipeline.samples.exclusive_sources, "each attempt owns its inference records"
     assert pipeline.samples.settings.accept_multi_turn_policy_samples
-    assert isinstance(pipeline.sample2job, CoralJobData)
+    assert isinstance(pipeline.jobs, CoralJobData)
     # Each stage keeps its parsed settings.
     assert pipeline.samples.settings.group_size == 2
-    assert pipeline.sample2job.settings.job_samples == pipeline.sample2job.job_samples == 4
+    assert pipeline.jobs.settings.job_samples == pipeline.jobs.job_samples == 4
 
 
 def test_default_group_size_is_four():

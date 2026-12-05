@@ -41,12 +41,12 @@ class GeneratedTaskJobData(DistillJobData):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Samples,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = cls.settings_type.parse(config, plugin_class=cls)
-        if not isinstance(record2sample, GeneratedTaskSamples):
-            raise PluginConfigError(f"{cls.__name__} needs GeneratedTaskSamples, not {type(record2sample).__name__}")
+        if not isinstance(samples, GeneratedTaskSamples):
+            raise PluginConfigError(f"{cls.__name__} needs GeneratedTaskSamples, not {type(samples).__name__}")
         stage = cls(context, buffer_size=settings.buffer_size, job_samples=settings.job_samples)
         stage.settings = settings
         return stage

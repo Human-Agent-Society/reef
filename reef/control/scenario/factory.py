@@ -255,7 +255,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
 
     The trainer writes the data of each job to ``live.data_store``.
 
-    Raise ``TypeError`` for a weight recipe whose class declares no ``sample2job`` stage. Raise
+    Raise ``TypeError`` for a weight recipe whose class declares no ``jobs`` stage. Raise
     ``RecipeConfigError`` for a harness recipe or a weight recipe when ``live`` has no component for its jobs.
     """
     job_component = None
@@ -268,7 +268,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
             )
         job_component = live.harness_component
     elif isinstance(recipe, WeightTrainingRecipe):
-        if type(recipe).pipeline_spec().sample2job is NoJobData:
+        if type(recipe).pipeline_spec().jobs is NoJobData:
             raise TypeError(
                 f"{type(recipe).__name__} names the jobs class NoJobData, which makes no job: name a Jobs subclass "
                 "in the attribute jobs, or remove the attribute to keep the default"
@@ -302,12 +302,12 @@ def scenario_report_type(recipe: Recipe) -> type[Report] | None:
     return shared_report_type(child.report_type for _, child in component_recipes(recipe))
 
 
-def with_record2sample_configs(
+def with_samples_configs(
     recipe: Recipe, components: ScenarioComponents, configs: Mapping[str, Mapping[str, Any]]
 ) -> Recipe:
     """``recipe`` with a scenario's own samples keys ``configs``, by component name
-    (``ScenarioSettings.record2sample_config``), over the samples config of each component's recipe
-    (``Recipe.with_record2sample_config``). ``build_trainers`` builds the scenario's trainers from the result.
+    (``ScenarioSettings.samples_config``), over the samples config of each component's recipe
+    (``Recipe.with_samples_config``). ``build_trainers`` builds the scenario's trainers from the result.
 
     ``components`` is what the scenario serves. Empty ``configs`` return ``recipe``. A composite gives each child
     the keys under the child's component name. Any other recipe takes the keys of the one component that its
@@ -320,17 +320,17 @@ def with_record2sample_configs(
         return replace(
             recipe,
             components={
-                component: child.with_record2sample_config(configs.get(component, {}))
+                component: child.with_samples_config(configs.get(component, {}))
                 for component, child in recipe.components.items()
             },
         )
     if len(components.names) > 1:
         raise RecipeConfigError(
             f"{type(recipe).__name__} serves components {list(components.names)}: only a composite recipe gives "
-            "each trainer its own record2sample config"
+            "each trainer its own samples config"
         )
     component = components.names[0] if components.names else RECORDS_COMPONENT
-    return recipe.with_record2sample_config(configs.get(component, {}))
+    return recipe.with_samples_config(configs.get(component, {}))
 
 
 def read_trainer_specs(recipe: Recipe, live: LiveObjects) -> TrainerSpec | ComponentTrainerSpecs:
@@ -607,9 +607,9 @@ class ScenarioFactory:
                 run_segment=store.training_run_position()[0] if store.durable else 0,
             )
             # The scenario's own samples keys (RFC #1362). The instance keeps them, so that a process that
-            # loaded the scenario can see that control changed them (``Scenario.record2sample_config``).
-            record2sample_config = self._storage.read_settings(name).record2sample_config
-            recipe = with_record2sample_configs(self._recipe, components, record2sample_config)
+            # loaded the scenario can see that control changed them (``Scenario.samples_config``).
+            samples_config = self._storage.read_settings(name).samples_config
+            recipe = with_samples_configs(self._recipe, components, samples_config)
             try:
                 trainers = build_trainers(
                     read_trainer_specs(recipe, self.live),
@@ -673,7 +673,7 @@ class ScenarioFactory:
                 recovered_head_record=head_record,
                 experiment_observer=experiment_observer,
                 training_requests=None if self._training_requests is None else self._training_requests.of(name),
-                record2sample_config=record2sample_config,
+                samples_config=samples_config,
             )
             # Each trainer reads its records from the start again and skips the consumed ones. A commit's record
             # progress is not a cursor here: it can name a sequence of a record store that came before the record

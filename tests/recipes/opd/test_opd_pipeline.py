@@ -35,7 +35,7 @@ def opd_pipeline(max_teacher_tokens: int = 0) -> TrainingPipeline:
     return TrainingPipeline(
         context,
         samples=OPDSamples(context, DistillSamplesSettings(max_teacher_tokens=max_teacher_tokens)),
-        sample2job=DistillJobData(context, 1, None),
+        jobs=DistillJobData(context, 1, None),
     )
 
 
@@ -118,7 +118,7 @@ def test_recipe_resolves_and_rejects_multiple_epochs() -> None:
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("math", TeacherContextReport))
     assert isinstance(pipeline.samples, OPDSamples)
     assert pipeline.samples.exclusive_sources, "each report owns its inference records"
-    assert isinstance(pipeline.sample2job, DistillJobData)
+    assert isinstance(pipeline.jobs, DistillJobData)
     assert OpdAlgorithm.rollout_unit == "sample"
     # A job's ``objective`` parameter ``opd`` resolves to the recipe's algorithm class.
     algorithm = resolve_objective("opd", OPD)

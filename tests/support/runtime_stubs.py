@@ -375,8 +375,8 @@ def job_sized_stages(
     A weight recipe needs ``pipeline.sample2job.config.job_samples``; a ``job_samples`` in ``section`` wins.
     """
     stages = {key: dict(value) for key, value in (section or {}).items()}
-    sample2job = stages.setdefault("sample2job", {})
-    sample2job["config"] = {"job_samples": job_samples, **sample2job.get("config", {})}
+    jobs = stages.setdefault("sample2job", {})
+    jobs["config"] = {"job_samples": job_samples, **jobs.get("config", {})}
     return PipelineSettings.from_setting(stages, spec=spec, environ={})
 
 

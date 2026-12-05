@@ -308,7 +308,7 @@ class SlotJobData(Jobs):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Samples,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = JobsSettings.parse(config, plugin_class=cls)
@@ -320,12 +320,12 @@ class SlotJobData(Jobs):
 
 # Each recipe builds its two stages. These specs name the same stages, as the recipe would.
 
-THRESHOLD_STAGES = PipelineSpec(samples=ThresholdSamples, sample2job=ThresholdJobData)
-SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, sample2job=SlotJobData)
-ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, sample2job=SlotJobData)
-DISTILL_STAGES = PipelineSpec(samples=DistillSamples, sample2job=DistillJobData)
+THRESHOLD_STAGES = PipelineSpec(samples=ThresholdSamples, jobs=ThresholdJobData)
+SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, jobs=SlotJobData)
+ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, jobs=SlotJobData)
+DISTILL_STAGES = PipelineSpec(samples=DistillSamples, jobs=DistillJobData)
 #: The harness-evolution pipeline of reported traces.
-TRACE_STAGES = PipelineSpec(samples=TraceSamples, sample2job=TraceJobData)
+TRACE_STAGES = PipelineSpec(samples=TraceSamples, jobs=TraceJobData)
 
 
 @dataclass(frozen=True)
@@ -415,7 +415,7 @@ class ToyJobData(Jobs):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Samples,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = JobsSettings.parse(config, plugin_class=cls)
@@ -426,7 +426,7 @@ class ToyJobData(Jobs):
 
 
 #: Trains the judged records of ``ToyJudging``.
-TOY_COMPUTED_STAGES = PipelineSpec(samples=ToySamples, sample2job=ToyJobData)
+TOY_COMPUTED_STAGES = PipelineSpec(samples=ToySamples, jobs=ToyJobData)
 
 
 def turn(record_id: str, *, version: str, completes: str | None = None, track: bool = True) -> AgentRecord:
@@ -672,7 +672,7 @@ def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
             "max_teacher_tokens": 18432,
         },
     )
-    distill = stage_configs(record2sample={"max_teacher_tokens": 30})
+    distill = stage_configs(samples={"max_teacher_tokens": 30})
     return {
         "ungrouped": (ungrouped_stream(), ungrouped_steps()),
         "ungrouped_reload": (ungrouped_stream(), [*ungrouped_steps()[:5], RELOAD, *ungrouped_steps()[5:]]),
@@ -685,18 +685,18 @@ def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
             ordered_steps(),
         ),
         "tttd": (
-            StreamRun(TTTDRecipe.pipeline_spec(), stage_configs(record2sample=grid), TTTDGroupedRolloutReport),
+            StreamRun(TTTDRecipe.pipeline_spec(), stage_configs(samples=grid), TTTDGroupedRolloutReport),
             tttd_steps(),
         ),
         "coral": (
-            StreamRun(CoralRecipe.pipeline_spec(), stage_configs(record2sample={"group_size": 2})),
+            StreamRun(CoralRecipe.pipeline_spec(), stage_configs(samples={"group_size": 2})),
             coral_steps(),
         ),
         "distill_overflow": (StreamRun(DISTILL_STAGES, distill, TeacherContextReport), distill_steps()),
         "sdpo": (StreamRun(SDPORecipe.pipeline_spec(), sdpo, SDPOReport), sdpo_steps()),
         "computed_exact_version": (StreamRun(TOY_COMPUTED_STAGES, job_samples=2), computed_steps()),
         "computed_window": (
-            StreamRun(TOY_COMPUTED_STAGES, stage_configs(record2sample={"max_artifact_lag": 1}), job_samples=2),
+            StreamRun(TOY_COMPUTED_STAGES, stage_configs(samples={"max_artifact_lag": 1}), job_samples=2),
             computed_steps(),
         ),
         "trace_manual_cap": (

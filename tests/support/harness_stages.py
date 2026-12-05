@@ -34,7 +34,7 @@ def reports_pipeline(
     return TrainingPipeline(
         context,
         samples=TraceSamples(context),
-        sample2job=TraceJobData(context, buffer_size, job_samples),
+        jobs=TraceJobData(context, buffer_size, job_samples),
     )
 
 
@@ -45,5 +45,5 @@ def records_pipeline(
     return TrainingPipeline(
         context,
         samples=InferenceSamples(),
-        sample2job=TraceJobData(context, buffer_size, job_samples),
+        jobs=TraceJobData(context, buffer_size, job_samples),
     )
