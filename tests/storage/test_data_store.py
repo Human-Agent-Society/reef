@@ -50,7 +50,8 @@ from reef.storage.scenario.record_items import (
     record_item,
     stored_evaluation_call,
 )
-from reef.storage.sql.data.store import USES_TABLE, PostgresDataStore, SQLiteDataStore
+from reef.storage.sql.data.schema import USES_TABLE
+from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.data.trajectory_nodes import TrajectoryNodes
 from reef.storage.sql.setup import prefix_upper_bound
 
