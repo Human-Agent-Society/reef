@@ -457,11 +457,7 @@ class ServiceSettings:
     evaluation_pin_task_files: bool = config_option(
         False,
         public_path=("evaluation", "pin_task_files"),
-        help=(
-            "Use the task files selected at evaluation acceptance for all attempts of that "
-            "evaluation. Startup refuses true with an evaluation.task-template-builder that does not "
-            "override build_for_version."
-        ),
+        help=("Use the task files selected at evaluation acceptance for all attempts of that evaluation."),
     )
     agent_record_dir: str = config_option(
         ".reef/agent-record",
@@ -786,12 +782,11 @@ class ServiceSettings:
         if not isinstance(self.evaluation_pin_task_files, bool):
             raise ValueError("evaluation.pin_task_files must be true or false")
         if self.evaluation_task_template_builder is not None:
-            reference = TaskTemplateBuilder.reference(
-                self.evaluation_task_template_builder, setting="evaluation.task_template_builder"
+            TaskTemplateBuilder.referenced_class(
+                TaskTemplateBuilder.reference(
+                    self.evaluation_task_template_builder, setting="evaluation.task_template_builder"
+                )
             )
-            builder = TaskTemplateBuilder.referenced_class(reference)
-            if self.evaluation_pin_task_files and not builder.supports_pinned_versions():
-                raise ValueError("evaluation.pin_task_files needs a template builder that overrides build_for_version")
         if isinstance(self.work_max_attempts, bool) or not isinstance(self.work_max_attempts, int):
             raise ValueError("storage.work_max_attempts must be an integer")
         if self.work_max_attempts < 1:

@@ -194,6 +194,9 @@ class UnreachableEndpoints(CandidateEndpoints):
     def task_directory(self, rollout: EvaluationRollout) -> Path:
         return Path("/tasks") / rollout.task_name
 
+    def task_version(self, rollout: EvaluationRollout) -> tuple[Path, str | None]:
+        return self.task_directory(rollout), rollout.task_digest
+
     @contextmanager
     def open(self, rollout: EvaluationRollout, served: ServedArtifact | None) -> Iterator[CandidateEndpoint]:
         raise ConnectionError("the candidate cannot be served")
@@ -1728,7 +1731,9 @@ class DeadlineBuilder(TaskTemplateBuilder):
         self.calls: list[str] = []
         self.cancelled = threading.Event()
 
-    async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
+    async def build_for_version(
+        self, owner: str | None, scenario: str, task_name: str, task_directory: Path, *, task_digest: str | None
+    ) -> None:
         self.calls.append(task_name)
         if self.behavior == "busy":
             if len(self.calls) == 1:
@@ -1765,7 +1770,9 @@ class RecordedBuilder(TaskTemplateBuilder):
     def __init__(self) -> None:
         self.builds: list[tuple[str, str, Path]] = []
 
-    async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
+    async def build_for_version(
+        self, owner: str | None, scenario: str, task_name: str, task_directory: Path, *, task_digest: str | None
+    ) -> None:
         self.builds.append((scenario, task_name, task_directory))
 
 
@@ -1819,34 +1826,15 @@ class OwnedEndpoints(OpenEndpoints):
 
 class OwnerBuilder(TaskTemplateBuilder):
     """A builder that finds templates by owner: it keeps ``(owner, scenario, task_name)`` of each build in ``builds``
-    and builds nothing. Its three-argument ``build`` fails the test, since the worker gives the owner."""
+    and builds nothing."""
 
     def __init__(self) -> None:
         self.builds: list[tuple[str | None, str, str]] = []
 
-    async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
-        raise AssertionError("the worker calls build_for_owner")
-
-    async def build_for_owner(self, owner: str | None, scenario: str, task_name: str, task_directory: Path) -> None:
+    async def build_for_version(
+        self, owner: str | None, scenario: str, task_name: str, task_directory: Path, *, task_digest: str | None
+    ) -> None:
         self.builds.append((owner, scenario, task_name))
-
-
-class OwnerDockerfileBuilder(DockerfileTemplateBuilder):
-    """The Dockerfile builder with legacy owner-based registry selection."""
-
-    async def build_for_owner(self, owner: str | None, scenario: str, task_name: str, task_directory: Path) -> None:
-        pass
-
-
-class CustomDockerfileBuilder(DockerfileTemplateBuilder):
-    """The Dockerfile builder with a legacy name-based build."""
-
-    async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
-        raise AssertionError("pinned work must skip the legacy build")
-
-
-class InheritedDockerfileBuilder(DockerfileTemplateBuilder):
-    """The Dockerfile builder with the default build hooks."""
 
 
 @pytest.mark.unit
@@ -1885,7 +1873,7 @@ def test_a_template_item_builds_for_the_owner_of_the_scenarios_record_and_never_
 def test_a_template_item_gives_the_builder_its_pinned_task_digest(tmp_path):
     versions = []
 
-    class VersionBuilder(OwnerDockerfileBuilder):
+    class VersionBuilder(DockerfileTemplateBuilder):
         async def build_for_version(self, owner, scenario, task_name, task_directory, *, task_digest):
             versions.append((owner, task_name, task_digest))
 
@@ -1910,49 +1898,24 @@ def test_a_template_item_gives_the_builder_its_pinned_task_digest(tmp_path):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("builder_type", [OwnerBuilder, OwnerDockerfileBuilder, CustomDockerfileBuilder])
-def test_a_queued_pinned_template_never_uses_a_legacy_builder(tmp_path, builder_type):
-    class VersionEndpoints(OwnedEndpoints):
-        def task_version(self, rollout):
-            return self.task_directory(rollout), rollout.task_digest
-
-    queue = memory_coordination().work_queue
-    owner = "workspace-7"
-    value = replace(e2b_rollout(), owner=owner, task_digest="1" * 64)
-    item_id = template_item_id(value.evaluation_id, value.task_index)
-    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
-    builder = builder_type()
-    worker = TaskTemplateWorker(queue, VersionEndpoints(tmp_path / "tasks", owner), builder, worker_id="w")
-    assert worker.run_once() is True
-    item = queue.read(EVALUATIONS_QUEUE, item_id)
-    assert (item.state, item.attempt_count) == ("failed", 1)
-    assert "does not support pinned task files" in str(item.error)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("returns_mismatch", [False, True])
-def test_a_pinned_rollout_refuses_name_only_or_mismatched_resolution(tmp_path, returns_mismatch):
+def test_a_pinned_rollout_refuses_a_mismatched_resolution(tmp_path):
     class WrongVersionEndpoints(OwnedEndpoints):
         def task_version(self, rollout):
             return self.task_directory(rollout), "0" * 64
 
-    endpoint_type = WrongVersionEndpoints if returns_mismatch else OwnedEndpoints
-    endpoints = endpoint_type(tmp_path, "workspace-7")
+    endpoints = WrongVersionEndpoints(tmp_path, "workspace-7")
     worker = EvaluationRolloutWorker(memory_coordination().work_queue, endpoints, worker_id="w")
     value = replace(rollout(), task_digest="1" * 64)
-    message = "returned different files" if returns_mismatch else "does not support pinned task files"
-    with pytest.raises(ItemFailedError, match=message):
+    with pytest.raises(ItemFailedError, match="returned different files"):
         worker.score(value, threading.Event(), 1)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("pinned", [False, True])
-@pytest.mark.parametrize(
-    "resolver", ["base", "legacy", "inherited_legacy", "version", "explicit", "legacy_after_version"]
-)
+@pytest.mark.parametrize("resolver", ["base", "explicit"])
 def test_template_and_trial_resolve_the_same_local_task(tmp_path, pinned, resolver):
-    current, custom, explicit, admitted = (tmp_path / name for name in ("current", "custom", "explicit", "admitted"))
-    for directory in (current, custom, explicit, admitted):
+    current, explicit, admitted = (tmp_path / name for name in ("current", "explicit", "admitted"))
+    for directory in (current, explicit, admitted):
         directory.mkdir()
         (directory / "task.toml").write_text("")
 
@@ -1961,34 +1924,13 @@ def test_template_and_trial_resolve_the_same_local_task(tmp_path, pinned, resolv
 
         open = OpenEndpoints.open
 
-    class NameBasedEndpoints(Endpoints):
-        """Endpoints whose legacy resolver always selects the custom directory."""
-
-        def task_directory(self, rollout):
-            return custom
-
-    class InheritedNameBasedEndpoints(NameBasedEndpoints):
-        """Endpoints that inherit the custom legacy resolver."""
-
-    class VersionEndpoints(NameBasedEndpoints):
-        """Endpoints that delegate explicit version resolution to the built-in resolver."""
-
-        def task_version(self, rollout):
-            return super().task_version(rollout)
-
-    class ExplicitVersionEndpoints(NameBasedEndpoints):
+    class ExplicitVersionEndpoints(Endpoints):
         """Endpoints that resolve unpinned versions to their own directory and known digest."""
 
         def task_version(self, rollout):
             if rollout.task_digest is None:
-                return explicit, custom_digest
+                return explicit, explicit_digest
             return super().task_version(rollout)
-
-    class NewNameBasedEndpoints(VersionEndpoints):
-        """Endpoints that replace the legacy hook below an inherited version resolver."""
-
-        def task_directory(self, rollout):
-            return custom
 
     class Builder(RecordedBuilder):
         """A builder that records the directory and digest passed to preparation."""
@@ -2006,44 +1948,24 @@ def test_template_and_trial_resolve_the_same_local_task(tmp_path, pinned, resolv
 
     artifacts = candidate_artifacts()
     artifacts.task_owner.return_value = None
-    artifacts.candidate_task.return_value = current
-    current_digest, admitted_digest, custom_digest = "0" * 64, "1" * 64, "2" * 64
+    current_digest, admitted_digest, explicit_digest = "0" * 64, "1" * 64, "2" * 64
     artifacts.candidate_task_version.return_value = (current, current_digest)
     artifacts.candidate_task_for_digest.return_value = admitted
-    endpoint_type = {
-        "base": Endpoints,
-        "legacy": NameBasedEndpoints,
-        "inherited_legacy": InheritedNameBasedEndpoints,
-        "version": VersionEndpoints,
-        "explicit": ExplicitVersionEndpoints,
-        "legacy_after_version": NewNameBasedEndpoints,
-    }[resolver]
-    endpoints = endpoint_type(artifacts)
+    endpoints = {"base": Endpoints, "explicit": ExplicitVersionEndpoints}[resolver](artifacts)
     value = replace(e2b_rollout(), task_digest=admitted_digest if pinned else None)
     queue = memory_coordination().work_queue
     item_id = template_item_id(value.evaluation_id, value.task_index)
     queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
     prepared = []
     assert TaskTemplateWorker(queue, endpoints, Builder(), worker_id="template").run_once()
-    template = queue.read(EVALUATIONS_QUEUE, item_id)
-    worker = ServedWorker(queue, endpoints, worker_id="rollout", lab=Lab(tmp_path / "trials"))
-
-    if pinned and resolver not in ("base", "version", "explicit"):
-        assert template.state == "failed" and "must override task_version" in template.error
-        assert not prepared
-        with pytest.raises(ItemFailedError, match="must override task_version"):
-            worker.score(value, threading.Event(), 1)
-        return
-
-    assert template.state == "finished"
+    assert queue.read(EVALUATIONS_QUEUE, item_id).state == "finished"
     if pinned:
         assert prepared == [(admitted, admitted_digest)]
     elif resolver == "base":
         assert prepared == [(current, current_digest)]
-    elif resolver == "explicit":
-        assert prepared == [(explicit, custom_digest)]
     else:
-        assert prepared == [(custom, None)]
+        assert prepared == [(explicit, explicit_digest)]
+    worker = ServedWorker(queue, endpoints, worker_id="rollout", lab=Lab(tmp_path / "trials"))
     with pytest.raises(ReefError, match="the rollout reached no model: the sandbox did not start"):
         worker.score(replace(value, requires_prepared_templates=True), threading.Event(), 1)
 
@@ -2138,9 +2060,6 @@ class ImageBuilder(TaskTemplateBuilder):
 
     def __init__(self, images: object) -> None:
         self.images = images
-
-    async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
-        raise AssertionError("the worker calls build_for_version")
 
     async def build_for_version(self, owner, scenario, task_name, task_directory, *, task_digest):
         return self.images
@@ -2569,7 +2488,9 @@ class SlowCancelBuilder(TaskTemplateBuilder):
         self.started = threading.Event()
         self.saw_end = False
 
-    async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
+    async def build_for_version(
+        self, owner: str | None, scenario: str, task_name: str, task_directory: Path, *, task_digest: str | None
+    ) -> None:
         self.started.set()
         try:
             await asyncio.sleep(3600)
@@ -2810,6 +2731,9 @@ class TimedTaskEndpoints(CandidateEndpoints):
         content = f"[agent]\ntimeout_sec = {self.task_timeout_sec}\n" if self.task_timeout_sec is not None else ""
         (task / "task.toml").write_text(content, encoding="utf-8")
         return task
+
+    def task_version(self, rollout: EvaluationRollout) -> tuple[Path, str | None]:
+        return self.task_directory(rollout), rollout.task_digest
 
     @contextmanager
     def open(self, rollout: EvaluationRollout, served: ServedArtifact | None) -> Iterator[CandidateEndpoint]:

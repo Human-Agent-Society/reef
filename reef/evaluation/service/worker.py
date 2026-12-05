@@ -752,19 +752,13 @@ class CandidateEndpoints(ABC):
     """
 
     @abstractmethod
-    def task_directory(self, rollout: EvaluationRollout) -> Path:
-        """The Harbor task directory of ``rollout``'s task, on this process's file system."""
-
     def task_version(self, rollout: EvaluationRollout) -> tuple[Path, str | None]:
-        """The resolved task directory and its stored digest, or None if unavailable for unpinned work.
+        """The Harbor task directory of ``rollout``'s task on this process's file system, and its stored digest.
 
-        Template preparation and scoring both use this lookup. A lookup without a pin may select the
-        current version on each attempt. A returned digest must identify the directory it resolved.
-        An endpoint that resolves pinned work overrides this method.
+        For a pinned rollout (``task_digest`` set) it is the directory of that digest, and that digest. Otherwise it
+        is the current version, which can change between attempts, and its digest, or None when the digest is
+        unknown. A returned digest identifies the directory. Template preparation and scoring both use this lookup.
         """
-        if rollout.task_digest is not None:
-            raise ItemFailedError("the task resolver does not support pinned task files")
-        return self.task_directory(rollout), None
 
     @contextmanager
     def held_task_version(self, rollout: EvaluationRollout) -> Iterator[tuple[Path, str | None]]:
@@ -811,23 +805,9 @@ class LocalCandidateEndpoints(CandidateEndpoints):
         self.artifacts = artifacts
         self.cooldowns = ProviderCooldowns()
 
-    def task_directory(self, rollout: EvaluationRollout) -> Path:
-        if rollout.task_digest is None:
-            return self.artifacts.candidate_task(rollout.scenario, rollout.task_name)
-        return self.artifacts.candidate_task_for_digest(rollout.scenario, rollout.task_name, rollout.task_digest)
-
     def task_version(self, rollout: EvaluationRollout) -> tuple[Path, str | None]:
         if rollout.task_digest is None:
-            if type(self).task_directory is not LocalCandidateEndpoints.task_directory:
-                return self.task_directory(rollout), None
             return self.artifacts.candidate_task_version(rollout.scenario, rollout.task_name)
-        for base in type(self).__mro__:
-            if "task_version" in base.__dict__:
-                break
-            if "task_directory" in base.__dict__:
-                raise ItemFailedError(
-                    "a custom task directory resolver must override task_version for pinned task files"
-                )
         task_directory = self.artifacts.candidate_task_for_digest(
             rollout.scenario, rollout.task_name, rollout.task_digest
         )
@@ -1796,8 +1776,6 @@ class TaskTemplateWorker(QueueWorker):
                 f"scenario {rollout.scenario!r} has {found} now, not {rollout.owner!r}, the owner of the evaluation's "
                 f"tasks: the templates of task {rollout.task_name!r} are not built for another owner"
             )
-        if rollout.task_digest is not None and not self.builder.supports_pinned_versions():
-            raise ItemFailedError("the template builder does not support pinned task files")
         task_directory, task_digest = self.endpoints.task_version(rollout)
         if rollout.task_digest is not None and task_digest != rollout.task_digest:
             raise ItemFailedError("the task resolver returned different files from the pinned version")

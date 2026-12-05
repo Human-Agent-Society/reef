@@ -432,7 +432,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
             assert replay.status == 202
             assert (await replay.json())["evaluation_id"] == evaluation_id
             [rollout] = restarted.queue.items(EVALUATIONS_QUEUE, scenario="s")
-            path = LocalCandidateEndpoints(restarted.candidates).task_directory(rollout_of(rollout))
+            path = LocalCandidateEndpoints(restarted.candidates).task_version(rollout_of(rollout))[0]
             assert files_digest(path) == accepted_digest
 
     asyncio.run(after_restart())
@@ -1116,10 +1116,9 @@ class OwnerTemplates(TaskTemplateBuilder):
     def __init__(self) -> None:
         self.builds: list[tuple[str | None, str, str]] = []
 
-    async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
-        raise AssertionError("the worker calls build_for_owner")
-
-    async def build_for_owner(self, owner: str | None, scenario: str, task_name: str, task_directory: Path) -> None:
+    async def build_for_version(
+        self, owner: str | None, scenario: str, task_name: str, task_directory: Path, *, task_digest: str | None
+    ) -> None:
         assert (task_directory / "task.toml").is_file()
         self.builds.append((owner, scenario, task_name))
 
@@ -1800,10 +1799,10 @@ def test_a_deferred_evaluation_task_uses_the_files_from_its_keyed_start(tmp_path
 
             if environment == "e2b":
                 template = await take(TASK_TEMPLATE_KIND, "sort")
-                assert endpoints.task_directory(rollout_of(template)) == original_path
+                assert endpoints.task_version(rollout_of(template))[0] == original_path
                 queue.finish(EVALUATIONS_QUEUE, template.id, "w", {})
             deferred = await take(EVALUATION_ROLLOUT_KIND, "sort")
-            assert endpoints.task_directory(rollout_of(deferred)) == original_path
+            assert endpoints.task_version(rollout_of(deferred))[0] == original_path
 
     asyncio.run(run())
 
