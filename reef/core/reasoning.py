@@ -1,18 +1,26 @@
-"""The split of a thinking model's sampled reply into its reasoning and its answer, as SGLang's Qwen3 reasoning parser
-splits it.
+"""The split of a thinking model's sampled reply into its reasoning and its answer.
 
 A thinking chat template has the model write its reasoning between ``<think>`` and ``</think>``, before its answer.
-A template that ends the generation prompt with ``<think>`` leaves only the closing tag to the sample
-(``is_reasoning_pre_opened``). ``split_reasoning`` splits a whole reply, and ``ReasoningStreamSplitter`` splits a
-reply while it streams, so that an OpenAI chat answer carries the reasoning in ``reasoning_content`` and not in
-``content``. The token-native chat handlers (``reef.inference.chat``) and Tinker's chat
-(``reef.integration.tinker.sampling``) both split with this module. It is in ``reef.core`` because
-``reef.integration.tinker`` serves training too, and training never imports ``reef.inference``.
+``split_reasoning`` splits a whole reply, and ``ReasoningStreamSplitter`` splits a reply while it streams, by the same
+rule, so that an OpenAI chat answer carries the reasoning in ``reasoning_content`` and not in ``content``. The
+token-native chat handlers (``reef.inference.chat``) and Tinker's chat (``reef.integration.tinker.sampling``) both
+split with this module. It is in ``reef.core`` because ``reef.integration.tinker`` serves training too, and training
+never imports ``reef.inference``.
+
+Whether a reply starts in reasoning is decided from what the model saw (``is_reasoning_pre_opened``): the end of the
+rendered prompt, or the text of an assistant prefill that the reply continues. The template's default for a request
+is not read. SGLang's and vLLM's own chat endpoints differ here: for a hybrid template whose default is to think
+(Qwen3, GLM-4.5), they start every reply in reasoning unless the request turns thinking off. Reef starts such a reply
+in its answer, because the prompt opened no ``<think>``. An older model that then writes reasoning and ``</think>``
+without ``<think>`` keeps that text in the answer, and ``ClosingTagWarning`` logs it.
 """
 
 from __future__ import annotations
 
+import logging
 import re
+
+logger = logging.getLogger(__name__)
 
 #: The tokens at the end of a rendered prompt that hold an open ``<think>``: the tag and the newline after it can be
 #: several tokens.
@@ -25,9 +33,20 @@ THINK_END = "</think>"
 TOOL_CALL_START = "<tool_call>"
 
 
-def is_reasoning_pre_opened(prompt_tail: str) -> bool:
-    """Whether ``prompt_tail``, the last ``PROMPT_TAIL_TOKEN_COUNT`` tokens of a rendered prompt decoded with their
-    special tokens, ends with an open ``<think>``: the sample then carries only the closing tag."""
+def is_reasoning_pre_opened(prompt_tail: str, *, prefill: str = "") -> bool:
+    """Whether the reply to a prompt starts in reasoning, from what the model saw.
+
+    ``prefill`` is the content of the final assistant message that the reply continues, or "" for a prompt that ends
+    with the generation prompt. ``prompt_tail`` is the last ``PROMPT_TAIL_TOKEN_COUNT`` tokens of the rendered prompt,
+    decoded with their special tokens.
+
+    - A ``prefill`` that holds ``<think>`` or ``</think>`` decides: the result is true if and only if its last
+      ``<think>`` comes after its last ``</think>``. The tail cannot show this: Qwen3, Qwen3.5 and GLM-4.5 render a
+      prefill after an empty think block, so the prefill's own open tag is outside the tail.
+    - Otherwise the result is true if and only if ``prompt_tail`` ends with ``<think>``, after trailing whitespace.
+    """
+    if THINK_START in prefill or THINK_END in prefill:
+        return prefill.rfind(THINK_START) > prefill.rfind(THINK_END)
     return prompt_tail.rstrip().endswith(THINK_START)
 
 
@@ -46,10 +65,17 @@ def leading_think_tags_end(text: str) -> int:
 def split_reasoning(text: str, *, pre_opened: bool) -> tuple[str, str]:
     """The reasoning and the answer of the sampled reply ``text``; the reasoning is "" when the reply has none.
 
-    The reply starts in reasoning when the prompt pre-opened it or when the reply begins with opening tags.
-    Otherwise the whole reply is the answer, also when it holds a closing tag: SGLang's Qwen3 parser reads it so, and
-    a live stream (``ReasoningStreamSplitter``) has sent that text as answer before the tag arrives. The first closing
-    tag or tool call ends the reasoning. Opening tags inside visible text are literal.
+    ``pre_opened`` is whether the reply starts in reasoning (``is_reasoning_pre_opened``). Let ``lead`` be the end of
+    the opening tags at the start of ``text``, with any whitespace before them (``leading_think_tags_end``).
+
+    - When ``pre_opened`` is false and ``lead`` is 0, the result is ``("", text)``. A ``</think>`` in such a reply
+      stays answer text: a live stream has sent the text before it as answer when it arrives.
+    - Otherwise the reasoning is ``text[lead:]`` up to the first ``</think>`` or ``<tool_call>``, without its outer
+      whitespace. The answer is the text after that ``</think>``, without its leading newlines, or the text from that
+      ``<tool_call>`` on. With neither tag, the reply was cut in its reasoning: all of it is reasoning.
+
+    ``ReasoningStreamSplitter`` gives the same split for each division of ``text`` into chunks. Opening tags after
+    the start are literal text.
     """
     start = leading_think_tags_end(text)
     if not pre_opened and not start:
@@ -57,12 +83,36 @@ def split_reasoning(text: str, *, pre_opened: bool) -> tuple[str, str]:
     body = text[start:]
     boundary = REASONING_BOUNDARY.search(body)
     if boundary is None:
-        return (body.strip(), "") if pre_opened or start else ("", text)
+        return body.strip(), ""
     if boundary.group() == THINK_END:
         return body[: boundary.start()].strip(), body[boundary.end() :].lstrip("\n")
-    if pre_opened or start:
-        return body[: boundary.start()].strip(), body[boundary.start() :]
-    return "", text
+    return body[: boundary.start()].strip(), body[boundary.start() :]
+
+
+class ClosingTagWarning:
+    """The warning, once for each value, about a reply whose answer holds a ``</think>`` that opened no reasoning.
+
+    Values: ``logged`` is false until ``check`` logs the warning, and true after it. One value belongs to one chat
+    handler, which calls ``check`` for each reply that it splits. The warning lets an operator see that a model writes
+    reasoning without ``<think>`` after a prompt that opened none; the split does not change.
+    """
+
+    def __init__(self) -> None:
+        self.logged = False
+
+    def check(self, text: str, *, pre_opened: bool, request_id: str) -> None:
+        """Log a warning that names ``request_id``, and set ``logged``, when ``logged`` is false and the reply ``text``
+        keeps a ``</think>`` in its answer because it did not start in reasoning: ``pre_opened`` is false, ``text`` has
+        no leading opening tag, and ``text`` holds ``</think>``. Otherwise do nothing."""
+        if self.logged or pre_opened or leading_think_tags_end(text) or THINK_END not in text:
+            return
+        self.logged = True
+        logger.warning(
+            "the reply to request %s holds </think> without <think>, after a prompt that opened no reasoning: "
+            "the text stays in the answer. The model may need a template that opens <think>, or force_reasoning. "
+            "This warning is logged once for each handler.",
+            request_id,
+        )
 
 
 class ReasoningStreamSplitter:
@@ -78,6 +128,8 @@ class ReasoningStreamSplitter:
     ``buffer`` can hold a partial opening tag after those fragments. A complete opening tag discards them.
     Other text or the end of the reply releases them in order. After ``at_start``, ``buffer`` holds only a tag suffix.
     Unmarked answer text streams immediately. A later closing tag cannot reclassify text already sent.
+    For each division of a reply into deltas, the joined pieces of each kind are ``split_reasoning``'s split of the
+    reply with ``pre_opened`` equal to ``force_reasoning``, up to the outer whitespace of the reasoning.
     One splitter reads one reply; the streaming chat handlers make it and read its pieces.
     """
 
@@ -168,6 +220,7 @@ class ReasoningStreamSplitter:
 
 __all__ = [
     "PROMPT_TAIL_TOKEN_COUNT",
+    "ClosingTagWarning",
     "ReasoningStreamSplitter",
     "is_reasoning_pre_opened",
     "split_reasoning",

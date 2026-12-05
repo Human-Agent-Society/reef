@@ -9,11 +9,12 @@ from types import SimpleNamespace
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from tests.support.tokenizers import FakeTokenizer
+from reef_client.provider_protocol import fold_stream, stream_events
+from tests.support.tokenizers import FakeTokenizer, TemplateTokenizer
 
 from reef.core.errors import inference_aborted
 from reef.inference.interfaces import InferenceArtifact, full_weight_name
-from reef.inference.vllm.chat import VLLMGenerateClient, VLLMInferenceHandler, VLLMToolCallParser
+from reef.inference.vllm.chat import ParsedToolCall, VLLMGenerateClient, VLLMInferenceHandler, VLLMToolCallParser
 
 
 class FixedParserClient(VLLMGenerateClient):
@@ -375,3 +376,123 @@ def test_an_anthropic_stream_carries_the_token_ids_and_log_probs_that_the_whole_
         assert delta["token_ids"] == [20, 21]
 
     asyncio.run(serve(generate_response(), run))
+
+
+# The prompts that Qwen3-8B's chat template (a hybrid that opens no <think> by default) and Qwen3.5-9B's (which
+# opens one by default) render for one user message, by the request's enable_thinking.
+QWEN3_PROMPTS = {
+    True: "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n",
+    False: "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+}
+QWEN3_5_PROMPTS = {
+    True: "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    False: QWEN3_PROMPTS[False],
+}
+
+
+def text_response(tokenizer: TemplateTokenizer, reply: str) -> dict:
+    """A vLLM generate response whose sampled tokens decode to ``reply``."""
+    token_ids = tokenizer.encode(reply)
+    body = generate_response()
+    body["choices"][0]["token_ids"] = token_ids
+    body["choices"][0]["logprobs"]["content"] = [
+        {"token": f"token_id:{token_id}", "logprob": -0.1, "bytes": None} for token_id in token_ids
+    ]
+    return body
+
+
+async def buffered_and_streamed_messages(backend: VLLMInferenceHandler, **options) -> tuple[dict, dict]:
+    """The message of one chat request answered buffered, and the message that the client folds from its stream."""
+    payload = {"model": "served-model", "messages": [{"role": "user", "content": "hello"}], **options}
+    buffered = await backend.inference(live_artifact(), "/v1/chat/completions", dict(payload))
+    stream = await backend.inference_stream(live_artifact(), "/v1/chat/completions", {**payload, "stream": True})
+    streamed = fold_stream(stream_events([frame async for frame in stream.chunks]))
+    assert streamed is not None
+    return buffered["choices"][0]["message"], streamed["choices"][0]["message"]
+
+
+@pytest.mark.unit
+def test_a_closing_tag_after_a_prompt_that_opened_no_reasoning_stays_in_the_answer_with_a_warning(caplog) -> None:
+    tokenizer = TemplateTokenizer(QWEN3_PROMPTS)
+
+    async def run(base_url, received):
+        backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=tokenizer)
+        with caplog.at_level("WARNING", logger="reef.core.reasoning"):
+            return await buffered_and_streamed_messages(backend, max_tokens=8)
+
+    buffered, streamed = asyncio.run(serve(text_response(tokenizer, "plan</think>answer"), run))
+    assert buffered == streamed == {"role": "assistant", "content": "plan</think>answer"}
+    assert len(caplog.records) == 1, "the handler warns once"
+    assert "generate-tokens-1" in caplog.text, "the warning names the engine's request ID"
+
+
+@pytest.mark.unit
+def test_one_handler_starts_each_reply_in_the_state_that_its_own_prompt_opened() -> None:
+    tokenizer = TemplateTokenizer(QWEN3_5_PROMPTS)
+
+    async def run(base_url, received):
+        backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=tokenizer)
+        thinking = await buffered_and_streamed_messages(backend, chat_template_kwargs={"enable_thinking": True})
+        answering = await buffered_and_streamed_messages(backend, chat_template_kwargs={"enable_thinking": False})
+        return thinking, answering
+
+    thinking, answering = asyncio.run(serve(text_response(tokenizer, "plan</think>answer"), run))
+    assert thinking[0] == thinking[1] == {"role": "assistant", "content": "answer", "reasoning_content": "plan"}
+    assert answering[0] == answering[1] == {"role": "assistant", "content": "plan</think>answer"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("force_reasoning", "enable_thinking", "message"),
+    [
+        (True, False, {"role": "assistant", "content": "answer", "reasoning_content": "plan"}),
+        (False, True, {"role": "assistant", "content": "plan</think>answer"}),
+    ],
+)
+def test_force_reasoning_overrides_the_prompt_in_either_direction(force_reasoning, enable_thinking, message) -> None:
+    tokenizer = TemplateTokenizer(QWEN3_5_PROMPTS)
+
+    async def run(base_url, received):
+        backend = VLLMInferenceHandler(
+            base_url, model_path="model", tokenizer=tokenizer, force_reasoning=force_reasoning
+        )
+        return await buffered_and_streamed_messages(backend, chat_template_kwargs={"enable_thinking": enable_thinking})
+
+    buffered, streamed = asyncio.run(serve(text_response(tokenizer, "plan</think>answer"), run))
+    assert buffered == streamed == message
+
+
+@pytest.mark.unit
+def test_a_tool_call_after_a_prompt_that_opened_no_reasoning_reaches_the_parser_whole() -> None:
+    class RecordingParser:
+        def __init__(self) -> None:
+            self.texts: list[str] = []
+
+        def has_tool_call(self, text):
+            self.texts.append(text)
+            return True
+
+        def parse_non_stream(self, text):
+            self.texts.append(text)
+            return "plan", [ParsedToolCall(name="read", parameters="{}")]
+
+    tokenizer = TemplateTokenizer(QWEN3_PROMPTS)
+    parser = RecordingParser()
+
+    async def run(base_url, received):
+        backend = VLLMInferenceHandler(
+            base_url,
+            model_path="model",
+            tokenizer=tokenizer,
+            tool_call_parser="hermes",
+            client=FixedParserClient(parser),
+        )
+        tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]
+        payload = {"model": "m", "messages": [{"role": "user", "content": "read it"}], "tools": tools}
+        return await backend.inference(live_artifact(), "/v1/chat/completions", payload)
+
+    response = asyncio.run(serve(text_response(tokenizer, "plan<tool_call>{}"), run))
+    message = response["choices"][0]["message"]
+    assert parser.texts == ["plan<tool_call>{}", "plan<tool_call>{}"]
+    assert "reasoning_content" not in message
+    assert message["content"] == "plan" and [call["function"]["name"] for call in message["tool_calls"]] == ["read"]

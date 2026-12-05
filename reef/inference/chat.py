@@ -26,7 +26,7 @@ from typing import Any
 
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
-from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, is_reasoning_pre_opened, split_reasoning
+from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.core.values import JsonValue, require_integer
 from reef.inference.anthropic import NATIVE_REQUEST_KEYS, anthropic_request, anthropic_response
 from reef.inference.http import HttpInferenceHandler, RequestHeadersFactory
@@ -64,6 +64,13 @@ class CapturedGeneration:
             raise ValueError("captured response has no sampled tokens")
         if self.finish_reason not in {"stop", "length", "abort"}:
             raise ValueError(f"captured finish reason must be stop, length or abort, got {self.finish_reason!r}")
+
+
+def engine_request_id(meta: Mapping[str, Any]) -> str | None:
+    """The engine's ID of a request in its public metadata ``meta`` (``CapturedGeneration.public_meta``): SGLang's
+    ``id`` or vLLM's ``request_id``, as a string; None when ``meta`` names neither."""
+    value = meta.get("id") or meta.get("request_id")
+    return None if value is None else str(value)
 
 
 class NativeGenerateClient(ABC):
@@ -677,6 +684,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         # Chat template arguments for a request that omits them, for example
         # {"enable_thinking": false}. A request's own chat_template_kwargs win key by key.
         self._chat_template_kwargs = template_kwargs_of(chat_template_kwargs, "chat_template_kwargs")
+        self.closing_tag_warning = ClosingTagWarning()
 
     @property
     def client(self) -> NativeGenerateClient:
@@ -780,11 +788,13 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         text = captured.text
         if text is None:
             text = self._require_tokenizer().decode(captured.output_ids, skip_special_tokens=True)
-        message, parsed_tool_calls = self._assistant_message(
-            text,
-            tool_parser,
-            force_reasoning=self.reasoning_is_pre_opened(call.prompt_ids),
-        )
+        pre_opened = self.reasoning_is_pre_opened(call.prompt_ids)
+        message, parsed_tool_calls = self._assistant_message(text, tool_parser, force_reasoning=pre_opened)
+        response_id = f"chatcmpl-{uuid.uuid4().hex}"
+        if self.SPLIT_REASONING:
+            self.closing_tag_warning.check(
+                text, pre_opened=pre_opened, request_id=engine_request_id(captured.public_meta) or response_id
+            )
         # Tool parsing must not hide an engine abort from the service's abort check.
         if parsed_tool_calls and captured.finish_reason != "abort":
             finish_reason = "tool_calls"
@@ -803,7 +813,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         if return_token_ids:
             choice["token_ids"] = list(captured.output_ids)
         response: dict[str, Any] = {
-            "id": f"chatcmpl-{uuid.uuid4().hex}",
+            "id": response_id,
             "object": "chat.completion",
             "created": int(time.time()),
             "model": str(call.request.get("model", self._model_path)),
@@ -862,13 +872,10 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         try:
             frames = relay.reconcile(response["choices"][0]["message"])
         except ValueError as exc:
-            meta = response["choices"][0].get("meta_info")
-            # SGLang names the request ``id`` in its meta_info, vLLM ``request_id``.
-            engine_request_id = (meta.get("id") or meta.get("request_id")) if isinstance(meta, Mapping) else None
             logger.warning(
                 "the stream %s (engine request %s) does not reconcile with its completed response: %s",
                 chat_id,
-                engine_request_id,
+                engine_request_id(response["choices"][0]["meta_info"]),
                 exc,
             )
             raise
@@ -1009,16 +1016,18 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         return normalized
 
     def reasoning_is_pre_opened(self, prompt_ids: list[int]) -> bool:
-        """Whether the rendered prompt ends with an open ``<think>`` for the model.
+        """Whether the reply to the rendered prompt ``prompt_ids`` starts in reasoning.
 
-        Some templates end the generation prompt with ``<think>``: Qwen3.5 and
-        Qwen3.8 by default, Qwen3-*-Thinking always. The sample then carries
-        only the closing tag, so a sample without one is truncated reasoning.
-        Hybrid templates close the tag at once for ``enable_thinking: false``,
-        so a sample without a tag is then the answer. The check reads the
-        request's own prompt, so it follows its ``chat_template_kwargs``,
-        tools and messages. An explicit ``force_reasoning`` in the handler
-        config wins.
+        ``force_reasoning`` decides when the handler config sets it. Otherwise
+        the result is ``is_reasoning_pre_opened`` of the prompt's last
+        ``PROMPT_TAIL_TOKEN_COUNT`` tokens: true when the prompt ends with an
+        open ``<think>``, as Qwen3.5, Kimi-K2.5, GLM-4.7 and MiniMax-M2 render
+        it by default. The sample then carries only the closing tag, so a
+        sample without one is cut reasoning. A template that closes the tag
+        (``enable_thinking: false``) or opens none (Qwen3, GLM-4.5) starts the
+        reply in its answer. The check reads the request's own prompt, so it
+        follows its ``chat_template_kwargs``, tools and messages. This handler
+        renders no assistant prefill, so the tail decides alone.
         """
         if self.force_reasoning is not None:
             return self.force_reasoning
@@ -1033,7 +1042,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         *,
         force_reasoning: bool = False,
     ) -> tuple[dict[str, Any], bool]:
-        # A buffered reply splits as a live stream does: text before a closing tag without an opening tag is answer.
+        # The rule of ``split_reasoning``, which the live stream follows too.
         reasoning = ""
         if cls.SPLIT_REASONING:
             reasoning, text = split_reasoning(text, pre_opened=force_reasoning)
