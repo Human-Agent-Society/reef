@@ -3190,12 +3190,23 @@ class PostgresDataStore(SQLDataStore):
 
     @contextmanager
     def pack_lock(self, owner: str) -> Iterator[bool]:
-        # A session lock on its own connection: a pack runs several transactions and writes segments between them.
+        # A session lock: a pack runs several transactions and writes segments between them.
+        with self.session_lock(f"reef-data-pack:{self.schema}:{owner}") as locked:
+            yield locked
+
+    @contextmanager
+    def task_digest_move_lock(self) -> Iterator[bool]:
+        # One data service at a time moves task digests: each would read the same items after the cursor.
+        with self.session_lock(f"reef-data-task-digest-move:{self.schema}") as locked:
+            yield locked
+
+    @contextmanager
+    def session_lock(self, name: str) -> Iterator[bool]:
+        """Try to take the PostgreSQL advisory lock of ``name`` on a connection of its own; yield whether it took it.
+        The lock holds until the block ends."""
         if self.engine is None:
             raise ReefError("the data store is closed")
-        key = int.from_bytes(
-            hashlib.sha256(f"reef-data-pack:{self.schema}:{owner}".encode()).digest()[:8], "big", signed=True
-        )
+        key = int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big", signed=True)
         with self.engine.connect() as connection:
             locked = bool(connection.scalar(select(func.pg_try_advisory_lock(key))))
             connection.commit()

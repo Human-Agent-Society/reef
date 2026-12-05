@@ -672,6 +672,32 @@ def test_moving_task_digests_passes_an_item_at_its_current_digest_and_one_withou
     assert store.move_task_digest("acme", "fix-bug", moving.digest, kept.digest) is False
 
 
+def test_moving_task_digests_moves_several_items_at_once(store, tmp_path, monkeypatch):
+    items = [older_task_item(store, tmp_path, f"task-{index}") for index in range(5)]
+    monkeypatch.setattr(data_module, "TASK_DIGEST_MOVE_BATCH", 2)
+
+    assert store.move_task_digests(60) == len(items)
+    for item, task in items:
+        assert store.read("acme", item.item_id).digest == files_digest(task)
+    assert store.task_digest_cursor() == items[-1][0].sequence
+
+
+def test_one_data_service_at_a_time_moves_task_digests(postgres_config, tmp_path):
+    url, schema = postgres_config
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with (
+        closing(task_files),
+        closing(PostgresDataStore(url, task_files, schema=schema)) as store,
+        closing(PostgresDataStore(url, task_files, schema=schema)) as other,
+    ):
+        item, task = older_task_item(store, tmp_path)
+        with store.task_digest_move_lock() as locked:
+            assert locked
+            assert other.move_task_digests(60) == 0 and other.task_digest_cursor() == 0
+        assert other.move_task_digests(60) == 1
+        assert store.read("acme", item.item_id).digest == files_digest(task)
+
+
 def test_a_task_names_its_benchmarks_and_a_query_keeps_the_tasks_of_one(store, tmp_path):
     def task(name: str, **metadata) -> NewItem:
         (tmp_path / name).mkdir()
