@@ -119,8 +119,6 @@ def test_a_reply_without_an_opening_tag_splits_the_same_buffered_and_streamed(re
         parts = splitter.feed(reply[:offset]) + splitter.feed(reply[offset:]) + splitter.finish()
         reasoning = "".join(value for kind, value in parts if kind == "thinking").strip()
         answer = "".join(value for kind, value in parts if kind == "text")
-        if expected[0]:
-            answer = answer.lstrip("\n")
         assert (reasoning, answer) == expected, offset
 
 
@@ -175,11 +173,12 @@ def test_each_template_state_splits_each_reply_the_same_buffered_and_streamed(mo
         assert streamed_split(reply, offset, pre_opened=pre_opened) == expected, offset
 
 
-# Qwen3's template with ``continue_final_message``: the prefill renders after an empty think block, or with its own
-# reasoning moved into one, so the prompt's end cannot show whether the prefill left <think> open.
-QWEN3_PREFILL_RENDERS = {
+# Prompt ends rendered with ``continue_final_message``. Qwen3's template renders an open or a plain prefill after an
+# empty think block, so the prompt's end cannot show whether the prefill left <think> open. Qwen3 moves a closed
+# prefill's reasoning out of the message, which transformers refuses; GLM-4.7 keeps it as it is.
+PREFILL_RENDERS = {
     "<think>\nLet me check the": "assistant\n<think>\n\n</think>\n\n<think>\nLet me check the",
-    "<think>a</think>The": "assistant\n<think>\na\n</think>\n\nThe",
+    "<think>a</think>The": "<|user|>hi<|assistant|><think>a</think>The",
     "Sure": "assistant\n<think>\n\n</think>\n\nSure",
 }
 
@@ -188,7 +187,7 @@ QWEN3_PREFILL_RENDERS = {
 @pytest.mark.parametrize(
     ("prefill", "tail", "pre_opened"),
     [
-        *[(prefill, tail, prefill.startswith("<think>\n")) for prefill, tail in QWEN3_PREFILL_RENDERS.items()],
+        *[(prefill, tail, prefill.startswith("<think>\n")) for prefill, tail in PREFILL_RENDERS.items()],
         ("<think>", "assistant\n<think>", True),
         ("</think>", "assistant\n</think>", False),
         ("<think>a</think>b<think>c", "c", True),
@@ -204,9 +203,9 @@ def test_an_assistant_prefill_with_a_think_tag_decides_whether_the_reply_starts_
 
 @pytest.mark.unit
 @pytest.mark.parametrize("reply", [" x</think>answer", " x", "plan<tool_call>{}", "<think>plan</think>answer"])
-@pytest.mark.parametrize("prefill", list(QWEN3_PREFILL_RENDERS))
+@pytest.mark.parametrize("prefill", list(PREFILL_RENDERS))
 def test_chunk_boundaries_agree_after_each_prefill(prefill, reply) -> None:
-    pre_opened = is_reasoning_pre_opened(QWEN3_PREFILL_RENDERS[prefill], prefill=prefill)
+    pre_opened = is_reasoning_pre_opened(PREFILL_RENDERS[prefill], prefill=prefill)
     assert pre_opened is (prefill == "<think>\nLet me check the"), "only the open prefill starts in reasoning"
     expected = split_reasoning(reply, pre_opened=pre_opened)
     if pre_opened:

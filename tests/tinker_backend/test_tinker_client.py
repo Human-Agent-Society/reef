@@ -663,8 +663,9 @@ QWEN3_RENDERS = {
     "<think>\nLet me check the": (
         "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<think>\nLet me check the"
     ),
-    "<think>a</think>The": "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\na\n</think>\n\nThe",
 }
+# GLM-4.7's template keeps a closed prefill as it is; Qwen3's moves its reasoning out, which transformers refuses.
+GLM_4_7_RENDERS = {"<think>a</think>The": "[gMASK]<sop><|user|>go<|assistant|><think>a</think>The"}
 # Qwen3.5's template opens <think> for the reply, and renders a plain prefill after an empty think block.
 QWEN3_5_RENDERS = {
     "go": "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n",
@@ -695,7 +696,7 @@ def buffered_and_streamed(sampler, messages, warning):
             {"content": "answer", "reasoning_content": "x"},
         ),
         (QWEN3_RENDERS, "<think>\nLet me check the", " x", {"content": "", "reasoning_content": "x"}),
-        (QWEN3_RENDERS, "<think>a</think>The", " cat.</think>", {"content": " cat.</think>"}),
+        (GLM_4_7_RENDERS, "<think>a</think>The", " cat.</think>", {"content": " cat.</think>"}),
         (QWEN3_5_RENDERS, "Sure", ", here.", {"content": ", here."}),
     ],
 )

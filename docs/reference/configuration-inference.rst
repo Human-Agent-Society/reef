@@ -61,7 +61,7 @@ The handler decides from the prompt that the model saw whether the reply starts 
      - Qwen3 and GLM-4.5 hybrid templates
      - The answer
    * - Ends with an assistant prefill that holds a think tag (Tinker only)
-     - A prefill ``<think>\nLet me check``
+     - A prefill ``<think>\nLet me check`` (open), or ``<think>a</think>The`` on GLM-4.7 (closed)
      - Reasoning if the prefill's last ``<think>`` is not closed, else the answer
 
 A reply that starts with ``<think>`` starts in reasoning in each case. The reasoning ends at the first ``</think>``
@@ -70,6 +70,7 @@ later ``</think>`` in ``content``, and the handler logs a warning once with the 
 
 SGLang's and vLLM's own chat endpoints follow the template's default instead. For a Qwen3 or GLM-4.5 model, they
 start each reply in reasoning unless the request turns thinking off. Such a model sometimes writes its reasoning
-and ``</think>`` without ``<think>``. Reef then keeps that reasoning in ``content``, with the warning. Set
-``force_reasoning: true`` for such a model when it always thinks. The split does not change the recorded tokens or the
-training loss mask.
+and ``</think>`` without ``<think>``. Reef then keeps that reasoning in ``content``, with the warning. For SGLang and
+vLLM, set ``force_reasoning: true`` for such a model only when every request thinks: with it, a reply to an
+``enable_thinking: false`` request is all reasoning. Tinker has no ``force_reasoning``. The split does not change the
+recorded tokens or the training loss mask.
