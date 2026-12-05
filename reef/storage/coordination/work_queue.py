@@ -458,7 +458,8 @@ class WorkQueue(ABC):
         """Give a ``failed`` item ``error``, a non-empty text, and set the keys of ``metadata`` in its metadata, in one
         change, for the producer that added it: the producer learns later what ended the item. The state, payload,
         progress, result, attempt counts and times do not change. Return the item, or None when it does not exist;
-        an item that is not ``failed`` does not change."""
+        an item that is not ``failed`` does not change. The queue reserves RUN_SCOPE for take: a ``metadata`` with it
+        raises ValueError."""
 
     @abstractmethod
     def retry(
