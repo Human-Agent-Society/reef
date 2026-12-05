@@ -127,7 +127,10 @@ Reads one evaluation.
        ``queued``, ``running``, ``finished`` or ``failed``.
 
    ``request``, ``created_at``, ``finished_at`` : object, number
-       The normalized request, and Unix seconds.
+       The normalized request, and Unix seconds. When the evaluation pinned its task files,
+       ``request.task_digests`` lists the accepted file digest of each task: entry ``i`` is the digest of
+       ``request.task_names[i]``. An evaluation without file pins has no ``task_digests``. The list of evaluations
+       and the summaries leave it out.
 
    ``policy_evaluation`` : object
        ``{harness, model, scores}`` when finished.
@@ -141,9 +144,14 @@ Reads one evaluation.
        Why it failed.
 
    ``progress`` : object or null
-       ``total``, ``ended`` (without cancelled), ``scored``, ``failed``, ``cancelled``, ``running``, ``mean_score``,
-       ``eta_seconds`` and ``benchmarks``. With ``score_levels=true``, ``score_levels`` counts ``full`` (≥ 1),
-       ``part``, ``zero`` (≤ 0), ``failed`` and ``pending``. It stays after the queue deletes the rollouts.
+       ``total``, ``ended`` (without cancelled), ``scored``, ``failed``, ``cancelled``, ``running``,
+       ``trial_end_known``, ``timed_out``, ``truncated``, ``mean_score``, ``eta_seconds`` and ``benchmarks``.
+       ``trial_end_known`` counts the scored rollouts whose result records how the trial ended; a rollout that an
+       older Reef scored does not record it. Among those, ``timed_out`` counts the rollouts whose agent ran out of the
+       task's time, and ``truncated`` the rollouts with ``truncated_calls`` above 0. Each benchmark has the same
+       counts. Progress that an older Reef kept reads ``0`` for all three. With
+       ``score_levels=true``, ``score_levels`` counts ``full`` (≥ 1), ``part``, ``zero`` (≤ 0), ``failed`` and
+       ``pending``. It stays after the queue deletes the rollouts.
 
 ``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts``
 -----------------------------------------------------------------------
@@ -159,9 +167,20 @@ first).
 **Response:** 200 with ``{scenario, evaluation_id, rollouts}``, plus ``total`` and ``offset`` with ``limit``, and
 ``task_means`` of a filtered or score-sorted page. A rollout has its task, index, repeat, ``state`` (also
 ``waiting``), attempt counts, times, ``score`` (null until it ends, ``"failed"`` when scoring failed), ``rewards``,
-``error``, and ``calls`` and ``verifier_calls`` as ``{count, failed, prompt_tokens, completion_tokens}``.
+``error``, ``trial_exception`` (the class of the error that ended the trial, such as ``AgentTimeoutError``),
+``truncated_calls`` (null for an older result or a rollout with no result), and ``calls`` and ``verifier_calls``
+as ``{count, failed, prompt_tokens, completion_tokens}``.
 
-A rollout waits for capacity from 30 seconds, doubling to 10 minutes, without using an attempt. A call refused with
+``truncated_calls`` counts the agent calls of the attempt that gave the result whose finish reason shows that a token
+limit cut the reply short. ``calls.count`` adds the calls of every attempt, so after a retry it can count truncated
+calls of an earlier attempt that ``truncated_calls`` leaves out. The finish reasons are ``length`` (Chat
+Completions), ``max_output_tokens`` (Responses), and ``max_tokens`` or ``model_context_window_exceeded`` (Messages). A Chat Completions ``length`` can also be a stop at the context window,
+which the reply does not tell apart; it counts. A Responses call that would pass the context window gets an error, not
+a reply, so it does not count.
+
+A rollout that finds no sandbox capacity waits from 30 seconds, doubling to 10 minutes, without using an attempt. It
+shows as ``waiting`` and takes no place of ``max_concurrent_rollouts``, so another ready rollout of the evaluation runs
+meanwhile; after its wait, it runs again when the limit lets it. A cancel ends it as cancelled. A call refused with
 429 runs again up to five attempts, after ``Retry-After``, within 60 seconds and the inference timeout; a 502, 503,
 504 or an answer cut before its first byte, up to four. The service fails a call that answers 5xx. It also fails a
 call that answers 200 without a complete answer. A complete answer reaches its terminal event, which sets the

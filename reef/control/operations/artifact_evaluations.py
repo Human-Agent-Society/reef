@@ -97,7 +97,7 @@ from reef.harness.adapters.descriptor import DescriptorError
 from reef.harness.adapters.parts import PLACEHOLDER
 from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.tree import HarnessTree, validate_tree
-from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem
+from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, JsonValue, NewWork, WorkItem
 from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.store import DataStore, RolloutCallTotals, StoredItem, record_source, sum_evaluation_calls
 from reef.storage.data.task_collections import CollectionNotFoundError
@@ -458,10 +458,8 @@ class ArtifactEvaluations:
             self.queue.cancel_items(
                 EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], CANCELLED_ERROR
             )
-            for item in items:
-                if rollout_waits(item):
-                    # The rollout keeps the error of its last attempt.
-                    self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
+            # A waiting rollout keeps the error of its last attempt; one parked for capacity is cancelled.
+            self.results.clear_wait_marks(scenario, evaluation_id, CANCELLED_ERROR)
             self.results.keep_progress(scenario, current.store.evaluations, cancelled)
         return cancelled
 
@@ -742,6 +740,11 @@ class ArtifactEvaluations:
             free = len(runs) if limit is None else max(limit - sum(not item.final for item in items), 0)
             # Under the scenario lock, a settle sees each of these rollouts either queued or marked to wait.
             for item in (*waits, *runs[free:]):
+                # A chosen rollout waits for capacity again from the first wait, as one that is queued at once does
+                # (``WorkQueue.retry``). With a count of 0, it is no parked rollout (``rollout_parked``): the settle
+                # queues it without the rest of its old wait.
+                if item.deferred_attempt_count:
+                    self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, DEFERRED_ATTEMPTS, 0)
                 self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, True)
             for item in runs[:free]:
                 self.queue.retry(EVALUATIONS_QUEUE, item.id)
@@ -1133,8 +1136,8 @@ class ArtifactEvaluations:
 
     def rollouts_json(self, scenario: str, evaluation_id: str, *, calls: bool = True) -> list[dict[str, Any]] | None:
         """The rollouts of one evaluation, in task and repeat order, each as ``{task, task_index, repeat, state,
-        attempt_count, started_at, ended_at, score, rewards, error, calls, verifier_calls}``; None when ``scenario`` has no
-        evaluation ``evaluation_id``.
+        attempt_count, started_at, ended_at, score, rewards, error, trial_exception, truncated_calls, calls,
+        verifier_calls}``; None when ``scenario`` has no evaluation ``evaluation_id``.
 
         ``state`` is the rollout's queue state, or ``waiting`` for a rollout that ``max_concurrent_rollouts`` keeps
         out of the queue yet, also one that a retry or a resume runs again (``rollout_waits``). ``started_at`` and
@@ -1195,6 +1198,8 @@ class ArtifactEvaluations:
                 # A rollout that finished with a failed score keeps its reason in its result. A rollout that
                 # waits for a retry shows no result of its last attempt.
                 "error": None if waits else (item.error if result is None else result.error),
+                "trial_exception": None if result is None else result.trial_exception,
+                "truncated_calls": None if result is None else result.truncated_calls,
             }
         request = stored.request
         ordered: Iterator[tuple[int, int]]
@@ -1220,6 +1225,8 @@ class ArtifactEvaluations:
                 "score": None,
                 "rewards": None,
                 "error": None,
+                "trial_exception": None,
+                "truncated_calls": None,
             }
             for index, repeat in ordered
         ]
@@ -1491,13 +1498,19 @@ class ArtifactEvaluations:
             return current.store.evaluations.read(evaluation_id)
 
     def status_json(
-        self, scenario: str, evaluations: Sequence[StoredEvaluation], *, score_levels: bool = False
+        self,
+        scenario: str,
+        evaluations: Sequence[StoredEvaluation],
+        *,
+        score_levels: bool = False,
+        include_task_digests: bool = False,
     ) -> list[dict[str, object]]:
         """Each of ``evaluations`` as the status routes answer it: ``StoredEvaluation.to_json`` and its
         ``progress`` (``evaluation_progress``), null when the queue holds none of its rollouts. It reads the rollouts
         of these evaluations only, not those of the scenario's other evaluations, and not those of an ended
         evaluation whose progress, or lack of rollouts, ``ended_progress`` or the evaluation store keeps
-        (``EvaluationStore.keep_ended_progress``)."""
+        (``EvaluationStore.keep_ended_progress``). ``include_task_digests`` passes to ``StoredEvaluation.to_json``:
+        when it is true, the request of each evaluation that pinned its task files has ``task_digests``."""
         now = time.time()
         views: list[dict[str, object]] = []
         # The evaluation's end keeps its progress in the store (``EvaluationResults.keep_progress``), so a new process
@@ -1517,6 +1530,17 @@ class ArtifactEvaluations:
             kept, progress = self.ended_progress.read(scenario, stored)
             if not kept and stored.evaluation_id in stored_progress:
                 progress = stored_progress[stored.evaluation_id]
+                if progress is not None and "trial_end_known" not in progress:
+                    # Progress that an older Reef kept has no trial-end counts: none of its rollouts has a known end.
+                    unknown: dict[str, JsonValue] = {"trial_end_known": 0, "timed_out": 0, "truncated": 0}
+                    progress = {
+                        **unknown,
+                        **progress,
+                        "benchmarks": [
+                            {**unknown, **cast(dict[str, JsonValue], row)}
+                            for row in cast(list[JsonValue], progress["benchmarks"])
+                        ],
+                    }
                 collection = stored.request.collection
                 if progress is not None and collection is not None and collection.average == "benchmark":
                     # Older progress averaged only the benchmarks with scores. Their separate means survived retention.
@@ -1541,7 +1565,7 @@ class ArtifactEvaluations:
                     {key: value for key, value in benchmark.items() if key != "score_levels"}
                     for benchmark in benchmarks
                 ]
-            views.append({**stored.to_json(), "progress": progress})
+            views.append({**stored.to_json(include_task_digests=include_task_digests), "progress": progress})
         return views
 
     def summaries_json(self, scenario: str, *, limit: int = 50) -> list[dict[str, object]]:
