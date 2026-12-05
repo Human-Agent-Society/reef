@@ -1430,33 +1430,35 @@ class EvaluationRolloutWorker(QueueWorker):
             timer.join()
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
-        if item.metadata.get(RETRY_WAIT_METADATA) is True:
-            # A worker that parked this rollout (``defer``) stopped before the item was final, so the mark is stale:
-            # left on, it would make the item's end look like a wait.
-            self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False, lease=item)
         score, rewards, error = self.score(rollout_of(item), lease_lost, item.attempt_count)
         return RolloutResult(score, rewards, error).to_json()
 
-    def defer(self, item: WorkItem, reason: str) -> bool:
-        """Park ``item``, a rollout that found no capacity, outside the queue, and return whether it is parked.
+    def defer(self, item: WorkItem, reason: str) -> None:
+        """Park ``item``, a rollout that found no capacity, outside the queue, in one change of the queue.
 
-        The item goes back as ``QueueWorker.defer`` gives it back: the attempt does not count, its deferral count
-        grows, and its ``available_at`` is the end of its wait. Then it becomes final with ``CAPACITY_WAIT_ERROR`` and
-        ``RETRY_WAIT_METADATA``: no worker takes it, and it holds no place of its evaluation's
-        ``max_concurrent_rollouts``, so a ready rollout of the evaluation can run meanwhile. Control queues it again
-        once its wait ended and the limit lets it (``EvaluationResults.settle``). The mark comes first, while the
-        worker holds the item, so that no reader sees the final item without it. When the worker no longer holds the
-        item, a cancel or another worker has it: the worker takes the mark off again and the item stays as it is."""
+        The item is given back as ``QueueWorker.defer`` gives it back: the attempt does not count, its deferral count
+        grows, and its ``available_at`` is the end of its wait (``deferral_seconds``). In the same change it becomes
+        final with ``CAPACITY_WAIT_ERROR`` and ``RETRY_WAIT_METADATA`` (``WorkQueue.give_back`` with ``final``): no
+        worker takes it, and it holds no place of its evaluation's ``max_concurrent_rollouts``, so a ready rollout of
+        the evaluation can run meanwhile. Control queues it again once its wait ended and the limit lets it
+        (``EvaluationResults.settle``). The log keeps ``reason``. When the worker no longer holds the item, a cancel
+        or another worker has it, and nothing changes."""
+        delay_seconds = self.deferral_seconds(item)
+        logger.info("worker %s parks %s for %.0f s: %s", self.worker_id, item.id, delay_seconds, reason.strip())
         try:
-            self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, True, lease=item)
+            self.queue.give_back(
+                EVALUATIONS_QUEUE,
+                item.id,
+                self.worker_id,
+                available_at=time.time() + delay_seconds,
+                error=CAPACITY_WAIT_ERROR,
+                deferred=True,
+                claim=item,
+                final=True,
+                metadata={RETRY_WAIT_METADATA: True},
+            )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
-            return False
-        if not super().defer(item, reason):
-            self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
-            return False
-        self.queue.cancel(EVALUATIONS_QUEUE, item.id, CAPACITY_WAIT_ERROR)
-        return True
 
     def served_candidate(self, rollout: EvaluationRollout, lease_lost: threading.Event) -> ServedArtifact | None:
         """Ask inference to serve the candidate of ``rollout``, wait until it is ready, and return the value that

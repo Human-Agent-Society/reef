@@ -315,18 +315,15 @@ class QueueWorker(ServiceWorker):
             return
         self.item_finished(item, result)
 
-    def defer(self, item: WorkItem, reason: str) -> bool:
-        """Give ``item`` back with ``reason``, to wait as ``ItemDeferredError`` says, and return whether the item went
-        back: False when the worker no longer held it. ``item`` is the item as this
+    def defer(self, item: WorkItem, reason: str) -> None:
+        """Give ``item`` back with ``reason``, to wait as ``ItemDeferredError`` says. ``item`` is the item as this
         attempt took it, so its deferral count is the stored one: only this attempt can change it while it holds
         the item. The queue refuses an error text with surrounding spaces or none, and an exception's message can
         have them (a sandbox service's answer ends with a newline), so the worker strips ``reason`` first, as
         ``fail`` does: else the give-back raises, and the item stays held until its lease expires and uses an
         attempt."""
         reason = reason.strip() or "waiting for capacity"
-        # The item can wait without limit, so the exponent has a bound: a float holds no ``2**1024``.
-        doublings = min(item.deferred_attempt_count, 32)
-        delay_seconds = min(self.first_deferral_seconds * 2**doublings, self.max_deferral_seconds)
+        delay_seconds = self.deferral_seconds(item)
         logger.info("worker %s gives %s back for %.0f s: %s", self.worker_id, item.id, delay_seconds, reason)
         try:
             self.queue.give_back(
@@ -340,8 +337,13 @@ class QueueWorker(ServiceWorker):
             )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
-            return False
-        return True
+
+    def deferral_seconds(self, item: WorkItem) -> float:
+        """The wait of ``item`` after a refusal for want of capacity: ``first_deferral_seconds``, doubled for each
+        earlier deferral of the item (``WorkItem.deferred_attempt_count``), at most ``max_deferral_seconds``."""
+        # The item can wait without limit, so the exponent has a bound: a float holds no ``2**1024``.
+        doublings = min(item.deferred_attempt_count, 32)
+        return min(self.first_deferral_seconds * 2**doublings, self.max_deferral_seconds)
 
     def fail(self, item: WorkItem, error: str, *, retryable: bool) -> None:
         """Fail ``item`` with ``error`` (``WorkQueue.fail``) and log a warning when it failed for good; nothing

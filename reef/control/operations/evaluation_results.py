@@ -116,6 +116,14 @@ def rollout_waits(item: WorkItem) -> bool:
     return item.final and item.metadata.get(RETRY_WAIT_METADATA) is True
 
 
+def rollout_parked(item: WorkItem) -> bool:
+    """Whether ``item`` waits (``rollout_waits``) because its worker parked it for want of capacity
+    (``EvaluationRolloutWorker.defer``): its error is ``CAPACITY_WAIT_ERROR`` and its deferral count is above 0. It
+    waits also until its ``available_at``, and keeps its deferral count when it is queued again. A rollout that a
+    retry or a resume chose after a cancel ended it parked has a deferral count of 0 again, so it is not parked."""
+    return rollout_waits(item) and item.error == CAPACITY_WAIT_ERROR and item.deferred_attempt_count > 0
+
+
 def settled_state(item: WorkItem) -> tuple[str, int, bool]:
     """The parts of the rollout item ``item`` that ``settle`` reads: its state, its attempt count and whether it waits
     for a retry (``rollout_waits``). A result or an error comes with a new state."""
@@ -332,8 +340,8 @@ class EvaluationResults:
     def clear_wait_marks(self, scenario: str, evaluation_id: str) -> None:
         """Take ``RETRY_WAIT_METADATA`` off each rollout of an evaluation whose items a cancel or a stop just ended
         (``WorkQueue.cancel_items``), so that none of them waits. The rollouts are read after the cancel: a worker
-        marks a rollout that it parks before the rollout is final, and cannot mark a final one
-        (``EvaluationRolloutWorker.defer``), so this read finds every mark."""
+        parks only a rollout that it holds (``EvaluationRolloutWorker.defer``), and a cancelled one is final, so
+        this read finds every rollout that a worker parked before the cancel."""
         for item in self.rollouts(evaluation_id, scenario, payload=False):
             if item.metadata.get(RETRY_WAIT_METADATA) is True:
                 self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
@@ -439,7 +447,7 @@ class EvaluationResults:
         without cancelled rollouts keeps a stop marker in rollout metadata (``RETRY_STOP_METADATA``) until a
         resume.
 
-        A rollout that its worker parked for want of capacity (``CAPACITY_WAIT_ERROR``) waits as a rollout of a retry
+        A rollout that its worker parked for want of capacity (``rollout_parked``) waits as a rollout of a retry
         does, and also until its ``available_at``, the end of its wait. It holds no place meanwhile, so a ready rollout
         of the evaluation runs in its place. The settle asks ``read_results`` to run again at that time
         (``settle_after``). Queued again, it keeps its deferral count, which ``WorkQueue.retry`` resets, so that its
@@ -547,9 +555,12 @@ class EvaluationResults:
                 ready = [
                     item
                     for item in retry_waiting
-                    if item_position(item.id)[1] not in building and item.available_at <= now
+                    if item_position(item.id)[1] not in building
+                    and (not rollout_parked(item) or item.available_at <= now)
                 ]
-                capacity_waits = [item.available_at for item in retry_waiting if item.available_at > now]
+                capacity_waits = [
+                    item.available_at for item in retry_waiting if rollout_parked(item) and item.available_at > now
+                ]
                 if capacity_waits:
                     self.settle_after(scenario, evaluation_id, min(capacity_waits))
                 # A retry or a resume can remove the limit while rollouts wait: then each one goes to the queue.
@@ -557,11 +568,15 @@ class EvaluationResults:
                 free = waiting + len(retry_waiting) if limit is None else limit - sum(not item.final for item in items)
                 retried = ready[: max(free, 0)]
                 for item in retried:
-                    # The mark goes first: once queued, a worker can take the rollout and park it again with a new
-                    # mark, which a later write would take off. Under this lock, no settle sees the item between.
-                    self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
-                    # A rollout that a retry or a resume chose gets a fresh deferral count; a parked one keeps its own.
-                    self.queue.retry(EVALUATIONS_QUEUE, item.id, keep_deferrals=item.error == CAPACITY_WAIT_ERROR)
+                    # One change takes the mark off and queues the rollout, so no reader sees it final and unmarked,
+                    # and a worker that parks it again at once keeps its new mark. A parked rollout keeps its deferral
+                    # count; a retry or a resume took that count off the rollouts that it chose.
+                    self.queue.retry(
+                        EVALUATIONS_QUEUE,
+                        item.id,
+                        keep_deferrals=rollout_parked(item),
+                        metadata={RETRY_WAIT_METADATA: False},
+                    )
                 # A ready rollout that the limit holds back leaves no place, so the next settle queues it first. A
                 # rollout whose template builds again keeps no place, so the ready tasks' rollouts can start.
                 free -= len(retried)
@@ -737,6 +752,7 @@ __all__ = [
     "rollout_cancelled",
     "rollout_ended",
     "rollout_failed",
+    "rollout_parked",
     "rollout_result",
     "rollout_waits",
     "rollout_work",

@@ -2071,6 +2071,87 @@ def test_a_cancel_that_races_a_park_ends_the_parked_rollout_as_cancelled(
     asyncio.run(run())
 
 
+def test_a_resume_gives_parked_rollouts_a_fresh_deferral_count_also_when_they_wait_for_the_limit(
+    tmp_path: Path,
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
+    evaluations = ArtifactEvaluations(dispatcher)
+    queue = dispatcher.queue
+    worker = EvaluationRolloutWorker(queue, LocalCandidateEndpoints(dispatcher.candidates), worker_id="refused")
+
+    async def taken() -> WorkItem:
+        for _ in range(200):
+            item = queue.take(EVALUATIONS_QUEUE, "refused", [EVALUATION_ROLLOUT_KIND])
+            if item is not None:
+                return item
+            evaluations.results.settle("s", evaluation_id)
+            await asyncio.sleep(0.05)
+        raise AssertionError("no rollout entered the queue")
+
+    async def run() -> None:
+        nonlocal evaluation_id
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
+            evaluation_id = evaluations.start("s", body).evaluation_id
+            # Both rollouts find no capacity and wait, then a cancel ends them.
+            for _ in range(2):
+                worker.defer(await taken(), "waiting for sandbox capacity: full")
+            evaluations.cancel("s", evaluation_id)
+            route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
+            assert (await client.post(f"{route}/resume", headers=AUTH)).status == 202
+            # The limit queues one at once; the other waits for it, and both start their waits from the first.
+            first = await taken()
+            assert first.deferred_attempt_count == 0
+            queue.finish(EVALUATIONS_QUEUE, first.id, "refused", {"score": RolloutScore(1.0).to_json()})
+            second = await taken()
+            assert second.id != first.id and second.deferred_attempt_count == 0
+
+    evaluation_id = ""
+    asyncio.run(run())
+
+
+def test_a_cancel_and_a_resume_right_after_a_park_leave_the_resumed_rollout_queued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
+    evaluations = ArtifactEvaluations(dispatcher)
+    queue = dispatcher.queue
+    worker = EvaluationRolloutWorker(queue, LocalCandidateEndpoints(dispatcher.candidates), worker_id="refused")
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact_id = await created(client, tmp_path, "add")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
+            evaluation_id = evaluations.start("s", body).evaluation_id
+            held = None
+            for _ in range(200):
+                held = queue.take(EVALUATIONS_QUEUE, "refused", [EVALUATION_ROLLOUT_KIND])
+                if held is not None:
+                    break
+                await asyncio.sleep(0.05)
+            assert held is not None
+            give_back = queue.give_back
+
+            def cancelled_and_resumed(*args, **kwargs):
+                # A client cancels and resumes the evaluation just after the worker gave the rollout back.
+                given = give_back(*args, **kwargs)
+                evaluations.cancel("s", evaluation_id)
+                evaluations.resume("s", evaluation_id)
+                return given
+
+            monkeypatch.setattr(queue, "give_back", cancelled_and_resumed)
+            worker.defer(held, "waiting for sandbox capacity: full")
+            monkeypatch.undo()
+            # The resume queued the rollout again; the worker's park did not end it afterwards.
+            resumed = queue.read(EVALUATIONS_QUEUE, held.id)
+            assert resumed.state == "queued" and not resumed.metadata.get(RETRY_WAIT_METADATA)
+            route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
+            assert (await (await client.get(route, headers=AUTH)).json())["state"] == "running"
+
+    asyncio.run(run())
+
+
 def test_rollouts_refused_for_capacity_never_exceed_the_limit_with_concurrent_workers(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     evaluations = ArtifactEvaluations(dispatcher)

@@ -97,7 +97,7 @@ from reef.harness.adapters.descriptor import DescriptorError
 from reef.harness.adapters.parts import PLACEHOLDER
 from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.tree import HarnessTree, validate_tree
-from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem
+from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, JsonValue, NewWork, WorkItem
 from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.store import DataStore, RolloutCallTotals, StoredItem, record_source, sum_evaluation_calls
 from reef.storage.data.task_collections import CollectionNotFoundError
@@ -722,6 +722,11 @@ class ArtifactEvaluations:
             free = len(runs) if limit is None else max(limit - sum(not item.final for item in items), 0)
             # Under the scenario lock, a settle sees each of these rollouts either queued or marked to wait.
             for item in (*waits, *runs[free:]):
+                # A chosen rollout waits for capacity again from the first wait, as one that is queued at once does
+                # (``WorkQueue.retry``). With a count of 0, it is no parked rollout (``rollout_parked``): the settle
+                # queues it without the rest of its old wait.
+                if item.deferred_attempt_count:
+                    self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, DEFERRED_ATTEMPTS, 0)
                 self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, True)
             for item in runs[:free]:
                 self.queue.retry(EVALUATIONS_QUEUE, item.id)

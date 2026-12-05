@@ -264,9 +264,16 @@ def test_a_deferred_give_back_counts_apart_and_only_for_the_attempt_that_holds_t
     held = queue.read("jobs", "a")
     assert (held.state, held.attempt_count) == ("assigned", newer.attempt_count)
     assert (held.stopped_attempt_count, held.deferred_attempt_count) == (2, 1)
-    # A retry resets the count, unless its producer keeps the deferrals of an item that waited for capacity.
-    queue.fail("jobs", "a", "w", "waiting", retryable=False)
-    assert queue.retry("jobs", "a", now=103, keep_deferrals=True).deferred_attempt_count == 1
+    # A final give-back ends the item in the same change: it waits for its producer, until ``available_at``.
+    parked = queue.give_back(
+        "jobs", "a", "w", now=102, available_at=200, error="parked", deferred=True, final=True, metadata={"x": True}
+    )
+    assert (parked.state, parked.ended_at, parked.available_at) == ("failed", 102, 200)
+    assert (parked.stopped_attempt_count, parked.deferred_attempt_count, parked.metadata["x"]) == (3, 2, True)
+    # A retry resets the count, unless its producer keeps the deferrals of an item that waited for capacity. It sets
+    # the metadata that its producer gives in the same change.
+    retried = queue.retry("jobs", "a", now=103, keep_deferrals=True, metadata={"x": False})
+    assert (retried.state, retried.deferred_attempt_count, retried.metadata["x"]) == ("queued", 2, False)
     queue.take("jobs", "w", ["training_job:tinker"], now=104)
     queue.fail("jobs", "a", "w", "failed", retryable=False)
     assert queue.retry("jobs", "a", now=105).deferred_attempt_count == 0
