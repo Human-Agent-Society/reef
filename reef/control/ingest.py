@@ -11,13 +11,13 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.control.scenario.scenario import Scenario
+from reef.control.trainers.trainer import Trainer
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import ReportValidationError, validate_report_payload
 from reef.core.training_request import TrainingRequest
 from reef.harness.tree.checks import directive_shaped, secret_shaped
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.scenario.records import RecordConflictError
-from reef.train.trainer import Trainer
 
 
 def training_request_refusal(text: str, requires: Sequence[Mapping[str, Any]] = ()) -> str | None:

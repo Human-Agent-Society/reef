@@ -18,7 +18,11 @@ from pathlib import Path
 from typing import Any
 
 from reef.execution.sandbox.task_environment import TASK_IMAGES_VARIABLE
-from reef.train.slime_backend.loss_families import UnknownLossFamilyError, loss_family_reference, resolve_loss_family
+from reef.train.slime_backend.objectives.loss_families import (
+    UnknownLossFamilyError,
+    loss_family_reference,
+    resolve_loss_family,
+)
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.executors.config import slime_executor_class
 from reef.train.slime_backend.reef_adapters.preflight import (
@@ -215,7 +219,7 @@ def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_opt
 
 
 def stamp_loss_family_reference(args: SlimeArguments, reference: str) -> None:
-    """Carry a dotted family reference to the workers, which start without the driver's registrations."""
+    """Carry a dotted family reference to the workers, which start without the recipe's declaration."""
     dotted = reference if ":" in reference else loss_family_reference(reference)
     if dotted is not None:
         args.loss_family_ref = dotted

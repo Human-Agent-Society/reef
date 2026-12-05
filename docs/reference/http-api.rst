@@ -3,7 +3,7 @@ HTTP API
 
 Reef answers model requests in the OpenAI Chat Completions, OpenAI Responses and Anthropic Messages formats, and its
 own operations under ``/reef/*``. This page gives what all routes share; each resource page has one section per
-endpoint. The `quickstart <../getting-started/quickstart.rst>`__ sends a first request.
+endpoint. The `quickstart <../user-guide/connect-an-agent.rst>`__ sends a first request.
 
 Routes
 ------
@@ -23,7 +23,7 @@ data rows.
    * - ``POST /v1/*``, ``.../v1/*``, ``.../evaluation/v1/*``, ``.../artifacts/{artifact_id}/v1/*``,
        ``.../inference/*``
      - Model requests
-     - inference, control
+     - inference
      - `Inference <http-api-inference.rst>`__
    * - ``/reef/report``, ``/reef/records*``, ``.../records*``, ``.../operations``, ``.../commits``
      - Feedback, history
@@ -69,7 +69,7 @@ Authentication
 --------------
 
 Send ``Authorization: Bearer <token>``, or ``x-api-key`` without an ``Authorization`` header. ``reef.tokens`` and
-``reef.token`` set the tokens (`Service settings <configuration-settings.rst#service>`__); without one,
+``reef.token`` set the tokens (`Server settings <configuration-settings.rst#server>`__); without one,
 authentication is off. Each token opens every route; a gateway in front of Reef sets per-user permissions.
 ``/healthz``, ``/readyz`` and CORS preflights need no token. A failed check returns 401 ``invalid service token``.
 

@@ -97,7 +97,12 @@ class QueueStartupReporter(StartupReporter):
         with self.lock:
             try:
                 self.queue.append_progress(
-                    self.item.queue, self.item.id, self.worker_id, report.to_json(), number=self.number
+                    self.item.queue,
+                    self.item.id,
+                    self.worker_id,
+                    report.to_json(),
+                    number=self.number,
+                    claim=self.item,
                 )
                 self.number += 1
             except Exception:
@@ -182,7 +187,13 @@ class ServingWorker(QueueWorker):
             finally:
                 self.owner.stop()
             with contextlib.suppress(WorkLeaseLostError):
-                self.queue.finish(INFERENCE_OWNER_QUEUE, self.owner.item.id, self.worker_id, EmptyMessage().to_json())
+                self.queue.finish(
+                    INFERENCE_OWNER_QUEUE,
+                    self.owner.item.id,
+                    self.worker_id,
+                    EmptyMessage().to_json(),
+                    claim=self.owner.item,
+                )
             logger.info("inference worker %s released runtime ownership", self.worker_id)
             self.owner = None
         self.repositories.clear()
@@ -205,7 +216,7 @@ class ServingWorker(QueueWorker):
             item = self.queue.take(INFERENCE_OWNER_QUEUE, self.worker_id, [INFERENCE_OWNER_QUEUE])
             if item is None:
                 return False
-            self.queue.start(INFERENCE_OWNER_QUEUE, item.id, self.worker_id)
+            self.queue.start(INFERENCE_OWNER_QUEUE, item.id, self.worker_id, claim=item)
             self.owner = ServingLease(self.queue, item, self.worker_id, runtime, self.stopped)
             self.owner.__enter__()
             logger.info("inference worker %s holds runtime ownership", self.worker_id)
@@ -333,12 +344,13 @@ class ServingWorker(QueueWorker):
         runtime = self.live.runtime
         if runtime is None:
             raise ValueError("the process has no inference runtime")
-        if self.owner is None or self.owner.lease_lost.is_set():
+        owner = self.owner
+        if owner is None or owner.lease_lost.is_set():
             raise WorkLeaseLostError("the serving worker lost runtime ownership")
         with self.open_lock:
             if not self.opened:
                 self.open_runtime(runtime)
-        if lease_lost.is_set() or self.owner.lease_lost.is_set():
+        if lease_lost.is_set() or owner.lease_lost.is_set():
             raise WorkLeaseLostError("the serving worker lost its lease")
         if item.kind != SERVE_ARTIFACT_KIND:
             self.candidate_starts.clear()
@@ -369,13 +381,14 @@ class ServingWorker(QueueWorker):
             if start is not None and item.created_at < start[0]:
                 return start[1].to_json()
             began = time.time()
-            # An item that its rollout cancelled loses its lease: the runtime stops at its next check, and does not
-            # start the artifact for a rollout that is gone.
+            # Both leases belong to this start. The runtime polls them before each expensive startup step.
             try:
-                with serving_work(lease_lost, redeploy=False):
+                with serving_work(lease_lost, owner.lease_lost, redeploy=False):
                     result = self.serve_artifact(item.scenario, candidate, runtime)
             except StartupStoppedError as error:
                 raise WorkLeaseLostError("the serve item ended while inference started its artifact") from error
+            if lease_lost.is_set() or owner.lease_lost.is_set():
+                raise WorkLeaseLostError("the serving worker lost its lease")
             self.candidate_starts[key] = (began, result)
             return result.to_json()
         selected = self.routes.current_request(item.scenario)
@@ -393,7 +406,7 @@ class ServingWorker(QueueWorker):
         )
         watcher.start()
         try:
-            with serving_work(stop, redeploy=request.redeploy is not None):
+            with serving_work(stop, lease_lost, owner.lease_lost, redeploy=request.redeploy is not None):
                 routes = self.start_request(item, request, runtime, lambda: self.check_stop(stop, lease_lost))
                 return routes.to_json()
         except StartupStoppedError as error:

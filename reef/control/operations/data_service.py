@@ -132,7 +132,7 @@ class DataImport(DataJob):
 
         def report_stored(stored: int) -> None:
             entry = ItemCount(stored).to_json()
-            data.queue.append_progress(DATA_QUEUE, item.id, worker_id, entry, number=next(numbers))
+            data.queue.append_progress(DATA_QUEUE, item.id, worker_id, entry, number=next(numbers), claim=item)
 
         return run_import(data, self.sources, request, report_stored)
 

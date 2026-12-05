@@ -13,18 +13,26 @@ import pytest
 import yaml
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, live_objects
+from tests.support.staged_recipe import StagedRecipe
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import recipe_trainer
 
-from reef.api.training import training_recipe_config
+from reef.config.layout import translate_override_key
+from reef.config.training import training_recipe_config
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.config import config_arguments
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import AlwaysActivate
 from reef.recipe import RecipeConfigError, config_field
 from reef.recipe.base import WeightTrainingRecipe
+from reef.recipe.config import stage_config_in_pipeline
 from reef.recipe.config_fields import resolve_config_field_values
 from reef.recipe.loading import load_recipe
-from reef.train.pipeline import PipelineSettings, PipelineSpec
+from reef.recipe.stages import PipelineSettings, PipelineSpec, pipeline_section
+from reef.samples import NoSamples
+from reef.samples.context import PipelineContext
+from reef.train.sample2job import NoJobData
+from reef.train.sample2job.traces import TraceJobData, TraceJobDataSettings
 
 
 @dataclass(frozen=True)
@@ -41,22 +49,6 @@ class ConfiguredRecipe(WeightTrainingRecipe):
     @classmethod
     def default_parameters(cls):
         return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}
-
-
-@dataclass(frozen=True)
-class StagedRecipe(WeightTrainingRecipe):
-    """A recipe that declares its stages; their config comes from the pipeline section."""
-
-    _: KW_ONLY
-    name: str = "staged"
-
-    @classmethod
-    def default_parameters(cls):
-        return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}
-
-    @classmethod
-    def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(record2sample=ThresholdSamples, sample2job=ThresholdJobData)
 
 
 @pytest.mark.unit
@@ -218,7 +210,7 @@ def test_a_stage_setting_in_the_recipe_config_is_refused_with_its_pipeline_key()
     # The stage's own range check fails when the pipeline builds.
     recipe = load_recipe(SAORecipe, {"pipeline": {"sample2job": {"config": {"buffer_size": -1}}}}, {})
     with pytest.raises(PluginConfigError, match="buffer_size must be None or a positive int"):
-        recipe.stages().build(PipelineContext("math"))
+        TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
 
 
 @pytest.mark.unit
@@ -240,7 +232,7 @@ def test_default_build_uses_declared_stages_and_their_pipeline_config() -> None:
     recipe = StagedRecipe(pipeline_stages=stages)
     trainer = recipe_trainer(recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
 
-    assert isinstance(trainer.pipeline.record2sample, ThresholdSamples)
+    assert isinstance(trainer.pipeline.samples, ThresholdSamples)
     assert isinstance(trainer.pipeline.sample2job, ThresholdJobData)
     assert trainer.job_loop is not None
     # With no activation section, every artifact that training makes serves.
@@ -248,6 +240,37 @@ def test_default_build_uses_declared_stages_and_their_pipeline_config() -> None:
     assert trainer.pipeline.context.job_parameters["trajectory"]["objective"] == "sft"
     # The job size and the buffer size come from the stage config.
     assert (trainer.job_samples, trainer.pipeline.buffer_size) == (2, 8)
+
+
+@pytest.mark.unit
+def test_the_pipeline_section_names_its_stages_samples_and_jobs_and_reads_their_older_keys() -> None:
+    spec = PipelineSpec(samples=ThresholdSamples, sample2job=ThresholdJobData)
+    new = PipelineSettings.from_setting({"jobs": {"config": {"job_samples": 2}}}, spec=spec, environ={})
+    older = PipelineSettings.from_setting({"sample2job": {"config": {"job_samples": 2}}}, spec=spec, environ={})
+    assert new == older and new.sample2job.config == {"job_samples": 2}
+    assert pipeline_section({"record2sample": {}, "sample2job": {}}) == {"samples": {}, "jobs": {}}
+    with pytest.raises(PluginConfigError, match="sets the jobs stage under jobs and under sample2job; keep jobs"):
+        pipeline_section({"jobs": {}, "sample2job": {}})
+    with pytest.raises(PluginConfigError, match=r"unknown key\(s\) record2record; expected samples, jobs"):
+        pipeline_section({"record2record": {}})
+    # A file's section, and a command-line override, get the new keys.
+    resolved = stage_config_in_pipeline({"recipe": {"jobs": {"job-samples": 4}}, "pipeline": {"record2sample": {}}})
+    assert resolved["pipeline"] == {"samples": {}, "jobs": {"config": {"job-samples": 4}}}
+    assert translate_override_key("pipeline.sample2job.config.job_samples") == "pipeline.jobs.config.job_samples"
+    assert translate_override_key("pipeline.record2sample") == "pipeline.samples"
+    assert translate_override_key("pipeline.samples.config.window") == "pipeline.samples.config.window"
+
+
+@pytest.mark.unit
+def test_a_harness_jobs_class_holds_the_settings_that_it_parsed() -> None:
+    stage = TraceJobData.from_config(
+        {"job_samples": 3, "evaluation_split": True},
+        context=PipelineContext("s", job_parameters={"trajectory": {}}),
+        record2sample=NoSamples(),
+        environ={},
+    )
+    assert stage.settings == TraceJobDataSettings(job_samples=3, evaluation_split=True)
+    assert (stage.job_samples, stage.evaluation_split) == (3, True)
 
 
 @pytest.mark.unit
@@ -269,7 +292,7 @@ def test_the_default_recipe_sends_the_configured_job_parameters_with_every_job()
 
 @pytest.mark.unit
 def test_a_weight_recipe_without_job_samples_fails_its_build() -> None:
-    with pytest.raises(PluginConfigError, match=r"set pipeline\.sample2job\.config\.job_samples"):
+    with pytest.raises(PluginConfigError, match=r"set recipe\.jobs\.job-samples"):
         recipe_trainer(StagedRecipe(), live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
 
 
@@ -278,11 +301,14 @@ def test_default_build_requires_a_sample2job_stage() -> None:
 
     @dataclass(frozen=True)
     class NoSample2JobRecipe(WeightTrainingRecipe):
+        # A weight recipe's default holds the samples as they come; this recipe names the class that makes no job.
+        jobs = NoJobData
+
         @classmethod
         def default_parameters(cls):
             return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}
 
-    with pytest.raises(TypeError, match=r"declares no sample2job.*pipeline_spec\(\)$"):
+    with pytest.raises(TypeError, match=r"names the jobs class NoJobData.*keep the default$"):
         recipe_trainer(NoSample2JobRecipe(), live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
 
 

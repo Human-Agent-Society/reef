@@ -5,9 +5,9 @@ from collections.abc import Mapping
 
 from aiohttp import web
 
-from reef.api.artifact_page import harness_artifact_page
+from reef.api.pages.artifact import harness_artifact_page
+from reef.api.pages.request import harness_request_page
 from reef.api.request_handling import RequestHandling
-from reef.api.request_page import harness_request_page
 from reef.api.wire import scenario_header, status_with_older_keys
 from reef.control.operations.harness import harness_request_progress, harness_step_records
 from reef.core.records_types import SCENARIO_HEADER

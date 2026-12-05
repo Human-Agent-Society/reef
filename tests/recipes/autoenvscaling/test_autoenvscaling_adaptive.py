@@ -44,7 +44,7 @@ from recipes.beta.autoenvscaling.designer_credentials import CredentialHeldError
 from recipes.beta.autoenvscaling.generator import ParentTask
 from recipes.beta.autoenvscaling.sources import Repository, SessionSource
 from reef.core.plugins import PluginConfigError
-from reef.recipe.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask
+from reef.samples.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask
 
 
 @pytest.mark.unit

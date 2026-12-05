@@ -12,10 +12,9 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from reef.storage.data.tasks import TaskDirectoryDigest
-
 from recipes.beta.continual_envs import generation_service
 from recipes.beta.continual_envs.generation_service import GenerationServiceError, PlatformGenerationService
+from reef.storage.data.tasks import TaskDirectoryDigest
 
 RUN = {"id": "run-1", "state": "queued", "error": None, "created_at": 1700000000.5}
 
@@ -44,10 +43,12 @@ def task_archive(name: str, data: bytes = b"Solve it.\n") -> bytes:
 
 
 class FakePlatform:
-    """The generation routes of the Platform. ``failures`` 503 answers come before the first good one of a GET."""
+    """The generation routes of the Platform. ``failures`` 503 answers come before the first good one of a call.
+    With ``direct``, the Platform sends a task's archive itself, else a redirect to its signed download."""
 
-    def __init__(self, failures: int = 0) -> None:
+    def __init__(self, failures: int = 0, direct: bool = False) -> None:
         self.failures = failures
+        self.direct = direct
         self.calls: list[tuple[str, str, dict[str, str], object]] = []
 
     def app(self) -> web.Application:
@@ -67,23 +68,17 @@ class FakePlatform:
         path = request.match_info["path"]
         if path == "runs" and request.method == "POST":
             return web.json_response(RUN, status=202)
-        if path == "runs":
-            return web.json_response({"runs": [RUN | {"state": "finished"}]})
-        if path == "runs/run-1/items":
-            # A newer run now owns both generator items.
-            return web.json_response({"items": [], "next": None})
         if path == "runs/run-1/publications":
             if "after" not in request.query:
                 return web.json_response(
                     {"publications": [receipt("fail-000000000002__b", "seed-2", legacy=True)], "next": "opaque-page"}
                 )
             return web.json_response({"publications": [receipt("fail-000000000001__a", "seed-1")], "next": None})
-        if path.startswith("tasks/") and path.endswith("/archive"):
-            name = path.split("/")[1]
-            raise web.HTTPFound(str(request.url.with_path(f"/downloads/latest/{name}").with_query({})))
         for name, item in (("fail-000000000001__a", "seed-1"), ("fail-000000000002__b", "seed-2")):
             digest = receipt(name, item, legacy=item == "seed-2")["digest"]
             if path == f"runs/run-1/items/tasks/{item}/archive/{digest}":
+                if self.direct:
+                    return web.Response(body=task_archive(name), content_type="application/gzip")
                 raise web.HTTPFound(str(request.url.with_path(f"/downloads/{digest}/{name}").with_query({})))
         if path == "runs/run-1/cancel":
             return web.json_response(RUN | {"state": "cancelled"})
@@ -93,8 +88,7 @@ class FakePlatform:
         # A signed address takes no token: the service must not send it there.
         if "Authorization" in request.headers or request.match_info["name"] == "missing":
             return web.Response(status=403)
-        data = b"Later edit.\n" if request.match_info["revision"] == "latest" else b"Solve it.\n"
-        return web.Response(body=task_archive(request.match_info["name"], data))
+        return web.Response(body=task_archive(request.match_info["name"]))
 
 
 def served(platform: FakePlatform, work: Callable[[PlatformGenerationService], Awaitable[object]]) -> object:
@@ -122,16 +116,16 @@ def test_a_run_starts_with_its_sources_and_is_read_back() -> None:
         started = await service.start(
             request_id="attempt-1", spec="terminal-failures", generator="tw", sources=sources, params={}, targets={}
         )
-        return started, await service.run("run-1"), await service.runs("tw")
+        return started, await service.run("run-1")
 
-    started, read, listed = served(platform, work)
+    started, read = served(platform, work)
     assert (started.run_id, started.state, started.created_at, started.ended) == (
         "run-1",
         "queued",
         1700000000.5,
         False,
     )
-    assert read.state == "queued" and [run.state for run in listed] == ["finished"]
+    assert read.state == "queued"
     method, path, _, body = platform.calls[0]
     assert (method, path) == ("POST", "/api/v1/generation/runs")
     assert body == {
@@ -143,7 +137,6 @@ def test_a_run_starts_with_its_sources_and_is_read_back() -> None:
         ],
         "params": {},
     }
-    assert platform.calls[2][2] == {"generator": "tw", "limit": "20"}
 
 
 def test_the_published_tasks_of_a_run_are_read_over_every_page() -> None:
@@ -190,17 +183,20 @@ def test_incomplete_or_misattributed_publication_pages_stop_collection(page, err
         asyncio.run(Pages("http://example.test", "token").published_tasks("run-1", "tasks"))
 
 
-def test_a_read_is_tried_again_after_a_failure_that_can_pass_and_a_start_is_not() -> None:
+def test_a_read_and_a_keyed_start_are_tried_again_after_a_failure_that_can_pass() -> None:
     platform = FakePlatform(failures=2)
     assert served(platform, lambda service: service.run("run-1")).run_id == "run-1"
     assert len(platform.calls) == 3
     platform = FakePlatform(failures=generation_service.ATTEMPTS)
     with pytest.raises(GenerationServiceError, match="answered 503: the Cell restarts"):
         served(platform, lambda service: service.run("run-1"))
+    # The service gives the run of an earlier start with the same request ID, so a start is safe to send again.
     platform = FakePlatform(failures=1)
-    with pytest.raises(GenerationServiceError, match="answered 503"):
-        served(platform, lambda service: service.start(spec="s", generator="g", sources=[], params={}, targets={}))
-    assert len(platform.calls) == 1
+    started = served(
+        platform,
+        lambda service: service.start(request_id="r-1", spec="s", generator="g", sources=[], params={}, targets={}),
+    )
+    assert started.run_id == "run-1" and [call[3]["request_id"] for call in platform.calls] == ["r-1", "r-1"]
 
 
 def test_a_refusal_is_not_tried_again() -> None:
@@ -246,6 +242,13 @@ def test_a_signed_response_with_other_bytes_is_not_published(tmp_path: Path, mon
     with pytest.raises(GenerationServiceError, match="do not match its publication"):
         served(platform, lambda service: service.download_task(published, tmp_path))
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_task_downloads_from_the_platform_itself(tmp_path: Path) -> None:
+    platform = FakePlatform(direct=True)
+    _, published = served(platform, lambda service: service.published_tasks("run-1", "tasks"))
+    path = served(platform, lambda service: service.download_task(published, tmp_path))
+    assert (path / "instruction.md").read_text() == "Solve it.\n"
 
 
 def test_an_archive_with_another_directory_is_refused(tmp_path: Path, monkeypatch) -> None:

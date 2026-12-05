@@ -1,4 +1,4 @@
-"""The default record-to-sample stage (RFC #1054): each trajectory becomes one ATIF trajectory sample."""
+"""The default samples class (RFC #1054): each trajectory becomes one ATIF trajectory sample."""
 
 from __future__ import annotations
 
@@ -16,12 +16,13 @@ from reef.train import PipelineContext
 def test_a_trajectory_becomes_one_atif_sample_of_its_calls(monkeypatch) -> None:
     # Each call ends with a user turn, and its reply is the assistant turn that the next call resends.
     monkeypatch.setattr("reef.samples.trajectories.time.monotonic", lambda: 0.0)
-    stage = TrajectorySamples.from_config({}, context=PipelineContext(scenario="math"), environ={})
+    context = PipelineContext(scenario="math")
+    stage = TrajectorySamples.from_config({}, context=context, environ={}).make_stage(context)
     for turns in (1, 3):
         stage.push(conversation(f"call-{turns}", turns))
     stage.advance(1000.0)
-    (unit,) = stage.take_ready_units()
-    ((set_id, (sample,)),) = stage.unit_samples(unit)
+    (ready,) = stage.take_ready_units()
+    ((set_id, (sample,)),) = ready.samples
     assert set_id == ("trajectory", "call-3")
     assert sample.source_agent_record_ids == ("call-1", "call-3")
     steps = sample.trajectory["steps"]
@@ -32,7 +33,8 @@ def test_a_trajectory_becomes_one_atif_sample_of_its_calls(monkeypatch) -> None:
 
 
 def test_a_scored_trajectory_carries_the_report_and_its_score() -> None:
-    stage = ReportSamples(PipelineContext(scenario="math"))
+    context = PipelineContext(scenario="math")
+    stage = ReportSamples(context).make_stage(context)
     for turns in (1, 2):
         stage.push(conversation(f"call-{turns}", turns))
     stage.push(
@@ -43,8 +45,8 @@ def test_a_scored_trajectory_carries_the_report_and_its_score() -> None:
             payload={"score": 0.75, "feedback": "good", "references": ["call-2"]},
         )
     )
-    (unit,) = stage.take_ready_units()
-    ((_, (sample,)),) = stage.unit_samples(unit)
+    (ready,) = stage.take_ready_units()
+    ((_, (sample,)),) = ready.samples
     assert sample.source_agent_record_ids == ("call-1", "call-2", "r1")
     assert sample.metadata["reward"] == 0.75 and sample.metadata["feedback"] == "good"
 

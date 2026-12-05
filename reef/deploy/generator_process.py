@@ -1,4 +1,4 @@
-"""Run the generator service (``reef.samples.generator``) from the deployment ``reef serve`` resolved, or from a file."""
+"""Run the generator (``reef.samples.generator``) from the deployment ``reef serve`` resolved, or from a file."""
 
 from __future__ import annotations
 
@@ -10,14 +10,14 @@ from pathlib import Path
 
 from aiohttp import web
 
-from reef.api.settings import ServiceSettings
-from reef.deploy.config_utils import DeployConfigError, load_config
+from reef.config.loading import DeployConfigError, load_config
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
 from reef.deploy.generator import GeneratorSettings
-from reef.deploy.inference import local_service_url
-from reef.deploy.service_config import service_config_from_mapping
+from reef.deploy.inference import local_server_url
 from reef.samples.generator.designer import ReefDesigner
-from reef.samples.generator.service import (
-    GeneratorService,
+from reef.samples.generator.server import (
+    GeneratorServer,
     HarborChecks,
     JobRunner,
     ReefGeneratorRollouts,
@@ -25,16 +25,16 @@ from reef.samples.generator.service import (
 )
 
 
-def generator_service(settings: ServiceSettings, generator: GeneratorSettings) -> GeneratorService:
-    """The service the deployment describes: the designer through Reef, Harbor's checks, the rollout runner."""
-    reef_url = local_service_url(settings)
+def generator_server(settings: ServiceSettings, generator: GeneratorSettings) -> GeneratorServer:
+    """The generator server the deployment describes: the designer through Reef, Harbor's checks, the rollout runner."""
+    reef_url = local_server_url(settings)
     token = settings.tokens[0] if settings.tokens else None
     tasks_root = Path(generator.tasks_root).expanduser()
     work_dir = Path(generator.work_dir).expanduser() if generator.work_dir else tasks_root / ".rollouts"
     if generator.designer_api is not None:
         designer_api = generator.designer_api
     elif settings.upstream_api == "responses" and not generator.designer_url:
-        # This deployment's upstream speaks Responses; a designer-url service's dialect is its own to name.
+        # This deployment's upstream speaks Responses; a designer-url server's dialect is its own to name.
         designer_api = "responses"
     else:
         designer_api = "openai"
@@ -54,7 +54,7 @@ def generator_service(settings: ServiceSettings, generator: GeneratorSettings) -
         environment=generator.environment,
         concurrency=generator.concurrency,
     )
-    return GeneratorService(
+    return GeneratorServer(
         tasks_root=tasks_root,
         designer=designer,
         checks=HarborChecks(harbor=generator.harbor, environment=generator.environment),
@@ -69,7 +69,7 @@ def generator_service(settings: ServiceSettings, generator: GeneratorSettings) -
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m reef.deploy.generator_process",
-        description="The generator service: writes and checks Harbor tasks and runs their rollouts for a stage that generates tasks.",
+        description="The generator: writes and checks Harbor tasks and runs their rollouts for a stage that generates tasks.",
     )
     parser.add_argument(
         "-c",
@@ -95,8 +95,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         generator = GeneratorSettings.from_config(settings.generator_settings, setting="generator")
     except (DeployConfigError, ValueError) as exc:
         parser.error(str(exc))
-    service = generator_service(settings, generator)
-    web.run_app(service.app(), host=generator.host, port=generator.port, print=None)
+    server = generator_server(settings, generator)
+    web.run_app(server.app(), host=generator.host, port=generator.port, print=None)
     return 0
 
 

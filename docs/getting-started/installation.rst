@@ -1,15 +1,15 @@
 Install Reef on a laptop or GPU server
 ======================================
 
-Install the service on a laptop, build the GPU image to train weights, or install only the client.
+Install Reef on a laptop, build the GPU image to train weights, or install only the client.
 
 Before you start
 ----------------
 
-You need Python 3.12 or newer. The service also needs Git LFS for its default artifact repository.
+You need Python 3.12 or newer. The Reef server also needs Git LFS for its default artifact repository.
 
-Install the service on a laptop
--------------------------------
+Install Reef on a laptop
+------------------------
 
 .. code:: bash
 
@@ -50,4 +50,4 @@ To check it, run ``reef-client harness --help``.
 Related
 -------
 
-`Quickstart <quickstart.rst>`__.
+`Quickstart <../user-guide/connect-an-agent.rst>`__.

@@ -44,17 +44,19 @@ the test split every five steps. `SDPO_STEPS=2 ./run.sh` checks the stack.
 
 ## Configuration
 
-- `pipeline.record2sample.config.groups-per-step` and `rollouts-per-group`: the grid (32 by 8 by default).
+- `recipe.samples.groups-per-step` and `rollouts-per-group`: the grid (32 by 8 by default).
   The harness must send the same grid.
-- `pipeline.record2sample.config.max-teacher-tokens` and `max-teacher-prompt-tokens`: fit them to the trainer's
+- `recipe.samples.max-teacher-tokens` and `max-teacher-prompt-tokens`: fit them to the trainer's
   `seq-length`.
-- `pipeline.sample2job.config.job-samples`: set it, and Slime's `global-batch-size`, to groups times rollouts.
+- `recipe.jobs.job-samples`: set it, and Slime's `global-batch-size`, to groups times rollouts.
   Sample the next grid after the new artifact serves.
-- `pipeline.sample2job.config.success-reward-threshold`: the score of a correct attempt (0.5 by default). The same
-  section chooses the demonstration and the environment feedback ([`SDPODemonstrationSettings`](stages.py)).
-- `training.options`: the `--sdpo-*` flags of the
-  [distillation base](../../reef/train/slime_backend/distill/algorithm.py), and `attention-dropout: 0` and
-  `hidden-dropout: 0`. The recipe refuses an `optimization` section.
+- `recipe.jobs.success-reward-threshold`: the score of a correct attempt (0.5 by default). `recipe.jobs` also
+  chooses the demonstration and the environment feedback ([`SDPODemonstrationSettings`](jobs.py)).
+- `recipe.algorithm`: the options of the
+  [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py), each the Slime flag `sdpo-<name>`.
+  SDPO's method is `teacher: self` with `top-k-source: student` and `top-k-distribution: tail`. With another
+  value of these, or a `top-k` of 0, the workers run the general hooks of the distillation base.
+- `training.options`: `attention-dropout: 0` and `hidden-dropout: 0`. The recipe refuses an `optimization` section.
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys.
 
@@ -65,15 +67,18 @@ The [settings reference](../../docs/reference/configuration-settings.rst) descri
 
 ## Files
 
+Each file holds the part of the method that one service runs:
+
 ```text
 sdpo/
-  __init__.py            exports the recipe, its report and its stages; registers the sdpo objective
-  recipe.py              SDPORecipe: the report contract SDPOReport, the sdpo objective, the stages
-  report.py              SDPOReport: TeacherContextReport with the attempt's step, group and rollout
-  stages.py              SDPOSamples (the grid) and SDPOJobData (one grid, one job; the teacher's demonstration)
+  __init__.py            exports the recipe, its report and its stages
+  recipe.py              SDPORecipe: the class of each step
+  report.py              control: SDPOReport, TeacherContextReport with the attempt's step, group and rollout
+  samples.py             control: one step's reports wait for the complete grid; each attempt is one sample
+  jobs.py                samples, the data of a job: one grid, one job; a correct sibling's response goes into the teacher's request
   slime/
-    __init__.py          the Slime loss family: SDPO's defaults on the distillation base
-    objective.py         the worker hooks: the distillation loss and the teacher pass
+    algorithm.py         training service: SDPO's settings; a sample's row holds its teacher sequence and weight
+    worker.py            GPU workers: the self-teacher's pass before each step, and the loss of each step
   examples/
     sciknoweval/         the Chemistry split of SciKnowEval on Qwen3-8B
 ```

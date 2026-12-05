@@ -77,7 +77,9 @@ Imports a directory as a new artifact of a component. No selection changes and n
 
    ``source`` : string
        ``hf://org/model@revision``, ``s3://bucket/prefix/``, ``file:///absolute/path`` on the control machine
-       (``Path.as_uri()``), or a scheme of ``storage.artifact-sources``. Each import makes a new ID.
+       (``Path.as_uri()``), or a scheme of ``storage.artifact-sources``. Each import makes a new ID. Each object
+       under an ``s3://`` prefix must map to its own file. Keys that differ only by ``./``, by letter case or by
+       Unicode normalization, such as ``weights`` and ``./weights`` or ``Weights`` and ``weights``, are refused.
 
    ``item`` : string
        An `artifact item <http-api-data-upload.rst#post-reef-namespaces-owner-data>`__ of the owner. The artifact

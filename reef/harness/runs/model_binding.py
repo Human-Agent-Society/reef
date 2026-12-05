@@ -8,7 +8,7 @@ own environment reads; a method's auxiliary models (a stronger proposer, a
 judge) are declared in the recipe config and resolved the same way.
 
 :class:`ModelBindings` is the set a method receives: ``served`` is the model
-under test - what the HTTP service proxies to and what evaluation runs
+under test - what the Reef server proxies to and what evaluation runs
 run against - and the named ones are the method's own. Methods call
 :meth:`ModelBinding.chat`; ``render_tree`` merges
 :meth:`ModelBinding.config_overlays` into the config files of each evaluation
@@ -31,18 +31,12 @@ from functools import lru_cache
 from http.client import IncompleteRead
 from typing import Any
 
+from reef_client.provider_protocol import fold_stream, provider_headers, stream_events, usage_of
+
 from reef.core.errors import ReefError
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.inference.interfaces import InferenceRuntime
-from reef.inference.provider_protocol import (
-    fold_anthropic_stream,
-    fold_chat_stream,
-    fold_responses_stream,
-    provider_headers,
-    stream_events,
-    usage_of,
-)
 
 #: The API dialects a binding can speak. ``openai`` is Chat Completions,
 #: ``responses`` is OpenAI Responses, and ``anthropic`` is Messages.
@@ -332,13 +326,10 @@ class ModelBinding:
                     result = json.load(response)
                 else:
                     # Read no further than the event that ends the reply: a proxy may keep the connection open.
-                    events = stream_events(response)
-                    if self.api == "anthropic":
-                        result = fold_anthropic_stream(events)
-                    elif self.api == "responses":
-                        result = fold_responses_stream(events)
-                    else:
-                        result = fold_chat_stream(events)
+                    folded = fold_stream(stream_events(response))
+                    if folded is None:
+                        raise ModelBindingError("model endpoint returned a stream without a reply")
+                    result = folded
             # The tokens this call reported, for a wrapper of ``chat`` that never sees the response body.
             object.__setattr__(self, "_last_usage", usage_of(result))
             object.__setattr__(self, "_last_response", result)
@@ -430,7 +421,7 @@ def token_limits(env: Mapping[str, str]) -> tuple[int | None, int | None]:
 class ModelBindings(Mapping[str, ModelBinding]):
     """The models a method may call: ``served`` plus the method's named ones.
 
-    ``served`` is the model under test - the one the HTTP service proxies to
+    ``served`` is the model under test - the one the Reef server proxies to
     and evaluation tasks run against. The named bindings come from the
     recipe's ``evolution.models`` section; ``models["teacher"]`` looks one up
     and raises :class:`KeyError` naming what is declared when it is missing.

@@ -38,7 +38,7 @@ Known limitations:
 ## Requirements
 
 - The `e2b` extra and `E2B_API_KEY`, or with `agent_sandbox: modal` the `modal` extra and Modal's credentials.
-- `git` on the Reef host. The `harbor` command line on the generator service's host, and Docker there unless
+- `git` on the Reef host. The `harbor` command line on the generator's host, and Docker there unless
   `generator.environment` is `e2b`, as in the examples.
 - With pi: a Reef that serves `agent_model`, records its calls and holds the sessions, such as a record-only
   [`external-provider.yaml`](../../basic/external-provider.yaml) on another port. Its `inference.timeout-s` must
@@ -84,13 +84,13 @@ their slots to Claude Code's variants, 6 to 20 minutes each.
 
 **Train from saved tasks.** Run the generations with no trainer, as
 [`test_autoenvscaling_generator.py`](../../../tests/recipes/autoenvscaling/test_autoenvscaling_generator.py) does:
-`GeneratedTaskSamples.run(GenerationJob(...))` for each generation, on the scenario's storage, with the generator
-service of a deployment that trains nothing. Then start the example with `--pipeline.record2sample.config.rounds <n>`;
+`run(GenerationJob(...))` of the stage of `GeneratedTaskSamples` for each generation, on the scenario's storage, with the generator
+service of a deployment that trains nothing. Then start the example with `--recipe.samples.rounds <n>`;
 it trains the saved tasks and generates no more.
 
 ## Configuration
 
-The generator's keys, in `pipeline.record2sample.config.generator.config`; a mode `off` may be a bare YAML `off`:
+The generator's keys, in `recipe.samples.generator.config`; a mode `off` may be a bare YAML `off`:
 
 - `generator_url` (required): `${endpoints.generator}`.
 - `sources_path`, or `seed_tasks_path` (needs `adaptive`): the sessions or the seeds. Keep the seeds fixed for a scenario;
@@ -110,18 +110,18 @@ The generator's keys, in `pipeline.record2sample.config.generator.config`; a mod
 - `contamination` (`off`), `contamination_tasks_path`, `contamination_ngram` (13): the n-gram check against the
   instructions of reference tasks.
 - `calibration` (`off`, `measure` or `refuse`), `calibration_rollouts` (4), `calibration_max_rollouts` (8),
-  `calibration_margin` (0.15), `calibration_min_std` (0.1), `calibration_model` (the generator service's model): the
+  `calibration_margin` (0.15), `calibration_min_std` (0.1), `calibration_model` (the generator's model): the
   solver's rollouts in `validate`.
 - `adaptive` (false), `variant_share` (0.5): vary tasks outside the band, in at most this share of the slots.
 
-In `pipeline.record2sample.config`:
+In `recipe.samples`:
 
-- Leave `source_records_per_round` at 0.
-- Raise `generation_deadline_seconds` (1800) to cover the Designer and the calibration; the examples set 21600.
-  With the calibration on, raise `validation_concurrency` and `generator.concurrency` together.
-- AutoEnvScaling's training pool: `pool_capacity: 32`, `review_interval: 16`, `review_window: 4`,
-  `review_min_reward_std: 0.1`, and `review_band_low` and `review_band_high` equal to the generator's band.
-- Keep `eval_fraction` and `split_seed` fixed for the life of a scenario.
+- Leave `source-records-per-round` at 0.
+- Raise `generation-deadline-seconds` (1800) to cover the Designer and the calibration; the examples set 21600.
+  With the calibration on, raise `validation-concurrency` and `generator.concurrency` together.
+- AutoEnvScaling's training pool: `pool-capacity: 32`, `review-interval: 16`, `review-window: 4`,
+  `review-min-reward-std: 0.1`, and `review-band-low` and `review-band-high` equal to the generator's band.
+- Keep `eval-fraction` and `split-seed` fixed for the life of a scenario.
 
 The examples' YAML explains their agent settings. With compaction on, set `model_info.max_input_tokens` well under the
 context window. See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst) and the
@@ -171,7 +171,7 @@ autoenvscaling/
   sources.py               the sources file and the session text
   tmax.py                  converts TMax tasks into seed tasks
   tmax_verifier.sh         a converted TMax task's verifier
-  tinker.py                the Tinker objective
+  tinker.py                the Tinker algorithm of a task job
   examples/
     recorded_sessions/serve-tinker.yaml  pi rebuilds recorded sessions, on Tinker
     tmax_seeds/serve-tinker.yaml         TMax seeds and Claude Code's variants, on Tinker

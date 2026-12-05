@@ -18,17 +18,18 @@ from tests.support.harness_methods import QueueChat
 from tests.support.trajectories import recorded_trajectory
 
 from recipes.reasoning_bank import ReasoningBank
-from recipes.reasoning_bank.method import FOCUS
+from recipes.reasoning_bank.algorithm import FOCUS
+from recipes.reasoning_bank.memory import slug_of
+from recipes.reasoning_bank.recipe import ReasoningBankRecipe
+from recipes.reasoning_bank.samples import RunSamples
 from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree import HarnessTree, TreePatch, validate_tree
 from reef.recipe.config import recipe_config_from_file_layout
-from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.loading import load_recipe
-from reef.samples.traces import InferenceSamples
-from reef.train.harness_backend import MethodJob, Workspace
+from reef.train.harness_backend import HarnessJob, Workspace
 from reef.train.harness_backend.workspace import JobOutput
 
 PI = get_adapter("pi")
@@ -81,7 +82,7 @@ def run_step(
     )
     services = job_services(workspace, ModelBindings(served=MODEL, named={"judge": judge, "extract": extractor}))
     method = ReasoningBank.from_config({"judge_model": "judge", "extract_model": "extract", **config})
-    method.run(MethodJob(workspace, services))
+    method.run(HarnessJob(workspace, services))
     return workspace, workspace.read_output()
 
 
@@ -123,6 +124,21 @@ def test_a_step_turns_runs_into_skills_that_pi_accepts_and_judges_only_the_unsco
     assert body == "\n# Run the tests\n\n- Run the tests.\n"
 
 
+def test_a_score_labels_a_run_against_success_score_and_the_judge_labels_only_a_run_without_a_score(
+    tmp_path: Path,
+) -> None:
+    judge = QueueChat(judged("SUCCESS"))
+    extractor = QueueChat(extracted("At the score"), extracted("Under the score"), extracted("No score"))
+    samples = [recorded_call("i1", "one", 0.5), recorded_call("i2", "two", 0.4), recorded_call("i3", "three")]
+    workspace, result = run_step(tmp_path, judge, extractor, samples, success_score=0.5)
+    assert [(item["slug"], item["outcome"]) for item in bank_of(workspace)] == [
+        ("at-the-score", "success"),
+        ("under-the-score", "failure"),
+        ("no-score", "success"),
+    ]
+    assert len(judge.prompts) == 1 and "three" in judge.prompts[0] and result.notes["judged"] == 1
+
+
 def test_the_bank_carries_over_a_reused_title_replaces_its_item_and_the_oldest_leave_past_the_cap(
     tmp_path: Path,
 ) -> None:
@@ -157,6 +173,42 @@ def test_the_bank_carries_over_a_reused_title_replaces_its_item_and_the_oldest_l
     ]
 
 
+def test_titles_with_other_words_keep_their_own_items_when_the_ascii_slug_would_drop_words(tmp_path: Path) -> None:
+    long_title = "When pip cannot reach the package index behind the office proxy, use the mirror"
+    titles = (
+        "pytest 失败时先读日志",  # "When pytest fails, read the log first"
+        "运行 pytest 前先装依赖",  # "Install the dependencies before you run pytest"
+        long_title,
+        long_title.replace("use the mirror", "set the trusted host"),
+    )
+    workspace, result = run_step(
+        tmp_path, QueueChat(), QueueChat(extracted(*titles)), [recorded_call("i1", "t", 1.0)], max_items_per_trace=4
+    )
+    slugs = [item["slug"] for item in bank_of(workspace)]
+    assert [item["title"] for item in bank_of(workspace)] == list(titles)
+    assert len(set(slugs)) == 4 and result.notes["replaced"] == []
+    assert slugs[0].startswith("pytest-") and slugs[2].startswith("when-pip-cannot-reach-the-package-index-")
+    assert validate_tree(workspace.tree(), PI).passed
+    # A title that differs only in case, accents or punctuation still names the same item.
+    assert slug_of("Écrire le test d'abord") == slug_of("ecrire le test, d'abord!") == "ecrire-le-test-d-abord"
+    assert slug_of("PYTEST 失败时先读日志。") == slugs[0]
+
+
+def test_a_reused_title_replaces_an_item_that_an_older_slug_rule_named(tmp_path: Path) -> None:
+    # The older rule cut the Chinese words, so the bank keeps this item under the slug "pytest".
+    title = "pytest 失败时先读日志"
+    legacy = {"slug": "pytest", "title": title, "description": "Use when pytest fails.", "content": "- Read the log."}
+    state = {"memory.json": json.dumps([{**legacy, "outcome": "failure", "step": 1}])}
+    workspace, result = run_step(
+        tmp_path, QueueChat(), QueueChat(extracted(title)), [recorded_call("i1", "t", 1.0)], state=state
+    )
+    assert [(item["slug"], item["title"], item["step"]) for item in bank_of(workspace)] == [(slug_of(title), title, 1)]
+    assert (result.notes["added"], result.notes["replaced"]) == ([], [slug_of(title)])
+    assert [path for path in workspace.tree().files if path.startswith("skills/rb-")] == [
+        f"skills/rb-{slug_of(title)}/SKILL.md"
+    ]
+
+
 def test_a_reply_that_is_not_the_asked_json_skips_its_run_and_an_item_with_a_credential_stays_out(
     tmp_path: Path,
 ) -> None:
@@ -182,10 +234,10 @@ def test_a_reply_that_is_not_the_asked_json_skips_its_run_and_an_item_with_a_cre
 
 def test_the_example_deploys_the_method_without_runs_and_a_bad_setting_is_refused() -> None:
     config = recipe_config_from_file_layout(yaml.safe_load(EXAMPLE.read_text(encoding="utf-8")))
-    recipe = load_recipe(HarnessEvolutionRecipe, config, {})
+    recipe = load_recipe(ReasoningBankRecipe, config, {})
     component = configured_component(recipe)
     assert isinstance(component.method, ReasoningBank) and component.method.settings.max_items == 50
-    assert (recipe.evaluation.policy, component.scorer) == ("none", None)
-    assert recipe.pipeline_stages is not None and recipe.pipeline_stages.record2sample.plugin_class is InferenceSamples
+    assert (recipe.evaluation_settings.policy, component.scorer) == ("none", None)
+    assert recipe.stages().samples.plugin_class is RunSamples
     with pytest.raises(PluginConfigError, match="max_items_per_trace must be at least 1"):
         ReasoningBank.from_config({"max_items_per_trace": 0})

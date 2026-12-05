@@ -20,8 +20,8 @@ from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
 from reef.core.plugins import PluginReference
 from reef.evaluation.activation import NeverActivate
 from reef.harness.tree import TreePatch
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.backend import ArtifactTextFiles
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
@@ -111,7 +111,7 @@ def test_a_training_start_moves_the_head_and_an_activation_does_not(tmp_path: Pa
         assert seed_artifact_id is not None
         dispatcher.train_from("demo", seed_artifact_id)
         assert snapshots.head(COMPONENT) == ArtifactTextFiles(created, dict(PI_SEED.files))
-        dispatcher.activate("demo", made)
+        dispatcher.serving.activate("demo", made)
         assert scenario.artifact_status()[COMPONENT]["active"] == made
         assert snapshots.head(COMPONENT) == ArtifactTextFiles(created, dict(PI_SEED.files))
     finally:

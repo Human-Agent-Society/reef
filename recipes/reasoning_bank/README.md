@@ -5,11 +5,17 @@ strategies and lessons that the agent distills from its own runs, without ground
 
 ## What it trains
 
-The harness: one Agent Skill `skills/rb-<slug>/SKILL.md` for each memory item. Each job reads the job's runs. A run's
-score sets its outcome, success or failure; a judge model labels a run without a score. An extractor model then
-writes memory items from the run: strategies from a success, lessons from a failure. The bank of items is the
-method's state. The harness lists each skill's description, and the agent opens the skills that fit its task, so the
-description is the retrieval key. [`method.py`](method.py) describes the job and the item format.
+The harness: one Agent Skill `skills/rb-<slug>/SKILL.md` for each memory item. The recipe reads the recorded model
+calls: a call that ends with a final reply is a run, and a call that ends with a tool call is the middle of a run.
+Each run is one sample, and each sample starts one job. A run's score sets its outcome, success or failure; a judge
+model labels a run without a score. An extractor model then writes memory items from the run: strategies from a
+success, lessons from a failure. The bank of items is the method's state.
+
+Retrieval is no Reef code. The harness lists each skill's description, and the agent opens the skills that fit its
+task, so the description is the retrieval key.
+
+[`recipe.py`](recipe.py) names the class that each Reef service runs, [`algorithm.py`](algorithm.py) describes the
+job, and [`memory.py`](memory.py) the item format.
 
 Differences from the paper:
 
@@ -33,7 +39,8 @@ To keep the lessons in one file that every session reads, with helpful and harmf
 ## Requirements
 
 - A Reef checkout (`recipes/` is not in the wheel) and an OpenAI-compatible model endpoint. No GPU.
-- The pi harness for the example's clients. Reef installs its pinned pi at startup when `evolution.binary` is unset.
+- The pi harness on each client's host. The example runs no task, so Reef installs no pi: it installs its pinned pi
+  only for the task runs of a deployment that sets `evolution.evaluation.scorer`.
 
 ## Run the example
 
@@ -44,25 +51,29 @@ the repository root:
 reef serve -c recipes/reasoning_bank/examples/serve.yaml
 ```
 
-Connect pi clients as [Evolve your harness](../../docs/user-guide/evolve-your-harness.rst#use-a-published-tree)
-describes. Every model call is a trace, so no client reports a score. Each published snapshot carries the bank as
-`skills/rb-*`.
+Connect pi clients as [Evolve your harness](../../docs/user-guide/connect-an-agent.rst#a-coding-agent)
+describes. Reef records every model call, and each call that ends a run starts one job, so no client reports a
+score. Each published snapshot carries the bank as `skills/rb-*`.
 
 ## Configuration
 
 The [settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
 `recipe.config.evolution` keys. A deployment sets:
 
-- `evolution.method`: `recipes.reasoning_bank:ReasoningBank`. Its `config` keys are the fields of
-  `ReasoningBankSettings` in [`method.py`](method.py): `judge_model`, `extract_model`, `success_score`,
-  `max_items_per_trace`, `max_items` and `max_traces_per_step`.
+- `recipe.implementation`: `recipes.reasoning_bank.recipe:ReasoningBankRecipe`. The class names the method, so a
+  deployment sets no `evolution.method.module`.
+- `evolution.method.config`: the fields of `ReasoningBankSettings` in [`algorithm.py`](algorithm.py): `judge_model`,
+  `extract_model`, `success_score`, `max_items_per_trace`, `max_items` and `max_traces_per_step`.
 - `evolution.models`: a stronger judge or extractor, named in `judge_model` or `extract_model`. The default is the
   served model, as in the paper.
-- `evolution.max_model_calls_per_step`: allow two calls per run (judge and extractor). A job past the limit fails.
-- `evolution.evaluation.policy`: `none` in the example. With `compare` or `floor`, the bank keeps every item that it
-  learned, also from a rejected job, and each job proposes the whole bank again.
-- `pipeline.record2sample.module: reef.samples.traces:InferenceSamples`: learn from every model call. Delete it when
-  clients report a score for each run (`POST /reef/report`).
+- `evolution.max_model_calls_per_step`: unset in the example, which sets no limit. A job makes at most two calls for
+  each run: one to the judge for a run without a score, and one to the extractor. A job past the limit fails.
+- `evolution.evaluation.policy`: `none` is the recipe's default. With `compare` or `floor`, the bank keeps every item
+  that it learned, also from a rejected job, and each job proposes the whole bank again.
+- `recipe.jobs.job-samples`: the runs of one job. The default is 1.
+- `pipeline.samples.module`: unset, the recipe learns from the recorded model calls. Set it to
+  `reef.samples.traces:TraceSamples` when clients report a score for each run (`POST /reef/report`); the score then
+  sets the outcome of the run.
 
 ## Results
 
@@ -72,8 +83,11 @@ No measured results.
 
 ```text
 reasoning_bank/
-  __init__.py            exports ReasoningBank
-  method.py              ReasoningBank, its settings, and the memory item
+  __init__.py            exports ReasoningBankRecipe, RunSamples and ReasoningBank
+  recipe.py              ReasoningBankRecipe: the class of each Reef service
+  samples.py             control: RunSamples, one sample for each recorded run
+  algorithm.py           training service: ReasoningBank, the job step by step, and its settings
+  memory.py              the memory item, the bank's file, and the skill of an item
   prompts/judge.md       the judge's prompt
   prompts/extract.md     the extractor's prompt
   prompts/success.md     what the extractor looks for in a success

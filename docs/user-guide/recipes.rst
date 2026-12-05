@@ -2,6 +2,8 @@ Recipes
 =======
 
 A recipe is a training method. One deployment runs one recipe, and all its scenarios use it.
+`Use Reef <use-reef.rst>`__ runs one from start to finish, and `Write a recipe <../developer-guide/write-a-recipe.rst>`__
+defines your own.
 
 .. list-table::
    :header-rows: 1
@@ -80,17 +82,17 @@ A recipe is a training method. One deployment runs one recipe, and all its scena
      - Slime, Tinker
 
 Choose by what you train and the feedback you have. Weights need `Slime with GPUs <evolve-your-model.rst>`__ or
-`Tinker <tinker.rst>`__. A harness needs only a model endpoint. Beta recipes have no complete learning results yet.
+`Tinker <production.rst#train-with-tinker>`__. A harness needs only a model endpoint. Beta recipes have no complete learning results yet.
 
 A deployment selects its recipe in the ``recipe`` section (`settings <../reference/configuration-settings.rst>`__):
 
 - **Weight recipe**: ``recipe.implementation``, such as ``recipes.sao.recipe:SAORecipe``.
-- **Harness method**: ``recipe.implementation: reef.recipe.harness:HarnessEvolutionRecipe``, with the method in
-  ``recipe.config.evolution.method``. Reefine has its own implementation, ``recipes.beta.reefine:ReefineRecipe``.
+- **Harness recipe**: ``recipe.implementation``, such as ``recipes.gepa.recipe:GEPARecipe``, with the method's own
+  settings in ``recipe.config.evolution.method.config``. A method without a recipe class runs with
+  ``reef.recipe.harness:HarnessEvolutionRecipe`` and the method in ``recipe.config.evolution.method``.
 - **Task generator** (AutoEnvScaling, continual environments, SPADE):
   ``recipe.implementation: reef.recipe.generated_tasks:GeneratedTaskRecipe``, with the generator in
-  ``pipeline.record2sample.config.generator``.
+  ``recipe.samples.generator``.
 
 ``reef.recipe.sft:SFTRecipe`` ships in the wheel. The others are in ``recipes/`` of a checkout.
-`Use or write a recipe <../developer-guide/write-a-recipe.rst>`__ shows how to deploy one or write your own.
 Do not share an artifact repository between recipes.

@@ -1,4 +1,5 @@
-"""TrafficTaskGenerator: the failed sessions of a round go to one generation run, and its tasks come back."""
+"""TrafficTaskGenerator: the failed sessions of a round go to a generation run, and the runs' tasks come back as
+they pass, across rounds."""
 
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ from tests.support.task_service_stubs import generator_state, task_for
 from recipes.beta.continual_envs import TrafficGeneratorSettings, TrafficTaskGenerator
 from recipes.beta.continual_envs import generator as generator_module
 from reef.core.plugins import PluginConfigError
-from reef.recipe.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
+from reef.samples.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
 from reef.samples.generator.harbor import OracleResult
 from reef.samples.generator.inputs import TaskGenerationRequest
 
@@ -48,7 +49,15 @@ def test_the_failed_sessions_go_to_one_run_and_its_tasks_carry_their_sessions(tm
         ("a-call-0", "a-call-1", "a-report"),
         ("c-call-0", "c-call-1", "c-report"),
     ]
-    assert service.reads["run-1"] == 3 and json.loads(generator.state.read("run/00004"))["run_id"] == "run-1"
+    assert service.reads["run-1"] == 3
+    record = json.loads(generator.state.read("run/00004"))
+    assert record == {
+        "run_id": "run-1",
+        "request_id": generator_module.start_request_id("tw-ours", source, 0),
+        "attempt": 0,
+        "stage": "tasks",
+    }
+    assert started["request_id"] == record["request_id"]
 
 
 def test_distinct_report_ids_keep_their_sources_after_a_round_trip(tmp_path: Path) -> None:
@@ -64,7 +73,7 @@ def test_distinct_report_ids_keep_their_sources_after_a_round_trip(tmp_path: Pat
     assert len(files) == len(names) and all(path.count("/") == 1 for path in files)
 
 
-def test_a_foreign_publication_cannot_train_without_its_source_records(tmp_path: Path) -> None:
+def test_a_task_that_names_a_session_outside_its_run_is_rejected(tmp_path: Path) -> None:
     class ForeignTask(MemoryGenerationService):
         async def start(self, **body):
             run = await super().start(**body)
@@ -72,143 +81,182 @@ def test_a_foreign_publication_cannot_train_without_its_source_records(tmp_path:
             self.sources[name] = "another-report"
             return run
 
-    with pytest.raises(RuntimeError, match="outside the accepted window"):
-        asyncio.run(traffic_generator(tmp_path, ForeignTask()).generate(request(*session("a", 0.0))))
+    generator = traffic_generator(tmp_path, ForeignTask())
+    assert asyncio.run(generator.generate(request(*session("a", 0.0), generation=1))) == ()
+    (key,) = generator.state.keys("delivered/")
+    assert "rejected" in json.loads(generator.state.read(key)) and generator.state.read("done/00001") is not None
 
 
-@pytest.mark.parametrize(("score", "limit"), [(1.0, 100_000), (0.0, 1)])
-def test_a_round_without_source_files_starts_no_run(tmp_path: Path, score: float, limit: int) -> None:
+def test_two_runs_that_publish_one_task_name_each_deliver_their_revision(tmp_path: Path) -> None:
+    class OneName(MemoryGenerationService):
+        async def start(self, **body):
+            run = await super().start(**body)
+            (name,) = self.tasks[run.run_id]
+            self.sources["same__task"] = self.sources.pop(name)
+            self.tasks[run.run_id] = ("same__task",)
+            return run
+
+    generator = traffic_generator(tmp_path, OneName())
+    first = asyncio.run(generator.generate(request(*session("a", 0.0), generation=0)))
+    second = asyncio.run(generator.generate(request(*session("a", 0.0), generation=1)))
+    assert [task.name for task in first + second] == ["same__task", "same__task"]
+
+
+def test_a_round_with_no_failure_starts_no_run(tmp_path: Path) -> None:
     service = MemoryGenerationService()
-    assert (
-        asyncio.run(
-            traffic_generator(tmp_path, service, max_source_bytes=limit).generate(request(*session("a", score)))
-        )
-        == ()
-    )
+    assert asyncio.run(traffic_generator(tmp_path, service).generate(request(*session("a", 1.0)))) == ()
     assert service.started == []
 
 
-def test_a_restart_waits_for_the_run_of_its_generation(tmp_path: Path) -> None:
+def test_a_restart_collects_from_the_run_of_its_generation(tmp_path: Path) -> None:
     service = MemoryGenerationService(polls_to_end=2)
     first = traffic_generator(tmp_path, service)
-    asyncio.run(first.generate(request(*session("a", 0.0), generation=1)))
+    # The first process started the run of generation 1, and stopped before it collected.
+    asyncio.run(first.started_run(1, {"a-report/session.json": "{}"}))
+    first.state.write("sessions/00001", json.dumps({"a-report": ["a-call-0", "a-call-1", "a-report"]}))
     # The next process reads the same state: the round of generation 1 again starts no second run.
     again = traffic_generator(tmp_path, service)
     tasks = asyncio.run(again.generate(request(*session("a", 0.0), generation=1)))
     assert len(service.started) == 1 and len(tasks) == 1
 
 
-def test_lost_start_and_a_newer_window_keep_their_own_records(tmp_path: Path) -> None:
-    submitted = []
-    reads = []
-
+def test_a_start_whose_answer_was_lost_gets_its_run_again_and_another_window_gets_its_own(tmp_path: Path) -> None:
     class LostReply(MemoryGenerationService):
-        async def published_tasks(self, run_id, stage):
-            reads.append((run_id, stage))
-            return await super().published_tasks(run_id, stage)
+        lost = False
 
         async def start(self, **body):
-            submitted.append(body)
-            accepted = await super().start(**body)
-            if len(self.started) == 1:
-                raise ConnectionError("accepted reply was lost")
-            return accepted
+            run = await super().start(**body)
+            if not self.lost:
+                self.lost = True
+                raise generator_module.GenerationServiceError("POST /runs did not reach the generation service")
+            return run
 
     service = LostReply()
     first = request(*session("a", 0.0), generation=2)
-    other = request(*session("b", 0.0), generation=2)
-    with pytest.raises(ConnectionError):
+    with pytest.raises(generator_module.GenerationServiceError):
         asyncio.run(traffic_generator(tmp_path / "first", service).generate(first))
-    asyncio.run(traffic_generator(tmp_path / "other", service).generate(other))
-    resumed = traffic_generator(tmp_path / "first", service, spec="updated-spec", stage="new-stage")
-    with pytest.raises(RuntimeError, match="different inputs"):
-        asyncio.run(resumed.generate(other))
-    (task,) = asyncio.run(resumed.generate(first))
+    # Another scenario's window of the same generation starts its own run.
+    asyncio.run(traffic_generator(tmp_path / "other", service).generate(request(*session("b", 0.0), generation=2)))
+    # The restart sends the same request ID, and the service gives the run that the lost answer named.
+    (task,) = asyncio.run(traffic_generator(tmp_path / "first", service).generate(first))
     assert task.source_agent_record_ids == ("a-call-0", "a-call-1", "a-report")
-    assert len(service.started) == 2
-    assert submitted[0] == submitted[-1]
-    assert reads[-1] == ("run-1", "tasks")
+    assert len(service.started) == 2 and service.receipts[service.started[0]["request_id"]] == "run-1"
 
 
-def test_concurrent_starts_share_one_acceptance_and_a_late_reply_cannot_replace_a_retry(tmp_path: Path) -> None:
-    async def scenario():
-        accepted, release = asyncio.Event(), asyncio.Event()
-
-        class DelayedReply(MemoryGenerationService):
-            async def start(self, **body):
-                run = await super().start(**body)
-                if not accepted.is_set():
-                    accepted.set()
-                    await release.wait()
-                return run
-
-        service = DelayedReply(end_state="failed")
+def test_two_callers_of_one_attempt_share_one_run(tmp_path: Path) -> None:
+    async def scenario() -> list[tuple]:
         window = request(*session("a", 0.0))
-        late = asyncio.create_task(traffic_generator(tmp_path, service).generate(window))
-        await asyncio.wait_for(accepted.wait(), 2)
-        current = traffic_generator(tmp_path, service)
-        try:
-            with pytest.raises(RuntimeError, match="ended failed"):
-                await current.generate(window)
-            assert len(service.started) == 1
-            service.end_state = "finished"
-            assert len(await current.generate(window)) == 1
-        finally:
-            release.set()
-        with pytest.raises(RuntimeError, match="no longer owns"):
-            await late
-        assert len(await current.generate(window)) == 1
-        assert len(service.started) == 2
+        return await asyncio.gather(
+            traffic_generator(tmp_path / "one", service).generate(window),
+            traffic_generator(tmp_path / "two", service).generate(window),
+        )
 
-    asyncio.run(scenario())
+    service = MemoryGenerationService(polls_to_end=2)
+    first, second = asyncio.run(scenario())
+    assert len(service.started) == 1 and [task.name for task in first] == [task.name for task in second]
 
 
-def test_timestamp_only_start_requires_an_independently_verified_run(tmp_path: Path) -> None:
+def test_an_older_start_record_without_a_run_needs_its_verified_run_id(tmp_path: Path) -> None:
     service = MemoryGenerationService()
     generator = traffic_generator(tmp_path, service)
     generator.state.write("starting/00002", json.dumps({"requested_at": 1000.0}))
     window = request(*session("a", 0.0), generation=2)
-    with pytest.raises(RuntimeError, match="legacy pending start"):
+    with pytest.raises(RuntimeError, match="older start record"):
         asyncio.run(generator.generate(window))
     assert service.started == []
     run = asyncio.run(
         service.start(
-            spec="s", generator="g", sources=[{"files": {"a-report/session.json": "{}"}}], params={}, targets={}
+            request_id="older",
+            spec="s",
+            generator="g",
+            sources=[{"files": {"a-report/session.json": "{}"}}],
+            params={},
+            targets={},
         )
     )
+    # An operator writes the run record of an older version.
     generator.state.write("run/00002", json.dumps({"run_id": run.run_id}))
-    assert len(asyncio.run(generator.generate(window))) == 1
-    assert len(service.started) == 1
+    assert len(asyncio.run(generator.generate(window))) == 1 and len(service.started) == 1
 
 
-@pytest.mark.parametrize(
-    ("end_state", "message"), [("failed", "ended failed: a stage failed"), ("cancelled", "ended cancelled")]
-)
-def test_a_run_that_did_not_finish_stops_the_round(tmp_path: Path, end_state: str, message: str) -> None:
+@pytest.mark.parametrize("end_state", ["failed", "cancelled"])
+def test_a_run_that_did_not_finish_still_gives_the_tasks_that_it_published(tmp_path: Path, end_state: str) -> None:
     generator = traffic_generator(tmp_path, MemoryGenerationService(end_state=end_state))
-    with pytest.raises(RuntimeError, match=message):
-        asyncio.run(generator.generate(request(*session("a", 0.0))))
+    tasks = asyncio.run(generator.generate(request(*session("a", 0.0), generation=5)))
+    assert len(tasks) == 1 and generator.state.read("done/00005") == json.dumps({"state": end_state})
+    # A later attempt of the generation collects from the same run, and starts none.
+    assert asyncio.run(generator.generate(request(*session("a", 0.0), generation=5))) == ()
+    assert len(generator.service.started) == 1
 
 
-def test_the_next_attempt_of_a_generation_starts_a_new_run_after_one_that_failed(tmp_path: Path) -> None:
+def test_a_run_that_failed_before_it_published_fails_the_attempt_and_the_next_one_starts_a_run(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(generator_module, "FAILED_START_SECONDS", 0.0)
     service = MemoryGenerationService(end_state="failed")
     generator = traffic_generator(tmp_path, service)
+    original = service.published_tasks
+
+    async def nothing_while_failed(run_id: str, stage: str):
+        return () if service.ended.get(run_id) == "failed" else await original(run_id, stage)
+
+    service.published_tasks = nothing_while_failed
     with pytest.raises(RuntimeError, match="ended failed"):
-        asyncio.run(generator.generate(request(*session("a", 0.0), generation=5)))
+        asyncio.run(generator.generate(request(*session("a", 0.0), generation=2)))
+    # The next attempt of the same window has a new request ID, so the service starts a new run.
+    assert generator.state.read("attempt/00002") == json.dumps({"attempt": 1})
     service.end_state = "finished"
-    generator = traffic_generator(tmp_path, service, spec="updated-spec")
-    tasks = asyncio.run(generator.generate(request(*session("a", 0.0), generation=5)))
-    assert len(service.started) == 2 and json.loads(generator.state.read("run/00005"))["run_id"] == "run-2"
-    assert service.started[-1]["spec"] == "updated-spec"
-    assert len(tasks) == 1
+    tasks = asyncio.run(generator.generate(request(*session("a", 0.0), generation=2)))
+    assert len(service.started) == 2 and len(tasks) == 1
+    assert service.started[0]["request_id"] != service.started[1]["request_id"]
+    assert json.loads(generator.state.read("run/00002"))["attempt"] == 1
 
 
-def test_a_run_past_its_timeout_is_cancelled(tmp_path: Path) -> None:
-    service = MemoryGenerationService(polls_to_end=10**9)
-    generator = traffic_generator(tmp_path, service, run_timeout_seconds=0.01)
-    with pytest.raises(TimeoutError, match="ran past"):
-        asyncio.run(generator.generate(request(*session("a", 0.0))))
-    assert service.cancelled == ["run-1"]
+def test_a_generation_returns_once_min_tasks_passed_and_the_run_goes_on_into_the_next_round(tmp_path: Path) -> None:
+    service = MemoryGenerationService(polls_to_end=10**9, publish_per_read=1)
+    generator = traffic_generator(tmp_path, service, min_tasks=2)
+    failures = [record for name in "abcd" for record in session(name, 0.0)]
+    first = asyncio.run(generator.generate(request(*failures, generation=0)))
+    # Two of the four tasks passed: the round takes them, and the run works on.
+    assert len(first) == 2 and service.cancelled == [] and generator.state.read("done/00000") is None
+    # The next round has its own run, and gets the first run's next tasks too; none is delivered twice.
+    second = asyncio.run(generator.generate(request(*session("e", 0.0), generation=1)))
+    assert len(service.started) == 2 and len(second) >= 2
+    names = [task.name for task in first + second]
+    assert len(names) == len(set(names))
+
+
+def test_the_last_tasks_come_when_no_run_works(tmp_path: Path) -> None:
+    service = MemoryGenerationService(polls_to_end=3)
+    generator = traffic_generator(tmp_path, service, min_tasks=8)
+    tasks = asyncio.run(generator.generate(request(*session("a", 0.0), *session("b", 0.0), generation=0)))
+    # Fewer than min_tasks: the generation waits until the run ended, then takes what it published.
+    assert len(tasks) == 2 and service.reads["run-1"] == 3 and generator.state.read("done/00000") is not None
+    # A round with no failure and no working run returns at once.
+    assert asyncio.run(generator.generate(request(*session("c", 1.0), generation=1))) == ()
+
+
+def test_a_round_with_no_failure_takes_the_tasks_that_are_there_and_returns(tmp_path: Path) -> None:
+    service = MemoryGenerationService(polls_to_end=100, publish_per_read=1)
+    generator = traffic_generator(tmp_path, service, min_tasks=1)
+    first = asyncio.run(generator.generate(request(*session("a", 0.0), *session("b", 0.0), generation=0)))
+    # The run works on: a round with no failure looks once and takes the task that it published since.
+    second = asyncio.run(generator.generate(request(*session("c", 1.0), generation=1)))
+    assert len(first) == 1 and len(second) == 1 and service.reads["run-1"] == 2
+
+
+def test_a_stuck_run_is_cancelled_and_gives_what_it_published(tmp_path: Path) -> None:
+    service = MemoryGenerationService(polls_to_end=10**9, stalled=True)
+    generator = traffic_generator(tmp_path, service, min_tasks=8, stall_seconds=0.01)
+    tasks = asyncio.run(generator.generate(request(*session("a", 0.0))))
+    assert service.cancelled == ["run-1"] and len(tasks) == 1
+
+
+def test_a_running_run_that_makes_progress_is_not_stuck(tmp_path: Path) -> None:
+    service = MemoryGenerationService(polls_to_end=50)
+    generator = traffic_generator(tmp_path, service, min_tasks=8, stall_seconds=0.005)
+    asyncio.run(generator.generate(request(*session("a", 0.0))))
+    assert service.cancelled == [] and service.reads["run-1"] == 50
 
 
 def test_validation_runs_the_oracle_check_on_this_host(tmp_path: Path, monkeypatch) -> None:
@@ -255,7 +303,41 @@ def test_the_config_is_checked_and_the_token_comes_from_the_environment(tmp_path
         ({"spec": "s"}, "needs service_url, spec and generator"),
         ({**SETTINGS, "max_score": 2}, "max_score must be from 0 to 1"),
         ({**SETTINGS, "poll_seconds": 0}, "must be above 0"),
+        ({**SETTINGS, "min_tasks": 0}, "min_tasks must be a whole number above 0"),
         (SETTINGS, "needs a workspace access token in REEF_ACCESS_TOKEN"),
     ):
         with pytest.raises(PluginConfigError, match=message):
             TrafficTaskGenerator.from_config(config, scenario="s", environ={}, state=state)
+
+
+def test_a_start_waits_while_the_workspace_has_its_most_runs(tmp_path: Path) -> None:
+    service = MemoryGenerationService()
+    refusals = iter([True, True, False])
+    started = service.start
+
+    async def start(**request):
+        if next(refusals):
+            raise generator_module.GenerationServiceError("POST /runs was refused (429): too many runs")
+        return await started(**request)
+
+    service.start = start
+    tasks = asyncio.run(traffic_generator(tmp_path, service).generate(request(*session("a", 0.0))))
+    assert len(service.started) == 1 and len(tasks) == 1
+
+
+def test_a_task_that_does_not_download_does_not_count_and_is_taken_at_the_next_look(tmp_path: Path) -> None:
+    service = MemoryGenerationService(polls_to_end=10**9, publish_per_read=1)
+    generator = traffic_generator(tmp_path, service, min_tasks=2)
+    original, refused = service.download_task, {"fail-000000000000__task"}
+
+    async def download(published, directory: Path) -> Path:
+        if published.name in refused:
+            refused.discard(published.name)
+            raise generator_module.GenerationServiceError(f"the download of the task {published.name} answered 404")
+        return await original(published, directory)
+
+    service.download_task = download
+    failures = [record for name in "abcd" for record in session(name, 0.0)]
+    tasks = asyncio.run(generator.generate(request(*failures, generation=0)))
+    # The first task did not download at the first look: it did not count, and the next look took it.
+    assert not refused and len(tasks) == 2 and len({task.name for task in tasks}) == 2

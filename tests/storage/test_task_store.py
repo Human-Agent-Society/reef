@@ -11,8 +11,8 @@ from typing import Any, Self
 
 import pytest
 
-from reef.api.assembly import build_dispatcher
-from reef.api.settings import ServiceSettings
+from reef.api.assembly.server import build_dispatcher
+from reef.config.settings import ServiceSettings
 from reef.core.config import config_option
 from reef.core.errors import ScenarioDeletedError
 from reef.core.plugins import PluginSettings
@@ -34,8 +34,8 @@ from reef.storage.data.tasks import (
     task_file_order,
     task_limit_errors,
 )
-from reef.storage.sql.postgres import PostgresScenarioStorage
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 def generated(name: str, *, instruction: str = "", sources: tuple[str, ...] = ("record-1",)) -> HarborTask:
@@ -57,7 +57,7 @@ def generated(name: str, *, instruction: str = "", sources: tuple[str, ...] = ("
 
 
 def candidates(root: Path, *tasks: HarborTask) -> tuple[Path, ...]:
-    """Write each task in a directory of its own, as the record-to-sample stage does."""
+    """Write each task in a directory of its own, as the samples class does."""
     staging = Path(tempfile.mkdtemp(dir=root))
     return tuple(write_harbor_task(task, staging / str(index)) for index, task in enumerate(tasks))
 
@@ -267,38 +267,6 @@ def open_durable_storage(request, tmp_path):
         url, schema = request.getfixturevalue("postgres_config")
         return lambda: PostgresScenarioStorage(url, tmp_path, schema=schema)
     return lambda: SQLiteScenarioStorage(tmp_path)
-
-
-def test_only_the_current_attempt_can_change_a_state_document(open_durable_storage):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier
-
-    with (
-        closing(open_durable_storage()) as first_storage,
-        closing(first_storage.open("math")) as first_session,
-        closing(open_durable_storage()) as other_storage,
-        closing(other_storage.open("math")) as other_session,
-    ):
-        stores = [session.tasks.open("tasks") for session in (first_session, other_session)]
-
-        def race(expected, proposals):
-            barrier = Barrier(2)
-
-            def submit(pair):
-                store, proposal = pair
-                barrier.wait(timeout=5)
-                return store.compare_and_swap_state_document(key="attempt", expected=expected, document=proposal)
-
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                wins = list(pool.map(submit, zip(stores, proposals, strict=True)))
-            assert wins.count(True) == 1
-            return proposals[wins.index(True)]
-
-        pending = race(None, ["pending-a", "pending-b"])
-        accepted = race(pending, ["accepted-a", "accepted-b"])
-        for store in stores:
-            assert not store.compare_and_swap_state_document(key="attempt", expected=pending, document="late")
-            assert store.state_document("attempt") == accepted
 
 
 def test_tasks_survive_a_restart_and_archive_retires_them(open_durable_storage, tmp_path):
@@ -530,7 +498,11 @@ def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_roo
 
 @pytest.mark.parametrize(
     "backend",
-    ["unknown", "reef.storage.data.tasks:TaskFileStore", {"module": "reef.storage.sql.sqlite:SQLiteScenarioStorage"}],
+    [
+        "unknown",
+        "reef.storage.data.tasks:TaskFileStore",
+        {"module": "reef.storage.sql.scenario.sqlite:SQLiteScenarioStorage"},
+    ],
 )
 def test_the_deployment_rejects_an_invalid_task_file_backend(backend):
     with pytest.raises(ValueError, match="task_file_backend"):

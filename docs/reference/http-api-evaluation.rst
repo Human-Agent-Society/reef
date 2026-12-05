@@ -134,7 +134,8 @@ Reads one evaluation.
 
    ``mean_score``, ``benchmark_scores`` : number, list
        The mean of the scored rollouts (a missing score does not count as 0), or of the benchmark means with
-       ``benchmark`` averaging; and each benchmark's task count and mean.
+       ``benchmark`` averaging; and each benchmark's task count and mean. With ``benchmark`` averaging,
+       ``mean_score`` is null until every benchmark has a score.
 
    ``error`` : string or null
        Why it failed.
@@ -162,8 +163,18 @@ first).
 
 A rollout waits for capacity from 30 seconds, doubling to 10 minutes, without using an attempt. A call refused with
 429 runs again up to five attempts, after ``Retry-After``, within 60 seconds and the inference timeout; a 502, 503,
-504 or an answer cut before its first byte, up to four. 5xx failures make an attempt invalid when the last call
+504 or an answer cut before its first byte, up to four. The service fails a call that answers 5xx. It also fails a
+call that answers 200 without a complete answer: a stream that an error event or a closed connection ends before its
+terminal event, which sets the ``finish_reason`` of a chat completion, the ``stop_reason`` of a message, or the
+``completed`` or ``incomplete`` status of a response. Such failures make an attempt invalid when the last call
 failed or failed calls took 5% of the time between the first and the last call.
+
+A payment or access refusal that reaches the agent fails the rollout with a null score, also when a later call
+succeeds. A rate-limit refusal fails it only when no later call of the same kind succeeds. When the agent declares
+tools, only calls with tools count; a refused last call without tools also fails a trial that ended with an error.
+The endpoint answers a 401, and a 403 that names no spending cap and no flagged input, with the code
+``access_denied``. A 403 spending cap is a payment refusal. An OpenRouter 403 for flagged input fails only the
+attempt.
 
 ``GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/calls``
 ---------------------------------------------------------------------------------------------------
@@ -225,8 +236,10 @@ empty when the queue no longer holds the rollout. Each trajectory has ``extra.re
        without tools, such as a title, gets none.
 
    ``evaluation`` : object
-       ``{evaluation_id, task, task_index, repeat, attempt, caller, conversation, scored}``. A verifier trajectory
-       has ``file`` in place of ``conversation``, no reward, and ``scored: false``.
+       ``{evaluation_id, task, task_index, repeat, attempt, caller, conversation, scored}``. ``scored`` is true
+       exactly when the conversation carries a numeric reward, including zero; a failed score gives
+       ``scored: false``. A verifier trajectory has ``file`` in place of ``conversation``, no reward, and
+       ``scored: false``.
 
 **Errors:**
 

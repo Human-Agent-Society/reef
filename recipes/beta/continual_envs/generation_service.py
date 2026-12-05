@@ -5,14 +5,18 @@ environments, and publishes each task that passed its checks and its review as a
 The Platform keeps the versions of each spec and relays each call to the generation Cell. Each route takes a
 workspace access token with the scope ``generators:write``:
 
-    POST /api/v1/generation/runs                                                 start or recover a run by request ID
+    POST /api/v1/generation/runs {spec, generator, sources, params, targets?, request_id}
+                                                                                 start a run, or the run of request_id
     GET  /api/v1/generation/runs/{id}                                            one run
     GET  /api/v1/generation/runs/{id}/publications?stage=&limit=&after=          the run's published task revisions
     POST /api/v1/generation/runs/{id}/cancel                                     cancel a run
-    GET  /api/v1/generation/runs/{id}/items/{stage}/{item}/archive/{digest}      the verified task revision
+    GET  /api/v1/generation/runs/{id}/items/{stage}/{item}/archive/{digest}      the tar.gz of one task revision, or
+                                                                                 302 to it
 
-A read that fails for a reason that can pass (a 5xx answer, a lost connection, a timeout) is tried again, at most
-``ATTEMPTS`` times with a growing, jittered wait. A start is not tried again: the generator replays its stored request ID after a lost answer.
+The service binds a start's ``request_id`` to the start's body: a start with a known request ID and the same body
+gives the run that the first start queued, and one with another body is refused (409). So a start, like a read, is
+tried again when it fails for a reason that can pass (a 5xx answer, a lost connection, a timeout), at most
+``ATTEMPTS`` times with a growing, jittered wait.
 """
 
 from __future__ import annotations
@@ -55,15 +59,18 @@ class GenerationRun:
     """One run of the generation service.
 
     Values: ``run_id`` is the run's non-empty ID, ``state`` one of ``RUN_STATES``, ``error`` the run's error text
-    ("" for none), and ``created_at`` the time the run was queued, in seconds since the epoch.
-    Purpose: the service makes it from the API's answer; the generator waits until ``ended`` and then reads the tasks
-    of a ``finished`` run.
+    ("" for none), and ``created_at`` the time the run was queued, in seconds since the epoch. ``progress`` is the
+    run's stage counts as text (``kept``, ``active``, ``rejected``, ``dropped`` and ``running`` of each stage): it
+    changes while the run's sessions start, end and keep items.
+    Purpose: the service makes it from the API's answer; the generator reads the tasks that the run published so far,
+    and takes a run whose ``progress`` stays the same for long as stuck.
     """
 
     run_id: str
     state: str
     error: str
     created_at: float
+    progress: str = ""
 
     def __post_init__(self) -> None:
         if not self.run_id:
@@ -78,7 +85,16 @@ class GenerationRun:
 
 @dataclass(frozen=True)
 class PublishedTask:
-    """A build item's receipt for one published revision."""
+    """The receipt of one task revision that a run published.
+
+    Values: ``run_id``, ``stage`` and ``item_id`` name the build item of the run that published the revision, and
+    ``name`` the task, a directory name; each is a non-empty string other than ``.`` and ``..``, and ``name`` has no
+    ``/``. ``digest`` is the revision's file digest, 64 lowercase hex characters (``task_directory_digest``, with or
+    without the task's metadata). The constructor raises ``GenerationServiceError`` for any other value.
+    Purpose: ``published_tasks`` makes it from the service's answer; ``download_task`` fetches that revision, and
+    ``unpack`` writes its archive to ``directory / name`` only when its files have ``digest``, and raises
+    ``GenerationServiceError`` else.
+    """
 
     run_id: str
     stage: str
@@ -115,7 +131,7 @@ class GenerationService(ABC):
     async def start(
         self,
         *,
-        request_id: str | None = None,
+        request_id: str,
         spec: str,
         generator: str,
         sources: Sequence[Mapping[str, JsonValue]],
@@ -134,7 +150,8 @@ class GenerationService(ABC):
 
     @abstractmethod
     async def published_tasks(self, run_id: str, stage: str) -> tuple[PublishedTask, ...]:
-        """The receipts of the tasks that the run ``run_id`` published from its build stage ``stage``, by name."""
+        """The receipts of the task revisions that the run ``run_id`` published so far from its build stage
+        ``stage``, by name and item. A run publishes each task when it passes, while the run goes on."""
 
     @abstractmethod
     async def download_task(self, task: PublishedTask, directory: Path) -> Path:
@@ -159,10 +176,8 @@ class PlatformGenerationService(GenerationService):
         *,
         query: Mapping[str, str] | None = None,
         body: Mapping[str, JsonValue] | None = None,
-        retries: bool = True,
     ) -> dict[str, JsonValue]:
-        """One call of the API and its JSON object. ``retries`` tries a call again that failed for a reason that
-        can pass."""
+        """One call of the API and its JSON object. A call that failed for a reason that can pass is tried again."""
         timeout = aiohttp.ClientTimeout(total=CALL_TIMEOUT_SECONDS)
         for attempt in range(1, ATTEMPTS + 1):
             try:
@@ -176,7 +191,7 @@ class PlatformGenerationService(GenerationService):
                     failure = f"{method} {path} answered {response.status}: {text[:300]}"
             except (TimeoutError, aiohttp.ClientConnectionError) as error:
                 failure = f"{method} {path} did not reach the generation service: {error!r}"
-            if not retries or attempt == ATTEMPTS:
+            if attempt == ATTEMPTS:
                 raise GenerationServiceError(failure)
             await asyncio.sleep(RETRY_SECONDS * 2 ** (attempt - 1) * random.uniform(0.5, 1.5))
         raise GenerationServiceError(f"{method} {path} made no call")
@@ -184,7 +199,7 @@ class PlatformGenerationService(GenerationService):
     async def start(
         self,
         *,
-        request_id: str | None = None,
+        request_id: str,
         spec: str,
         generator: str,
         sources: Sequence[Mapping[str, JsonValue]],
@@ -196,24 +211,17 @@ class PlatformGenerationService(GenerationService):
             "generator": generator,
             "sources": [dict(source) for source in sources],
             "params": dict(params),
+            "request_id": request_id,
         }
-        if request_id is not None:
-            body["request_id"] = request_id
         if targets:
             body["targets"] = dict(targets)
-        return generation_run(await self.call("POST", "/runs", body=body, retries=False))
+        return generation_run(await self.call("POST", "/runs", body=body))
 
     async def run(self, run_id: str) -> GenerationRun:
         run = generation_run(await self.call("GET", f"/runs/{quote(run_id, safe='')}"))
         if run.run_id != run_id:
             raise GenerationServiceError(f"the generation service returned another run for {run_id}")
         return run
-
-    async def runs(self, generator: str) -> tuple[GenerationRun, ...]:
-        listed = (await self.call("GET", "/runs", query={"generator": generator, "limit": "20"})).get("runs")
-        if not isinstance(listed, list):
-            raise GenerationServiceError("the list of runs has no runs")
-        return tuple(generation_run(run) for run in listed)
 
     async def cancel(self, run_id: str) -> None:
         await self.call("POST", f"/runs/{quote(run_id, safe='')}/cancel")
@@ -251,13 +259,18 @@ class PlatformGenerationService(GenerationService):
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 # The signed address needs no token: the token goes to the Platform only.
                 async with session.get(url, headers=self.headers, allow_redirects=False) as response:
-                    if response.status != 302:
+                    # The archive itself, or a redirect to its signed download.
+                    if response.status == 200:
+                        archive = await response.read()
+                    elif response.status == 302:
+                        signed = response.headers["Location"]
+                    else:
                         raise GenerationServiceError(f"the task {name} has no download: {response.status}")
-                    signed = response.headers["Location"]
-                async with session.get(signed) as response:
-                    if response.status != 200:
-                        raise GenerationServiceError(f"the download of the task {name} answered {response.status}")
-                    archive = await response.read()
+                if response.status == 302:
+                    async with session.get(signed) as response:
+                        if response.status != 200:
+                            raise GenerationServiceError(f"the download of the task {name} answered {response.status}")
+                        archive = await response.read()
         except (TimeoutError, aiohttp.ClientConnectionError) as error:
             raise GenerationServiceError(f"the task {name} did not download: {error!r}") from error
         return task.unpack(archive, directory)
@@ -287,6 +300,13 @@ def generation_run(document: JsonValue) -> GenerationRun:
             state=str(document.get("state") or ""),
             error=str(document.get("error") or ""),
             created_at=float(created_at) if isinstance(created_at, (int, float)) else 0.0,
+            progress=json.dumps(
+                [
+                    [stage.get(key) for key in ("name", "kept", "active", "rejected", "dropped", "running")]
+                    for stage in document.get("stages") or []
+                    if isinstance(stage, dict)
+                ]
+            ),
         )
     except ValueError as error:
         raise GenerationServiceError(f"the answer is not a run: {error}") from error

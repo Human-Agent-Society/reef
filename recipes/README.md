@@ -21,7 +21,7 @@ record-only starting stack and stays outside the catalog, and
 root [README](../README.md#-recipes-and-examples) and the
 [recipes guide](../docs/user-guide/recipes.rst) show the same catalog.
 To write a recipe, copy [minimal](minimal/), the smallest complete weight
-recipe, and read [Use or write a recipe](../docs/developer-guide/write-a-recipe.rst).
+recipe, and read [Write a recipe](../docs/developer-guide/write-a-recipe.rst).
 
 ## Open-ended discovery
 
@@ -85,7 +85,7 @@ minibatch - and the `compare` policy
 with `statistic: mean` publishes only on a strict mean improvement over the full
 validation set. Nothing in it
 imports the upstream package. Its AIME example is the validation: the driver
-embeds the Reef service, runs the quickstart's 45 training problems through it
+embeds the Reef server, runs the quickstart's 45 training problems through it
 three at a time, and seals the two 150-problem test passes against the retained
 official record (26.67% to 38.67% on AIME 2025, seed 0); the method's own seed-0
 run reflected from the same parents on the same problems and reached 46.67%, and
@@ -136,14 +136,12 @@ and what the quickstart serves:
 - `local-sglang.yaml` — local inference: an SGLang server plus Reef, no
   training.
 
-Each is complete and runnable: a flat `reef:` section (translated into the
+Each is complete and runnable: a `reef:` section (translated into the
 frozen `ServiceSettings` by
-[`reef/deploy/service_config.py`](../reef/deploy/service_config.py)) plus
-a `services:` list the orchestrator starts in dependency order, with `${VAR}`
-environment and `${dotted.path}` config interpolation. `${REEF_PYTHON}`
-defaults to the interpreter running `reef serve`, so Python services that use
-it share Reef's environment without changing the meaning of literal `python`
-commands. Copy one and adapt it;
+[`reef/config/parsing.py`](../reef/config/parsing.py)) plus
+component sections such as `inference:`, with `${VAR}` environment
+interpolation. `reef serve` derives the processes from the components and
+starts them in dependency order. Copy one and adapt it;
 `reef serve -c <stack> --<section.field> <value>` overrides the matching YAML setting,
 for example `--inference.model-path /models/demo` or `--reef.port 9000`. The
 `recipe` they bind is the base contract in
@@ -153,7 +151,7 @@ smallest weight-training one is
 [`recipes/sao/examples/imo_answerbench/serve.yaml`](sao/examples/imo_answerbench/serve.yaml)).
 Two contracts hold the set honest:
 [`test_training_server.py`](../tests/api/test_training_server.py)
-boots the internal service from every cookbook stack, and
+boots the Reef server from every cookbook stack, and
 [`docs/site/scripts/check-doc-contracts.mjs`](../docs/site/scripts/check-doc-contracts.mjs)
 derives the documented port and health route from `local-sglang.yaml`.
 
@@ -181,9 +179,9 @@ agent call served and attributed through Reef. CORAL's gateway traffic carries
 Reef receipts into an append-only call journal; a watcher reports each
 finalized attempt exactly once with its exact inference references, and
 sibling attempts of one parent commit train as one grouped relative-reward
-step (reusing the TTT-Discover objective and loss family). Its example is a
+step (reusing the TTT-Discover algorithm). Its example is a
 real CORAL task driven by CORAL's own runtime, plus a no-GPU smoke lane that
-runs the whole loop against the production Reef service with a canned model.
+runs the whole loop against the production Reef server with a canned model.
 
 [SPADE](beta/spade/README.md) (self play in adaptive synthetic executable
 environments, [arXiv:2608.19197](https://arxiv.org/abs/2608.19197)) is beta
@@ -194,8 +192,8 @@ instruction, a container, a verifier and a reference solution, a task any
 Harbor agent can run. SPADE is a task generator. The deployment selects it as
 the generator of the generated-task stages in its `pipeline` section, and the
 built-in generated-task recipe runs the tasks and trains on them. Writing, checking and running tasks is Reef's
-(`reef.samples.generator`, the generator service `reef serve` starts beside the
-HTTP service). The package holds the method: the Designer's adversarial
+(`reef.samples.generator`, the generator `reef serve` starts beside the
+Reef server). The package holds the method: the Designer's adversarial
 experience section, the hint arm each task asks for, and the hint based regret
 reported against the Designer's receipt. The Designer's own training follows.
 
@@ -204,12 +202,12 @@ under `recipes/beta/autoenvscaling/`. It is a task generator: a coding agent
 rebuilds recorded coding-agent sessions as Harbor tasks. The agent, pi in an
 E2B sandbox, writes one task in its workspace from one session and the
 repository the session changed. It runs the task's oracle and nop check itself
-through the generator service, and revises until the check passes. A model call
+through the generator, and revises until the check passes. A model call
 reviews each task's tests and refuses a task whose tests check what its
 instruction does not state. A pass-rate band marks the tasks the Reasoning Agent
 can reach. The deployment selects it as the generator of the generated-task
 stages in its `pipeline` section, and the built-in generated-task recipe runs
-the tasks and trains on them. With `designer: prompt`, the generator service's
+the tasks and trains on them. With `designer: prompt`, the generator's
 one-reply prompt Designer rebuilds the same sessions as the baseline.
 
 [Continual environments](beta/continual_envs/README.md) are beta under

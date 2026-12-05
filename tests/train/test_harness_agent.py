@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 from tests.support.harness_jobs import TreeArtifacts, build_harness_backend, harness_recipe
 from tests.support.harness_service import backend_step
+from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER, StandInRemoteExecutor
 
 from reef.core.errors import ConfigError
 from reef.core.plugins import PluginConfigError
@@ -248,3 +249,18 @@ def test_agent_settings_choose_the_adapter_and_the_isolation(monkeypatch, tmp_pa
     jailed = agent_settings({}, {}, state_dir=state_dir)
     assert jailed is not None and isinstance(jailed.executor, SeatbeltExecutor)
     assert jailed.executor.network == "isolated"
+
+
+def test_agent_settings_run_the_agent_on_a_provider_that_a_reference_names(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    settings = agent_settings(
+        {"sandbox": STAND_IN_PROVIDER, "region": "eu", "timeout_s": 120}, {}, state_dir=state_dir
+    )
+    assert settings is not None and isinstance(settings.executor, StandInRemoteExecutor)
+    # The provider's own option reaches it; the timeout and the deployment's owner apply as for e2b and modal.
+    assert (settings.executor.region, settings.executor.timeout_s) == ("eu", 120.0)
+    assert settings.executor.owner == deployment_owner(state_dir)
+    with pytest.raises(ValueError, match=r"remote_sandbox_plugin:Missing, but cannot import cloud sandbox"):
+        agent_settings({"sandbox": "tests.support.remote_sandbox_plugin:Missing"}, {}, state_dir=state_dir)
+    with pytest.raises(ValueError, match="must name a class that inherits RemoteExecutor"):
+        agent_settings({"sandbox": "reef.execution.sandbox.process:LocalExecutor"}, {}, state_dir=state_dir)

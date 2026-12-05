@@ -25,7 +25,7 @@ How a request selects its artifact
 
 Answers an OpenAI Chat Completions request and stores its record.
 
-**Served by:** `inference <services.rst#inference>`__, `control <services.rst#control>`__
+**Served by:** `inference <services.rst#inference>`__
 
 **Request:** headers ``x-reef-scenario``, and optionally ``x-reef-session-key``, ``x-reef-tag-*`` and
 ``x-reef-rollout`` (`Headers <http-api.rst#headers>`__). Reef reads these keys of the provider body:
@@ -87,7 +87,7 @@ with the served adapter.
 
 As ``POST /v1/chat/completions``, with an OpenAI Responses body.
 
-**Served by:** `inference <services.rst#inference>`__, `control <services.rst#control>`__
+**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for chat completions.
 
@@ -99,7 +99,7 @@ As ``POST /v1/chat/completions``, with an OpenAI Responses body.
 
 As ``POST /v1/chat/completions``, with an Anthropic Messages body.
 
-**Served by:** `inference <services.rst#inference>`__, `control <services.rst#control>`__
+**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for chat completions. ``logprobs`` and ``return_token_ids`` add ``logprobs.content``,
 ``prompt_token_ids`` and ``token_ids`` as Reef extensions, in ``message_delta`` on a stream.
@@ -111,7 +111,7 @@ As ``POST /v1/chat/completions``, with an Anthropic Messages body.
 
 As ``POST /v1/chat/completions``, with an Anthropic token count body. Reef stores a record.
 
-**Served by:** `inference <services.rst#inference>`__, `control <services.rst#control>`__
+**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for chat completions.
 
@@ -123,7 +123,7 @@ As ``POST /v1/chat/completions``, with an Anthropic token count body. Reef store
 ``/v1/{route}`` with the scenario in the path, for a client without ``x-reef-scenario``, such as an installed
 harness. ``route`` is ``chat/completions``, ``responses``, ``messages`` or ``messages/count_tokens``.
 
-**Served by:** `inference <services.rst#inference>`__, `control <services.rst#control>`__
+**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for ``/v1/{route}``.
 
@@ -138,7 +138,7 @@ harness. ``route`` is ``chat/completions``, ``responses``, ``messages`` or ``mes
 
 A model call of an evaluation rollout, without a record.
 
-**Served by:** `inference <services.rst#inference>`__, `control <services.rst#control>`__
+**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for ``/v1/{route}``, without a stream. The `evaluation token <http-api.rst#authentication>`__
 opens it.
@@ -154,7 +154,7 @@ opens it.
 
 The evaluation call of a scenario with several components. Reef does not read ``component``.
 
-**Served by:** `inference <services.rst#inference>`__, `control <services.rst#control>`__
+**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for the evaluation call.
 
@@ -166,7 +166,7 @@ The evaluation call of a scenario with several components. Reef does not read ``
 Calls one served artifact, also one with weight 0, and stores the record. The split and ``x-reef-rollout`` do not
 apply.
 
-**Served by:** `inference <services.rst#inference>`__, `control <services.rst#control>`__
+**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for ``/v1/{route}``.
 
@@ -182,7 +182,7 @@ apply.
 
 The same call without a record.
 
-**Served by:** `inference <services.rst#inference>`__, `control <services.rst#control>`__
+**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for the recorded call, without a stream.
 
@@ -193,7 +193,7 @@ The same call without a record.
 
 Reads the binding of one serving row, for one exact chat call. It reserves nothing.
 
-**Served by:** `inference <services.rst#inference>`__, `control <services.rst#control>`__
+**Served by:** `inference <services.rst#inference>`__
 
 **Request:** query ``model``: a row name of 1 to 256 characters; default ``active``.
 
@@ -220,7 +220,7 @@ Reads the binding of one serving row, for one exact chat call. It reserves nothi
 
 Runs one non-streaming chat call on the row of a binding, at most once, and stores its record.
 
-**Served by:** `inference <services.rst#inference>`__, `control <services.rst#control>`__
+**Served by:** `inference <services.rst#inference>`__
 
 **Request:** a Chat Completions body without a stream, and:
 
@@ -248,7 +248,7 @@ After a timeout or a lost answer, the call may have run: do not send it again.
 
 The same bound call without a record.
 
-**Served by:** `inference <services.rst#inference>`__, `control <services.rst#control>`__
+**Served by:** `inference <services.rst#inference>`__
 
 **Request:** as for the recorded attempt.
 
@@ -259,7 +259,7 @@ The same bound call without a record.
 
 Reads the startup state of a served artifact. The read starts nothing.
 
-**Served by:** `inference <services.rst#inference>`__, `control <services.rst#control>`__
+**Served by:** `inference <services.rst#inference>`__
 
 **Request:** query ``model``: ``active`` (default), or a served artifact ID or alias.
 

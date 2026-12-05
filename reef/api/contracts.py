@@ -1,11 +1,15 @@
 """The service contracts of Reef: every service, every work queue between them, and what a recipe adds to each.
 
-A deployment runs seven services (``reef.execution.workers.SERVICE_NAMES``). ``reef serve`` runs all of them in one
-process; ``reef serve --service NAME`` runs one (``reef.api.services``). Services never call each other: they share
+A deployment runs six services (``reef.execution.workers.SERVICE_NAMES``). ``reef serve`` runs all of them in one
+process; ``reef serve --service NAME`` runs one (``reef.api.assembly.services``). Services never call each other: they share
 one store, and a service asks another for work by adding an item to a work queue of that store. ``SERVICES`` says
 what each service does, which HTTP routes it answers, which stores it uses and what a recipe adds to it. ``QUEUES``
 holds the contract of every queue (``reef.storage.coordination.contracts.QueueContract``): its items, who adds them
 and who runs them.
+
+``reef serve`` also starts processes that are not services (``reef.deploy``): a local inference engine, the
+processes of a training backend, and the generator. The generator uses no store and no queue; the recipe's task
+generator calls its HTTP API (``reef.samples.generator``). So it has no contract here.
 
 The services reference of the documentation, ``docs/reference/services.rst``, is generated from this module
 (``.github/scripts/check_service_reference.py``), and ``tests/contributing/test_service_reference.py`` checks that
@@ -19,13 +23,13 @@ from dataclasses import dataclass
 from reef.control.operations.harness_imports import HARNESS_SYNC_CONTRACT
 from reef.control.workers.scenario_deletes import SCENARIO_DELETES_CONTRACT
 from reef.core.values import require_text
-from reef.evaluation.rollout_worker import EVALUATIONS_CONTRACT
+from reef.evaluation.service.worker import EVALUATIONS_CONTRACT
 from reef.execution.workers import SERVICE_NAMES
 from reef.samples.service.worker import SAMPLES_CONTRACT
 from reef.storage.coordination.contracts import QueueContract
 from reef.storage.coordination.served_models import INFERENCE_OWNER_CONTRACT, SERVING_CONTRACT
 from reef.storage.data.queue import DATA_CONTRACT, DATA_SYNC_CONTRACT
-from reef.train.job_queue import CHECKS_CONTRACT, JOBS_CONTRACT
+from reef.train.service.worker import CHECKS_CONTRACT, JOBS_CONTRACT
 from reef.train.training_requests import TRAINING_REQUESTS_CONTRACT
 
 
@@ -78,23 +82,25 @@ SERVICES: tuple[ServiceContract, ...] = (
     ServiceContract(
         name="control",
         summary=(
-            "Owns the scenarios: it accepts records and reports, runs the trainers that turn samples into training "
-            "jobs, commits new versions, decides which version serves, and queues work for the other services."
+            "Owns the scenarios and runs their recipes: it accepts records and reports, turns new records into "
+            "samples, runs the trainers that turn samples into training jobs, commits new versions, decides which "
+            "version serves, and queues work for the other services."
         ),
         http=(
-            "The whole Reef API: scenarios, records and reports, training requests, artifacts, evaluations and "
-            "status (HTTP API reference). It also answers the model routes and the harness routes, and, when it "
-            "runs in one process with the data service, the data routes."
+            "The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status "
+            "(HTTP API reference), and the harness routes. In one process with other services, it also answers "
+            "their routes."
         ),
         stores=(
             "scenario storage: records, commits and settings",
-            "data store: samples and training job data",
+            "data store: writes samples, and training job data",
             "artifact repository: commits and activation",
             "coordination store: served models, the control lease and the work queues",
         ),
         recipe=(
-            "The report type (``Recipe.report_type``), the sample-to-job stage (``Sample2Job``) and the activation rule "
-            "that decides whether a new version serves."
+            "The report type (``Recipe.report``), the class that makes the samples (``Recipe.samples``) with the "
+            "task generator of a generated-task recipe, and the class that makes the data of a job (``Recipe.jobs``). "
+            "The deployment's activation rule decides whether a new version serves."
         ),
         lease="Needs the control lease. Standbys wait for it; an instance that loses it stops.",
         scaling=(
@@ -110,7 +116,7 @@ SERVICES: tuple[ServiceContract, ...] = (
         ),
         http=(
             "The model routes: ``/v1/*``, ``/reef/scenarios/{scenario}/v1/*`` and the artifact and evaluation model routes "
-            "(Inference API), and the inference status of each scenario."
+            "(Inference API), and the inference status and target of each scenario."
         ),
         stores=(
             "coordination store: reads served models; the engine owner writes them",
@@ -125,15 +131,6 @@ SERVICES: tuple[ServiceContract, ...] = (
         ),
     ),
     ServiceContract(
-        name="samples",
-        summary="Reads new records and turns them into training samples with the recipe's record-to-sample stage.",
-        http="None besides ``GET /healthz``.",
-        stores=("scenario storage: reads records", "data store: writes samples"),
-        recipe="The record-to-sample stage (``Record2Sample``), and the task generator of a generated-task recipe.",
-        lease="No control lease.",
-        scaling="Any number of replicas. Each trainer of a scenario has one selection at a time.",
-    ),
-    ServiceContract(
         name="training",
         summary="Runs training jobs and the checks before them on the training backend, and saves checkpoints.",
         http="None besides ``GET /healthz``.",
@@ -143,8 +140,9 @@ SERVICES: tuple[ServiceContract, ...] = (
             "artifact repository: reads the start snapshot and writes checkpoint files",
         ),
         recipe=(
-            "The job parameters (``WeightTrainingRecipe.default_parameters``) with the objective and loss family that "
-            "they name, or, for harness evolution, the method (``Method``), the task scorer and the task collector."
+            "The algorithm that trains each job (``WeightTrainingRecipe.algorithm``), or, for harness evolution, the "
+            "method (``HarnessEvolutionRecipe.algorithm``), the publication policy "
+            "(``HarnessEvolutionRecipe.evaluation``), the task scorer and the task collector."
         ),
         lease="No control lease.",
         scaling=(

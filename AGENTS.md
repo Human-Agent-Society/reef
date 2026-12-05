@@ -75,7 +75,7 @@ package, to find the owner of a change.
   The core must not import cookbook methods; `recipes/` does not ship in the
   Reef wheel.
 - Keep `reef-client` a separate, dependency-free protocol client. Harnesses
-  consume `reef_client`; they should not need Reef's service or training stack.
+  consume `reef_client`; they should not need Reef's server or training stack.
 - Keep the base installation usable on CPU. GPU dependencies belong to the
   supported training environment, and concrete adapters belong under their
   integration. Declare or pin third-party dependencies instead of copying them.
@@ -95,8 +95,8 @@ uv pip install -e ".[dev]" -e ./third_party/reef-client
 pre-commit install
 ```
 
-Reef requires Python 3.12 or newer, one interpreter for the service and every
-child it starts; CI tests 3.12. Git LFS is required for artifact/checkpoint work.
+Reef requires Python 3.12 or newer, one interpreter for `reef serve` and every
+process it starts; CI tests 3.12. Git LFS is required for artifact/checkpoint work.
 
 Training-related work may also need:
 
@@ -373,7 +373,7 @@ keep unrelated working-tree changes intact.
 - For recipes and examples, read [recipes/AGENTS.md](recipes/AGENTS.md) and the
   method's README. Keep examples self-contained.
 - For harness adapters, read
-  [harness-adapters.rst](docs/developer-guide/harness-adapters.rst).
+  [Connect an agent](docs/user-guide/connect-an-agent.rst#write-an-adapter).
   Golden harness trees under `tests/harness/data/harness_goldens/` are
   test fixtures, including their instruction files; preserve exact output.
 - For documentation site changes, read [docs/site/AGENTS.md](docs/site/AGENTS.md).

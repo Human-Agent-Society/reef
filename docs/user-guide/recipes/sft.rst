@@ -17,7 +17,7 @@ For demonstrations, imported responses or uploaded conversations. To learn on th
 Requirements
 ------------
 
-Slime (`Train model weights <../evolve-your-model.rst>`__) or `Tinker <../tinker.rst>`__, and one chat template, thinking mode included,
+Slime (`Train model weights <../evolve-your-model.rst>`__) or `Tinker <../production.rst#train-with-tinker>`__, and one chat template, thinking mode included,
 for serving and training.
 
 Run the example
@@ -27,18 +27,14 @@ Run the example
 
    recipe:
      implementation: reef.recipe.sft:SFTRecipe
-   pipeline:
-     record2sample:
-       config:
-         target: response
-         max_tokens: 8192
-     sample2job:
-       config:
-         job_samples: 64
+     samples:
+       target: response
+       max-tokens: 8192
+     jobs:
+       job-samples: 64
    training:
      backend: slime
      options:
-       loss-type: sft_loss
        global-batch-size: 64
        disable-compute-advantages-and-returns: true
 
@@ -54,15 +50,15 @@ Write an inference record and a report that references it for each example, and 
 
    reef-client import records.jsonl --url http://127.0.0.1:8900 --scenario my-agent
 
-A job starts when ``job_samples`` reports are ready. To train again, import with new record IDs.
+A job starts when ``job-samples`` reports are ready. To train again, import with new record IDs.
 
 Configuration
 -------------
 
-- ``pipeline.record2sample.config.target``: ``demonstration`` (default) or ``response``. A report references exactly one request.
-- ``pipeline.record2sample.config.max_tokens``: the longest rendered segment, prompt included, that trains; 0 sets no limit.
-- ``pipeline.sample2job.config.job_samples`` (required); ``recipe.config.job_parameters``
-  (`job parameters <../../developer-guide/write-a-recipe.rst#job-parameters>`__).
+- ``recipe.samples.target``: ``demonstration`` (default) or ``response``. A report references exactly one request.
+- ``recipe.samples.max_tokens``: the longest rendered segment, prompt included, that trains; 0 sets no limit.
+- ``recipe.jobs.job_samples`` (required); ``recipe.config.job_parameters``
+  (`job parameters <../../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__).
 - Whole conversations: `upload ATIF trajectories <../../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__.
   Agent turns train unless ``is_copied_context: true``; images are refused. A trajectory with a segment over ``max_tokens``
   does not train, and SFT skips untrainable ones with a warning.
@@ -75,4 +71,4 @@ No measured results.
 Code
 ----
 
-`reef/recipe/sft/ <../../../reef/recipe/sft/recipe.py>`__ and `tests/recipe/test_sft_recipe.py <../../../tests/recipe/test_sft_recipe.py>`__.
+`reef/recipe/sft.py <../../../reef/recipe/sft.py>`__ and `tests/recipe/test_sft_recipe.py <../../../tests/recipe/test_sft_recipe.py>`__.

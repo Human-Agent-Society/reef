@@ -1,17 +1,18 @@
-"""The AIME driver: one embedded Reef service, GEPA's search, two sealed test passes.
+"""The AIME driver: one embedded Reef server, GEPA's search, two sealed test passes.
 
 The method is the recipe (``gepa.yaml``); this file is only the benchmark
-around it. It owns the Reef service in process, so every problem it
+around it. It owns the Reef server in process, so every problem it
 solves is real recorded traffic against the served tree and the method
 reflects on transcripts it actually produced.
 
 One round is one GEPA step: pull the served tree, run the next epoch-shuffled
 minibatch of three training problems as Pi runs against it with a model
 binding pointed back at this service, report each score against the request
-that run recorded, and wait. The third report closes the batch
-(``pipeline.sample2job.config.job_samples: 3``), which is what schedules the step where the method
-proposes, the evaluation scores the candidate on the 45 validation problems,
-and a strict mean improvement publishes it. Rounds stop at ``--budget`` metric
+that run recorded, and wait. The third report closes the minibatch (the
+method's ``minibatch_size``, which the recipe gives to the job stage), which is
+what schedules the step where the method proposes, the evaluation scores the
+candidate on the 45 validation problems, and a strict mean improvement
+publishes it. Rounds stop at ``--budget`` metric
 calls; then the seed and the served trees are each scored on the sealed
 150-problem test split through per-example checkpoints and ``summary.json``
 puts those numbers beside the retained official record.
@@ -47,15 +48,16 @@ import harness
 from harness import aime
 from harness.heldout import CheckpointedEvaluator
 from recipes.gepa import GEPA
+from recipes.gepa.algorithm import ARCHIVE_FILE, archive_for_job
 from recipes.gepa.archive import Archive
 from recipes.gepa.components import texts_of
-from recipes.gepa.method import ARCHIVE_FILE, archive_for_job
+from recipes.gepa.recipe import GEPARecipe
 from reef.api.app import create_app
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.config.loading import load_config
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.records_types import SCENARIO_HEADER, RequestType
-from reef.deploy.config_utils import load_config
 from reef.evaluation.harness import History, evaluation_selection
 from reef.harness import run_task
 from reef.harness.adapters import get_adapter
@@ -65,11 +67,10 @@ from reef.harness.sync import HARNESS_COMPONENT
 from reef.harness.tree import HarnessTree, TreePatch, render_tree
 from reef.inference.http import HttpInferenceHandler, InferenceProxyRuntime, provider_request_headers
 from reef.recipe.config import recipe_config_from_file_layout
-from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.loading import build_recipe
 from reef.storage.scenario.records import RecordStore
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HISTORY_DIR, HarnessTrainingComponent
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs import JobLoopState
@@ -105,7 +106,7 @@ RESULTS = HERE / "results" / "quickstart-seed-0-2026-09-01" / "manifest.json"
 
 def load_recipe(
     tasks: list[str], *, api_key: str, seed: int = 0, trainset_size: int
-) -> tuple[str, HarnessEvolutionRecipe, LiveObjects]:
+) -> tuple[str, GEPARecipe, LiveObjects]:
     """The name of the recipe gepa.yaml declares, the recipe with the validation split filled in, and the live
     objects that run it: the runtime and the harness training component.
 
@@ -138,14 +139,13 @@ def load_recipe(
         inference_timeout_s=RUN_TIMEOUT_S,
     )
     recipe = build_recipe(str(sections["implementation"]), config=sections)
-    if not isinstance(recipe, HarnessEvolutionRecipe):
-        raise SystemExit("gepa.yaml must name the harness evolution recipe with recipes.gepa:GEPA as its method")
-    # The recipe is configuration; the harness training component builds the method and the scorer from it.
+    if not isinstance(recipe, GEPARecipe):
+        raise SystemExit("gepa.yaml must name the GEPA recipe, recipes.gepa.recipe:GEPARecipe")
+    # The recipe is configuration; the harness training component builds the method and the scorer from it. The
+    # method is GEPA: the recipe class names it.
     built = HarnessTrainingComponent.from_settings(
         recipe.harness_settings(), harness_models(recipe, LiveObjects(runtime=runtime)), environ=os.environ
     )
-    if not isinstance(built.method, GEPA):
-        raise SystemExit("gepa.yaml must name the harness evolution recipe with recipes.gepa:GEPA as its method")
     # Importable classes alone do not carry the driver's registered answers into spawn or Ray workers. The
     # example's own hooks become one snapshot of the answers and contexts; a hook the config names otherwise stays.
     snapshot = aime.AIMEScorer(aime.ANSWERS, aime.CONTEXTS)
@@ -176,7 +176,7 @@ def harness_component(live: LiveObjects) -> HarnessTrainingComponent:
 
 
 @contextmanager
-def worker_runtime(recipe: HarnessEvolutionRecipe, live: LiveObjects):
+def worker_runtime(recipe: GEPARecipe, live: LiveObjects):
     """Ship only the example's harness package; nodes provide Reef and Pi.
 
     Ray reads RAY_ADDRESS when set; without it, start a local Ray runtime.
@@ -223,14 +223,14 @@ def default_headers_middleware(scenario: str) -> Any:
 
 
 class RunService:
-    """The in-process Reef service one AIME run owns."""
+    """The in-process Reef server one AIME run owns."""
 
     def __init__(
         self,
         *,
         scenario: str,
         recipe_name: str,
-        recipe: HarnessEvolutionRecipe,
+        recipe: GEPARecipe,
         live: LiveObjects,
         run_dir: Path,
         upstream_url: str,
@@ -425,7 +425,7 @@ def committed_archive(service: RunService, tasks: Sequence[str], served: Harness
         service.history(),
         tasks,
         texts_of(served, get_adapter("pi").layout, COMPONENTS),
-        repeats=service.recipe.evaluation.repeats,
+        repeats=service.recipe.evaluation_settings.repeats,
         rng_seed=seed,
     )
 
@@ -453,6 +453,7 @@ def search(
     served tree, so the driver draws the plan the method will and carries it
     out: the same seed walks the same problems as ``gepa.optimize``, and a
     resumed run replays the iteration it was in rather than drawing a new one."""
+    minibatch_size = harness_component(service.live).method.settings.minibatch_size
     for _ in range(budget):
         served = HarnessTree(pull_tree(client, service, WORK / "served")["files"])
         search_archive = committed_archive(service, validation, served, seed)
@@ -461,7 +462,7 @@ def search(
         print(f"round {step}: {calls}/{budget} metric calls, {len(search_archive.candidates)} candidates")
         if calls >= budget:
             return
-        plan = search_archive.plan(len(trainset), len(validation), 3)
+        plan = search_archive.plan(len(trainset), len(validation), minibatch_size)
         files = run_files(served, service.binding(), get_adapter("pi"))
         # Records at or below this sequence are earlier rounds' leftovers; a
         # repeated problem must not match its own past session.
@@ -485,9 +486,7 @@ def search(
     print(f"stopped after {budget} rounds without reaching the metric-call budget")
 
 
-def test_passes(
-    service: RunService, recipe: HarnessEvolutionRecipe, client: Any, binary: str, testset: list
-) -> dict[str, float]:
+def test_passes(service: RunService, recipe: GEPARecipe, client: Any, binary: str, testset: list) -> dict[str, float]:
     """The sealed split, once on the seed tree and once on the served one."""
     evaluator = CheckpointedEvaluator(WORK / "heldout", workers=WORKERS)
     tasks = [str(example["input"]) for example in testset]

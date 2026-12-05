@@ -13,24 +13,24 @@ from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import StandInGenerator, task_for
 
 from reef.artifact import SnapshotRef
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobOutcome
 from reef.core.tasks import HarborTask
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, SupportsReceipt
-from reef.recipe.generated_tasks import GeneratedTaskJobData
-from reef.recipe.generated_tasks.generator import (
+from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.generator import (
     GeneratedTaskResult,
     GeneratorState,
     TaskGenerator,
     TaskValidationResult,
 )
-from reef.recipe.generated_tasks.stages import GeneratedTaskSamples, GeneratedTaskSettings
-from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStore
-from reef.train.pipeline import TrainingPipeline
-from reef.train.sample2job import Sample2JobSettings
+from reef.train.sample2job import JobsSettings
+from reef.train.sample2job.generated_tasks import GeneratedTaskJobData
 
 DESCRIPTION = "shell tasks with hidden state under /var and /etc"
 
@@ -129,7 +129,7 @@ class InlineWorker(BackgroundJobWorker):
 class CommittingPipeline(TrainingPipeline):
     """A pipeline whose ``acknowledge`` also commits what the job data consumed, as the trainer's commit of a
     job's submission does: the commit counts the stored samples trained. Each look also makes the samples first,
-    as the samples service does before the trainer reads the sample store."""
+    as the samples worker does before the trainer reads the sample store."""
 
     def __init__(self, context: PipelineContext, session: ScenarioStore, **stages: Any) -> None:
         super().__init__(context, **stages)
@@ -157,20 +157,20 @@ class CommittingPipeline(TrainingPipeline):
         return consumed
 
 
-def stage_settings(config: Mapping[str, object]) -> tuple[GeneratedTaskSettings, Sample2JobSettings]:
+def stage_settings(config: Mapping[str, object]) -> tuple[GeneratedTaskSettings, JobsSettings]:
     """Split one flat config, as a test writes it, into the settings of the two stages."""
     sample_names = {field.name for field in dataclasses.fields(GeneratedTaskSettings)}
-    batch_names = {field.name for field in dataclasses.fields(Sample2JobSettings)}
+    batch_names = {field.name for field in dataclasses.fields(JobsSettings)}
     unknown = sorted(set(config) - sample_names - batch_names)
     if unknown:
         raise ValueError(f"unknown stage settings: {', '.join(unknown)}")
     return (
         GeneratedTaskSettings(**{key: value for key, value in config.items() if key in sample_names}),
-        Sample2JobSettings(**{key: value for key, value in config.items() if key in batch_names}),
+        JobsSettings(**{key: value for key, value in config.items() if key in batch_names}),
     )
 
 
-def job_data_stage(settings: Sample2JobSettings, context: PipelineContext) -> GeneratedTaskJobData:
+def job_data_stage(settings: JobsSettings, context: PipelineContext) -> GeneratedTaskJobData:
     return GeneratedTaskJobData(context, buffer_size=settings.buffer_size, job_samples=settings.job_samples)
 
 
@@ -201,15 +201,15 @@ def rounds(
         {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, **config}
     )
     generation = GeneratedTaskSamples(
-        context, sample_settings, task_generator=task_generator, generator_service=service, worker=worker
+        context, sample_settings, task_generator=task_generator, generator_client=service, worker=worker
     )
     built = CommittingPipeline(
         context,
         session,
-        record2sample=generation,
+        samples=generation,
         sample2job=job_data_stage(batch_settings, context),
     )
-    worker.generation = generation
+    worker.generation = built.stage
     return built, service
 
 
@@ -240,8 +240,10 @@ def submit_job(p: TrainingPipeline) -> list[str]:
     """Take the handed-out task job as the trainer does, commit its submission, and return its task names. The
     submission's commit counts the tasks trained."""
     data = p.build_job_data(job_size(p))
+    # A stage that builds job data in batches writes the rows and keeps none, so read back what the job trains.
+    samples = data.samples if p.pending_directory is None else p.pending_directory.read().samples
     p.acknowledge(data.data_id)
-    return [item.metadata["task"]["name"] for item in data.samples]
+    return [item.metadata["task"]["name"] for item in samples]
 
 
 def train_job(

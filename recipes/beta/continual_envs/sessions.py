@@ -1,10 +1,13 @@
 """The traffic sessions of a generation round, and the record folders that a generation run reads from them.
 
 A round of the generated-task stage carries the records of its source sessions: each session's inference records,
-then its report (``reef.recipe.generated_tasks.stages.session_records``). The report scores the session and
+then its report (``reef.samples.generated_tasks.samples.session_records``). The report scores the session and
 references its last call, whose request holds the whole conversation. One session becomes one record folder::
 
-    <report record id>/session.json   {record_id, score, feedback, calls, request, response}
+    <source folder>/session.json   {record_id, score, feedback, calls, request, response}
+
+The source folder is the report's record ID when that ID is a safe directory name, else a name made from its hash
+(``TrafficSession.source_folder``).
 
 ``request`` and ``response`` are the last call as the provider saw it. So the folder holds what the agent was asked,
 each tool result that the environment gave, and the agent's last reply. Of the report it keeps only ``score`` and

@@ -9,11 +9,12 @@ inference:
   model-path: Qwen/Qwen3-8B
 recipe:
   implementation: recipes.minimal.recipe:MinimalRecipe
-pipeline:
-  sample2job:
-    config:
-      # A job starts when four reported runs wait.
-      job-samples: 4
+  samples:
+    # A run trains when its check scores it 1 or more.
+    min-score: 1.0
+  jobs:
+    # A job starts when four runs that passed wait.
+    job-samples: 4
 training:
   backend: tinker
   options:

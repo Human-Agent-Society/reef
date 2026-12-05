@@ -47,12 +47,15 @@ from reef.core.training_request import request_from_parameters
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
 from reef.evaluation.harness import (
+    POLICY_CLASSES,
     ComparePolicy,
+    EvaluationPolicy,
     EvaluationTasks,
     FloorPolicy,
     HarnessTaskEvaluator,
     History,
     NoEvaluationPolicy,
+    PublicationPolicy,
     TaskCollector,
     TaskScorer,
     evaluation_selection,
@@ -70,7 +73,7 @@ from reef.train.backend import ArtifactTextFiles
 from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob
 from reef.train.harness_backend.agent.settings import AgentSettings, agent_settings
 from reef.train.harness_backend.backend import HarnessBackend, JobLimits
-from reef.train.harness_backend.contract import Method
+from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.facts import HARNESS_COMPONENT, HarnessFacts
 from reef.train.harness_backend.records import JobRecord
 from reef.train.harness_backend.settings import HarnessSettings, configured_tasks, plugin_name
@@ -103,7 +106,7 @@ class HarnessTrainingComponent(LocalJobComponent):
     """The training component whose jobs are harness evolution jobs: each job runs the method once.
 
     Values: ``settings`` is the deployment's harness configuration, and ``models`` its models. ``method`` is the
-    deployment's ``Method``. ``scorer`` scores each run, ``None`` when the evaluation policy is ``none`` and the
+    deployment's ``HarnessAlgorithm``. ``scorer`` scores each run, ``None`` when the evaluation policy is ``none`` and the
     jobs are not offline. ``collector`` picks the prompts that collection adds, ``None`` for the default.
     ``executor`` runs the runs, not yet bound to the adapter's program. ``agent`` is ``evolution.agent`` read,
     ``None`` when no coding agent runs; a method that ``runs_agent`` needs one unless it ``runs_without_agent``.
@@ -120,7 +123,7 @@ class HarnessTrainingComponent(LocalJobComponent):
     templates write it into each evaluation run, so neither the seed nor a kept tree ever carries a provider.
 
     Purpose: the service builds one for each harness recipe of the deployment (``from_settings``, in
-    ``reef.api.assembly.with_harness_components``); the dispatcher queues its jobs, and the training service
+    ``reef.api.assembly.server.with_harness_components``); the dispatcher queues its jobs, and the training service
     runs them. Code that already holds the method and the scorer as objects calls the constructor.
     """
 
@@ -129,13 +132,13 @@ class HarnessTrainingComponent(LocalJobComponent):
         settings: HarnessSettings,
         models: HarnessModels,
         *,
-        method: Method,
+        method: HarnessAlgorithm,
         executor: ProgramExecutor,
         scorer: TaskScorer | None = None,
         collector: TaskCollector | None = None,
         agent: AgentSettings | None = None,
     ) -> None:
-        if not isinstance(method, Method):
+        if not isinstance(method, HarnessAlgorithm):
             raise ValueError("harness evolution requires a Method")
         if method.runs_agent and not method.runs_without_agent and agent is None:
             raise ConfigError(
@@ -171,7 +174,7 @@ class HarnessTrainingComponent(LocalJobComponent):
     def from_settings(cls, settings: HarnessSettings, models: HarnessModels, *, environ: Mapping[str, str]) -> Self:
         """The component of the deployment whose configuration is ``settings``, on ``models``.
 
-        Build what the sections name: the ``Method`` of ``evolution.method``, the ``TaskScorer`` and the
+        Build what the sections name: the ``HarnessAlgorithm`` of ``evolution.method``, the ``TaskScorer`` and the
         ``TaskCollector`` of ``evolution.evaluation``, the run executor of ``evolution.executor`` and
         ``evolution.sandbox``, and the agent settings of ``evolution.agent``. ``environ`` holds the variables that
         a sandbox and the agent's isolation read. Raise ``ConfigError`` for a setting that names no usable plugin,
@@ -180,8 +183,8 @@ class HarnessTrainingComponent(LocalJobComponent):
         evolution, evaluation = settings.evolution, settings.evaluation
         try:
             if evolution.method is None:
-                raise ValueError("evolution.method must name the Method that evolves the tree")
-            method = Method.from_setting(evolution.method, setting="evolution.method")
+                raise ValueError("evolution.method must name the HarnessAlgorithm that evolves the tree")
+            method = HarnessAlgorithm.from_setting(evolution.method, setting="evolution.method")
             scorer = (
                 None
                 if evaluation.scorer is None
@@ -283,13 +286,24 @@ class HarnessTrainingComponent(LocalJobComponent):
         self.facts.check_tree(tree)
 
     def build_policy(self, backend: HarnessBackend) -> CandidateEvaluationPlugin:
-        """The selection policy that ``evolution.evaluation.policy`` names, measuring through ``backend``."""
+        """The publication policy of the deployment, measuring through ``backend``: the class that the recipe
+        names (``HarnessSettings.policy``), else the built-in class of ``evolution.evaluation.policy``. A
+        publication policy is built as the built-in policy that it inherits, with the settings of
+        ``evolution.evaluation``. Any other ``Evaluation`` is built without arguments and runs as an
+        ``EvaluationPolicy``."""
         evaluation = self.settings.evaluation
-        if evaluation.policy == "compare":
-            return ComparePolicy(backend, statistic=evaluation.statistic, min_margin=evaluation.min_margin)
-        if evaluation.policy == "floor":
-            return FloorPolicy(backend, floor_score=evaluation.floor_score)
-        return NoEvaluationPolicy()
+        policy_class = self.settings.policy or POLICY_CLASSES[evaluation.policy]
+        if not issubclass(policy_class, PublicationPolicy):
+            return EvaluationPolicy(backend, policy_class())
+        if issubclass(policy_class, ComparePolicy):
+            return policy_class(backend, statistic=evaluation.statistic, min_margin=evaluation.min_margin)
+        if issubclass(policy_class, FloorPolicy):
+            return policy_class(backend, floor_score=evaluation.floor_score)
+        if issubclass(policy_class, NoEvaluationPolicy):
+            return policy_class()
+        raise ConfigError(
+            f"{policy_class.__name__} inherits none of ComparePolicy, FloorPolicy and NoEvaluationPolicy"
+        )
 
     def build_backend(self, scenario: str, component: str) -> HarnessBackend:
         """A new backend of ``component`` in ``scenario``: the binary installed, the history, the evaluator, the

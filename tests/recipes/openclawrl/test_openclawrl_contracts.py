@@ -12,21 +12,25 @@ import pytest
 from tests.support.chat_templates import CharTemplate
 from tests.support.trajectories import policy_trajectory, recorded_trajectory
 
-from recipes.openclawrl.judging import OpenClawRLJudgingSettings
+from recipes.openclawrl.jobs import OpenClawRLJobData, OpenClawRLJobSettings
 from recipes.openclawrl.prm import (
     append_hint_to_messages,
     build_hint_judge_messages,
     collect_hint_candidates,
     parse_hint_judgment,
 )
-from recipes.openclawrl.stages import OpenClawRLJobData, OpenClawRLJobSettings, OpenClawRLSamples
+from recipes.openclawrl.recipe import OpenClawRLRecipe
+from recipes.openclawrl.samples import OpenClawRLJudgingSettings, OpenClawRLSamples
 from recipes.openclawrl.turns import TurnJob
-from reef.core.chat_rendering import rendered_job_data
-from reef.core.trajectories import source_record_id
-from reef.train.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.core.trajectory.atif import source_record_id
+from reef.core.trajectory.rendering import rendered_job_data
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.schedule import StepScheduling
+from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData, TrajectorySample
+
+#: The objectives and loss families that the OpenClaw-RL recipe provides on Slime.
+OPENCLAWRL = OpenClawRLRecipe.objectives["slime"]
 
 pytestmark = pytest.mark.unit
 
@@ -64,7 +68,7 @@ def topk_objective(monkeypatch):
     loss_module.get_responses = get_responses
     monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.loss", loss_module)
 
-    module_name = "recipes.openclawrl.slime.objective"
+    module_name = "recipes.openclawrl.slime.worker"
     previous = sys.modules.pop(module_name, None)
     try:
         yield importlib.import_module(module_name)
@@ -186,12 +190,13 @@ def test_actor_init_on_resume_needs_the_base_checkpoint(tmp_path, topk_objective
 
 
 def test_topk_preserves_external_advantages_through_slime_hook(topk_objective) -> None:
-    from reef.train.slime_backend.loss_families import resolve_objective_paths
+    from reef.train.slime_backend.objectives.loss_families import resolve_objective_paths
 
-    args = SimpleNamespace(loss_family="openclawrl")
+    # The driver stamps the family's reference, which a worker imports.
+    args = SimpleNamespace(loss_family="openclawrl", loss_family_ref=OPENCLAWRL.loss_families["openclawrl"])
     resolve_objective_paths(args)
 
-    assert args.custom_advantage_function_path.endswith("openclawrl.slime.objective.openclawrl_advantages")
+    assert args.custom_advantage_function_path.endswith("openclawrl.slime.worker.openclawrl_advantages")
     advantages = [object()]
     rollout_data = {"advantages": advantages}
     topk_objective.openclawrl_advantages(args, rollout_data)
@@ -262,7 +267,7 @@ class TestOpenclawrlWireRow:
                 _sample(-1.0),
             ),
         )
-        step = prepare_slime_job(batch, "openclawrl", {}, StepScheduling(), step_size=2)
+        step = prepare_slime_job(batch, "openclawrl", {}, StepScheduling(), step_size=2, objectives=OPENCLAWRL)
         assert step.payload["loss"] == "openclawrl"
         assert step.payload["advantages"] == [1.0, -1.0]
         # The family's wire row: policy 5-tuple + the teacher candidates; the actor computes the student's top-K.
@@ -273,10 +278,9 @@ class TestOpenclawrlWireRow:
         assert rows[1][5] == [{"hint": "", "teacher_tokens": [10, 11, 12, 13, 14]}]
 
     def test_a_row_of_another_shape_is_refused(self):
-        from recipes.openclawrl.slime import build_openclawrl_rollout_data
-        from reef.train.slime_backend.loss_families import resolve_loss_family
+        from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
-        spec = resolve_loss_family("openclawrl")
+        spec = resolve_loss_family("openclawrl", OPENCLAWRL)
         # The retired 8-column row that carried the sampler's top-K: the builder refuses it at the wire boundary.
         payload = {
             "samples": [["a", [1, 2, 3, 4, 5], [1, 1, 1], [-1.0, -1.5, -2.0], 1.0, [], [], []]],
@@ -286,13 +290,12 @@ class TestOpenclawrlWireRow:
             "external_step_sizes": [1],
         }
         with pytest.raises(ValueError, match=r"teacher_cands\]"):
-            build_openclawrl_rollout_data(payload, payload["samples"], spec)
+            spec.build_rollout_data(payload, payload["samples"])
 
     def test_the_payload_builder_ships_candidate_sequences(self):
-        from recipes.openclawrl.slime import build_openclawrl_rollout_data
-        from reef.train.slime_backend.loss_families import resolve_loss_family
+        from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
-        spec = resolve_loss_family("openclawrl")
+        spec = resolve_loss_family("openclawrl", OPENCLAWRL)
 
         def payload(cands):
             return {
@@ -304,7 +307,7 @@ class TestOpenclawrlWireRow:
             }
 
         good = payload([{"hint": "h", "teacher_tokens": [9, 9, 3, 4, 5]}])
-        data = build_openclawrl_rollout_data(good, good["samples"], spec)
+        data = spec.build_rollout_data(good, good["samples"])
         # The wire carries only the sequences; the actor computes the student's top-K and the Megatron teacher
         # pass computes the prm_teacher_*_cand tensors trainer-side.
         assert data["teacher_tokens_cand"] == [[[9, 9, 3, 4, 5]]]
@@ -313,11 +316,11 @@ class TestOpenclawrlWireRow:
 
         empty = payload([])
         with pytest.raises(ValueError, match="no teacher candidate"):
-            build_openclawrl_rollout_data(empty, empty["samples"], spec)
+            spec.build_rollout_data(empty, empty["samples"])
 
         short = payload([{"hint": "h", "teacher_tokens": [3, 4, 5]}])
         with pytest.raises(ValueError, match="longer than its 3-token response"):
-            build_openclawrl_rollout_data(short, short["samples"], spec)
+            spec.build_rollout_data(short, short["samples"])
 
 
 @pytest.mark.parametrize("step_spans", [None, [[0, 2]], [[0, 1], [1, 2]]])
@@ -469,7 +472,7 @@ def _judge_one_turn(judge):
     stage = OpenClawRLSamples(OpenClawRLJudgingSettings(), clients=(judge, None))
     processor = TrainingPipeline(
         context,
-        record2sample=stage,
+        samples=stage,
         sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
     )
     job = TurnJob(
@@ -557,7 +560,7 @@ def test_processor_attaches_teacher_candidates_that_the_component_renders() -> N
     stage = OpenClawRLSamples(OpenClawRLJudgingSettings(), worker=worker)
     processor = TrainingPipeline(
         context,
-        record2sample=stage,
+        samples=stage,
         sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
     )
     # Two sessions with distinct prefixes; each first turn gets a successor.

@@ -8,9 +8,11 @@ results are published yet.
 
 The served model's weights, on Harbor tasks built from its own failures. Each traffic session ends with a report of a
 judge's score, with no verifier. Each round of the built-in generated-task recipe takes one window of sessions and
-sends the sessions that scored at most `max_score` to one run of the Reef Platform's generation service. The run's
+sends the sessions that scored at most `max_score` to a new run of the Reef Platform's generation service. The run's
 spec mines environments from the failures, builds and reviews tasks, and keeps what its reviews learn about building
-tasks. The generator downloads the published tasks, and Harbor's oracle and nop agents check each one on this host.
+tasks. A run publishes each task when it passes and goes on across rounds: each generation downloads the tasks that
+every working run published since the last one, and returns once `min_tasks` are there. Harbor's oracle and nop agents
+check each task on this host. A run has no time limit; one whose progress stops for `stall_seconds` is cancelled.
 The recipe trains on the tasks' rollouts with their verifier rewards, and the next window is the traffic of the
 trained policy. [`generator.py`](generator.py) gives the flow and its restart rules.
 
@@ -25,8 +27,10 @@ trained policy. [`generator.py`](generator.py) gives the flow and its restart ru
 
 - A Reef Platform whose generation Cell runs a spec with a mine stage that reads the run source `traffic` (one folder
   `<session folder>/session.json` for each session) and a build stage named by `stage`. Each task that the build stage
-  publishes names its session's folder among its source records. The service must accept keyed starts, list publications
-  by run and serve the file digest in each publication.
+  publishes names its session's folder among its source records.
+- The Platform's generation API with keyed starts (`request_id`), the publications of a run, and the archive of one
+  published task revision. The Platform must keep a start's request ID with its run as long as a generation can
+  start again.
 - A workspace access token with the scope `generators:write`, in `REEF_ACCESS_TOKEN`.
 - For the example: one Linux node with 8 GPUs of 80 GB in the Reef image ([docker/README.md](../../../docker/README.md)),
   4 for the actor, 3 for Slime's rollout engines and 1 for Reef's serving engine, and a local copy of `Qwen/Qwen3.5-9B`.
@@ -53,7 +57,7 @@ rewards of each task's first rollout are in the state document `results/<generat
 
 ## Configuration
 
-The generator's keys, in `pipeline.record2sample.config.generator.config`:
+The generator's keys, in `recipe.samples.generator.config`:
 
 - `service_url`, `spec`, `generator` (required): the Platform's URL, the spec (`<name>` or `<name>@<version>`), and
   the service's generator, whose tables and stage memory every generation of the scenario shares.
@@ -62,18 +66,27 @@ The generator's keys, in `pipeline.record2sample.config.generator.config`:
 - `params`, `targets` (`{}`): the run's parameters, such as `per_failure`, and the targets of each stage.
 - `max_score` (0.5): the highest score of a failure; 1 sends every scored session.
 - `max_source_bytes` (15 MiB): the most bytes of the session files of one run; a session that does not fit is left out.
-- `run_timeout_seconds` (21600), `poll_seconds` (30): when the generator cancels a run, and how often it reads it.
+- `min_tasks` (8): a generation returns once so many new tasks downloaded, or when no run works.
+- `stall_seconds` (7200), `poll_seconds` (30): when a running run with no progress is cancelled, and how often the
+  generator reads the runs. A start refused by the workspace's run limit (429) waits and is tried at each look.
 - `oracle_check` (true), `oracle_environment` (`docker`): Harbor's oracle and nop check of each task on this host.
 
-The stage's keys: `source_tag` (`source=traffic`), and `source_records_per_round` and `min_source_records_per_round`
-at the window size. Set `generation_deadline_seconds` above `run_timeout_seconds`, so that the generator cancels a
-run before the stage stops the generation. The example also trains each task again in a training pool
-(`pool_capacity` and the `review_*` keys). See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst)
+The stage's keys, in `recipe.samples`: `source-tag` (`source=traffic`), and `source-records-per-round` and
+`min-source-records-per-round` at the window size. `collect-interval-seconds` starts a round without a new window, so
+the tasks that the runs made since the last round train. `generation-deadline-seconds` bounds one generation's wait for
+`min_tasks`. The example also trains each task again in a training pool (`pool-capacity` and the `review-*` keys). See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst)
 and the [settings reference](../../../docs/reference/configuration-settings.rst#recipe).
 
-The generator saves the start request before submission. A restart replays that request and keeps its original build stage.
-An older record with a run ID can resume directly. If only a start timestamp exists, restore the independently verified run ID
-in `run/<generation>`. Drain older writers before upgrading or rolling back with pending starts.
+### Restarts
+
+Each start carries a request ID that follows from the generator, the generation's window of sessions and the
+generation's attempt. After a lost answer or a restart, the generator sends the same start again and gets the same
+run. A run that ends before it publishes a task ends the attempt, and the next attempt starts a new run. A run keeps
+the build stage that it started with, also after `stage` changes.
+
+A `run/<generation>` record of an older version resumes directly. An older `starting/<generation>` record without a
+run record names no run: the generation fails until you write the verified run ID to `run/<generation>` as
+`{"run_id": "<ID>"}`.
 
 ## Results
 
@@ -84,7 +97,7 @@ No measured results. The tests check the generator, its sessions and its client 
 ```text
 continual_envs/
   __init__.py              exports TrafficTaskGenerator and TrafficGeneratorSettings
-  generator.py             TrafficTaskGenerator: the failed sessions of a round to one generation run, and its tasks back
+  generator.py             TrafficTaskGenerator: the failed sessions of a round to a run, and every run's new tasks back
   generation_service.py    the client of the Reef Platform's generation API
   sessions.py              the traffic sessions of a round's records, and the folders that a run reads
   examples/terminalworld/

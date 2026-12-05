@@ -2,8 +2,8 @@
 
 ## A new recipe
 
-Copy `recipes/minimal/`. [Use or write a recipe](../docs/developer-guide/write-a-recipe.rst)
-gives the hooks of a recipe and the layout of its package.
+Copy `recipes/minimal/`. [Write a recipe](../docs/developer-guide/write-a-recipe.rst)
+gives the parts of a recipe, how to test it, and the layout of its package.
 
 Give every recipe's `README.md` these headings, in this order. Keep each
 section to a few lines, and link to the docs and docstrings instead of
@@ -18,7 +18,7 @@ One or two sentences: what the recipe is, and the paper or method it follows, wi
 
 ## What it trains
 
-The weights or the harness, the feedback that it reads, and the objective or the method.
+The weights or the harness, the feedback that it reads, and the algorithm.
 
 ## When to use it
 
@@ -153,7 +153,7 @@ trial result, not in the training scenario's report contract.
 
 ## `my_example.yaml`
 
-Reef service config. The minimal record-only config (no training stack) is:
+Reef server config. The minimal record-only config (no training stack) is:
 
 ```yaml
 reef:
@@ -173,13 +173,14 @@ storage:
   artifact-cache-dir: ${REEF_WORK}/artifact-cache
 ```
 
-Training examples put native training flags in `training.options`, engine flags in
-`inference.options`, and inference GPU capacity/parallelism in `inference.num-gpus`
+Training examples put the settings of the recipe's classes in `recipe.samples`,
+`recipe.jobs` and `recipe.algorithm`, other native training flags in
+`training.options`, engine flags in `inference.options`, and inference GPU capacity/parallelism in `inference.num-gpus`
 and `inference.tensor-parallel-size`; Reef assembles their worker topology. Do not add `service` or `services` to Reef YAML. HTTP
-settings belong in `reef`. Deploy method-owned services independently and pass
+settings belong in `reef`. Deploy method-owned servers independently and pass
 their endpoints through recipe fields; Reef coordinates only native inference
 and training. See `recipes/openclawrl/examples/openclawrl/docker-compose.yaml`
-for external service startup and GPU isolation. Recipe fields and owned sections go
+for starting external servers and GPU isolation. Recipe fields and owned sections go
 under `recipe.config`. Docker Compose and third-party task files retain their
 own schemas.
 
@@ -189,7 +190,7 @@ own schemas.
    deployment recipe in YAML.
 2. Start `reef serve -c <yaml>` in the background; wait for `/healthz`.
    `reef serve` finds the `recipes/` package beside the YAML and puts it on
-   every service's `PYTHONPATH`; the script does not set it.
+   the `PYTHONPATH` of every process it starts; the script does not set it.
 3. Run reef-eval with `--with-editable "$PWD"` (installs `harness/`) and
    `--with reef-client` (installs the SDK from PyPI).
 4. reef-eval resolves `--agent harness:HarborAgent` and runs the Harbor task.

@@ -18,16 +18,16 @@ from tests.recipe.support import (
     train_job,
 )
 
+from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
-from reef.recipe.generated_tasks.generator import RolledOutTask
-from reef.recipe.generated_tasks.pool import PoolReview, RetiredTask, pool_reviews, retired_tasks, task_uses
-from reef.recipe.generated_tasks.results import rollout_results
-from reef.recipe.generated_tasks.stages import GeneratedTaskSamples, GeneratedTaskSettings
-from reef.recipe.generated_tasks.training import TaskUse, task_items
+from reef.samples.generated_tasks.generator import RolledOutTask
+from reef.samples.generated_tasks.pool import PoolReview, RetiredTask, pool_reviews, retired_tasks, task_uses
+from reef.samples.generated_tasks.results import rollout_results
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings, GeneratedTaskStage
+from reef.samples.generated_tasks.training import TaskUse, task_items
 from reef.storage.data.tasks import TaskStore
 from reef.storage.scenario.samples import TrainerSamples, stage_item_id
-from reef.train.pipeline import TrainingPipeline
 
 TASK_A, TASK_B, TASK_C = "harbor-00000-000", "harbor-00000-001", "harbor-00000-002"
 #: The review keys of a band and a spread, AutoEnvScaling's: a review retires a task whose pass rate is outside 0.25 to
@@ -39,21 +39,21 @@ def pool_pipeline(
     tmp_path: Path, task_generator: ScriptedGenerator, *, job_samples: int = 2, **config: object
 ) -> TrainingPipeline:
     """A generated-task pipeline (``rounds``) of one round unless ``config`` sets ``rounds``, whose jobs take
-    ``job_samples`` tasks each. ``config`` adds to ``pipeline.record2sample.config``, such as the pool's keys."""
+    ``job_samples`` tasks each. ``config`` adds to ``pipeline.samples.config``, such as the pool's keys."""
     built, _ = rounds(
         tmp_path, task_generator, **{"rounds": 1, "job_samples": job_samples, "buffer_size": job_samples, **config}
     )
     return built
 
 
-def task_stage(stages: TrainingPipeline) -> GeneratedTaskSamples:
-    stage = stages.record2sample
-    assert isinstance(stage, GeneratedTaskSamples)
+def task_stage(stages: TrainingPipeline) -> GeneratedTaskStage:
+    stage = stages.stage
+    assert isinstance(stage, GeneratedTaskStage)
     return stage
 
 
 def trainer_samples(stages: TrainingPipeline) -> TrainerSamples:
-    samples = task_stage(stages).samples
+    samples = task_stage(stages).trainer_samples
     assert samples is not None
     return samples
 
@@ -215,7 +215,7 @@ def test_a_job_end_returns_a_cancelled_jobs_tasks_and_leaves_a_later_jobs_tasks(
     # A rollback cancels the first job, so its end never commits; the next job takes the next task.
     assert submit(stages) == [TASK_A]
     assert submit(stages) == [TASK_B]
-    # The trainer submits the third job before the samples service reads the second job's end.
+    # The trainer submits the third job before the samples worker reads the second job's end.
     assert submit(stages) == [TASK_C]
     stages.job_ended(finished_job("job-2", {TASK_B: (1.0, 0.0)}))
     uses = task_uses(task_store(stages).documents())
@@ -235,7 +235,7 @@ def test_two_job_ends_read_together_save_each_use_once(tmp_path: Path) -> None:
     stages = pool_pipeline(
         tmp_path, ScriptedGenerator([generated(0, 0, 1, 2)]), job_samples=1, pool_capacity=3, review_interval=0
     )
-    # The trainer submits the second job before the samples service reads the first job's end, and the service reads
+    # The trainer submits the second job before the samples worker reads the first job's end, and the service reads
     # both ends before it stores the next samples.
     assert submit(stages) == [TASK_A] and submit(stages) == [TASK_B]
     stages.job_ended(finished_job("job-1", {TASK_A: (1.0, 0.0)}))
@@ -372,7 +372,7 @@ def test_a_job_whose_data_was_taken_before_the_review_trains_the_retired_task_on
     )
     train(stages, "job-1", {TASK_A: (1.0, 1.0)})
     assert submit(stages) == [TASK_C, task_d]
-    # The trainer takes the next job's data as soon as job-2 ends, before the samples service reads that end.
+    # The trainer takes the next job's data as soon as job-2 ends, before the samples worker reads that end.
     data = stages.build_job_data(2)
     stages.job_ended(finished_job("job-2", {TASK_C: (1.0, 0.0), task_d: (1.0, 0.0)}))
     assert set(retired_tasks(task_store(stages).documents())) == {TASK_A}
@@ -413,7 +413,7 @@ def test_a_review_retires_a_task_whose_next_sample_is_not_stored_yet(tmp_path: P
         **REVIEW_BAND,
     )
     assert submit(stages) == [TASK_A] and submit(stages) == [TASK_B]
-    # The samples service reads both ends before it stores the sample of task A's next use.
+    # The samples worker reads both ends before it stores the sample of task A's next use.
     stages.job_ended(finished_job("job-1", {TASK_A: (1.0, 1.0)}))
     stages.job_ended(finished_job("job-2", {TASK_B: (0.0, 1.0)}))
     assert set(retired_tasks(task_store(stages).documents())) == {TASK_A}
@@ -518,12 +518,16 @@ def test_a_restart_keeps_the_pool_order_and_leaves_retired_tasks_out(tmp_path: P
 
 
 @pytest.mark.unit
-def test_a_restart_makes_the_next_samples_that_a_stop_left_out(tmp_path: Path) -> None:
+def test_a_restart_makes_the_next_samples_that_a_stop_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     config = {"pool_capacity": 2, "review_interval": 0}
     first = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1)]), **config)
-    train(first, "job-1")
+    names = submit(first)
     # The service stops after the job's end saved the uses and before the pipeline stored the next samples.
-    task_stage(first).made.clear()
+    monkeypatch.setattr(first, "carry_out", lambda decisions: None)
+    first.job_ended(finished_job("job-1", dict.fromkeys(names, (1.0, 0.0))))
+    monkeypatch.undo()
     assert waiting(first) == []
     first.close()
     again = pool_pipeline(tmp_path, ScriptedGenerator(), **config)
@@ -611,7 +615,7 @@ def test_a_review_that_a_failed_write_cut_short_keeps_its_retirements_at_a_later
     stages = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1)]), job_samples=1, **config)
     train(stages, "job-1", {TASK_A: (1.0, 1.0)})
     assert submit(stages) == [TASK_B]
-    # The trainer submits job-3 before the samples service reads job-2's end.
+    # The trainer submits job-3 before the samples worker reads job-2's end.
     assert submit(stages) == [TASK_A]
     store = task_store(stages)
     write_document = store.write_document
@@ -643,7 +647,7 @@ def test_a_restart_while_a_job_runs_leaves_the_tasks_of_that_job_to_its_end(tmp_
     task_d = "harbor-00000-003"
     first = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1, 2, 3)]), **config)
     assert submit(first) == [TASK_A, TASK_B]
-    # The trainer submits job-2 before the samples service reads job-1's end.
+    # The trainer submits job-2 before the samples worker reads job-1's end.
     assert submit(first) == [TASK_C, task_d]
     first.job_ended(finished_job("job-1", {TASK_A: (1.0, 0.0), TASK_B: (1.0, 0.0)}))
     assert set(rollout_results(task_store(first))) == {TASK_A, TASK_B}, "job-2 still runs the rollouts of C and D"

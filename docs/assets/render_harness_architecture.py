@@ -82,7 +82,7 @@ BOXES = [
     (2, "B2", WIDE, "store", None, "Records", "raw traces: model calls and reports"),
     (4, "B2", COL_W, "store", None, "Tasks", "Harbor tasks: train · eval"),
     (3, "B3", WORKSPACE_W, "reef", None, "Workspace", "`harness/ · material/traces/ · state/"),
-    (2, "B3", COL_W, "reef", 5, "Method", "`run(job)"),
+    (2, "B3", COL_W, "reef", 5, "Algorithm", "`run(job)"),
     (1, "B3", COL_W, "reef", 6, "Check", "`validate_tree"),
     (2, "B4", WIDE, "reef", 7, "Evaluation", "runs each task as a run, scores it"),
     (4, "B4", COL_W, "reef", None, "Runs", "`run.task"),
@@ -201,7 +201,7 @@ def render(theme: str, fonts) -> str:
     o.append(zone(p, X[4] - 14, MACHINE_TOP, W - 40, MACHINE_BOTTOM, "store", p["tint"], dashed=True))
     o.append(cap(X[4], MACHINE_TOP + 24, "outside", p["store"]))
     o.append(zone(p, 40, REEF_TOP, W - 40, REEF_BOTTOM, "reef", p["tint"]))
-    o.append(cap(56, REEF_TOP + 24, "reef service", p["reef"]))
+    o.append(cap(56, REEF_TOP + 24, "reef server", p["reef"]))
     o.append(zone(p, 48, BAND_TOP, W - 48, BAND_BOTTOM, "reef", p["band"]))
     o.append(cap(72, B3 + 44, "one training step", p["reef"]))
 

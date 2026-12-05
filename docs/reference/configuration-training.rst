@@ -9,12 +9,15 @@ Slime's training options
 Set native flags under ``training.options``, without the leading ``--``.
 Malformed options fail startup. Worker-specific errors fail the first job.
 
-- Set ``global-batch-size`` explicitly. It counts samples per optimizer step.
+- Set ``global-batch-size`` explicitly. It counts samples per optimizer step. A step with zero tokens contributing to loss fails the job before the iteration trains.
 - ``hf-checkpoint`` must match ``inference.model-path``. Explicit architecture flags override the model's Hugging Face config.
 - ``actor-num-nodes`` and ``actor-num-gpus-per-node`` allocate training GPUs. ``num-gpus-per-node`` gives each node's physical GPU count.
 - ``rollout-num-gpus``, ``colocate``, ``sglang-*`` and ``router-*`` configure Slime's rollout engines. Configure serving engines under ``inference.options``.
-- With ``colocate``, ``offload``, ``offload-train`` or ``advantage-estimator: ppo``, the workers keep no CPU copy of their buffers while they sleep, so Reef refuses expandable segments (``expandable_segments:True`` in ``PYTORCH_CUDA_ALLOC_CONF`` or ``PYTORCH_ALLOC_CONF``, or ``SLIME_ENABLE_EXPANDABLE_SEGMENTS=1``): their optimizer step can then write zeros into the weights. A critic enabled with ``use-critic`` is not refused.
+- With ``colocate``, ``offload``, ``offload-train`` or ``advantage-estimator: ppo``, the workers keep no CPU copy of their buffers while they sleep, so Reef refuses expandable segments (``expandable_segments:True`` in ``PYTORCH_CUDA_ALLOC_CONF`` or ``PYTORCH_ALLOC_CONF``, or ``SLIME_ENABLE_EXPANDABLE_SEGMENTS=1``): their optimizer step can then write zeros into the weights. The allocator check permits ``use-critic`` alone. Native task and dataset jobs also check the critic options below.
 - For multi-node training, use a checkpoint directory readable by the training host. See `checkpoint cadence <../user-guide/operate.rst#set-the-checkpoint-cadence>`__.
+
+For sample jobs, Slime checks every unstarted optimizer step against the workers' data-parallel and virtual pipeline layout before training.
+When a partial step cannot fill the required microbatches, the error reports its row count and the required minimum or alignment.
 
 Train without an inference engine
 ---------------------------------
@@ -30,6 +33,11 @@ Task jobs on Slime
 
 Slime runs each Harbor task ``n-samples-per-prompt`` times on its rollout engines.
 The verifier rewards form a group for ``advantage-estimator`` and ``policy_loss``.
+A numeric zero counts as a score. Reef excludes a rollout if the model aborts a response or the verifier returns no finite primary reward.
+Reef excludes a rollout when a model call returns HTTP 401 or 402, or when its final call returns 403, 429, or a 5xx status.
+If the agent sent requests that declared tools, Reef checks those requests. When the trial reports an error, Reef also checks its final request.
+Verifier timeouts are unscored by default. Set ``harbor.verifier_timeout_reward`` to a number to score them.
+
 Use these training and recipe options:
 
 .. code:: yaml
@@ -55,10 +63,19 @@ Use these training and recipe options:
            concurrency: 8
 
 - Set ``rollout-num-gpus`` for separate GPUs or ``colocate`` to share training GPUs. LoRA actors cannot use rollout engines.
-- Use the ``slime`` loss family for the deployment and objective. It accepts task and dataset jobs.
+- Use the built-in algorithm ``slime_dataset`` for the deployment's jobs. It accepts task and dataset jobs.
+  Both require an estimator without a critic, such as ``grpo``. They refuse ``advantage-estimator: ppo`` and ``use-critic``.
+  With Slime's built-in rollout function, ``global-batch-size`` must divide ``rollout-batch-size * n-samples-per-prompt``, or startup fails.
+  Otherwise Slime would drop the samples after the last full optimizer step.
 - Each job runs ``ceil(tasks / rollout-batch-size)`` rollout iterations. The last batch repeats tasks to fill it. ``save_interval`` counts iterations.
-- Engines accept system, user and assistant text only. Slime controls temperature, top-p, top-k and maximum response length.
+- Engines accept system, user and assistant text only. Slime supplies temperature, top-p, top-k, stop conditions and the trial seed.
+  Trial settings override matching agent options. The smallest agent, trial or job response-token limit applies.
+  A reply that ends at a ``rollout-stop`` string keeps that string, unlike an OpenAI reply. The text then matches
+  the tokens that train.
+  Set template defaults with ``apply-chat-template-kwargs``. An agent can override individual keys.
 - If an iteration has no trainable group, the job fails with its first rollout error. Score centering records the top ``score-centering-top-k`` log probabilities per sampled token.
+- Reef uses the mean of the iteration's verifier scores for ``rollout/raw_reward`` and ``best_reward`` checkpoint retention.
+  A scored zero counts in this mean. An unscored trial contributes no score.
 - Install Harbor and the selected environment on the Ray actor's host. Set ``agent_host`` for sandboxed agents.
   The actor inherits E2B credentials, API and sandbox URLs, domain, and Modal credentials from the training service.
 
@@ -76,6 +93,10 @@ Send ``POST /reef/train`` with a Slime prompt dataset:
    {"text": "GRPO on the prompts", "session": "s", "artifact_id": "artifact-1",
     "parameters": {"dataset": {"path": "/data/prompts.jsonl", "epochs": 1}, "save_interval": 10}}
 
-Use an absolute ``dataset.path`` on the Ray cluster. Each epoch runs ``len(dataset) // rollout-batch-size`` rollout iterations.
+Use an absolute ``dataset.path`` on the Ray cluster. Each epoch budgets one rollout per ``rollout-batch-size`` usable prompts.
+Reef checks the prompt count after Slime applies its length limit. Choose a batch size that divides that count.
+An incompatible dataset fails before generation. Oversampling and rollout filters can change which prompts contribute to training.
 ``save_interval`` counts rollout iterations. Omit it to save only at job end.
 Set Slime's dataset and reward plugin options under ``training.options``. Reef sets ``data-source-path`` from the request.
+A custom ``rollout-function-path`` can return any number of samples, so startup cannot check it.
+When Slime drops samples of such a rollout after the last full optimizer step, the worker logs the planned and converted sample counts.

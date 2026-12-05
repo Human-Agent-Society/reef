@@ -3,7 +3,7 @@
 The agent's model calls go through Reef's capture proxy, so every inference is a record on the service
 and its receipt comes back here. When the verifier scores the rollout, one report goes to
 ``/reef/report``: the reward as the score, the receipts as the references, and the task's name, path
-and digest under ``metadata.task``. A recipe's record-to-sample stage turns those records into training
+and digest under ``metadata.task``. A recipe's samples class turns those records into training
 samples the way it does for any report. The agent is the caller's choice: any name Harbor knows
 (``terminus-2`` unless told otherwise) or an import path, with the served model and the proxy filled
 into the ``{model}``, ``{base_url}`` and ``{api_key}`` placeholders of its configuration. The proxy
@@ -223,11 +223,16 @@ def task_identity(task_path: Path) -> dict[str, str]:
 
 
 def call_failure(turns: Sequence[Mapping[str, object]]) -> str:
-    """Why no model call got a receipt: the count of failed calls and what the service answered the first one."""
-    failed = [turn for turn in turns if turn.get("status") != 200 or not turn.get("receipt")]
+    """Why no model call got a receipt: the count of failed calls and what the service answered the first one.
+
+    A failed call is one without a receipt or not ``answered`` (``call_answered``).
+    """
+    failed = [turn for turn in turns if not turn["answered"] or not turn.get("receipt")]
     if not failed:
         return ""
     first = failed[0]
+    if first.get("status") == 200 and not first["answered"]:
+        return f"{len(failed)} model calls failed; the first answered 200 and ended without a complete answer"
     response = first.get("response")
     if isinstance(response, Mapping):
         error = response.get("error")
@@ -239,11 +244,13 @@ def call_failure(turns: Sequence[Mapping[str, object]]) -> str:
 
 
 def unrecorded_call_failure(turns: Sequence[Mapping[str, object]]) -> str:
-    """Why no model call of a rollout answered: the count of failed calls and the first answer."""
-    failed = [turn for turn in turns if turn.get("status") != 200]
+    """Why no model call of a rollout answered: the count of calls not ``answered`` and the first answer."""
+    failed = [turn for turn in turns if not turn["answered"]]
     if not failed:
         return "the agent made no model call"
     first = failed[0]
+    if first.get("status") == 200:
+        return f"{len(failed)} model calls failed; the first answered 200 and ended without a complete answer"
     response = first.get("response")
     detail = json.dumps(response)[:200] if isinstance(response, Mapping) else str(response or "no body")[:200]
     return f"{len(failed)} model calls failed; the first answered {first.get('status')}: {detail}"
@@ -255,7 +262,7 @@ class RolloutTurn:
 
     Values: ``(request, response)`` with ``request`` the JSON body the agent sent and ``response`` the JSON
     body that Reef answered, with its ``training`` block.
-    Purpose: ``TaskRolloutRunner`` makes it for each call of a rollout that answered 200, in call
+    Purpose: ``TaskRolloutRunner`` makes it for each answered call of a rollout (``call_answered``), in call
     order; the rollout's caller assembles the rollout's training sample from them. A rollout is not
     a record: Reef keeps no record of these calls.
     """
@@ -266,10 +273,22 @@ class RolloutTurn:
 
 @dataclass(frozen=True)
 class TaskRollout:
-    """One rollout of a task: what the verifier said and what reached Reef.
+    """One Harbor task attempt and the score available to its caller.
 
-    ``turns`` holds the answered model calls of a rollout, in call order; a rollout that reports to
-    Reef has none, because its calls are records.
+    ``task_path`` and ``name`` identify the task. ``rollout_id`` identifies the attempt, and ``trial_uri`` locates its
+    trial when Harbor returned a URI. ``rewards`` contains the verifier's original named values. The runner sets
+    ``reward`` to the finite primary value, the configured verifier timeout score, or None when neither exists.
+    Zero is a score. A training caller can clear ``reward`` and set ``error`` when a captured call invalidates the
+    attempt. The original ``rewards`` stay available even when training excludes the attempt.
+
+    ``receipts`` and ``report_agent_record_ids`` identify acknowledged calls and accepted reports. ``failed_calls``
+    counts calls the runner could not capture successfully in its recording mode. ``turns`` holds answered calls
+    in completion order when the runner keeps their bodies. Recorded rollouts keep receipts instead.
+
+    When the runner keeps turns for training, ``model_call_statuses`` holds integer HTTP statuses from 100
+    through 599 in completion order, including failed calls. It selects tool-bearing calls if any exist, otherwise
+    all calls. If the trial returned an error, the final call also counts. ``model_calls_answered`` has one entry
+    for each status: whether that call is answered (``call_answered``). Other runners leave both tuples empty.
     """
 
     task_path: Path
@@ -283,12 +302,31 @@ class TaskRollout:
     report_agent_record_ids: tuple[str, ...]
     trial_uri: str | None
     turns: tuple[RolloutTurn, ...] = ()
+    model_call_statuses: tuple[int, ...] = ()
+    model_calls_answered: tuple[bool, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.model_call_statuses, tuple) or any(
+            not isinstance(status, int) or not 100 <= status <= 599 for status in self.model_call_statuses
+        ):
+            raise ValueError("the captured model statuses must be a tuple of HTTP statuses")
+        if (
+            not isinstance(self.model_calls_answered, tuple)
+            or any(not isinstance(answered, bool) for answered in self.model_calls_answered)
+            or len(self.model_calls_answered) != len(self.model_call_statuses)
+        ):
+            raise ValueError("the captured model calls need one boolean answered value for each status")
+        if any(
+            answered and status != 200
+            for status, answered in zip(self.model_call_statuses, self.model_calls_answered, strict=True)
+        ):
+            raise ValueError("only a call with HTTP status 200 can be answered")
 
     @property
     def is_infrastructure_failure(self) -> bool:
-        """Whether the rollout could not run: the sandbox, the agent or the verifier failed before it scored.
+        """True exactly when the attempt has no effective score and ``error`` gives the reason.
 
-        That is a failure of the infrastructure, not of the solver.
+        A run can fail before verification, or training can reject a verifier score after a model call failed.
         """
         return self.reward is None and bool(self.error)
 
@@ -323,9 +361,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
     lands, failed calls too (``CaptureObserver``).
 
     An unrecorded rollout (``is_unrecorded``) keeps the bodies of its answered calls as its ``turns`` while
-    ``keeps_turns``. Without ``keeps_turns``, its proxy keeps no request body and no answered response body, its
-    ``turns`` are empty, and a call counts as answered when it answered 200. ``keeps_turns`` changes nothing for a
-    recorded rollout.
+    ``keeps_turns``. Without ``keeps_turns``, its proxy keeps no request body and no answered response body, and its
+    ``turns`` are empty. ``keeps_turns`` changes nothing for a recorded rollout. In every mode, a call is answered
+    when ``call_answered`` is true for it: HTTP 200 and a reply that reached its terminal event.
 
     ``builds_templates`` false makes each trial and each environment build of an ``e2b`` runner start only from
     templates that exist (``environment_config``); a runner on another environment refuses it. ``task_images`` gives
@@ -526,7 +564,8 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             return RolloutScore.failed()
         return RolloutScore.scored(0.0 if rollout.reward is None else rollout.reward)
 
-    async def run_async(self, task_path: Path) -> TaskRollout:
+    async def run_async(self, task_path: Path, *, inference_url: str | None = None) -> TaskRollout:
+        """Run a trial. Route its model calls to inference_url when supplied."""
         task_path = Path(task_path)
         if not (task_path / "task.toml").is_file():
             raise TaskRolloutError(f"{task_path} is not a Harbor task directory: no task.toml")
@@ -534,7 +573,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         tags = {**self.labels, "task": task_path.name, "rollout": rollout_id}
         listen_host = "0.0.0.0" if self.agent_host else "127.0.0.1"
         proxy = CaptureProxy(
-            self.reef_url,
+            inference_url if inference_url is not None else self.reef_url,
             self.scenario,
             self.token,
             tags=tags,
@@ -562,19 +601,17 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             answered = tuple(
                 RolloutTurn(turn["request"], turn["response"])
                 for turn in turns
-                if turn.get("status") == 200
+                if turn["answered"]
                 and isinstance(turn.get("request"), Mapping)
                 and isinstance(turn.get("response"), Mapping)
             )
             failed_calls = len(turns) - len(answered)
             error = row.error or ("" if answered else unrecorded_call_failure(turns))
         elif self.is_unrecorded:
-            failed_calls = sum(turn.get("status") != 200 for turn in turns)
+            failed_calls = sum(not turn["answered"] for turn in turns)
             error = row.error or ("" if failed_calls < len(turns) else unrecorded_call_failure(turns))
         else:
-            receipts = tuple(
-                str(turn["receipt"]) for turn in turns if turn.get("receipt") and turn.get("status") == 200
-            )
+            receipts = tuple(str(turn["receipt"]) for turn in turns if turn.get("receipt") and turn["answered"])
             failed_calls = len(turns) - len(receipts)
             error = row.error or ("" if receipts else call_failure(turns))
         if not turns and not row.error:
@@ -595,6 +632,16 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                 # A refused report is this rollout's failure, not the caller's: the rollout comes back unreported
                 # with the reason, and the other rollouts in flight go on.
                 error = str(exc)
+        if self.is_unrecorded and self.keeps_turns and turns:
+            tool_calls = [
+                turn for turn in turns if isinstance(turn.get("request"), Mapping) and turn["request"].get("tools")
+            ]
+            if tool_calls and row.error and tool_calls[-1] is not turns[-1]:
+                tool_calls.append(turns[-1])
+            statuses = tuple(turn["status"] for turn in (tool_calls or turns))
+            calls_answered = tuple(turn["answered"] for turn in (tool_calls or turns))
+        else:
+            statuses, calls_answered = (), ()
         return TaskRollout(
             task_path=task_path,
             name=task_path.name,
@@ -607,6 +654,8 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             report_agent_record_ids=report_ids,
             trial_uri=row.trial_uri,
             turns=answered,
+            model_call_statuses=statuses,
+            model_calls_answered=calls_answered,
         )
 
     def report(
@@ -659,7 +708,7 @@ def main(argv: Sequence[str] | None = None, *, lab: TaskLab | None = None) -> in
     parser.add_argument("--manifest", type=Path, help="a split manifest written by reef.core.tasks")
     parser.add_argument("--tasks-root", type=Path, help="the directory the manifest's task names live under")
     parser.add_argument("--side", choices=("train", "eval"), default="train", help="which side of the manifest")
-    parser.add_argument("--reef-url", required=True, help="the Reef service, e.g. http://127.0.0.1:8900")
+    parser.add_argument("--reef-url", required=True, help="the Reef server, e.g. http://127.0.0.1:8900")
     parser.add_argument("--scenario", required=True, help="the scenario the records and reports belong to")
     parser.add_argument("--model", required=True, help="the served model name the agent asks for")
     parser.add_argument("--token", default=os.environ.get("REEF_TOKEN") or None, help="defaults to REEF_TOKEN")

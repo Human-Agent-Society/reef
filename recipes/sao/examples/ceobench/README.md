@@ -174,7 +174,7 @@ decision turn of week N is reported with the week's credit as its score.
   `CEOBENCH_TRAIN_MAX_TOKENS` (24k, the trainer's window).
 
 The game is paced to the trainer through `CEOBENCH_PACE_BATCH`, which is the
-deployment's `job_samples` of 8. Before each model call the harness reports the
+deployment's `recipe.jobs.job-samples` of 8. Before each model call the harness reports the
 weeks whose credit window has closed and then waits until every filled job
 has committed a snapshot, so a week is played by a policy trained on every
 week reported so far. A wait longer than `CEOBENCH_PACE_TIMEOUT_S` (20

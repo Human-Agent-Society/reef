@@ -174,14 +174,15 @@ loads the Hugging Face weights directly and writes the Megatron checkpoint
 that later starts load. Ray, Slime, Megatron, and SGLang take minutes to come
 up; `work/reef.log` has the service log if startup fails.
 
-The config omits `services`. Slime trains inside Reef's HTTP service, and
+The config omits `services`. Slime trains inside the Reef server, and
 `reef serve` starts a local inference component for the SGLang engine on the
 same Ray cluster. No manual wiring is needed. Serving records no tokens or
 log-probabilities: the training component renders each rollout with the
 model's chat template, and the actor computes the old-policy log-probabilities
 that SAO needs with the weights of the job's start.
-`training.options` still holds the model and algorithm settings. CLI overrides
-use the same paths, for example `--training.options.lr 0.000002`.
+`training.options` holds the model and Slime settings, and `recipe.algorithm` the
+SAO options. CLI overrides use the same paths, for example
+`--training.options.lr 0.000002`.
 
 Reef starts and stops the shared Ray runtime automatically; no `ray start`
 or fixed Ray port is needed. `run.sh` defaults the local cluster's GPU pool to

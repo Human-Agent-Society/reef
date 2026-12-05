@@ -4,7 +4,7 @@ HTTP API: records
 A record is an inference exchange or a report of one scenario, stored under a unique ``agent_record_id``. Reef keeps
 one for each model request; a report gives feedback on earlier records; an import stores exchanges made elsewhere.
 All records use the same storage and training. Retention removes the oldest records above a total size
-(`Record retention <../user-guide/storage.rst#record-retention>`__). Each operation, such as a training commit or a
+(`Record retention <../user-guide/production.rst#record-retention>`__). Each operation, such as a training commit or a
 selection change, adds one row to the operation history.
 
 ``POST /reef/report``
@@ -34,8 +34,9 @@ Stores a report about earlier inference records.
    ``metadata`` : object
        Data for the recipe, such as ``task`` or ``harbor.task_name`` of a Harbor task.
 
-The recipe's `report type <../developer-guide/write-a-recipe.rst#report-type>`__ checks ``score`` and its
-``metadata`` fields.
+The recipe's `report type <../developer-guide/write-a-recipe.rst#the-report-control>`__ checks ``score`` and its
+``metadata`` fields. ``report_schema`` of `GET .../contract
+<http-api-scenarios.rst#get-reef-scenarios-scenario-contract>`__ is the JSON Schema of the bodies that it takes.
 
 **Response:** 200 with ``{agent_record_id, scenario, request_type: "report"}``.
 

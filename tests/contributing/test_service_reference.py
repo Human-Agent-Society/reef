@@ -55,3 +55,13 @@ def test_queue_names_are_unique_and_each_queue_names_real_services() -> None:
     for queue in QUEUES:
         assert set(queue.producers) <= set(SERVICE_NAMES), queue.name
         assert set(queue.consumers) <= set(SERVICE_NAMES), queue.name
+
+
+@pytest.mark.unit
+def test_the_services_diagram_names_every_queue_and_every_service() -> None:
+    """The page shows docs/assets/services-light.svg; a new queue or service is drawn there too
+    (docs/assets/render_service_architecture.py)."""
+    words = re.sub(r"<[^>]+>", " ", (REPO_ROOT / "docs/assets/services-light.svg").read_text(encoding="utf-8"))
+    names = set(re.findall(r"[A-Za-z_-]+", words))
+    missing = sorted({queue.name for queue in QUEUES} - names) + sorted(set(SERVICE_NAMES) - names)
+    assert missing == [], f"the services diagram does not name {missing}"

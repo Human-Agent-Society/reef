@@ -1,7 +1,7 @@
 """The live objects of one process, and what a recipe's configuration means with them.
 
 A recipe is configuration (RFC #1390): it holds no runtime, no training component and no store. The process that
-builds those objects holds them in one ``LiveObjects`` value. The service assembly (``reef.api.assembly``) makes
+builds those objects holds them in one ``LiveObjects`` value. The service assembly (``reef.api.assembly.server``) makes
 the value, and the dispatcher, the scenario registry and the scenario factory get it as an argument. The type is in
 this package because the scenario factory is its lowest reader, and the service package imports this one.
 
@@ -72,7 +72,7 @@ class LiveObjects:
     - ``training_component`` and ``harness_component`` are the components of those two backends, or ``None``. In
       the value that the service assembly builds, a component is the one that runs the jobs, and only a process
       that runs the training service has it. In the value that the dispatcher gives the scenarios, a component is
-      the jobs queue's view of the backend (``reef.train.job_queue.JobQueueComponent``), which every process that
+      the jobs queue's view of the backend (``reef.train.service.worker.JobQueueComponent``), which every process that
       holds the facts has.
     - ``data_store`` keeps the data directory of each training job, or is ``None`` for no store.
     - ``served_endpoint`` is where this Reef answers inference itself, or ``None`` when a harness run calls the
@@ -83,7 +83,7 @@ class LiveObjects:
     ``scenario_components``). The two components, when both are set, have different names: a job names its
     component by that name.
 
-    Purpose: the service assembly builds one value for each process (``reef.api.assembly``). The dispatcher
+    Purpose: the service assembly builds one value for each process (``reef.api.assembly.server``). The dispatcher
     gets it, runs the jobs of its components when the process is a training service, and gives the scenario factory
     a copy whose components are the jobs queue's views. The functions of this module read it together with the
     recipe. It holds exactly these objects; nothing else is looked up in it.
@@ -229,7 +229,7 @@ class RecipeChecks(ComponentChecks):
     ``declared_components(recipe, scenario).validate(directory, component)``.
 
     Purpose: the training service gives it to each job worker, which checks every checkpoint with it before it
-    stores the checkpoint (``reef.train.job_queue.TrainingJobWorker``).
+    stores the checkpoint (``reef.train.service.worker.TrainingJobWorker``).
     """
 
     recipe: Recipe

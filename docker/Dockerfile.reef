@@ -84,6 +84,7 @@ RUN pip uninstall -y slime && \
     pip install --no-cache-dir -e .
 
 # Count only active loss tokens in Slime's optimizer step. An empty step reports zero loss.
+# tests/slime_backend/test_slime_active_token_count.py checks the patch.
 RUN SLIME_SITE=$(python -c "from importlib.metadata import distribution; print(distribution('slime').locate_file(''))") && \
     git -C "$SLIME_SITE" apply "$PWD/docker/patch/slime_active_token_count.patch"
 
@@ -108,6 +109,14 @@ RUN python -c "from sglang.srt.server_args import ServerArgs; import transformer
 # `reef serve --help` loads the CLI, the deployment config and the record
 # storage modules without a GPU. A missing core dependency fails the build here.
 RUN reef serve --help > /dev/null
+
+# Run mismatch callbacks without correcting the loss unless TIS is enabled.
+# THUDM/slime#2591 fixes only the two built-in TIS functions, not this call
+# site. Remove the patch, this step and
+# tests/slime_backend/test_slime_mismatch_metrics.py when the Slime pin has
+# the fix.
+RUN SLIME_SITE=$(python -c "from importlib.metadata import distribution; print(distribution('slime').locate_file(''))") && \
+    git -C "$SLIME_SITE" apply "$PWD/docker/patch/slime_mismatch_metrics.patch"
 
 # Qwen3.5's fused Q/K norm + RoPE + gate kernel must rotate image tokens with
 # all three M-RoPE rows, as SGLang does from sgl-project/sglang#34446
@@ -145,6 +154,10 @@ RUN SLIME_MODELS=$(python -c "import importlib.util, pathlib; \
                from sglang.srt.layers.rotary_embedding.utils import apply_rotary_pos_emb_native; \
                assert transformers_api_supported()"
 
+# Reduce Slime's OPSM clip fraction over active response tokens.
+RUN SLIME_SITE=$(python -c "from importlib.metadata import distribution; print(distribution('slime').locate_file(''))") && \
+    git -C "$SLIME_SITE" apply "$PWD/docker/patch/slime_opsm_clip_fraction.patch"
+
 # With context parallel size 1, Slime's Qwen3.5-VL trainer rejects every packed
 # sequence with an odd length ("must be divisible by 2 * CP size 1"). So it
 # fails in the first training step. The patch returns the full packed stream
@@ -161,6 +174,11 @@ RUN SLIME_MODELS=$(python -c "import importlib.util, pathlib; \
     fi && \
     python -c "import torch; from slime_plugins.models.qwen3_5_vl_utils import get_packed_cp_local_indices; \
                assert get_packed_cp_local_indices([0, 3, 4, 7], 1, 0, torch.device('cpu')).tolist() == list(range(7))"
+
+# Keep fully masked responses at zero in Slime's REINFORCE++ returns and
+# normalized advantages. Remove this patch when the Slime pin has the fix.
+RUN SLIME_SITE=$(python -c "from importlib.metadata import distribution; print(distribution('slime').locate_file(''))") && \
+    git -C "$SLIME_SITE" apply "$PWD/docker/patch/slime_reinforce_plus_plus_masks.patch"
 
 # Megatron-Bridge supplies the PEFT LoRA implementation reef's LoRA path
 # applies (reef_adapters/megatron/lora.py) and the HF export that publishes

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
+import zlib
 from collections.abc import Awaitable, Callable
 from email.utils import formatdate
 
@@ -104,6 +106,29 @@ def test_a_returned_stream_owns_its_session_until_it_is_closed(monkeypatch: pyte
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("encoding", ["gzip", "deflate"])
+def test_a_compressed_error_body_of_a_stream_reaches_the_caller_as_its_text(encoding: str) -> None:
+    # A stream's session reads the provider's bytes as they are, so its error body was compressed text.
+    message = b'{"error": {"message": "The input (60010 tokens) is longer than the model\'s context length (65536)"}}'
+    compressed = gzip.compress(message) if encoding == "gzip" else zlib.compress(message)
+
+    async def refuse(request: web.Request) -> web.Response:
+        await request.read()
+        return web.Response(
+            status=400, body=compressed, headers={"Content-Encoding": encoding, "Content-Type": "application/json"}
+        )
+
+    async def run() -> UpstreamStatusError:
+        async with provider(CHAT_PATH, refuse) as server:
+            handler = HttpInferenceHandler(str(server.make_url("")), timeout_s=5)
+            with pytest.raises(UpstreamStatusError) as caught:
+                await handler.inference_stream(ARTIFACT, CHAT_PATH, {"stream": True})
+            return caught.value
+
+    error = asyncio.run(run())
+    assert error.status == 400 and "longer than the model's context length (65536)" in str(error)
+
+
 @pytest.mark.parametrize(
     ("body", "content_type"),
     [
@@ -182,7 +207,7 @@ def test_a_retry_after_header_is_whole_seconds_or_an_http_date(value: str | None
     assert retry_after_seconds(value, NOW) == seconds
 
 
-RATE, PAYMENT = UpstreamLimit.RATE, UpstreamLimit.PAYMENT
+RATE, PAYMENT, ACCESS = UpstreamLimit.RATE, UpstreamLimit.PAYMENT, UpstreamLimit.ACCESS
 UNTYPED_402 = b'{"error": {"code": 402, "message": "Insufficient credits"}}'
 # A gateway that wraps the provider's refusal: the code is text, and the provider's number is in the message.
 WRAPPED = json.dumps(
@@ -223,13 +248,17 @@ def limited(**metadata: object) -> bytes:
         (402, limited(limit_source="another_budget"), "4", RATE, 4.0),
         # A limit_source that is no string names no limit.
         (402, limited(limit_source={"name": "openrouter_credits"}), "4", RATE, 4.0),
-        # OpenRouter's 403 for a spending cap is a payment refusal, also with a wait; any other 403 names no limit.
+        # OpenRouter's 403 for a spending cap is a payment refusal, also with a wait.
         (403, limited(limit_source="openrouter_guardrail_budget"), None, PAYMENT, None),
         (403, limited(limit_source="openrouter_workspace_budget"), "5", PAYMENT, 5.0),
         (403, limited(limit_source="openrouter_key_limit"), None, PAYMENT, None),
-        (403, limited(limit_source="openrouter_credits"), None, None, None),
-        (403, b'{"error": {"code": 403, "message": "Forbidden"}}', "5", None, 5.0),
-        (401, b'{"error": {"code": 401, "message": "No auth credentials found"}}', None, None, None),
+        # OpenRouter's 403 for flagged input refused the content, so it names no limit.
+        (403, limited(reasons=["violence"], flagged_input="..."), None, None, None),
+        # A 401, and any other 403, refuse the key.
+        (403, limited(limit_source="openrouter_credits"), None, ACCESS, None),
+        (403, b'{"error": {"code": 403, "message": "Forbidden"}}', "5", ACCESS, 5.0),
+        (403, b"Forbidden", None, ACCESS, None),
+        (401, b'{"error": {"code": 401, "message": "No auth credentials found"}}', None, ACCESS, None),
         (503, b"{}", "7", None, 7.0),
     ],
 )

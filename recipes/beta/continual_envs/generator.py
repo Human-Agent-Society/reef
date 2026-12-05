@@ -3,27 +3,57 @@
 The flow of one generation, in the order it runs:
 
     generate        The round's records become traffic sessions (``sessions.traffic_sessions``). The sessions that
-                    scored at most ``max_score`` go to one generation run of ``spec`` as a ``records`` source. The
-                    generator waits until the run ends, then downloads each task that the run published. Each task
-                    gets the record IDs of the session that it came from as its source records.
+                    scored at most ``max_score`` go to a new generation run of ``spec`` as a ``records`` source. The
+                    generator then collects: it reads every run of the scenario that still works, this round's and
+                    those of earlier rounds, and takes each task that a run published since the last collection. It
+                    returns as soon as ``min_tasks`` new tasks downloaded, or when no run still works. A round with
+                    no failed session (a collection round of the stage) takes the tasks that are there and returns.
+                    So a run goes on across rounds: a task that one round's training does not wait for trains in a
+                    later round.
+                    Each task is the revision that the run published: its files must have the digest of the run's
+                    receipt. It gets the record IDs of the sessions that it came from as its source records; a task
+                    that names a session outside its run's source is not delivered.
     validate        Harbor's oracle and nop agents on this host: the reference solution scores 1 and doing nothing
                     scores below 1. The training rollouts run on this host, so a task whose environment does not
                     build here does not train.
     record_results  The first rollout rewards of each task of the generation go to the state document
                     ``results/<generation>``, which an analysis reads.
 
+A run has no time limit. A run that is stuck, whose stage counts have not changed for ``stall_seconds`` while it
+runs, is cancelled; its tasks that passed before still train. A run that ended ``failed`` or ``cancelled`` gives the
+tasks that it published, like one that finished. A run of the generation that ended so before it published a task
+fails the generation's attempt, after ``FAILED_START_SECONDS``: the next attempt starts a new run, and after the last
+attempt the stage gives the round's sessions to the next round.
+
 The generation service owns the method: its spec mines environments from the failures, builds and reviews tasks,
 and keeps what the reviews learned about building tasks (the stage memory of its generator). The generator here only
 moves sessions in and tasks out, so a deployment changes the method by changing the spec.
 
-The state keeps the run of each generation, so a restart waits for that run and starts no second one. A run that
-ended ``failed`` or ``cancelled`` is the end of one attempt: the stage's next attempt starts a new run.
+The state keeps every run, so a restart goes on collecting from the runs that work and starts no second run for a
+generation:
 
-    run/<generation>        starting: the request ID, input digest and exact start body
-                           accepted: the request ID, input digest and accepted run ID
+    pending/<generation>    {path: text}: the files of the run's source, until the service queued the run
+    attempt/<generation>    {attempt}: the attempt of the generation's next start, 0 when absent
+    run/<generation>        {run_id, request_id, attempt, stage}: written when the service queued the run
+    sessions/<generation>   {source folder: [record ID]}: the sessions that the run builds from, for source records
+    delivered/<run>/<stage>/<item>   {generation, rejected?}: the item's revision went to that generation, or was
+                            rejected with that reason
+    done/<generation>       {state}: the run ended, and each task that it published was delivered
 
-Only the caller that still owns the start can bind its reply. A pending start reuses its request ID.
-A legacy record with a run ID still identifies its run. A timestamp alone cannot identify an accepted run.
+Each start carries a request ID that the attempt gives: the SHA-256 of the generator, the run's source (the window
+of sessions) and the attempt (``start_request_id``). The service gives the run of an earlier start with the same
+request ID, so a start whose answer was lost, a restart, and two callers of one attempt all get one run, and nothing
+is saved before the start. A run of the generation that ended before it published a task ends the attempt: the
+generator writes the next attempt, so the next start makes a new run. The service must keep the request ID of a run
+as long as a generation can start again.
+
+A start that the service refuses because the workspace has its most queued and running runs (429) waits in
+``pending/<generation>`` and is tried again at each look of a collection.
+
+Older records: a ``run`` record of only ``{run_id}`` reads its tasks from ``stage``, and its tasks that went out under
+``delivered/<task name>`` are not delivered again. A ``starting/<generation>`` record of an older start without a
+``run`` record cannot name the run that the service queued: the generation raises an error until an operator writes
+the verified ``run/<generation>`` record.
 """
 
 from __future__ import annotations
@@ -38,19 +68,19 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Self
-from uuid import uuid4
 
 from recipes.beta.continual_envs.generation_service import (
     GenerationRun,
     GenerationService,
+    GenerationServiceError,
     PlatformGenerationService,
     PublishedTask,
 )
-from recipes.beta.continual_envs.sessions import TrafficSession, record_files, traffic_sessions
+from recipes.beta.continual_envs.sessions import record_files, traffic_sessions
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.values import JsonValue
-from reef.recipe.generated_tasks.generator import (
+from reef.samples.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
     GeneratorState,
@@ -69,6 +99,17 @@ logger = logging.getLogger(__name__)
 SOURCE_NAME = "traffic"
 #: The generation service's limit of the files of one source is 16 MiB; the rest is room for the JSON around them.
 DEFAULT_MAX_SOURCE_BYTES = 15 * 1024**2
+#: The wait after a run of this generation ended before it published a task, before the next attempt starts a run.
+FAILED_START_SECONDS = 600.0
+
+
+def start_request_id(generator: str, source: Mapping[str, JsonValue], attempt: int) -> str:
+    """The request ID of the start of ``generator``'s run on ``source`` (the run's source of sessions) in the
+    generation's attempt ``attempt``: the hex SHA-256 of the three as canonical JSON. One attempt on one source always
+    gives the same ID, and a new attempt or another window gives another. The sessions' record IDs in the source's
+    files keep the IDs of two scenarios apart."""
+    canonical = json.dumps([generator, source, attempt], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -81,8 +122,9 @@ class TrafficGeneratorSettings:
     tables and stage memory every generation of the scenario shares. ``stage`` is the spec's build stage that
     publishes the tasks. ``params`` and ``targets`` go to each run as they are. A session is a failure when its
     report's score is at most ``max_score``, in [0, 1]; 1 sends every scored session. ``max_source_bytes`` > 0 bounds
-    the files of one run's source. A run that has not ended after ``run_timeout_seconds`` > 0 is cancelled, and its
-    state is read every ``poll_seconds`` > 0. ``oracle_check`` runs Harbor's oracle and nop agents on each task, in the
+    the files of one run's source. A generation returns once ``min_tasks`` > 0 new tasks are there (one task job's
+    tasks), or when no run works; a generation with no failed session looks once. The runs are read every ``poll_seconds`` > 0, and a running run whose stage counts
+    have not changed for ``stall_seconds`` > 0 is stuck and is cancelled. ``oracle_check`` runs Harbor's oracle and nop agents on each task, in the
     Harbor environment ``oracle_environment``.
     Purpose: ``TrafficTaskGenerator.from_config`` reads it from the section's config.
     """
@@ -96,7 +138,8 @@ class TrafficGeneratorSettings:
     targets: Mapping[str, JsonValue] = field(default_factory=dict)
     max_score: float = 0.5
     max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES
-    run_timeout_seconds: float = 6 * 3600.0
+    min_tasks: int = 8
+    stall_seconds: float = 2 * 3600.0
     poll_seconds: float = 30.0
     oracle_check: bool = True
     oracle_environment: str = "docker"
@@ -118,7 +161,8 @@ class TrafficGeneratorSettings:
         numbers = {
             "max_score": self.max_score,
             "max_source_bytes": self.max_source_bytes,
-            "run_timeout_seconds": self.run_timeout_seconds,
+            "min_tasks": self.min_tasks,
+            "stall_seconds": self.stall_seconds,
             "poll_seconds": self.poll_seconds,
         }
         for name, number in numbers.items():
@@ -128,8 +172,10 @@ class TrafficGeneratorSettings:
             raise PluginConfigError("TrafficTaskGenerator max_score must be from 0 to 1")
         if not isinstance(self.max_source_bytes, int) or self.max_source_bytes <= 0:
             raise PluginConfigError("TrafficTaskGenerator max_source_bytes must be a whole number above 0")
-        if self.run_timeout_seconds <= 0 or self.poll_seconds <= 0:
-            raise PluginConfigError("TrafficTaskGenerator run_timeout_seconds and poll_seconds must be above 0")
+        if not isinstance(self.min_tasks, int) or self.min_tasks <= 0:
+            raise PluginConfigError("TrafficTaskGenerator min_tasks must be a whole number above 0")
+        if self.stall_seconds <= 0 or self.poll_seconds <= 0:
+            raise PluginConfigError("TrafficTaskGenerator stall_seconds and poll_seconds must be above 0")
         if not isinstance(self.oracle_check, bool):
             raise PluginConfigError("TrafficTaskGenerator oracle_check must be true or false")
 
@@ -144,6 +190,8 @@ class TrafficTaskGenerator(TaskGenerator):
         self.service = service
         self.settings = settings
         self.state = state
+        #: The progress of each running run when it last changed, and the time of that change.
+        self.progress: dict[str, tuple[str, float]] = {}
 
     @classmethod
     def from_config(
@@ -168,126 +216,172 @@ class TrafficTaskGenerator(TaskGenerator):
             for session in traffic_sessions(request.source_records)
             if session.score is not None and session.score <= self.settings.max_score
         ]
-        files, left_out = record_files(sessions, self.settings.max_source_bytes)
-        if left_out:
-            logger.warning(
-                "generation %d leaves out %d sessions over the source limit", request.generation, len(left_out)
+        if sessions:
+            files, left_out = record_files(sessions, self.settings.max_source_bytes)
+            if left_out:
+                logger.warning(
+                    "generation %d leaves out %d sessions over the source limit", request.generation, len(left_out)
+                )
+            # A task names its sessions by the folders of its run's source.
+            ids = {session.source_folder: list(session.record_ids) for session in sessions}
+            self.state.write(f"sessions/{request.generation:05d}", json.dumps(ids))
+            if self.state.read(f"run/{request.generation:05d}") is None:
+                self.state.write(f"pending/{request.generation:05d}", json.dumps(files))
+        else:
+            logger.info("generation %d has no failed session", request.generation)
+        return await self.collected(request.generation, wait=bool(sessions))
+
+    async def started_run(self, generation: int, files: Mapping[str, str]) -> GenerationRun:
+        """The run of ``generation``: the one that the state names, or the run of the generation's attempt, which
+        the service queues at the first start with the attempt's request ID. A generation has one run per attempt:
+        a later attempt of the generation collects from it, also after it ended."""
+        if (document := self.state.read(f"run/{generation:05d}")) is not None:
+            return await self.service.run(json.loads(document)["run_id"])
+        if self.state.read(f"starting/{generation:05d}") is not None:
+            raise RuntimeError(
+                f"generation {generation} has an older start record that names no run: write its verified run ID "
+                f"to run/{generation:05d}"
             )
-        if not files:
-            if any(
-                self.state.read(f"{prefix}/{request.generation:05d}") is not None for prefix in ("run", "starting")
-            ):
-                raise RuntimeError("the generation already has a start for another source window")
-            logger.info("generation %d has no failed session within the source limit", request.generation)
-            return ()
-        excluded = set(left_out)
-        selected = {
-            session.source_folder: session for session in sessions if session.report.agent_record_id not in excluded
+        attempt = json.loads(self.state.read(f"attempt/{generation:05d}") or '{"attempt": 0}')["attempt"]
+        source: dict[str, JsonValue] = {
+            "name": SOURCE_NAME,
+            "kind": "records",
+            "id": f"generation-{generation:05d}",
+            "files": dict(files),
         }
-        run, stage = await self.started_run(request.generation, files, selected)
-        run = await self.ended_run(run)
-        if run.state != "finished":
-            raise RuntimeError(f"the generation run {run.run_id} ended {run.state}: {run.error or 'no error text'}")
-        publications = await self.service.published_tasks(run.run_id, stage)
-        logger.info("generation %d: run %s published %d tasks", request.generation, run.run_id, len(publications))
-        return await self.downloaded_tasks(publications, selected)
-
-    async def started_run(
-        self, generation: int, files: Mapping[str, str], sessions: Mapping[str, TrafficSession]
-    ) -> tuple[GenerationRun, str]:
-        """Create one start intent per attempt. Only that attempt can record the accepted run."""
-        key = f"run/{generation:05d}"
-        body = {
-            "spec": self.settings.spec,
-            "generator": self.settings.generator,
-            "sources": [
-                {"name": SOURCE_NAME, "kind": "records", "id": f"generation-{generation:05d}", "files": dict(files)}
-            ],
-            "params": dict(self.settings.params),
-            "targets": dict(self.settings.targets),
-        }
-        inputs = [
-            self.settings.service_url.rstrip("/"),
-            files,
-            {name: session.record_ids for name, session in sessions.items()},
-        ]
-        fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-        def read_attempt() -> tuple[str | None, dict | None]:
-            stored = self.state.read(key)
-            if stored is None:
-                return None, None
-            attempt = json.loads(stored)
-            if isinstance(attempt, dict) and set(attempt) == {"run_id"}:
-                return stored, {"state": "accepted", "stage": self.settings.stage, **attempt}
-            if not isinstance(attempt, dict) or attempt.get("state") not in ("starting", "accepted"):
-                raise RuntimeError(f"generation {generation} has an unknown start record")
-            if attempt.get("input_digest") != fingerprint:
-                raise RuntimeError(f"generation {generation} already has a start for different inputs")
-            return stored, attempt
-
-        stored, attempt = read_attempt()
-        if attempt is None or attempt["state"] == "accepted":
-            if attempt is not None:
-                run = await self.service.run(attempt["run_id"])
-                if run.state not in ("failed", "cancelled"):
-                    return run, attempt["stage"]
-            elif self.state.read(f"starting/{generation:05d}") is not None:
-                raise RuntimeError(f"generation {generation} has a legacy pending start; restore its verified run ID")
-            attempt = {
-                "state": "starting",
-                "request_id": uuid4().hex,
-                "input_digest": fingerprint,
-                "stage": self.settings.stage,
-                "body": body,
-            }
-            pending = json.dumps(attempt, separators=(",", ":"))
-            if self.state.compare_and_swap(key, stored, pending):
-                stored = pending
-            else:
-                # Join the winning attempt. A late caller cannot rotate its successor.
-                stored, attempt = read_attempt()
-                if attempt is None:
-                    raise RuntimeError(f"generation {generation} lost its start record")
-                if attempt["state"] == "accepted":
-                    return await self.service.run(attempt["run_id"]), attempt["stage"]
-
-        run = await self.service.start(request_id=attempt["request_id"], **attempt["body"])
-        accepted = json.dumps(
-            {key: value for key, value in attempt.items() if key != "body"}
-            | {"state": "accepted", "run_id": run.run_id},
-            separators=(",", ":"),
+        request_id = start_request_id(self.settings.generator, source, attempt)
+        run = await self.service.start(
+            request_id=request_id,
+            spec=self.settings.spec,
+            generator=self.settings.generator,
+            sources=[source],
+            params=self.settings.params,
+            targets=self.settings.targets,
         )
-        if not self.state.compare_and_swap(key, stored, accepted) and self.state.read(key) != accepted:
-            raise RuntimeError(f"generation {generation} no longer owns the accepted start")
-        return run, attempt["stage"]
-
-    async def ended_run(self, run: GenerationRun) -> GenerationRun:
-        """``run`` once it ended. A run that has not ended within ``run_timeout_seconds`` is cancelled."""
-        deadline = time.monotonic() + self.settings.run_timeout_seconds
-        while not run.ended:
-            if time.monotonic() >= deadline:
-                await self.service.cancel(run.run_id)
-                raise TimeoutError(f"the generation run {run.run_id} ran past {self.settings.run_timeout_seconds} s")
-            await asyncio.sleep(self.settings.poll_seconds)
-            run = await self.service.run(run.run_id)
+        record = {"run_id": run.run_id, "request_id": request_id, "attempt": attempt, "stage": self.settings.stage}
+        self.state.write(f"run/{generation:05d}", json.dumps(record))
+        logger.info(
+            "generation %d: run %s of %s with %d sessions, attempt %d",
+            generation,
+            run.run_id,
+            self.settings.spec,
+            len(files),
+            attempt,
+        )
         return run
 
+    async def start_pending(self) -> int:
+        """Start the run of each generation that waits for one, oldest first, and return how many still wait. A
+        start that the service refuses because the workspace has its most queued and running runs (429) waits for
+        the next look, and the runs that work meanwhile give their tasks."""
+        for key in sorted(self.state.keys("pending/")):
+            generation = int(key.removeprefix("pending/"))
+            try:
+                await self.started_run(generation, json.loads(self.state.read(key) or "{}"))
+            except GenerationServiceError as error:
+                if "(429)" not in str(error):
+                    raise
+                logger.info("generation %d waits for a free run of the workspace", generation)
+                break
+            self.state.remove(key)
+        return len(self.state.keys("pending/"))
+
+    async def collected(self, generation: int, *, wait: bool) -> tuple[HarborTask, ...]:
+        """The tasks that the runs published and no generation took yet. With ``wait``, once ``min_tasks`` of them
+        downloaded or no run works; without it, after one look. A run that ended, and whose tasks were all delivered, is done and is not read again.
+        """
+        tasks: list[HarborTask] = []
+        while True:
+            fresh: dict[str, list[PublishedTask]] = {}
+            ended: dict[str, str] = {}
+            working = await self.start_pending()  # a run that waits to start is work to come
+            for key in sorted(self.state.keys("run/")):
+                run_generation = key.removeprefix("run/")
+                if self.state.read(f"done/{run_generation}") is not None:
+                    continue
+                record = json.loads(self.state.read(key) or "{}")
+                run = await self.service.run(record["run_id"])
+                # A run record of an older generator has no stage: its run built the stage of the config.
+                published = await self.service.published_tasks(run.run_id, record.get("stage", self.settings.stage))
+                fresh[run_generation] = [task for task in published if not self.delivered(task, record)]
+                if run.ended and run.state != "finished" and not published and run_generation == f"{generation:05d}":
+                    # It ended before it published a task (the service could not start its work): the generation's
+                    # next attempt starts a new run with a new request ID, and the stage hands the sessions to the
+                    # next round after the last attempt, so they are not lost. The next attempt follows from the
+                    # run's own, so two callers that see the same run write the same attempt.
+                    current = json.loads(self.state.read(f"attempt/{run_generation}") or '{"attempt": 0}')["attempt"]
+                    self.state.write(
+                        f"attempt/{run_generation}", json.dumps({"attempt": record.get("attempt", current) + 1})
+                    )
+                    self.state.remove(key)
+                    self.state.remove(f"starting/{run_generation}")
+                    await asyncio.sleep(FAILED_START_SECONDS)
+                    raise RuntimeError(f"the generation run {run.run_id} ended {run.state}: {run.error}")
+                if run.ended:
+                    ended[run_generation] = run.state
+                    if run.state != "finished":
+                        logger.warning("the generation run %s ended %s: %s", run.run_id, run.state, run.error)
+                elif self.stuck(run):
+                    await self.service.cancel(run.run_id)
+                    logger.warning("the generation run %s is stuck: cancelled", run.run_id)
+                else:
+                    working += 1
+            # Only a task that downloaded counts: one that does not is taken at a later collection.
+            tasks += await self.downloaded_tasks(fresh, generation)
+            for run_generation, state in ended.items():
+                record = json.loads(self.state.read(f"run/{run_generation}") or "{}")
+                if all(self.delivered(task, record) for task in fresh[run_generation]):
+                    self.state.write(f"done/{run_generation}", json.dumps({"state": state}))
+            if not wait or len(tasks) >= self.settings.min_tasks or not working:
+                break
+            await asyncio.sleep(self.settings.poll_seconds)
+        logger.info("generation %d: %d tasks, %d runs work", generation, len(tasks), working)
+        return tuple(tasks)
+
+    def stuck(self, run: GenerationRun) -> bool:
+        """Whether the running ``run`` kept the same progress for ``stall_seconds``."""
+        now = time.monotonic()
+        seen, since = self.progress.get(run.run_id, ("", now))
+        if run.progress != seen:
+            self.progress[run.run_id] = (run.progress, now)
+            return False
+        return now - since >= self.settings.stall_seconds
+
+    def delivered(self, task: PublishedTask, record: Mapping[str, JsonValue]) -> bool:
+        """Whether the revision ``task`` of the run of ``record`` went to a generation or was rejected. The run of an
+        older record delivered its tasks by name."""
+        if self.state.read(f"delivered/{task.run_id}/{task.stage}/{task.item_id}") is not None:
+            return True
+        return "request_id" not in record and self.state.read(f"delivered/{task.name}") is not None
+
     async def downloaded_tasks(
-        self, publications: tuple[PublishedTask, ...], sessions: Mapping[str, TrafficSession]
+        self, published: Mapping[str, list[PublishedTask]], generation: int
     ) -> tuple[HarborTask, ...]:
-        """The tasks in the publication receipts. Each task's source records are those of the sessions that it names among
-        its own source records. The run names the session by its source folder."""
+        """The task revisions ``published`` of each run's generation. A task's source records are those of the
+        sessions that it names as its own source records: the run names each session by its source folder. A task
+        that names no session, or a session outside its run's source, is rejected and is not delivered. A task that
+        does not download now, or whose files do not have its receipt's digest, is taken at a later collection."""
         tasks = []
-        for publication in publications:
-            with tempfile.TemporaryDirectory(prefix="reef-traffic-tasks-") as scratch:
-                task = read_harbor_task(await self.service.download_task(publication, Path(scratch)))
+        for run_generation, run_tasks in published.items():
+            sessions = json.loads(self.state.read(f"sessions/{run_generation}") or "{}")
+            for publication in run_tasks:
+                delivered_key = f"delivered/{publication.run_id}/{publication.stage}/{publication.item_id}"
+                # Two runs can publish revisions of one task name: each downloads to its own directory.
+                with tempfile.TemporaryDirectory(prefix="reef-traffic-tasks-") as scratch:
+                    try:
+                        task = read_harbor_task(await self.service.download_task(publication, Path(scratch)))
+                    except GenerationServiceError as error:
+                        logger.warning("the task %s is left for a later collection: %s", publication.name, error)
+                        continue
                 folders = task.source_agent_record_ids
                 if not folders or any(folder not in sessions for folder in folders):
-                    raise RuntimeError(f"published task {task.name} has source records outside the accepted window")
-                named = [sessions[folder] for folder in folders]
-                ids = tuple(dict.fromkeys(record_id for session in named for record_id in session.record_ids))
+                    reason = "the task names source records outside its run's sessions"
+                    logger.warning("the task %s of run %s is rejected: %s", task.name, publication.run_id, reason)
+                    self.state.write(delivered_key, json.dumps({"generation": generation, "rejected": reason}))
+                    continue
+                ids = tuple(dict.fromkeys(record_id for folder in folders for record_id in sessions[folder]))
                 tasks.append(replace(task, source_agent_record_ids=ids))
+                self.state.write(delivered_key, json.dumps({"generation": generation}))
         return tuple(tasks)
 
     async def validate(self, task: HarborTask) -> TaskValidationResult:

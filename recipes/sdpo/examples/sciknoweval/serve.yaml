@@ -42,23 +42,34 @@ inference:
       repetition_penalty: 1.0
 recipe:
   implementation: recipes.sdpo.recipe:SDPORecipe
-# The sdpo recipe's two stages. Each config is the stage's own, keyed as the stage reads it.
-pipeline:
-  # The sampling grid (one step is groups_per_step questions by rollouts_per_group attempts) and the teacher's
+  # The sampling grid (one step is groups-per-step questions by rollouts-per-group attempts) and the teacher's
   # windows. The stage is on-policy: a sample of an artifact that no longer serves does not train.
-  record2sample:
-    config:
-      groups_per_step: 32            # MUST equal the stage's SDPO_GROUPS_PER_STEP
-      rollouts_per_group: 8          # MUST equal the stage's SDPO_ROLLOUTS_PER_GROUP
-      max_teacher_prompt_tokens: 10240  # the reference's max_reprompt_len
-      max_teacher_tokens: 18944         # the trainer's seq-length; a longer teacher sequence does not train
+  samples:
+    groups-per-step: 32            # MUST equal the stage's SDPO_GROUPS_PER_STEP
+    rollouts-per-group: 8          # MUST equal the stage's SDPO_ROLLOUTS_PER_GROUP
+    max-teacher-prompt-tokens: 10240  # the reference's max_reprompt_len
+    max-teacher-tokens: 18944         # the trainer's seq-length; a longer teacher sequence does not train
   # What the teacher reads: a correct sibling's response, and the feedback when enabled.
-  sample2job:
-    config:
-      # The fewest samples of one job: the whole grid, which is one optimizer step of Slime's global batch.
-      job_samples: ${training.config.global_batch_size}
-      success_reward_threshold: 0.5        # the task's reward is binary
-      include_environment_feedback: false  # Section 3's generalization sweep disables it
+  jobs:
+    # The fewest samples of one job: the whole grid, which is one optimizer step of Slime's global batch.
+    job-samples: ${training.config.global_batch_size}
+    success-reward-threshold: 0.5        # the task's reward is binary
+    include-environment-feedback: false  # Section 3's generalization sweep disables it
+  # The sdpo loss family: the backend's distillation loss against an EMA
+  # teacher that rereads the question with a successful sibling's response.
+  algorithm:
+    teacher: self
+    divergence: jsd
+    jsd-beta: "0.5"
+    top-k: "100"
+    top-k-source: student
+    top-k-distribution: tail
+    # Each job's new driver seeds the EMA teacher from the weights that the job
+    # starts from, so the teacher moves only within a job: a job of one step
+    # trains against a teacher with the student's weights.
+    teacher-update-rate: "0.05"
+    importance-sampling-level: token
+    importance-sampling-cap: "2.0"
 training:
   backend: slime
   ready-timeout: 3600
@@ -128,25 +139,10 @@ training:
     lr-warmup-iters: "10"
     weight-decay: "0.01"
     clip-grad: "1.0"
-    # The sdpo loss family: the backend's distillation loss against an EMA
-    # teacher that rereads the question with a successful sibling's response.
-    loss-type: custom_loss
     disable-compute-advantages-and-returns: true
     num-steps-per-rollout: "1"
     n-samples-per-prompt: "1"
     rollout-temperature: "1.0"
-    sdpo-teacher: self
-    sdpo-divergence: jsd
-    sdpo-jsd-beta: "0.5"
-    sdpo-top-k: "100"
-    sdpo-top-k-source: student
-    sdpo-top-k-distribution: tail
-    # Each job's new driver seeds the EMA teacher from the weights that the job
-    # starts from, so the teacher moves only within a job: a job of one step
-    # trains against a teacher with the student's weights.
-    sdpo-teacher-update-rate: "0.05"
-    sdpo-importance-sampling-level: token
-    sdpo-importance-sampling-cap: "2.0"
 storage:
   artifact-repository: ${SDPO_RUN_DIR}/artifacts.git
   artifact-work-dir: ${SDPO_RUN_DIR}/artifact-work

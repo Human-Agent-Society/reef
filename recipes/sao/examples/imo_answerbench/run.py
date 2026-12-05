@@ -83,7 +83,7 @@ def wait_for_training(expected: int) -> None:
     while time.time() < deadline:
         trained = training_step_count()
         if trained == _SERVICE_GONE:
-            raise RuntimeError("The Reef service is not reachable during the training drain")
+            raise RuntimeError("The Reef server is not reachable during the training drain")
         if trained is not None and trained >= expected:
             print(f"    trained: {trained}/{expected} rollouts committed")
             return

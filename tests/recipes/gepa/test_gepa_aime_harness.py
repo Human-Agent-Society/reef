@@ -2,7 +2,7 @@
 
 Nothing here calls a model or launches Pi: the scorer and the feedback hook run
 on synthetic run results, and the driver's record lookup and
-report run against a real embedded Reef service with a stubbed inference
+report run against a real embedded Reef server with a stubbed inference
 backend, exactly as the campaign driver's suite does.
 """
 
@@ -122,6 +122,29 @@ def test_scorer_snapshot_and_feedback_survive_serialization_without_registry(aim
     assert evaluate("problem", pi_run("### 17", residue=("stray",))) == 0.0
     with pytest.raises(RuntimeError, match="no AIME answer is registered"):
         evaluate("unknown", pi_run("### 17"))
+
+
+def test_the_example_config_loads_the_gepa_recipe(load):
+    """gepa.yaml names the recipe class, and no method class, policy, statistic or job size: the class gives them."""
+    import yaml
+
+    from recipes.gepa import GEPA, GEPARecipe, MinibatchJobData, ValidationMeanPolicy
+
+    section = yaml.safe_load((EXAMPLE_DIR / "gepa.yaml").read_text(encoding="utf-8"))["recipe"]
+    assert section["implementation"] == "recipes.gepa.recipe:GEPARecipe" and "jobs" not in section
+    evolution = section["config"]["evolution"]
+    assert set(evolution["method"]) == {"config"} and set(evolution["evaluation"]) == {"tasks", "scorer"}
+
+    driver = load("run")
+    _, recipe, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
+    assert isinstance(recipe, GEPARecipe)
+    assert type(driver.harness_component(live).method) is GEPA
+    # One job is one minibatch: the job stage takes the method's minibatch_size.
+    job_stage = recipe.stages().sample2job
+    assert (job_stage.plugin_class, job_stage.config) == (MinibatchJobData, {"job_samples": 3})
+    # The validation pass keeps a candidate by its mean score.
+    assert (recipe.evaluation_settings.policy, recipe.evaluation_settings.statistic) == ("compare", "mean")
+    assert recipe.harness_settings().policy is ValidationMeanPolicy
 
 
 def test_driver_preserves_executor_profiles(load, monkeypatch, tmp_path):
