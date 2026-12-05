@@ -110,8 +110,6 @@ def test_loss_family_projection_uses_public_slime_primitives() -> None:
     sao = slime_args(loss_family="sao", loss_family_ref=SLIME_OBJECTIVES.loss_families["sao"])
     configure_reef_loss_args(sao)
     assert sao.advantage_estimator == "cispo"
-    # The configured estimator stays on record for a job of another family.
-    assert sao.reef_configured_advantage_estimator == "grpo"
     assert sao.compute_advantages_and_returns is True
 
     topk = slime_args(loss_family="openclawrl", loss_family_ref=SLIME_OBJECTIVES.loss_families["openclawrl"])

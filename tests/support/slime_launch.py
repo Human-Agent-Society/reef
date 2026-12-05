@@ -59,7 +59,6 @@ def sao_args(**overrides: object) -> SimpleNamespace:
         "eps_clip": 0.2,
         "eps_clip_high": 0.28,
         "advantage_estimator": "grpo",
-        "reef_configured_advantage_estimator": None,
     }
     values.update(overrides)
     values.setdefault("loss_family_ref", loss_family_reference(values["loss_family"], SLIME_OBJECTIVES))

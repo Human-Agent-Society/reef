@@ -461,8 +461,7 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
     def validate_specific_args(self, args: Namespace, source: str) -> None:
         """Validate algorithm-specific backend args.
 
-        ``source`` identifies the configured ``reef.recipe`` — use it in error
-        messages.
+        ``source`` names the loss family; use it in error messages.
         At minimum, ``pass`` if your algorithm has no specific requirements.
         """
 
@@ -628,8 +627,8 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
 
     # --- template methods (do not override) ---
 
-    def validate_backend_args(self, args: Namespace, *, recipe: str | None = None) -> None:
-        source = f"reef.recipe={recipe}" if recipe else f"loss family {self.loss_family}"
+    def validate_backend_args(self, args: Namespace) -> None:
+        source = f"loss family {self.loss_family}"
         actual_loss = getattr(args, "loss_type", None)
         if actual_loss != self.loss_type:
             raise RuntimeError(f"{source} requires --loss-type {self.loss_type}, got {actual_loss!r}")

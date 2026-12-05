@@ -279,9 +279,10 @@ Rules
 - On Slime, name the algorithm's own flags ``--<name>-<option>``. A deployment sets a flag in one section only,
   ``recipe.algorithm`` or ``training.options``.
 - A ``loss-type`` that a deployment sets must agree with the algorithm's ``loss_type``, or the training service
-  does not start.
-- The jobs of one deployment can name different algorithms. Reef refuses a second distillation algorithm in one
-  run, and an algorithm that gives a data column of another algorithm another type.
+  refuses a job of the algorithm.
+- The jobs of one deployment can name different algorithms. On Slime, the driver of each job starts the workers
+  with the job's algorithm. The training service refuses a job whose algorithm cannot run with the deployment's
+  options, for example an algorithm that needs a critic when the deployment starts none.
 - An algorithm supports `score centering <../../reef/train/slime_backend/objectives/score_centering/__init__.py>`__ only
   when it declares ``policy_gradient_weight``.
 

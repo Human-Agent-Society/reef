@@ -59,14 +59,13 @@ def load_harness_deployment(path):
     return {**config, **recipe_config_from_file_layout(raw)}
 
 
-def connect_training_objects(settings, *, model_path, default_parameters, objectives=None):
+def connect_training_objects(settings, *, model_path, objectives=None):
     """The training component and the serving runtime that a training service builds for ``settings``
     (``connect_weight_objects`` with ``runs_training``), for a recipe that provides ``objectives`` (none by default).
     """
     live = connect_weight_objects(
         settings,
         model_path=model_path,
-        default_parameters=default_parameters,
         objectives={} if objectives is None else objectives,
         runs_training=True,
     )

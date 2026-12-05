@@ -112,10 +112,9 @@ def resolve_args_loss_family(args: Namespace) -> SlimeAlgorithm:
 def resolve_objective_paths(args: Namespace) -> None:
     """Set the dotted path of each worker function of the algorithm on ``args`` (worker-side).
 
-    Called when a worker starts, and when a job switches the worker to another family. The functions are the
-    ones that the family's class names in its attributes (``SlimeAlgorithm.worker_functions``). The worker
-    imports each one and sets its path on the argument of its kind (``WORKER_FUNCTION_ARGUMENTS``), where Slime
-    and Reef's actor find it. An argument of a function that the class does not name stays unset.
+    Called when a worker starts. The functions are the ones that the family's class names in its attributes
+    (``SlimeAlgorithm.worker_functions``). The worker imports each one and sets its path on the argument of its
+    kind (``WORKER_FUNCTION_ARGUMENTS``), where Slime and Reef's actor find it. An argument of a function that the class does not name stays unset.
 
     ``RuntimeError``: a reference names a module that does not import, or a function that its module does not
     hold; or the family needs a function that its class does not name. The message names the class and the
@@ -145,14 +144,3 @@ def resolve_objective_paths(args: Namespace) -> None:
         paths[WORKER_FUNCTION_ARGUMENTS[attribute]] = f"{function_module}.{function_name}"
     for arg_name, function_path in paths.items():
         setattr(args, arg_name, function_path)
-
-
-def reset_objective_paths(args: Namespace) -> None:
-    """Clear the path of every worker function on ``args``, before another family resolves its own.
-
-    A job of another loss family re-points the worker (see
-    ``worker_hooks.switch_loss_family``); a function of the previous family
-    that the next one does not have must not stay on ``args``.
-    """
-    for arg_name in WORKER_FUNCTION_ARGUMENTS.values():
-        setattr(args, arg_name, None)

@@ -11,7 +11,7 @@ import pytest
 
 from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError
-from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, slime_arguments, teacher_process
+from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, teacher_options, teacher_process
 from reef.train.slime_backend.objectives.distill.algorithm import (
     DistillAlgorithm,
     DistillAlgorithmSettings,
@@ -185,9 +185,13 @@ def test_managed_teacher_has_separate_gpu_allocation_and_scoring_endpoint():
     assert service["command"][-2:] == ["--tp", "2"]
     # The Reef server, where Slime trains, receives the teacher's endpoint in its environment.
     assert SlimeDeployment().http_environment(config) == {TEACHER_URL_ENV: "${endpoints.distill-teacher}"}
-    arguments = slime_arguments(config, loss_family="opd", environ={TEACHER_URL_ENV: "http://worker:30001"})
-    assert "--opd-teacher-url=http://worker:30001" in arguments
-    assert "--opd-teacher-model-path=/models/teacher" in arguments
+    # A job's driver gives each option the prefix of the job's loss family (``job_family_arguments``).
+    assert teacher_options(config, {TEACHER_URL_ENV: "http://worker:30001"}) == {
+        "teacher-url": "http://worker:30001",
+        "teacher-model-path": "/models/teacher",
+        "teacher-timeout": config["teacher_timeout"],
+    }
+    assert teacher_options(asdict(ServiceSettings(recipe="recipe")), {}) == {}
 
 
 @pytest.mark.parametrize("flag", ["model-path", "tp", "base-gpu-id", "tokenizer-path", "enable-lora", "enable-mis"])

@@ -58,7 +58,7 @@ def test_cli_and_yaml_select_the_same_in_process_topology_and_runtime(tmp_path):
         assert "execution" not in config
         assert not {"ray_address", "ray_namespace", "inference_handler_factory"} & config["reef"].keys()
         settings = service_config_from_mapping(config)
-        runtime, inference = connect_training_objects(settings, model_path=settings.model_path, default_parameters={})
+        runtime, inference = connect_training_objects(settings, model_path=settings.model_path)
         assert runtime.received_model_path == "/models/test"
         assert runtime.config["lora_rank"] == 16
         assert runtime.config["checkpoint_layers"] is False
@@ -117,9 +117,7 @@ def test_a_component_factory_that_builds_no_training_component_is_refused(monkey
     runtime = InferenceProxyRuntime(base_url="http://unused")
     monkeypatch.setattr(type(component_factory), "__call__", lambda *args: runtime)
     with pytest.raises(TypeError, match="must build a TrainingComponent"):
-        connect_training_objects(
-            ServiceSettings(recipe=RECIPE, training_backend=BACKEND), model_path="demo", default_parameters={}
-        )
+        connect_training_objects(ServiceSettings(recipe=RECIPE, training_backend=BACKEND), model_path="demo")
 
 
 def test_recipe_build_submits_jobs_to_the_backend_component_and_preserves_cleanup(tmp_path):
@@ -295,7 +293,7 @@ class ComponentConfigReadError(Exception):
 class RecordingDeployment:
     """A training deployment that stops at its component config and reports the objectives it got."""
 
-    def component_config(self, settings, *, default_parameters, objectives):
+    def component_config(self, settings, *, objectives):
         raise ComponentConfigReadError(objectives)
 
 
@@ -305,16 +303,13 @@ def test_training_objectives_replace_the_recipe_s_objectives(monkeypatch):
     settings = ServiceSettings(recipe="recipe", model_path="model", training_objectives={"slime": configured})
     declared = {"slime": RecipeObjectives({"other": "my_pkg.algorithm:OtherAlgorithm"})}
     with pytest.raises(ComponentConfigReadError) as read:
-        assembly.connect_weight_objects(
-            settings, model_path="model", default_parameters={}, objectives=declared, runs_training=False
-        )
+        assembly.connect_weight_objects(settings, model_path="model", objectives=declared, runs_training=False)
     assert read.value.args[0] == {"slime": RecipeObjectives({"mine": "my_pkg.algorithm:MyAlgorithm"})}
     # Without training.objectives, the recipe's own reach the component.
     with pytest.raises(ComponentConfigReadError) as read:
         assembly.connect_weight_objects(
             ServiceSettings(recipe="recipe", model_path="model"),
             model_path="model",
-            default_parameters={},
             objectives=declared,
             runs_training=False,
         )
@@ -323,7 +318,6 @@ def test_training_objectives_replace_the_recipe_s_objectives(monkeypatch):
         assembly.connect_weight_objects(
             ServiceSettings(recipe="recipe", model_path="model", training_objectives={"slime": "mine"}),
             model_path="model",
-            default_parameters={},
             objectives=declared,
             runs_training=False,
         )

@@ -535,13 +535,15 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         control.sweeper.sweep()
         # Each service ends the items of its cleanup: the training service's archive, the samples worker's drop.
         queues = (JOBS_QUEUE, CHECKS_QUEUE, SAMPLES_QUEUE, DELETES_QUEUE)
+        # The training service queues its archive only when it reads the cleanup item, so wait for the archive too:
+        # before it exists, every item that does exist can already be final.
         wait_until(
-            lambda: all(item.final for queue in queues for item in control.queue.items(queue, scenario="demo")),
+            lambda: (
+                "archive" in {item.payload.get("check") for item in control.queue.items(CHECKS_QUEUE, scenario="demo")}
+                and all(item.final for queue in queues for item in control.queue.items(queue, scenario="demo"))
+            ),
             "the services did not end the items of the deleted scenario",
         )
-        assert {item.payload.get("check") for item in control.queue.items(CHECKS_QUEUE, scenario="demo")} >= {
-            "archive"
-        }
         assert any("trigger:delete" in item.metadata for item in control.queue.items(SAMPLES_QUEUE, scenario="demo"))
         ((cleanup_state, cleanup_result),) = [
             (item.state, item.result) for item in control.queue.items(DELETES_QUEUE, scenario="demo")

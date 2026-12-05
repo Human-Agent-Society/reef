@@ -10,7 +10,7 @@ from tests.support.runtime_stubs import StubTrainingComponent
 
 from recipes.sao.recipe import SAORecipe
 from reef.config.settings import ServiceSettings
-from reef.core.errors import DeployConfigError, RuntimeConfigError
+from reef.core.errors import RuntimeConfigError
 from reef.inference.null import NullInferenceRuntime
 from reef.inference.registry import BUILTIN_FACTORIES, RuntimeFactory
 
@@ -28,9 +28,6 @@ class ClosingComponent(StubTrainingComponent):
     def close(self) -> None:
         self.closed = True
         super().close()
-
-
-SAO_PARAMETERS = {"trajectory": {"objective": "sao"}}
 
 
 @pytest.fixture
@@ -64,24 +61,18 @@ def training_settings(**changes) -> ServiceSettings:
 
 def test_slime_without_serving_builds_the_component_and_a_null_runtime(created):
     component, runtime = connect_training_objects(
-        training_settings(), model_path="model", default_parameters=SAO_PARAMETERS, objectives=SAORecipe.objectives
+        training_settings(), model_path="model", objectives=SAORecipe.objectives
     )
     try:
         [(settings, built)] = created
         assert component is built
         assert isinstance(runtime, NullInferenceRuntime)
         # A relative model path reaches the drivers as an absolute path, against this process's working directory.
-        # The loss type is that of the loss family of the recipe's objective.
-        assert settings.arguments == (
-            "--loss-type=policy_loss",
-            "--global-batch-size=8",
-            f"--hf-checkpoint={Path.cwd() / 'model'}",
-        )
-        # The recipe declares sao by name; each job's driver, a new process, gets its reference.
-        assert (settings.loss_family, settings.recipe) == (
-            "recipes.sao.slime.algorithm:SaoAlgorithm",
-            "recipes.sao.recipe:SAORecipe",
-        )
+        # The arguments name no loss family: each job's driver adds the family of the job's objective.
+        assert settings.arguments == ("--global-batch-size=8", f"--hf-checkpoint={Path.cwd() / 'model'}")
+        # The recipe's objectives reach the drivers, which resolve each job's objective through them.
+        assert settings.objectives == SAORecipe.objectives["slime"]
+        assert (settings.algorithm_options, settings.teacher_options) == ({}, {})
         assert (settings.ray_address, settings.namespace) == ("ray://head:10001", "training-cluster")
         assert settings.train_timeout_s == 14400.0
         # The deployment's execution section selects the workers' executors.
@@ -96,25 +87,17 @@ def test_the_algorithm_s_options_are_its_flags(created):
     component, runtime = connect_training_objects(
         training_settings(training_backend_options=options, algorithm_options={"lambda_alpha": 0.5}),
         model_path="model",
-        default_parameters=SAO_PARAMETERS,
         objectives=SAORecipe.objectives,
     )
     try:
         [(settings, _)] = created
-        assert "--sao-lambda-alpha=0.5" in settings.arguments
+        # The options stay apart, by name: a job's driver gives them the prefix of the job's loss family.
+        assert settings.algorithm_options == {"lambda-alpha": 0.5}
         assert settings.arguments.count("--loss-type=policy_loss") == 1
+        assert not any(argument.startswith("--sao-") for argument in settings.arguments)
     finally:
         runtime.shutdown()
         component.close()
-
-    both = {"global-batch-size": 8, "hf-checkpoint": "model", "sao-lambda-alpha": 0.1}
-    with pytest.raises(DeployConfigError, match="both set sao-lambda-alpha"):
-        connect_training_objects(
-            training_settings(training_backend_options=both, algorithm_options={"lambda-alpha": 0.5}),
-            model_path="model",
-            default_parameters=SAO_PARAMETERS,
-            objectives=SAORecipe.objectives,
-        )
 
 
 def test_slime_requires_a_ray_cluster_before_creating_the_component(created, monkeypatch):
@@ -123,7 +106,6 @@ def test_slime_requires_a_ray_cluster_before_creating_the_component(created, mon
         connect_training_objects(
             training_settings(ray_address=None),
             model_path="model",
-            default_parameters=SAO_PARAMETERS,
             objectives=SAORecipe.objectives,
         )
     assert created == []
@@ -141,8 +123,6 @@ def test_a_serving_factory_that_builds_no_inference_runtime_releases_the_trainin
 
     monkeypatch.setitem(BUILTIN_FACTORIES, "none", WrongServingFactory)
     with pytest.raises(TypeError, match="must build an InferenceRuntime, not ClosingComponent: a runtime serves"):
-        connect_training_objects(
-            training_settings(), model_path="model", default_parameters=SAO_PARAMETERS, objectives=SAORecipe.objectives
-        )
+        connect_training_objects(training_settings(), model_path="model", objectives=SAORecipe.objectives)
     [(_, component)] = created
     assert component.closed

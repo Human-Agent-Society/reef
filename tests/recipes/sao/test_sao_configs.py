@@ -52,6 +52,7 @@ from unittest.mock import patch
 
 import pytest
 import yaml
+
 from tests.support.config_helpers import load_deployment
 from tests.support.objectives import SLIME_OBJECTIVES
 
@@ -294,25 +295,38 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     """The Slime arguments the Reef server builds, the recipe reference and its loss family."""
     from reef.config.layout import selected_weight_training
     from reef.config.parsing import service_config_from_mapping
+    from reef.execution.executor.arguments import native_arguments
     from reef.recipe.registry import recipe_class_for
-    from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, slime_arguments
+    from reef.train.objectives import RecipeObjectives
+    from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, slime_arguments, teacher_options
+    from reef.train.slime_backend.objectives import resolve_objective
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     recipe = config["reef"]["recipe"]
     recipe_type = recipe_class_for(recipe)
     weight_type = None if recipe_type is None else selected_weight_training(recipe_type, config)
     assert weight_type is not None, f"reef.recipe {recipe!r} must train weights"
-    # As the service does: the recipe's defaults with the deployment's job_parameters over them.
-    default_parameters = weight_type.configured_parameters(config["reef"].get("job_parameters"))
     runtime = SlimeDeployment().component_config(
-        asdict(service_config_from_mapping(config)),
-        default_parameters=default_parameters,
-        objectives=weight_type.objectives,
+        asdict(service_config_from_mapping(config)), objectives=weight_type.objectives
     )
-    loss_family = runtime["loss_family"]
-    assert runtime["recipe"] == recipe
-    # The teacher's address reaches the Reef server as an environment variable once its service is up.
+    # The example's jobs name the recipe's default objective, with the deployment's job_parameters over it.
+    default_parameters = weight_type.configured_parameters(config["reef"].get("job_parameters"))
+    objective = next(
+        default_parameters[kind]["objective"]
+        for kind in ("trajectory", "task")
+        if default_parameters.get(kind, {}).get("objective")
+    )
+    objectives = RecipeObjectives.from_json(runtime["objectives"])
+    loss_family = resolve_objective(objective, objectives).loss_family
+    # As a job's driver does (job_family_arguments): the family's loss type and its options as its flags. The
+    # teacher's address reaches the Reef server as an environment variable once its service is up.
     environ = {TEACHER_URL_ENV: "http://127.0.0.1:30010"}
-    return slime_arguments(runtime["settings"], loss_family=loss_family, environ=environ), recipe, loss_family
+    arguments = slime_arguments(runtime["settings"])
+    options = {**runtime["algorithm_options"], **teacher_options(runtime["settings"], environ)}
+    flags = native_arguments({f"{loss_family}-{name}": value for name, value in options.items()})
+    loss_type = resolve_loss_family(loss_family, objectives).loss_type
+    written = any(argument.startswith("--loss-type") for argument in arguments)
+    return [*([] if written else [f"--loss-type={loss_type}"]), *arguments, *flags], recipe, loss_family
 
 
 def _strip_sglang_flags(tokens: list[str]) -> list[str]:
@@ -551,10 +565,10 @@ def test_cookbook_training_config_parses_and_validates(config_path: Path) -> Non
     )
     from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
 
-    args, spec, options, recipe = _parse_config(config_path)
+    args, spec, options, _ = _parse_config(config_path)
     _apply_validation_derivations(args)
     spec.apply_driver_options(args, options)
-    # As prepare_slime_arguments does: the driver stamps the family's reference.
+    # As loss_family_arguments does: the driver stamps the family's reference.
     args.loss_family_ref = loss_family_reference(spec.loss_family, SLIME_OBJECTIVES)
     # Match start_slime_runner: family projection can intentionally re-enable
     # the Slime pre-train pass after the YAML's initial --disable flag.
@@ -565,7 +579,7 @@ def test_cookbook_training_config_parses_and_validates(config_path: Path) -> Non
     with patch(
         "reef.train.slime_backend.objectives.distill.algorithm.validate_teacher_tokenizer"
     ) as validate_tokenizers:
-        spec.validate_backend_args(args, recipe=recipe)
+        spec.validate_backend_args(args)
     if getattr(args, "distill_teacher_url", ""):
         validate_tokenizers.assert_called_once_with(args.hf_checkpoint, args.distill_teacher_model_path)
     else:

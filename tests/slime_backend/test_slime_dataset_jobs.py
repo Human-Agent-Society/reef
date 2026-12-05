@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from argparse import Namespace
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -161,7 +162,7 @@ def native_args(**overrides: Any) -> Namespace:
 def test_native_job_options_reject_a_critic(estimator, use_critic) -> None:
     args = native_args(advantage_estimator=estimator, use_critic=use_critic)
     with pytest.raises(RuntimeError, match=r"cannot train a critic.*--advantage-estimator grpo"):
-        SlimeNativeAlgorithm().validate_backend_args(args, recipe="dataset")
+        SlimeNativeAlgorithm().validate_backend_args(args)
 
 
 @pytest.mark.unit
@@ -171,10 +172,10 @@ def test_native_job_options_reject_rollouts_that_the_steps_do_not_divide(global_
     # full step.
     args = native_args(rollout_batch_size=4, n_samples_per_prompt=4, global_batch_size=global_batch_size)
     with pytest.raises(ValueError, match=rf"--global-batch-size \({global_batch_size}\) must divide.*\(16\)"):
-        SlimeNativeAlgorithm().validate_backend_args(args, recipe="dataset")
+        SlimeNativeAlgorithm().validate_backend_args(args)
     # Reef cannot know the sample count of another rollout function before the rollout.
     args.rollout_function_path = "my.rollout"
-    SlimeNativeAlgorithm().validate_backend_args(args, recipe="dataset")
+    SlimeNativeAlgorithm().validate_backend_args(args)
 
 
 @pytest.mark.unit
@@ -285,8 +286,10 @@ def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -
         stack.component.close()
     stack = Stack(tmp_path / "sft")
     try:
+        # A dataset job's objective names the family that Slime trains.
+        job = dataset_job(stack, "job-0")
         with pytest.raises(ValueError, match="needs the 'slime' loss family"):
-            stack.component.submit(dataset_job(stack, "job-0"))
+            stack.component.submit(replace(job, parameters={**job.parameters, "objective": "sft"}))
     finally:
         stack.component.close()
 

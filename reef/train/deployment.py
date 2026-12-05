@@ -11,7 +11,6 @@ from typing import Any, Literal, get_args
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
 from reef.execution.executor.arguments import normalize_native_options
-from reef.storage.data.job_data import JobDataKind
 from reef.train.component import training_component_factory_for
 from reef.train.objectives import RecipeObjectives
 
@@ -77,20 +76,15 @@ class TrainingDeployment(ABC):
 
     @abstractmethod
     def component_config(
-        self,
-        settings: Mapping[str, Any],
-        *,
-        default_parameters: Mapping[JobDataKind, Mapping[str, Any]],
-        objectives: Mapping[str, RecipeObjectives],
+        self, settings: Mapping[str, Any], *, objectives: Mapping[str, RecipeObjectives]
     ) -> dict[str, Any]:
         """Describe the training component for ``build_training_component``, without constructing it.
 
         The config's ``type`` is the dotted reference of the component's ``TrainingComponentFactory``.
 
-        ``default_parameters`` is the recipe's ``configured_parameters``, opaque to Reef: a backend that starts its
-        workers with one method reads its own parameters there. ``objectives`` is the recipe's
-        ``WeightTrainingRecipe.objectives``: a backend puts its own entry in the config, so that its component
-        resolves the recipe's objective names. Both are empty when no recipe is selected yet.
+        ``objectives`` is the recipe's ``WeightTrainingRecipe.objectives``: a backend puts its own entry in the
+        config, so that its component resolves the objective names of the jobs. It is empty when no recipe is
+        selected yet.
         """
 
     def http_environment(self, settings: Mapping[str, Any]) -> Mapping[str, str]:
@@ -133,17 +127,13 @@ class InProcessTrainingDeployment(TrainingDeployment):
         try:
             factory = training_component_factory_for(self.component_type)
             # Use the component's schema for both CLI and YAML options, without a model.
-            factory.parse_config(self.component_config(settings, default_parameters={}, objectives={}), os.environ)
+            factory.parse_config(self.component_config(settings, objectives={}), os.environ)
         except RuntimeConfigError as exc:
             raise DeployConfigError(str(exc)) from exc
         return ()
 
     def component_config(
-        self,
-        settings: Mapping[str, Any],
-        *,
-        default_parameters: Mapping[JobDataKind, Mapping[str, Any]],
-        objectives: Mapping[str, RecipeObjectives],
+        self, settings: Mapping[str, Any], *, objectives: Mapping[str, RecipeObjectives]
     ) -> dict[str, Any]:
         options = {
             key.replace("-", "_"): value

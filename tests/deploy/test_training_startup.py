@@ -53,14 +53,12 @@ def training_config():
 
 
 def slime_runtime_config(config):
-    return SlimeDeployment().component_config(
-        asdict(service_config_from_mapping(config)), default_parameters={}, objectives={}
-    )
+    return SlimeDeployment().component_config(asdict(service_config_from_mapping(config)), objectives={})
 
 
 def slime_argv(config):
     """The arguments the Reef server gives Slime's parser for this resolved deployment config."""
-    return slime_arguments(slime_runtime_config(config)["settings"], loss_family="", environ={})
+    return slime_arguments(slime_runtime_config(config)["settings"])
 
 
 def serving_config(config, artifact_format=FULL_WEIGHTS):

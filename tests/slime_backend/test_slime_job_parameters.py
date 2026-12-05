@@ -1,4 +1,4 @@
-"""The shape of a Slime job's parameters, its JSON Schema, and the startup loss family from a recipe's defaults."""
+"""The shape of a Slime job's parameters and its JSON Schema."""
 
 from __future__ import annotations
 
@@ -8,13 +8,8 @@ from typing import Any
 import jsonschema
 import pytest
 
-from reef.core.errors import RuntimeConfigError
-from reef.recipe.dataset import DatasetRecipe
-from reef.recipe.generated_tasks import GeneratedTaskRecipe
-from reef.recipe.sft import SFTRecipe
 from reef.train.learning_rate import LearningRateSchedule
 from reef.train.slime_backend.dataset import DatasetSettings
-from reef.train.slime_backend.launch import SlimeComponentFactory, SlimeDeployment
 from reef.train.slime_backend.parameters import SlimeJobParameters, slime_parameters_schema
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import HarborSettings
@@ -110,39 +105,7 @@ def test_the_schema_of_a_kind_says_what_the_parser_takes() -> None:
     assert not trajectory.is_valid({"save_interval": 2}), "a job needs its objective"
 
 
-@pytest.mark.parametrize(
-    ("parameters", "loss_family"),
-    [
-        (SFTRecipe.configured_parameters(None), "sft"),
-        (DatasetRecipe.configured_parameters(None), "slime"),
-        # The recipe names no objective: the deployment's config does.
-        (GeneratedTaskRecipe.configured_parameters({"objective": "slime_dataset"}), "slime"),
-    ],
-)
-def test_the_backend_reads_the_startup_loss_family_from_the_recipes_parameters(parameters, loss_family) -> None:
-    settings = {
-        "recipe": "r",
-        "ray_address": "",
-        "ray_namespace": "n",
-        "execution_config": {},
-        "train_timeout_s": None,
-        "model_path": "m",
-        "training_backend_options": {},
-        "algorithm_options": {},
-        "teacher_model_path": None,
-        "teacher_timeout": None,
-    }
-    config = SlimeDeployment().component_config(settings, default_parameters=parameters, objectives={})
-    assert config["loss_family"] == loss_family
-
-
 def test_harbor_and_the_objective_are_independent() -> None:
     for objective in ("sft", "slime_dataset"):
         harbor = SlimeJobParameters.from_parameters({"objective": objective, "harbor": HARBOR}).harbor
         assert harbor == HarborSettings(**HARBOR)
-
-
-def test_a_recipe_without_a_default_objective_cannot_start_slime() -> None:
-    config = {"loss_family": "", "settings": {}, "ray_address": "ray://host", "train_timeout_s": None}
-    with pytest.raises(RuntimeConfigError, match="default objective"):
-        SlimeComponentFactory()(config, "m", {})

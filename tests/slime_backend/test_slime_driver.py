@@ -40,8 +40,6 @@ from reef.train.slime_backend.rollout_group import SERVING_FILE
 
 SETTINGS = SlimeSettings(
     arguments=("--lr=1e-06", "--hf-checkpoint=/models/test"),
-    loss_family="sft",
-    recipe="recipes.test:Recipe",
     execution={"execution": {"training": "ray"}},
     ray_address="ray://head:10001",
     namespace="test",
@@ -89,9 +87,13 @@ def parsed(tmp_path, monkeypatch):
             argument[2:].split("=", 1) for argument in arguments if argument.startswith(("--save=", "--save-hf="))
         )
         roots = {"save": paths["save"], "save_hf": paths["save-hf"]} if paths else {}
-        return worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint="/models/test", **roots), None, None
+        return worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint="/models/test", **roots), None
 
     monkeypatch.setattr(slime_component, "prepare_slime_arguments", prepare)
+    # The job's loss family keeps the parsed arguments as they are.
+    monkeypatch.setattr(
+        slime_component, "loss_family_arguments", lambda args, family, reference, arguments: (args, None)
+    )
     monkeypatch.setattr(slime_component, "prepare_checkpoint_storage", lambda args, retention: None)
     # The LoRA module loads Megatron's LoRA stack; the component reads only whether the actor trains one.
     lora = types.ModuleType("reef.train.slime_backend.reef_adapters.megatron.lora")
@@ -187,7 +189,7 @@ def test_relative_checkpoint_paths_name_the_same_save_root_in_the_service_and_in
         "save": "work/checkpoints/megatron",
         "save-hf": "work/checkpoints/hf/{rollout_id}",
     }
-    arguments = slime_arguments({"training_backend_options": options}, loss_family="sft", environ={})
+    arguments = slime_arguments({"training_backend_options": options})
     component = Component(replace(SETTINGS, arguments=tuple(arguments)))
     component.script = PARSING_DRIVER
     component.start_jobs()

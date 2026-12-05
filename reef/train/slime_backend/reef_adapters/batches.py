@@ -9,8 +9,8 @@ import ray
 
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 
-#: The loss-family arguments and learning-rate schedule state that the actor
-#: workers switch to before a job; every rank receives it whole.
+#: The learning-rate schedule state that the actor workers switch to before a
+#: job; every rank receives it whole.
 WORKER_SWITCH_KEY = "reef_worker_switch"
 
 _PER_SAMPLE_KEYS = (
@@ -97,14 +97,14 @@ def check_step_counts(step_counts: Sequence[int], global_batch_sizes: Sequence[i
 class TrainingBatchProcessor:
     """Split one rollout's training data across the data-parallel ranks, tensorize it and put it in Ray's store.
 
-    ``args`` are the workers' startup arguments, from which the processor
-    reads Slime's batch options. ``train_parallel_config`` is the workers'
+    ``args`` are the arguments the workers started with, from which the
+    processor reads Slime's batch options. ``train_parallel_config`` is the workers'
     parallel layout. Its dp_size, cp_size and vpp_size are positive integers.
     Omitted cp_size and vpp_size each mean 1. If vpp_size exceeds 1, the layout must give a positive
     microbatch_group_size_per_vp_stage. ``rollout_data_keys``
     are the per-sample keys beyond Slime's own that a rank's data carries, and
     ``tensor_dtypes`` maps a key to the dtype name it is tensorized as. Both
-    start from ``args`` and grow only through ``register_keys``. The training
+    come from ``args``. The training
     component makes one processor and calls ``prepare_external_train_data``
     for each rollout.
     """
@@ -134,19 +134,6 @@ class TrainingBatchProcessor:
         }
         self.rollout_data_keys: tuple[str, ...] = tuple(args.custom_rollout_data_keys or ())
         self.tensor_dtypes: dict[str, str] = dict(args.reef_rollout_tensor_dtypes or {})
-
-    def register_keys(self, keys: Sequence[str], dtypes: Mapping[str, str]) -> None:
-        """Add a loss family's per-sample ``keys`` and the dtype names of its tensor keys.
-
-        Raise ``ValueError``, and change nothing, when ``dtypes`` names a key
-        that is registered with another dtype.
-        """
-        conflicts = {key: dtype for key, dtype in dtypes.items() if self.tensor_dtypes.get(key, dtype) != dtype}
-        if conflicts:
-            key, dtype = next(iter(conflicts.items()))
-            raise ValueError(f"rollout key {key!r} is declared as {dtype}, and as {self.tensor_dtypes[key]} before")
-        self.rollout_data_keys = tuple(dict.fromkeys((*self.rollout_data_keys, *keys)))
-        self.tensor_dtypes.update(dtypes)
 
     def check_external_steps(self, data: Mapping[str, Any], first_step: int, *, step_offset: int = 0) -> None:
         """Refuse unstarted steps whose rows cannot form the workers' aligned microbatches.
