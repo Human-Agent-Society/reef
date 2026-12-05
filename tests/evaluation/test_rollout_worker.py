@@ -34,48 +34,52 @@ from reef.core.messages import MessageError
 from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.evaluation.service import artifact_endpoint
-from reef.evaluation.service import worker as service_worker
+from reef.evaluation.service import calls as service_calls
 from reef.evaluation.service.artifact_endpoint import CandidateArtifacts
+from reef.evaluation.service.calls import (
+    ModelCallRefusal,
+    PendingCalls,
+    RolloutCalls,
+    evaluation_call,
+    reply_summary,
+    verifier_output,
+)
+from reef.evaluation.service.endpoints import CandidateEndpoint, CandidateEndpoints, LocalCandidateEndpoints
+from reef.evaluation.service.harnesses import (
+    AGENT_TIMEOUT_ENV,
+    AGENT_TIMEOUT_MULTIPLIER_ENV,
+    TREE_AGENT_TIMEOUT_S,
+    TreeHarness,
+    agent_timeout_multiplier,
+    agent_timeout_seconds,
+)
+from reef.evaluation.service.messages import (
+    EVALUATION_ROLLOUT_KIND,
+    PREPARED_DIGEST_RESULT,
+    PREPARED_IMAGES_RESULT,
+    TASK_TEMPLATE_KIND,
+    EvaluationRollout,
+    RolloutResult,
+    TaskTemplateResult,
+    item_position,
+    rollout_item_id,
+    template_item_id,
+)
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.evaluation.service.worker import (
     AGENT_CALLS_METADATA,
-    AGENT_TIMEOUT_ENV,
-    AGENT_TIMEOUT_MULTIPLIER_ENV,
     CAPACITY_WAIT_ERROR,
-    EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_CONTRACT,
     EVALUATIONS_QUEUE,
-    PREPARED_DIGEST_RESULT,
-    PREPARED_IMAGES_RESULT,
     RETRY_WAIT_METADATA,
-    TASK_TEMPLATE_KIND,
     TASK_TEMPLATE_KIND_CONTRACT,
-    TREE_AGENT_TIMEOUT_S,
-    CandidateEndpoint,
-    CandidateEndpoints,
-    EvaluationRollout,
     EvaluationRolloutWorker,
-    LocalCandidateEndpoints,
-    ModelCallRefusal,
-    PendingCalls,
-    RolloutCalls,
-    RolloutResult,
-    TaskTemplateResult,
     TaskTemplateWorker,
-    TreeHarness,
     agent_calls_kept,
-    agent_timeout_multiplier,
-    agent_timeout_seconds,
     check_finish_timeout,
-    evaluation_call,
-    item_position,
-    reply_summary,
-    rollout_item_id,
     rollout_of,
     run_while_held,
-    template_item_id,
-    verifier_output,
 )
 from reef.execution.sandbox.agentenv.build import AgentEnvBuildError
 from reef.execution.sandbox.task_environment import environment_config
@@ -113,7 +117,7 @@ def rollout(repeat: int = 0) -> EvaluationRollout:
 
 
 def test_each_rollout_opens_its_candidate_with_its_own_session_key(monkeypatch) -> None:
-    from reef.evaluation.service import worker as service_worker
+    from reef.evaluation.service import endpoints as service_endpoints
 
     opened = []
 
@@ -128,7 +132,7 @@ def test_each_rollout_opens_its_candidate_with_its_own_session_key(monkeypatch) 
         def __exit__(self, *exc: object) -> None:
             return None
 
-    monkeypatch.setattr(service_worker, "ArtifactEndpoint", RecordedEndpoint)
+    monkeypatch.setattr(service_endpoints, "ArtifactEndpoint", RecordedEndpoint)
     artifacts = candidate_artifacts()
     artifacts.candidate.return_value = (Mock(), Mock())
     endpoints = LocalCandidateEndpoints(artifacts)
@@ -848,7 +852,7 @@ def test_a_rollout_ends_before_the_store_keeps_its_calls_and_the_stop_waits_for_
     calls.close()
     assert (pending.count, endpoints.calls) == (3, []), "close does not wait for a slow store"
     # Above the limit, the next rollout that ends waits until the store catches up.
-    monkeypatch.setattr(service_worker, "MAX_PENDING_CALLS", 1)
+    monkeypatch.setattr(service_calls, "MAX_PENDING_CALLS", 1)
     other = RolloutCalls(endpoints, rollout(1), 1, pending)
     other.call_captured(turn("/v1/chat/completions", 200, None))
     closing = threading.Thread(target=other.close)
@@ -1563,7 +1567,7 @@ def test_the_verifier_output_keeps_valid_calls_and_trajectories_and_skips_the_re
     (judge / "trajectory-b.json").write_text(json.dumps(ATIF))
     (judge / "trajectory-a.json").write_text('{"schema_version": "ATIF-v1.4"}')
     (judge / "trajectory-c.json").symlink_to(tmp_path / "secret.json")
-    monkeypatch.setattr("reef.evaluation.service.worker.MAX_VERIFIER_CALLS", 2)
+    monkeypatch.setattr("reef.evaluation.service.calls.MAX_VERIFIER_CALLS", 2)
 
     calls, trajectories, skipped = verifier_output(tmp_path, rollout(), 2)
 
@@ -1584,7 +1588,7 @@ def test_the_verifier_output_skips_a_file_over_the_byte_limit(tmp_path, monkeypa
     judge.mkdir(parents=True)
     (judge / "calls.jsonl").write_text(judge_call())
     (judge / "trajectory.json").write_text(json.dumps(ATIF))
-    monkeypatch.setattr("reef.evaluation.service.worker.MAX_VERIFIER_BYTES", len(judge_call()) + 10)
+    monkeypatch.setattr("reef.evaluation.service.calls.MAX_VERIFIER_BYTES", len(judge_call()) + 10)
     calls, trajectories, skipped = verifier_output(tmp_path, rollout(), 1)
     assert (len(calls), trajectories, skipped) == (1, [], 1)
 
