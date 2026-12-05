@@ -1076,9 +1076,10 @@ def test_worker_scope_stops_harbor_without_a_shared_registry(tmp_path: Path, mon
         _, written = await propose_and_write(generator)
         submitted = await generator.call("POST", "/checks", body={"path": str(written.path)})
         deadline = time.monotonic() + 5
-        while not pid_path.exists() and time.monotonic() < deadline:
+        # write_text makes the file before it writes the PID: wait for the PID, not for the file.
+        while not (pid_path.exists() and pid_path.read_text()) and time.monotonic() < deadline:
             await asyncio.sleep(0.01)
-        assert pid_path.exists()
+        assert pid_path.exists() and pid_path.read_text()
         return submitted["job"]
 
     job_id = run_with(built, body)

@@ -28,6 +28,7 @@ from reef.artifact.sources import read_reference
 from reef.core.config import config_option
 from reef.core.errors import UpstreamStatusError
 from reef.core.evaluation import ArtifactKind, PolicyModel
+from reef.core.reasoning import ClosingTagWarning
 from reef.core.served_models import ServedArtifact
 from reef.core.values import JsonValue
 from reef.inference.interfaces import (
@@ -233,12 +234,15 @@ class TinkerInferenceRuntime(InferenceRuntime):
 
 
 class TinkerInferenceHandler(InferenceHandler):
-    """Serve text chat from the sampler the frozen artifact resolves to."""
+    """Serve text chat from the sampler the frozen artifact resolves to.
+
+    ``closing_tag_warning`` reads each reply that the handler splits (``sample_chat``)."""
 
     def __init__(self, runtime: TinkerInferenceRuntime, sampler: TinkerSampler, model: str) -> None:
         self._runtime = runtime
         self._sampler = sampler
         self._model = model
+        self.closing_tag_warning = ClosingTagWarning()
 
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Sample from the sampler that the request's ``model`` names (``address_model``)."""
@@ -248,7 +252,14 @@ class TinkerInferenceHandler(InferenceHandler):
 
     def sample(self, payload: dict[str, Any]) -> dict[str, Any]:
         sampler_path, version = self._runtime.sampler_load(str(payload.get("model") or self._model))
-        return sample_chat(self._sampler, sampler_path, payload, model=self._model, runtime_load_id=version)
+        return sample_chat(
+            self._sampler,
+            sampler_path,
+            payload,
+            model=self._model,
+            runtime_load_id=version,
+            closing_tag_warning=self.closing_tag_warning,
+        )
 
     async def inference_stream(
         self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]

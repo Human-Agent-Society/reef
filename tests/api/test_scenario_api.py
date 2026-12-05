@@ -602,6 +602,10 @@ def test_the_cleanup_ends_only_after_the_training_service_archived_and_a_failed_
     # It archives on the next attempt, and the next sweep ends the cleanup.
     taken = value.queue.take(CHECKS_QUEUE, "training", [archive.kind])
     value.queue.finish(CHECKS_QUEUE, taken.id, "training", {"refusal": None})
+    # The short wait made the two sweeps above fail fast. This sweep must also wait for the delete selection
+    # of control's samples worker, which a busy machine can start later than 0.2 s: wait as a deployment does.
+    # The sweep returns as soon as the selection ends.
+    value.sweeper.deletions.answer_seconds = 30.0
     value.sweeper.sweep()
     assert cleanup_items(value, "math")[-1][0] == "finished"
     value.close()

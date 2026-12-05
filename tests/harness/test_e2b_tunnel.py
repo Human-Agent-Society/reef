@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -342,6 +343,37 @@ def test_a_request_that_expires_before_polling_releases_its_body(monkeypatch) ->
         for server in (local_server, tunnel_server):
             server.shutdown()
             server.server_close()
+
+
+@pytest.mark.unit
+def test_a_poller_that_leaves_before_its_answer_ends_the_poll_without_a_traceback(monkeypatch, capfd) -> None:
+    # A pump that stops leaves its long polls open. A traceback for each of them would reach the relay's log, or
+    # the error output of another test in the process that served this relay.
+    monkeypatch.setattr(relay_module, "POLL_SECONDS", 0.2)
+    relay = Relay("test-secret")
+    polling = threading.Event()
+    take = relay.take
+
+    def noted_take() -> dict[str, str | dict[str, str]] | None:
+        polling.set()
+        return take()
+
+    monkeypatch.setattr(relay, "take", noted_take)
+    tunnel_server = ThreadingHTTPServer(("127.0.0.1", 0), relay.tunnel_handler())
+    # The close of the server then waits for the thread of the poll.
+    tunnel_server.daemon_threads = False
+    threading.Thread(target=tunnel_server.serve_forever, daemon=True).start()
+    try:
+        with socket.create_connection(("127.0.0.1", tunnel_server.server_port)) as poller:
+            poller.sendall(b"GET /next HTTP/1.1\r\nHost: relay\r\nx-relay-secret: test-secret\r\n\r\n")
+            # The poll runs before the server stops, so its answer is what the test checks.
+            assert polling.wait(5), "the relay did not take the poll"
+            # Close with a reset, so that the answer at the end of the poll finds the connection gone.
+            poller.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    finally:
+        tunnel_server.shutdown()
+        tunnel_server.server_close()
+    assert "Traceback" not in capfd.readouterr().err
 
 
 @pytest.mark.unit

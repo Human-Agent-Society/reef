@@ -19,7 +19,7 @@ from reef.artifact import Artifact
 from reef.core.errors import inference_aborted
 from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
 from reef.harness.capture import call_answered
-from reef.inference.chat import remaining_tool_arguments, sse_json_events
+from reef.inference.chat import ChatStreamRelay, _AnthropicEventWriter, remaining_tool_arguments, sse_json_events
 from reef.inference.interfaces import FixedEngineClients, InferenceArtifact, full_weight_name
 from reef.inference.sglang.chat import NativeStreamCapture, SGLangGenerateClient, SGLangInferenceHandler
 from reef.storage.sql.coordination.store import memory_coordination
@@ -590,10 +590,12 @@ def test_anthropic_facade_normalizes_messages_and_returns_no_training_block(tmp_
         await server.start_server()
         try:
             tokenizer = FakeTokenizer()
+            # The sample carries only the closing tag: the template pre-opens <think>, which the fake cannot show.
             backend = SGLangInferenceHandler(
                 str(server.make_url("")).rstrip("/"),
                 model_path="model",
                 tokenizer=tokenizer,
+                force_reasoning=True,
             )
             response = await backend.inference(
                 local_artifact(tmp_path),
@@ -1083,6 +1085,71 @@ def test_streaming_records_an_engine_abort_that_the_service_detects(path) -> Non
         assert not call_answered(200, fold_stream(stream_events(sent)), streamed=True)
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("pre_opened", [False, True])
+def test_a_reply_without_an_opening_tag_has_the_same_split_buffered_and_streamed(pre_opened: bool) -> None:
+    text = "\nwork  </think>\n\nanswer"
+
+    async def run() -> tuple[dict[str, object], dict[str, object]]:
+        async def generate(request):
+            meta = {"finish_reason": {"type": "stop"}, "completion_tokens": 1, "output_token_logprobs": [[-0.5, 20]]}
+            if not (await request.json())["stream"]:
+                return web.json_response({"text": text, "output_ids": [20], "meta_info": meta})
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            for index, piece in enumerate((text[:8], text[8:])):
+                event = {
+                    "text": piece,
+                    "output_ids": [20 + index],
+                    "meta_info": (
+                        {**meta, "completion_tokens": index + 1} if index else {**meta, "finish_reason": None}
+                    ),
+                }
+                await response.write(f"data: {json.dumps(event)}\n\n".encode())
+            await response.write(b"data: [DONE]\n\n")
+            return response
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        server = TestServer(app)
+        await server.start_server()
+        payload = {"model": "served-model", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 2}
+        try:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+                force_reasoning=pre_opened,
+            )
+            buffered = await backend.inference(live_artifact(), "/v1/chat/completions", dict(payload))
+            stream = await backend.inference_stream(
+                live_artifact(), "/v1/chat/completions", {**payload, "stream": True}
+            )
+            sent = [chunk async for chunk in stream.chunks]
+        finally:
+            await server.close()
+        streamed = fold_stream(stream_events(sent))
+        assert streamed is not None
+        return buffered["choices"][0]["message"], streamed["choices"][0]["message"]
+
+    buffered, streamed = asyncio.run(run())
+    split = (buffered.get("reasoning_content"), buffered["content"])
+    assert split == (streamed.get("reasoning_content"), streamed["content"])
+    assert split == (("work", "answer") if pre_opened else (None, text))
+
+
+@pytest.mark.unit
+def test_a_stream_that_does_not_reconcile_logs_a_warning_with_its_request_ids(caplog) -> None:
+    backend = SGLangInferenceHandler("http://engine.invalid", model_path="model", tokenizer=FakeTokenizer())
+    relay = ChatStreamRelay(_AnthropicEventWriter("msg-1", model="model", input_tokens=1), None)
+    relay.piece("text", "streamed")
+    response = {"choices": [{"message": {"content": "completed"}, "meta_info": {"id": "rid-7"}}]}
+
+    with caplog.at_level("WARNING", logger="reef.inference.chat"), pytest.raises(ValueError, match="differs"):
+        backend._finish_frames(None, relay, response, "chatcmpl-1", "msg-1", 0)
+    assert "chatcmpl-1" in caplog.text and "rid-7" in caplog.text
 
 
 @pytest.mark.unit
@@ -1595,10 +1662,12 @@ def test_chat_facade_splits_reasoning_out_of_visible_content(tmp_path, split_rea
         server = TestServer(app)
         await server.start_server()
         try:
+            # The fake tokenizer cannot show the template's open <think>: the handler is told that it pre-opens.
             backend = ConfiguredHandler(
                 str(server.make_url("")).rstrip("/"),
                 model_path="model",
                 tokenizer=FakeTokenizer(),
+                force_reasoning=True,
             )
             response = await backend.inference(
                 local_artifact(tmp_path),

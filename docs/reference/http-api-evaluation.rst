@@ -175,7 +175,9 @@ Completions), ``max_output_tokens`` (Responses), and ``max_tokens`` or ``model_c
 which the reply does not tell apart; it counts. A Responses call that would pass the context window gets an error, not
 a reply, so it does not count.
 
-A rollout waits for capacity from 30 seconds, doubling to 10 minutes, without using an attempt. A call refused with
+A rollout that finds no sandbox capacity waits from 30 seconds, doubling to 10 minutes, without using an attempt. It
+shows as ``waiting`` and takes no place of ``max_concurrent_rollouts``, so another ready rollout of the evaluation runs
+meanwhile; after its wait, it runs again when the limit lets it. A cancel ends it as cancelled. A call refused with
 429 runs again up to five attempts, after ``Retry-After``, within 60 seconds and the inference timeout; a 502, 503,
 504 or an answer cut before its first byte, up to four. The service fails a call that answers 5xx. It also fails a
 call that answers 200 without a complete answer. A complete answer reaches its terminal event, which sets the

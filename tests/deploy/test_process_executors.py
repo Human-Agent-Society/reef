@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from tests.support.polling import written_pid
 
 from reef.config.loading import DeployConfigError
 from reef.deploy.execution import process_executor_config, validate_processes
@@ -216,12 +217,9 @@ def test_remote_service_dies_when_its_owner_lease_closes(tmp_path, ignores_term)
     worker = RayProcessWorker({}, [{"name": "prm", "command": command}], tmp_path, 10, tmp_path / "config.yaml")
     try:
         worker.start()
-        deadline = time.monotonic() + 10
-        while not pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert pid_file.exists()
-        child_pid = int(pid_file.read_text())
+        child_pid = written_pid(pid_file)
         os.close(worker._leases.pop())
+        deadline = time.monotonic() + 10
         while worker.status()["prm"] is None and time.monotonic() < deadline:
             time.sleep(0.05)
         assert worker.status()["prm"] is not None

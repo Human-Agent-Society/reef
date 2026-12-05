@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import pytest
+from tests.support.polling import written_pid
 
 from reef.execution import owner_guard
 
@@ -36,15 +37,6 @@ def start_guard(*options: str) -> tuple[subprocess.Popen[bytes], int]:
     finally:
         os.close(read_fd)
     return guard, write_fd
-
-
-def written_pid(path: Path) -> int:
-    deadline = time.monotonic() + 10
-    while not path.exists() or not path.read_text():
-        if time.monotonic() > deadline:
-            raise TimeoutError(f"no process ID in {path}")
-        time.sleep(0.01)
-    return int(path.read_text())
 
 
 def gone(pid: int) -> bool:

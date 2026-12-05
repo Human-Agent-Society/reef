@@ -39,6 +39,11 @@ from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import TrainingCommit
 
+#: The longest wait for a part of a proxied stream. It only ends a test that would hang: the order in which the
+#: upstream writes and the test reads proves when the proxy forwards. On a busy machine one frame can take more
+#: than two seconds.
+STREAM_WAIT_SECONDS = 10.0
+
 
 class ContractInferenceHandler(InferenceHandler):
     def __init__(self, handler) -> None:
@@ -464,19 +469,23 @@ def test_http_app_forwards_inference_stream_before_upstream_finishes(tmp_path) -
                 assert response.headers["X-Upstream-Response"] == "preserved"
                 assert "x-reef-agent-record-id" not in response.headers
 
-                first = await asyncio.wait_for(response.content.readexactly(len(first_chunk)), timeout=1)
+                first = await asyncio.wait_for(
+                    response.content.readexactly(len(first_chunk)), timeout=STREAM_WAIT_SECONDS
+                )
                 assert first == first_chunk
                 assert dispatcher.get_or_create_scenario("chat").records.replay("chat") == ()
 
                 finish_upstream.set()
-                metadata_frame = await asyncio.wait_for(response.content.readuntil(b"\n\n"), timeout=1)
+                metadata_frame = await asyncio.wait_for(
+                    response.content.readuntil(b"\n\n"), timeout=STREAM_WAIT_SECONDS
+                )
                 metadata = json.loads(metadata_frame.removeprefix(b"data: "))
                 agent_record_id = metadata["reef"]["agent_record_id"]
 
                 records = dispatcher.get_or_create_scenario("chat").records.replay("chat")
                 assert len(records) == 1
                 assert records[0].agent_record_id == agent_record_id
-                assert await asyncio.wait_for(response.read(), timeout=1) == final_chunk
+                assert await asyncio.wait_for(response.read(), timeout=STREAM_WAIT_SECONDS) == final_chunk
                 assert records[0].payload["response"]["stream"] is True
                 assert records[0].payload["response"]["complete"] is True
                 assert records[0].payload["response"]["status"] == 200
@@ -548,7 +557,9 @@ def test_responses_stream_is_forwarded_and_attaches_its_receipt_to_response_comp
         await response.write(delta)
         await response.write(completed + (b"data: [DONE]\n\n" if tail == "done" else b""))
         if tail == "open":
-            await asyncio.wait_for(release.wait(), 5)
+            # The upstream keeps the stream open until the test has read the body: the proxy must end it at
+            # response.completed.
+            await release.wait()
         return response
 
     async def run() -> None:
@@ -557,7 +568,7 @@ def test_responses_stream_is_forwarded_and_attaches_its_receipt_to_response_comp
             response = await client.post("/v1/responses", headers={"x-reef-scenario": "chat"}, json=payload)
             assert response.status == 200
             try:
-                body = await asyncio.wait_for(response.read(), 2)
+                body = await asyncio.wait_for(response.read(), STREAM_WAIT_SECONDS)
             finally:
                 release.set()
             assert body.startswith(delta)

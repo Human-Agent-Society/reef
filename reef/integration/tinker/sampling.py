@@ -9,7 +9,9 @@ the loss mask, the sampled log probabilities and, when asked, the sampler's top-
 A request that names no reply limit may reply up to the rest of the model's context window, as on an
 OpenAI-compatible server, or ``DEFAULT_MAX_TOKENS`` when the sampler does not know the window. ``sample_chat``
 splits each reply into its reasoning and its answer as the token-native chat handlers do
-(``reef.core.reasoning``), so the answer's ``reasoning_content`` carries the reasoning of a thinking model.
+(``reef.core.reasoning``), so the answer's ``reasoning_content`` carries the reasoning of a thinking model. A request
+that ends with an assistant message is a prefill: the reply continues it, and a think tag in it decides whether the
+reply starts in reasoning.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.errors import UpstreamStatusError
-from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, is_reasoning_pre_opened, split_reasoning
+from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.integration.tinker.service import close_service, served_context_windows, tinker_sdk
 
 #: The reply length of a request that names none, when the sampler does not know the model's context window.
@@ -357,9 +359,15 @@ def sample_chat(
     *,
     model: str,
     runtime_load_id: str,
+    closing_tag_warning: ClosingTagWarning,
     topk_logprobs: int = 0,
 ) -> dict[str, Any]:
     """Answer one OpenAI text chat request from ``sampler_path`` (None: the base model), with its training capture.
+
+    The reply starts in reasoning when ``is_reasoning_pre_opened`` says so for the rendered prompt's tail and, for a
+    request that ends with an assistant message, that message's content: the prefill that the reply continues.
+    ``split_reasoning`` then splits it, and ``closing_tag_warning`` reads it. The training capture keeps every sampled
+    token, whatever the split.
 
     A positive ``topk_logprobs`` records the sampler's top ``topk_logprobs`` log probabilities at each sampled
     token in the capture (``topk_indices``, ``topk_log_probs``). Those must be the log probabilities that the
@@ -394,6 +402,14 @@ def sample_chat(
         else:
             params["max_tokens"] = window - len(prompt)
     result = sampler.sample(sampler_path, prompt, params, topk_logprobs=topk_logprobs)
-    pre_opened = is_reasoning_pre_opened(sampler.decode(prompt[-PROMPT_TAIL_TOKEN_COUNT:], skip_special_tokens=False))
-    reasoning, content = split_reasoning(sampler.decode(result.tokens), pre_opened=pre_opened)
-    return chat_completion(payload.get("model", model), messages, prompt, result, content, runtime_load_id, reasoning)
+    pre_opened = is_reasoning_pre_opened(
+        sampler.decode(prompt[-PROMPT_TAIL_TOKEN_COUNT:], skip_special_tokens=False),
+        prefill=messages[-1]["content"] if messages[-1]["role"] == "assistant" else "",
+    )
+    text = sampler.decode(result.tokens)
+    reasoning, content = split_reasoning(text, pre_opened=pre_opened)
+    response = chat_completion(
+        payload.get("model", model), messages, prompt, result, content, runtime_load_id, reasoning
+    )
+    closing_tag_warning.check(text, pre_opened=pre_opened, request_id=response["id"])
+    return response
