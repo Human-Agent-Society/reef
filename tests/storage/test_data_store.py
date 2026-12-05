@@ -646,10 +646,12 @@ def test_maintain_moves_a_task_item_to_its_current_digest_and_keeps_its_uses(sto
     metadata = {"kind": "task", "scenarios": {"coding": "train"}}
     assert store.create("acme", [NewItem(task.name, task, metadata)])[0].digest == current
     assert store.task_digest_cursor() == item.sequence
-    assert store.move_task_digests(10) == 0
+    assert store.move_task_digests(60) == 0
 
 
-def test_moving_task_digests_passes_an_item_at_its_current_digest_and_one_without_files(store, tmp_path):
+def test_moving_task_digests_passes_an_item_at_its_current_digest_and_one_without_files(store, tmp_path, monkeypatch):
+    # One item at a time, so that the pass reads three batches.
+    monkeypatch.setattr(data_module, "TASK_DIGEST_MOVE_BATCH", 1)
     current = tmp_path / "current"
     (current / "add").mkdir(parents=True)
     (current / "add" / "task.toml").write_text("")
@@ -659,11 +661,13 @@ def test_moving_task_digests_passes_an_item_at_its_current_digest_and_one_withou
     shutil.rmtree(store.task_files.scenario_directory(task_partition("acme")) / lost.digest)
     moving, task = older_task_item(store, tmp_path)
 
-    assert store.move_task_digests(10) == 1
+    assert store.move_task_digests(60) == 1
     assert store.read("acme", "add").digest == kept.digest
     assert store.read("acme", "lost").digest == lost.digest
     assert store.read("acme", "fix-bug").digest == files_digest(task)
     assert store.task_digest_cursor() == moving.sequence
+    # A pass with no time left moves nothing and leaves the cursor.
+    assert store.move_task_digests(0) == 0 and store.task_digest_cursor() == moving.sequence
     # A move names the digest that the item still has, so a stale one changes nothing.
     assert store.move_task_digest("acme", "fix-bug", moving.digest, kept.digest) is False
 
