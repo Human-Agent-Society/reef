@@ -37,7 +37,7 @@ from urllib.parse import quote
 import aiohttp
 
 from reef.core.values import JsonValue
-from reef.storage.data.tasks import task_directory_digest
+from reef.storage.data.tasks import TaskStoreError, task_directory_digest
 
 #: The states of a run, and those in which it ended.
 RUN_STATES = frozenset({"queued", "running", "finished", "failed", "cancelled"})
@@ -113,12 +113,16 @@ class PublishedTask:
 
     def unpack(self, archive: bytes, directory: Path) -> Path:
         with tempfile.TemporaryDirectory(dir=directory) as staging:
-            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
-                if {member.name.split("/", 1)[0] for member in tar.getmembers()} != {self.name}:
-                    raise GenerationServiceError(f"the archive of the task {self.name} holds another directory")
-                tar.extractall(staging, filter="data")
-            unpacked = Path(staging) / self.name
-            computed = task_directory_digest(unpacked)
+            try:
+                with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+                    if {member.name.split("/", 1)[0] for member in tar.getmembers()} != {self.name}:
+                        raise GenerationServiceError(f"the archive of the task {self.name} holds another directory")
+                    tar.extractall(staging, filter="data")
+                unpacked = Path(staging) / self.name
+                computed = task_directory_digest(unpacked)
+            except (tarfile.TarError, TaskStoreError) as error:
+                # An unreadable archive, or a task with a link or a special file, is no revision of the task.
+                raise GenerationServiceError(f"the archive of the task {self.name} is not a task: {error}") from error
             if self.digest not in (computed.hexdigest(), computed.content.hexdigest()):
                 raise GenerationServiceError(f"the downloaded files of task {self.name} do not match its publication")
             return unpacked.rename(directory / self.name)

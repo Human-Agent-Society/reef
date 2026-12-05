@@ -48,12 +48,16 @@ generator writes the next attempt, so the next start makes a new run. The servic
 as long as a generation can start again.
 
 A start that the service refuses because the workspace has its most queued and running runs (429) waits in
-``pending/<generation>`` and is tried again at each look of a collection.
+``pending/<generation>`` and is tried again at each look of a collection. A pending start that cannot start fails
+only its own generation: another refusal (4xx), for example a conflict (409) after ``spec``, ``params`` or ``targets``
+changed under one request ID, ends the start of an earlier generation, whose sessions the stage gives to a later
+round. A start that failed for a reason that can pass stays pending.
 
 Older records: a ``run`` record of only ``{run_id}`` reads its tasks from ``stage``, and its tasks that went out under
 ``delivered/<task name>`` are not delivered again. A ``starting/<generation>`` record of an older start without a
-``run`` record cannot name the run that the service queued: the generation raises an error until an operator writes
-the verified ``run/<generation>`` record.
+``run`` record cannot name a run that the service queued (``OlderStartError``). Its generation fails, and its start
+waits, until an operator writes the verified ``run/<generation>`` record, or removes ``starting/<generation>`` when
+the service queued no run for it (as after a 429).
 """
 
 from __future__ import annotations
@@ -101,6 +105,12 @@ SOURCE_NAME = "traffic"
 DEFAULT_MAX_SOURCE_BYTES = 15 * 1024**2
 #: The wait after a run of this generation ended before it published a task, before the next attempt starts a run.
 FAILED_START_SECONDS = 600.0
+
+
+class OlderStartError(RuntimeError):
+    """A generation has a ``starting/<generation>`` record of an older version of the generator and no run record, so
+    the generator cannot tell whether the service queued a run for it. ``started_run`` raises it; an operator resolves
+    it (the module docstring)."""
 
 
 def start_request_id(generator: str, source: Mapping[str, JsonValue], attempt: int) -> str:
@@ -238,9 +248,9 @@ class TrafficTaskGenerator(TaskGenerator):
         if (document := self.state.read(f"run/{generation:05d}")) is not None:
             return await self.service.run(json.loads(document)["run_id"])
         if self.state.read(f"starting/{generation:05d}") is not None:
-            raise RuntimeError(
+            raise OlderStartError(
                 f"generation {generation} has an older start record that names no run: write its verified run ID "
-                f"to run/{generation:05d}"
+                f"to run/{generation:05d}, or remove starting/{generation:05d} if the service queued no run for it"
             )
         attempt = json.loads(self.state.read(f"attempt/{generation:05d}") or '{"attempt": 0}')["attempt"]
         source: dict[str, JsonValue] = {
@@ -270,21 +280,38 @@ class TrafficTaskGenerator(TaskGenerator):
         )
         return run
 
-    async def start_pending(self) -> int:
-        """Start the run of each generation that waits for one, oldest first, and return how many still wait. A
-        start that the service refuses because the workspace has its most queued and running runs (429) waits for
-        the next look, and the runs that work meanwhile give their tasks."""
+    async def start_pending(self, current: int) -> int:
+        """Start the run of each generation that waits for one, oldest first, and return how many still wait to
+        start, not counting those that wait for an operator. A start that the service refuses because the workspace
+        has its most queued and running runs (429) waits for the next look, and the runs that work meanwhile give
+        their tasks. A start that fails otherwise raises its error for the generation ``current`` only; the start of
+        another generation does not stop this one's: a refusal (4xx) ends that start, a failure that can pass leaves
+        it pending, and an ``OlderStartError`` leaves it pending for an operator."""
+        for_operator = 0
         for key in sorted(self.state.keys("pending/")):
             generation = int(key.removeprefix("pending/"))
             try:
                 await self.started_run(generation, json.loads(self.state.read(key) or "{}"))
             except GenerationServiceError as error:
-                if "(429)" not in str(error):
+                if "(429)" in str(error):
+                    logger.info("generation %d waits for a free run of the workspace", generation)
+                    break
+                if generation == current:
                     raise
-                logger.info("generation %d waits for a free run of the workspace", generation)
-                break
+                if "was refused (" in str(error):
+                    logger.error("the start of generation %d was refused, and ends: %s", generation, error)
+                    self.state.remove(key)
+                else:
+                    logger.warning("the start of generation %d waits for the next look: %s", generation, error)
+                continue
+            except OlderStartError as error:
+                if generation == current:
+                    raise
+                logger.error("the start of generation %d waits for an operator: %s", generation, error)
+                for_operator += 1
+                continue
             self.state.remove(key)
-        return len(self.state.keys("pending/"))
+        return len(self.state.keys("pending/")) - for_operator
 
     async def collected(self, generation: int, *, wait: bool) -> tuple[HarborTask, ...]:
         """The tasks that the runs published and no generation took yet. With ``wait``, once ``min_tasks`` of them
@@ -294,7 +321,7 @@ class TrafficTaskGenerator(TaskGenerator):
         while True:
             fresh: dict[str, list[PublishedTask]] = {}
             ended: dict[str, str] = {}
-            working = await self.start_pending()  # a run that waits to start is work to come
+            working = await self.start_pending(generation)  # a run that waits to start is work to come
             for key in sorted(self.state.keys("run/")):
                 run_generation = key.removeprefix("run/")
                 if self.state.read(f"done/{run_generation}") is not None:

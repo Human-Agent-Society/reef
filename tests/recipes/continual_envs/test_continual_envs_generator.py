@@ -161,9 +161,12 @@ def test_an_older_start_record_without_a_run_needs_its_verified_run_id(tmp_path:
     generator = traffic_generator(tmp_path, service)
     generator.state.write("starting/00002", json.dumps({"requested_at": 1000.0}))
     window = request(*session("a", 0.0), generation=2)
-    with pytest.raises(RuntimeError, match="older start record"):
+    with pytest.raises(generator_module.OlderStartError, match="older start record"):
         asyncio.run(generator.generate(window))
     assert service.started == []
+    # The start of generation 2 waits for an operator, and does not stop a later generation.
+    assert len(asyncio.run(generator.generate(request(*session("b", 0.0), generation=3)))) == 1
+    assert generator.state.read("pending/00002") is not None and len(service.started) == 1
     run = asyncio.run(
         service.start(
             request_id="older",
@@ -176,7 +179,32 @@ def test_an_older_start_record_without_a_run_needs_its_verified_run_id(tmp_path:
     )
     # An operator writes the run record of an older version.
     generator.state.write("run/00002", json.dumps({"run_id": run.run_id}))
-    assert len(asyncio.run(generator.generate(window))) == 1 and len(service.started) == 1
+    assert len(asyncio.run(generator.generate(window))) == 1 and len(service.started) == 2
+    assert generator.state.read("pending/00002") is None
+
+
+def test_a_conflict_after_a_config_change_fails_only_its_own_generation(tmp_path: Path) -> None:
+    class LostReply(MemoryGenerationService):
+        lost = False
+
+        async def start(self, **body):
+            run = await super().start(**body)
+            if not self.lost:
+                self.lost = True
+                raise generator_module.GenerationServiceError("POST /runs did not reach the generation service")
+            return run
+
+    service = LostReply()
+    window = request(*session("a", 0.0), generation=2)
+    with pytest.raises(generator_module.GenerationServiceError):
+        asyncio.run(traffic_generator(tmp_path, service).generate(window))
+    # The spec changed: the same request ID with another body is refused, and only generation 2 fails.
+    changed = traffic_generator(tmp_path, service, spec="terminal-failures@2")
+    with pytest.raises(generator_module.GenerationServiceError, match="409"):
+        asyncio.run(changed.generate(window))
+    assert len(asyncio.run(changed.generate(request(*session("b", 0.0), generation=3)))) == 1
+    # The refusal ended the start of generation 2: a later look does not send it again.
+    assert changed.state.read("pending/00002") is None and len(service.started) == 2
 
 
 @pytest.mark.parametrize("end_state", ["failed", "cancelled"])

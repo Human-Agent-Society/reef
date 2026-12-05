@@ -7,7 +7,12 @@ from pathlib import Path
 
 from tests.support.task_service_stubs import task_for
 
-from recipes.beta.continual_envs.generation_service import GenerationRun, GenerationService, PublishedTask
+from recipes.beta.continual_envs.generation_service import (
+    GenerationRun,
+    GenerationService,
+    GenerationServiceError,
+    PublishedTask,
+)
 from reef.core import AgentRecord, RequestType
 from reef.core.tasks import write_harbor_task
 from reef.core.values import JsonValue
@@ -61,7 +66,8 @@ class MemoryGenerationService(GenerationService):
     its source, whose source record is that folder. With ``publish_per_read``, a running run publishes so many more
     of its tasks at each read, else all of them at once. ``end_state`` is the state that a run ends in; a run that
     ended keeps its end state. A run's progress is its reads, or always the same with ``stalled``. A start with a
-    request ID that an earlier start had gives the run of that start (``receipts``), as the Platform does. Each task
+    request ID that an earlier start had gives the run of that start (``receipts``), as the Platform does, and is
+    refused (409) when its body differs. Each task
     is the build item of its name, and its receipt has the digest ``"a" * 64``.
     """
 
@@ -97,6 +103,14 @@ class MemoryGenerationService(GenerationService):
     ) -> GenerationRun:
         if request_id in self.receipts:
             run_id = self.receipts[request_id]
+            (first,) = [started for started in self.started if started["request_id"] == request_id]
+            if (first["spec"], first["generator"], first["sources"], first["params"]) != (
+                spec,
+                generator,
+                [dict(source) for source in sources],
+                dict(params),
+            ):
+                raise GenerationServiceError("POST /runs was refused (409): the request ID has another body")
             return GenerationRun(run_id, self.ended.get(run_id, "queued"), "", 100.0)
         run_id = f"run-{len(self.started) + 1}"
         self.receipts[request_id] = run_id

@@ -13,7 +13,11 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from recipes.beta.continual_envs import generation_service
-from recipes.beta.continual_envs.generation_service import GenerationServiceError, PlatformGenerationService
+from recipes.beta.continual_envs.generation_service import (
+    GenerationServiceError,
+    PlatformGenerationService,
+    PublishedTask,
+)
 from reef.storage.data.tasks import TaskDirectoryDigest
 
 RUN = {"id": "run-1", "state": "queued", "error": None, "created_at": 1700000000.5}
@@ -260,3 +264,22 @@ def test_an_archive_with_another_directory_is_refused(tmp_path: Path, monkeypatc
     monkeypatch.setattr(FakePlatform, "signed", other)
     with pytest.raises(GenerationServiceError, match="holds another directory"):
         served(platform, lambda service: service.download_task(published, tmp_path))
+
+
+def linked_archive(name: str) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        link = tarfile.TarInfo(f"{name}/instruction.md")
+        link.type, link.linkname = tarfile.SYMTYPE, "other.md"
+        tar.addfile(link)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("archive", ["link", "unreadable"])
+def test_an_archive_that_is_not_a_task_is_a_download_failure(tmp_path: Path, archive: str) -> None:
+    published = PublishedTask(**receipt("fail-000000000001__a", "seed-1"))
+    data = linked_archive(published.name) if archive == "link" else b"not a tar.gz"
+    # The generator leaves a task whose download fails for a later collection, and goes on.
+    with pytest.raises(GenerationServiceError, match="is not a task"):
+        published.unpack(data, tmp_path)
+    assert list(tmp_path.iterdir()) == []
