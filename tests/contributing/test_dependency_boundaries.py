@@ -370,7 +370,7 @@ def test_checkpoint_storage_import_does_not_require_ray() -> None:
     _assert_isolated_import(
         "import sys; sys.modules['ray'] = None; "
         "from reef.train.slime_backend.reef_adapters import RetentionSettings; "
-        "from reef.inference import recovery; "
+        "from reef.inference.engines import recovery; "
         "from reef.train.slime_backend.reef_adapters.training_job import storage"
     )
 
@@ -594,7 +594,7 @@ def test_inference_recovery_requires_no_model_framework() -> None:
     _assert_isolated_import(
         "import sys; "
         "sys.modules.update(dict.fromkeys(('ray', 'torch', 'slime', 'sglang', 'megatron'))); "
-        "from reef.inference.recovery import InferenceControl"
+        "from reef.inference.engines.recovery import InferenceControl"
     )
 
 
@@ -603,7 +603,7 @@ def test_inference_contracts_import_only_lower_contracts_and_no_backend() -> Non
     # contract depend on an integration or on a module above it.
     allowed = {
         "interfaces.py": (),
-        "recovery.py": (),
+        "engines/recovery.py": (),
         "residency.py": ("reef.inference.interfaces",),
         "deployment.py": ("reef.inference.interfaces",),
         "registry.py": ("reef.inference.interfaces",),
@@ -638,10 +638,10 @@ def test_inference_backends_never_import_training_implementations() -> None:
 def test_inference_and_training_contracts_import_without_loading_backends() -> None:
     _assert_isolated_import(
         "import sys; "
-        "sys.modules.update(dict.fromkeys(('ray', 'torch', 'slime', 'sglang', 'megatron', 'reef.inference.sglang'))); "
+        "sys.modules.update(dict.fromkeys(('ray', 'torch', 'slime', 'sglang', 'megatron', 'reef.inference.engines.sglang'))); "
         "import reef.inference; from reef.inference import registry, serving; from reef.train import component; "
         "assert not [name for name in sys.modules "
-        "if name.startswith(('reef.inference.sglang.', 'reef.train.slime_backend'))]"
+        "if name.startswith(('reef.inference.engines.sglang.', 'reef.train.slime_backend'))]"
     )
 
 

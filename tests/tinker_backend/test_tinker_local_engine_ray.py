@@ -274,7 +274,7 @@ def control_plane(tmp_path, monkeypatch, url, repository):
             "model-path": MODEL,
             "backend": ENGINE,
             "num-gpus": 2,
-            "handler-factory": "reef.inference.sglang.chat:SGLangInferenceHandler",
+            "handler-factory": "reef.inference.engines.sglang.chat:SGLangInferenceHandler",
             "remote": {"url": url},
         },
         "training": {

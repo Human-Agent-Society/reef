@@ -117,7 +117,7 @@ reef = "reef.cli:main"
 reef-native = "reef.harness.runners.native.__main__:main"
 
 [project.entry-points."sglang.srt.plugins"]
-reef = "reef.inference.sglang.plugin:install_sglang_plugin"
+reef = "reef.inference.engines.sglang.plugin:install_sglang_plugin"
 
 [tool.setuptools]
 include-package-data = true

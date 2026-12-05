@@ -25,6 +25,8 @@ from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat, WeightFiles
 from reef.inference import deployment as deployment_module
 from reef.inference.checkpoint_slots import CheckpointSlotsRuntime
 from reef.inference.deployment import InferenceConnection, InferenceService
+from reef.inference.engines.sglang.chat import SGLangInferenceHandler
+from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.inference.http import ProviderRequestHeaders
 from reef.inference.interfaces import (
     FixedEngineClients,
@@ -41,8 +43,6 @@ from reef.inference.remote.server import RemoteInferenceServer
 from reef.inference.remote.service import RemoteControl, RemoteInferenceBackend, RemoteInferenceService
 from reef.inference.residency import AdapterCapacityExhaustedError, adapter_name
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime
-from reef.inference.sglang.chat import SGLangInferenceHandler
-from reef.inference.vllm.chat import VLLMInferenceHandler
 
 CONTROL_TOKEN = "control-secret"
 ADAPTER = ArtifactFormat("adapter", 16, ("all",))

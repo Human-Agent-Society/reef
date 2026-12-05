@@ -435,7 +435,7 @@ jobs:
           source_root = Path(os.environ["GITHUB_WORKSPACE"])
           expected_backend_files = {
               str(path.relative_to(source_root))
-              for directory in ("reef/train/slime_backend", "reef/inference/sglang")
+              for directory in ("reef/train/slime_backend", "reef/inference/engines/sglang")
               for path in (source_root / directory).rglob("*")
               if path.suffix in {".cu", ".md", ".py"}
           }
@@ -454,7 +454,7 @@ jobs:
           assert {
               entry.value for entry in reef.entry_points
               if entry.group == "sglang.srt.plugins" and entry.name == "reef"
-          } == {"reef.inference.sglang.plugin:install_sglang_plugin"}
+          } == {"reef.inference.engines.sglang.plugin:install_sglang_plugin"}
           inference = {
               canonicalize_name(requirement.name)
               for requirement in requirements

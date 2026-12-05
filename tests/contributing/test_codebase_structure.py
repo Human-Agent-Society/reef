@@ -134,7 +134,7 @@ SERVICE_WORKERS = {
     "reef/train/service/worker.py": "training",
     "reef/evaluation/service/worker.py": "evaluation",
 }
-#: The module of each role that every serving engine under ``reef/inference/`` has.
+#: The module of each role that every serving engine under ``reef/inference/engines/`` has.
 ENGINE_ROLES = {"backend", "chat", "config", "control", "engine", "launch", "process", "service", "worker"}
 
 #: The modules that every weight-training backend has, each with the same name (RFC #1867).
@@ -187,7 +187,7 @@ def test_the_sql_package_has_one_subpackage_for_each_store() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("engine", ["sglang", "vllm"])
 def test_each_serving_engine_has_a_module_for_each_role(engine: str) -> None:
-    modules = {path.stem for path in (REPO_ROOT / "reef/inference" / engine).glob("*.py")}
+    modules = {path.stem for path in (REPO_ROOT / "reef/inference/engines" / engine).glob("*.py")}
     assert ENGINE_ROLES - modules == set()
 
 

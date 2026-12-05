@@ -54,9 +54,8 @@
 <text x="557" y="510" font-size="13" fill="#59636e">harness/</text>
 <rect x="120" y="624" width="157" height="128" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
 <text x="134" y="646" font-size="14" font-weight="600" fill="#1f2328">inference</text>
-<text x="134" y="668" font-size="13" fill="#59636e">sglang/</text>
-<text x="134" y="686" font-size="13" fill="#59636e">vllm/</text>
-<text x="134" y="704" font-size="13" fill="#59636e">remote/</text>
+<text x="134" y="668" font-size="13" fill="#59636e">engines/</text>
+<text x="134" y="686" font-size="13" fill="#59636e">remote/</text>
 <rect x="289" y="624" width="157" height="128" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
 <text x="303" y="646" font-size="14" font-weight="600" fill="#1f2328">routing</text>
 <text x="303" y="668" font-size="13" fill="#59636e">managed/</text>

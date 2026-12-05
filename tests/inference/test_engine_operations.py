@@ -17,18 +17,18 @@ from tests.support.stub_engine import bare_worker
 from reef.core.weight_layout import WeightFiles
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
-from reef.inference import engine_worker
 from reef.inference.deployment import InferenceConnection
-from reef.inference.engine_control import EngineInferenceBackend, EngineInferenceService
-from reef.inference.engine_worker import EngineSlots, EngineWorker
-from reef.inference.sglang.backend import SGLangInferenceBackend
-from reef.inference.sglang.config import SGLangSettings
-from reef.inference.sglang.service import SGLangInferenceService
-from reef.inference.sglang.worker import SGLangWorker
-from reef.inference.vllm.backend import VLLMInferenceBackend
-from reef.inference.vllm.config import VLLMSettings
-from reef.inference.vllm.service import VLLMInferenceService
-from reef.inference.vllm.worker import VLLMWorker
+from reef.inference.engines import worker as engine_worker
+from reef.inference.engines.control import EngineInferenceBackend, EngineInferenceService
+from reef.inference.engines.sglang.backend import SGLangInferenceBackend
+from reef.inference.engines.sglang.config import SGLangSettings
+from reef.inference.engines.sglang.service import SGLangInferenceService
+from reef.inference.engines.sglang.worker import SGLangWorker
+from reef.inference.engines.vllm.backend import VLLMInferenceBackend
+from reef.inference.engines.vllm.config import VLLMSettings
+from reef.inference.engines.vllm.service import VLLMInferenceService
+from reef.inference.engines.vllm.worker import VLLMWorker
+from reef.inference.engines.worker import EngineSlots, EngineWorker
 
 
 @dataclass(frozen=True)

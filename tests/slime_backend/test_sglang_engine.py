@@ -11,15 +11,15 @@ from pathlib import Path
 import pytest
 
 from reef.core.weight_layout import ArtifactFormat
-from reef.inference.remote.runtime import serving_engine_config
-from reef.inference.sglang import plugin as sglang_plugin
-from reef.inference.sglang.config import SGLangSettings
-from reef.inference.sglang.lora_schema import adapter_scoped_prefix_cache_supported
-from reef.inference.sglang.plugin import (
+from reef.inference.engines.sglang import plugin as sglang_plugin
+from reef.inference.engines.sglang.config import SGLangSettings
+from reef.inference.engines.sglang.lora_schema import adapter_scoped_prefix_cache_supported
+from reef.inference.engines.sglang.plugin import (
     REEF_SGLANG_PLUGIN_ENV,
     install_colocated_retract_offload,
     install_runtime_load_id_updates,
 )
+from reef.inference.remote.runtime import serving_engine_config
 from reef.train.slime_backend.reef_adapters.worker_hooks import reef_rollout_env_vars
 
 
@@ -78,7 +78,7 @@ def _load_sglang_engine_module(monkeypatch: pytest.MonkeyPatch):
     raw_engine.SGLangEngine = BaseEngine  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "slime.backends.sglang_utils.sglang_engine", raw_engine)
 
-    path = Path(__file__).parents[2] / "reef" / "inference" / "sglang" / "engine.py"
+    path = Path(__file__).parents[2] / "reef" / "inference" / "engines" / "sglang" / "engine.py"
     spec = importlib.util.spec_from_file_location("_reef_test_sglang_engine", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

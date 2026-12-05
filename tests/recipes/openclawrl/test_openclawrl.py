@@ -710,7 +710,7 @@ def test_truncated_reasoning_never_comes_back_as_the_reply() -> None:
     cap, not an answer. Handing it back as content is what makes a judge score
     chain-of-thought as the agent's reply.
     """
-    from reef.inference.sglang.chat import SGLangInferenceHandler
+    from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 
     truncated = "Okay, the user wants me to solve this. First I should read the file"
     leaked, _ = SGLangInferenceHandler._assistant_message(truncated, None)
