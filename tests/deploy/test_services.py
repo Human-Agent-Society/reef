@@ -41,9 +41,10 @@ from reef.artifact.sources import ArtifactSources, DirectorySource
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.data_service import DataJob, DataWorker
 from reef.control.operations.data_transfer import ArchiveWriters
+from reef.control.operations.evaluation_reads import EvaluationReads
+from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.scenario_files import artifact_directory
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects, scenario_components
 from reef.control.trainers.job_loop import JobLoopState
@@ -831,7 +832,7 @@ def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_ev
         with ThreadPoolExecutor(2) as pool:
             reads = [pool.submit(data.list_artifacts, "math") for _ in range(2)]
             assert started.wait(20)
-            assert ArtifactEvaluations(data).summaries_json("math") == []
+            assert EvaluationReads(data, EvaluationResults(data)).summaries_json("math") == []
             with data.locked_scenario("math", wait_for_newest_commit=False) as current:
                 assert current is behind
             assert not any(read.done() for read in reads)

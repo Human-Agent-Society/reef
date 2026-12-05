@@ -39,13 +39,14 @@ from reef.control.operations.artifact_evaluations import (
     RetrySelectionConflictError,
 )
 from reef.control.operations.data import DataAccess
-from reef.control.operations.evaluation_reads import CALLS_SETTLE_SECONDS
+from reef.control.operations.evaluation_reads import CALLS_SETTLE_SECONDS, EvaluationReads
 from reef.control.operations.evaluation_results import (
     CANCELLED_ERROR,
     FAILURE_CHECK_ROLLOUTS,
     FAILURES_ERROR,
     ROLLOUTS_LOST_ERROR,
     STOPPED_ERROR,
+    EvaluationResults,
     rollout_work,
 )
 from reef.control.scenario.live_objects import LiveObjects
@@ -357,6 +358,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), factory, live=LiveObjects(runtime=ArtifactRuntime()))
     evaluations = ArtifactEvaluations(dispatcher, pin_task_files=True)
+    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
     original_append = dispatcher.queue.append
     restored_body: dict[str, object] = {}
     accepted_digest = ""
@@ -381,7 +383,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
                 patch.setattr(dispatcher.queue, "append", interrupt)
                 with pytest.raises(RuntimeError, match="control stopped"):
                     evaluations.start("s", restored_body)
-            [stored] = evaluations.newest("s")
+            [stored] = evaluation_reads.newest("s")
             if interruption == "after_append":
                 replay = evaluations.start("s", restored_body)
                 assert replay.evaluation_id == stored.evaluation_id
@@ -1492,7 +1494,7 @@ def test_collection_average_controls_progress_and_activation(
                         for row in kept["benchmarks"]
                     ]
                     store.keep_ended_progress(evaluation_id, stored.finished_at, {**older, "mean_score": 1.0})
-                later = ArtifactEvaluations(dispatcher)
+                later = EvaluationReads(dispatcher, EvaluationResults(dispatcher))
                 progress = later.status_json("s", [stored], score_levels=True)[0]["progress"]
                 assert progress["mean_score"] is None
                 for counts in (progress, *progress["benchmarks"]):
@@ -1910,6 +1912,7 @@ def test_retry_expected_attempts_keeps_peers_and_does_not_repeat_later_failures(
 def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     evaluations = ArtifactEvaluations(dispatcher)
+    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
     queue = dispatcher.queue
 
     async def run() -> None:
@@ -1932,7 +1935,7 @@ def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(tmp
             peer = queue.take(EVALUATIONS_QUEUE, "peer", [EVALUATION_ROLLOUT_KIND])
             evaluations.results.settle("s", evaluation_id)
             queue.delete_final(finished_before=time.time() + 1)
-            before = evaluations.get("s", evaluation_id)
+            before = evaluation_reads.get("s", evaluation_id)
             assert before.state == "running"
             with pytest.raises(RetrySelectionConflictError):
                 evaluations.retry("s", evaluation_id, {"max_concurrent_rollouts": 2}, expected_attempts=expected)
@@ -1946,7 +1949,7 @@ def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(tmp
                 with pytest.raises(ValueError) as refusal:
                     evaluations.retry("s", evaluation_id, expected_attempts=selection)
                 assert not isinstance(refusal.value, EvaluationStateConflictError)
-            assert evaluations.get("s", evaluation_id) == before
+            assert evaluation_reads.get("s", evaluation_id) == before
             assert queue.read(EVALUATIONS_QUEUE, first.id) is None
             assert queue.read(EVALUATIONS_QUEUE, peer.id) == peer
             # A scored attempt is not a failed one.
@@ -1964,6 +1967,7 @@ def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_los
 ) -> None:
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     evaluations = ArtifactEvaluations(dispatcher)
+    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
     queue = dispatcher.queue
 
     async def run() -> None:
@@ -1987,7 +1991,7 @@ def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_los
             evaluations.results.settle("s", evaluation_id)
             assert queue.take(EVALUATIONS_QUEUE, "again", [EVALUATION_ROLLOUT_KIND]) is None
             assert queue.read(EVALUATIONS_QUEUE, first.id) is None
-            ended = evaluations.get("s", evaluation_id)
+            ended = evaluation_reads.get("s", evaluation_id)
             assert (ended.state, ended.error) == ("failed", ROLLOUTS_LOST_ERROR)
 
     asyncio.run(run())
@@ -1998,6 +2002,7 @@ def test_retention_keeps_the_items_of_an_evaluation_until_the_retention_after_it
 ) -> None:
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     evaluations = ArtifactEvaluations(dispatcher)
+    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
     queue = dispatcher.queue
     sweeper = dispatcher.sweeper
     sweeper.retention_seconds = 100.0
@@ -2022,7 +2027,7 @@ def test_retention_keeps_the_items_of_an_evaluation_until_the_retention_after_it
             assert sweep_at(time.time() + 1000) == {first.id, peer.id}
             queue.finish(EVALUATIONS_QUEUE, peer.id, "peer", {"score": RolloutScore(1.0).to_json()})
             evaluations.results.settle("s", evaluation_id)
-            ended = evaluations.get("s", evaluation_id)
+            ended = evaluation_reads.get("s", evaluation_id)
             assert ended.state == "finished"
             assert sweep_at(ended.finished_at + 50) == {first.id, peer.id}
             assert sweep_at(ended.finished_at + 150) == set()
@@ -2453,7 +2458,7 @@ def test_an_in_flight_evaluation_preserves_its_recorded_task_mode_across_rolling
 
             assert worker.run_once()
             new_control.results.settle("s", evaluation_id)
-            stored = new_control.get("s", evaluation_id)
+            stored = EvaluationReads(dispatcher, new_control.results).get("s", evaluation_id)
             assert stored is not None and stored.state == "finished" and stored.mean_score == 1.0
 
     asyncio.run(run())
@@ -2532,6 +2537,7 @@ def test_the_calls_of_an_ended_rollout_are_complete_when_the_store_keeps_its_cou
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
     evaluations = ArtifactEvaluations(dispatcher)
+    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
 
     async def taken() -> WorkItem:
         for _ in range(200):
@@ -2566,11 +2572,13 @@ def test_the_calls_of_an_ended_rollout_are_complete_when_the_store_keeps_its_cou
             queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
             ended = queue.read(EVALUATIONS_QUEUE, item.id)
             assert await count() == 1
-            assert not evaluations.rollout_calls_kept("s", evaluation_id, ended, ended.ended_at)
-            assert evaluations.rollout_calls_kept("s", evaluation_id, ended, ended.ended_at + CALLS_SETTLE_SECONDS)
+            assert not evaluation_reads.rollout_calls_kept("s", evaluation_id, ended, ended.ended_at)
+            assert evaluation_reads.rollout_calls_kept(
+                "s", evaluation_id, ended, ended.ended_at + CALLS_SETTLE_SECONDS
+            )
             keep_call(1)
             assert await count() == 2, "the totals that missed a call are read again"
-            assert evaluations.rollout_calls_kept("s", evaluation_id, ended, ended.ended_at)
+            assert evaluation_reads.rollout_calls_kept("s", evaluation_id, ended, ended.ended_at)
             # An older Reef kept the calls without their totals: the read adds up the calls and repairs the totals.
             data = dispatcher.data_store
             owner = dispatcher.scenario_owner("s")
@@ -3505,6 +3513,7 @@ def test_a_new_process_lists_an_ended_evaluation_without_a_read_of_its_rollouts(
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
     evaluations = ArtifactEvaluations(dispatcher)
+    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
@@ -3516,10 +3525,10 @@ def test_a_new_process_lists_an_ended_evaluation_without_a_read_of_its_rollouts(
                 item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
                 queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
             ended = await finished(client, accepted["evaluation_id"])
-            stored = evaluations.get("s", accepted["evaluation_id"])
+            stored = evaluation_reads.get("s", accepted["evaluation_id"])
 
             # A process that starts later has no progress in memory: the store gives the progress that was kept.
-            later = ArtifactEvaluations(dispatcher)
+            later = EvaluationReads(dispatcher, EvaluationResults(dispatcher))
             reads: list[str] = []
             monkeypatch.setattr(later.results, "rollouts", lambda evaluation_id, scenario: reads.append(evaluation_id))
             assert later.status_json("s", [stored])[0]["progress"] == ended["progress"]
@@ -3541,6 +3550,7 @@ def test_the_end_of_an_evaluation_keeps_its_progress_in_the_store(tmp_path: Path
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
     evaluations = ArtifactEvaluations(dispatcher)
+    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
 
     def kept(evaluation_id: str) -> dict[str, object]:
         with dispatcher.locked_scenario("s") as current:
@@ -3559,7 +3569,7 @@ def test_the_end_of_an_evaluation_keeps_its_progress_in_the_store(tmp_path: Path
                 queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
             # No list reads the evaluation here: the end keeps the progress.
             for _ in range(200):
-                if evaluations.get("s", first).state == "finished":
+                if evaluation_reads.get("s", first).state == "finished":
                     break
                 await asyncio.sleep(0.05)
             progress = kept(first)[first]
@@ -3579,6 +3589,7 @@ def test_ended_progress_keeps_nothing_while_a_rollout_has_not_ended(tmp_path: Pa
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
     evaluations = ArtifactEvaluations(dispatcher)
+    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
@@ -3589,10 +3600,10 @@ def test_ended_progress_keeps_nothing_while_a_rollout_has_not_ended(tmp_path: Pa
             queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
             running = evaluations.results.rollouts(accepted["evaluation_id"], "s")
             stored = replace(
-                evaluations.get("s", accepted["evaluation_id"]), state="failed", error="x", finished_at=1e10
+                evaluation_reads.get("s", accepted["evaluation_id"]), state="failed", error="x", finished_at=1e10
             )
-            evaluations.ended_progress.add("s", stored, running, {"ended": 0})
-            assert evaluations.ended_progress.read("s", stored) == (False, None)
+            evaluation_reads.ended_progress.add("s", stored, running, {"ended": 0})
+            assert evaluation_reads.ended_progress.read("s", stored) == (False, None)
 
     asyncio.run(run())
 
@@ -3603,6 +3614,7 @@ def test_the_list_reads_an_ended_evaluation_without_rollouts_once(
     # The queue deletes the rollouts of an old evaluation, and an evaluation that fails at its start has none.
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     evaluations = ArtifactEvaluations(dispatcher)
+    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
     reads: list[str] = []
 
     def no_rollouts(evaluation_id: str, scenario: str, *, payload: bool = True) -> tuple[WorkItem, ...]:
@@ -3617,14 +3629,14 @@ def test_the_list_reads_an_ended_evaluation_without_rollouts_once(
             artifact_id = await created(client, tmp_path, "add")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
             accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
-            running = evaluations.get("s", accepted["evaluation_id"])
+            running = evaluation_reads.get("s", accepted["evaluation_id"])
             ended = replace(running, state="failed", error="x", finished_at=1e10)
             for _ in range(2):
-                assert evaluations.status_json("s", [ended])[0]["progress"] is None
+                assert evaluation_reads.status_json("s", [ended])[0]["progress"] is None
             assert reads == [ended.evaluation_id]
             # An evaluation that runs can get its rollouts later: each list reads them.
             for _ in range(2):
-                assert evaluations.status_json("s", [running])[0]["progress"] is None
+                assert evaluation_reads.status_json("s", [running])[0]["progress"] is None
             assert reads == [ended.evaluation_id] * 3
 
     asyncio.run(run())

@@ -3,8 +3,8 @@ trajectories of their rollouts.
 
 ``EvaluationReads`` answers the evaluation read routes (``reef.api.routes.evaluations``). It reads the evaluations
 from the scenario's evaluation store, their rollouts from the ``evaluations`` work queue, and the kept calls of each
-rollout from the data store. It changes no evaluation and no rollout. ``ArtifactEvaluations``
-(``artifact_evaluations``) adds the operations that change them. No aiohttp types appear here.
+rollout from the data store. It changes no evaluation and no rollout: ``ArtifactEvaluations``
+(``artifact_evaluations``) holds the operations that change them. No aiohttp types appear here.
 """
 
 from __future__ import annotations
@@ -162,15 +162,16 @@ class EvaluationReads:
     """Reads the artifact evaluations of a service's scenarios, their rollouts, and the calls of their rollouts.
 
     Values: ``dispatcher`` holds the scenarios. ``queue`` is the dispatcher's work queue, which holds the rollouts.
-    ``results`` lists the rollouts of an evaluation (``EvaluationResults.rollouts``). ``ended_progress`` keeps the
+    ``results`` lists the rollouts of an evaluation (``EvaluationResults.rollouts``): in control's app, the
+    ``results`` of its ``ArtifactEvaluations``. ``ended_progress`` keeps the
     progress of ended evaluations for ``status_json``, and ``ended_summaries`` keeps their summaries for
     ``summaries_json``, at most ``ENDED_PROGRESS_ENTRIES``, in the order of their last use; ``ended_summaries_lock``
     guards ``ended_summaries``.
 
-    Purpose: ``ArtifactEvaluations`` is one, with the operations that change evaluations. The evaluation read routes
+    Purpose: the app makes one beside its ``ArtifactEvaluations`` (``reef.api.app``). The evaluation read routes
     call ``get``, ``newest``, ``newest_for_list``, ``status_json``, ``summaries_json``, ``rollout_page_json``,
     ``rollouts_json``, ``calls_json``, ``call_json``, ``trajectories_json``, ``exported_rollouts`` and
-    ``rollout_trajectories``. No method of this class changes an evaluation or a rollout. ``status_json`` keeps the progress of an
+    ``rollout_trajectories``. No method changes an evaluation or a rollout. ``status_json`` keeps the progress of an
     ended evaluation that it computed, and ``rollout_views`` the call totals of an ended rollout.
     """
 

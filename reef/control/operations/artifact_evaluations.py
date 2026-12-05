@@ -13,8 +13,8 @@ keep the same limit. With
 evaluation is final, ``EvaluationResults`` (``evaluation_results``) reads the scores, stores their ``PolicyEvaluation``, and gives it to the
 scenario's activation rule (``Scenario.evaluation_refusal`` says which components Reef evaluates). No aiohttp types
 appear here.
-``reef.api.routes.evaluations`` adapts it to HTTP. ``ArtifactEvaluations`` reads the evaluations, their rollouts and
-the calls of their rollouts as an ``EvaluationReads`` (``evaluation_reads``).
+``reef.api.routes.evaluations`` adapts it to HTTP. ``EvaluationReads`` (``evaluation_reads``) reads the evaluations,
+their rollouts and the calls of their rollouts; the app gives it the ``results`` of ``ArtifactEvaluations``.
 
 This version evaluates a model artifact (a ``model`` or ``model_adapter`` component) on a runtime that serves an
 artifact on request (``InferenceRuntime.serves_any_artifact``), on the Harbor tasks of the eval split of the
@@ -42,7 +42,6 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations import evaluation_results
 from reef.control.operations.collections import collection_tasks
 from reef.control.operations.data import DataAccess, DataStoreUnavailableError
-from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import (
     CANCELLED_ERROR,
     FAILURE_STOP_PREFIX,
@@ -172,19 +171,22 @@ class RetrySelectionConflictError(EvaluationStateConflictError, ValueError):
     """
 
 
-class ArtifactEvaluations(EvaluationReads):
-    """Accepts, queues and reads the artifact evaluations of a service's scenarios.
+class ArtifactEvaluations:
+    """Accepts and queues the artifact evaluations of a service's scenarios, and changes them.
 
-    Values: as ``EvaluationReads``, which reads the evaluations. ``sources`` reads the harness tree of an artifact
-    item. ``new_artifacts`` reports the new artifacts that Reef evaluates with each scenario's settings, or is None for
-    no automatic evaluation. ``requires_prepared_templates`` is the deployment's
-    ``evaluation.require_prepared_templates``: each new evaluation on e2b runs a trial only from its task's prepared
-    templates (``EvaluationRollout.requires_prepared_templates``). If ``pin_task_files`` is true, Reef stores the task
-    files digests when it accepts an evaluation. ``results`` ends each evaluation as its rollouts end.
+    Values: ``dispatcher`` holds the scenarios. ``queue`` is the dispatcher's work queue, which carries the rollouts
+    to the evaluation service's workers. ``sources`` reads the harness tree of an artifact item. ``new_artifacts``
+    reports the new artifacts that Reef evaluates with each scenario's settings, or is None for no automatic evaluation.
+    ``requires_prepared_templates`` is the deployment's ``evaluation.require_prepared_templates``: each new evaluation
+    on e2b runs a trial only from its task's prepared templates (``EvaluationRollout.requires_prepared_templates``).
+    If ``pin_task_files`` is true, Reef stores the task files digests when it accepts an evaluation.
+    ``results`` ends each evaluation as its rollouts end. ``reader`` is the thread that reads ``new_artifacts`` while
+    the object is open, else None.
 
-    Purpose: the evaluation routes call ``start``, ``cancel``, ``retry`` and ``resume``, and the reads of
-    ``EvaluationReads``; the scenario update route calls ``configure``. ``open`` starts ``results`` and the reader of
-    ``new_artifacts``; ``close`` stops them.
+    Purpose: the evaluation write routes call ``supports_keyed_start``, ``start``, ``cancel``, ``retry`` and
+    ``resume``, and the scenario update route calls ``configure``. The app gives ``results`` to the
+    ``EvaluationReads`` of the evaluation read routes. ``open`` starts ``results`` and the reader of
+    ``new_artifacts``; ``close`` stops them. No method reads through ``EvaluationReads``.
     The methods that change evaluations are ``start``, ``cancel``, ``retry``, ``resume``, ``run_again``,
     ``configure``, ``accept``, ``evaluate_new``, ``read_new_artifacts``, ``open`` and ``close``.
     """
@@ -202,11 +204,13 @@ class ArtifactEvaluations(EvaluationReads):
             raise TypeError("requires_prepared_templates is a bool")
         if not isinstance(pin_task_files, bool):
             raise TypeError("pin_task_files is a bool")
-        super().__init__(dispatcher, EvaluationResults(dispatcher))
+        self.dispatcher = dispatcher
         self.sources = ArtifactSources.from_setting(()) if sources is None else sources
         self.new_artifacts = new_artifacts
         self.requires_prepared_templates = requires_prepared_templates
         self.pin_task_files = pin_task_files
+        self.queue = dispatcher.queue
+        self.results = EvaluationResults(dispatcher)
         self.reader: threading.Thread | None = None
 
     def open(self) -> None:
