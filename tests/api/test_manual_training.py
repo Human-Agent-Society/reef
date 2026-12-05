@@ -56,6 +56,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.atif import source_record_id
 from reef.harness.tree import TreePatch
+from reef.jobs import Jobs
 from reef.recipe import Recipe
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.harness import HarnessEvolutionRecipe
@@ -71,7 +72,6 @@ from reef.train.backend import ArtifactTextFiles, ComponentArtifacts
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs import JobLoop, JobLoopState
 from reef.train.manager import MANAGER_REQUEST_PREFIX, MANAGER_SESSION, Train, TrainFrom, TrainingManager
-from reef.train.sample2job import Jobs
 from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import JobData, Sample
 

@@ -45,6 +45,7 @@ from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import Report
 from reef.core.training_request import TrainingRequest
 from reef.core.values import JsonValue
+from reef.jobs import Jobs, NoJobData
 from reef.observability import ExperimentLogger
 from reef.recipe.classic import REQUEST_BATCH_SAMPLES, ClassicRecipe
 from reef.recipe.interface import (
@@ -75,7 +76,6 @@ from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.store import MAX_QUERY_LIMIT
 from reef.storage.scenario.samples import StoredSample, consumed_sample_id, memory_samples
-from reef.train.sample2job import Jobs, NoJobData
 from reef.train.types import JobData, Sample, TrajectorySample
 
 

@@ -24,9 +24,9 @@ from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import trajectory_reward
 from reef.core.trajectory.rendering import TeacherRequest
+from reef.jobs import Jobs, JobsSettings
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import Jobs, JobsSettings
 from reef.train.types import JobData, Sample, TrajectorySample, trajectories
 
 #: The reference's reprompt strings (``sdpo.yaml`` at the pin), used verbatim. The teacher's final user message is

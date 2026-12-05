@@ -9,7 +9,7 @@ generation to one job in this order:
    due, and hands the saved train tasks to the pipeline.
 2. ``reef.samples.generated_tasks.generation`` — one generation on the stage's worker: the generator writes the
    tasks, and the worker validates and publishes them.
-3. ``reef.train.sample2job.generated_tasks`` — the tasks of the next job become one task job's data.
+3. ``reef.jobs.generated_tasks`` — the tasks of the next job become one task job's data.
 """
 
 from __future__ import annotations
@@ -18,9 +18,9 @@ from dataclasses import dataclass
 
 from reef.core.reports import ScoredRolloutReport
 from reef.evaluation.activation import AlwaysActivate
+from reef.jobs.generated_tasks import GeneratedTaskJobData
 from reef.recipe.base import WeightTrainingRecipe
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples
-from reef.train.sample2job.generated_tasks import GeneratedTaskJobData
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -776,7 +776,7 @@ def test_task_to_job_stage_depends_only_on_contracts_below_training() -> None:
         "reef.samples",
         "reef.storage.scenario.samples",
         "reef.storage.data.tasks",
-        "reef.train.sample2job",
+        "reef.jobs",
     )
     paths = [
         *sorted((REPO_ROOT / "reef" / "train" / "sample2job").rglob("*.py")),

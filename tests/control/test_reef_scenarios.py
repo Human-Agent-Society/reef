@@ -20,6 +20,7 @@ from reef.core.plugins import PluginReference
 from reef.core.snapshot import ItemIdentity, RootSource
 from reef.harness.adapters import get_adapter
 from reef.harness.sync import HARNESS_COMPONENT, HarnessFiles
+from reef.jobs import NoJobData
 from reef.recipe import CompositeRecipe, Recipe, RecipeConfigError
 from reef.recipe.harness import HarnessLayout
 from reef.recipe.stages import PipelineSettings
@@ -29,7 +30,6 @@ from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingComponent
 from reef.train.jobs import JobLoopState
-from reef.train.sample2job import NoJobData
 
 
 def test_dispatcher_constructor_has_no_redundant_scenario_binding_stores() -> None:

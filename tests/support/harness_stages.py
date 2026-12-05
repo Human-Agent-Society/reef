@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-
 from reef.control.trainers.pipeline import TrainingPipeline
+from reef.jobs.traces import TraceJobData
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
 from reef.samples.traces import InferenceSamples, TraceSamples
-from reef.train.sample2job.traces import TraceJobData
-
 
 #: The ``pipeline`` section that evolves on recorded inference traffic alone, without reports.
 INFERENCE_STAGES = {

@@ -67,10 +67,6 @@ class JobsSettings(PluginSettings):
         require_optional_positive(self.job_samples, "job_samples")
 
 
-#: The older name of ``JobsSettings``.
-Sample2JobSettings = JobsSettings
-
-
 class Jobs(ABC, Plugin):
     """The jobs class: the size of each job, and the job's data and parameters from its samples.
 
@@ -234,10 +230,6 @@ class Jobs(ABC, Plugin):
     def close(self) -> None:
         """Stop the stage's own work. Calling it more than one time is safe."""
         return
-
-
-#: The older name of ``Jobs``.
-Sample2Job = Jobs
 
 
 class NoJobData(Jobs):

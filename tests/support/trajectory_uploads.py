@@ -25,6 +25,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_service import DataWorker, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.scenario.live_objects import LiveObjects
+from reef.jobs import Jobs, JobsSettings
 from reef.recipe import Recipe
 from reef.recipe.base import WeightTrainingRecipe
 from reef.recipe.stages import PipelineSpec
@@ -36,7 +37,6 @@ from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import JobData
-from reef.train.sample2job import Jobs, JobsSettings
 
 TOKEN = "upload-test-token"
 HEADERS = {"x-reef-scenario": "s", "Authorization": f"Bearer {TOKEN}"}

@@ -13,7 +13,7 @@ smoke setting.
 from __future__ import annotations
 
 from reef.core.job_data import JobData, Sample
-from reef.train.sample2job import Jobs
+from reef.jobs import Jobs
 
 
 class SAOJobData(Jobs):

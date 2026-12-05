@@ -25,6 +25,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.job_data import JobOutcome, WrittenSamples
 from reef.core.tasks import write_harbor_task
 from reef.core.training_request import TrainingRequest
+from reef.jobs import Jobs, JobsSettings
 from reef.samples import (
     GroupDecision,
     InferenceRecordSamples,
@@ -50,7 +51,6 @@ from reef.storage.data.store import MAX_QUERY_LIMIT, NewItem
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
 from reef.train import PipelineContext
-from reef.train.sample2job import Jobs, JobsSettings
 from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
 
 

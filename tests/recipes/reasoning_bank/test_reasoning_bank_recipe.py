@@ -23,6 +23,7 @@ from reef.core.reports import ScoredRolloutReport
 from reef.core.trajectory.atif import make_trajectory, source_record_id
 from reef.evaluation.harness import NoEvaluationPolicy
 from reef.harness.adapters import get_adapter
+from reef.jobs.traces import TraceJobData
 from reef.recipe import RecipeConfigError
 from reef.recipe.config import recipe_config_from_file_layout
 from reef.recipe.loading import load_recipe
@@ -31,7 +32,6 @@ from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
 from reef.samples.traces import TraceSamples
 from reef.train.harness_backend import Workspace
-from reef.train.sample2job.traces import TraceJobData
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "recipes" / "reasoning_bank" / "examples" / "serve.yaml"
 

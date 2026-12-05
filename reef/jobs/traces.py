@@ -17,10 +17,10 @@ from reef.core import RequestType
 from reef.core.config import config_option
 from reef.core.job_data import JobData, TaskSample
 from reef.core.training_request import request_parameter
+from reef.jobs.base import JobsSettings
+from reef.jobs.distill import DistillJobData
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job.base import JobsSettings
-from reef.train.sample2job.distill import DistillJobData
 
 
 @dataclass(frozen=True)

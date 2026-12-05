@@ -19,13 +19,13 @@ from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ReportValidationError
 from reef.core.trajectory.atif import trajectory_reward
+from reef.jobs import JobsSettings
 from reef.recipe.config import RecipeConfigError
 from reef.recipe.loading import load_recipe
 from reef.recipe.stages import PipelineSpec
 from reef.samples import NoSamples
 from reef.train import PipelineContext
 from reef.train.objectives import RecipeObjectives
-from reef.train.sample2job import JobsSettings
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling

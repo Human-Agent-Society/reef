@@ -12,9 +12,9 @@ from tests.support.samples import made_task
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.reports import Report, ReportValidationError
+from reef.jobs import Jobs
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.context import PipelineContext
-from reef.train.sample2job import Jobs
 from reef.train.types import JobData, Sample, TrajectorySample
 
 

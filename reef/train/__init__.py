@@ -43,16 +43,13 @@ packages.
 
 from reef.samples.context import PipelineContext
 from reef.train.backend import PreparedHarnessJob
-from reef.train.sample2job import Jobs, Sample2Job
 from reef.train.types import JobData, Sample, TaskSample, TrainingCommit, TrajectorySample
 
 __all__ = [
     "JobData",
-    "Jobs",
     "PipelineContext",
     "PreparedHarnessJob",
     "Sample",
-    "Sample2Job",
     "TaskSample",
     "TrainingCommit",
     "TrajectorySample",

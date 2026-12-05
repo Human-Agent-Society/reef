@@ -18,10 +18,10 @@ from reef.core.plugins import PluginConfigError
 from reef.core.reports import TeacherContextReport
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
+from reef.jobs import DistillJobData
 from reef.samples.distill import DistillSamples, DistillSamplesSettings
 from reef.samples.samples import recorded_response
 from reef.train import PipelineContext
-from reef.train.sample2job import DistillJobData
 from reef.train.types import JobData
 
 QUESTION = "What is the boiling point of water?"

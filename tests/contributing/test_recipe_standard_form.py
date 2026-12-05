@@ -12,11 +12,11 @@ from pathlib import Path
 import pytest
 
 from reef.core.evaluation import Evaluation
+from reef.jobs import DistillJobData
+from reef.jobs.traces import TraceJobData
 from reef.recipe.base import Recipe, WeightTrainingRecipe
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.train.objectives import declared_algorithms
-from reef.train.sample2job import DistillJobData
-from reef.train.sample2job.traces import TraceJobData
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 #: The built-in recipes are one module each; a cookbook recipe keeps its class in ``recipe.py``.

@@ -35,6 +35,8 @@ from reef.execution.executor.config import ExecutorSettings, WorkerResources
 from reef.inference.http import InferenceProxySettings
 from reef.inference.remote.config import RemoteInferenceSettings
 from reef.inference.tinker import TinkerInferenceSettings
+from reef.jobs.base import JobsSettings
+from reef.jobs.traces import TraceJobDataSettings
 from reef.observability.tracing import TracingSettings
 from reef.observability.wandb import WandbSettings
 from reef.recipe.base import WeightTrainingRecipe
@@ -47,8 +49,6 @@ from reef.storage.sql.data.store import PostgresDataStoreSettings
 from reef.storage.sql.scenario.postgres import PostgresStorageSettings
 from reef.train.harness_backend.agent.method import AgentMethodSettings
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.sample2job.base import JobsSettings
-from reef.train.sample2job.traces import TraceJobDataSettings
 from reef.train.spindle_backend.settings import SpindleFullSettings
 from reef.train.tinker_backend.settings import TinkerServiceSettings, TinkerSettings
 

@@ -21,12 +21,12 @@ from recipes.gepa.evaluation import ValidationMeanPolicy
 from recipes.gepa.jobs import MinibatchJobData
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
+from reef.jobs.traces import TraceJobData, TraceJobDataSettings
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.stages import PipelineSettings
 from reef.samples.traces import TraceSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm
-from reef.train.sample2job.traces import TraceJobData, TraceJobDataSettings
 
 
 @dataclass(frozen=True)

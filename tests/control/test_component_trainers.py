@@ -70,6 +70,7 @@ from reef.core.snapshot import RootSource
 from reef.execution.jobs import SupportsReceipt
 from reef.execution.listener import bind_listener
 from reef.execution.workers import SERVICE_NAMES
+from reef.jobs.traces import TraceJobData
 from reef.recipe import CompositeRecipe, Recipe
 from reef.recipe.stages import PipelineSpec
 from reef.samples import GroupDecision, JudgedSamples, RecordJudging, ReportContext, ReportGrouping
@@ -87,7 +88,6 @@ from reef.storage.scenario.commits import (
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.train.component import JobStatus, SnapshotStart, TrainingJob
 from reef.train.jobs import JobLoopState
-from reef.train.sample2job.traces import TraceJobData
 from reef.train.service.worker import (
     CHECKS_QUEUE,
     JOBS_QUEUE,

@@ -4,7 +4,7 @@ A deployment selects the recipe as ``reef.recipe.sft:SFTRecipe``. Its ``pipeline
 stages. Follow one report to one job in this order:
 
 1. ``reef.samples.sft`` — the report's recorded request and its target response become one sample.
-2. ``reef.train.sample2job.sft`` — a job holds its samples as they come, uploaded trajectories and imported train
+2. ``reef.jobs.sft`` — a job holds its samples as they come, uploaded trajectories and imported train
    tasks too.
 
 The ``sft`` algorithm belongs to each training backend that supports it
@@ -21,9 +21,9 @@ from typing import Any, ClassVar
 from reef.core.job_data import SampleKind
 from reef.core.reports import TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate
+from reef.jobs.sft import SFTJobData
 from reef.recipe.base import WeightTrainingRecipe
 from reef.samples.sft import SFTSamples
-from reef.train.sample2job.sft import SFTJobData
 
 
 @dataclass(frozen=True, kw_only=True)
