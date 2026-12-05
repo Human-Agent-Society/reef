@@ -68,7 +68,8 @@ if mode == 'hanging-probe':
     raise SystemExit(28)
 if mode == 'stale-ready':
     # Answer only after Reef has exited, independent of process scheduling.
-    while not Path('work/service.pid').exists():
+    # The file can exist before it holds the PID: wait for the text.
+    while not (Path('work/service.pid').exists() and Path('work/service.pid').read_text()):
         time.sleep(0.01)
     pid = int(Path('work/service.pid').read_text())
     while True:

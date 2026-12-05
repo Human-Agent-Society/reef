@@ -224,7 +224,8 @@ class SamplesHold:
     Values: ``closed`` is whether a new step waits before it reads records; ``running`` is the number of steps that
     passed the hold and run now. Each step passes the hold while it is open. ``close`` returns when no step runs,
     so no step that passed the hold before ``close`` reads a record that the test stores after it. ``open`` lets
-    the waiting steps go on. A step that waits ``_ASYNC_WAIT_TIMEOUT_S`` raises ``TimeoutError``.
+    the waiting steps go on. A step that waits ``_ASYNC_WAIT_TIMEOUT_S`` raises ``TimeoutError``, and so does a
+    ``close`` whose running steps do not end within that time.
 
     Purpose: a test that keeps records unread while a job trains installs it before it stores the records.
     """
@@ -253,7 +254,8 @@ class SamplesHold:
         monkeypatch.setattr(Trainer, "produce_samples", held_samples)
 
     def close(self) -> None:
-        """Hold each new step, and return when no step runs."""
+        """Hold each new step, and return when no step runs; ``TimeoutError`` when a step still runs after
+        ``_ASYNC_WAIT_TIMEOUT_S``."""
         with self.condition:
             self.closed = True
             if not self.condition.wait_for(lambda: self.running == 0, _ASYNC_WAIT_TIMEOUT_S):
