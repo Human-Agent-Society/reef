@@ -80,6 +80,7 @@ Imports a directory as a new artifact of a component. No selection changes and n
        (``Path.as_uri()``), or a scheme of ``storage.artifact-sources``. Each import makes a new ID. Each object
        under an ``s3://`` prefix must map to its own file. Keys that differ only by ``./``, by letter case or by
        Unicode normalization, such as ``weights`` and ``./weights`` or ``Weights`` and ``weights``, are refused.
+       The same rule applies to folder names: ``A/x`` and ``a/y``, or ``Sub`` and ``sub/w.bin``, are refused.
 
    ``item`` : string
        An `artifact item <http-api-data-upload.rst#post-reef-namespaces-owner-data>`__ of the owner. The artifact
