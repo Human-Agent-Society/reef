@@ -104,3 +104,28 @@ def test_a_stage_with_a_job_size_limit_refuses_a_larger_buffer() -> None:
     assert OneGridJobData(PipelineContext("s"), None).buffer_size == 4
     with pytest.raises(PluginConfigError, match="at most 4 samples in one job's data, not buffer_size 8"):
         OneGridJobData(PipelineContext("s"), 8)
+
+
+def test_a_request_for_another_objective_does_not_get_the_recipes_algorithm_options() -> None:
+    options = {"lambda-alpha": 0.5, "length-adaptive-lambda": True}
+    jobs = stage({"trajectory": {"objective": "sao", "algorithm_options": options}})
+    sft = JobData("s:request:train-1", (TRAJECTORY,), request=training_request(objective="sft"))
+    assert jobs.job_parameters(sft) == {"objective": "sft"}
+    # The request may give the options of its own objective.
+    own = training_request(objective="sft", algorithm_options={"label-smoothing": 0.1})
+    assert jobs.job_parameters(JobData("s:request:train-1", (TRAJECTORY,), request=own)) == {
+        "objective": "sft",
+        "algorithm_options": {"label-smoothing": 0.1},
+    }
+    # A request for the recipe's objective keeps the options, with its own merged in key by key.
+    same = training_request(objective="sao", algorithm_options={"lambda-alpha": 1.5})
+    assert jobs.job_parameters(JobData("s:request:train-1", (TRAJECTORY,), request=same)) == {
+        "objective": "sao",
+        "algorithm_options": {"lambda-alpha": 1.5, "length-adaptive-lambda": True},
+    }
+    unnamed = training_request(save_interval=2)
+    assert jobs.job_parameters(JobData("s:request:train-1", (TRAJECTORY,), request=unnamed)) == {
+        "objective": "sao",
+        "algorithm_options": options,
+        "save_interval": 2,
+    }

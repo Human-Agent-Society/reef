@@ -20,7 +20,7 @@ Unknown fields fail validation.
      - The settings of the recipe's class ``jobs``. ``job-samples`` is the job size.
      - The class's ``settings_type``.
    * - ``algorithm``
-     - The options of the recipe's algorithm. Slime only.
+     - The options of the recipe's algorithm. Each job of that algorithm carries them. Slime only.
      - The algorithm class's settings.
    * - ``report``
      - The report type, a ``package.module:ClassName`` of a ``Report`` class. Omit it to keep the recipe's own.
@@ -38,11 +38,16 @@ Unknown fields fail validation.
        divergence: forward
 
 Each key names the recipe's attribute that it configures (`Write a recipe <../developer-guide/write-a-recipe.rst>`__).
-On Slime, each ``algorithm`` option ``name`` is the flag ``--<algorithm>-<name>`` of the
-`algorithm <../developer-guide/write-an-algorithm.rst>`__ that a training job names, here ``--sdft-divergence``.
-Reef also sets ``training.options.loss-type`` to that algorithm's. Set a flag in one section only: a job whose
-flag is in both sections fails its check. The Tinker and Spindle backends take no ``algorithm`` options.
-A file with the older key ``objective`` still loads.
+
+The ``algorithm`` options belong to the recipe's `algorithm <../developer-guide/write-an-algorithm.rst>`__. The
+recipe puts them in the parameters of each job that trains its algorithm, as ``algorithm_options``. A training
+request that names another objective does not get them. The request can give its own ``algorithm_options``.
+A recipe that names no algorithm refuses ``algorithm`` options.
+
+On Slime, the driver of each job gives each option ``name`` to the workers as the flag ``--<algorithm>-<name>``
+of the job's algorithm, here ``--sdft-divergence``. Reef also sets ``training.options.loss-type`` to that
+algorithm's. Set a flag in one section only: a job whose flag is in both sections fails its check. The Tinker and
+Spindle backends refuse a job with ``algorithm_options``. A file with the older key ``objective`` still loads.
 
 A command line override uses the same names, such as ``--recipe.jobs.job-samples 8``.
 

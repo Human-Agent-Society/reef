@@ -52,7 +52,7 @@ from reef.harness.sync import HARNESS_COMPONENT, HarnessFiles
 from reef.harness.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
 from reef.inference.interfaces import InferenceHandler
-from reef.recipe import CompositeRecipe, Recipe, RecipeConfigError, build_recipe
+from reef.recipe import CompositeRecipe, Recipe, RecipeConfigError, WeightTrainingRecipe, build_recipe
 from reef.recipe.config import recipe_config_from_file_layout
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.loading import weight_training_selection
@@ -446,6 +446,30 @@ def test_service_connects_the_training_component_of_a_composite_weight_component
     assert isinstance(never.activation_rule(), NeverActivate)
     with pytest.raises(RecipeConfigError, match=r"cannot import activation 'no\.such\.module:Rule'"):
         _load_deployment(COMPOSITE, composite_service({"module": "no.such.module:Rule"}), {}, runs_training=True)
+
+
+@pytest.mark.unit
+def test_the_deployments_algorithm_options_reach_the_recipe_that_trains_weights() -> None:
+    from reef.api.assembly.server import _load_deployment
+    from reef.config.parsing import service_config_from_mapping
+
+    options = {"lambda-alpha": 1.5, "length-adaptive-lambda": True}
+    reef = {"model_path": "demo-model", "training_backend": _LOCAL_TRAINING, "algorithm_options": options}
+    sao = "recipes.sao.recipe:SAORecipe"
+    alone, _ = _load_deployment(
+        sao, service_config_from_mapping({"reef": {**reef, "recipe": sao}}), {}, runs_training=False
+    )
+    composite, _ = _load_deployment(
+        COMPOSITE,
+        service_config_from_mapping({"reef": {**reef, "recipe": COMPOSITE, "components": _WEIGHTS_AND_HARNESS}}),
+        {},
+        runs_training=False,
+    )
+    assert isinstance(composite, CompositeRecipe)
+    for recipe in (alone, composite.components["weights"]):
+        assert isinstance(recipe, WeightTrainingRecipe)
+        assert recipe.algorithm_options == options
+        assert recipe.parameters_by_kind()["trajectory"]["algorithm_options"] == options
 
 
 @pytest.mark.unit

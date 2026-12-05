@@ -207,6 +207,9 @@ class Jobs(ABC, Plugin):
         with its request's ``parameters`` merged in (``deep_merge``): nested objects merge key by key, and every
         other value of the request wins.
 
+        The recipe's ``algorithm_options`` belong to the recipe's objective. A request whose ``objective`` names
+        another algorithm does not get them: its job holds only the ``algorithm_options`` that the request gives.
+
         Together with ``make_job_data``, this is the stage's function from the selected samples to the job: the
         data, and the parameters that the job loop submits with it. The result depends only on ``data``, which
         holds the request, since a resubmission after a restart must name the same job. The training
@@ -221,7 +224,11 @@ class Jobs(ABC, Plugin):
         overrides = {} if data.request is None else data.request.parameters
         if defaults is None and not overrides:
             raise ValueError(f"the recipe gives no job parameters for a job of {kind} samples")
-        return deep_merge(defaults or {}, overrides)
+        defaults = defaults or {}
+        objective = defaults.get("objective")
+        if overrides.get("objective", objective) != objective:
+            defaults = {key: value for key, value in defaults.items() if key != "algorithm_options"}
+        return deep_merge(defaults, overrides)
 
     def experiment_config(self) -> Mapping[str, Any]:
         """A non-secret description of the jobs that the stage makes, which experiment runs record."""

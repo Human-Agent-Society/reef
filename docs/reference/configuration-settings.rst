@@ -456,7 +456,7 @@ Recipe selection, artifact activation and pipeline stages.
        Recipe of the deployment: recipe (records only), a package.module:ClassName, or the name of a YAML preset under REEF_RECIPE_CONFIG_DIR.
 
    ``recipe.algorithm`` : object : {}
-       Options of the recipe's algorithm, by name. On Slime, each option is the flag <algorithm>-<name>, and Reef also sets loss-type to the algorithm's. Other backends take no algorithm options. The older key recipe.objective still loads.
+       Options of the recipe's algorithm, by name. The recipe puts them in the parameters of each job that trains its algorithm, as algorithm_options. On Slime, each option is the flag <loss_family>-<name> of the job's loss family. Other backends refuse a job with algorithm options. The older key recipe.objective still loads.
 
    ``recipe.report`` : string : unset
        The report type of the recipe, a package.module:ClassName of a Report class. Omitted is the recipe's own report type. A composite recipe sets it on each component.

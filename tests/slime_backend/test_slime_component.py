@@ -1362,12 +1362,7 @@ def settings(*arguments: str, **changes: Any) -> SlimeSettings:
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        ({"algorithm_options": {"": 1}}, "algorithm_options must map non-empty option names"),
         ({"teacher_options": {"teacher-checkpoint": "/t"}}, "teacher_options holds only"),
-        (
-            {"teacher_options": {"teacher-url": "http://t"}, "algorithm_options": {"teacher-checkpoint": "/t"}},
-            "the teacher section sets the teacher URL",
-        ),
         ({"ray_address": ""}, "ray_address must be a non-empty string"),
         ({"execution": {"serving": {}}}, "only the execution and executors sections"),
         ({"train_timeout_s": 0.0}, "train_timeout_s must be positive"),
@@ -1622,9 +1617,10 @@ def test_consecutive_jobs_of_two_loss_families_each_start_workers_of_their_own_f
 def test_a_driver_gives_the_algorithms_options_the_prefix_of_the_jobs_family(tmp_path, build_calls) -> None:
     for name, value in vars(sao_backend_args(loss_type="policy_loss")).items():
         setattr(build_calls["args"], name, value)
-    # training.options can also set a flag of the family.
-    deployment = settings("--sao-length-adaptive-lambda", algorithm_options={"lambda-alpha": 2.0})
-    runner = start_slime_runner(deployment, *first_job(tmp_path, objective="sao"))
+    # training.options can also set a flag of the family; the job's parameters give the algorithm's options.
+    job, directory = first_job(tmp_path, objective="sao")
+    job = replace(job, parameters={**job.parameters, "algorithm_options": {"lambda_alpha": 2.0}})
+    runner = start_slime_runner(settings("--sao-length-adaptive-lambda"), job, directory)
     runner.close()
     assert (runner.args.loss_family, runner.args.sao_lambda_alpha, runner.args.sao_length_adaptive_lambda) == (
         "sao",
@@ -1647,7 +1643,7 @@ def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_famil
     teacher = {"teacher-url": "http://teacher:30001", "teacher-model-path": "/models/teacher", "teacher-timeout": 60.0}
     opd = resolve_loss_family("opd", OBJECTIVES)
     deployment_args = SlimeArguments()
-    slime_component.job_family_arguments(settings(teacher_options=teacher), deployment_args, opd)
+    slime_component.job_family_arguments(settings(teacher_options=teacher), deployment_args, opd, {})
     [(reference, arguments)] = received
     # The workers, a new process, import the recipe's family by its reference.
     assert reference == OBJECTIVES.loss_families["opd"]
@@ -1659,7 +1655,12 @@ def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_famil
     # The teacher section replaces the family's own teacher options.
     with pytest.raises(ValueError, match=r"remove them from training\.options"):
         slime_component.job_family_arguments(
-            settings("--opd-teacher-checkpoint=/models/other", teacher_options=teacher), deployment_args, opd
+            settings("--opd-teacher-checkpoint=/models/other", teacher_options=teacher), deployment_args, opd, {}
+        )
+    # The teacher section also replaces the job's own teacher options.
+    with pytest.raises(ValueError, match=r"remove them from the job's algorithm_options"):
+        slime_component.job_family_arguments(
+            settings(teacher_options=teacher), deployment_args, opd, {"teacher-checkpoint": "/models/other"}
         )
 
 
@@ -1697,17 +1698,44 @@ def test_a_job_whose_family_needs_the_critic_is_refused_when_the_deployment_star
 def test_a_job_whose_family_flag_both_sections_set_is_refused(tmp_path, build_calls) -> None:
     for name, value in vars(sao_backend_args(loss_type="policy_loss")).items():
         setattr(build_calls["args"], name, value)
-    component = checked_component(
-        tmp_path, settings("--sao-lambda-alpha=0.1", algorithm_options={"lambda-alpha": 0.5})
-    )
+    component = checked_component(tmp_path, settings("--sao-lambda-alpha=0.1"))
+    options = {"algorithm_options": {"lambda-alpha": 0.5}}
     try:
         sao = TrainingJob(
-            "job-0", "slime", component.base_start, job_data_ref(batch_for(0)), parameters("sao"), scenario="s"
+            "job-0",
+            "slime",
+            component.base_start,
+            job_data_ref(batch_for(0)),
+            {**parameters("sao"), **options},
+            scenario="s",
         )
         with pytest.raises(ValueError, match=r"both set sao-lambda-alpha; keep it in recipe\.algorithm"):
             component.check_job(sao)
+        # Without options, the job runs with the same deployment.
+        component.check_job(replace(sao, parameters=parameters("sao")))
         # The supervised family's flag is --sft-lambda-alpha, which training.options does not set.
-        component.check_job(replace(sao, parameters=parameters("sft")))
+        component.check_job(replace(sao, parameters={**parameters("sft"), **options}))
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_a_job_with_a_teacher_option_is_refused_when_the_deployment_has_a_teacher_engine(
+    tmp_path, build_calls
+) -> None:
+    teacher = {"teacher-url": "http://teacher:30001", "teacher-model-path": "/models/teacher", "teacher-timeout": 60.0}
+    component = checked_component(tmp_path, settings(teacher_options=teacher))
+    try:
+        job = TrainingJob(
+            "job-0",
+            "slime",
+            component.base_start,
+            job_data_ref(batch_for(0)),
+            {**parameters("sft"), "algorithm_options": {"teacher-checkpoint": "/models/other"}},
+            scenario="s",
+        )
+        with pytest.raises(ValueError, match="the teacher section sets the teacher URL"):
+            component.check_job(job)
     finally:
         component.close()
 

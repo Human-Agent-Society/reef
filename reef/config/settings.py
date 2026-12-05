@@ -265,9 +265,10 @@ class ServiceSettings:
         default_factory=dict,
         metadata=config_metadata(
             (
-                "Options of the recipe's algorithm, by name. On Slime, each option is the flag "
-                "<algorithm>-<name>, and Reef also sets loss-type to the algorithm's. Other backends take no "
-                "algorithm options. The older key recipe.objective still loads."
+                "Options of the recipe's algorithm, by name. The recipe puts them in the parameters of each job "
+                "that trains its algorithm, as algorithm_options. On Slime, each option is the flag "
+                "<loss_family>-<name> of the job's loss family. Other backends refuse a job with algorithm "
+                "options. The older key recipe.objective still loads."
             ),
             public_path=("recipe", "algorithm"),
         ),

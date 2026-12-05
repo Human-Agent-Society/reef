@@ -227,7 +227,6 @@ class SlimeDeployment(TrainingDeployment):
     """Train each job with Slime in a driver of its own; the inference section serves its activated checkpoints."""
 
     supports_teacher_engine = True
-    takes_algorithm_options = True
     component_type = "reef.train.slime_backend.launch:component_factory"
 
     def prepare(self, config: dict[str, Any], settings: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
@@ -268,15 +267,13 @@ class SlimeDeployment(TrainingDeployment):
         family of the job's objective.
 
         The config holds the recipe's Slime objectives (``objectives["slime"]``), through which the component
-        resolves each job's objective. The Slime options are ``training.options``. The options of the jobs'
-        algorithm (``recipe.algorithm``) stay apart in ``algorithm_options``, by name: a job's driver gives each
-        option ``name`` to the workers as the flag ``<loss_family>-<name>`` of the job's family, and sets
-        ``loss-type`` to the family's unless ``training.options`` sets it.
+        resolves each job's objective. The Slime options are ``training.options``. The config holds no options of
+        an algorithm: each job's parameters give them (``SlimeJobParameters.algorithm_options``). A job's driver
+        sets ``loss-type`` to the family's unless ``training.options`` sets it.
         """
         return {
             "type": self.component_type,
             "objectives": objectives.get(OBJECTIVES_KEY, NO_RECIPE_OBJECTIVES).to_json(),
-            "algorithm_options": normalize_native_options(settings["algorithm_options"]),
             "ray_address": settings["ray_address"] or os.environ.get("RAY_ADDRESS", ""),
             "namespace": settings["ray_namespace"],
             "execution": dict(settings["execution_config"]),
@@ -317,7 +314,6 @@ class SlimeComponentFactory(TrainingComponentFactory):
         return SlimeTrainingComponent(
             SlimeSettings(
                 arguments=tuple(slime_arguments(settings)),
-                algorithm_options=config["algorithm_options"],
                 teacher_options=teacher_options(settings, environ),
                 objectives=RecipeObjectives.from_json(config["objectives"]),
                 execution=config["execution"],
