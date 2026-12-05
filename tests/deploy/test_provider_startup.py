@@ -13,10 +13,10 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 import pytest
+from tests.support.polling import reef_server_url
 
 import reef
 from reef.cli import main
@@ -194,7 +194,7 @@ def test_invalid_readiness_commands_are_rejected(ready):
         (["--inference.upstream-url", "http://localhost:8000"], "requires --inference.upstream-url"),
         (["--model", "bare-model"], "requires --inference.upstream-url"),
         (["--model", "ollama/demo", "--inference.upstream-url", "file:///private/provider-secret"], "HTTP\\(S\\)"),
-        (["--model", "ollama/demo", "--reef.port", "0"], "between 1 and 65535"),
+        (["--model", "ollama/demo", "--reef.port", "65536"], "between 1 and 65535"),
         (["--model", "ollama/demo", "--reef.port", "nope"], "reef.port"),
         (["--model", "ollama/demo", "--reef.host", ""], "must be non-empty"),
         (["--model", "ollama/demo", "--no-config"], "unknown configuration flag"),
@@ -292,11 +292,6 @@ def provider_service(tmp_path):
     thread.start()
     log_path = tmp_path / "launch.log"
     try:
-        # The provider holds its port now, so the system cannot choose that port for Reef.
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        base_url = f"http://127.0.0.1:{port}"
         with log_path.open("w") as log:
             process = subprocess.Popen(
                 [
@@ -308,8 +303,9 @@ def provider_service(tmp_path):
                     f"http://127.0.0.1:{provider.server_port}",
                     "--inference.upstream-model",
                     "demo",
+                    # reef serve binds a free port before it starts the server, so no other process can take it.
                     "--reef.port",
-                    str(port),
+                    "0",
                     "--reef.token",
                     "test-token",
                 ],
@@ -319,16 +315,11 @@ def provider_service(tmp_path):
                 stderr=subprocess.STDOUT,
             )
             try:
-                deadline = time.monotonic() + 30
-                while True:
-                    assert process.poll() is None, log_path.read_text()
-                    try:
-                        with urlopen(f"{base_url}/healthz", timeout=1) as response:
-                            assert response.status == 200
-                        break
-                    except (OSError, URLError):
-                        assert time.monotonic() < deadline, log_path.read_text()
-                        time.sleep(0.1)
+                base_url = reef_server_url(process, log_path, timeout_seconds=30)
+                port = int(base_url.rsplit(":", 1)[1])
+                assert port != 0
+                with urlopen(f"{base_url}/healthz", timeout=5) as response:
+                    assert response.status == 200
                 yield base_url, requests, log_path
             finally:
                 process.send_signal(signal.SIGTERM)

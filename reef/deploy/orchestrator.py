@@ -12,6 +12,7 @@ import copy
 import json
 import os
 import signal
+import socket
 import sys
 import tempfile
 import threading
@@ -66,6 +67,7 @@ from reef.execution.executor import Executor
 from reef.execution.executor.config import ExecutorSelection, role_executor_settings, select_executor
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.ray_runtime import RayRuntimeLease, acquire_ray_runtime
+from reef.execution.listener import bind_listener, inherited_listener
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.registry import recipe_class_for
 from reef.routing.managed.containers import ContainerCommandError, DockerComposeRuntime
@@ -98,6 +100,9 @@ class _Stack:
     startup and opens admission. The stack ticks the controller while running, forwards stop intent to it,
     and shuts it down before the executors. Controller shutdown releases its registry lock. The outer
     orchestrator releases the separate control directory after the executors of the processes shut down.
+
+    ``listeners`` maps a process name to the listening socket that the process inherits and serves on; the
+    process's executor owns and closes the socket from the time it is created.
     """
 
     def __init__(
@@ -109,8 +114,10 @@ class _Stack:
         config_path: str | Path,
         source_root: Path | None = None,
         routing_controller: RoutingDeploymentController | None = None,
+        listeners: Mapping[str, socket.socket] | None = None,
     ) -> None:
         self.config = copy.deepcopy(config)
+        self.listeners = dict(listeners or {})
         self.processes = processes
         self.run_dir = run_dir
         self.ready_timeout_default = ready_timeout_default
@@ -210,6 +217,7 @@ class _Stack:
                 self.config_path,
                 selection=selection,
                 source_root=self.source_root,
+                listener=self.listeners.pop(name, None),
             )
         )
         # Register immediately: prepare/start/readiness failures must release it.
@@ -393,6 +401,10 @@ class _Stack:
                     log_status(f"{name}: executor cleanup failed: {exc}")
         if self._ray_runtime is not None:
             self._ray_runtime.close()
+        # A listener whose process never started is released with the stack.
+        for listener in self.listeners.values():
+            listener.close()
+        self.listeners.clear()
 
     @property
     def exit_code(self) -> int:
@@ -432,8 +444,8 @@ class ResolvedConfig:
     the directory that the recipe package resolves from, or None. ``weight_training`` is True exactly when the
     selected recipe trains weights.
 
-    Purpose: ``resolve_config`` makes it. ``resolve_deployment_config`` adds the processes of ``reef serve`` to
-    ``config`` (training processes when ``weight_training``), and ``load_service_settings`` reads only the settings.
+    Purpose: ``resolve_config`` makes it. ``assemble_processes`` adds the processes of ``reef serve`` to ``config``
+    (training processes when ``weight_training``), and ``load_service_settings`` reads only the settings.
     """
 
     config: dict[str, Any]
@@ -494,6 +506,13 @@ def resolve_deployment_config(
     the processes cannot be assembled.
     """
     resolved = resolve_config(config, overrides, source)
+    assemble_processes(resolved, source)
+    return resolved.config, resolved.source_root
+
+
+def assemble_processes(resolved: ResolvedConfig, source: str | Path) -> None:
+    """Add the processes that ``reef serve`` starts to ``resolved.config``; raise ``DeployConfigError`` when they
+    cannot be assembled from it."""
     try:
         if resolved.weight_training:
             assemble_training_processes(resolved.config)
@@ -504,7 +523,6 @@ def resolve_deployment_config(
         raise
     except ValueError as exc:
         raise DeployConfigError(f"config {Path(source).resolve()}: {exc}") from exc
-    return resolved.config, resolved.source_root
 
 
 def load_service_settings(
@@ -540,7 +558,9 @@ class LoadedDeployment:
     line (``from_file`` false). ``given`` is the configuration as written; ``resolved`` is it in the resolved layout
     with ``overrides`` (``resolve_deployment_config``), and ``source_root`` the directory its relative paths
     name, or None. ``processes`` are the processes that ``reef serve`` starts (``validate_processes``). ``source`` names the configuration
-    for the startup log.
+    for the startup log. ``listener`` is the Reef server's listening socket when ``reef.port`` was 0: it is bound
+    to the port that ``resolved`` names. It is None when the configuration names a port, which the server binds
+    itself.
 
     Purpose: ``load_deployment`` makes it for both ``reef serve`` and ``reef serve --service``, so that one
     service reads and checks the configuration as the whole deployment does.
@@ -553,17 +573,35 @@ class LoadedDeployment:
     source_root: Path | None
     processes: list[dict[str, Any]]
     source: str
+    listener: socket.socket | None
 
 
 def load_deployment(config_path: str | None, overrides: dict[str, str] | None) -> LoadedDeployment:
     """Read the configuration at ``config_path``, or from the command line, apply ``overrides`` and check the
-    processes; raise as ``resolve_deployment_config`` and ``validate_processes``."""
+    processes; raise as ``resolve_deployment_config`` and ``validate_processes``.
+
+    When ``reef.port`` is 0, bind the Reef server's listener first and resolve the configuration with the bound
+    port, so that every address the deployment publishes names a port that is already held. Raise ``OSError``
+    when the listener cannot be bound.
+    """
     path = Path(config_path).expanduser().resolve() if config_path else Path.cwd() / "<command line>"
     given = load_config(path, interpolate_env=False) if config_path else command_line_config(os.environ)
     source = _config_source(path if config_path else None)
-    resolved, source_root = resolve_deployment_config(given, overrides, path)
+    resolved = resolve_config(given, overrides, path)
+    settings = service_config_from_mapping(resolved.config)
+    listener = None
+    if settings.port == 0:
+        listener = bind_listener(settings.host, 0)
+        resolved.config["reef"]["port"] = listener.getsockname()[1]
+    try:
+        assemble_processes(resolved, path)
+        processes = validate_processes(resolved.config, path)
+    except BaseException:
+        if listener is not None:
+            listener.close()
+        raise
     return LoadedDeployment(
-        path, config_path is not None, given, resolved, source_root, validate_processes(resolved, path), source
+        path, config_path is not None, given, resolved.config, resolved.source_root, processes, source, listener
     )
 
 
@@ -589,7 +627,10 @@ def run_one_service(config_path: str | None, overrides: dict[str, str] | None, s
         raise
     except ValueError as exc:
         raise DeployConfigError(str(exc)) from exc
-    web.run_app(app, host=settings.host, port=settings.port)
+    if loaded.listener is not None:
+        web.run_app(app, sock=loaded.listener)
+    else:
+        web.run_app(app, host=settings.host, port=settings.port)
     return 0
 
 
@@ -610,6 +651,8 @@ def _run_orchestrator(
         # Settings are final here; a model path is shown as written, since
         # downloads and hardware checks happen only at a real start.
         print("\n".join([loaded.source, *report]))
+        if loaded.listener is not None:
+            loaded.listener.close()
         return 0
     for line in report:
         log_status(line)
@@ -665,6 +708,12 @@ def _run_orchestrator(
         run_dir.mkdir(parents=True, exist_ok=True)
         ready_timeout_default = int(config_value(config, "ready_timeout", default="3600") or "3600")
 
+        # Only the arguments a deployment needs: the Reef server serves on the listener bound for reef.port 0.
+        stack_options: dict[str, Any] = {}
+        if routing_controller is not None:
+            stack_options["routing_controller"] = routing_controller
+        if loaded.listener is not None:
+            stack_options["listeners"] = {"reef": loaded.listener}
         stack = _Stack(
             config,
             processes,
@@ -672,7 +721,7 @@ def _run_orchestrator(
             ready_timeout_default,
             resolved_config_path,
             source_root=source_root,
-            **({"routing_controller": routing_controller} if routing_controller is not None else {}),
+            **stack_options,
         )
 
         def interrupt_startup(signum: int, frame: FrameType | None) -> None:
@@ -726,6 +775,8 @@ def _run_orchestrator(
                     signal.signal(signal.SIGHUP, preparation_sighup)
             if temp_config_path is not None:
                 temp_config_path.unlink(missing_ok=True)
+            if loaded.listener is not None:
+                loaded.listener.close()
 
 
 #: ``--model <provider>/<model>``: the upstream URL and the key a provider prefix stands for. A key of None
@@ -815,11 +866,16 @@ def run_service(config_path: str | Path | None = None) -> int:
     lifecycle = LifecycleSettings.load(Path(control_file)) if control_file else None
     if settings.routing_manifest is not None and lifecycle is None:
         raise ValueError("a managed Reef server requires its orchestrator control file")
+    # Inherited when reef serve bound the port for reef.port 0; reef.port in REEF_CONFIG names the bound port.
+    listener = inherited_listener(os.environ)
     app = build_app(settings, lifecycle=lifecycle)
     from aiohttp import web
 
     if lifecycle is None:
-        web.run_app(app, host=settings.host, port=settings.port)
+        if listener is not None:
+            web.run_app(app, sock=listener)
+        else:
+            web.run_app(app, host=settings.host, port=settings.port)
         return 0
     import asyncio
 
@@ -833,6 +889,7 @@ def run_service(config_path: str | Path | None = None) -> int:
             app[CONTROL_APPLICATION],
             host=settings.host,
             port=settings.port,
+            listener=listener,
             control_socket=Path(lifecycle.control_socket),
             shutdown_timeout_seconds=settings.routing_deployment.finalization_timeout_seconds,
         )

@@ -23,7 +23,7 @@ The Reef server: its address, authentication and scenario limits.
        HTTP bind address.
 
    ``reef.port`` : integer : 8900
-       HTTP bind port.
+       HTTP bind port. With 0, reef serve binds a free port that the system chooses before it starts any process, and its 'reef: ready at' line names the port.
 
    ``reef.tokens`` : list : []
        Accepted bearer tokens as a JSON/YAML list.

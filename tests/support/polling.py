@@ -1,5 +1,7 @@
 """Wait for a condition that another thread or process makes true."""
 
+import re
+import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -46,3 +48,20 @@ def written_pid(path: Path, *, timeout_seconds: float = 10.0) -> int:
         message=f"no process ID in {path}",
     )
     return int(path.read_text())
+
+
+def reef_server_url(process: subprocess.Popen[bytes], log_path: Path, *, timeout_seconds: float = 60.0) -> str:
+    """The URL that a ``reef serve`` process names in its ``reef: ready at <url>`` line in ``log_path``.
+
+    ``reef serve --reef.port 0`` binds a free port before it starts the Reef server, and names that port in the
+    line once the server is ready. The call raises ``AssertionError`` with the log when the process exits or no
+    such line appears within ``timeout_seconds``.
+    """
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        ready = re.search(r"\[reef\] reef: ready at (http://\S+)", log_path.read_text())
+        if ready is not None:
+            return ready[1]
+        assert process.poll() is None, log_path.read_text()
+        assert time.monotonic() < deadline, log_path.read_text()
+        time.sleep(0.05)

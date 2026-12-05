@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import random
 import secrets
 import socket
 import sys
@@ -148,21 +149,36 @@ def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> dict
     }
 
 
-def free_loopback_port(reserved: int) -> int:
-    """A free loopback port other than ``reserved``, the Reef server's port.
+#: The ports that ``free_loopback_port`` chooses from: below the ephemeral ports of Linux (from 32768) and of
+#: macOS and Windows (from 49152), from which the system takes the port of a socket bound to port 0 and of an
+#: outgoing connection.
+LOOPBACK_PORTS = range(20000, 32768)
 
-    The Reef server and the process that listens on the port share one
-    resolved endpoint. The actual server bind remains authoritative if another
-    process races it.
+#: How many random ports of ``LOOPBACK_PORTS`` ``free_loopback_port`` tries before it gives up.
+LOOPBACK_PORT_ATTEMPTS = 100
+
+
+def free_loopback_port(reserved: int) -> int:
+    """A loopback port of ``LOOPBACK_PORTS`` that no socket holds now, other than ``reserved``, the Reef server's port.
+
+    It names the port of an engine or of an inference component that ``reef serve`` starts: the process binds it
+    later, and the Reef server and that process share the endpoint. The port is outside the ephemeral ports, so
+    no other process that binds port 0 or connects out can take it before the process binds it. The process's
+    own bind stays authoritative: it fails if another process took the port meanwhile. Raise
+    ``DeployConfigError`` when ``LOOPBACK_PORT_ATTEMPTS`` random ports are all held.
     """
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+    for port in random.sample(LOOPBACK_PORTS, LOOPBACK_PORT_ATTEMPTS):
         if port == reserved:
-            with socket.socket() as alternative:
-                alternative.bind(("127.0.0.1", 0))
-                port = alternative.getsockname()[1]
-    return port
+            continue
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        return port
+    raise DeployConfigError(
+        f"no free loopback port in {LOOPBACK_PORTS.start}-{LOOPBACK_PORTS.stop - 1} after {LOOPBACK_PORT_ATTEMPTS} tries"
+    )
 
 
 #: The process name of an inference component that ``reef serve`` starts on this host.

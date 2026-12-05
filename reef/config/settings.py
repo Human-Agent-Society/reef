@@ -58,7 +58,14 @@ class ServiceSettings:
         ),
     )
     host: str = config_option("0.0.0.0", public_path=("reef", "host"), help="HTTP bind address.")
-    port: int = config_option(8900, public_path=("reef", "port"), help="HTTP bind port.")
+    port: int = config_option(
+        8900,
+        public_path=("reef", "port"),
+        help=(
+            "HTTP bind port. With 0, reef serve binds a free port that the system chooses before it starts any"
+            " process, and its 'reef: ready at' line names the port."
+        ),
+    )
     tokens: tuple[str, ...] = config_option(
         (), public_path=("reef", "tokens"), help="Accepted bearer tokens as a JSON/YAML list."
     )

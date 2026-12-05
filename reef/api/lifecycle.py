@@ -24,6 +24,7 @@ import math
 import os
 import secrets
 import signal
+import socket
 import stat
 import threading
 import time
@@ -747,12 +748,15 @@ async def serve_managed(
     port: int,
     control_socket: Path,
     shutdown_timeout_seconds: float,
+    listener: socket.socket | None = None,
 ) -> None:
     """Serve the control socket first, then the public listener, until SIGTERM or SIGINT; stop in reverse.
 
-    The control application stays reachable while the public listener drains and shuts down. The public
-    server cancels a request's handler when its client disconnects, so a selection in progress never
-    dispatches a provider call for a client that is gone. Only the socket this call created is unlinked.
+    The public listener is ``listener`` when one is given, a listening socket already bound to ``host`` and
+    ``port``; otherwise this call binds ``host`` and ``port``. The control application stays reachable while
+    the public listener drains and shuts down. The public server cancels a request's handler when its client
+    disconnects, so a selection in progress never dispatches a provider call for a client that is gone. Only
+    the socket this call created is unlinked.
     """
     loop = asyncio.get_running_loop()
     stopped = asyncio.Event()
@@ -771,7 +775,10 @@ async def serve_managed(
         public_runner = web.AppRunner(public_app, handler_cancellation=True, shutdown_timeout=shutdown_timeout_seconds)
         await public_runner.setup()
         try:
-            await web.TCPSite(public_runner, host, port).start()
+            if listener is not None:
+                await web.SockSite(public_runner, listener).start()
+            else:
+                await web.TCPSite(public_runner, host, port).start()
             await stopped.wait()
         finally:
             await public_runner.cleanup()

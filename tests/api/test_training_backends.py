@@ -3,10 +3,8 @@
 import json
 import os
 import signal
-import socket
 import subprocess
 import sys
-import time
 import urllib.request
 from importlib.metadata import EntryPoint
 from pathlib import Path
@@ -14,6 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 from tests.support.config_helpers import connect_training_objects
+from tests.support.polling import reef_server_url
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.trainers import recipe_trainer
@@ -180,10 +179,8 @@ def test_in_process_serving_boots_on_cpu_without_loading_slime_or_ray(tmp_path):
     model = tmp_path / "model"
     model.mkdir()
     raw["inference"]["model-path"] = str(model)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    raw["reef"] = {"port": port, "ready-timeout": 10}
+    # reef serve binds a free port for port 0 before it starts any process, so no other process can take it.
+    raw["reef"] = {"port": 0, "ready-timeout": 10}
     config_path = tmp_path / "serve.yaml"
     config_path.write_text(yaml.safe_dump(raw))
     # The recipe names its Slime algorithm class: the service imports at most the modules of the algorithm's base
@@ -220,17 +217,10 @@ main(sys.argv[1:])
             stderr=log,
         )
         try:
+            base_url = reef_server_url(process, log_path, timeout_seconds=20)
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            deadline = time.monotonic() + 20
-            while True:
-                assert process.poll() is None, log_path.read_text()
-                try:
-                    with opener.open(f"http://127.0.0.1:{port}/healthz", timeout=1) as response:
-                        assert response.status == 200
-                    break
-                except OSError:
-                    assert time.monotonic() < deadline, log_path.read_text()
-                    time.sleep(0.05)
+            with opener.open(f"{base_url}/healthz", timeout=5) as response:
+                assert response.status == 200
             assert json.loads(marker.read_text())["model_path"] == str(model)
         finally:
             process.send_signal(signal.SIGTERM)
