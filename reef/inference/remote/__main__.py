@@ -34,7 +34,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--port",
         type=int,
         default=8000,
-        help="bind port; 0 binds a free port and prints 'listening on <host>:<port>' (default: 8000)",
+        help="bind port; 0 binds a free port. Once bound, prints 'listening on <host>:<port>' (default: 8000)",
     )
     parser.add_argument(
         "--work-dir", type=Path, default=Path("reef-remote"), help="directory for uploaded weight files"
