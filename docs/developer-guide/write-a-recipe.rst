@@ -367,7 +367,8 @@ on the evaluation tasks.
    * - Input
      - ``scores``, a ``VersionScores``. ``scores.candidate`` holds the score of each evaluation run of the new
        version, and ``scores.mean_score`` is their mean. With the side ``current``, ``scores.current`` holds the
-       scores of the version that the new one would replace, on the same tasks
+       scores of the version that the new one would replace, on the same tasks. To compare the two versions, use
+       ``scores.paired_means()``: the means of both versions on the runs that both scored
    * - Output
      - ``True``: Reef accepts the version
    * - Rules
@@ -427,6 +428,23 @@ least a half (`test_recipe_declaration.py <../../tests/recipe/test_recipe_declar
 
        def accepts(self, scores: VersionScores) -> bool:
            return scores.mean_score is not None and scores.mean_score >= 0.5
+
+**A comparison with the current version.** ``scores.mean_score`` and ``scores.current_mean_score`` each average
+the scored runs of one version. When a run fails on one side only, the two means cover different tasks, so do not
+compare them. ``scores.paired_means()`` pairs the runs by task and repeat and drops each pair with a failed run.
+Its ``candidate_mean`` and ``current_mean`` are the means on the remaining pairs, ``paired`` and ``dropped`` count
+the pairs, and ``difference`` is ``candidate_mean - current_mean``. With no remaining pair, the means and
+``difference`` are None. This class accepts a tree whose paired mean is higher
+(`test_gepa.py <../../tests/recipes/gepa/test_gepa.py>`__):
+
+.. code:: python
+
+   class BetterMean(Evaluation):
+       sides = ("candidate", "current")
+
+       def accepts(self, scores: VersionScores) -> bool:
+           means = scores.paired_means()
+           return means is not None and means.difference is not None and means.difference > 0
 
 **Classes that Reef has.** Each one is an ``Evaluation``:
 
