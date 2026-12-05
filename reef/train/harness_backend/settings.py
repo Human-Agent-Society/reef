@@ -84,7 +84,8 @@ class EvolutionSettings(Settings):
         default_factory=dict,
         help=(
             "Model metadata by exact model name: context_window, a positive token count, and reasoning, a"
-            " boolean. Only the codex adapter reads it, before provider discovery."
+            " boolean. Only an adapter whose model binding writes {model_metadata}, such as codex, reads it, before"
+            " provider discovery."
         ),
     )
     state_dir: str = config_option(

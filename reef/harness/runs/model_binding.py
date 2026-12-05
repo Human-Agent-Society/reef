@@ -205,7 +205,7 @@ class ModelBinding:
                 selected = provider_model_metadata(self.base_url, self.model, self.api_key)
             except (IncompleteRead, OSError, ValueError):
                 logging.getLogger(__name__).warning(
-                    "Could not read metadata for model %r; configure evolution.model_metadata for Codex", self.model
+                    "Could not read metadata for model %r; configure evolution.model_metadata", self.model
                 )
         return replace(self, metadata=selected)
 
@@ -401,6 +401,16 @@ class ModelBinding:
         )
 
 
+def writes_model_metadata(descriptor: AdapterDescriptor) -> bool:
+    """Whether a template of ``descriptor``'s model binding writes ``{model_metadata}``, the metadata of the bound
+    models by name, as the model catalog of ``codex`` does. Only then does a run's binding read the metadata."""
+    return any(
+        "{model_metadata}" in json.dumps(template["data"])
+        for templates in descriptor.model_binding.values()
+        for template in templates
+    )
+
+
 def token_limits(env: Mapping[str, str]) -> tuple[int | None, int | None]:
     """The ``(context window, reply budget)`` in tokens that ``env`` sets with ``CONTEXT_WINDOW_ENV`` and
     ``MAX_OUTPUT_TOKENS_ENV``, None for a variable it does not set. ``ValueError`` for a value that is not a positive
@@ -504,4 +514,5 @@ __all__ = [
     "ModelBindingError",
     "ModelBindings",
     "token_limits",
+    "writes_model_metadata",
 ]
