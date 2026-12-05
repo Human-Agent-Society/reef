@@ -47,7 +47,7 @@ class ThresholdJobData(Jobs):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Samples,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = JobsSettings.parse(config, plugin_class=cls)
@@ -65,7 +65,7 @@ def threshold_pipeline(
     accept_multi_turn: bool = False,
     grouping: ReportGrouping | None = None,
     samples: Samples | None = None,
-    sample2job: Jobs | None = None,
+    jobs: Jobs | None = None,
     max_artifact_lag: int = 0,
 ) -> TrainingPipeline:
     """Every report by itself (or in ``grouping``'s groups), one sample each, batched by ``ThresholdJobData`` (or
@@ -78,5 +78,5 @@ def threshold_pipeline(
     return TrainingPipeline(
         context,
         samples=(ThresholdSamples(context, settings, grouping=grouping) if samples is None else samples),
-        sample2job=ThresholdJobData(context, buffer_size, job_samples) if sample2job is None else sample2job,
+        jobs=ThresholdJobData(context, buffer_size, job_samples) if jobs is None else jobs,
     )

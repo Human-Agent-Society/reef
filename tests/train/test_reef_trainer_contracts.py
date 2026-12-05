@@ -22,7 +22,7 @@ class ExamplePipeline(TrainingPipeline):
 
     def __init__(self, context: PipelineContext, events: list[str]) -> None:
         # The stage gives the job size only: one report is one job.
-        super().__init__(context, sample2job=ThresholdJobData(context, None, 1))
+        super().__init__(context, jobs=ThresholdJobData(context, None, 1))
         self.events = events
         self.items: list[AgentRecord] = []
         self.pending: JobData | None = None

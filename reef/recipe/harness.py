@@ -325,7 +325,7 @@ class HarnessEvolutionRecipe(Recipe):
 
     def runs_offline(self) -> bool:
         """Whether the jobs roll out the imported train tasks (``TrainTaskJobData``)."""
-        return issubclass(self.stages().sample2job.plugin_class, TrainTaskJobData)
+        return issubclass(self.stages().jobs.plugin_class, TrainTaskJobData)
 
     def harness_settings(self) -> HarnessSettings:
         """The configuration that the harness training component builds itself from: the two sections, the seed
@@ -355,11 +355,11 @@ class HarnessEvolutionRecipe(Recipe):
         """The pipeline's stages, whose harness stage names the eval split in each job when the jobs evaluate on the
         imported tasks (``evolution.evaluation.imported_tasks``)."""
         stages = super().stages()
-        sample2job = stages.sample2job
-        if not self.evaluation_settings.imported_tasks or not issubclass(sample2job.plugin_class, TraceJobData):
+        jobs = stages.jobs
+        if not self.evaluation_settings.imported_tasks or not issubclass(jobs.plugin_class, TraceJobData):
             return stages
-        config = {**sample2job.config, "evaluation_split": True}
-        return replace(stages, sample2job=replace(sample2job, config=config))
+        config = {**jobs.config, "evaluation_split": True}
+        return replace(stages, jobs=replace(jobs, config=config))
 
     def activation_rule(self, reference: PluginReference | None = None) -> ActivationRule:
         """The rule ``Recipe.activation_rule`` names, with the adapter's parts checked. It reads the recipe's

@@ -473,7 +473,7 @@ def _judge_one_turn(judge):
     processor = TrainingPipeline(
         context,
         samples=stage,
-        sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
+        jobs=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
     )
     job = TurnJob(
         receipt="r1",
@@ -561,7 +561,7 @@ def test_processor_attaches_teacher_candidates_that_the_component_renders() -> N
     processor = TrainingPipeline(
         context,
         samples=stage,
-        sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
+        jobs=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
     )
     # Two sessions with distinct prefixes; each first turn gets a successor.
     for index, opening in enumerate(["q-alpha", "q-beta"]):

@@ -233,7 +233,7 @@ def test_default_build_uses_declared_stages_and_their_pipeline_config() -> None:
     trainer = recipe_trainer(recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
 
     assert isinstance(trainer.pipeline.samples, ThresholdSamples)
-    assert isinstance(trainer.pipeline.sample2job, ThresholdJobData)
+    assert isinstance(trainer.pipeline.jobs, ThresholdJobData)
     assert trainer.job_loop is not None
     # With no activation section, every artifact that training makes serves.
     assert isinstance(recipe.activation_rule(), AlwaysActivate)
@@ -244,10 +244,10 @@ def test_default_build_uses_declared_stages_and_their_pipeline_config() -> None:
 
 @pytest.mark.unit
 def test_the_pipeline_section_names_its_stages_samples_and_jobs_and_reads_their_older_keys() -> None:
-    spec = PipelineSpec(samples=ThresholdSamples, sample2job=ThresholdJobData)
+    spec = PipelineSpec(samples=ThresholdSamples, jobs=ThresholdJobData)
     new = PipelineSettings.from_setting({"jobs": {"config": {"job_samples": 2}}}, spec=spec, environ={})
     older = PipelineSettings.from_setting({"sample2job": {"config": {"job_samples": 2}}}, spec=spec, environ={})
-    assert new == older and new.sample2job.config == {"job_samples": 2}
+    assert new == older and new.jobs.config == {"job_samples": 2}
     assert pipeline_section({"record2sample": {}, "sample2job": {}}) == {"samples": {}, "jobs": {}}
     with pytest.raises(PluginConfigError, match="sets the jobs stage under jobs and under sample2job; keep jobs"):
         pipeline_section({"jobs": {}, "sample2job": {}})
@@ -266,7 +266,7 @@ def test_a_harness_jobs_class_holds_the_settings_that_it_parsed() -> None:
     stage = TraceJobData.from_config(
         {"job_samples": 3, "evaluation_split": True},
         context=PipelineContext("s", job_parameters={"trajectory": {}}),
-        record2sample=NoSamples(),
+        samples=NoSamples(),
         environ={},
     )
     assert stage.settings == TraceJobDataSettings(job_samples=3, evaluation_split=True)
@@ -360,10 +360,10 @@ def test_a_weight_recipe_without_job_samples_fails_its_build() -> None:
 
 
 @pytest.mark.unit
-def test_default_build_requires_a_sample2job_stage() -> None:
+def test_default_build_requires_a_jobs_stage() -> None:
 
     @dataclass(frozen=True)
-    class NoSample2JobRecipe(WeightTrainingRecipe):
+    class NoJobsRecipe(WeightTrainingRecipe):
         # A weight recipe's default holds the samples as they come; this recipe names the class that makes no job.
         jobs = NoJobData
 
@@ -372,7 +372,7 @@ def test_default_build_requires_a_sample2job_stage() -> None:
             return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}
 
     with pytest.raises(TypeError, match=r"names the jobs class NoJobData.*keep the default$"):
-        recipe_trainer(NoSample2JobRecipe(), live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
+        recipe_trainer(NoJobsRecipe(), live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
 
 
 @pytest.mark.unit

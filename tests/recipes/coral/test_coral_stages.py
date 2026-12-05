@@ -29,7 +29,7 @@ def _processor(group_size=2):
     return TrainingPipeline(
         context,
         samples=CoralSamples(context, CoralSettings(group_size=group_size)),
-        sample2job=CoralJobData(context, None, None),
+        jobs=CoralJobData(context, None, None),
     )
 
 

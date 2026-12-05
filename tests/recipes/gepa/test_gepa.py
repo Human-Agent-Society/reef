@@ -641,7 +641,7 @@ def test_one_job_of_the_recipe_is_one_minibatch(tmp_path: Path) -> None:
     """The deployment sets the minibatch size once, in the method's config, and the job stage takes it."""
     built = load_recipe(GEPARecipe, recipe_config(tmp_path, method={"minibatch_size": 2}), {})
     offline = OfflinePipeline(built)
-    stage = offline.pipeline.sample2job
+    stage = offline.pipeline.jobs
     assert (type(stage), stage.job_samples, stage.buffer_size) == (MinibatchJobData, 2, 2)
     # Control starts a job when two reported runs wait, and the job holds exactly those two.
     sizes = []
@@ -654,7 +654,7 @@ def test_one_job_of_the_recipe_is_one_minibatch(tmp_path: Path) -> None:
             sizes.append(len(data.samples))
     assert sizes == [2] and len(offline.samples()) == 1
     # Without a size in the method's config, a job holds the method's default minibatch.
-    assert load_recipe(GEPARecipe, recipe_config(tmp_path), {}).stages().sample2job.config == {"job_samples": 3}
+    assert load_recipe(GEPARecipe, recipe_config(tmp_path), {}).stages().jobs.config == {"job_samples": 3}
 
 
 def test_a_job_size_that_is_not_the_minibatch_size_is_refused(tmp_path: Path) -> None:
@@ -667,9 +667,7 @@ def test_a_job_size_that_is_not_the_minibatch_size_is_refused(tmp_path: Path) ->
     ):
         load_recipe(GEPARecipe, with_jobs(**{"job-samples": 3}), {})
     # A deployment file that sets both to one size, as the files before the recipe class did, loads as before.
-    assert load_recipe(GEPARecipe, with_jobs(**{"job-samples": 2}), {}).stages().sample2job.config == {
-        "job_samples": 2
-    }
+    assert load_recipe(GEPARecipe, with_jobs(**{"job-samples": 2}), {}).stages().jobs.config == {"job_samples": 2}
     # A job never takes a run beyond its minibatch, and the stage has no job size of its own.
     with pytest.raises(PluginConfigError, match="buffer_size 4 is not job_samples 2"):
         OfflinePipeline(load_recipe(GEPARecipe, with_jobs(**{"buffer-size": 4}), {}))

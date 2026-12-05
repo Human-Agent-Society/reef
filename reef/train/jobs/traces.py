@@ -76,7 +76,7 @@ class TraceJobData(DistillJobData):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Samples,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = TraceJobDataSettings.parse(config, plugin_class=cls)

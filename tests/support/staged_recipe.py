@@ -23,4 +23,4 @@ class StagedRecipe(WeightTrainingRecipe):
 
     @classmethod
     def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(samples=ThresholdSamples, sample2job=ThresholdJobData)
+        return PipelineSpec(samples=ThresholdSamples, jobs=ThresholdJobData)

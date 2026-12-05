@@ -128,7 +128,7 @@ class Recipe:
     @classmethod
     def pipeline_spec(cls) -> PipelineSpec:
         """The recipe's stage classes: :attr:`samples` and :attr:`jobs`."""
-        return PipelineSpec(samples=cls.samples, sample2job=cls.jobs)
+        return PipelineSpec(samples=cls.samples, jobs=cls.jobs)
 
     def activation_rule(self, reference: PluginReference | None = None) -> ActivationRule:
         """The rule that decides whether an artifact that the recipe's trainers make serves: the one ``reference``
@@ -147,12 +147,12 @@ class Recipe:
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
 
-    def with_record2sample_config(self, config: Mapping[str, Any]) -> Self:
+    def with_samples_config(self, config: Mapping[str, Any]) -> Self:
         """This recipe with each key of ``config`` in place of that key of its samples class's config
-        (``PipelineSettings.with_record2sample_config``). An empty ``config`` returns this recipe."""
+        (``PipelineSettings.with_samples_config``). An empty ``config`` returns this recipe."""
         if not config:
             return self
-        return replace(self, pipeline_stages=Recipe.stages(self).with_record2sample_config(config))
+        return replace(self, pipeline_stages=Recipe.stages(self).with_samples_config(config))
 
     @property
     def report_type(self) -> type[Report] | None:

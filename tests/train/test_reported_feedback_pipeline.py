@@ -62,7 +62,7 @@ class SamplePipeline(TrainingPipeline):
         super().__init__(
             context,
             samples=self.sample_tasks,
-            sample2job=batches(context, None, None),
+            jobs=batches(context, None, None),
         )
 
     @property

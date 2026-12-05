@@ -201,7 +201,7 @@ def register_scenario_writes(
         samples_config = payload.get("samples_config", payload.get("record2sample_config"))
         if "samples_config" in payload or "record2sample_config" in payload:
             result.update(
-                await asyncio.to_thread(request_handling.dispatcher.set_record2sample_config, name, samples_config)
+                await asyncio.to_thread(request_handling.dispatcher.set_samples_config, name, samples_config)
             )
         if "served" in payload:
             if not isinstance(payload["served"], dict):

@@ -76,7 +76,7 @@ def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_cons
     trainer = Trainer.build(
         "s",
         records,
-        pipeline_factory=lambda context: TrainingPipeline(context, sample2job=RequestJobData(context, None, 1)),
+        pipeline_factory=lambda context: TrainingPipeline(context, jobs=RequestJobData(context, None, 1)),
         job_loop=JobLoop(component, scenario="s"),
         training_mode="manual",
         root=STUB_ROOT,

@@ -270,7 +270,7 @@ def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job(
     processor = TrainingPipeline(
         context,
         samples=MixedTasks(context),
-        sample2job=MixedJobData(context, None, None),
+        jobs=MixedJobData(context, None, None),
     )
     for index, payload in enumerate(
         ({"messages": [{"role": "user", "content": "hi"}]}, {"task_path": "tasks/example"})

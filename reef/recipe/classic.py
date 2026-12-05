@@ -113,8 +113,8 @@ class ClassicRecipe(RecipeAlgorithm):
         samples = Samples.referenced_class(stages.samples).from_config(
             stages.samples.config, context=context, environ=stages.environ
         )
-        jobs = Jobs.referenced_class(stages.sample2job).from_config(
-            stages.sample2job.config, context=context, record2sample=samples, environ=stages.environ
+        jobs = Jobs.referenced_class(stages.jobs).from_config(
+            stages.jobs.config, context=context, samples=samples, environ=stages.environ
         )
         return cls(samples, jobs, context, recipe.activation_rule())
 

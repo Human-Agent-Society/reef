@@ -144,17 +144,17 @@ class TrainingPipeline:
         samples = Samples.referenced_class(stages.samples).from_config(
             stages.samples.config, context=context, environ=stages.environ
         )
-        sample2job = Jobs.referenced_class(stages.sample2job).from_config(
-            stages.sample2job.config, context=context, record2sample=samples, environ=stages.environ
+        jobs = Jobs.referenced_class(stages.jobs).from_config(
+            stages.jobs.config, context=context, samples=samples, environ=stages.environ
         )
-        return cls(context, samples=samples, sample2job=sample2job, staleness_rule=staleness_rule(stages.samples))
+        return cls(context, samples=samples, jobs=jobs, staleness_rule=staleness_rule(stages.samples))
 
     def __init__(
         self,
         context: PipelineContext,
         *,
         samples: Samples | None = None,
-        sample2job: Jobs | None = None,
+        jobs: Jobs | None = None,
         staleness_rule: str | None = None,
     ) -> None:
         self.context = context
@@ -163,7 +163,7 @@ class TrainingPipeline:
         #: samples class's stage (``stage``).
         self.recipe = ClassicRecipe(
             NoSamples() if samples is None else samples,
-            NoJobData(context) if sample2job is None else sample2job,
+            NoJobData(context) if jobs is None else jobs,
             context,
         )
         #: The reads that the pipeline answers for its recipe.
@@ -181,7 +181,7 @@ class TrainingPipeline:
         #: once whatever the stored judgments say, so a stage whose code changed under the same class and config
         #: judges the stored samples again.
         self.judged_once = False
-        self.supported_training_modes = self.sample2job.supported_training_modes
+        self.supported_training_modes = self.jobs.supported_training_modes
         self.training_requests: dict[str, TrainingRequest] = {}
         #: Whether this trainer takes each queued request, by ID. ``count_request_entries`` decides it once: it reads
         #: every sample of the request, and ``holds_job_data`` runs on each poll.
@@ -238,7 +238,7 @@ class TrainingPipeline:
         return self.recipe.samples
 
     @property
-    def sample2job(self) -> Jobs:
+    def jobs(self) -> Jobs:
         """The recipe's jobs class."""
         return self.recipe.jobs
 
@@ -250,22 +250,22 @@ class TrainingPipeline:
     @property
     def required_request_types(self) -> frozenset[RequestType]:
         """The kinds of record that the trainer gives the pipeline: the stage's."""
-        return self.sample2job.required_request_types
+        return self.jobs.required_request_types
 
     @property
     def accepts_trajectories(self) -> bool:
         """Whether the trainer gives the pipeline uploaded trajectories."""
-        return self.sample2job.accepts_trajectories
+        return self.jobs.accepts_trajectories
 
     @property
     def accepts_imported_tasks(self) -> bool:
         """Whether the recipe trains the scenario's imported ``train`` tasks (``Jobs.accepts_imported_tasks``)."""
-        return self.sample2job.accepts_imported_tasks
+        return self.jobs.accepts_imported_tasks
 
     @property
     def buffer_size(self) -> int | None:
         """The most samples that one automatic job takes before group completion, or None for every sample."""
-        return self.sample2job.buffer_size
+        return self.jobs.buffer_size
 
     @property
     def training_mode(self) -> str:
@@ -282,9 +282,7 @@ class TrainingPipeline:
         if training_mode not in ("auto", "manual"):
             raise ValueError("training_mode must be 'auto' or 'manual'")
         if training_mode not in self.supported_training_modes:
-            raise NotImplementedError(
-                f"{type(self.sample2job).__name__} does not implement training_mode={training_mode!r}"
-            )
+            raise NotImplementedError(f"{type(self.jobs).__name__} does not implement training_mode={training_mode!r}")
         self.context = replace(self.context, training_mode=training_mode)
         if training_mode == "manual":
             # A later switch to auto reads the store again: the train counts skip the samples that trained.
@@ -326,7 +324,7 @@ class TrainingPipeline:
         if request is None or request.id in self.failed_requests:
             return request
         if not request.samples:
-            return request if self.sample2job.reads_requests else None
+            return request if self.jobs.reads_requests else None
         if request.id not in self.takes_request:
             try:
                 self.takes_request[request.id] = self.count_request_entries(request, all_stored=False) > 0
@@ -622,7 +620,7 @@ class TrainingPipeline:
             raise ValueError(f"this trainer cannot train the samples {sorted(untrainable)}")
         if len(kinds) > 1:
             raise ValueError("a request names samples of one kind: trajectories or tasks")
-        limit = self.sample2job.max_job_samples
+        limit = self.jobs.max_job_samples
         if limit is not None and entry_count > limit:
             raise ValueError(f"one job's data holds at most {limit} samples")
 
@@ -655,7 +653,7 @@ class TrainingPipeline:
         and ``request_entries`` takes them; a request that names none needs a stage that
         ``reads_requests``."""
         if not request.samples:
-            if not self.sample2job.reads_requests:
+            if not self.jobs.reads_requests:
                 raise ValueError("the request names no samples to train")
             return
         self.count_request_entries(request, all_stored=True)
@@ -818,7 +816,7 @@ class TrainingPipeline:
         The commit consumes every sample that the plan takes, including one that the recipe leaves out of the data.
         """
         data_id = f"{self.scenario}:request:{request.id}"
-        batches = self.sample2job.builds_job_data_in_batches
+        batches = self.jobs.builds_job_data_in_batches
         # The digest reads no content, so an unchanged request costs one query for each batch and no sample.
         identity = self.store.identity_digest(request.samples) if batches else ""
         written = self.written_request
@@ -906,11 +904,6 @@ class TrainingPipeline:
     def operational_metrics(self) -> Mapping[str, float | int]:
         """Numeric queue state, sampled under the trainer lock without advancing work."""
         return dict(self.stage.operational_metrics())
-
-    @property
-    def record2sample(self) -> Samples:
-        """The older name of ``samples``, which an external caller may still read."""
-        return self.samples
 
     def status(self) -> Mapping[str, Any]:
         """Return JSON-safe state that callers need while waiting.

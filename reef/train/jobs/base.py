@@ -160,17 +160,17 @@ class Jobs(ABC, Plugin):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Samples,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         """Build the stage of one scenario from its config.
 
-        ``record2sample`` is the scenario's samples class, built first.
+        ``samples`` is the scenario's samples class, built first.
         ``environ`` holds the environment the deployment was read with.
         A setting that the stage reads is a key of ``config``, not a recipe
         field, and the stage reads no deployment file. A value that both stages
         need is a setting of the samples class: read it from
-        ``record2sample``. A stage that needs a specific ``Samples`` class
+        ``samples``. A stage that needs a specific ``Samples`` class
         checks it with ``isinstance`` and raises ``PluginConfigError`` otherwise.
 
         The default parses ``config`` with ``settings_type`` and builds the stage with the job size of those
@@ -251,7 +251,7 @@ class NoJobData(Jobs):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Samples,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         NoSettings.parse(config, plugin_class=cls)

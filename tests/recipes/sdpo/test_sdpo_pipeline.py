@@ -58,11 +58,11 @@ def processor(**config: Any) -> TrainingPipeline:
         names = {field.name for field in fields(settings_type)}
         return settings_type(**{key: value for key, value in config.items() if key in names})
 
-    record2sample = SDPOSamples(context, _settings(SDPOSettings))
+    samples = SDPOSamples(context, _settings(SDPOSettings))
     return TrainingPipeline(
         context,
-        samples=record2sample,
-        sample2job=SDPOJobData(context, _settings(SDPODemonstrationSettings), record2sample),
+        samples=samples,
+        jobs=SDPOJobData(context, _settings(SDPODemonstrationSettings), samples),
     )
 
 
@@ -273,17 +273,17 @@ def test_sdpo_recipe_trains_samples_from_the_paper_grid() -> None:
     assert recipe.report_type is SDPOReport
     assert resolve_objective(recipe.default_parameters()["trajectory"]["objective"], SDPO).rollout_unit == "sample"
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", SDPOReport))
-    record2sample, sample2job = pipeline.samples, pipeline.sample2job
-    assert isinstance(record2sample, SDPOSamples)
-    assert isinstance(sample2job, SDPOJobData)
-    grouping = record2sample.grouping
+    samples, jobs = pipeline.samples, pipeline.jobs
+    assert isinstance(samples, SDPOSamples)
+    assert isinstance(jobs, SDPOJobData)
+    grouping = samples.grouping
     assert isinstance(grouping, SDPOGrouping)
     assert (grouping.groups_per_step, grouping.rollouts_per_group) == (32, 8)
-    assert record2sample.exclusive_sources, "each report owns its inference record"
-    settings = record2sample.settings
+    assert samples.exclusive_sources, "each report owns its inference record"
+    settings = samples.settings
     assert (settings.max_teacher_prompt_tokens, settings.max_teacher_tokens) == (10240, 18432)
-    assert sample2job.settings.allow_own_success_as_demonstration is False
-    assert sample2job.max_job_samples == 256, "a batch is at most one grid of 32 groups of 8 rollouts"
+    assert jobs.settings.allow_own_success_as_demonstration is False
+    assert jobs.max_job_samples == 256, "a batch is at most one grid of 32 groups of 8 rollouts"
     with pytest.raises(RecipeConfigError, match=r"recipe\.algorithm"):
         recipe_from({"optimization": {"divergence": "forward"}})
 
@@ -326,18 +326,18 @@ def test_the_pipeline_section_configures_each_stage_and_the_job_stage_reads_the_
         }
     )
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", SDPOReport))
-    record2sample, sample2job = pipeline.samples, pipeline.sample2job
-    assert isinstance(record2sample, SDPOSamples) and isinstance(sample2job, SDPOJobData)
+    samples, jobs = pipeline.samples, pipeline.jobs
+    assert isinstance(samples, SDPOSamples) and isinstance(jobs, SDPOJobData)
     # The job stage reads the grid and the teacher's windows from the sample stage.
-    assert (record2sample.settings.groups_per_step, record2sample.settings.rollouts_per_group) == (4, 2)
-    assert sample2job.max_job_samples == 8
-    assert sample2job.samples_settings is record2sample.settings
-    assert (record2sample.settings.max_teacher_prompt_tokens, record2sample.settings.max_teacher_tokens) == (
+    assert (samples.settings.groups_per_step, samples.settings.rollouts_per_group) == (4, 2)
+    assert jobs.max_job_samples == 8
+    assert jobs.samples_settings is samples.settings
+    assert (samples.settings.max_teacher_prompt_tokens, samples.settings.max_teacher_tokens) == (
         2048,
         4096,
     )
-    assert isinstance(sample2job.settings, SDPODemonstrationSettings)
-    assert (sample2job.settings.success_reward_threshold, sample2job.settings.include_environment_feedback) == (
+    assert isinstance(jobs.settings, SDPODemonstrationSettings)
+    assert (jobs.settings.success_reward_threshold, jobs.settings.include_environment_feedback) == (
         1.0,
         True,
     )

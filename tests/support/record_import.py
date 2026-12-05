@@ -50,7 +50,7 @@ class FeedbackSamples(ReportSamples):
 
 class FeedbackJobData(Jobs):
     @classmethod
-    def from_config(cls, config, *, context, record2sample, environ):
+    def from_config(cls, config, *, context, samples, environ):
         settings = JobsSettings.parse(config, plugin_class=cls)
         return cls(context, settings.buffer_size, settings.job_samples)
 

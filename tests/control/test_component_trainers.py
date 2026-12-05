@@ -139,7 +139,7 @@ def held_cycle() -> Iterator[type[_HeldJobData]]:
 
 def held_recipe(component: str) -> CompositeRecipe:
     """The two trainer recipe whose ``component`` trainer builds its job data with ``_HeldJobData``."""
-    stages = component_stages(sample2job=_HeldJobData)
+    stages = component_stages(jobs=_HeldJobData)
     if component == WEIGHTS:
         return two_trainer_recipe(weights=WeightsRecipe(pipeline_stages=stages))
     return two_trainer_recipe(harness=harness_recipe(stages))
@@ -818,7 +818,7 @@ class _SlottedSamples(ThresholdSamples):
 
 def slotted_recipe() -> CompositeRecipe:
     """The two trainer recipe whose harness batches reports by group and retry slot."""
-    return two_trainer_recipe(harness=harness_recipe(component_stages(record2sample=_SlottedSamples)))
+    return two_trainer_recipe(harness=harness_recipe(component_stages(samples=_SlottedSamples)))
 
 
 def slotted_report(record_id: str, reference: str, group: str, slot: int) -> AgentRecord:
@@ -976,7 +976,7 @@ class RetiringRetriesJobData(ThresholdJobData):
 def computed_weights_recipe() -> CompositeRecipe:
     """The two trainer recipe whose weights trainer computes its own feedback: it trains the judged turns of
     ``_RetiringRetriesJudging``."""
-    stages = component_stages(_RetiringRetriesSamples, RetiringRetriesJobData, record2sample_config={})
+    stages = component_stages(_RetiringRetriesSamples, RetiringRetriesJobData, samples_config={})
     return two_trainer_recipe(weights=WeightsRecipe(pipeline_stages=stages))
 
 
@@ -1230,7 +1230,7 @@ def test_a_weights_step_marks_the_older_weights_samples_stale_and_the_harness_st
     """Weights and harness train from one stream of records. The weights stage is on-policy; the harness stage reads
     traces, which never go stale. Once a weights step activates new weights, the samples worker marks the weights'
     sample of a row that the old weights answered stale, and the harness still trains that row."""
-    weights = WeightsRecipe(pipeline_stages=component_stages(record2sample_config={}))
+    weights = WeightsRecipe(pipeline_stages=component_stages(samples_config={}))
     harness = harness_recipe(job_sized_stages(PipelineSpec(TraceSamples, TraceJobData)))
     recipe = two_trainer_recipe(weights=weights, harness=harness)
     dispatcher, _ = dispatchers.open(recipe=recipe, hold_local_cycles=True)
@@ -1256,7 +1256,7 @@ def on_policy_weights(
     """A dispatcher whose weights trainer accepts ``max_artifact_lag`` (0: on-policy) and that runs no samples
     worker: the test makes the samples. Its scenario serves, and holds no row yet."""
     config = {"max_artifact_lag": max_artifact_lag}
-    weights = WeightsRecipe(pipeline_stages=component_stages(record2sample_config=config))
+    weights = WeightsRecipe(pipeline_stages=component_stages(samples_config=config))
     dispatcher, _ = dispatchers.open(recipe=two_trainer_recipe(weights=weights), hold_local_cycles=True, **options)
     without_samples_worker(dispatcher)
     scenario = _scenario(dispatcher)
@@ -1301,7 +1301,7 @@ def test_a_stricter_staleness_rule_judges_the_stored_samples_again(dispatchers: 
     row_two = stage_item_id("agent", f"{WEIGHTS}:r2:0")
     assert [stored.stale for stored in scenario.trainer_for(WEIGHTS).pipeline.store.read([row_two])] == [False]
 
-    dispatcher.set_record2sample_config("agent", {WEIGHTS: {"max_artifact_lag": 0}})
+    dispatcher.set_samples_config("agent", {WEIGHTS: {"max_artifact_lag": 0}})
     stricter = dispatcher.registry.require("agent")
     pipeline = stricter.trainer_for(WEIGHTS).pipeline
     assert not pipeline.judged(stricter.served_artifacts())

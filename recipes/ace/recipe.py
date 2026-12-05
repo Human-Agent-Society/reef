@@ -45,7 +45,7 @@ class ACERecipe(HarnessEvolutionRecipe):
     report = ScoredRolloutReport
     # samples: what a reported run becomes. TraceSamples makes one trace of each report: the session as Reef
     # served it, with the report's score and feedback. A deployment without reports names InferenceSamples in
-    # pipeline.record2sample; each model call is then one trace without a score. One trace starts one job unless
+    # pipeline.samples; each model call is then one trace without a score. One trace starts one job unless
     # the deployment sets recipe.jobs.job_samples, so the playbook learns from each run before the next run reads it.
     samples = TraceSamples
     # training: ACE.run makes the step's tree. For each run of the job, the Reflector tags the bullets and the

@@ -344,7 +344,7 @@ def test_a_recipe_class_names_one_class_for_each_service(tmp_path: Path) -> None
     # control and samples: the report, the samples and the jobs of every harness recipe.
     assert built.report_type is ScoredRolloutReport
     stages = built.stages()
-    assert (stages.samples.plugin_class, stages.sample2job.plugin_class) == (TraceSamples, TraceJobData)
+    assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (TraceSamples, TraceJobData)
     # training: the recipe's method, without evolution.method in the deployment.
     assert type(harness_component(live).method) is IdleMethod
     # evaluation: the recipe's policy class, with its own default over the section's and the deployment's setting.
@@ -531,9 +531,9 @@ def test_each_step_evaluates_on_the_eval_split_of_the_imported_tasks_as_the_step
     )
     assert built.configured_tasks() == ()
     # The recipe's harness stage names the eval split in each job; without imported tasks it names none.
-    assert built.stages().sample2job.config["evaluation_split"] is True
+    assert built.stages().jobs.config["evaluation_split"] is True
     configured, _ = from_config(evolution_config(binary=str(make_pi_binary(tmp_path)), state_dir=str(tmp_path / "c")))
-    assert "evaluation_split" not in configured.stages().sample2job.config
+    assert "evaluation_split" not in configured.stages().jobs.config
     root = tmp_path / "tasks"
     with closing(data_storage()) as storage, closing(storage.open("s")) as session:
         samples = sample_store(storage, "s", session)
@@ -577,7 +577,7 @@ def test_offline_runs_need_task_directories_to_evaluate_on_and_a_scorer() -> Non
     offline = {"pipeline": {"sample2job": {"module": "reef.train.jobs.traces:TrainTaskJobData"}}}
     store = {"tasks": [], "imported_tasks": True}
     built, _ = from_config({**evolution_config(evaluation=store), **offline}, runtime=runtime())
-    assert built.stages().sample2job.plugin_class is TrainTaskJobData and built.runs_offline()
+    assert built.stages().jobs.plugin_class is TrainTaskJobData and built.runs_offline()
     with pytest.raises(RecipeConfigError, match="the evaluation tasks must be task directories too"):
         from_config({**evolution_config(), **offline}, runtime=runtime())
     unscored = evolution_config(evaluation={"scorer": None, "policy": "none", "tasks": []})
@@ -619,13 +619,13 @@ def test_recipe_builds_the_stages_its_pipeline_section_names(tmp_path: Path) -> 
             runtime=proxy,
         )
     )
-    stages = (records.pipeline.samples, records.pipeline.sample2job)
+    stages = (records.pipeline.samples, records.pipeline.jobs)
     assert [type(stage).__name__ for stage in stages] == ["InferenceSamples", "TraceJobData"]
     # The stage config sets job_samples and the buffer.
     assert (records.job_samples, records.pipeline.buffer_size) == (2, 6)
 
     reported = trainer_of(*from_config(settings(), runtime=proxy))
-    stages = (reported.pipeline.samples, reported.pipeline.sample2job)
+    stages = (reported.pipeline.samples, reported.pipeline.jobs)
     assert [type(stage).__name__ for stage in stages] == ["TraceSamples", "TraceJobData"]
     # A job takes one sample by default, and the default buffer holds the data of one job.
     assert (reported.job_samples, reported.pipeline.buffer_size) == (1, 1)

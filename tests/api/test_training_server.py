@@ -336,7 +336,7 @@ def test_build_dispatcher_applies_common_recipe_controls(stub_repository, tmp_pa
 
 
 @pytest.mark.unit
-def test_a_sample2job_batch_size_is_an_unknown_stage_key(stub_repository, tmp_path) -> None:
+def test_a_jobs_batch_size_is_an_unknown_stage_key(stub_repository, tmp_path) -> None:
     # The training backend owns the batch size; the stage config has no batch_size key and no fallback.
     dispatcher = build(
         tmp_path, recipe=OPENCLAWRL_RECIPE, pipeline_settings={"sample2job": {"config": {"batch_size": 4}}}
@@ -391,8 +391,8 @@ def test_build_dispatcher_hands_the_pipeline_section_to_the_recipe(stub_reposito
 
     stages = dispatcher.recipe.pipeline_stages
     # A stage the section leaves out is the recipe's own, with no config.
-    assert stages is not None and stages.sample2job.plugin_class.__name__ == "GeneratedTaskJobData"
-    assert stages.sample2job.config == {}
+    assert stages is not None and stages.jobs.plugin_class.__name__ == "GeneratedTaskJobData"
+    assert stages.jobs.config == {}
     assert stages.samples is not None and stages.samples.plugin_class.__name__ == "GeneratedTaskSamples"
     assert stages.samples.config == {"generator": generator}
 

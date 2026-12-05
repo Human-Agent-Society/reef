@@ -414,11 +414,11 @@ def test_undeclared_recipe_keeps_open_ingress_via_anyreport() -> None:
 
 def test_tttd_raises_for_grid_mismatch_and_schema_violations() -> None:
     context = PipelineContext("discovery", report_type=TTTDGroupedRolloutReport)
-    record2sample = TTTDSamples(context, TTTDSettings(groups_per_step=2, rollouts_per_group=3))
+    samples = TTTDSamples(context, TTTDSettings(groups_per_step=2, rollouts_per_group=3))
     processor = TrainingPipeline(
         context,
-        samples=record2sample,
-        sample2job=TTTDJobData(context, record2sample, None, None),
+        samples=samples,
+        jobs=TTTDJobData(context, samples, None, None),
     )
     processor.push(
         AgentRecord.create(

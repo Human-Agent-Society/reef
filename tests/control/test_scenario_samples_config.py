@@ -108,7 +108,7 @@ def test_a_scenario_builds_its_stage_with_its_own_keys_over_the_deployment_confi
                 response = await client.post(url, json={"record2sample_config": refused})
                 assert response.status == 400, refused
                 assert dispatcher.registry.require("s") is loaded
-            assert dispatcher.stored_settings("s").record2sample_config == {"records": {"window": 3}}
+            assert dispatcher.stored_settings("s").samples_config == {"records": {"window": 3}}
 
             # An empty mapping goes back to the deployment's config.
             response = await client.post(url, json={"record2sample_config": {}})
@@ -121,15 +121,15 @@ def test_a_scenario_builds_its_stage_with_its_own_keys_over_the_deployment_confi
 def test_the_setter_repairs_a_stored_config_that_no_longer_loads(dispatcher):
     # A config stored before an upgrade sets a removed key: the scenario refuses to load with it.
     settings = dispatcher.storage.read_settings("s")
-    dispatcher.storage.write_settings("s", replace(settings, record2sample_config={"records": {"max_staleness": 1}}))
+    dispatcher.storage.write_settings("s", replace(settings, samples_config={"records": {"max_staleness": 1}}))
     with pytest.raises(PluginConfigError, match="max_staleness was removed"):
         dispatcher.registry.reload("s")
 
-    with pytest.raises(ValueError, match="refused record2sample_config"):
-        dispatcher.set_record2sample_config("s", {"records": {"window": -1}})
-    assert dispatcher.stored_settings("s").record2sample_config == {"records": {"max_staleness": 1}}
+    with pytest.raises(ValueError, match="refused samples_config"):
+        dispatcher.set_samples_config("s", {"records": {"window": -1}})
+    assert dispatcher.stored_settings("s").samples_config == {"records": {"max_staleness": 1}}
 
-    assert dispatcher.set_record2sample_config("s", {"records": {"window": 2}}) == {
+    assert dispatcher.set_samples_config("s", {"records": {"window": 2}}) == {
         "samples_config": {"records": {"window": 2}},
         "record2sample_config": {"records": {"window": 2}},
     }

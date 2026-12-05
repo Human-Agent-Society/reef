@@ -295,7 +295,7 @@ def named_stages(pipeline: object, recipe_type: type[Recipe]) -> dict[str, Any]:
     except PluginConfigError as exc:
         raise DeployConfigError(str(exc)) from exc
     spec = recipe_type.pipeline_spec()
-    for stage, declared in (("samples", spec.samples), ("jobs", spec.sample2job)):
+    for stage, declared in (("samples", spec.samples), ("jobs", spec.jobs)):
         value = section.get(stage) or {}
         if not isinstance(value, Mapping):
             raise DeployConfigError(f"pipeline.{stage} must be an object")

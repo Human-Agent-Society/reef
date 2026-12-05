@@ -138,7 +138,7 @@ def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, m
         job_parameters=base.pipeline.context.job_parameters,
     )
     control = MemoryControl(ClassicRecipe.of(base.recipe, context), scenario=base.scenario)
-    job_samples = base.pipeline.sample2job.job_samples
+    job_samples = base.pipeline.jobs.job_samples
     for record in records:
         control.give(RecordArrived(record))
         # The reference advances the stage before it looks for a job (``OfflinePipeline.next_job``); control's step
@@ -231,7 +231,7 @@ def test_a_training_request_trains_the_samples_that_it_names_as_the_pipeline_doe
     assert len(control.jobs) == 1
     job_data, parameters = control.jobs[0]
     assert (job_data.data_id, job_data.samples) == (data.data_id, rows)
-    assert parameters == dict(reference.pipeline.sample2job.job_parameters(data))
+    assert parameters == dict(reference.pipeline.jobs.job_parameters(data))
 
 
 @pytest.mark.unit

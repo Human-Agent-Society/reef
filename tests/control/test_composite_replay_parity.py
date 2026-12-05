@@ -115,7 +115,7 @@ class SessionJobData(ThresholdJobData):
 
 def session_stages() -> PipelineSettings:
     """Trains the judged turns of ``_SessionJudging``; a turn marked declined is unusable."""
-    return component_stages(_SessionSamples, SessionJobData, record2sample_config={})
+    return component_stages(_SessionSamples, SessionJobData, samples_config={})
 
 
 class _StepGrouping(ReportGrouping):
@@ -148,13 +148,13 @@ class _StepSamples(ThresholdSamples):
 def step_stages() -> PipelineSettings:
     """TTTD's shape: a step is one group of two (step, slot) reports, sources are exclusive, a step with a report
     marked mixed is discarded once complete, and a report that names no step is another role's and released."""
-    return component_stages(record2sample=_StepSamples)
+    return component_stages(samples=_StepSamples)
 
 
 def tttd_stages() -> PipelineSettings:
     """The TTTD recipe's stages, one group of three rollouts per step."""
     config = {"groups_per_step": 1, "rollouts_per_group": 3}
-    return component_stages(LaggingTTTDSamples, TTTDJobData, record2sample_config=config)
+    return component_stages(LaggingTTTDSamples, TTTDJobData, samples_config=config)
 
 
 class LaggingTTTDSamples(TTTDSamples):

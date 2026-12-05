@@ -29,14 +29,14 @@ class PipelineSpec:
     """A recipe's default stage classes. A deployment's ``pipeline`` section can name others."""
 
     samples: type[Samples] = NoSamples
-    sample2job: type[Jobs] = NoJobData
+    jobs: type[Jobs] = NoJobData
 
 
 @dataclass(frozen=True)
 class PipelineSettings:
     """The two stages of a recipe's pipeline: each stage's class and its config.
 
-    Values: ``samples`` names a ``Samples`` class and ``sample2job`` a ``Jobs`` class, each
+    Values: ``samples`` names a ``Samples`` class and ``jobs`` a ``Jobs`` class, each
     with the config that the class parses. ``environ`` is the environment that the stages read. The constructor
     refuses a reference to another class, and a samples config that sets the removed
     ``max_staleness``, with ``PluginConfigError``.
@@ -50,12 +50,12 @@ class PipelineSettings:
     """
 
     samples: PluginReference
-    sample2job: PluginReference
+    jobs: PluginReference
     environ: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         Samples.referenced_class(self.samples)
-        Jobs.referenced_class(self.sample2job)
+        Jobs.referenced_class(self.jobs)
         if {"max_staleness", "max-staleness"} & set(self.samples.config):
             raise PluginConfigError(
                 "recipe.samples.max_staleness was removed: control's samples worker asks the "
@@ -72,11 +72,11 @@ class PipelineSettings:
         return cls(
             samples=stage_reference(spec.samples, samples, "samples")
             or Samples.reference(samples, setting="pipeline.samples"),
-            sample2job=stage_reference(spec.sample2job, jobs, "jobs") or Jobs.reference(jobs, setting="pipeline.jobs"),
+            jobs=stage_reference(spec.jobs, jobs, "jobs") or Jobs.reference(jobs, setting="pipeline.jobs"),
             environ=dict(environ),
         )
 
-    def with_record2sample_config(self, config: Mapping[str, Any]) -> PipelineSettings:
+    def with_samples_config(self, config: Mapping[str, Any]) -> PipelineSettings:
         """The same stages, with each key of ``config`` in place of that key of the samples class's config."""
         return replace(self, samples=replace(self.samples, config={**self.samples.config, **config}))
 

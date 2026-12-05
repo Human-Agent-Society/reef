@@ -66,7 +66,7 @@ def sao_pipeline(context: PipelineContext, *, accept_multi_turn: bool = False) -
         samples=SAOSamples.from_config(
             {"accept_multi_turn_policy_samples": accept_multi_turn}, context=context, environ={}
         ),
-        sample2job=SAOJobData(context, None, None),
+        jobs=SAOJobData(context, None, None),
     )
 
 
@@ -279,14 +279,14 @@ def test_cookbook_processors_wait_for_references_before_rejecting_a_report_of_se
         processor = TrainingPipeline(
             context,
             samples=tttd_samples,
-            sample2job=TTTDJobData(context, tttd_samples, None, None),
+            jobs=TTTDJobData(context, tttd_samples, None, None),
         )
     else:
         context = PipelineContext("math")
         processor = TrainingPipeline(
             context,
             samples=SAOSamples.from_config({}, context=context, environ={}),
-            sample2job=SAOJobData(context, None, None),
+            jobs=SAOJobData(context, None, None),
         )
     processor.push(served_call("i1", 1))
     # i2 does not continue i1, so the report names two trajectories.
@@ -533,7 +533,7 @@ def test_the_stage_config_sets_the_trainer_job_samples() -> None:
         return TrainingPipeline.of(
             PipelineSettings.from_setting(
                 {"sample2job": {"config": {"job_samples": 3}}},
-                spec=PipelineSpec(sample2job=ThresholdJobData),
+                spec=PipelineSpec(jobs=ThresholdJobData),
                 environ={},
             ),
             context,
@@ -595,7 +595,7 @@ def test_trainer_refuses_job_samples_that_its_task_to_job_stage_cannot_hold(
 ) -> None:
     def pipeline(context: PipelineContext) -> TrainingPipeline:
         stage = ThresholdJobData(context, buffer_size, 3, max_job_samples=max_job_samples)
-        return threshold_pipeline(context, sample2job=stage)
+        return threshold_pipeline(context, jobs=stage)
 
     with pytest.raises(PluginConfigError, match=message):
         preparing_trainer(memory_records("math"), pipeline_factory=pipeline)

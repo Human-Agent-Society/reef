@@ -91,7 +91,7 @@ class UploadJobData(Jobs):
         config: Mapping[str, Any],
         *,
         context: PipelineContext,
-        record2sample: Samples,
+        samples: Samples,
         environ: Mapping[str, str],
     ) -> Self:
         settings = JobsSettings.parse(config, plugin_class=cls)

@@ -73,12 +73,12 @@ def report_record(
     )
 
 
-def distill_pipeline(record2sample_type: type[DistillSamples] = DistillSamples, **config: Any) -> TrainingPipeline:
+def distill_pipeline(samples_type: type[DistillSamples] = DistillSamples, **config: Any) -> TrainingPipeline:
     context = PipelineContext("science", TeacherContextReport)
     return TrainingPipeline(
         context,
-        samples=record2sample_type(context, DistillSamplesSettings(**config)),
-        sample2job=DistillJobData(context, None, None),
+        samples=samples_type(context, DistillSamplesSettings(**config)),
+        jobs=DistillJobData(context, None, None),
     )
 
 

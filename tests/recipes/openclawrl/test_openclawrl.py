@@ -96,7 +96,7 @@ def _processor(*, worker=None, ttl_s: float = 900.0, clients=None, **judging):
     return TrainingPipeline(
         context,
         samples=stage,
-        sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
+        jobs=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
     )
 
 
@@ -374,7 +374,7 @@ def test_the_pipeline_section_configures_the_stages() -> None:
     built = TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
     try:
         assert isinstance(built.samples, OpenClawRLSamples)
-        assert isinstance(built.sample2job, OpenClawRLJobData)
+        assert isinstance(built.jobs, OpenClawRLJobData)
         judging = built.samples.openclawrl_judging
         assert isinstance(judging.prm, PRMJudge)
         assert judging.prm.generate_url == "http://prm:23001/generate"
@@ -382,9 +382,9 @@ def test_the_pipeline_section_configures_the_stages() -> None:
         assert judging.max_hint_candidates == 2
         assert judging.index.ttl_s == 60.0 and judging.index.max_sessions == 16
         assert isinstance(built.stage.worker, BackgroundJobWorker), "a PRM judge starts the judging worker"
-        assert (built.sample2job.job_samples, built.buffer_size) == (2, 8)
-        assert built.sample2job.openclawrl_judging is judging, "the job data reports what the sample stage judged"
-        assert str(built.sample2job.record_path) == "/tmp/prm-records.jsonl"
+        assert (built.jobs.job_samples, built.buffer_size) == (2, 8)
+        assert built.jobs.openclawrl_judging is judging, "the job data reports what the sample stage judged"
+        assert str(built.jobs.record_path) == "/tmp/prm-records.jsonl"
     finally:
         built.close()
 
@@ -397,7 +397,7 @@ def test_the_default_stages_are_correlate_only_and_buffer_one_job() -> None:
     assert isinstance(built.samples, OpenClawRLSamples)
     assert built.samples.openclawrl_judging.prm is None and built.stage.worker is None
     assert built.buffer_size == 16
-    assert isinstance(built.sample2job, OpenClawRLJobData) and built.sample2job.record_path is None
+    assert isinstance(built.jobs, OpenClawRLJobData) and built.jobs.record_path is None
     built.close()
 
 
@@ -559,7 +559,7 @@ def test_the_prm_record_file_reports_the_judged_population(tmp_path) -> None:
     processor = TrainingPipeline(
         context,
         samples=stage,
-        sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(prm_record_file=str(record)), stage),
+        jobs=OpenClawRLJobData(context, OpenClawRLJobSettings(prm_record_file=str(record)), stage),
     )
     processor.push(_turn("t1", Q1))
     processor.push(_turn("t2", _successor(Q1, "that works")))

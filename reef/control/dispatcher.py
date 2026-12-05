@@ -666,7 +666,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             return {
                 "scenario": scenario,
                 # The class name of the recipe's jobs class.
-                "jobs": type(pipeline.sample2job).__name__,
+                "jobs": type(pipeline.jobs).__name__,
                 "training_mode": current.trainer.pipeline.training_mode,
                 "status": dict(current.trainer.pipeline_status()),
                 "required_request_types": sorted(rt.value for rt in pipeline.required_request_types),
@@ -996,15 +996,15 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                 "effective_serving_config": current.effective_serving_config(current.serving_config),
             }
 
-    def set_record2sample_config(self, scenario: str, config: object) -> dict[str, Any]:
+    def set_samples_config(self, scenario: str, config: object) -> dict[str, Any]:
         """Store ``config`` as the scenario's ``samples_config`` and load the scenario again with it
-        (``ScenarioRegistry.set_record2sample_config``). Return the stored setting, under ``samples_config`` and its
+        (``ScenarioRegistry.set_samples_config``). Return the stored setting, under ``samples_config`` and its
         older name ``record2sample_config``. Raise ``ValueError`` for a
         config that is not an object of objects by component, or that the registry refuses."""
         if not isinstance(config, Mapping):
             raise ValueError("samples_config must map component names to objects")
-        current = self.registry.set_record2sample_config(scenario, config)
-        return {"samples_config": current.record2sample_config, "record2sample_config": current.record2sample_config}
+        current = self.registry.set_samples_config(scenario, config)
+        return {"samples_config": current.samples_config, "record2sample_config": current.samples_config}
 
     def stored_settings(self, scenario: str) -> ScenarioSettings:
         """The settings stored for ``scenario``; defaults when none are stored."""
@@ -1022,7 +1022,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         after this process loaded the scenario, or the deployment's when the runtime refuses the stored config, as
         a load does. ``served`` is what the scenario serves, by component (``ScenarioServing.served_mapping``).
         ``samples_config`` (and its older name ``record2sample_config``) is the stored
-        ``ScenarioSettings.record2sample_config``. ``job_parameters`` are the parameters of a training job by the
+        ``ScenarioSettings.samples_config``. ``job_parameters`` are the parameters of a training job by the
         kind of its samples: the recipe's (``PipelineContext.job_parameters``) over the training component's own
         defaults (``TrainingComponent.job_defaults``), which is what a job of the kind trains with and what a
         request's ``parameters`` merge into. A kind that the recipe gives none is left out. Raise
@@ -1035,7 +1035,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             except ValueError:
                 effective_serving = current.effective_serving_config(ServingConfig())
             stepping = current.stepping_trainers()[0].trainer
-            job_parameters = stepping.pipeline.sample2job.context.job_parameters
+            job_parameters = stepping.pipeline.jobs.context.job_parameters
             # The job loop reads the component's defaults again when it submits a job, and they are not part of a
             # job's ID (``reef.control.trainers.job_loop.JobLoop.submit``). Here they tell a client what a job would train with.
             component = None if stepping.job_loop is None else stepping.job_loop.component
@@ -1050,9 +1050,9 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                 "serving_config": settings.serving_config.to_json(),
                 "effective_serving_config": effective_serving,
                 "served": self.serving.served_mapping(current),
-                "samples_config": settings.record2sample_config,
+                "samples_config": settings.samples_config,
                 # The older name of samples_config.
-                "record2sample_config": settings.record2sample_config,
+                "record2sample_config": settings.samples_config,
                 "job_parameters": {
                     kind: (
                         dict(parameters) if component is None else deep_merge(component.job_defaults(kind), parameters)

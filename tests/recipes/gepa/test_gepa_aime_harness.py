@@ -140,7 +140,7 @@ def test_the_example_config_loads_the_gepa_recipe(load):
     assert isinstance(recipe, GEPARecipe)
     assert type(driver.harness_component(live).method) is GEPA
     # One job is one minibatch: the job stage takes the method's minibatch_size.
-    job_stage = recipe.stages().sample2job
+    job_stage = recipe.stages().jobs
     assert (job_stage.plugin_class, job_stage.config) == (MinibatchJobData, {"job_samples": 3})
     # The validation pass keeps a candidate by its mean score.
     assert (recipe.evaluation_settings.policy, recipe.evaluation_settings.statistic) == ("compare", "mean")

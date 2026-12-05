@@ -92,7 +92,7 @@ def sdft_pipeline(**config: Any) -> TrainingPipeline:
     return TrainingPipeline(
         context,
         samples=SDFTSamples(context, SDFTSettings(**config)),
-        sample2job=DistillJobData(context, 1, None),
+        jobs=DistillJobData(context, 1, None),
     )
 
 
@@ -207,8 +207,8 @@ def test_sdft_recipe_resolves_by_dotted_reference() -> None:
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
     assert isinstance(pipeline.samples, SDFTSamples)
     assert pipeline.samples.exclusive_sources, "each report owns its inference records"
-    assert isinstance(pipeline.sample2job, DistillJobData)
-    assert pipeline.sample2job.buffer_size is None, "without a trainer default the buffer holds every sample"
+    assert isinstance(pipeline.jobs, DistillJobData)
+    assert pipeline.jobs.buffer_size is None, "without a trainer default the buffer holds every sample"
     assert pipeline.samples.max_teacher_tokens == 0
     assert pipeline.samples.settings.context_template == DEFAULT_CONTEXT_TEMPLATE
 
@@ -226,7 +226,7 @@ def test_sdft_recipe_hands_each_stage_its_pipeline_config() -> None:
 
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
     assert isinstance(pipeline.samples, SDFTSamples)
-    assert (pipeline.sample2job.job_samples, pipeline.sample2job.buffer_size) == (4, 16)
+    assert (pipeline.jobs.job_samples, pipeline.jobs.buffer_size) == (4, 16)
     assert pipeline.samples.max_teacher_tokens == 24000
     assert pipeline.samples.settings.context_template == "Example: {context}"
 

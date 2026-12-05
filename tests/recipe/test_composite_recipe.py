@@ -30,7 +30,7 @@ from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFile
 from reef.artifact.composite import compose_snapshot
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
-from reef.control.scenario.factory import read_trainer_specs, scenario_report_type, with_record2sample_configs
+from reef.control.scenario.factory import read_trainer_specs, scenario_report_type, with_samples_configs
 from reef.control.scenario.live_objects import (
     LiveObjects,
     ServedEndpoint,
@@ -241,13 +241,13 @@ def test_composite_recipe_merges_components_seeds_and_trainers(tmp_path: Path) -
 
 
 @pytest.mark.unit
-def test_each_component_trainer_takes_only_its_own_record2sample_keys(tmp_path: Path) -> None:
+def test_each_component_trainer_takes_only_its_own_samples_keys(tmp_path: Path) -> None:
     trajectories = {"record2sample": {"module": "reef.samples.trajectories:TrajectorySamples"}}
     stages = PipelineSettings.from_setting(trajectories, spec=PipelineSpec(), environ={})
     harness = _composite(tmp_path).components["harness"]
     recipe = CompositeRecipe(components={"harness": harness, "config": _ConfigRecipe(pipeline_stages=stages)})
     components = declared_components(recipe, "agent")
-    configured = with_record2sample_configs(recipe, components, {"config": {"trajectory_idle_seconds": 7}})
+    configured = with_samples_configs(recipe, components, {"config": {"trajectory_idle_seconds": 7}})
     trainers = build_trainers(
         configured,
         "agent",
@@ -869,10 +869,10 @@ class _RolloutTreeRecipe(_TreeRecipe):
 
         class JobData(_ClosingJobData):
             @classmethod
-            def from_config(cls, config, *, context, record2sample, environ):
+            def from_config(cls, config, *, context, samples, environ):
                 return cls(context, closing, rollout_done)
 
-        return PipelineSettings(samples=PluginReference(ThresholdSamples, {}), sample2job=PluginReference(JobData, {}))
+        return PipelineSettings(samples=PluginReference(ThresholdSamples, {}), jobs=PluginReference(JobData, {}))
 
 
 @pytest.mark.unit
@@ -1161,7 +1161,7 @@ def test_status_and_contract_speak_of_the_trainer_that_steps(tmp_path: Path) -> 
         }
         contract = dispatcher.scenario_contract("agent")
         assert contract["training_mode"] == "manual"
-        assert contract["jobs"] == type(harness.pipeline.sample2job).__name__
+        assert contract["jobs"] == type(harness.pipeline.jobs).__name__
 
 
 @pytest.mark.unit

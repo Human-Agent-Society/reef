@@ -71,7 +71,7 @@ def sao_processor(context: PipelineContext, job_samples: int | None = None) -> T
     return TrainingPipeline(
         context,
         samples=SAOSamples.from_config({}, context=context, environ={}),
-        sample2job=SAOJobData(context, None, job_samples),
+        jobs=SAOJobData(context, None, job_samples),
     )
 
 
@@ -135,7 +135,7 @@ def test_sao_recipe_defaults_are_reef_side_only() -> None:
     # Objective defaults live with the Slime implementation. The Reef recipe
     # owns only its stages.
     stages = recipe.stages()
-    assert (stages.samples.plugin_class, stages.sample2job.plugin_class) == (SAOSamples, SAOJobData)
+    assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (SAOSamples, SAOJobData)
     # Without a configured buffer_size the buffer holds the data of one job.
     sized = SAORecipe(pipeline_stages=job_sized_stages(SAORecipe.pipeline_spec(), job_samples=128))
     assert TrainingPipeline.of(sized.stages(), PipelineContext("math")).buffer_size == 128
@@ -151,8 +151,8 @@ def test_sao_recipe_reads_reef_side_config() -> None:
         {},
     )
 
-    sample2job = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).sample2job
-    assert (sample2job.job_samples, sample2job.buffer_size) == (2, 16)
+    jobs = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).jobs
+    assert (jobs.job_samples, jobs.buffer_size) == (2, 16)
 
 
 @pytest.mark.unit
@@ -167,11 +167,11 @@ def test_example_pipeline_section_builds_the_sao_stages(example: str) -> None:
     assert deployment["recipe"]["jobs"]["job-samples"] == "${training.config.global_batch_size}"
 
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
-    assert pipeline.sample2job.job_samples == global_batch_size
+    assert pipeline.jobs.job_samples == global_batch_size
 
     assert isinstance(pipeline.samples, SAOSamples)
     assert pipeline.samples.exclusive_sources, "every rollout owns its inference records"
-    assert isinstance(pipeline.sample2job, SAOJobData)
+    assert isinstance(pipeline.jobs, SAOJobData)
     assert pipeline.buffer_size is not None and pipeline.buffer_size >= global_batch_size
 
 

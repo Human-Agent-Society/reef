@@ -134,7 +134,7 @@ def processor(**config: object) -> TrainingPipeline:
     return TrainingPipeline(
         context,
         samples=GeneratedTaskSamples(context, sample_settings),
-        sample2job=job_data_stage(batch_settings, context),
+        jobs=job_data_stage(batch_settings, context),
     )
 
 
@@ -620,7 +620,7 @@ def test_a_failed_job_gives_each_of_its_tasks_an_infrastructure_failure_with_the
 def test_the_sample_to_job_stage_needs_the_generated_task_stage() -> None:
     context = PipelineContext("tasks")
     with pytest.raises(PluginConfigError, match="needs GeneratedTaskSamples, not NoSamples"):
-        GeneratedTaskJobData.from_config({}, context=context, record2sample=NoSamples(), environ={})
+        GeneratedTaskJobData.from_config({}, context=context, samples=NoSamples(), environ={})
 
 
 # --------------------------------------------------------------------------------------- source sessions
@@ -835,7 +835,7 @@ def replaying_trainer(
             generator_client=StandInGenerator(tmp_path / "tasks"),
             worker=worker,
         )
-        pipeline = TrainingPipeline(context, samples=generation, sample2job=job_data_stage(batch_settings, context))
+        pipeline = TrainingPipeline(context, samples=generation, jobs=job_data_stage(batch_settings, context))
         worker.generation = pipeline.stage
         return pipeline
 
@@ -1092,7 +1092,7 @@ def training_live(component: TrainingComponent | None = None) -> LiveObjects:
 
 
 def test_the_recipe_binds_the_objective_and_its_stages() -> None:
-    assert GeneratedTaskRecipe.pipeline_spec().sample2job is GeneratedTaskJobData
+    assert GeneratedTaskRecipe.pipeline_spec().jobs is GeneratedTaskJobData
     assert GeneratedTaskRecipe.default_parameters() == {}, "the deployment names the objective"
     assert GeneratedTaskRecipe.report is ScoredRolloutReport
     recipe = training_recipe()
@@ -1101,8 +1101,8 @@ def test_the_recipe_binds_the_objective_and_its_stages() -> None:
     assert recipe.parameters_by_kind()["task"]["rollout"] == ROLLOUT, "every job is a task job"
     built = TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
     assert isinstance(built.samples, GeneratedTaskSamples) and built.stage.worker is None, "no round runs"
-    assert isinstance(built.sample2job, GeneratedTaskJobData)
-    assert (built.sample2job.job_samples, built.buffer_size) == (1, 4), "a job takes one to four tasks"
+    assert isinstance(built.jobs, GeneratedTaskJobData)
+    assert (built.jobs.job_samples, built.buffer_size) == (1, 4), "a job takes one to four tasks"
     built.close()
 
 
@@ -1167,7 +1167,7 @@ def test_the_pipeline_section_configures_the_stages_and_builds_the_generator_onc
     assert generator_arguments == {"config": {"count": 3}, "scenario": "one", "environ": environ}
     store = built.stage.task_store
     assert store is not None
-    batches = built.sample2job
+    batches = built.jobs
     assert isinstance(batches, GeneratedTaskJobData) and batches.buffer_size == 2
 
     # The generator's state is in the stage's task store, apart from the stage's own documents.
@@ -1189,8 +1189,8 @@ def test_the_pipeline_section_configures_the_stages_and_builds_the_generator_onc
 
 def test_a_generator_without_the_task_storage_of_a_scenario_session_is_refused() -> None:
     generator = {"module": f"{SUPPORT_MODULE}:ScriptedGenerator"}
-    record2sample = {"module": "reef.samples.generated_tasks:GeneratedTaskSamples", "config": {"generator": generator}}
-    recipe = generated_pipeline_recipe({}, {"record2sample": record2sample})
+    samples = {"module": "reef.samples.generated_tasks:GeneratedTaskSamples", "config": {"generator": generator}}
+    recipe = generated_pipeline_recipe({}, {"record2sample": samples})
     ScriptedGenerator.built.clear()
     with pytest.raises(PluginConfigError, match="generator needs the task storage of a scenario session"):
         TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
@@ -1235,12 +1235,12 @@ def test_a_generator_setting_that_names_no_usable_generator_is_refused(generator
         TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
 
 
-def test_the_rollout_settings_of_a_task_job_are_no_sample2job_config() -> None:
-    sample2job = {
+def test_the_rollout_settings_of_a_task_job_are_no_jobs_config() -> None:
+    jobs = {
         "module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData",
         "config": {"rollouts_per_task": 4},
     }
-    recipe = generated_pipeline_recipe({}, {"sample2job": sample2job})
+    recipe = generated_pipeline_recipe({}, {"sample2job": jobs})
     with pytest.raises(PluginConfigError, match="unknown config fields: rollouts_per_task"):
         TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
 

@@ -207,7 +207,7 @@ def rounds(
         context,
         session,
         samples=generation,
-        sample2job=job_data_stage(batch_settings, context),
+        jobs=job_data_stage(batch_settings, context),
     )
     worker.generation = built.stage
     return built, service
@@ -225,7 +225,7 @@ def handed_out_names(p: TrainingPipeline) -> list[str]:
 
 def job_size(p: TrainingPipeline) -> int:
     """The tasks that one task job takes: the ``job_samples`` of the pipeline's ``GeneratedTaskJobData``."""
-    size = p.sample2job.job_samples
+    size = p.jobs.job_samples
     assert size is not None
     return size
 
