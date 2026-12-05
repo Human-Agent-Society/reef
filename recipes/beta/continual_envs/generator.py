@@ -47,8 +47,10 @@ recipe calls generate for a generation only while the generation has no candidat
 each offer: an offer of another generation was kept, and its items become ``delivered``; an offer of the called
 generation was not kept, and its items go out again. A call that a deadline cancels, or that fails, writes no offer,
 and the next generate call takes its tasks again. Each item is in at most one offer, so no two generations keep it.
-One case loses an offer: the process stops between the offer and the save, and the next round has other sessions,
-so it has another generation.
+One case loses an offer: the save fails on the generation's last attempt, or the process stops between the offer and
+the save, and the next generate call is for another generation. That call takes the offer as kept. The next call is
+for another generation when the retried round has other sessions: a collection round takes the sessions that wait,
+and a round leaves out a session whose calls retention deleted.
 
 Each start carries a request ID that the attempt gives: the SHA-256 of the generator, the run's source (the window
 of sessions) and the attempt (``start_request_id``). The service gives the run of an earlier start with the same

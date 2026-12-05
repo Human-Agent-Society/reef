@@ -89,6 +89,8 @@ If `spec`, `params` or `targets` change after a start whose answer was lost, the
 
 A task counts as delivered only after the generation that took it saved it as a candidate. A generation that its
 deadline cancels, or that fails, gives its tasks to the next generation call, and no two generations save one task.
+The generator cannot see the saved candidates, so it takes a generation's tasks as saved when the next call is for
+another generation. If the save failed on the last attempt, or the process stopped before it, those tasks are lost.
 
 A start that fails stops only its own generation. The start of an earlier generation that is still pending is tried
 again at each look after a failure that can pass. A refusal (4xx) ends it with an error in the log, and its sessions
