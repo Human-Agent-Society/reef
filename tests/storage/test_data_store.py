@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import shutil
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import closing, nullcontext
 from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 import sqlalchemy
@@ -1538,6 +1540,31 @@ def test_a_private_job_directory_ends_with_its_store_and_a_shared_one_survives(t
             saved = writer.write_job_directory(JobData("empty")).to_dict()
         with closing(SQLiteDataStore(tmp_path / "data", files)) as reader:
             assert reader.open_job_directory(saved).read() == JobData("empty")
+
+
+def use_temporary_directory(tmp_path, monkeypatch):
+    """Send the private job directory of a new store to ``tmp_path / "temp"``, and return that folder."""
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    return temp
+
+
+def test_a_sqlite_store_that_fails_to_start_releases_its_private_job_directory(tmp_path, monkeypatch):
+    # A store that fails to start is never returned, so nothing can close it: its private directory must go.
+    temp = use_temporary_directory(tmp_path, monkeypatch)
+    monkeypatch.setattr("reef.storage.sql.data.store.upgrade_schema", Mock(side_effect=RuntimeError("schema failed")))
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, pytest.raises(RuntimeError, match="schema failed"):
+        SQLiteDataStore(None, files)
+    assert list(temp.glob("reef-job-directories-*")) == []
+
+
+def test_a_postgres_store_that_fails_to_start_releases_its_private_job_directory(tmp_path, monkeypatch):
+    temp = use_temporary_directory(tmp_path, monkeypatch)
+    monkeypatch.setattr("reef.storage.sql.data.store.create_engine", Mock(side_effect=RuntimeError("no engine")))
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, pytest.raises(RuntimeError, match="no engine"):
+        PostgresDataStore("postgresql://localhost/reef", files)
+    assert list(temp.glob("reef-job-directories-*")) == []
 
 
 def test_simultaneous_first_uses_of_one_job_directory_keep_the_latest_time(open_durable_store):
