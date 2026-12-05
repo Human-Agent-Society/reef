@@ -79,17 +79,14 @@ from reef.core.evaluation import (
     mean_score,
 )
 from reef.core.values import deep_merge
+from reef.evaluation.service.harnesses import TreeHarness, harbor_agent
+from reef.evaluation.service.messages import EvaluationRollout, item_position, rollout_item_id
 from reef.evaluation.service.worker import (
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
     RETRY_STOP_METADATA,
     RETRY_WAIT_METADATA,
-    EvaluationRollout,
-    TreeHarness,
     agent_calls_kept,
-    harbor_agent,
-    item_position,
-    rollout_item_id,
     rollout_of,
 )
 from reef.harness.adapters import get_adapter

@@ -32,7 +32,8 @@ from reef.artifact import (
 )
 from reef.artifact.composite import compose_snapshot, link_or_copy
 from reef.artifact.git_client import GitClient
-from reef.artifact.git_lfs import HUB_REFS, LocalLFSObjects, _GitWorkspace, local_directory, same_file, token_config
+from reef.artifact.git_lfs import token_config
+from reef.artifact.git_lfs_workspace import HUB_REFS, LocalLFSObjects, _GitWorkspace, local_directory, same_file
 from reef.core.plugins import PluginConfigError
 
 
