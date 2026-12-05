@@ -118,8 +118,12 @@ AGENT_CALLS_METADATA = "agent_calls"
 #: The most captured calls that one evaluation worker holds for the data store. A rollout that ends waits while its
 #: worker holds more, so the memory of the calls stays bounded when the store is slower than the agents.
 MAX_PENDING_CALLS = 1000
-#: The metadata of a final rollout item that a retry or a resume runs again once ``max_concurrent_rollouts`` lets it.
+#: The metadata of a final rollout item that runs again once ``max_concurrent_rollouts`` lets it: a retry or a
+#: resume chose it, or the worker parked it for want of capacity (``CAPACITY_WAIT_ERROR``).
 RETRY_WAIT_METADATA = "waits_for_retry"
+#: The error of a rollout item that the worker parked because a service that it needs had no capacity: the item is
+#: final and waits (``RETRY_WAIT_METADATA``) until its ``available_at``, and control queues it again from then.
+CAPACITY_WAIT_ERROR = "waiting for capacity"
 #: The metadata of the first rollout item and of each rollout item that a retry of a failure stop ran again: the
 #: number of rollouts that the stop left unstarted, which wait for a resume.
 RETRY_STOP_METADATA = "retry_stopped"
@@ -630,8 +634,10 @@ EVALUATIONS_CONTRACT = QueueContract(
     consumers=("evaluation",),
     kinds=(EVALUATION_ROLLOUT_KIND_CONTRACT, TASK_TEMPLATE_KIND_CONTRACT),
     metadata={
-        RETRY_WAIT_METADATA: "true on a final rollout item that a retry or a resume runs again once "
-        "max_concurrent_rollouts lets it, else false or missing; control writes it and reads it.",
+        RETRY_WAIT_METADATA: "true on a final rollout item that runs again once max_concurrent_rollouts lets it, "
+        "else false or missing. Control writes it for a retry or a resume; the evaluation worker writes it when it "
+        "parks a rollout that found no capacity, whose error is then 'waiting for capacity' and which waits until "
+        "its available_at. Control reads it.",
         RETRY_STOP_METADATA: "on the first rollout item and each rollout item that a retry of a failure stop ran "
         "again, the number of rollouts that the stop left unstarted, which wait for a resume; false or missing "
         "otherwise. Control writes it, reads it, and sets it to false on a resume.",
@@ -1320,7 +1326,7 @@ class EvaluationRolloutWorker(QueueWorker):
     task needs what the tree's agent does not give it (``task_agent_tools``) fails for good, and so does a rollout
     that requires prepared templates when its task's template item did not finish, one whose sandbox request the
     sandbox service refused as invalid, and one that a provider's limit left with no score (``score``). A rollout
-    whose sandbox found no capacity goes back to the queue and waits (``ItemDeferredError``), and the worker goes on
+    whose sandbox found no capacity waits outside the queue (``ItemDeferredError``, ``defer``), and the worker goes on
     with other rollouts.
 
     Purpose: the evaluation service starts one (``start``), lets it begin to stop as soon as the process begins to
@@ -1424,8 +1430,33 @@ class EvaluationRolloutWorker(QueueWorker):
             timer.join()
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
+        if item.metadata.get(RETRY_WAIT_METADATA) is True:
+            # A worker that parked this rollout (``defer``) stopped before the item was final, so the mark is stale:
+            # left on, it would make the item's end look like a wait.
+            self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False, lease=item)
         score, rewards, error = self.score(rollout_of(item), lease_lost, item.attempt_count)
         return RolloutResult(score, rewards, error).to_json()
+
+    def defer(self, item: WorkItem, reason: str) -> bool:
+        """Park ``item``, a rollout that found no capacity, outside the queue, and return whether it is parked.
+
+        The item goes back as ``QueueWorker.defer`` gives it back: the attempt does not count, its deferral count
+        grows, and its ``available_at`` is the end of its wait. Then it becomes final with ``CAPACITY_WAIT_ERROR`` and
+        ``RETRY_WAIT_METADATA``: no worker takes it, and it holds no place of its evaluation's
+        ``max_concurrent_rollouts``, so a ready rollout of the evaluation can run meanwhile. Control queues it again
+        once its wait ended and the limit lets it (``EvaluationResults.settle``). The mark comes first, while the
+        worker holds the item, so that no reader sees the final item without it. When the worker no longer holds the
+        item, a cancel or another worker has it: the worker takes the mark off again and the item stays as it is."""
+        try:
+            self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, True, lease=item)
+        except WorkLeaseLostError:
+            logger.warning("worker %s lost %s", self.worker_id, item.id)
+            return False
+        if not super().defer(item, reason):
+            self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
+            return False
+        self.queue.cancel(EVALUATIONS_QUEUE, item.id, CAPACITY_WAIT_ERROR)
+        return True
 
     def served_candidate(self, rollout: EvaluationRollout, lease_lost: threading.Event) -> ServedArtifact | None:
         """Ask inference to serve the candidate of ``rollout``, wait until it is ready, and return the value that
@@ -1787,6 +1818,7 @@ class TaskTemplateWorker(QueueWorker):
 __all__ = [
     "AGENT_CALLS_METADATA",
     "AGENT_TIMEOUT_ENV",
+    "CAPACITY_WAIT_ERROR",
     "EVALUATIONS_CONTRACT",
     "EVALUATIONS_QUEUE",
     "EVALUATION_ROLLOUT_KIND",

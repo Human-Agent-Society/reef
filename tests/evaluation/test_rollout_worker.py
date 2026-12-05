@@ -42,11 +42,13 @@ from reef.evaluation.service.worker import (
     AGENT_CALLS_METADATA,
     AGENT_TIMEOUT_ENV,
     AGENT_TIMEOUT_MULTIPLIER_ENV,
+    CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_CONTRACT,
     EVALUATIONS_QUEUE,
     PREPARED_DIGEST_RESULT,
     PREPARED_IMAGES_RESULT,
+    RETRY_WAIT_METADATA,
     TASK_TEMPLATE_KIND,
     TASK_TEMPLATE_KIND_CONTRACT,
     TREE_AGENT_TIMEOUT_S,
@@ -354,7 +356,9 @@ def test_a_rollout_whose_sandbox_found_no_capacity_waits_and_its_worker_runs_oth
     taken_at = time.time()
     assert worker.run_once()
     waiting = queue.read(EVALUATIONS_QUEUE, large.item_id())
-    assert (waiting.state, waiting.error) == ("queued", "waiting for sandbox capacity: no node has 12 vCPUs free")
+    # It waits outside the queue: final, marked to run again, and available at the end of its wait.
+    assert (waiting.state, waiting.error) == ("failed", CAPACITY_WAIT_ERROR)
+    assert waiting.metadata[RETRY_WAIT_METADATA] is True
     assert waiting.available_at >= taken_at + worker.first_deferral_seconds
     assert waiting.deferred_attempt_count == waiting.stopped_attempt_count == waiting.attempt_count == 1
     # The same worker starts the small rollout at once: only the refused rollout waits.
@@ -370,8 +374,8 @@ def test_a_rollout_whose_sandbox_found_no_capacity_waits_and_its_worker_runs_oth
     [
         # A refusal for want of capacity at a sandbox's start, in Reef's names: E2B's and Modal's, and AgentENV
         # Compose's. The rollout waits, and the attempt does not count.
-        ("SandboxCapacityError", "queued", "waiting for sandbox capacity: {reason}", 1),
-        ("TransientStartError", "queued", "waiting for sandbox capacity: {reason}", 1),
+        ("SandboxCapacityError", "failed", CAPACITY_WAIT_ERROR, 1),
+        ("TransientStartError", "failed", CAPACITY_WAIT_ERROR, 1),
         # A sandbox request that the service refused as invalid: the rollout fails at once, with the reason.
         ("SandboxRequestError", "failed", "the sandbox service refused the sandbox: {reason}", 0),
         # Modal's own error, which comes from after the sandbox's creation, such as from a command of the agent: an
@@ -507,8 +511,8 @@ class CalledThenVerifierSandboxErrorLab(CalledThenFailedLab):
 @pytest.mark.parametrize(
     ("exception_type", "state", "error", "given_back"),
     [
-        # It waits for capacity and runs again.
-        ("SandboxCapacityError", "queued", "waiting for sandbox capacity: {reason}", 1),
+        # It waits for capacity outside the queue, and runs again.
+        ("SandboxCapacityError", "failed", CAPACITY_WAIT_ERROR, 1),
         # The verifier's sandbox request fails the same way again, so the rollout fails at once.
         ("SandboxRequestError", "failed", "the sandbox service refused the sandbox: {reason}", 0),
     ],

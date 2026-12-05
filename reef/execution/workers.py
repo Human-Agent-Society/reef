@@ -315,8 +315,9 @@ class QueueWorker(ServiceWorker):
             return
         self.item_finished(item, result)
 
-    def defer(self, item: WorkItem, reason: str) -> None:
-        """Give ``item`` back with ``reason``, to wait as ``ItemDeferredError`` says. ``item`` is the item as this
+    def defer(self, item: WorkItem, reason: str) -> bool:
+        """Give ``item`` back with ``reason``, to wait as ``ItemDeferredError`` says, and return whether the item went
+        back: False when the worker no longer held it. ``item`` is the item as this
         attempt took it, so its deferral count is the stored one: only this attempt can change it while it holds
         the item. The queue refuses an error text with surrounding spaces or none, and an exception's message can
         have them (a sandbox service's answer ends with a newline), so the worker strips ``reason`` first, as
@@ -339,6 +340,8 @@ class QueueWorker(ServiceWorker):
             )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
+            return False
+        return True
 
     def fail(self, item: WorkItem, error: str, *, retryable: bool) -> None:
         """Fail ``item`` with ``error`` (``WorkQueue.fail``) and log a warning when it failed for good; nothing

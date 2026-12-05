@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import tarfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -74,6 +75,7 @@ from reef.evaluation.service.worker import (
     EvaluationRolloutWorker,
     LocalCandidateEndpoints,
     TaskTemplateWorker,
+    item_position,
     rollout_item_id,
     rollout_of,
     template_item_id,
@@ -1977,6 +1979,110 @@ def test_retention_keeps_the_items_of_an_evaluation_until_the_retention_after_it
             assert ended.state == "finished"
             assert sweep_at(ended.finished_at + 50) == {first.id, peer.id}
             assert sweep_at(ended.finished_at + 150) == set()
+
+    asyncio.run(run())
+
+
+def test_a_rollout_refused_for_capacity_lets_a_ready_sibling_run_and_runs_after_its_wait(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
+    evaluations = ArtifactEvaluations(dispatcher)
+    queue = dispatcher.queue
+    worker = EvaluationRolloutWorker(queue, LocalCandidateEndpoints(dispatcher.candidates), worker_id="refused")
+    worker.first_deferral_seconds = 1.0
+
+    async def taken(worker_id: str) -> WorkItem:
+        for _ in range(200):
+            item = queue.take(EVALUATIONS_QUEUE, worker_id, [EVALUATION_ROLLOUT_KIND])
+            if item is not None:
+                return item
+            await asyncio.sleep(0.05)
+        raise AssertionError("no rollout entered the queue")
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact_id = await created(client, tmp_path, "large", "small")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
+            evaluation_id = evaluations.start("s", body).evaluation_id
+            large = await taken("refused")
+            worker.defer(large, "waiting for sandbox capacity: no node has 12 vCPUs free")
+            # The refused rollout holds no place of the limit, so the ready sibling runs during its wait.
+            evaluations.results.settle("s", evaluation_id)
+            small = await taken("sibling")
+            assert small.id == rollout_item_id(evaluation_id, 1, 0)
+            assert queue.take(EVALUATIONS_QUEUE, "competing", [EVALUATION_ROLLOUT_KIND]) is None
+            queue.finish(EVALUATIONS_QUEUE, small.id, "sibling", {"score": RolloutScore(0.0).to_json()})
+            evaluations.results.settle("s", evaluation_id)
+            assert queue.take(EVALUATIONS_QUEUE, "early", [EVALUATION_ROLLOUT_KIND]) is None
+            # No rollout changes when the wait ends: the results thread settles at that time by itself.
+            again = await taken("placed")
+            assert again.available_at >= large.started_at + worker.first_deferral_seconds
+            assert (again.id, again.attempt_count, again.stopped_attempt_count) == (large.id, 2, 1)
+            assert again.deferred_attempt_count == 1, "the wait keeps its deferral count"
+            queue.finish(EVALUATIONS_QUEUE, again.id, "placed", {"score": RolloutScore(1.0).to_json()})
+            ended = await finished(client, evaluation_id)
+            assert (ended["state"], ended["mean_score"]) == ("finished", 0.5)
+
+    asyncio.run(run())
+
+
+def test_rollouts_refused_for_capacity_never_exceed_the_limit_with_concurrent_workers(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
+    evaluations = ArtifactEvaluations(dispatcher)
+    queue = dispatcher.queue
+    endpoints = LocalCandidateEndpoints(dispatcher.candidates)
+    task_names = ("a", "b", "c", "d")
+    done = threading.Event()
+    most_active: list[int] = []
+    failures: list[BaseException] = []
+
+    def active_rollouts() -> int:
+        rollouts = queue.items(EVALUATIONS_QUEUE, scenario="s", kind=EVALUATION_ROLLOUT_KIND, payload=False)
+        return sum(not item.final for item in rollouts)
+
+    def work(worker_id: str) -> None:
+        worker = EvaluationRolloutWorker(queue, endpoints, worker_id=worker_id)
+        worker.first_deferral_seconds = 0.2
+        try:
+            while not done.is_set():
+                item = queue.take(EVALUATIONS_QUEUE, worker_id, [EVALUATION_ROLLOUT_KIND])
+                if item is None:
+                    time.sleep(0.01)
+                    continue
+                most_active.append(active_rollouts())
+                # Each of the first two tasks finds no capacity at its first two attempts.
+                if item_position(item.id)[1] < 2 and item.deferred_attempt_count < 2:
+                    worker.defer(item, "waiting for sandbox capacity: full")
+                else:
+                    queue.finish(EVALUATIONS_QUEUE, item.id, worker_id, {"score": RolloutScore(1.0).to_json()})
+        except BaseException as error:
+            failures.append(error)
+
+    def settle(evaluation_id: str) -> None:
+        try:
+            while not done.is_set():
+                evaluations.results.settle("s", evaluation_id)
+                most_active.append(active_rollouts())
+        except BaseException as error:
+            failures.append(error)
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            artifact_id = await created(client, tmp_path, *task_names)
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
+            evaluation_id = evaluations.start("s", body).evaluation_id
+            threads = [threading.Thread(target=work, args=(name,)) for name in ("w1", "w2")]
+            threads.append(threading.Thread(target=settle, args=(evaluation_id,)))
+            for thread in threads:
+                thread.start()
+            try:
+                ended = await finished(client, evaluation_id)
+            finally:
+                done.set()
+                for thread in threads:
+                    thread.join()
+            assert not failures
+            assert (ended["state"], ended["mean_score"]) == ("finished", 1.0)
+            assert max(most_active) <= 1
 
     asyncio.run(run())
 

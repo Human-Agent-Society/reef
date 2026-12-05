@@ -34,6 +34,7 @@ from reef.core.evaluation import (
 from reef.core.messages import MessageError
 from reef.evaluation.activation import EvaluatedActivation
 from reef.evaluation.service.worker import (
+    CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
@@ -48,7 +49,7 @@ from reef.evaluation.service.worker import (
     rollout_of,
     template_item_id,
 )
-from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem
+from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, JsonValue, NewWork, WorkItem
 from reef.storage.scenario.evaluations import EvaluationStore, KeyedEvaluationStore, StoredEvaluation
 
 logger = logging.getLogger(__name__)
@@ -72,6 +73,8 @@ ETA_WINDOW_SECONDS = 1200.0
 MAX_STOPPED_EVALUATIONS = 1000
 #: The seconds between two reads of the queue's changes when nothing changed.
 RESULT_POLL_SECONDS = 0.2
+#: The seconds after which a settle at the end of a rollout's capacity wait runs again when it failed.
+DUE_SETTLE_RETRY_SECONDS = 5.0
 #: How many tasks of an evaluation on e2b have template items before the evaluation adds their rollouts: from the task
 #: of the next rollout to add. The templates of these tasks build while the evaluation's rollouts run.
 TEMPLATE_TASKS_AHEAD = 32
@@ -97,14 +100,19 @@ def rollout_failed(item: WorkItem) -> bool:
 
 
 def rollout_cancelled(item: WorkItem) -> bool:
-    """Whether a cancel or a stop of its evaluation ended ``item``, and not the rollout's own work."""
-    return rollout_ended(item) and item.state == "failed" and item.error in (CANCELLED_ERROR, FAILURES_ERROR)
+    """Whether a cancel or a stop of its evaluation ended ``item``, and not the rollout's own work: also a rollout
+    that the cancel or the stop found parked for want of capacity (``CAPACITY_WAIT_ERROR``)."""
+    return (
+        rollout_ended(item)
+        and item.state == "failed"
+        and item.error in (CANCELLED_ERROR, FAILURES_ERROR, CAPACITY_WAIT_ERROR)
+    )
 
 
 def rollout_waits(item: WorkItem) -> bool:
-    """Whether ``item`` is a final rollout that a retry or a resume chose to run again, and that waits until fewer
-    than ``max_concurrent_rollouts`` rollouts of its evaluation are not final (``RETRY_WAIT_METADATA``). Its evaluation
-    runs, and the rollout counts as not ended."""
+    """Whether ``item`` is a final rollout that runs again once fewer than ``max_concurrent_rollouts`` rollouts of its
+    evaluation are not final, and not before its ``available_at`` (``RETRY_WAIT_METADATA``): a retry or a resume chose
+    it, or its worker parked it for want of capacity. Its evaluation runs, and the rollout counts as not ended."""
     return item.final and item.metadata.get(RETRY_WAIT_METADATA) is True
 
 
@@ -235,6 +243,10 @@ class EvaluationResults:
         self.queue = dispatcher.queue
         self.thread: threading.Thread | None = None
         self.stopped = threading.Event()
+        #: The time from which each evaluation needs a settle that no change of its rollouts starts: the end of the
+        #: capacity wait of a parked rollout (``settle``). By scenario and evaluation ID; ``read_results`` runs them.
+        self.due_settles: dict[tuple[str, str], float] = {}
+        self.due_settles_lock = threading.Lock()
 
     def open(self) -> None:
         """Start the thread that ends evaluations; a second call does nothing."""
@@ -275,8 +287,9 @@ class EvaluationResults:
         return {item_position(item.id)[1]: item for item in found}
 
     def read_results(self) -> None:
-        """Fail the evaluations whose rollouts the queue lost (``fail_stopped``), then end each evaluation whose
-        rollouts are all final, until ``close``."""
+        """Fail the evaluations whose rollouts the queue lost (``fail_stopped``), then settle each evaluation whose
+        rollouts changed, and each one whose due settle time came (``due_settles``), until ``close``. A first read of
+        the changes reads every item, so a new thread settles each evaluation, and finds the due times again."""
         self.fail_stopped()
         sequence = 0
         # The state of each rollout that its evaluation was settled with (``settled_state``). A change that leaves it,
@@ -305,8 +318,22 @@ class EvaluationResults:
                 # A failed settle keeps the earlier states, so the next change of a rollout settles again.
                 if self.settle_changed(scenario, evaluation_id):
                     settled.update(states[evaluation_id])
+            now = time.time()
+            with self.due_settles_lock:
+                due = [key for key, due_at in self.due_settles.items() if due_at <= now]
+                for key in due:
+                    self.due_settles.pop(key)
+            for scenario, evaluation_id in due:
+                if not self.settle_changed(scenario, evaluation_id):
+                    self.settle_after(scenario, evaluation_id, now + DUE_SETTLE_RETRY_SECONDS)
             if not changes:
                 self.stopped.wait(RESULT_POLL_SECONDS)
+
+    def settle_after(self, scenario: str, evaluation_id: str, due_at: float) -> None:
+        """Let ``read_results`` settle the evaluation at ``due_at``, or earlier when it has an earlier due time."""
+        with self.due_settles_lock:
+            key = (scenario, evaluation_id)
+            self.due_settles[key] = min(due_at, self.due_settles.get(key, due_at))
 
     def keep_progress(self, scenario: str, store: EvaluationStore, ended: StoredEvaluation) -> None:
         """Keep in ``store`` the progress of ``ended``, an evaluation that just ended
@@ -401,7 +428,13 @@ class EvaluationResults:
         A retry of a cancelled or stopped evaluation leaves cancelled and unstarted rollouts for a resume.
         Cancelled rollouts count as neither ended nor failed for the failure check. A retry of a failure stop
         without cancelled rollouts keeps a stop marker in rollout metadata (``RETRY_STOP_METADATA``) until a
-        resume."""
+        resume.
+
+        A rollout that its worker parked for want of capacity (``CAPACITY_WAIT_ERROR``) waits as a rollout of a retry
+        does, and also until its ``available_at``, the end of its wait. It holds no place meanwhile, so a ready rollout
+        of the evaluation runs in its place. The settle asks ``read_results`` to run again at that time
+        (``settle_after``). Queued again, it keeps its deferral count, which ``WorkQueue.retry`` resets, so that its
+        next wait for capacity is longer."""
         with self.dispatcher.locked_scenario(scenario) as current:
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None or stored.state in ("finished", "failed"):
@@ -449,7 +482,8 @@ class EvaluationResults:
                     EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], ROLLOUTS_LOST_ERROR
                 )
                 for item in items:
-                    if rollout_waits(item):
+                    # A rollout that its worker parks now carries the mark before it is final.
+                    if item.metadata.get(RETRY_WAIT_METADATA) is True:
                         self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
                 lost = current.store.evaluations.fail(
                     evaluation_id, error=ROLLOUTS_LOST_ERROR, finished_at=time.time()
@@ -482,7 +516,8 @@ class EvaluationResults:
                     EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], FAILURES_ERROR
                 )
                 for item in items:
-                    if rollout_waits(item):
+                    # A rollout that its worker parks now carries the mark before it is final.
+                    if item.metadata.get(RETRY_WAIT_METADATA) is True:
                         self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
                 stopped = current.store.evaluations.fail(evaluation_id, error=error, finished_at=time.time())
                 self.keep_progress(scenario, current.store.evaluations, stopped)
@@ -505,14 +540,29 @@ class EvaluationResults:
                     if first.requires_prepared_templates
                     else set()
                 )
-                ready = [item for item in retry_waiting if item_position(item.id)[1] not in building]
+                now = time.time()
+                ready = [
+                    item
+                    for item in retry_waiting
+                    if item_position(item.id)[1] not in building and item.available_at <= now
+                ]
+                capacity_waits = [item.available_at for item in retry_waiting if item.available_at > now]
+                if capacity_waits:
+                    self.settle_after(scenario, evaluation_id, min(capacity_waits))
                 # A retry or a resume can remove the limit while rollouts wait: then each one goes to the queue.
                 limit = request.max_concurrent_rollouts
                 free = waiting + len(retry_waiting) if limit is None else limit - sum(not item.final for item in items)
                 retried = ready[: max(free, 0)]
                 for item in retried:
-                    self.queue.retry(EVALUATIONS_QUEUE, item.id)
+                    # The mark goes first: once queued, a worker can take the rollout and park it again with a new
+                    # mark, which a later write would take off. Under this lock, no settle sees the item between.
                     self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
+                    self.queue.retry(EVALUATIONS_QUEUE, item.id)
+                    # A rollout that a retry or a resume chose gets a fresh deferral count; a parked one keeps its own.
+                    if item.error == CAPACITY_WAIT_ERROR and item.deferred_attempt_count:
+                        self.queue.write_metadata(
+                            EVALUATIONS_QUEUE, item.id, DEFERRED_ATTEMPTS, item.deferred_attempt_count
+                        )
                 # A ready rollout that the limit holds back leaves no place, so the next settle queues it first. A
                 # rollout whose template builds again keeps no place, so the ready tasks' rollouts can start.
                 free -= len(retried)
