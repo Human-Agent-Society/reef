@@ -6,8 +6,10 @@ the Megatron LoRA helpers, so the tests run without a GPU or Megatron.
 
 from __future__ import annotations
 
+import ast
 import importlib
 import importlib.util
+import logging
 import sys
 import types
 from contextlib import contextmanager, nullcontext
@@ -397,10 +399,21 @@ def test_a_step_whose_samples_are_all_removed_fails_before_it_trains(monkeypatch
     with pytest.raises(RuntimeError) as failure:
         load_on_rank_zero(monkeypatch, module, reduced_groups, other_rank_mask=[0, 0])
 
-    assert str(failure.value) == (
+    assert str(failure.value).startswith(
         "optimizer step 0 of the rollout trains nothing: it has 2 rollouts and 2 samples, "
-        "2 of them removed or fully masked, and 0 tokens with loss"
+        "2 of them removed or fully masked, and 0 tokens with loss. "
     )
+    # The message names the Slime settings that remove, select or mask samples.
+    for setting in (
+        "--rollout-sample-filter-path",
+        "--dynamic-sampling-filter-path",
+        "--over-sampling-batch-size",
+        "--rollout-max-response-len",
+        "--mask-offpolicy-in-partial-rollout",
+    ):
+        assert setting in str(failure.value)
+    # Slime keeps each prompt below --rollout-max-context-len, so that setting cannot empty a response.
+    assert "--rollout-max-context-len" not in str(failure.value)
     # The data-parallel ranks sum their counts: each holds a part of the step.
     assert reduced_groups == ["dp"]
 
@@ -425,6 +438,58 @@ def test_a_step_plan_that_drops_converted_samples_trains_with_a_warning(monkeypa
 
     assert loaded["global_batch_sizes"] == [2]
     assert "trains 2 of its 3 samples, in steps of [2] rollouts" in caplog.text
+    assert loaded[module.DROPPED_SAMPLES_KEY].item() == 1
+
+
+@pytest.mark.unit
+def test_slimes_rollout_logger_reports_the_dropped_samples(monkeypatch) -> None:
+    slime = pytest.importorskip("slime")
+    from slime.observability.metric_utils import compute_rollout_step
+
+    module = _load_train_actor(monkeypatch)
+    loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[1], raw_reward_count=3)
+    loaded.update(response_lengths=[3], total_lengths=[5])
+    mpu = types.SimpleNamespace(
+        get_tensor_model_parallel_rank=lambda: 0,
+        is_pipeline_last_stage=lambda: True,
+        get_context_parallel_world_size=lambda: 1,
+        get_data_parallel_world_size=lambda **kwargs: 1,
+        get_data_parallel_src_rank=lambda **kwargs: 0,
+        get_data_parallel_group_gloo=lambda **kwargs: None,
+    )
+    _stub_module(monkeypatch, "megatron.core", mpu=mpu)
+    _stub_module(monkeypatch, "slime.backends.megatron_utils.cp_utils", get_sum_of_sample_mean=None)
+    logged: list[dict] = []
+    namespace = {
+        "torch": torch,
+        "logger": logging.getLogger(__name__),
+        "compute_rollout_step": compute_rollout_step,
+        # One data-parallel rank: Slime reduces each (sum, count) pair to sum / count.
+        "gather_and_reduce_log_dict": lambda log_dict, **kwargs: {
+            key: total / count for key, (total, count) in log_dict.items()
+        },
+        "logging_utils": types.SimpleNamespace(log=lambda args, metrics, step_key: logged.append(metrics)),
+    }
+    # Run Slime's rollout logger without its trackers: CI does not install wandb.
+    source = Path(next(iter(slime.__path__))) / "observability/train_metric_utils.py"
+    functions = [
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name in ("gather_log_data", "log_rollout_data")
+    ]
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
+    args = types.SimpleNamespace(
+        ci_test=False,
+        wandb_always_use_train_step=False,
+        log_multi_turn=False,
+        log_passrate=False,
+        log_correct_samples=False,
+    )
+
+    namespace["log_rollout_data"](7, args, loaded)
+
+    assert logged[0]["rollout/dropped_samples"] == 1.0
+    assert logged[0]["rollout/step"] == 7
 
 
 @pytest.mark.unit
@@ -432,6 +497,7 @@ def test_a_step_plan_that_trains_every_converted_sample_logs_nothing(monkeypatch
     module = _load_train_actor(monkeypatch)
 
     with caplog.at_level("WARNING", logger=module.__name__):
-        load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[1])
+        loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[1])
 
     assert "step plan" not in caplog.text
+    assert loaded[module.DROPPED_SAMPLES_KEY].item() == 0

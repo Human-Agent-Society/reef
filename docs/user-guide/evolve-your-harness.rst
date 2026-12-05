@@ -314,12 +314,27 @@ The class is ``ComparePolicy`` with one fixed setting, the statistic:
        self.check_statistic(statistic)
        super().__init__(evaluator, statistic=statistic, min_margin=min_margin)
 
-``ComparePolicy.decide`` compares the two means (`policy.py <../../reef/evaluation/harness/policy.py>`__):
+``ComparePolicy.decide`` pairs the runs of the two trees by task and repeat. It drops a pair when either run
+failed, and computes both means on the remaining pairs (``PairedMeans``). It rejects the child when no pair
+remains. Its decision records the numbers of complete and dropped pairs
+(`policy.py <../../reef/evaluation/harness/policy.py>`__):
 
 .. code:: python
 
+   means = PairedMeans.of(candidate_scores, current_scores)
+   dropped = means.dropped
+   metrics.update({"paired": means.paired, "dropped": dropped})
+   difference = means.difference
+
+When both means exist, it keeps the child when its mean exceeds the served tree's by more than ``min_margin``:
+
+.. code:: python
+
+   candidate_mean, current_mean = means.candidate_mean, means.current_mean
    metrics.update({"candidate_mean": candidate_mean, "current_mean": current_mean})
-   selected = candidate_mean - current_mean > self.min_margin
+   selected = difference > self.min_margin
+
+A run that completes without an answer scores 0 and is not a failed run.
 
 A child that the policy rejects still gets its validation scores in the archive, in step 1 of the next job, and
 can be a parent.

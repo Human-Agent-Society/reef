@@ -82,8 +82,8 @@ stronger model over the parent's run of the minibatch (the recorded traffic
 when the parent is the served tree, new rollouts on the same tasks for any
 other parent), and accept the child only if it beats its parent on the
 minibatch - and the `compare` policy
-with `statistic: mean` publishes only on a strict mean improvement over the full
-validation set. Nothing in it
+with `statistic: mean` publishes only on a strict mean improvement over the
+validation runs that both trees scored. Nothing in it
 imports the upstream package. Its AIME example is the validation: the driver
 embeds the Reef server, runs the quickstart's 45 training problems through it
 three at a time, and seals the two 150-problem test passes against the retained

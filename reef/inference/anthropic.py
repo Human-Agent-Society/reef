@@ -292,7 +292,8 @@ def anthropic_response(original_request: Mapping[str, Any], response: Mapping[st
         )
 
     # Anthropic has no stop reason for an engine abort: the response names it in its meta_info, which the
-    # service reads (inference_aborted); an aborted response never reaches the client.
+    # service reads (inference_aborted). A buffered aborted response never reaches the client; a stream sends the
+    # meta_info in its message_delta, so the client's fold names the abort too.
     aborted = {"meta_info": {"finish_reason": "abort"}} if choice.get("finish_reason") == "abort" else {}
     # Reef's extension (TOKEN_REQUEST_KEYS): the chat response's log probabilities and token IDs, when it has them.
     tokens = {

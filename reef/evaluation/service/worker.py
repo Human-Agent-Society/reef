@@ -1195,7 +1195,7 @@ class RolloutCalls(CaptureObserver):
         if isinstance(wait, bool) or not isinstance(wait, int) or wait < 0:
             wait = None
         refusal = None if limit is None else ModelCallRefusal(limit, turn.status, wait)
-        answered = call_answered(turn.status, turn.response)
+        answered = call_answered(turn.status, turn.response, streamed=turn.client_stream)
         is_tool_call = isinstance(turn.request, dict) and has_tools(turn.request) and bool(turn.request["tools"])
         with self.lock:
             index = self.next_index

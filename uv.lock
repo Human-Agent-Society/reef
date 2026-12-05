@@ -4345,7 +4345,7 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.14" },
     { name = "boto3", marker = "extra == 's3'" },
     { name = "connectrpc", marker = "extra == 'e2b'", specifier = ">=0.11.1,<0.14" },
-    { name = "e2b", marker = "extra == 'e2b'", specifier = ">=2.56" },
+    { name = "e2b", marker = "extra == 'e2b'", specifier = ">=2.61" },
     { name = "e2b", marker = "extra == 'slime'" },
     { name = "harbor", specifier = ">=0.25,<0.26" },
     { name = "harbor", extras = ["e2b"], marker = "extra == 'e2b'", specifier = ">=0.25,<0.26" },
