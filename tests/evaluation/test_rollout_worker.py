@@ -24,6 +24,7 @@ import pytest
 from reef_client.serve import CapturedTurn
 from sqlalchemy.exc import OperationalError
 from tests.support.polling import wait_until
+from tests.support.provider_streams import STREAMS, folded
 
 from reef.artifact.artifact import Artifact
 from reef.control.candidates import ScenarioCandidates
@@ -412,7 +413,7 @@ class AnsweringEndpoints(OpenEndpoints):
             """One request handler, constructed by this endpoint's server with only ``BaseHTTPRequestHandler`` state.
 
             ``do_POST`` accepts a body with a nonnegative integer ``Content-Length``, or an empty body without that header.
-            It reads that many bytes and returns HTTP 200 with JSON body ``{"choices": []}``.
+            It reads that many bytes and returns HTTP 200 with the JSON body of ``ANSWER``.
             The response has ``Content-Type: application/json`` and the body's byte length as ``Content-Length``.
             Invalid length conversion and I/O errors propagate. ``log_message`` ignores its arguments and writes nothing.
             Other request handling follows ``BaseHTTPRequestHandler``.
@@ -420,7 +421,7 @@ class AnsweringEndpoints(OpenEndpoints):
 
             def do_POST(self) -> None:
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                body = b'{"choices": []}'
+                body = json.dumps(ANSWER[1]).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -1202,7 +1203,7 @@ def timed_turn(
         request["tools"] = with_tools
     elif with_tools:
         request["tools"] = [{"type": "function", "function": {"name": "bash"}}]
-    response: dict[str, object] | None = None
+    response: dict[str, object] | None = ANSWER[1] if status == 200 else None
     if status == 402:
         response = {"error": {"code": "payment_required"}}
     elif status == 429:
@@ -1325,6 +1326,27 @@ def test_rollout_calls_name_a_service_failure_that_took_the_last_call_or_much_of
         calls.call_captured(timed_turn(status, 1000.0 + started_at, duration_s))
     calls.close()
     assert calls.service_failure() == failure
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ending", ["complete", "error", "cut"])
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/messages", "/v1/responses"])
+def test_a_stream_that_ends_before_its_terminal_event_is_a_failed_call_of_the_service(route, ending):
+    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
+    request = {"messages": [], "stream": True, "tools": [{"type": "function", "function": {"name": "bash"}}]}
+    calls.call_captured(timed_turn(200, 1000.0, 10.0, with_tools=True))
+    calls.call_captured(
+        CapturedTurn("", route, 200, request, folded(STREAMS[route, ending]), None, True, 1.0, at=1011.0)
+    )
+    calls.close()
+    if ending == "complete":
+        assert (calls.answered, calls.service_failure()) == (2, None)
+    else:
+        assert calls.answered == 1
+        assert calls.service_failure() == (
+            "the inference service failed 1 of 2 model calls, the last one among them, which took 1 s of 11 s of "
+            "model calls; the rollout has no score"
+        )
 
 
 @pytest.mark.unit
@@ -1583,7 +1605,7 @@ def test_a_template_item_waits_again_for_a_template_that_found_no_free_builder(m
 )
 def test_a_template_item_fails_as_retryable_when_its_template_is_not_ready(monkeypatch, tmp_path, outcome, message):
     pytest.importorskip("e2b")
-    monkeypatch.setattr("reef.evaluation.service.worker.TEMPLATE_WAIT_S", 0.0)
+    monkeypatch.setattr("reef.evaluation.service.worker.TEMPLATE_WAIT_S", 0.02)
     monkeypatch.setattr("reef.execution.sandbox.e2b.build_task_template", TemplateBuilds(outcome))
     queue = memory_coordination().work_queue
     value = e2b_rollout()
@@ -1595,6 +1617,68 @@ def test_a_template_item_fails_as_retryable_when_its_template_is_not_ready(monke
     assert item.state == "queued" and message in str(item.error)
 
 
+#: The ways in which a ``DeadlineBuilder`` outlives the deadline of a template attempt.
+DEADLINE_BEHAVIORS = ("waiting", "late_result", "busy")
+
+
+class DeadlineBuilder(TaskTemplateBuilder):
+    """A ``TaskTemplateBuilder`` that tests the deadline of one template attempt: it outlives a short deadline in the
+    way that ``behavior`` names.
+
+    Values: ``behavior`` is one of ``DEADLINE_BEHAVIORS``. ``calls`` lists the task name of each ``build`` call, in
+    call order; it starts empty. ``cancelled`` is set exactly when a ``build`` call received cancellation; it starts
+    clear.
+    Operations: ``build(scenario, task_name, task_directory)`` first appends ``task_name`` to ``calls``. Then:
+
+    - ``busy``: the first call raises ``TimeoutError`` (no free builder); each later call returns None at once.
+    - ``waiting``: the call sleeps 0.1 s and returns None. On cancellation it sets ``cancelled`` and raises
+      ``CancelledError`` again.
+    - ``late_result``: as ``waiting``, but on cancellation it sets ``cancelled`` and returns None. The worker must
+      not take this return as a ready template.
+
+    The constructor raises ``ValueError`` for another ``behavior``.
+    Purpose: ``test_a_template_attempt_stops_at_its_deadline`` gives it to a ``TaskTemplateWorker`` and reads
+    ``calls`` and ``cancelled``.
+    """
+
+    def __init__(self, behavior: str) -> None:
+        if behavior not in DEADLINE_BEHAVIORS:
+            raise ValueError(f"behavior must be one of {DEADLINE_BEHAVIORS}, not {behavior!r}")
+        self.behavior = behavior
+        self.calls: list[str] = []
+        self.cancelled = threading.Event()
+
+    async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
+        self.calls.append(task_name)
+        if self.behavior == "busy":
+            if len(self.calls) == 1:
+                raise TimeoutError("builder busy")
+            return
+        try:
+            await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            if self.behavior == "waiting":
+                raise
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("behavior", DEADLINE_BEHAVIORS)
+def test_a_template_attempt_stops_at_its_deadline(monkeypatch, tmp_path, behavior):
+    monkeypatch.setattr("reef.evaluation.service.worker.TEMPLATE_WAIT_S", 0.02)
+    builder = DeadlineBuilder(behavior)
+    queue = memory_coordination().work_queue
+    value = e2b_rollout()
+    item_id = template_item_id(value.evaluation_id, value.task_index)
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
+    worker = TaskTemplateWorker(queue, OpenEndpoints(tmp_path), builder, worker_id="w")
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, item_id)
+    assert (item.state, item.attempt_count, builder.calls) == ("queued", 1, [value.task_name])
+    assert "was not ready" in str(item.error)
+    assert builder.cancelled.is_set() == (behavior != "busy")
+
+
 class RecordedBuilder(TaskTemplateBuilder):
     """A ``TaskTemplateBuilder`` that keeps the arguments of each build in ``builds`` and builds nothing."""
 
@@ -1603,6 +1687,29 @@ class RecordedBuilder(TaskTemplateBuilder):
 
     async def build(self, scenario: str, task_name: str, task_directory: Path) -> None:
         self.builds.append((scenario, task_name, task_directory))
+
+
+@pytest.mark.unit
+def test_an_expired_task_lookup_starts_no_template_build(tmp_path, monkeypatch):
+    monkeypatch.setattr("reef.evaluation.service.worker.TEMPLATE_WAIT_S", 0.02)
+    endpoints = OpenEndpoints(tmp_path)
+    resolve = endpoints.task_version
+
+    def slow_lookup(rollout):
+        time.sleep(0.05)
+        return resolve(rollout)
+
+    monkeypatch.setattr(endpoints, "task_version", slow_lookup)
+    queue = memory_coordination().work_queue
+    value = e2b_rollout()
+    item_id = template_item_id(value.evaluation_id, value.task_index)
+    queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
+    builder = RecordedBuilder()
+    worker = TaskTemplateWorker(queue, endpoints, builder, worker_id="w")
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, item_id)
+    assert item.state == "queued" and "was not ready" in str(item.error)
+    assert builder.builds == []
 
 
 @pytest.mark.unit

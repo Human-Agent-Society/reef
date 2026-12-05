@@ -74,6 +74,41 @@ class ProxyTags(MutableMapping[str, str]):
         return len(self.tag_values)
 
 
+def call_answered(status: int, response: object) -> bool:
+    """Whether a captured model call has a complete answer.
+
+    ``status`` is the HTTP status of the call. ``response`` is the body that the capture keeps: the JSON body of a
+    buffered answer, or the answer that a stream adds up to (``SSEAccumulator``). The call is answered exactly when
+    ``status`` is 200 and ``response`` holds the terminal field of its API:
+
+    - a chat completion: a nonempty ``choices`` list in which each choice has a nonempty ``finish_reason``;
+    - an Anthropic message (``type`` ``message``): a nonempty ``stop_reason``;
+    - an OpenAI response (``object`` ``response``): ``status`` ``completed``, or ``status`` ``incomplete`` with
+      ``incomplete_details``.
+
+    A stream sets these fields only in its terminal event: the last chunk of a chat completion, ``message_delta``
+    of a message, and ``response.completed`` or ``response.incomplete`` of a response. A stream that an error event
+    or a closed connection ends before that event is therefore not answered, although its status is 200. Any other
+    body is not answered.
+    """
+    if status != 200 or not isinstance(response, Mapping):
+        return False
+    choices = response.get("choices")
+    if isinstance(choices, list):
+        return bool(choices) and all(
+            isinstance(choice, Mapping) and isinstance(choice.get("finish_reason"), str) and choice["finish_reason"]
+            for choice in choices
+        )
+    if response.get("type") == "message":
+        return isinstance(response.get("stop_reason"), str) and bool(response["stop_reason"])
+    if response.get("object") == "response":
+        state = response.get("status")
+        return state == "completed" or (
+            state == "incomplete" and isinstance(response.get("incomplete_details"), Mapping)
+        )
+    return False
+
+
 class CaptureObserver(ABC):
     """Receives each call that a capture proxy captures, as it lands.
 
@@ -91,8 +126,9 @@ class TaggedStore(CaptureStore):
     """The capture store plus, per capture, the tags in force when it landed, so a trial's receipts are told apart.
     ``observer``, when set, gets each capture after it landed, with its bodies.
 
-    With ``keeps_bodies`` false, the store keeps a capture without its request body, and without its response body
-    when it answered 200: an error body stays, to name the failure. An agent's request carries the whole
+    Each capture that ``drain`` returns has the key ``answered``, the value of ``call_answered`` for the call. With
+    ``keeps_bodies`` false, the store keeps a capture without its request body, and without its response body when
+    the call is answered: the body of a failed call stays, to name the failure. An agent's request carries the whole
     conversation so far, so the kept bodies of one long rollout grow with the square of its calls."""
 
     def __init__(
@@ -106,14 +142,11 @@ class TaggedStore(CaptureStore):
         self.guard = threading.Lock()
 
     def add(self, turn: CapturedTurn) -> None:
-        kept = (
-            turn
-            if self.keeps_bodies
-            else replace(turn, request=None, response=None if turn.status == 200 else turn.response)
-        )
+        answered = call_answered(turn.status, turn.response)
+        kept = turn if self.keeps_bodies else replace(turn, request=None, response=None if answered else turn.response)
         with self.guard:
             super().add(kept)
-            self.tagged.append({**asdict(kept), "tags": dict(self.tag_values)})
+            self.tagged.append({**asdict(kept), "tags": dict(self.tag_values), "answered": answered})
         if self.observer is not None:
             self.observer.call_captured(turn)
 
@@ -156,9 +189,9 @@ class CaptureProxy:
     (``SSEAccumulator``), with every field that the stream carried. With ``is_unrecorded``, every call carries
     ``ROLLOUT_HEADER``: Reef keeps no record of it.
 
-    ``observer``, when set, gets each captured call as it lands (``CaptureObserver``). With ``keeps_bodies`` false,
-    the captures that ``drain`` returns have no request body, and no response body when they answered 200
-    (``TaggedStore``)."""
+    ``observer``, when set, gets each captured call as it lands (``CaptureObserver``). The captures that ``drain``
+    returns say whether the call is answered (``call_answered``). With ``keeps_bodies`` false, they have no request
+    body, and no response body when the call is answered (``TaggedStore``)."""
 
     def __init__(
         self,

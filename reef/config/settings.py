@@ -509,7 +509,10 @@ class ServiceSettings:
     work_retention_s: float = config_option(
         7 * 24 * 3600.0,
         public_path=("storage", "work_retention_s"),
-        help="Seconds that control keeps an ended work item before it deletes it. Default: 7 days.",
+        help=(
+            "Seconds that control keeps an ended work item before it deletes it. The rollouts of an evaluation stay "
+            "while it runs, and for this time after it ends. Default: 7 days."
+        ),
     )
     job_directory_ttl_s: float = config_option(
         JOB_DIRECTORY_TTL_SECONDS,
