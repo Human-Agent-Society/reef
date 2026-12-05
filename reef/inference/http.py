@@ -224,7 +224,9 @@ class HttpInferenceHandler(InferenceHandler):
     since the provider failed and not the caller.
     ``connections`` is the inference service's shared session (``ProviderConnections``, set by ``use_connections``),
     or None. A call goes through that session when it is open on the running event loop, else through a session that
-    the call makes and closes. Each call keeps its own timeout of ``timeout_s`` seconds.
+    the call makes and closes. Each call keeps its own timeout of ``timeout_s`` seconds. A call through the shared
+    session that fails with ``ServerDisconnectedError`` or ``ClientOSError`` before its response headers arrive, and
+    not while it connects, is sent once more (``send``); no call is sent again after its headers arrived.
     ``inference_stream`` owns its provider response, and a session of its own, until it returns: on any failure or
     cancellation before then it releases them and re-raises. The returned ``InferenceStream`` then owns them, and its
     ``close`` releases the response, which gives a completely read connection back to the shared session, and closes
@@ -289,6 +291,28 @@ class HttpInferenceHandler(InferenceHandler):
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         return await self.post_json(path, payload, artifact=artifact)
 
+    async def send(
+        self, session: aiohttp.ClientSession, arguments: Mapping[str, Any], *, resends_closed: bool
+    ) -> aiohttp.ClientResponse:
+        """The response of a POST of ``arguments`` through ``session``, once its headers arrive. The call, its
+        response headers and body take at most ``timeout_s`` seconds in all.
+
+        With ``resends_closed``, for a pooled session, a call that fails with ``ServerDisconnectedError`` or
+        ``ClientOSError`` before its response headers arrive, but not while it connects (``ClientConnectorError``),
+        is sent once more within the time left. A server that closes an idle kept-alive connection as a call starts
+        has not read the call. Any other failure, and a failure of the second send, propagates.
+        """
+        deadline = time.monotonic() + self._timeout_s
+        try:
+            return await session.post(**arguments, timeout=aiohttp.ClientTimeout(total=self._timeout_s))
+        except aiohttp.ClientConnectorError:
+            raise
+        except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError):
+            remaining_seconds = deadline - time.monotonic()
+            if not resends_closed or remaining_seconds <= 0:
+                raise
+        return await session.post(**arguments, timeout=aiohttp.ClientTimeout(total=remaining_seconds))
+
     async def post_json(
         self, path: str, payload: dict[str, Any], *, artifact: InferenceArtifact | None = None
     ) -> dict[str, Any]:
@@ -296,9 +320,10 @@ class HttpInferenceHandler(InferenceHandler):
         shared = None if self.connections is None else self.connections.session_on_running_loop()
         session = shared if shared is not None else aiohttp.ClientSession()
         try:
-            async with session.post(
-                **self.post_arguments(artifact, path, payload), timeout=aiohttp.ClientTimeout(total=self._timeout_s)
-            ) as response:
+            response = await self.send(
+                session, self.post_arguments(artifact, path, payload), resends_closed=shared is not None
+            )
+            async with response:
                 if response.status >= 400:
                     # An error body that is not UTF-8 keeps the provider's status, as a stream's error body does.
                     body = (await response.read()).decode(errors="replace")
@@ -332,10 +357,10 @@ class HttpInferenceHandler(InferenceHandler):
         # A session of this call outlives it: the stream owns it until closed.
         session = shared if shared is not None else aiohttp.ClientSession()
         try:
-            response = await session.post(
-                **self.post_arguments(artifact, path, payload),
-                timeout=aiohttp.ClientTimeout(total=self._timeout_s),
-                auto_decompress=False,
+            response = await self.send(
+                session,
+                {**self.post_arguments(artifact, path, payload), "auto_decompress": False},
+                resends_closed=shared is not None,
             )
         except BaseException:
             # Cancelled while waiting for the provider's headers, too: nothing else owns this session yet.

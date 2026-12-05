@@ -54,7 +54,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -936,15 +936,7 @@ class InferenceReplica:
 def add_inference_routes(app: web.Application, replica: InferenceReplica) -> None:
     """Add the model routes of ``replica`` (see the module rules) to ``app``, and open the replica's provider
     connections while ``app`` runs: they close after the app's requests end."""
-
-    async def provider_connections(app: web.Application) -> AsyncIterator[None]:
-        await replica.connections.open()
-        try:
-            yield
-        finally:
-            await replica.connections.close()
-
-    app.cleanup_ctx.append(provider_connections)
+    app.cleanup_ctx.append(replica.connections.while_app_runs)
 
     def checked(route: str) -> str:
         path = "/v1/" + route
@@ -1051,6 +1043,7 @@ def deployment_replica(
     inference_timeout_s: float,
     for_codex: bool,
     inference_handler: InferenceHandler | None = None,
+    connection_limit: int | None = None,
 ) -> InferenceReplica:
     """The replica that answers a deployment's model routes. The inference service and the one-process app both
     build it here, so the routes behave the same in both layouts.
@@ -1058,7 +1051,8 @@ def deployment_replica(
     The replica waits ``runtime.inference_timeout_s`` for an engine, or ``inference_timeout_s``
     (``inference.timeout_s``) without a runtime. It reaches each row's engine through ``runtime``, and an engine at
     another URL through a proxy that sends ``upstream_api_key`` (``inference.upstream_api_key``).
-    ``inference_handler``, when given, answers every request instead.
+    ``inference_handler``, when given, answers every request instead. The replica's provider connections open at
+    most ``connection_limit`` connections at once (``inference.connection_limit``), or any number when it is None.
     """
     timeout_seconds = inference_timeout_s if runtime is None else runtime.inference_timeout_s
     engines: EngineClients = (
@@ -1066,7 +1060,14 @@ def deployment_replica(
         if inference_handler is None
         else FixedEngineClients(inference_handler)
     )
-    return InferenceReplica(ServedModelsCache(served_models), storage, engines, timeout_seconds, for_codex)
+    return InferenceReplica(
+        ServedModelsCache(served_models),
+        storage,
+        engines,
+        timeout_seconds,
+        for_codex,
+        ProviderConnections(connection_limit),
+    )
 
 
 def build_inference_app(

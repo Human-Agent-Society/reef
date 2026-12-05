@@ -357,3 +357,115 @@ def test_a_provider_refusal_keeps_its_status_wait_and_limit_and_is_sent_once(
         assert len(requests) == 1, "the handler sends each request once"
 
     asyncio.run(run())
+
+
+class ClosingProvider:
+    """A raw HTTP/1.1 provider that answers ``{"choices": []}`` and keeps each connection open.
+
+    ``answers_per_connection`` is None, or the count of requests that it answers on one connection: it closes the
+    connection when the next request arrives, without an answer, as a server does that closes an idle kept-alive
+    connection as a call starts. ``cuts_body`` true: it answers each request with its headers and part of its body,
+    then closes. ``connections`` counts the connections it accepted, ``requests`` the requests it read.
+    """
+
+    def __init__(self, *, answers_per_connection: int | None = None, cuts_body: bool = False) -> None:
+        self.answers_per_connection = answers_per_connection
+        self.cuts_body = cuts_body
+        self.connections = 0
+        self.requests = 0
+        self.server: asyncio.Server | None = None
+
+    async def __aenter__(self) -> str:
+        self.server = await asyncio.start_server(self.serve, "127.0.0.1", 0)
+        port = self.server.sockets[0].getsockname()[1]
+        return f"http://127.0.0.1:{port}"
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        if self.server is not None:
+            self.server.close()
+
+    async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.connections += 1
+        served_on_connection = 0
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                length = next(
+                    int(line.split(b":", 1)[1])
+                    for line in head.split(b"\r\n")
+                    if line.lower().startswith(b"content-length:")
+                )
+                await reader.readexactly(length)
+                self.requests += 1
+                if self.answers_per_connection is not None and served_on_connection == self.answers_per_connection:
+                    return
+                served_on_connection += 1
+                body = b'{"choices": []}'
+                if self.cuts_body:
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n")
+                    writer.write(body)
+                    await writer.drain()
+                    return
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                )
+                await writer.drain()
+        except asyncio.IncompleteReadError:
+            return
+        finally:
+            writer.close()
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_a_call_on_a_pooled_connection_that_the_provider_closed_is_sent_once_more(streamed: bool) -> None:
+    async def call(handler: HttpInferenceHandler) -> bytes:
+        if not streamed:
+            return json.dumps(await handler.inference(ARTIFACT, CHAT_PATH, {})).encode()
+        stream = await handler.inference_stream(ARTIFACT, CHAT_PATH, {"stream": True})
+        try:
+            return b"".join([chunk async for chunk in stream.chunks])
+        finally:
+            await stream.close()
+
+    async def run() -> None:
+        provider_server = ClosingProvider(answers_per_connection=1)
+        async with provider_server as url:
+            connections = ProviderConnections()
+            await connections.open()
+            try:
+                handler = HttpInferenceHandler(url, timeout_s=5)
+                handler.use_connections(connections)
+                answers = [await call(handler), await call(handler)]
+            finally:
+                await connections.close()
+        assert [json.loads(answer) for answer in answers] == [{"choices": []}, {"choices": []}]
+        # The second call reached the closing connection, then a new one.
+        assert (provider_server.connections, provider_server.requests) == (2, 3)
+
+    asyncio.run(run())
+
+
+def test_a_call_is_not_sent_again_after_its_headers_arrived_or_without_a_pool() -> None:
+    async def run() -> None:
+        cut = ClosingProvider(cuts_body=True)
+        async with cut as url:
+            connections = ProviderConnections()
+            await connections.open()
+            try:
+                handler = HttpInferenceHandler(url, timeout_s=5)
+                handler.use_connections(connections)
+                with pytest.raises(aiohttp.ClientPayloadError):
+                    await handler.inference(ARTIFACT, CHAT_PATH, {})
+            finally:
+                await connections.close()
+        assert cut.requests == 1
+        # A session of the call's own has no idle connection to lose: a connection closed before an answer fails.
+        closing = ClosingProvider(answers_per_connection=0)
+        async with closing as url:
+            with pytest.raises(aiohttp.ServerDisconnectedError):
+                await HttpInferenceHandler(url, timeout_s=5).inference(ARTIFACT, CHAT_PATH, {})
+        assert closing.requests == 1
+
+    asyncio.run(run())
