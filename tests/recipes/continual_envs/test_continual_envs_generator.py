@@ -247,10 +247,13 @@ def test_a_pending_start_of_an_earlier_generation_neither_stops_nor_holds_a_late
 def test_a_run_that_did_not_finish_still_gives_the_tasks_that_it_published(tmp_path: Path, end_state: str) -> None:
     generator = traffic_generator(tmp_path, MemoryGenerationService(end_state=end_state))
     tasks = asyncio.run(generator.generate(request(*session("a", 0.0), generation=5)))
-    assert len(tasks) == 1 and generator.state.read("done/00005") == json.dumps({"state": end_state})
-    # A later attempt of the generation collects from the same run, and starts none.
-    assert asyncio.run(generator.generate(request(*session("a", 0.0), generation=5))) == ()
-    assert len(generator.service.started) == 1
+    assert len(tasks) == 1
+    # A later attempt of the generation, which did not keep the task, collects it again from the same run.
+    assert asyncio.run(generator.generate(request(*session("a", 0.0), generation=5))) == tasks
+    assert len(generator.service.started) == 1 and generator.state.read("done/00005") is None
+    # The next generation finds the task kept: the run is done.
+    assert asyncio.run(generator.generate(request(*session("b", 1.0), generation=6))) == ()
+    assert generator.state.read("done/00005") == json.dumps({"state": end_state})
 
 
 def test_a_run_that_failed_before_it_published_fails_the_attempt_and_the_next_one_starts_a_run(
@@ -290,14 +293,51 @@ def test_a_generation_returns_once_min_tasks_passed_and_the_run_goes_on_into_the
     assert len(names) == len(set(names))
 
 
+@pytest.mark.parametrize("stop", ["deadline", "error"])
+def test_a_generation_that_stops_before_it_returns_leaves_its_tasks_to_the_next_call(
+    tmp_path: Path, stop: str
+) -> None:
+    # The first look takes two tasks, and the call waits for a third. The run ends at its fourth read.
+    service = MemoryGenerationService(polls_to_end=4, publish_per_read=2)
+    failures = [record for name in "abcd" for record in session(name, 0.0)]
+    if stop == "deadline":
+        # The recipe's generation deadline cancels the call while it waits for the next look.
+        generator = traffic_generator(tmp_path, service, min_tasks=3, poll_seconds=3600)
+        with pytest.raises(TimeoutError):
+            asyncio.run(asyncio.wait_for(generator.generate(request(*failures, generation=0)), 0.5))
+    else:
+        generator = traffic_generator(tmp_path, service, min_tasks=3)
+        reads = service.run
+
+        async def fail_at_the_second_look(run_id: str):
+            if service.reads[run_id] == 1:
+                raise generator_module.GenerationServiceError("GET /runs/run-1 failed: 502")
+            return await reads(run_id)
+
+        service.run = fail_at_the_second_look
+        with pytest.raises(generator_module.GenerationServiceError):
+            asyncio.run(generator.generate(request(*failures, generation=0)))
+        service.run = reads
+    # The next attempt, here after a restart, gets the tasks of the stopped call again, each once.
+    generator = TrafficTaskGenerator(service, replace(generator.settings, poll_seconds=0.001), generator.state)
+    tasks = asyncio.run(generator.generate(request(*failures, generation=0)))
+    names = [task.name for task in tasks]
+    assert names[:2] == ["fail-000000000000__task", "fail-000000000001__task"] and len(set(names)) == len(names)
+    # The next generation finds them kept, and gets only the run's later tasks.
+    later = asyncio.run(generator.generate(request(*session("e", 1.0), generation=1)))
+    assert not {task.name for task in later} & set(names)
+    assert len(generator.state.keys("delivered/")) == len(names)
+
+
 def test_the_last_tasks_come_when_no_run_works(tmp_path: Path) -> None:
     service = MemoryGenerationService(polls_to_end=3)
     generator = traffic_generator(tmp_path, service, min_tasks=8)
     tasks = asyncio.run(generator.generate(request(*session("a", 0.0), *session("b", 0.0), generation=0)))
     # Fewer than min_tasks: the generation waits until the run ended, then takes what it published.
-    assert len(tasks) == 2 and service.reads["run-1"] == 3 and generator.state.read("done/00000") is not None
+    assert len(tasks) == 2 and service.reads["run-1"] == 3
     # A round with no failure and no working run returns at once.
     assert asyncio.run(generator.generate(request(*session("c", 1.0), generation=1))) == ()
+    assert generator.state.read("done/00000") is not None
 
 
 def test_a_round_with_no_failure_takes_the_tasks_that_are_there_and_returns(tmp_path: Path) -> None:

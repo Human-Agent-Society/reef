@@ -5,7 +5,7 @@ The flow of one generation, in the order it runs:
     generate        The round's records become traffic sessions (``sessions.traffic_sessions``). The sessions that
                     scored at most ``max_score`` go to a new generation run of ``spec`` as a ``records`` source. The
                     generator then collects: it reads every run of the scenario that still works, this round's and
-                    those of earlier rounds, and takes each task that a run published since the last collection. It
+                    those of earlier rounds, and takes each task that a run published and no generation kept. It
                     returns as soon as ``min_tasks`` new tasks downloaded, or when no run still works. A round with
                     no failed session (a collection round of the stage) takes the tasks that are there and returns.
                     So a run goes on across rounds: a task that one round's training does not wait for trains in a
@@ -36,8 +36,21 @@ generation:
     attempt/<generation>    {attempt}: the attempt of the generation's next start, 0 when absent
     run/<generation>        {run_id, request_id, attempt, stage}: written when the service queued the run
     sessions/<generation>   {source folder: [record ID]}: the sessions that the run builds from, for source records
-    delivered/<run>/<stage>/<item>   {generation}: the item's revision went to that generation
+    offered/<generation>    [item]: the items ``<run>/<stage>/<item>`` that the generation's last generate call
+                            returned, until the next generate call
+    delivered/<run>/<stage>/<item>   {generation}: that generation kept the item's revision
     done/<generation>       {state}: the run ended, and each task that it published was delivered
+
+A task counts as delivered only after its generation kept it. A generate call writes ``offered/<generation>`` just
+before it returns, and the recipe saves the returned tasks as the generation's candidates before it can stop. The
+recipe calls generate for a generation only while the generation has no candidates. So the next generate call reads
+each offer: an offer of another generation was kept, and its items become ``delivered``; an offer of the called
+generation was not kept, and its items go out again. A call that a deadline cancels, or that fails, writes no offer,
+and the next generate call takes its tasks again. Each item is in at most one offer, so no two generations keep it.
+One case loses an offer: the save fails on the generation's last attempt, or the process stops between the offer and
+the save, and the next generate call is for another generation. That call takes the offer as kept. The next call is
+for another generation when the retried round has other sessions: a collection round takes the sessions that wait,
+and a round leaves out a session whose calls retention deleted.
 
 Each start carries a request ID that the attempt gives: the SHA-256 of the generator, the run's source (the window
 of sessions) and the attempt (``start_request_id``). The service gives the run of an earlier start with the same
@@ -121,6 +134,11 @@ def start_request_id(generator: str, source: Mapping[str, JsonValue], attempt: i
     files keep the IDs of two scenarios apart."""
     canonical = json.dumps([generator, source, attempt], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def delivered_item(task: PublishedTask) -> str:
+    """The item of the published revision ``task`` in the generator's state: ``<run>/<stage>/<item>``."""
+    return f"{task.run_id}/{task.stage}/{task.item_id}"
 
 
 @dataclass(frozen=True)
@@ -222,6 +240,7 @@ class TrafficTaskGenerator(TaskGenerator):
         return cls(PlatformGenerationService(settings.service_url, token), settings, state)
 
     async def generate(self, request: TaskGenerationRequest) -> tuple[HarborTask, ...]:
+        self.settle_offers(request.generation)
         sessions = [
             session
             for session in traffic_sessions(request.source_records)
@@ -244,7 +263,21 @@ class TrafficTaskGenerator(TaskGenerator):
                 self.state.write(f"pending/{request.generation:05d}", json.dumps(files))
         else:
             logger.info("generation %d has no failed session", request.generation)
-        return await self.collected(request.generation, wait=bool(sessions))
+        tasks = await self.collected(request.generation, wait=bool(sessions))
+        # No await follows: the recipe saves the tasks before the generation can stop (the module docstring).
+        self.state.write(f"offered/{request.generation:05d}", json.dumps(list(tasks)))
+        return tuple(tasks.values())
+
+    def settle_offers(self, generation: int) -> None:
+        """Read each offer before a generate call of ``generation``. The recipe kept the offer of another
+        generation, so its items become delivered to it. It did not keep an earlier offer of ``generation``, so that
+        offer is removed and its items go out again."""
+        for key in self.state.keys("offered/"):
+            offered = int(key.removeprefix("offered/"))
+            if offered != generation:
+                for item in json.loads(self.state.read(key) or "[]"):
+                    self.state.write(f"delivered/{item}", json.dumps({"generation": offered}))
+            self.state.remove(key)
 
     async def started_run(self, generation: int, files: Mapping[str, str]) -> GenerationRun:
         """The run of ``generation``: the one that the state names, or the run of the generation's attempt, which
@@ -325,14 +358,13 @@ class TrafficTaskGenerator(TaskGenerator):
             self.state.remove(key)
         return 0
 
-    async def collected(self, generation: int, *, wait: bool) -> tuple[HarborTask, ...]:
-        """The tasks that the runs published and no generation took yet. With ``wait``, once ``min_tasks`` of them
-        downloaded or no run works; without it, after one look. A run that ended, and whose tasks were all delivered, is done and is not read again.
-        """
-        tasks: list[HarborTask] = []
+    async def collected(self, generation: int, *, wait: bool) -> dict[str, HarborTask]:
+        """The tasks that the runs published and no generation kept, by their item ``<run>/<stage>/<item>``, each
+        once. With ``wait``, once ``min_tasks`` of them downloaded or no run works; without it, after one look. A run
+        that ended, and whose tasks were all delivered, is done and is not read again."""
+        tasks: dict[str, HarborTask] = {}
         while True:
             fresh: dict[str, list[PublishedTask]] = {}
-            ended: dict[str, str] = {}
             working = await self.start_pending(generation)  # a run that waits to start is work to come
             for key in sorted(self.state.keys("run/")):
                 run_generation = key.removeprefix("run/")
@@ -342,7 +374,8 @@ class TrafficTaskGenerator(TaskGenerator):
                 run = await self.service.run(record["run_id"])
                 # A run record of an older generator has no stage: its run built the stage of the config.
                 published = await self.service.published_tasks(run.run_id, record.get("stage", self.settings.stage))
-                fresh[run_generation] = [task for task in published if not self.delivered(task, record)]
+                undelivered = [task for task in published if not self.delivered(task, record)]
+                fresh[run_generation] = [task for task in undelivered if delivered_item(task) not in tasks]
                 if run.ended and run.state != "finished" and not published and run_generation == f"{generation:05d}":
                     # It ended before it published a task (the service could not start its work): the generation's
                     # next attempt starts a new run with a new request ID, and the stage hands the sessions to the
@@ -357,7 +390,9 @@ class TrafficTaskGenerator(TaskGenerator):
                     await asyncio.sleep(FAILED_START_SECONDS)
                     raise RuntimeError(f"the generation run {run.run_id} ended {run.state}: {run.error}")
                 if run.ended:
-                    ended[run_generation] = run.state
+                    # A task that a generation took but did not keep yet is not delivered: it can go out again.
+                    if not undelivered:
+                        self.state.write(f"done/{run_generation}", json.dumps({"state": run.state}))
                     if run.state != "finished":
                         logger.warning("the generation run %s ended %s: %s", run.run_id, run.state, run.error)
                 elif self.stuck(run):
@@ -365,17 +400,13 @@ class TrafficTaskGenerator(TaskGenerator):
                     logger.warning("the generation run %s is stuck: cancelled", run.run_id)
                 else:
                     working += 1
-            # Only a task that downloaded counts: one that does not is taken at a later collection.
-            tasks += await self.downloaded_tasks(fresh, generation)
-            for run_generation, state in ended.items():
-                record = json.loads(self.state.read(f"run/{run_generation}") or "{}")
-                if all(self.delivered(task, record) for task in fresh[run_generation]):
-                    self.state.write(f"done/{run_generation}", json.dumps({"state": state}))
+            # Only a task that downloaded counts: one that does not is taken at a later look.
+            tasks.update(await self.downloaded_tasks(fresh))
             if not wait or len(tasks) >= self.settings.min_tasks or not working:
                 break
             await asyncio.sleep(self.settings.poll_seconds)
         logger.info("generation %d: %d tasks, %d runs work", generation, len(tasks), working)
-        return tuple(tasks)
+        return tasks
 
     def stuck(self, run: GenerationRun) -> bool:
         """Whether the running ``run`` kept the same progress for ``stall_seconds``."""
@@ -389,22 +420,19 @@ class TrafficTaskGenerator(TaskGenerator):
     def delivered(self, task: PublishedTask, record: Mapping[str, JsonValue]) -> bool:
         """Whether the revision ``task`` of the run of ``record`` went to a generation. The run of an older record
         delivered its tasks by name."""
-        if self.state.read(f"delivered/{task.run_id}/{task.stage}/{task.item_id}") is not None:
+        if self.state.read(f"delivered/{delivered_item(task)}") is not None:
             return True
         return "request_id" not in record and self.state.read(f"delivered/{task.name}") is not None
 
-    async def downloaded_tasks(
-        self, published: Mapping[str, list[PublishedTask]], generation: int
-    ) -> tuple[HarborTask, ...]:
-        """The task revisions ``published`` of each run's generation. A task's source records are those of the
-        sessions that it names among its own source records: the run names each session by its source folder. A
-        name that is not a session of the run's source is dropped. A task that does not download now, or whose files
-        do not have its receipt's digest, is taken at a later collection."""
-        tasks = []
+    async def downloaded_tasks(self, published: Mapping[str, list[PublishedTask]]) -> dict[str, HarborTask]:
+        """The task revisions ``published`` of each run's generation, by their item (``delivered_item``). A task's
+        source records are those of the sessions that it names among its own source records: the run names each
+        session by its source folder. A name that is not a session of the run's source is dropped. A task that does
+        not download now, or whose files do not have its receipt's digest, is taken at a later look."""
+        tasks = {}
         for run_generation, run_tasks in published.items():
             sessions = json.loads(self.state.read(f"sessions/{run_generation}") or "{}")
             for publication in run_tasks:
-                delivered_key = f"delivered/{publication.run_id}/{publication.stage}/{publication.item_id}"
                 # Two runs can publish revisions of one task name: each downloads to its own directory.
                 with tempfile.TemporaryDirectory(prefix="reef-traffic-tasks-") as scratch:
                     try:
@@ -414,9 +442,8 @@ class TrafficTaskGenerator(TaskGenerator):
                         continue
                 named = [sessions[folder] for folder in task.source_agent_record_ids if folder in sessions]
                 ids = tuple(dict.fromkeys(record_id for record_ids in named for record_id in record_ids))
-                tasks.append(replace(task, source_agent_record_ids=ids))
-                self.state.write(delivered_key, json.dumps({"generation": generation}))
-        return tuple(tasks)
+                tasks[delivered_item(publication)] = replace(task, source_agent_record_ids=ids)
+        return tasks
 
     async def validate(self, task: HarborTask) -> TaskValidationResult:
         if not self.settings.oracle_check:

@@ -246,9 +246,10 @@ def test_a_background_job_that_a_selection_submits_asks_for_the_next_selection_w
         fallback = queue.items(SAMPLES_QUEUE, scenario="s")[-1]
         assert fallback.available_at > fallback.created_at + 500, "the fallback look waits"
         release.set()
-        # The job's end makes the queued selection available now.
+        # The job's end makes the queued selection available now. Compare with the time now, not with the time
+        # of the fallback look: a busy machine can end the job more than a second after that look was queued.
         deadline = time.monotonic() + 5
-        while queue.read(SAMPLES_QUEUE, fallback.id).available_at > fallback.created_at + 1:
+        while queue.read(SAMPLES_QUEUE, fallback.id).available_at > time.time():
             assert time.monotonic() < deadline, "the job's end asked for no selection"
             time.sleep(0.01)
     finally:
