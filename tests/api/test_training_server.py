@@ -17,6 +17,7 @@ from tests.support.activation_rule_plugin import ComponentRule
 from tests.support.artifact_versions import inference, report
 from tests.support.harness_jobs import IdleMethod, evolution_config
 from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.polling import written_pid
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 from reef import deploy
@@ -677,11 +678,7 @@ subprocess.Popen([sys.executable, "-c", {child_code!r}])
     try:
         stack.start()
         leader = stack._procs["service"]
-        deadline = time.monotonic() + 5
-        while not child_ready.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert child_ready.exists(), "descendant did not start"
-        child_pid = int(child_ready.read_text())
+        child_pid = written_pid(child_ready)
         assert leader.wait(timeout=5) == 0
         assert os.getpgid(child_pid) == leader.pid
 
