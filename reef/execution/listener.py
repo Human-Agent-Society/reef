@@ -9,6 +9,7 @@ the bind and the serve, because the socket stays open the whole time.
 
 from __future__ import annotations
 
+import ipaddress
 import socket
 from collections.abc import MutableMapping
 
@@ -22,16 +23,21 @@ LISTEN_BACKLOG = 128
 def bind_listener(host: str, port: int) -> socket.socket:
     """A TCP socket that listens on ``host`` and ``port``; port 0 lets the system choose a free port.
 
-    ``host`` is an address or a host name; the first address it resolves to is bound. An empty host and
-    ``0.0.0.0`` bind every IPv4 address. An IPv6 socket accepts IPv6 only, as asyncio's servers do, so ``::``
-    is reached through ``::1``. The caller reads the bound port from ``getsockname()[1]`` and owns the socket.
-    Raise ``ValueError`` for a port outside 0 to 65535, and ``OSError`` that names the address when the bind
-    fails, for example because another process holds the port.
+    ``host`` is one IPv4 or IPv6 address; an empty host is ``0.0.0.0``, every IPv4 address. A host name is
+    refused: it can name several addresses, and one socket listens on one. An IPv6 socket accepts IPv6 only, as
+    asyncio's servers do, so ``::`` is reached through ``::1``. The caller reads the bound port from
+    ``getsockname()[1]`` and owns the socket. Raise ``ValueError`` for a host that is not an address or a port
+    outside 0 to 65535, and ``OSError`` that names the address when the bind fails, for example because another
+    process holds the port.
     """
     if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
         raise ValueError(f"port must be an integer from 0 to 65535, not {port!r}")
-    family, kind, protocol, _, address = socket.getaddrinfo(
-        host.strip() or "0.0.0.0", port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+    try:
+        address = ipaddress.ip_address(host.strip() or "0.0.0.0")
+    except ValueError as exc:
+        raise ValueError(f"a listener needs an IP address, not the host name {host!r}") from exc
+    family, kind, protocol, _, bound = socket.getaddrinfo(
+        str(address), port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE | socket.AI_NUMERICHOST
     )[0]
     listener = socket.socket(family, kind, protocol)
     try:
@@ -39,7 +45,7 @@ def bind_listener(host: str, port: int) -> socket.socket:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         if family == socket.AF_INET6:
             listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-        listener.bind(address)
+        listener.bind(bound)
         listener.listen(LISTEN_BACKLOG)
     except OSError as exc:
         listener.close()

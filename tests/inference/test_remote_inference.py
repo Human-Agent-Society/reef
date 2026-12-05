@@ -22,7 +22,6 @@ from tests.support.inference_qualification import InferenceQualification, Output
 from reef.artifact import BASE_FILE, Artifact, BaseRoot
 from reef.core.errors import ReefError, RuntimeConfigError
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat, WeightFiles
-from reef.execution.listener import bind_listener
 from reef.inference import deployment as deployment_module
 from reef.inference.checkpoint_slots import CheckpointSlotsRuntime
 from reef.inference.deployment import InferenceConnection, InferenceService
@@ -36,7 +35,6 @@ from reef.inference.interfaces import (
 )
 from reef.inference.registry import RuntimeRegistry, runtime_factory_for
 from reef.inference.remote import server as server_module
-from reef.inference.remote.__main__ import main as remote_inference_main
 from reef.inference.remote.config import RemoteInferenceSettings
 from reef.inference.remote.runtime import ComponentEngines, RemoteServingRuntimeFactory
 from reef.inference.remote.server import RemoteInferenceServer
@@ -1767,14 +1765,3 @@ def test_a_runtime_without_an_owner_sequence_starts_no_engine(component):
     with pytest.raises(RuntimeError, match="serving-owner sequence"):
         runtime.open()
     assert component[1] == []
-
-
-def test_the_inference_component_refuses_a_held_port_before_it_starts_ray(monkeypatch, capsys) -> None:
-    monkeypatch.setenv("REEF_REMOTE_CONTROL_TOKEN", "control")
-    monkeypatch.setenv("REEF_REMOTE_INFERENCE_TOKEN", "inference")
-    with bind_listener("127.0.0.1", 0) as held:
-        port = held.getsockname()[1]
-        with pytest.raises(SystemExit) as exited:
-            remote_inference_main(["--host", "127.0.0.1", "--port", str(port)])
-    assert exited.value.code == 2
-    assert f"could not listen on 127.0.0.1:{port}" in capsys.readouterr().err

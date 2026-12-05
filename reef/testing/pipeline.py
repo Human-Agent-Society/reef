@@ -76,6 +76,9 @@ class OfflinePipeline:
         backend and the inference engines are not started. ``ValueError``: the recipe does not train weights.
         """
         loaded = load_deployment(str(path), None)
+        if loaded.listener is not None:
+            # Nothing serves here: release the port that reef.port 0 bound.
+            loaded.listener.close()
         settings = service_config_from_mapping(loaded.resolved)
         recipe_type = recipe_class_for(settings.recipe)
         if recipe_type is None or not issubclass(recipe_type, WeightTrainingRecipe):

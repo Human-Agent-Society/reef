@@ -54,6 +54,11 @@ def test_a_held_port_fails_with_the_address() -> None:
     assert refused.value.errno == errno.EADDRINUSE
 
 
+def test_a_host_name_is_refused_because_one_socket_cannot_listen_on_each_of_its_addresses() -> None:
+    with pytest.raises(ValueError, match="needs an IP address, not the host name 'localhost'"):
+        bind_listener("localhost", 0)
+
+
 @pytest.mark.parametrize("port", [-1, 65536, True])
 def test_a_port_outside_the_tcp_range_is_refused(port: int) -> None:
     with pytest.raises(ValueError, match="from 0 to 65535"):

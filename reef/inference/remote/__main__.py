@@ -34,7 +34,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--port",
         type=int,
         default=8000,
-        help="bind port; 0 binds a free port. Once bound, prints 'listening on <host>:<port>' (default: 8000)",
+        help="bind port; 0 binds a free port on the --host address and prints 'listening on <host>:<port>' (default: 8000)",
     )
     parser.add_argument(
         "--work-dir", type=Path, default=Path("reef-remote"), help="directory for uploaded weight files"
@@ -75,12 +75,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if tokens[0] == tokens[1]:
         parser.error("the control and inference tokens must differ")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
-    try:
-        listener = bind_listener(arguments.host, arguments.port)
-    except (OSError, ValueError) as exc:
-        parser.error(str(exc))
-    # Bound before Ray starts, so the line names a port that no other process can take.
-    print(f"listening on {arguments.host}:{listener.getsockname()[1]}", flush=True)
 
     import ray
 
@@ -101,7 +95,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             work_dir=arguments.work_dir.resolve(),
             shared_filesystem=arguments.shared_filesystem,
         )
-        web.run_app(server.application(), sock=listener, print=None)
+        if arguments.port == 0:
+            # Bound once Ray is up, as a fixed port is, so the port refuses connections until the server can serve.
+            listener = bind_listener(arguments.host, 0)
+            print(f"listening on {arguments.host}:{listener.getsockname()[1]}", flush=True)
+            web.run_app(server.application(), sock=listener, print=None)
+        else:
+            web.run_app(server.application(), host=arguments.host, port=arguments.port, print=None)
     finally:
         ray.shutdown()
     return 0

@@ -504,10 +504,30 @@ def resolve_deployment_config(
 
     It starts no process and downloads no model. Raise ``DeployConfigError`` as ``resolve_config`` does, or when
     the processes cannot be assembled.
+
+    It serves nothing, so for ``reef.port`` 0 it names a port that was free when it checked, as an example: ``reef
+    serve`` binds its own (``load_deployment``).
     """
     resolved = resolve_config(config, overrides, source)
+    listener = bind_reef_port(resolved)
+    if listener is not None:
+        listener.close()
     assemble_processes(resolved, source)
     return resolved.config, resolved.source_root
+
+
+def bind_reef_port(resolved: ResolvedConfig) -> socket.socket | None:
+    """For ``reef.port`` 0, bind the Reef server's listener and write its port to ``resolved.config``; return the
+    listener, which the caller owns. Return None for any other port, which the server binds itself.
+
+    Raise ``ValueError`` when ``reef.host`` is not an address, and ``OSError`` when the bind fails.
+    """
+    settings = service_config_from_mapping(resolved.config)
+    if settings.port != 0:
+        return None
+    listener = bind_listener(settings.host, 0)
+    resolved.config["reef"]["port"] = listener.getsockname()[1]
+    return listener
 
 
 def assemble_processes(resolved: ResolvedConfig, source: str | Path) -> None:
@@ -588,11 +608,10 @@ def load_deployment(config_path: str | None, overrides: dict[str, str] | None) -
     given = load_config(path, interpolate_env=False) if config_path else command_line_config(os.environ)
     source = _config_source(path if config_path else None)
     resolved = resolve_config(given, overrides, path)
-    settings = service_config_from_mapping(resolved.config)
-    listener = None
-    if settings.port == 0:
-        listener = bind_listener(settings.host, 0)
-        resolved.config["reef"]["port"] = listener.getsockname()[1]
+    try:
+        listener = bind_reef_port(resolved)
+    except ValueError as exc:
+        raise DeployConfigError(f"reef.port 0: {exc}") from exc
     try:
         assemble_processes(resolved, path)
         processes = validate_processes(resolved.config, path)

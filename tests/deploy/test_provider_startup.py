@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 import pytest
+import yaml
 from tests.support.polling import reef_server_url
 
 import reef
@@ -401,3 +402,16 @@ def test_readme_client_example_runs_twice_on_one_reef_server(provider_service):
     receipts = [record["agent_record_id"] for record in records if record["request_type"] == "inference"]
     reports = [(record["score"], record["references"]) for record in records if record["request_type"] == "report"]
     assert len(receipts) == 2 and reports == [(0.0, [receipt]) for receipt in receipts]
+
+
+def test_port_zero_resolves_to_a_bound_port_for_serving_and_to_a_free_example_for_checking(tmp_path):
+    raw = {"inference": {"upstream-url": "http://127.0.0.1:9", "upstream-model": "demo"}, "reef": {"port": 0}}
+    config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "reef.yaml")
+    assert config["reef"]["port"] != 0
+    assert config["processes"][0]["endpoint"].endswith(f":{config['reef']['port']}")
+    (tmp_path / "reef.yaml").write_text(yaml.safe_dump(raw))
+    loaded = orchestrator.load_deployment(str(tmp_path / "reef.yaml"), None)
+    with loaded.listener as listener:
+        assert loaded.resolved["reef"]["port"] == listener.getsockname()[1] != 0
+    with pytest.raises(DeployConfigError, match="needs an IP address"):
+        orchestrator.load_deployment(str(tmp_path / "reef.yaml"), {"reef.host": "localhost"})
