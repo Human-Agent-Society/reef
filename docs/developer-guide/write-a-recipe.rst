@@ -202,7 +202,7 @@ The data of a job
 
 The samples wait until a job starts. A job starts when enough samples wait, and the deployment sets that number,
 ``recipe.jobs.job-samples``. By default a job holds its samples as they come, and a recipe writes nothing for this
-step (`distill.py <../../reef/jobs/distill.py>`__):
+step (`distill.py <../../reef/train/jobs/distill.py>`__):
 
 .. code:: python
 
@@ -219,7 +219,7 @@ minibatch (`jobs.py <../../recipes/gepa/jobs.py>`__).
    * - Part
      - Definition
    * - Base class
-     - ``Jobs`` (`base.py <../../reef/jobs/base.py>`__)
+     - ``Jobs`` (`base.py <../../reef/train/jobs/base.py>`__)
    * - Reef calls it
      - In the control service, when ``job-samples`` samples wait, and for the samples that a training request
        names
