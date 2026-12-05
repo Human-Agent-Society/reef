@@ -167,11 +167,16 @@ class Relay:
             protocol_version = "HTTP/1.1"
 
             def answer(self, status: int, body: bytes = b"") -> None:
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    # Reef closed the connection, as a pump that stops does with its long polls. A request that
+                    # this answer gave out goes out again after REOFFER_SECONDS (``take``).
+                    self.close_connection = True
 
             def allowed(self) -> bool:
                 if self.headers.get("x-relay-secret") != relay.secret:
