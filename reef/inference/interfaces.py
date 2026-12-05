@@ -439,15 +439,19 @@ PROVIDER_KEEPALIVE_SECONDS = 3.0
 
 
 class ConnectionUse:
-    """Whether one call through a ``ProviderConnections`` session took an idle connection from its pool.
+    """Whether one call through a ``ProviderConnections`` session took an idle connection from its pool, and whether
+    it followed a redirect.
 
-    Values: ``reused`` is a bool, false until the session takes a pooled connection for the call.
+    Values: ``reused`` and ``redirected`` are bools, false until the session takes a pooled connection for the call
+    or follows a redirect of it.
     Purpose: ``HttpInferenceHandler.send`` makes one per POST and gives it as the call's ``trace_request_ctx``; the
-    session's trace sets ``reused``, and ``send`` reads it to decide whether a closed connection had read the call.
+    session's trace sets the flags, and ``send`` reads them to decide whether a closed connection had read the call.
+    A redirected call had response headers, so ``send`` never sends it again.
     """
 
     def __init__(self) -> None:
         self.reused = False
+        self.redirected = False
 
 
 async def mark_connection_reused(
@@ -461,6 +465,18 @@ async def mark_connection_reused(
     use = context.trace_request_ctx
     if isinstance(use, ConnectionUse):
         use.reused = True
+
+
+async def mark_request_redirected(
+    session: aiohttp.ClientSession,
+    context: SimpleNamespace,
+    params: aiohttp.TraceRequestRedirectParams,
+) -> None:
+    """aiohttp's ``on_request_redirect`` signal of a ``ProviderConnections`` session: set ``redirected`` of the
+    call's ``ConnectionUse``. A call that gave none is left alone."""
+    use = context.trace_request_ctx
+    if isinstance(use, ConnectionUse):
+        use.redirected = True
 
 
 class ProviderConnections:
@@ -501,6 +517,7 @@ class ProviderConnections:
         self.loop = asyncio.get_running_loop()
         trace = aiohttp.TraceConfig()
         trace.on_connection_reuseconn.append(mark_connection_reused)
+        trace.on_request_redirect.append(mark_request_redirected)
         self.session = aiohttp.ClientSession(
             trace_configs=[trace],
             connector=aiohttp.TCPConnector(

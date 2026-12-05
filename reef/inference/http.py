@@ -299,8 +299,8 @@ class HttpInferenceHandler(InferenceHandler):
         A call that took an idle connection from the pool of a ``ProviderConnections`` session (``ConnectionUse``)
         and fails with ``ServerDisconnectedError`` or ``ClientOSError`` before its response headers arrive is sent
         once more, on another connection, within the time left. A server that closes an idle kept-alive connection as
-        a call starts has not read the call. A call on a new connection, or through a session without that pool, is
-        not sent again: its provider may have read it. Any other failure, and a failure of the second send,
+        a call starts has not read the call. A call on a new connection, a call that followed a redirect, and a call
+        through a session without that pool are not sent again: a provider may have read it. Any other failure, and a failure of the second send,
         propagates.
         """
         deadline = time.monotonic() + self._timeout_s
@@ -311,7 +311,7 @@ class HttpInferenceHandler(InferenceHandler):
             )
         except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError):
             remaining_seconds = deadline - time.monotonic()
-            if not use.reused or remaining_seconds <= 0:
+            if not use.reused or use.redirected or remaining_seconds <= 0:
                 raise
         return await session.post(**arguments, timeout=aiohttp.ClientTimeout(total=remaining_seconds))
 

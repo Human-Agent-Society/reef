@@ -481,3 +481,37 @@ def test_a_call_is_sent_once_after_its_headers_or_on_a_new_connection(
         return closing
 
     assert asyncio.run(run()).requests == requests
+
+
+def test_a_pooled_call_that_followed_a_redirect_is_not_sent_again() -> None:
+    """The first hop takes an idle connection; the provider it redirects to reads the call and closes."""
+
+    async def run() -> int:
+        target = ClosingProvider(answers_per_connection=0)
+        async with target as target_url:
+            redirects = iter([False, True])
+
+            async def answer(request: web.Request) -> web.StreamResponse:
+                await request.read()
+                if next(redirects):
+                    raise web.HTTPTemporaryRedirect(f"{target_url}{CHAT_PATH}")
+                return web.json_response({"choices": []})
+
+            app = web.Application()
+            app.router.add_post(CHAT_PATH, answer)
+            server = TestServer(app)
+            await server.start_server()
+            connections = ProviderConnections()
+            await connections.open()
+            try:
+                handler = HttpInferenceHandler(str(server.make_url("")).rstrip("/"), timeout_s=5)
+                handler.use_connections(connections)
+                assert await handler.inference(ARTIFACT, CHAT_PATH, {}) == {"choices": []}
+                with pytest.raises(aiohttp.ServerDisconnectedError):
+                    await handler.inference(ARTIFACT, CHAT_PATH, {})
+            finally:
+                await connections.close()
+                await server.close()
+        return target.requests
+
+    assert asyncio.run(run()) == 1
