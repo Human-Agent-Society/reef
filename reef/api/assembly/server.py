@@ -877,6 +877,7 @@ def build_app(
             max_task_archive_bytes=settings.max_task_archive_bytes,
             upstream_api_key=settings.upstream_api_key,
             inference_timeout_s=settings.inference_timeout_s,
+            inference_connection_limit=settings.inference_connection_limit,
         )
     except BaseException:
         with suppress(Exception):

@@ -11,10 +11,18 @@ class StandInReef:
     """A Reef server that answers inference with a receipt and keeps every report it gets.
 
     Chat Completions replies ``reply``; Responses replies it one ``output_text`` part per character, after a
-    reasoning item.
+    reasoning item. With ``chat_stream``, Chat Completions instead answers 200 with these Server-Sent Events bytes
+    and then closes the connection.
     """
 
-    def __init__(self, *, refuse_reports: bool = False, refuse_inference: bool = False, reply: str = "ls") -> None:
+    def __init__(
+        self,
+        *,
+        refuse_reports: bool = False,
+        refuse_inference: bool = False,
+        reply: str = "ls",
+        chat_stream: bytes | None = None,
+    ) -> None:
         self.inferences: list[dict[str, object]] = []
         self.reports: list[dict[str, object]] = []
         service = self
@@ -33,9 +41,18 @@ class StandInReef:
                         parts = [{"type": "output_text", "text": character} for character in reply]
                         message = {"type": "message", "role": "assistant", "content": parts}
                         output = [{"type": "reasoning", "summary": []}, message]
-                        self.answer(200, {"id": receipt, "output": output}, receipt=receipt)
+                        answer = {"id": receipt, "object": "response", "status": "completed", "output": output}
+                        self.answer(200, answer, receipt=receipt)
+                    elif chat_stream is not None:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Content-Length", str(len(chat_stream)))
+                        self.send_header("x-reef-agent-record-id", receipt)
+                        self.end_headers()
+                        self.wfile.write(chat_stream)
                     else:
-                        answer = {"id": receipt, "choices": [{"message": {"role": "assistant", "content": reply}}]}
+                        choice = {"message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}
+                        answer = {"id": receipt, "choices": [choice]}
                         self.answer(200, answer, receipt=receipt)
                 elif self.path == "/reef/report":
                     service.reports.append({"headers": headers, "body": body})

@@ -257,6 +257,7 @@ def create_app(
     max_task_archive_bytes: int = DEFAULT_MAX_TASK_ARCHIVE_BYTES,
     upstream_api_key: str | None = None,
     inference_timeout_s: float = 300.0,
+    inference_connection_limit: int | None = None,
 ) -> web.Application:
     """Build the HTTP app around an existing dispatcher; close it only when requested.
 
@@ -288,7 +289,9 @@ def create_app(
     Without routing, the app serves control's routes and the routes of each other service that ``dispatcher`` runs
     (``register_routes``). When it runs the inference service, the model routes answer through the replica of
     ``deployment_replica``, with ``upstream_api_key`` and ``inference_timeout_s`` (``inference.upstream_api_key``,
-    ``inference.timeout_s``), or through ``inference_handler`` when the caller gives one.
+    ``inference.timeout_s``), or through ``inference_handler`` when the caller gives one. The replica, and routed calls
+    with routing, share provider connections while the app runs; each pool opens at most
+    ``inference_connection_limit`` connections at once (``inference.connection_limit``), or any number when it is None.
     """
     # Read ``tokens`` once: an iterator is empty after one pass, and no tokens would turn authentication off.
     accepted_tokens = normalize_tokens(tokens)
@@ -321,6 +324,7 @@ def create_app(
         routing=routing,
         writes=writes,
         selector=selector,
+        connection_limit=inference_connection_limit,
     )
     app = service_application(accepted_tokens, evaluation_tokens=evaluation_tokens)
     app[REQUEST_HANDLING_KEY] = request_handling
@@ -334,6 +338,7 @@ def create_app(
         app.on_shutdown.append(stop_taking_work)
     if routing is not None:
         app.middlewares.insert(1, routed_routes_only)
+        app.cleanup_ctx.append(request_handling.routed.connections.while_app_runs)
     if lifecycle is not None and writes is not None:
         managed = RequestAcceptance(lifecycle, writes, publisher=RoutingPublication(request_handling))
         # Inside authentication, outside error translation, so generated error
@@ -368,6 +373,7 @@ def create_app(
                     inference_timeout_s=inference_timeout_s,
                     for_codex=harness_adapter(dispatcher.recipe) == "codex",
                     inference_handler=inference_handler,
+                    connection_limit=inference_connection_limit,
                 )
                 if dispatcher.services.runs_inference
                 else None

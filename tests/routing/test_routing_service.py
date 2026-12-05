@@ -29,7 +29,7 @@ from tests.routing.routing_fakes import (
     running_router,
 )
 
-from reef.api.app import InferenceRetryPolicy, create_app
+from reef.api.app import REQUEST_HANDLING_KEY, InferenceRetryPolicy, create_app
 from reef.api.request_handling import RequestHandling
 from reef.api.routed_inference import RoutedAttempt
 from reef.api.streaming import stream_record
@@ -286,6 +286,49 @@ def test_routed_stream_flushes_then_records_before_issuing_receipt(tmp_path: Pat
             finally:
                 finish.set()
                 dispatcher.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_routed_calls_share_the_apps_provider_connections_until_it_stops(tmp_path: Path) -> None:
+    async def run() -> None:
+        transports: list[object] = []
+
+        async def upstream(request: web.Request) -> web.Response:
+            transports.append(request.transport)
+            return web.json_response(
+                {"choices": [{"index": 0, "message": {"content": "ok"}, "finish_reason": "stop"}]}
+            )
+
+        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
+            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
+            dispatcher = routing_dispatcher(tmp_path)
+            try:
+                async with running_router(adapter.snapshot) as router:
+                    app = create_app(
+                        dispatcher,
+                        tokens=SERVICE_TOKEN,
+                        routing=adapter,
+                        preview=router.settings,
+                        inference_connection_limit=4,
+                    )
+                    connections = app[REQUEST_HANDLING_KEY].routed.connections
+                    async with TestClient(TestServer(app)) as client:
+                        for _ in range(2):
+                            response = await client.post(
+                                "/v1/chat/completions",
+                                headers=routing_headers(),
+                                json={"model": "auto", "messages": [{"role": "user", "content": "x"}]},
+                            )
+                            assert response.status == 200
+                        session = connections.session
+                        assert session is not None and session.connector is not None
+                        assert session.connector.limit == 4
+                    assert session.closed and connections.session is None
+            finally:
+                dispatcher.close()
+        assert len(transports) == 2 and transports[0] is transports[1]
 
     asyncio.run(run())
 

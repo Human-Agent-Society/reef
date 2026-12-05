@@ -6,8 +6,10 @@ the Megatron LoRA helpers, so the tests run without a GPU or Megatron.
 
 from __future__ import annotations
 
+import ast
 import importlib
 import importlib.util
+import logging
 import sys
 import types
 from contextlib import contextmanager, nullcontext
@@ -82,6 +84,7 @@ def _load_train_actor(monkeypatch: pytest.MonkeyPatch):
         monkey_patch_torch_dist=lambda: None,
     )
     _StubTimer.reset()
+    _stub_module(monkeypatch, "megatron.core", mpu=types.SimpleNamespace(get_data_parallel_group=lambda: "dp"))
     _stub_module(monkeypatch, "slime.observability.timer", timer=_stub_timer_decorator, Timer=_StubTimer)
     _stub_module(
         monkeypatch, "torch_memory_saver", torch_memory_saver=types.SimpleNamespace(disable=lambda: nullcontext())
@@ -353,3 +356,148 @@ def test_external_checkpoint_clears_student_adapter_only_for_frozen_roles(monkey
     if enabled and tag in ("ref", "distill_teacher"):
         expected += [("zero", actor.model), ("backup", tag)]
     assert calls == expected
+
+
+def load_on_rank_zero(monkeypatch, module, reduced_groups, *, other_rank_mask: list[int], raw_reward_count: int = 2):
+    """Load one rollout on DP rank 0 of 2: one optimizer step of 2 rollouts, one sample on each rank.
+
+    Rank 0's sample has no token with loss, as Slime makes a removed sample. The all-reduce adds the counts of
+    rank 1, whose sample has ``other_rank_mask``, and records its group in ``reduced_groups``. ``raw_reward_count``
+    is the samples Slime converted.
+    """
+    rank_data = {
+        "loss_masks": [torch.zeros(3, dtype=torch.int)],
+        "micro_batch_indices": [[0]],
+        "num_microbatches": [1],
+        "global_batch_sizes": [2],
+        "raw_reward": [0.0] * raw_reward_count,
+    }
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    monkeypatch.setattr(base, "_get_rollout_data", lambda self, ref: dict(rank_data), raising=False)
+    _stub_module(monkeypatch, "slime.backends.megatron_utils.cp_utils", slice_log_prob_with_cp=None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    # Rank 1's counts of the step, as ``rank_step_counts`` gives them: samples, samples without loss, tokens.
+    other_rank = [1, int(not any(other_rank_mask)), sum(other_rank_mask)]
+
+    def all_reduce(tensor, group):
+        reduced_groups.append(group)
+        tensor += torch.tensor(other_rank)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.args = types.SimpleNamespace()
+    actor.role = "actor"
+    return actor._get_rollout_data("ref")
+
+
+@pytest.mark.unit
+def test_a_step_whose_samples_are_all_removed_fails_before_it_trains(monkeypatch) -> None:
+    module = _load_train_actor(monkeypatch)
+    reduced_groups: list[str] = []
+
+    with pytest.raises(RuntimeError) as failure:
+        load_on_rank_zero(monkeypatch, module, reduced_groups, other_rank_mask=[0, 0])
+
+    assert str(failure.value).startswith(
+        "optimizer step 0 of the rollout trains nothing: it has 2 rollouts and 2 samples, "
+        "2 of them removed or fully masked, and 0 tokens with loss. "
+    )
+    # The message names the Slime settings that remove, select or mask samples.
+    for setting in (
+        "--rollout-sample-filter-path",
+        "--dynamic-sampling-filter-path",
+        "--over-sampling-batch-size",
+        "--rollout-max-response-len",
+        "--mask-offpolicy-in-partial-rollout",
+    ):
+        assert setting in str(failure.value)
+    # Slime keeps each prompt below --rollout-max-context-len, so that setting cannot empty a response.
+    assert "--rollout-max-context-len" not in str(failure.value)
+    # The data-parallel ranks sum their counts: each holds a part of the step.
+    assert reduced_groups == ["dp"]
+
+
+@pytest.mark.unit
+def test_a_step_with_one_live_sample_on_another_rank_trains(monkeypatch) -> None:
+    module = _load_train_actor(monkeypatch)
+
+    loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[0, 1, 1])
+
+    assert loaded["global_batch_sizes"] == [2]
+
+
+@pytest.mark.unit
+def test_a_step_plan_that_drops_converted_samples_trains_with_a_warning(monkeypatch, caplog) -> None:
+    # Slime's build_dp_schedule drops the rollouts after the last full step by design, for example when a rollout
+    # function returns a rollout count that is not a multiple of the step. The job must not fail for it.
+    module = _load_train_actor(monkeypatch)
+
+    with caplog.at_level("WARNING", logger=module.__name__):
+        loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[1], raw_reward_count=3)
+
+    assert loaded["global_batch_sizes"] == [2]
+    assert "trains 2 of its 3 samples, in steps of [2] rollouts" in caplog.text
+    assert loaded[module.DROPPED_SAMPLES_KEY].item() == 1
+
+
+@pytest.mark.unit
+def test_slimes_rollout_logger_reports_the_dropped_samples(monkeypatch) -> None:
+    slime = pytest.importorskip("slime")
+    from slime.observability.metric_utils import compute_rollout_step
+
+    module = _load_train_actor(monkeypatch)
+    loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[1], raw_reward_count=3)
+    loaded.update(response_lengths=[3], total_lengths=[5])
+    mpu = types.SimpleNamespace(
+        get_tensor_model_parallel_rank=lambda: 0,
+        is_pipeline_last_stage=lambda: True,
+        get_context_parallel_world_size=lambda: 1,
+        get_data_parallel_world_size=lambda **kwargs: 1,
+        get_data_parallel_src_rank=lambda **kwargs: 0,
+        get_data_parallel_group_gloo=lambda **kwargs: None,
+    )
+    _stub_module(monkeypatch, "megatron.core", mpu=mpu)
+    _stub_module(monkeypatch, "slime.backends.megatron_utils.cp_utils", get_sum_of_sample_mean=None)
+    logged: list[dict] = []
+    namespace = {
+        "torch": torch,
+        "logger": logging.getLogger(__name__),
+        "compute_rollout_step": compute_rollout_step,
+        # One data-parallel rank: Slime reduces each (sum, count) pair to sum / count.
+        "gather_and_reduce_log_dict": lambda log_dict, **kwargs: {
+            key: total / count for key, (total, count) in log_dict.items()
+        },
+        "logging_utils": types.SimpleNamespace(log=lambda args, metrics, step_key: logged.append(metrics)),
+    }
+    # Run Slime's rollout logger without its trackers: CI does not install wandb.
+    source = Path(next(iter(slime.__path__))) / "observability/train_metric_utils.py"
+    functions = [
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name in ("gather_log_data", "log_rollout_data")
+    ]
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
+    args = types.SimpleNamespace(
+        ci_test=False,
+        wandb_always_use_train_step=False,
+        log_multi_turn=False,
+        log_passrate=False,
+        log_correct_samples=False,
+    )
+
+    namespace["log_rollout_data"](7, args, loaded)
+
+    assert logged[0]["rollout/dropped_samples"] == 1.0
+    assert logged[0]["rollout/step"] == 7
+
+
+@pytest.mark.unit
+def test_a_step_plan_that_trains_every_converted_sample_logs_nothing(monkeypatch, caplog) -> None:
+    module = _load_train_actor(monkeypatch)
+
+    with caplog.at_level("WARNING", logger=module.__name__):
+        loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[1])
+
+    assert "step plan" not in caplog.text
+    assert loaded[module.DROPPED_SAMPLES_KEY].item() == 0

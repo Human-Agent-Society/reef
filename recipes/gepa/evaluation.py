@@ -28,9 +28,10 @@ class ValidationMeanPolicy(ComparePolicy):
     statistic with ``ValueError``: ``wins`` counts task pairings, which orders candidates in another way than the
     mean when a score is not 0 or 1, so the served tree would not be the candidate with the highest mean.
     Operations: ``evaluate`` and ``decide`` are ``ComparePolicy``'s. ``decide`` selects exactly when the evaluation
-    scored at least one task, both sides have a mean over their runs that did not fail (``mean_score``), and the
-    candidate's mean exceeds the served tree's by more than ``min_margin``. This mean leaves a failed run out; the
-    archive reads a failed run as a zero (``algorithm.task_scores``), so the two means differ when a run fails.
+    has at least one complete pair, and the candidate's mean exceeds the served tree's by more than ``min_margin``.
+    A pair is the two runs of one task and repeat; it is complete when neither run failed. Both means are over the
+    complete pairs only (``mean_score``). This mean leaves a failed pair out; the archive reads a failed run as a
+    zero (``algorithm.task_scores``), so the two means differ when a run fails.
     Purpose: ``GEPARecipe.evaluation`` names it. The decision selects the tree that serves. It does not select the
     candidates of the archive: the next job keeps the validation scores of a rejected candidate too
     (``Archive.settle``), so that candidate can still be a parent.

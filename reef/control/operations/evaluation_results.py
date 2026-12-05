@@ -59,6 +59,9 @@ STOPPED_ERROR = "the service that held this evaluation stopped before it ended"
 CANCELLED_ERROR = "cancelled by request"
 #: The error of each rollout that was not final when its evaluation stopped for failed rollouts.
 FAILURES_ERROR = "stopped: too many rollouts failed"
+#: The error of an evaluation, and of each of its rollouts that was not final, when the queue lost a rollout that the
+#: evaluation added: a settle must not add it again and run it a second time.
+ROLLOUTS_LOST_ERROR = "Reef no longer keeps its rollouts"
 #: The start of the error of an evaluation that the failure check stopped.
 FAILURE_STOP_PREFIX = "too many rollouts failed:"
 #: The rollouts that must end before Reef checks ``max_failed_fraction``; a smaller evaluation checks at its end.
@@ -395,7 +398,9 @@ class EvaluationResults:
         """Start the evaluation once a worker took one of its rollouts or template items; stop it when too many of
         its ended rollouts failed (``max_failed_fraction``); while fewer than ``max_concurrent_rollouts`` rollouts are
         not final, queue again the rollouts that wait to run again (``rollout_waits``), then add the rollouts that wait
-        for their first run; end the evaluation once all of them are in the queue and ended.
+        for their first run; end the evaluation once all of them are in the queue and ended. When the queue no longer
+        holds a rollout that a settle added, the evaluation fails with ``ROLLOUTS_LOST_ERROR``: the rollout does not run
+        again.
 
         On e2b, the rollouts of a task wait for their first run until the task's template item is final. The
         evaluation keeps template items for the first ``TEMPLATE_TASKS_AHEAD`` tasks that have rollouts to add, and
@@ -436,6 +441,33 @@ class EvaluationResults:
             templates = (
                 self.templates(evaluation_id, scenario, payload=seed is None) if request.environment == "e2b" else {}
             )
+            per_task = request.rollouts_per_task
+            # Settle adds the rollouts of a task in repeat order and, off e2b, the tasks in order. A rollout that the
+            # queue does not hold below the highest held one of its run (the task on e2b, else the evaluation) was
+            # added and lost. Retention keeps the items of an evaluation that has not ended, so only a store that
+            # lost items gets here. The evaluation fails rather than run the rollout again (issue #1888).
+            offsets: dict[int, list[int]] = {}
+            for item in items:
+                index, repeat = item_position(item.id)[1:]
+                if request.environment == "e2b":
+                    offsets.setdefault(index, []).append(repeat)
+                else:
+                    offsets.setdefault(0, []).append(index * per_task + repeat)
+            if any(max(held) + 1 != len(held) for held in offsets.values()):
+                logger.warning(
+                    "evaluation %s of %s failed: the queue lost some of its rollouts", evaluation_id, scenario
+                )
+                self.queue.cancel_items(
+                    EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], ROLLOUTS_LOST_ERROR
+                )
+                for item in items:
+                    if rollout_waits(item):
+                        self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
+                lost = current.store.evaluations.fail(
+                    evaluation_id, error=ROLLOUTS_LOST_ERROR, finished_at=time.time()
+                )
+                self.keep_progress(scenario, current.store.evaluations, lost)
+                return
             cancelled = [item for item in items if rollout_cancelled(item)]
             unstarted_at_stop = next(
                 (
@@ -469,7 +501,6 @@ class EvaluationResults:
                 return
             # Each rollout has a fixed ID, so two settles at once add it once. The rollouts to add are those that the
             # queue does not hold, in task and repeat order.
-            per_task = request.rollouts_per_task
             held = {item_position(item.id)[1:] for item in items}
             missing = [position for position in range(total) if divmod(position, per_task) not in held]
             waiting = 0 if unstarted_at_stop else len(missing)
@@ -661,6 +692,7 @@ __all__ = [
     "CANCELLED_ERROR",
     "FAILURES_ERROR",
     "FAILURE_CHECK_ROLLOUTS",
+    "ROLLOUTS_LOST_ERROR",
     "STOPPED_ERROR",
     "TEMPLATE_TASKS_AHEAD",
     "EvaluationResults",

@@ -1011,8 +1011,9 @@ def test_lease_loss_stops_the_start_of_a_candidate(tmp_path, monkeypatch, lost_q
     recipe = TestPolicyRecipe()
     live = live_objects(StubTrainingComponent(tmp_path / "checkpoints", shares_scenarios=True), runtime)
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-    # A short lease, so that the worker finds the cancellation within the test.
-    coordination = memory_coordination(lease_seconds=0.3)
+    # A lease short enough that the worker finds the cancellation within the test, and long enough that a
+    # renewal on a busy CI machine does not miss it: at 0.3 s the owner lost its lease and the test failed.
+    coordination = memory_coordination(lease_seconds=2.0)
     control = Dispatcher(
         recipe,
         backends,

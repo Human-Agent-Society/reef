@@ -21,7 +21,7 @@ from reef.core.errors import ReefError, ScenarioNotFoundError, UpstreamStatusErr
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.values import JsonValue
 from reef.inference.http import HttpInferenceHandler
-from reef.inference.interfaces import InferenceStream
+from reef.inference.interfaces import InferenceStream, ProviderConnections
 from reef.observability.operations import OperationMeasurement, OperationMetrics
 from reef.routing.manifest import RoutingAdapter, RoutingDecision, RoutingScenario
 from reef.routing.selection import TargetSelector
@@ -147,7 +147,9 @@ class RoutedInference:
 
     ``records`` owns Scenario records. Pins resolve locally; the ``TargetSelector`` picks the target of
     automatic requests. ``writes`` tracks submitted writes across cancellation when it is given. The retry
-    policy bounds aborted buffered calls.
+    policy bounds aborted buffered calls. ``connections`` is the outbound session that the routed calls share
+    (``ProviderConnections``): the owner of the app opens it while the app runs, and each call gives it to the
+    target's handler (``HttpInferenceHandler.use_connections``) before it sends.
     """
 
     def __init__(
@@ -156,11 +158,13 @@ class RoutedInference:
         selector: TargetSelector | None,
         retry: InferenceRetryPolicy,
         writes: PendingWrites | None,
+        connections: ProviderConnections,
     ) -> None:
         self.records = records
         self.selector = selector
         self.retry = retry
         self.writes = writes
+        self.connections = connections
 
     async def persist(self, write: Awaitable[WriteResult]) -> WriteResult:
         """Retain submitted writes through request cancellation and drain."""
@@ -232,6 +236,7 @@ class RoutedInference:
         handler: HttpInferenceHandler,
     ) -> tuple[dict[str, Any], AgentRecord]:
         """Serve a buffered call. Only a provider abort retries; each retry records its preceding attempts."""
+        handler.use_connections(self.connections)
         parsed, scenario = await self.scenario(headers, decision)
         measurement = scenario.operations.start("serve/request")
         succeeded = False
@@ -279,6 +284,7 @@ class RoutedInference:
         decision: RoutingDecision,
     ) -> tuple[InferenceStream, RoutedAttempt]:
         """Open one SSE stream and transfer its lifetime and request measurement to the relay."""
+        handler.use_connections(self.connections)
         parsed, scenario = await self.scenario(headers, decision)
         measurement = scenario.operations.start("serve/request")
         try:

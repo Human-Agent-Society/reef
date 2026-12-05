@@ -456,6 +456,17 @@ def test_the_evaluation_section_sets_the_sandboxes_that_one_process_holds_at_onc
     assert service_config_from_mapping(resolved).evaluation_max_sandboxes == sandboxes
 
 
+@pytest.mark.parametrize(("limit", "valid"), [(None, True), (64, True), (0, False), (True, False)])
+def test_the_inference_section_sets_the_most_provider_connections_of_a_service(limit, valid) -> None:
+    resolved = translate_layout({"reef": {"token": "t"}, "inference": {"connection_limit": limit}})
+
+    if not valid:
+        with pytest.raises(ValueError, match=r"inference\.connection_limit"):
+            service_config_from_mapping(resolved)
+        return
+    assert service_config_from_mapping(resolved).inference_connection_limit == limit
+
+
 @pytest.mark.parametrize(("on_stop", "valid"), [(None, True), ("requeue", True), ("finish", True), ("drain", False)])
 def test_the_evaluation_section_sets_what_a_stopping_process_does_with_its_rollouts(on_stop, valid) -> None:
     evaluation = {} if on_stop is None else {"on_stop": on_stop}

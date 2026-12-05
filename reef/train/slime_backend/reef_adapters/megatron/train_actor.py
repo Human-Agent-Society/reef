@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -21,12 +22,13 @@ from slime.utils.reloadable_process_group import monkey_patch_torch_dist
 monkey_patch_torch_dist()
 
 # isort: split
+from megatron.core import mpu
 from slime.backends.megatron_utils.actor import MegatronTrainRayActor
 from slime.observability.timer import Timer
 from torch_memory_saver import torch_memory_saver
 
 from reef.train.slime_backend.objectives.distill.teacher import TEACHER_TAG
-from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY
+from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, check_step_counts, rank_step_counts
 from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
 from reef.train.slime_backend.reef_adapters.megatron.lora import (
     collect_lora_train_metrics,
@@ -49,6 +51,12 @@ from reef.train.slime_backend.reef_adapters.worker_hooks import (
     resolve_tensor_dtype,
     switch_loss_family,
 )
+
+logger = logging.getLogger(__name__)
+
+#: The rollout field that holds the converted samples that Slime's step plan drops. Slime's rollout logger reports
+#: it as ``rollout/dropped_samples``.
+DROPPED_SAMPLES_KEY = "dropped_samples"
 
 
 def _loss_family_hook(args: Any, arg_name: str) -> Any:
@@ -113,6 +121,41 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
             self.initialized_loss_families.add(loss_family)
         self.args.reef_learning_rate_schedule_state = worker_switch["learning_rate_schedule_state"]
 
+    def check_step_plan(self, rollout_data: dict[str, Any]) -> None:
+        """Raise ``RuntimeError`` on every rank before a rollout trains if one of its steps trains no token.
+
+        Each data-parallel rank holds a part of each step, so the ranks sum their counts first. ``raw_reward`` holds
+        one entry per sample that Slime converted; Reef's own data carries none. For converted samples, the method
+        sets ``rollout_data[DROPPED_SAMPLES_KEY]`` to a scalar tensor of the samples that the plan leaves out, which
+        Slime's rollout logger reports as ``rollout/dropped_samples``. Rank 0 also logs a warning when that count is
+        not zero. Startup refuses such a plan for Slime's built-in rollout function (``check_rollout_fills_steps``),
+        so only another rollout function, whose sample count Reef cannot know before the rollout, drops samples.
+        """
+        loss_masks = rollout_data["loss_masks"]
+        loss_token_counts = torch.stack([mask.sum() for mask in loss_masks]).tolist()
+        counts = rank_step_counts(
+            loss_token_counts, rollout_data["micro_batch_indices"], rollout_data["num_microbatches"]
+        )
+        summed = torch.tensor(counts, dtype=torch.long, device=loss_masks[0].device)
+        torch.distributed.all_reduce(summed, group=mpu.get_data_parallel_group())
+        step_counts = summed.tolist()
+        check_step_counts(step_counts, rollout_data["global_batch_sizes"])
+        # The first of each step's three counts is its samples.
+        planned = sum(step_counts[0::3])
+        if "raw_reward" not in rollout_data:
+            return
+        converted = len(rollout_data["raw_reward"])
+        rollout_data[DROPPED_SAMPLES_KEY] = torch.tensor(float(converted - planned))
+        if planned < converted and torch.distributed.get_rank() == 0:
+            logger.warning(
+                "Slime's step plan of the rollout trains %d of its %d samples, in steps of %s rollouts: Slime drops "
+                "the rollouts after the last full step. Make the rollout function return a multiple of "
+                "--global-batch-size samples",
+                planned,
+                converted,
+                list(rollout_data["global_batch_sizes"]),
+            )
+
     def parallel_layout(self) -> dict[str, Any]:
         """Return this rank's training parallel layout, which the component's batch split reads.
 
@@ -144,6 +187,7 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
 
     def _get_rollout_data(self, rollout_data_ref):
         rollout_data = super()._get_rollout_data(rollout_data_ref)
+        self.check_step_plan(rollout_data)
         from slime.backends.megatron_utils.cp_utils import slice_log_prob_with_cp
 
         # A job whose family or schedule state differs from the workers' current
@@ -241,4 +285,4 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
             self.weights_backuper.backup(model_tag)
 
 
-__all__ = ["ReefMegatronTrainRayActor"]
+__all__ = ["DROPPED_SAMPLES_KEY", "ReefMegatronTrainRayActor"]
