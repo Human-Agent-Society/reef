@@ -1919,6 +1919,9 @@ def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(tmp
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            # The test deletes the failed first rollout of a running evaluation, which a settle fails as lost
+            # rollouts: only the test settles, so the evaluation runs when the retry reads it.
+            evaluations.results.close()
             artifact_id = await created(client, tmp_path, "add", "sort")
             accepted = evaluations.start(
                 "s", {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
