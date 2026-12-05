@@ -25,6 +25,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
+from types import SimpleNamespace
 from typing import Any, Literal
 
 import aiohttp
@@ -437,6 +438,31 @@ REQUEST_SESSION_KEY: ContextVar[str | None] = ContextVar("REQUEST_SESSION_KEY", 
 PROVIDER_KEEPALIVE_SECONDS = 3.0
 
 
+class ConnectionUse:
+    """Whether one call through a ``ProviderConnections`` session took an idle connection from its pool.
+
+    Values: ``reused`` is a bool, false until the session takes a pooled connection for the call.
+    Purpose: ``HttpInferenceHandler.send`` makes one per POST and gives it as the call's ``trace_request_ctx``; the
+    session's trace sets ``reused``, and ``send`` reads it to decide whether a closed connection had read the call.
+    """
+
+    def __init__(self) -> None:
+        self.reused = False
+
+
+async def mark_connection_reused(
+    session: aiohttp.ClientSession,
+    context: SimpleNamespace,
+    params: aiohttp.TraceConnectionReuseconnParams,
+) -> None:
+    """aiohttp's ``on_connection_reuseconn`` signal of a ``ProviderConnections`` session: set ``reused`` of the
+    call's ``ConnectionUse``, which aiohttp keeps as ``trace_request_ctx`` of ``context``. A call that gave none is
+    left alone."""
+    use = context.trace_request_ctx
+    if isinstance(use, ConnectionUse):
+        use.reused = True
+
+
 class ProviderConnections:
     """The outbound HTTP session that one inference service shares among the calls of its handlers.
 
@@ -445,7 +471,8 @@ class ProviderConnections:
     most ``connection_limit`` connections at once, or any number when it is None (``limit=0``): with no limit a call
     never waits for a free connection, and with one a call waits for one within its own timeout. It keeps an idle
     connection for ``PROVIDER_KEEPALIVE_SECONDS``. The session keeps no cookies, so a provider cannot carry state from
-    one call to another, and it sets no timeout: each call sets its own.
+    one call to another, and it sets no timeout: each call sets its own. It marks the ``ConnectionUse`` of a call that
+    takes an idle connection from the pool.
 
     Purpose: an inference service (``InferenceReplica``) makes one, opens it on its event loop at startup and closes
     it at shutdown. It gives it to each handler before a call (``InferenceHandler.use_connections``). An HTTP handler
@@ -472,7 +499,10 @@ class ProviderConnections:
         if self.session is not None:
             raise RuntimeError("the provider connections are open")
         self.loop = asyncio.get_running_loop()
+        trace = aiohttp.TraceConfig()
+        trace.on_connection_reuseconn.append(mark_connection_reused)
         self.session = aiohttp.ClientSession(
+            trace_configs=[trace],
             connector=aiohttp.TCPConnector(
                 limit=self.connection_limit or 0, keepalive_timeout=PROVIDER_KEEPALIVE_SECONDS
             ),

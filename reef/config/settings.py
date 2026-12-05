@@ -296,8 +296,9 @@ class ServiceSettings:
         None,
         public_path=("inference", "connection_limit"),
         help=(
-            "Most connections that one inference service keeps open to its model providers at once; a positive "
-            "integer. A call waits for a free connection within its own timeout. Default: no limit."
+            "Most provider connections in use at once in one connection pool; a positive integer. An inference "
+            "service has one pool for its model routes and, with a routing manifest, one for routed calls. Idle "
+            "connections do not count. A call waits for a free connection within its own timeout. Default: no limit."
         ),
     )
     train_timeout_s: float | None = config_option(

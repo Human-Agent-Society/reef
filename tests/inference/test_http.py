@@ -364,13 +364,14 @@ class ClosingProvider:
 
     ``answers_per_connection`` is None, or the count of requests that it answers on one connection: it closes the
     connection when the next request arrives, without an answer, as a server does that closes an idle kept-alive
-    connection as a call starts. ``cuts_body`` true: it answers each request with its headers and part of its body,
-    then closes. ``connections`` counts the connections it accepted, ``requests`` the requests it read.
+    connection as a call starts. ``answers_before_cut`` is None, or the count of requests that it answers whole on
+    one connection: it answers the next with its headers and part of its body, then closes. ``connections`` counts the
+    connections it accepted, ``requests`` the requests it read.
     """
 
-    def __init__(self, *, answers_per_connection: int | None = None, cuts_body: bool = False) -> None:
+    def __init__(self, *, answers_per_connection: int | None = None, answers_before_cut: int | None = None) -> None:
         self.answers_per_connection = answers_per_connection
-        self.cuts_body = cuts_body
+        self.answers_before_cut = answers_before_cut
         self.connections = 0
         self.requests = 0
         self.server: asyncio.Server | None = None
@@ -401,7 +402,7 @@ class ClosingProvider:
                     return
                 served_on_connection += 1
                 body = b'{"choices": []}'
-                if self.cuts_body:
+                if served_on_connection - 1 == self.answers_before_cut:
                     writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n")
                     writer.write(body)
                     await writer.drain()
@@ -447,25 +448,36 @@ def test_a_call_on_a_pooled_connection_that_the_provider_closed_is_sent_once_mor
     asyncio.run(run())
 
 
-def test_a_call_is_not_sent_again_after_its_headers_arrived_or_without_a_pool() -> None:
-    async def run() -> None:
-        cut = ClosingProvider(cuts_body=True)
-        async with cut as url:
+@pytest.mark.parametrize(
+    ("provider_server", "pooled", "calls", "failure", "requests"),
+    [
+        # The second call reuses the idle connection, and its body is cut after its headers arrived.
+        (lambda: ClosingProvider(answers_before_cut=1), True, 2, aiohttp.ClientPayloadError, 2),
+        # A new connection of the pool, closed after the provider read the call: the provider may act on it.
+        (lambda: ClosingProvider(answers_per_connection=0), True, 1, aiohttp.ServerDisconnectedError, 1),
+        # A session of the call's own has no idle connection to lose.
+        (lambda: ClosingProvider(answers_per_connection=0), False, 1, aiohttp.ServerDisconnectedError, 1),
+    ],
+    ids=["after-headers", "new-pooled-connection", "own-session"],
+)
+def test_a_call_is_sent_once_after_its_headers_or_on_a_new_connection(
+    provider_server, pooled: bool, calls: int, failure: type[Exception], requests: int
+) -> None:
+    async def run() -> ClosingProvider:
+        closing = provider_server()
+        async with closing as url:
             connections = ProviderConnections()
             await connections.open()
             try:
                 handler = HttpInferenceHandler(url, timeout_s=5)
-                handler.use_connections(connections)
-                with pytest.raises(aiohttp.ClientPayloadError):
+                if pooled:
+                    handler.use_connections(connections)
+                for _ in range(calls - 1):
+                    assert await handler.inference(ARTIFACT, CHAT_PATH, {}) == {"choices": []}
+                with pytest.raises(failure):
                     await handler.inference(ARTIFACT, CHAT_PATH, {})
             finally:
                 await connections.close()
-        assert cut.requests == 1
-        # A session of the call's own has no idle connection to lose: a connection closed before an answer fails.
-        closing = ClosingProvider(answers_per_connection=0)
-        async with closing as url:
-            with pytest.raises(aiohttp.ServerDisconnectedError):
-                await HttpInferenceHandler(url, timeout_s=5).inference(ARTIFACT, CHAT_PATH, {})
-        assert closing.requests == 1
+        return closing
 
-    asyncio.run(run())
+    assert asyncio.run(run()).requests == requests

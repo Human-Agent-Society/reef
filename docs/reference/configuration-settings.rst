@@ -279,7 +279,7 @@ Request providers and engines that serve trained weights.
        Inference request timeout in seconds; a positive number.
 
    ``inference.connection-limit`` : integer : unset
-       Most connections that one inference service keeps open to its model providers at once; a positive integer. A call waits for a free connection within its own timeout. Default: no limit.
+       Most provider connections in use at once in one connection pool; a positive integer. An inference service has one pool for its model routes and, with a routing manifest, one for routed calls. Idle connections do not count. A call waits for a free connection within its own timeout. Default: no limit.
 
    ``inference.handler-factory`` : string : unset
        InferenceHandler subclass as package.module:ClassName. Engine serving accepts only the built-in handler of inference.backend.
