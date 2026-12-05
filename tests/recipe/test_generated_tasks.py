@@ -1741,3 +1741,24 @@ def test_a_round_waits_the_retry_time_before_it_tries_an_incomplete_generation_a
     stage.advance(1061.0)
     assert len(task_generator.requests) == 2 and stage.next_due() is None
     p.close()
+
+
+def test_a_retry_wait_that_passed_is_no_longer_due(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = {**SOURCES, "min_source_records_per_round": 1, "collect_interval_seconds": 600}
+    p, _ = rounds(tmp_path, ScriptedGenerator(), generation_attempts=1, generation_retry_seconds=60, **config)
+    stage = p.stage
+    assert isinstance(stage, GeneratedTaskStage)
+
+    def failing_begin_generation(*, generation: int, source_record_ids: tuple[str, ...]) -> GenerationState:
+        raise OSError(28, "No space left on device")
+
+    # A collection round fails before the store saves its generation, so no generation is incomplete.
+    monkeypatch.setattr(stage.task_store, "begin_generation", failing_begin_generation)
+    stage.advance(1000.0)
+    stage.advance(1600.0)
+    stage.advance(1601.0)
+    assert stage.next_due() == 1661.0
+    stage.advance(1700.0)
+    # No round is due until the next collection, so the samples worker has no time to come back for.
+    assert stage.next_due() is None
+    p.close()

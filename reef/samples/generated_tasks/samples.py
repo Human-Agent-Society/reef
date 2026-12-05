@@ -809,6 +809,9 @@ class GeneratedTaskStage(ReportStage, BackgroundJobRunner):
             if result.retry and finished is not None and not self.rounds_stopped:
                 # The sessions wait again, before the later ones, for the round that finishes the generation.
                 self.waiting_sources = [*finished.sources, *self.waiting_sources]
+        # A wait that passed holds nothing back, and next_due must not name a past time.
+        if self.retry_after is not None and now >= self.retry_after:
+            self.retry_after = None
         if not self.round_due(now):
             return
         if self.completed_rounds >= self.rounds:
