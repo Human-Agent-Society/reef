@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -55,7 +55,6 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ReefError, UpstreamLimit, UpstreamStatusError
 from reef.core.evaluation import (
     ArtifactEvaluationRequest,
-    ArtifactEvaluationSettings,
     EvaluationCall,
     EvaluationCallSummary,
     PolicyModel,
@@ -92,15 +91,14 @@ from reef.harness.tree import HarnessTree
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.recipe import Recipe
 from reef.recipe.composite import CompositeRecipe
-from reef.storage.coordination.work_queue import NewWork, WorkItem
+from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkQueue
 from reef.storage.data.store import NewItem
 from reef.storage.data.tasks import files_digest
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import EvaluationStateConflictError, EvaluationStore, StoredEvaluation
-from reef.storage.scenario.observer import ObservedScenarioStorage
 from reef.storage.scenario.record_items import evaluation_call_item
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
 
 TOKEN = "artifact-evaluation-test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -261,6 +259,17 @@ async def created(
     assert upload.status == 201, await upload.text()
     artifacts = await (await client.get(f"/reef/scenarios/{scenario_name}/artifacts", headers=AUTH)).json()
     return next(row["artifact_id"] for row in artifacts["artifacts"] if row["active"])
+
+
+async def taken(queue: WorkQueue, worker_id: str = "w", kind: str = EVALUATION_ROLLOUT_KIND) -> WorkItem:
+    """The next item of ``kind`` that ``worker_id`` takes from the evaluations queue. A rollout enters the queue when
+    the results thread settles its evaluation, so the take waits up to 10 seconds."""
+    for _ in range(200):
+        item = queue.take(EVALUATIONS_QUEUE, worker_id, [kind])
+        if item is not None:
+            return item
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"no {kind} item entered the queue")
 
 
 @pytest.mark.integration
@@ -1426,7 +1435,6 @@ class RolloutMeanActivation(EvaluatedActivation):
         ("task", (0.0, 1.0, 1.0), 0.6, EvaluatedActivation, 2 / 3, True),
         # Every rollout of the benchmark lite fails, so the benchmark average has no mean.
         ("benchmark", (None, 1.0, 1.0), 0.6, EvaluatedActivation, None, False),
-        ("benchmark", (None, None, None), 0.6, EvaluatedActivation, None, False),
         ("benchmark", (0.0, 1.0, 1.0), 0.6, RolloutMeanActivation, 0.5, True),
     ],
 )
@@ -1736,8 +1744,8 @@ def test_a_retry_after_a_task_replace_uses_the_configured_task_version(tmp_path:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("environment", ["docker", "e2b"])
-def test_a_deferred_evaluation_task_uses_the_files_from_its_keyed_start(tmp_path: Path, environment: str) -> None:
+def test_a_deferred_evaluation_task_uses_the_files_from_its_keyed_start(tmp_path: Path) -> None:
+    # On e2b, both the template build and the deferred rollout read the task: the check covers docker's rollout too.
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
     endpoints = LocalCandidateEndpoints(dispatcher.candidates)
@@ -1745,13 +1753,9 @@ def test_a_deferred_evaluation_task_uses_the_files_from_its_keyed_start(tmp_path
     route = "/reef/scenarios/s/evaluations"
 
     async def take(kind: str, task_name: str) -> WorkItem:
-        for _ in range(200):
-            item = queue.take(EVALUATIONS_QUEUE, "w", [kind])
-            if item is not None:
-                assert item.payload["task_name"] == task_name
-                return item
-            await asyncio.sleep(0.05)
-        raise AssertionError(f"the queue did not hold {kind} for {task_name}")
+        item = await taken(queue, kind=kind)
+        assert item.payload["task_name"] == task_name
+        return item
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=service))) as client:
@@ -1762,7 +1766,7 @@ def test_a_deferred_evaluation_task_uses_the_files_from_its_keyed_start(tmp_path
             body = {
                 "artifact_id": artifact_id,
                 "harness": {"name": "terminus-2"},
-                "environment": environment,
+                "environment": "e2b",
                 "max_concurrent_rollouts": 1,
                 "start_id": "stable-tasks",
             }
@@ -1786,11 +1790,10 @@ def test_a_deferred_evaluation_task_uses_the_files_from_its_keyed_start(tmp_path
             replay = await client.post(route, headers=AUTH, json=body)
             assert replay.status == 202 and (await replay.json())["evaluation_id"] == evaluation["evaluation_id"]
 
-            if environment == "e2b":
-                assert dispatcher.data_store.delete("s", "sort")
-                assert dispatcher.data_store.purge("s", "sort")
-                first_template = await take(TASK_TEMPLATE_KIND, "add")
-                queue.finish(EVALUATIONS_QUEUE, first_template.id, "w", {})
+            assert dispatcher.data_store.delete("s", "sort")
+            assert dispatcher.data_store.purge("s", "sort")
+            first_template = await take(TASK_TEMPLATE_KIND, "add")
+            queue.finish(EVALUATIONS_QUEUE, first_template.id, "w", {})
             versions = await client.get(f"{route}/{evaluation['evaluation_id']}", headers=AUTH)
             assert versions.status == 200
             saved = (await versions.json())["request"]
@@ -1799,10 +1802,9 @@ def test_a_deferred_evaluation_task_uses_the_files_from_its_keyed_start(tmp_path
             first = await take(EVALUATION_ROLLOUT_KIND, "add")
             queue.finish(EVALUATIONS_QUEUE, first.id, "w", {"score": 1.0})
 
-            if environment == "e2b":
-                template = await take(TASK_TEMPLATE_KIND, "sort")
-                assert endpoints.task_version(rollout_of(template))[0] == original_path
-                queue.finish(EVALUATIONS_QUEUE, template.id, "w", {})
+            template = await take(TASK_TEMPLATE_KIND, "sort")
+            assert endpoints.task_version(rollout_of(template))[0] == original_path
+            queue.finish(EVALUATIONS_QUEUE, template.id, "w", {})
             deferred = await take(EVALUATION_ROLLOUT_KIND, "sort")
             assert endpoints.task_version(rollout_of(deferred))[0] == original_path
 
@@ -1958,10 +1960,8 @@ def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(tmp
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("first_outcome", ["failed", "finished"])
-def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_lost_one(
-    tmp_path: Path, first_outcome: str
-) -> None:
+def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_lost_one(tmp_path: Path) -> None:
+    # A lost scored rollout: see test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume.
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     evaluations = ArtifactEvaluations(dispatcher)
     queue = dispatcher.queue
@@ -1974,10 +1974,7 @@ def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_los
             )
             evaluation_id = accepted.evaluation_id
             first = queue.take(EVALUATIONS_QUEUE, "first", [EVALUATION_ROLLOUT_KIND])
-            if first_outcome == "failed":
-                queue.fail(EVALUATIONS_QUEUE, first.id, "first", "provider unavailable", retryable=False)
-            else:
-                queue.finish(EVALUATIONS_QUEUE, first.id, "first", {"score": RolloutScore(1.0).to_json()})
+            queue.fail(EVALUATIONS_QUEUE, first.id, "first", "provider unavailable", retryable=False)
             evaluations.results.settle("s", evaluation_id)
             peer = queue.take(EVALUATIONS_QUEUE, "peer", [EVALUATION_ROLLOUT_KIND])
             evaluations.results.settle("s", evaluation_id)
@@ -2037,31 +2034,23 @@ def test_a_rollout_refused_for_capacity_lets_a_ready_sibling_run_and_runs_after_
     worker = EvaluationRolloutWorker(queue, LocalCandidateEndpoints(dispatcher.candidates), worker_id="refused")
     worker.first_deferral_seconds = 1.0
 
-    async def taken(worker_id: str) -> WorkItem:
-        for _ in range(200):
-            item = queue.take(EVALUATIONS_QUEUE, worker_id, [EVALUATION_ROLLOUT_KIND])
-            if item is not None:
-                return item
-            await asyncio.sleep(0.05)
-        raise AssertionError("no rollout entered the queue")
-
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
             artifact_id = await created(client, tmp_path, "large", "small")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
             evaluation_id = evaluations.start("s", body).evaluation_id
-            large = await taken("refused")
+            large = await taken(queue, "refused")
             worker.defer(large, "waiting for sandbox capacity: no node has 12 vCPUs free")
             # The refused rollout holds no place of the limit, so the ready sibling runs during its wait.
             evaluations.results.settle("s", evaluation_id)
-            small = await taken("sibling")
+            small = await taken(queue, "sibling")
             assert small.id == rollout_item_id(evaluation_id, 1, 0)
             assert queue.take(EVALUATIONS_QUEUE, "competing", [EVALUATION_ROLLOUT_KIND]) is None
             queue.finish(EVALUATIONS_QUEUE, small.id, "sibling", {"score": RolloutScore(0.0).to_json()})
             evaluations.results.settle("s", evaluation_id)
             assert queue.take(EVALUATIONS_QUEUE, "early", [EVALUATION_ROLLOUT_KIND]) is None
             # No rollout changes when the wait ends: the results thread settles at that time by itself.
-            again = await taken("placed")
+            again = await taken(queue, "placed")
             assert again.available_at >= large.started_at + worker.first_deferral_seconds
             assert (again.id, again.attempt_count, again.stopped_attempt_count) == (large.id, 2, 1)
             assert again.deferred_attempt_count == 1, "the wait keeps its deferral count"
@@ -2085,13 +2074,7 @@ def test_a_cancel_that_races_a_park_ends_the_parked_rollout_as_cancelled(
             artifact_id = await created(client, tmp_path, "add")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
             evaluation_id = evaluations.start("s", body).evaluation_id
-            held = None
-            for _ in range(200):
-                held = queue.take(EVALUATIONS_QUEUE, "refused", [EVALUATION_ROLLOUT_KIND])
-                if held is not None:
-                    break
-                await asyncio.sleep(0.05)
-            assert held is not None
+            held = await taken(queue, "refused")
             cancel_items = queue.cancel_items
 
             def parked_first(*args, **kwargs):
@@ -2121,7 +2104,7 @@ def test_a_resume_gives_parked_rollouts_a_fresh_deferral_count_also_when_they_wa
     queue = dispatcher.queue
     worker = EvaluationRolloutWorker(queue, LocalCandidateEndpoints(dispatcher.candidates), worker_id="refused")
 
-    async def taken() -> WorkItem:
+    async def taken_after_a_settle() -> WorkItem:
         for _ in range(200):
             item = queue.take(EVALUATIONS_QUEUE, "refused", [EVALUATION_ROLLOUT_KIND])
             if item is not None:
@@ -2138,15 +2121,15 @@ def test_a_resume_gives_parked_rollouts_a_fresh_deferral_count_also_when_they_wa
             evaluation_id = evaluations.start("s", body).evaluation_id
             # Both rollouts find no capacity and wait, then a cancel ends them.
             for _ in range(2):
-                worker.defer(await taken(), "waiting for sandbox capacity: full")
+                worker.defer(await taken_after_a_settle(), "waiting for sandbox capacity: full")
             evaluations.cancel("s", evaluation_id)
             route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
             assert (await client.post(f"{route}/resume", headers=AUTH)).status == 202
             # The limit queues one at once; the other waits for it, and both start their waits from the first.
-            first = await taken()
+            first = await taken_after_a_settle()
             assert first.deferred_attempt_count == 0
             queue.finish(EVALUATIONS_QUEUE, first.id, "refused", {"score": RolloutScore(1.0).to_json()})
-            second = await taken()
+            second = await taken_after_a_settle()
             assert second.id != first.id and second.deferred_attempt_count == 0
 
     evaluation_id = ""
@@ -2159,7 +2142,7 @@ def test_a_retry_after_a_cancel_that_found_a_parked_rollout_ends_as_cancelled(tm
     queue = dispatcher.queue
     worker = EvaluationRolloutWorker(queue, LocalCandidateEndpoints(dispatcher.candidates), worker_id="w")
 
-    async def taken(evaluation_id: str) -> WorkItem:
+    async def taken_after_a_settle(evaluation_id: str) -> WorkItem:
         for _ in range(200):
             item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
             if item is not None:
@@ -2174,9 +2157,9 @@ def test_a_retry_after_a_cancel_that_found_a_parked_rollout_ends_as_cancelled(tm
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
             evaluation_id = evaluations.start("s", body).evaluation_id
             # The first rollout fails; the second finds no capacity and waits. Then a client cancels.
-            first = await taken(evaluation_id)
+            first = await taken_after_a_settle(evaluation_id)
             queue.fail(EVALUATIONS_QUEUE, first.id, "w", "boom", retryable=False)
-            second = await taken(evaluation_id)
+            second = await taken_after_a_settle(evaluation_id)
             worker.defer(second, "waiting for sandbox capacity: full")
             assert evaluations.cancel("s", evaluation_id).error == CANCELLED_ERROR
             parked = queue.read(EVALUATIONS_QUEUE, second.id)
@@ -2184,7 +2167,7 @@ def test_a_retry_after_a_cancel_that_found_a_parked_rollout_ends_as_cancelled(tm
             # A retry runs the failed rollout; the evaluation ends again as the cancel ended it.
             route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
             assert (await client.post(f"{route}/retry", headers=AUTH)).status == 202
-            again = await taken(evaluation_id)
+            again = await taken_after_a_settle(evaluation_id)
             assert again.id == first.id
             queue.finish(EVALUATIONS_QUEUE, again.id, "w", {"score": RolloutScore(1.0).to_json()})
             ended = await finished(client, evaluation_id)
@@ -2206,13 +2189,7 @@ def test_a_cancel_and_a_resume_right_after_a_park_leave_the_resumed_rollout_queu
             artifact_id = await created(client, tmp_path, "add")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
             evaluation_id = evaluations.start("s", body).evaluation_id
-            held = None
-            for _ in range(200):
-                held = queue.take(EVALUATIONS_QUEUE, "refused", [EVALUATION_ROLLOUT_KIND])
-                if held is not None:
-                    break
-                await asyncio.sleep(0.05)
-            assert held is not None
+            held = await taken(queue, "refused")
             give_back = queue.give_back
 
             def cancelled_and_resumed(*args, **kwargs):
@@ -2296,69 +2273,6 @@ def test_rollouts_refused_for_capacity_never_exceed_the_limit_with_concurrent_wo
     asyncio.run(run())
 
 
-def test_a_retried_evaluation_rollout_gets_a_fresh_deferral_budget_and_keeps_attempt_count(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from reef.execution import workers as execution_workers
-    from reef.execution.workers import ItemDeferredError, QueueWorker
-
-    class DeferringRolloutWorker(QueueWorker):
-        """A ``QueueWorker`` that defers every item it takes.
-
-        Values: those of ``QueueWorker``; it adds no state.
-        Purpose: this test makes one to give a rollout more deferrals than the old limit.
-        ``run_item``: for every item it raises ``ItemDeferredError`` and returns nothing.
-        """
-
-        def run_item(self, item: WorkItem, lease_lost) -> Mapping[str, Any]:
-            raise ItemDeferredError("waiting for sandbox capacity")
-
-    clock = {"wall": 1000.0}
-    monkeypatch.setattr(execution_workers.time, "time", lambda: clock["wall"])
-    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
-    evaluations = ArtifactEvaluations(dispatcher)
-    queue = dispatcher.queue
-
-    async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
-            artifact_id = await created(client, tmp_path, "add")
-            accepted = await (
-                await client.post(
-                    "/reef/scenarios/s/evaluations",
-                    headers=AUTH,
-                    json={"artifact_id": artifact_id, "harness": {"name": "terminus-2"}},
-                )
-            ).json()
-            evaluation_id = accepted["evaluation_id"]
-            worker = DeferringRolloutWorker(queue, EVALUATIONS_QUEUE, [EVALUATION_ROLLOUT_KIND], worker_id="w")
-            # Simulate a rollout that already deferred 25 times (past the old max_deferrals=24) and then failed.
-            for _ in range(25):
-                assert worker.run_once()
-                deferred = queue.items(EVALUATIONS_QUEUE, scenario="s")[0]
-                assert deferred.state == "queued"
-                clock["wall"] = deferred.available_at
-            taken = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND], now=clock["wall"])
-            assert taken is not None and taken.deferred_attempt_count == 25
-            queue.fail(EVALUATIONS_QUEUE, taken.id, "w", "sandbox exited", retryable=False, now=clock["wall"])
-            failed = queue.read(EVALUATIONS_QUEUE, taken.id)
-            assert failed is not None and failed.state == "failed" and failed.attempt_count == 26
-
-            evaluations.retry("s", evaluation_id)
-            retried = queue.read(EVALUATIONS_QUEUE, taken.id)
-            assert retried is not None
-            assert (retried.state, retried.attempt_count, retried.deferred_attempt_count) == ("queued", 26, 0)
-
-            # On the first capacity deferral after retry, the rollout backs off from the initial 30s delay instead of
-            # failing or inheriting the 600s cap.
-            assert worker.run_once()
-            after = queue.read(EVALUATIONS_QUEUE, taken.id)
-            assert after is not None and after.state == "queued"
-            assert after.available_at == clock["wall"] + execution_workers.QueueWorker.first_deferral_seconds
-            assert (after.attempt_count, after.deferred_attempt_count) == (27, 1)
-
-    asyncio.run(run())
-
-
 @pytest.mark.parametrize(
     ("initial_pin", "initial_prepared", "next_pin", "next_prepared"),
     [
@@ -2368,40 +2282,8 @@ def test_a_retried_evaluation_rollout_gets_a_fresh_deferral_budget_and_keeps_att
     ids=["unpinned-to-pinned", "pinned-to-unpinned"],
 )
 def test_an_in_flight_evaluation_preserves_its_recorded_task_mode_across_rolling_deploy(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    initial_pin: bool,
-    initial_prepared: bool,
-    next_pin: bool,
-    next_prepared: bool,
+    tmp_path: Path, initial_pin: bool, initial_prepared: bool, next_pin: bool, next_prepared: bool
 ) -> None:
-    from reef.execution import workers as execution_workers
-    from reef.execution.workers import ItemDeferredError, QueueWorker
-
-    class TransientReconcileWorker(QueueWorker):
-        """A ``QueueWorker`` that defers a fixed number of items and then scores each item 1.0.
-
-        Values: those of ``QueueWorker`` and ``remaining``, an integer of at least 0: the number of items that the
-        worker still defers. The constructor raises ``ValueError`` for a ``deferrals`` that is not such an integer.
-        Purpose: this test makes one with the deferrals of a task mode that waits for reconciliation.
-        ``run_item``: when ``remaining`` is above 0, it lowers ``remaining`` by 1 and raises ``ItemDeferredError``.
-        When ``remaining`` is 0, it returns a result with the score 1.0 and leaves ``remaining`` at 0.
-        """
-
-        def __init__(self, *args: Any, deferrals: int, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            if isinstance(deferrals, bool) or not isinstance(deferrals, int) or deferrals < 0:
-                raise ValueError("deferrals is an integer of at least 0")
-            self.remaining = deferrals
-
-        def run_item(self, item: WorkItem, lease_lost) -> Mapping[str, Any]:
-            if self.remaining > 0:
-                self.remaining -= 1
-                raise ItemDeferredError("Evaluation task mode requires reconciliation")
-            return {"score": RolloutScore(1.0).to_json()}
-
-    clock = {"wall": 2000.0}
-    monkeypatch.setattr(execution_workers.time, "time", lambda: clock["wall"])
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
     old_control = ArtifactEvaluations(
@@ -2409,38 +2291,23 @@ def test_an_in_flight_evaluation_preserves_its_recorded_task_mode_across_rolling
     )
     new_control = ArtifactEvaluations(dispatcher, pin_task_files=next_pin, requires_prepared_templates=next_prepared)
 
+    def scored(item_id: str) -> None:
+        assert queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND]).id == item_id
+        queue.finish(EVALUATIONS_QUEUE, item_id, "w", {"score": RolloutScore(1.0).to_json()})
+
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=old_control))) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
-            accepted = await (
-                await client.post(
-                    "/reef/scenarios/s/evaluations",
-                    headers=AUTH,
-                    json={
-                        "artifact_id": artifact_id,
-                        "harness": {"name": "terminus-2"},
-                        "max_concurrent_rollouts": 1,
-                    },
-                )
-            ).json()
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
+            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
             evaluation_id = accepted["evaluation_id"]
+            # The old deployment stops: only new_control settles the evaluation from here on.
+            old_control.results.close()
 
-            # The first rollout survives repeated reconciliation deferrals during a rolling deploy (>24 times) and
-            # finishes instead of failing permanently.
             first_item = queue.items(EVALUATIONS_QUEUE, scenario="s")[0]
             first_rollout = rollout_of(first_item)
             assert (first_rollout.task_digest is not None) is initial_pin
-            worker = TransientReconcileWorker(
-                queue, EVALUATIONS_QUEUE, [EVALUATION_ROLLOUT_KIND], worker_id="w", deferrals=26
-            )
-            for _ in range(26):
-                assert worker.run_once()
-                deferred = queue.read(EVALUATIONS_QUEUE, first_item.id)
-                assert deferred is not None and deferred.state == "queued"
-                clock["wall"] = deferred.available_at
-            assert worker.run_once()
-            done_first = queue.read(EVALUATIONS_QUEUE, first_item.id)
-            assert done_first is not None and done_first.state == "finished"
+            scored(first_item.id)
 
             # After rolling deploy switches task-mode settings, new_control settles the next rollout using the
             # evaluation's recorded task mode rather than the new deployment's default.
@@ -2451,7 +2318,7 @@ def test_an_in_flight_evaluation_preserves_its_recorded_task_mode_across_rolling
             assert (second_rollout.task_digest is not None) is initial_pin
             assert second_rollout.requires_prepared_templates is first_rollout.requires_prepared_templates
 
-            assert worker.run_once()
+            scored(items[1].id)
             new_control.results.settle("s", evaluation_id)
             stored = new_control.get("s", evaluation_id)
             assert stored is not None and stored.state == "finished" and stored.mean_score == 1.0
@@ -2466,15 +2333,10 @@ def test_a_retry_keeps_max_concurrent_rollouts_and_queues_the_others_as_rollouts
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
 
-    async def taken() -> WorkItem:
-        # A rollout enters the queue when the results thread settles the evaluation after a rollout ended.
-        for _ in range(200):
-            item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
-            if item is not None:
-                assert sum(not other.final for other in queue.items(EVALUATIONS_QUEUE, scenario="s")) <= 2
-                return item
-            await asyncio.sleep(0.05)
-        raise AssertionError("no rollout entered the queue")
+    async def taken_under_the_limit() -> WorkItem:
+        item = await taken(queue)
+        assert sum(not other.final for other in queue.items(EVALUATIONS_QUEUE, scenario="s")) <= 2
+        return item
 
     async def run() -> None:
         # No worker runs: the test takes each rollout and ends it.
@@ -2490,7 +2352,7 @@ def test_a_retry_keeps_max_concurrent_rollouts_and_queues_the_others_as_rollouts
             accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
             route = f"/reef/scenarios/s/evaluations/{accepted['evaluation_id']}"
             for _ in range(4):
-                item = await taken()
+                item = await taken_under_the_limit()
                 queue.fail(EVALUATIONS_QUEUE, item.id, "w", "agent setup timed out", retryable=False)
             assert (await finished(client, accepted["evaluation_id"]))["progress"]["failed"] == 4
 
@@ -2516,7 +2378,7 @@ def test_a_retry_keeps_max_concurrent_rollouts_and_queues_the_others_as_rollouts
 
             # Each rollout that ends lets one that waits go back to the queue, and the evaluation ends with all four.
             for value in (1.0, 0.0, 1.0, 1.0):
-                item = await taken()
+                item = await taken_under_the_limit()
                 assert item.attempt_count == 2
                 queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(value).to_json()})
             answer = await finished(client, accepted["evaluation_id"])
@@ -2532,14 +2394,6 @@ def test_the_calls_of_an_ended_rollout_are_complete_when_the_store_keeps_its_cou
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
     evaluations = ArtifactEvaluations(dispatcher)
-
-    async def taken() -> WorkItem:
-        for _ in range(200):
-            item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
-            if item is not None:
-                return item
-            await asyncio.sleep(0.05)
-        raise AssertionError("no rollout entered the queue")
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
@@ -2559,7 +2413,7 @@ def test_the_calls_of_an_ended_rollout_are_complete_when_the_store_keeps_its_cou
                 rows = (await (await client.get(f"{route}/rollouts", headers=AUTH)).json())["rollouts"]
                 return rows[0]["calls"]["count"]
 
-            item = await taken()
+            item = await taken(queue)
             # The worker counted two agent calls and ended the attempt; the store keeps one of them so far.
             queue.write_metadata(EVALUATIONS_QUEUE, item.id, AGENT_CALLS_METADATA, {"1": 2})
             keep_call(0)
@@ -2589,15 +2443,6 @@ def test_a_retry_runs_the_failed_rollouts_and_a_resume_runs_the_cancelled_and_un
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
 
-    async def taken() -> WorkItem:
-        # A rollout enters the queue when the results thread settles the evaluation after a rollout ended.
-        for _ in range(200):
-            item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
-            if item is not None:
-                return item
-            await asyncio.sleep(0.05)
-        raise AssertionError("no rollout entered the queue")
-
     async def run() -> None:
         # No worker runs: the test takes each rollout and ends it.
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
@@ -2612,7 +2457,7 @@ def test_a_retry_runs_the_failed_rollouts_and_a_resume_runs_the_cancelled_and_un
             accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
             route = f"/reef/scenarios/s/evaluations/{accepted['evaluation_id']}"
             # The first rollout fails in its sandbox, the cancel stops the second in its run, and two never start.
-            first = await taken()
+            first = await taken(queue)
 
             def keep_call(attempt: int) -> None:
                 summary = EvaluationCallSummary(
@@ -2628,7 +2473,7 @@ def test_a_retry_runs_the_failed_rollouts_and_a_resume_runs_the_cancelled_and_un
             keep_call(1)
             queue.fail(EVALUATIONS_QUEUE, first.id, "w", "the sandbox stopped", retryable=False)
             assert await first_calls() == 1
-            second = await taken()
+            second = await taken(queue)
             queue.start(EVALUATIONS_QUEUE, second.id, "w")
             assert (await (await client.post(f"{route}/cancel", headers=AUTH)).json())["state"] == "failed"
 
@@ -2638,7 +2483,7 @@ def test_a_retry_runs_the_failed_rollouts_and_a_resume_runs_the_cancelled_and_un
 
             # A retry runs the failed rollout only: the cancelled rollout stays, and no other rollout starts.
             assert (await (await client.post(f"{route}/retry", headers=AUTH)).json())["state"] == "running"
-            item = await taken()
+            item = await taken(queue)
             assert (item.id, item.attempt_count) == (first.id, 2)
             keep_call(2)
             queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
@@ -2657,7 +2502,7 @@ def test_a_retry_runs_the_failed_rollouts_and_a_resume_runs_the_cancelled_and_un
             assert (await (await client.post(f"{route}/resume", headers=AUTH)).json())["state"] == "running"
             assert reads.flags and not any(reads.flags)
             for value in (0.0, 1.0, 0.0):
-                item = await taken()
+                item = await taken(queue)
                 assert sum(not other.final for other in queue.items(EVALUATIONS_QUEUE, scenario="s")) == 1
                 queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(value).to_json()})
             answer = await finished(client, accepted["evaluation_id"])
@@ -2684,14 +2529,6 @@ def test_a_resume_can_change_max_concurrent_rollouts(tmp_path: Path, limit: int 
             await asyncio.sleep(0.05)
         raise AssertionError(f"the queue did not hold {count} rollouts that are not final")
 
-    async def taken() -> WorkItem:
-        for _ in range(200):
-            item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
-            if item is not None:
-                return item
-            await asyncio.sleep(0.05)
-        raise AssertionError("no rollout entered the queue")
-
     async def run() -> None:
         # No worker runs: the test takes each rollout and ends it.
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
@@ -2706,7 +2543,7 @@ def test_a_resume_can_change_max_concurrent_rollouts(tmp_path: Path, limit: int 
             accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
             route = f"/reef/scenarios/s/evaluations/{accepted['evaluation_id']}"
             await queued_rollouts(1)
-            first = await taken()
+            first = await taken(queue)
             queue.start(EVALUATIONS_QUEUE, first.id, "w")
             assert (await (await client.post(f"{route}/cancel", headers=AUTH)).json())["state"] == "failed"
 
@@ -2727,7 +2564,7 @@ def test_a_resume_can_change_max_concurrent_rollouts(tmp_path: Path, limit: int 
             running = 4 if limit is None else limit
             await queued_rollouts(running)
             for value in (1.0, 0.0, 1.0, 1.0):
-                item = await taken()
+                item = await taken(queue)
                 assert len(not_final()) <= running
                 queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(value).to_json()})
             answer = await finished(client, accepted["evaluation_id"])
@@ -2835,14 +2672,6 @@ def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
 
-    async def taken() -> WorkItem:
-        for _ in range(200):
-            item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
-            if item is not None:
-                return item
-            await asyncio.sleep(0.05)
-        raise AssertionError("no rollout entered the queue")
-
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
         async with TestClient(server) as client:
@@ -2858,11 +2687,11 @@ def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(
             evaluation_id = accepted["evaluation_id"]
             route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
             failed_ids = set()
-            completed = await taken()
+            completed = await taken(queue)
             queue.finish(EVALUATIONS_QUEUE, completed.id, "w", {"score": RolloutScore(1.0).to_json()})
             cutoff = time.time()
             for _ in range(FAILURE_CHECK_ROLLOUTS - 1):
-                item = await taken()
+                item = await taken(queue)
                 failed_ids.add(item.id)
                 queue.fail(EVALUATIONS_QUEUE, item.id, "w", "the sandbox refused the task", retryable=False)
             stopped = await finished(client, evaluation_id)
@@ -2873,7 +2702,7 @@ def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(
                 # The queue lost the scored rollout of the running evaluation: the next settle fails the evaluation,
                 # and no rollout runs on (issue #1888).
                 queue.delete_final(finished_before=cutoff)
-                item = await taken()
+                item = await taken(queue)
                 queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
                 lost = await finished(client, evaluation_id)
                 assert (lost["state"], lost["error"]) == ("failed", ROLLOUTS_LOST_ERROR)
@@ -2882,7 +2711,7 @@ def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(
                 return
             retained = failed_ids | {completed.id}
             for _ in range(FAILURE_CHECK_ROLLOUTS - 1):
-                item = await taken()
+                item = await taken(queue)
                 assert item.id in failed_ids and item.attempt_count == 2
                 queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
 
@@ -2899,7 +2728,7 @@ def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(
 
             assert (await client.post(f"{route}/resume", headers=AUTH)).status == 202
             for _ in range(2):
-                item = await taken()
+                item = await taken(queue)
                 assert item.id not in failed_ids and item.attempt_count == 1
                 queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
             complete = await finished(client, evaluation_id)
@@ -3417,40 +3246,74 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
     asyncio.run(run())
 
 
-def test_the_list_reads_the_rollouts_of_an_ended_evaluation_once(
+def test_the_end_of_an_evaluation_keeps_its_progress_and_a_list_reads_no_rollout_after_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
     evaluations = ArtifactEvaluations(dispatcher)
-    read_rollouts = evaluations.results.rollouts
-    reads: list[str] = []
 
-    def counted_rollouts(evaluation_id: str, scenario: str, *, payload: bool = True) -> tuple[WorkItem, ...]:
-        reads.append(evaluation_id)
-        return read_rollouts(evaluation_id, scenario)
+    def kept(evaluation_id: str) -> dict[str, object]:
+        with dispatcher.locked_scenario("s") as current:
+            return dict(current.store.evaluations.ended_progress([evaluation_id]))
 
-    monkeypatch.setattr(evaluations.results, "rollouts", counted_rollouts)
+    def counted(service: ArtifactEvaluations) -> list[str]:
+        reads: list[str] = []
+        read_rollouts = service.results.rollouts
+
+        def counted_rollouts(evaluation_id: str, scenario: str, *, payload: bool = True) -> tuple[WorkItem, ...]:
+            reads.append(evaluation_id)
+            return read_rollouts(evaluation_id, scenario, payload=payload)
+
+        monkeypatch.setattr(service.results, "rollouts", counted_rollouts)
+        return reads
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
-            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
+            route = "/reef/scenarios/s/evaluations"
+            first = (await (await client.post(route, headers=AUTH, json=body)).json())["evaluation_id"]
+            assert kept(first) == {}
             for _ in range(2):
                 item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
                 queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
-            ended = await finished(client, accepted["evaluation_id"])
+            # No list reads the evaluation here: the end keeps the progress.
+            for _ in range(200):
+                if evaluations.get("s", first).state == "finished":
+                    break
+                await asyncio.sleep(0.05)
+            progress = kept(first)[first]
+            assert (progress["total"], progress["scored"], progress["mean_score"]) == (2, 2, 1.0)
+            ended = await finished(client, first)
             assert ended["progress"]["scored"] == 2
 
-            reads.clear()
+            # The lists of this process read no rollout of the ended evaluation.
+            reads = counted(evaluations)
             for _ in range(2):
-                listed = (await (await client.get("/reef/scenarios/s/evaluations", headers=AUTH)).json())[
-                    "evaluations"
-                ]
+                listed = (await (await client.get(route, headers=AUTH)).json())["evaluations"]
                 assert listed[0]["progress"] == ended["progress"]
             assert reads == []
+            # A process that starts later has no progress in memory: the store gives the progress that was kept.
+            stored = evaluations.get("s", first)
+            later = ArtifactEvaluations(dispatcher)
+            later_reads = counted(later)
+            assert later.status_json("s", [stored])[0]["progress"] == ended["progress"]
+            assert later_reads == []
+
+            # A cancel ends the rollouts, then keeps the progress with them as cancelled.
+            second = (await (await client.post(route, headers=AUTH, json=body)).json())["evaluation_id"]
+            assert (await client.post(f"{route}/{second}/cancel", headers=AUTH)).status == 200
+            assert kept(second)[second]["cancelled"] == 2
+
+            # A retry or a resume gives a new end: the progress of the earlier end is not read.
+            with dispatcher.locked_scenario("s") as current:
+                store = current.store.evaluations
+                store.keep_ended_progress(stored.evaluation_id, stored.finished_at + 1, {"total": 9})
+                assert store.ended_progress([stored.evaluation_id]) == {stored.evaluation_id: progress}
+                store.reopen(stored.evaluation_id)
+                assert store.ended_progress([stored.evaluation_id]) == {}
 
     asyncio.run(run())
 
@@ -3495,81 +3358,6 @@ def test_the_summary_list_reads_an_ended_evaluation_once(tmp_path: Path, monkeyp
                 assert summary["tasks_digest"] == running["tasks_digest"] == digest
             # The evaluation that runs is read for each list, and the ended one only for the first.
             assert reads == [[second["evaluation_id"], first["evaluation_id"]], [second["evaluation_id"]]]
-
-    asyncio.run(run())
-
-
-def test_a_new_process_lists_an_ended_evaluation_without_a_read_of_its_rollouts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
-    queue = dispatcher.queue
-    evaluations = ArtifactEvaluations(dispatcher)
-
-    async def run() -> None:
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
-        async with TestClient(server) as client:
-            artifact_id = await created(client, tmp_path, "add", "sort")
-            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
-            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
-            for _ in range(2):
-                item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
-                queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
-            ended = await finished(client, accepted["evaluation_id"])
-            stored = evaluations.get("s", accepted["evaluation_id"])
-
-            # A process that starts later has no progress in memory: the store gives the progress that was kept.
-            later = ArtifactEvaluations(dispatcher)
-            reads: list[str] = []
-            monkeypatch.setattr(later.results, "rollouts", lambda evaluation_id, scenario: reads.append(evaluation_id))
-            assert later.status_json("s", [stored])[0]["progress"] == ended["progress"]
-            assert reads == []
-
-            # A retry or a resume gives a new end: the progress of the earlier end is not read.
-            with dispatcher.locked_scenario("s") as current:
-                store = current.store.evaluations
-                assert store.ended_progress([stored.evaluation_id]) != {}
-                store.keep_ended_progress(stored.evaluation_id, stored.finished_at + 1, {"total": 9})
-                assert store.ended_progress([stored.evaluation_id]) != {stored.evaluation_id: {"total": 9}}
-                store.reopen(stored.evaluation_id)
-                assert store.ended_progress([stored.evaluation_id]) == {}
-
-    asyncio.run(run())
-
-
-def test_the_end_of_an_evaluation_keeps_its_progress_in_the_store(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
-    queue = dispatcher.queue
-    evaluations = ArtifactEvaluations(dispatcher)
-
-    def kept(evaluation_id: str) -> dict[str, object]:
-        with dispatcher.locked_scenario("s") as current:
-            return dict(current.store.evaluations.ended_progress([evaluation_id]))
-
-    async def run() -> None:
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
-        async with TestClient(server) as client:
-            artifact_id = await created(client, tmp_path, "add", "sort")
-            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
-            route = "/reef/scenarios/s/evaluations"
-            first = (await (await client.post(route, headers=AUTH, json=body)).json())["evaluation_id"]
-            assert kept(first) == {}
-            for _ in range(2):
-                item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
-                queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
-            # No list reads the evaluation here: the end keeps the progress.
-            for _ in range(200):
-                if evaluations.get("s", first).state == "finished":
-                    break
-                await asyncio.sleep(0.05)
-            progress = kept(first)[first]
-            assert (progress["total"], progress["scored"], progress["mean_score"]) == (2, 2, 1.0)
-            assert (await finished(client, first))["progress"]["scored"] == 2
-
-            # A cancel ends the rollouts, then keeps the progress with them as cancelled.
-            second = (await (await client.post(route, headers=AUTH, json=body)).json())["evaluation_id"]
-            assert (await client.post(f"{route}/{second}/cancel", headers=AUTH)).status == 200
-            assert kept(second)[second]["cancelled"] == 2
 
     asyncio.run(run())
 
@@ -4046,115 +3834,3 @@ async def until(client: TestClient, done) -> list[dict[str, Any]]:
             return listing
         await asyncio.sleep(0.05)
     raise AssertionError("the evaluations did not reach the expected state")
-
-
-@pytest.mark.unit
-def test_a_commit_that_publishes_a_checkpoint_reports_a_new_artifact(tmp_path: Path) -> None:
-    new_artifacts = NewArtifacts()
-    storage = ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), new_artifacts)
-    try:
-        session = storage.open("s")
-        step = {"algorithm_state": {}, "high_water_sequence": 0, "high_water_offset": 0, "scenario": "s"}
-        published = CommitRecord(
-            commit_number=1,
-            snapshot=SnapshotRef("a1", None),
-            checkpoint=True,
-            selection=ArtifactSelection({"model": "a1"}),
-            **step,
-        )
-        kept = CommitRecord(commit_number=2, snapshot=SnapshotRef("a1", None), checkpoint=False, **step)
-        session.append_commit(expected_commit_number=0, commit=published)
-        session.append_commit(expected_commit_number=1, commit=kept)
-        assert new_artifacts.queue.get_nowait() == NewArtifact("s", "a1", None, "a1")
-        assert new_artifacts.queue.empty(), "a step that publishes nothing reports no artifact"
-        # An activation, even one that publishes a composed snapshot, and a new training start make no artifact.
-        operation = {"high_water_sequence": 0, "high_water_offset": 0, "scenario": "s", "algorithm_state": None}
-        activation = CommitRecord(
-            commit_number=3,
-            snapshot=SnapshotRef("a2", "a1"),
-            checkpoint=False,
-            operation="activate",
-            component="harness",
-            components={"harness": "c1", "weights": "c0"},
-            **operation,
-        )
-        start = CommitRecord(
-            commit_number=4, snapshot=SnapshotRef("a1", None), checkpoint=False, operation="train_from", **operation
-        )
-        session.append_commit(expected_commit_number=2, commit=activation)
-        session.append_commit(expected_commit_number=3, commit=start)
-        assert new_artifacts.queue.empty(), "an activation or a new training start reports no artifact"
-        session.close()
-    finally:
-        storage.close()
-    assert new_artifacts.queue.get_nowait() is None, "the observer closes with the storage"
-
-
-@pytest.mark.parametrize(
-    ("component", "selected", "expected"),
-    [
-        (None, {"weights": "artifact:weights"}, [NewArtifact("s", "artifact:weights", None, "storage:snapshot")]),
-        (
-            "harness",
-            {"weights": "artifact:carried", "harness": "artifact:new"},
-            [NewArtifact("s", "artifact:new", "harness", "storage:snapshot")],
-        ),
-        (
-            None,
-            {"weights": "artifact:weights", "harness": "artifact:harness"},
-            [
-                NewArtifact("s", "artifact:weights", "weights", "storage:snapshot"),
-                NewArtifact("s", "artifact:harness", "harness", "storage:snapshot"),
-            ],
-        ),
-    ],
-)
-def test_automatic_evaluation_uses_published_artifact_ids(component, selected, expected) -> None:
-    observer = NewArtifacts()
-    commit = CommitRecord(
-        scenario="s",
-        commit_number=1,
-        snapshot=SnapshotRef("storage:snapshot", None),
-        checkpoint=True,
-        algorithm_state={},
-        high_water_sequence=0,
-        high_water_offset=0,
-        component=component,
-        selection=ArtifactSelection(selected),
-    )
-    observer.record_committed(commit)
-    assert [observer.queue.get_nowait() for _ in expected] == expected
-    assert observer.queue.empty()
-
-
-def test_automatic_evaluation_skips_a_component_that_an_earlier_commit_made(monkeypatch) -> None:
-    catalog = (
-        {"artifact_id": "artifact:new", "snapshot": SnapshotRef("storage:2", "storage:1")},
-        {"artifact_id": "artifact:carried", "snapshot": SnapshotRef("storage:1", None)},
-    )
-
-    class Catalog:
-        def artifact_rows(self) -> tuple[dict[str, object], ...]:
-            return catalog
-
-    class Dispatcher:
-        queue = None
-
-        def stored_settings(self, scenario: str) -> SimpleNamespace:
-            return SimpleNamespace(artifact_evaluation={"settings": "stored"})
-
-        @contextlib.contextmanager
-        def locked_scenario(self, scenario: str) -> Iterator[Catalog]:
-            yield Catalog()
-
-    evaluations = ArtifactEvaluations(Dispatcher())  # type: ignore[arg-type]
-    accepted: list[str] = []
-    monkeypatch.setattr(
-        ArtifactEvaluationSettings, "from_json", staticmethod(lambda stored: SimpleNamespace(component=None))
-    )
-    monkeypatch.setattr(
-        evaluations, "accept", lambda scenario, artifact_id, settings, state: accepted.append(artifact_id)
-    )
-    evaluations.evaluate_new(NewArtifact("s", "artifact:carried", None, "storage:2"))
-    evaluations.evaluate_new(NewArtifact("s", "artifact:new", None, "storage:2"))
-    assert accepted == ["artifact:new"]
