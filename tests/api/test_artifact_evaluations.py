@@ -1877,6 +1877,12 @@ def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(tmp
             )
             evaluation_id = accepted.evaluation_id
             first = queue.take(EVALUATIONS_QUEUE, "first", [EVALUATION_ROLLOUT_KIND])
+            # The limit has not added the second rollout yet. Its selection is a bad one, not a conflict.
+            never_added = rollout_item_id(evaluation_id, 1, 0)
+            assert queue.read(EVALUATIONS_QUEUE, never_added) is None
+            with pytest.raises(ValueError) as refusal:
+                evaluations.retry("s", evaluation_id, expected_attempts={never_added: 1})
+            assert not isinstance(refusal.value, EvaluationStateConflictError)
             queue.fail(EVALUATIONS_QUEUE, first.id, "first", "provider unavailable", retryable=False)
             expected = {first.id: first.attempt_count}
             evaluations.results.settle("s", evaluation_id)
