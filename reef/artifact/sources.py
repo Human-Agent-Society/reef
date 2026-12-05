@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import stat
+import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -90,13 +91,27 @@ class DirectorySource(DirectoryFiles, SourceFiles):
 
 
 class S3PrefixFiles(SourceFiles):
-    """The objects under ``prefix`` in ``bucket``, at their keys below the prefix.
+    """An import's files from one S3 bucket and prefix, indexed by normalized relative path.
 
-    One listing gives ``paths``. An empty object whose key ends in ``/`` is a folder marker, such as the S3
-    console's "Create folder" writes, and is skipped. A key that ends in ``/`` and holds data, a key that is both a
-    file and a folder, a key outside the prefix, and an empty prefix are refused with ``ValueError``. ``version``
-    is the SHA-256 of the paths and ETags, so the same objects read again give the same version. ``sha256``,
-    ``read_bytes`` and ``copy_into`` download the objects they read.
+    Skip zero-byte folder markers whose raw keys end in ``/``. Raise ``ValueError`` when a marker holds data.
+    For each remaining key, remove the prefix and parse the suffix with ``PurePosixPath``. It must be relative
+    and have at least one component and no ``..`` component. Otherwise, raise ``ArtifactSourceError``.
+    Each ``as_posix()`` path maps to one raw key. The suffixes ``./weights`` and ``weights`` both become
+    ``weights``.
+    Raise ``ValueError``, before any download, if two distinct keys map to paths that are equal after Unicode
+    canonical caseless matching (NFD, ``casefold``, NFD), such as ``weights`` and ``./weights``, ``Weights`` and
+    ``weights``, or the NFC and NFD forms of ``é``. A case-insensitive or normalizing filesystem would store
+    those paths as one file, and ``copy_into`` would overwrite one object with the other. For the same reason,
+    raise ``ValueError`` if a folder and another folder or a file, such as ``A/x`` and ``a/y`` or ``Sub`` and
+    ``sub/w.bin``, have names that are equal after this matching. Also raise ``ValueError`` if a path is both a
+    file and a folder, or the prefix has no files.
+
+    ``paths()`` lists normalized paths in component order. ``key(path)`` returns the mapped raw key.
+    ``read_bytes(path)`` reads that object's bytes. Both raise ``FileNotFoundError`` for paths absent from
+    ``paths()``.
+    If the only key below ``model/`` is ``model/./weights``, callers use ``weights`` to read that raw key.
+    ``version`` is the SHA-256 of sorted path and ETag pairs. ``sha256(path)`` hashes ``read_bytes(path)``.
+    ``copy_into(directory)`` downloads each mapped key to its normalized path under the directory.
     """
 
     def __init__(self, uri: str, client: Any, client_errors: tuple[type[Exception], ...]) -> None:
@@ -107,6 +122,8 @@ class S3PrefixFiles(SourceFiles):
         self.bucket = bucket
         prefix = prefix if not prefix or prefix.endswith("/") else f"{prefix}/"
         self.keys: dict[str, str] = {}
+        # The raw key of each path, by the path's canonical caseless form.
+        caseless_keys: dict[str, str] = {}
         etags: list[tuple[str, str]] = []
         try:
             for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
@@ -118,8 +135,16 @@ class S3PrefixFiles(SourceFiles):
                     relative = PurePosixPath(item["Key"][len(prefix) :])
                     if not relative.parts or relative.is_absolute() or ".." in relative.parts:
                         raise ArtifactSourceError(f"{uri} holds an object outside its prefix: {item['Key']}")
-                    self.keys[relative.as_posix()] = item["Key"]
-                    etags.append((relative.as_posix(), str(item["ETag"])))
+                    path = relative.as_posix()
+                    caseless = unicodedata.normalize("NFD", unicodedata.normalize("NFD", path).casefold())
+                    earlier = caseless_keys.setdefault(caseless, item["Key"])
+                    if earlier != item["Key"]:
+                        raise ValueError(
+                            f"{uri} holds multiple objects for file {path}: {earlier}, {item['Key']}. Keys must "
+                            "differ by more than './', letter case or Unicode normalization"
+                        )
+                    self.keys[path] = item["Key"]
+                    etags.append((path, str(item["ETag"])))
         except client_errors as exc:
             raise ArtifactSourceError(f"failed to read {uri}: {exc}") from exc
         if not self.keys:
@@ -127,6 +152,18 @@ class S3PrefixFiles(SourceFiles):
         folders = {parent.as_posix() for path in self.keys for parent in PurePosixPath(path).parents}
         if both := sorted(folders & set(self.keys)):
             raise ValueError(f"{uri} holds a key that is both a file and a folder: {prefix}{both[0]}")
+        # Two files with one caseless path were refused above. Here, the names of folders, and of a file and a
+        # folder, must not be equal after the same matching either.
+        caseless_names: dict[str, str] = {}
+        for name in sorted(folders | set(self.keys)):
+            earlier = caseless_names.setdefault(
+                unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold()), name
+            )
+            if earlier != name:
+                raise ValueError(
+                    f"{uri} holds {prefix}{earlier} and {prefix}{name}, which differ only by letter case or Unicode "
+                    "normalization. One filesystem can store them as one file or folder"
+                )
         self.listed = tuple(sorted(self.keys, key=path_order))
         self.etag_version = hashlib.sha256(json.dumps(sorted(etags)).encode()).hexdigest()
 

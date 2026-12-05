@@ -28,7 +28,6 @@ from typing import Any
 from reef_client.sse import synthesize_sse_events
 
 from reef.core import AgentRecord, RequestType
-from reef.core.errors import inference_aborted
 from reef.core.evaluation import RolloutRequest, RolloutScores
 from reef.core.job_data import TaskSample, TrajectorySample
 from reef.execution.sandbox.task_environment import task_images_from_environ
@@ -301,9 +300,10 @@ def training_rollout(rollout: TaskRollout) -> TaskRollout:
     """``rollout`` as training reads it, with ``reward`` None when training must not use its score.
 
     The reward becomes None, and ``error`` keeps its reason or gets one, when a status of ``model_call_statuses`` is
-    401 or 402, when the last of them is 403, 429 or 5xx, or when a turn's response reports an engine abort
-    (``inference_aborted``). A rollout that has no reward and no error gets the error that the verifier gave no
-    score. Every other rollout comes back unchanged; ``rewards`` never changes.
+    401 or 402, when the last of them is 403, 429 or 5xx, when any call of the rollout reports an engine abort
+    (``aborted_calls``), or when the last status is 200 and that call is not answered (``model_calls_answered``: its
+    stream ended without a complete answer). A rollout that has no reward and no error gets the error that the
+    verifier gave no score. Every other rollout comes back unchanged; ``rewards`` never changes.
     """
     statuses = rollout.model_call_statuses
     for status in reversed(statuses):
@@ -315,8 +315,12 @@ def training_rollout(rollout: TaskRollout) -> TaskRollout:
         return replace(
             rollout, reward=None, error=rollout.error or f"the final model call returned HTTP {statuses[-1]}"
         )
-    if any(inference_aborted(turn.response) for turn in rollout.turns):
+    if rollout.aborted_calls:
         return replace(rollout, reward=None, error=rollout.error or "the model aborted a response")
+    if statuses and statuses[-1] == 200 and not rollout.model_calls_answered[-1]:
+        return replace(
+            rollout, reward=None, error=rollout.error or "the final model call ended without a complete answer"
+        )
     if rollout.reward is None and not rollout.error:
         return replace(rollout, error="the verifier returned no finite primary reward")
     return rollout
@@ -328,7 +332,7 @@ def rollout_sample(rollout: TaskRollout, group: str, assembly: SampleAssembly, s
     Each call sampled the weights ``start``, so each turn's record names ``start`` as its ``artifact_id``: the
     turns of one rollout are one policy. A rollout without a reward produces no sample.
     """
-    if rollout.reward is None or not rollout.turns or any(inference_aborted(turn.response) for turn in rollout.turns):
+    if rollout.reward is None or not rollout.turns or rollout.aborted_calls:
         return None
     inferences = tuple(
         AgentRecord.create(

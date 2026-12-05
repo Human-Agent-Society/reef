@@ -22,7 +22,11 @@ from reef.core.training_request import TrainingRequest
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import TrainingJob
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings
-from reef.train.slime_backend.objectives.native import DATASET_SOURCE_PATH, SlimeNativeAlgorithm
+from reef.train.slime_backend.objectives.native import (
+    DATASET_SOURCE_PATH,
+    SLIME_SYNC_ROLLOUT_PATH,
+    SlimeNativeAlgorithm,
+)
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
 
 OBJECTIVE = "slime_dataset"
@@ -132,24 +136,45 @@ def test_the_slime_family_serves_the_dataset_and_leaves_the_advantages_to_slime(
     assert args.data_source_path == DATASET_SOURCE_PATH
     with pytest.raises(ValueError, match="remove --data-source-path"):
         family.configure_backend_args(Namespace(data_source_path="my.source.Source"))
-    family.validate_specific_args(
-        Namespace(compute_advantages_and_returns=True, advantage_estimator="grpo", use_critic=False), "test"
-    )
+    family.validate_specific_args(native_args(), "test")
     with pytest.raises(RuntimeError, match="needs Slime's advantages"):
         family.validate_specific_args(Namespace(compute_advantages_and_returns=False), "test")
+
+
+def native_args(**overrides: Any) -> Namespace:
+    """Slime options that the slime family accepts: Slime's rollout function, and 2 steps of 4 samples per rollout."""
+    values = {
+        "loss_type": "policy_loss",
+        "compute_advantages_and_returns": True,
+        "advantage_estimator": "grpo",
+        "use_critic": False,
+        "rollout_function_path": SLIME_SYNC_ROLLOUT_PATH,
+        "rollout_batch_size": 4,
+        "n_samples_per_prompt": 2,
+        "global_batch_size": 4,
+    }
+    return Namespace(**{**values, **overrides})
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(("estimator", "use_critic"), [("ppo", False), ("ppo", True), ("grpo", True)])
 def test_native_job_options_reject_a_critic(estimator, use_critic) -> None:
-    args = Namespace(
-        loss_type="policy_loss",
-        compute_advantages_and_returns=True,
-        advantage_estimator=estimator,
-        use_critic=use_critic,
-    )
+    args = native_args(advantage_estimator=estimator, use_critic=use_critic)
     with pytest.raises(RuntimeError, match=r"cannot train a critic.*--advantage-estimator grpo"):
         SlimeNativeAlgorithm().validate_backend_args(args, recipe="dataset")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("global_batch_size", [6, 12, 17])
+def test_native_job_options_reject_rollouts_that_the_steps_do_not_divide(global_batch_size) -> None:
+    # Dataset jobs and task jobs: 4 prompts of 4 samples make 16 samples, and Slime would drop those after the last
+    # full step.
+    args = native_args(rollout_batch_size=4, n_samples_per_prompt=4, global_batch_size=global_batch_size)
+    with pytest.raises(ValueError, match=rf"--global-batch-size \({global_batch_size}\) must divide.*\(16\)"):
+        SlimeNativeAlgorithm().validate_backend_args(args, recipe="dataset")
+    # Reef cannot know the sample count of another rollout function before the rollout.
+    args.rollout_function_path = "my.rollout"
+    SlimeNativeAlgorithm().validate_backend_args(args, recipe="dataset")
 
 
 @pytest.mark.unit

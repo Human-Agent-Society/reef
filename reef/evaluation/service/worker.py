@@ -31,6 +31,7 @@ import errno
 import json
 import logging
 import math
+import random
 import tempfile
 import threading
 import time
@@ -84,7 +85,7 @@ from reef.execution.sandbox.prepared_images import PreparedImage, TaskImages, pr
 from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
 from reef.execution.workers import ItemDeferredError, ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.harness.adapters import get_adapter
-from reef.harness.capture import CaptureObserver
+from reef.harness.capture import CaptureObserver, call_answered
 from reef.harness.harbor.agent import task_agent_tools, tree_agent, trial_directory
 from reef.harness.harbor.rollouts import DEFAULT_AGENT, TaskLab, TaskRolloutRunner, trial_exception_type
 from reef.harness.runs.model_binding import token_limits
@@ -131,6 +132,9 @@ SERVE_POLL_S = 1.0
 #: The longest time that one attempt of a template item waits for its task's templates. An AgentENV worker builds a
 #: few templates at a time, so a template can wait hours for a free builder when many tasks are new.
 TEMPLATE_WAIT_S = 6 * 3600.0
+#: Upper bounds on the first and last waits between temporary template refusals, in seconds.
+TEMPLATE_FIRST_RETRY_S = 1.0
+TEMPLATE_MAX_RETRY_S = 30.0
 #: The seconds between two checks of a running trial's lease.
 LEASE_CHECK_S = 1.0
 #: What a stopping evaluation worker does with the rollouts that it runs: ``requeue`` cancels each one and gives it
@@ -1050,12 +1054,12 @@ class CallRefusals:
 
     Values: ``lasting`` counts the refused calls of a ``PAYMENT`` or ``ACCESS`` limit, an int of at least 0, and
     ``last_lasting`` is the last of them, None exactly when ``lasting`` is 0. An agent does not send such a call again,
-    so they count whatever calls follow. ``rate`` counts the ``RATE`` refusals since the last call that answered 200,
-    an int of at least 0. An agent sends such a call again on its own, so a later answer clears them. ``last`` is the
+    so they count whatever calls follow. ``rate`` counts the ``RATE`` refusals since the last answered call
+    (``call_answered``), an int of at least 0. An agent sends such a call again on its own, so a later answer clears them. ``last`` is the
     last refusal that counts: the last ``RATE`` refusal while ``rate`` is above 0, else ``last_lasting``.
 
-    Operations: ``add(status, refusal)`` counts one call. A ``RATE`` refusal adds 1 to ``rate``; another refusal adds 1
-    to ``lasting``; a 200 answer sets ``rate`` to 0; any other answer changes nothing. ``error()`` is None when
+    Operations: ``add(answered, refusal)`` counts one call. A ``RATE`` refusal adds 1 to ``rate``; another refusal adds
+    1 to ``lasting``; an answered call sets ``rate`` to 0; any other call changes nothing. ``error()`` is None when
     ``last`` is None, else the ``ModelCallRefusal.reason`` of ``last`` for ``lasting + rate`` refused calls.
 
     Purpose: ``RolloutCalls`` keeps one for all calls and one for tool-bearing calls, under its lock, and
@@ -1068,10 +1072,10 @@ class CallRefusals:
         self.last_lasting: ModelCallRefusal | None = None
         self.last: ModelCallRefusal | None = None
 
-    def add(self, status: int, refusal: ModelCallRefusal | None) -> None:
-        """Count one call that answered ``status``, with its ``refusal`` or None."""
+    def add(self, answered: bool, refusal: ModelCallRefusal | None) -> None:
+        """Count one call, ``answered`` or not, with its ``refusal`` or None."""
         if refusal is None:
-            if status == 200:
+            if answered:
                 self.rate, self.last = 0, self.last_lasting
         elif refusal.limit is UpstreamLimit.RATE:
             self.rate += 1
@@ -1120,13 +1124,14 @@ class RolloutCalls(CaptureObserver):
 
     Values: ``endpoints`` keeps the calls (``CandidateEndpoints.add_call``). ``rollout`` is the rollout, and
     ``attempt`` the 1-based attempt of its work item. ``next_index`` is the number of calls captured so far, which is
-    the index of the next call. ``all_answered`` counts calls that answered 200, and ``all_refusals`` holds the
+    the index of the next call. ``all_answered`` counts answered calls (``call_answered``), and ``all_refusals`` holds the
     refusals that count (``CallRefusals``, of ``refusal_limit``). ``last_call_refusal`` is the ``ModelCallRefusal`` of
     the call captured last, or None. ``tool_calls_seen`` is True once a call carried a non-empty ``tools`` field
     (``has_tools``); ``tool_answered`` and ``tool_refusals`` count those tool-bearing calls alone. ``answered`` and
     ``refusal`` read the tool-bearing counts when ``tool_calls_seen`` is True, else the all-call counts, so auxiliary
     calls without tools (such as title generation) neither mask a main-loop refusal nor fail a completed main loop.
-    ``service_failures`` is the number of calls that the inference service failed (an HTTP status of 500 or more),
+    ``service_failures`` is the number of calls that the inference service failed: an HTTP status of 500 or more, or
+    a status of 200 without a complete answer, such as a stream that an error event or a closed connection ended.
     ``service_failure_seconds`` their total duration, and ``last_failed`` whether the call captured last was one.
     ``first_started_at`` and ``last_ended_at`` bound the calls in wall-clock seconds; both are None before the first.
 
@@ -1190,21 +1195,22 @@ class RolloutCalls(CaptureObserver):
         if isinstance(wait, bool) or not isinstance(wait, int) or wait < 0:
             wait = None
         refusal = None if limit is None else ModelCallRefusal(limit, turn.status, wait)
+        answered = call_answered(turn.status, turn.response, streamed=turn.client_stream)
         is_tool_call = isinstance(turn.request, dict) and has_tools(turn.request) and bool(turn.request["tools"])
         with self.lock:
             index = self.next_index
             self.next_index += 1
-            self.all_answered += turn.status == 200
-            self.all_refusals.add(turn.status, refusal)
+            self.all_answered += answered
+            self.all_refusals.add(answered, refusal)
             self.last_call_refusal = refusal
             if is_tool_call:
                 self.tool_calls_seen = True
-                self.tool_answered += turn.status == 200
-                self.tool_refusals.add(turn.status, refusal)
+                self.tool_answered += answered
+                self.tool_refusals.add(answered, refusal)
             started = turn.at - turn.duration_s
             self.first_started_at = started if self.first_started_at is None else min(self.first_started_at, started)
             self.last_ended_at = turn.at if self.last_ended_at is None else max(self.last_ended_at, turn.at)
-            self.last_failed = turn.status >= 500
+            self.last_failed = turn.status >= 500 or (turn.status == 200 and not answered)
             if self.last_failed:
                 self.service_failures += 1
                 self.service_failure_seconds += turn.duration_s
@@ -1707,6 +1713,7 @@ class TaskTemplateWorker(QueueWorker):
         self.stopped.set()
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
+        deadline = time.monotonic() + TEMPLATE_WAIT_S
         rollout = rollout_of(item)
         owner = self.endpoints.task_owner(rollout)
         if rollout.owner is not None and owner != rollout.owner:
@@ -1723,7 +1730,7 @@ class TaskTemplateWorker(QueueWorker):
             raise ItemFailedError("the task resolver returned different files from the pinned version")
         images = asyncio.run(
             run_while_held(
-                self.build_task_template(owner, rollout, task_directory, task_digest),
+                self.build_task_template(owner, rollout, task_directory, task_digest, deadline),
                 lease_lost,
                 self.stopped,
             )
@@ -1733,29 +1740,48 @@ class TaskTemplateWorker(QueueWorker):
         return TaskTemplateResult(images, task_digest).to_json()
 
     async def build_task_template(
-        self, owner: str | None, rollout: EvaluationRollout, task_directory: Path, task_digest: str | None
+        self,
+        owner: str | None,
+        rollout: EvaluationRollout,
+        task_directory: Path,
+        task_digest: str | None,
+        deadline: float,
     ) -> tuple[PreparedImage, ...] | None:
-        """Make the e2b templates of the task of ``rollout``, at ``task_directory``, ready for ``owner`` with
-        ``builder``, and return the prepared images that the builder gave, or None when it gave none. A build that
-        found no free builder in the task's build time limit (``TimeoutError``) waits again, at most
-        ``TEMPLATE_WAIT_S`` in all. Then raise ``ReefError``, so the attempt fails and the item is retried. Any other
-        failure of the build fails the attempt in the same way, and so does an invalid list of prepared images
-        (``ValueError``)."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + TEMPLATE_WAIT_S
-        while True:
-            try:
-                images = await self.builder.build_for_version(
-                    owner, rollout.scenario, rollout.task_name, task_directory, task_digest=task_digest
-                )
-                return None if images is None else prepared_images_from_json(images)
-            except TimeoutError as error:
-                if loop.time() >= deadline:
-                    raise ReefError(
-                        f"the template of task {rollout.task_name!r} was not ready after {TEMPLATE_WAIT_S:.0f} s: "
-                        f"{error}"
-                    ) from error
-                logger.info("the template of task %r is not ready; waiting again: %s", rollout.task_name, error)
+        """Build the templates for the resolved task version within the attempt's monotonic deadline.
+
+        Lookup, builder calls and waits share this deadline. The builder can return verified images or None.
+        Retry capacity timeouts within the remaining time. Expiry, another build error or invalid descriptors fail
+        this queue attempt.
+        """
+        retry_seconds = TEMPLATE_FIRST_RETRY_S
+        last_refusal = None
+        try:
+            async with asyncio.timeout(deadline - time.monotonic()):
+                while time.monotonic() < deadline:
+                    try:
+                        images = await self.builder.build_for_version(
+                            owner, rollout.scenario, rollout.task_name, task_directory, task_digest=task_digest
+                        )
+                    except TimeoutError as error:
+                        last_refusal = error
+                        if time.monotonic() >= deadline:
+                            break
+                        logger.info(
+                            "the template of task %r is not ready; waiting again: %s", rollout.task_name, error
+                        )
+                        await asyncio.sleep(retry_seconds * random.uniform(0.5, 1.0))
+                        retry_seconds = min(TEMPLATE_MAX_RETRY_S, retry_seconds * 2)
+                        continue
+                    # A builder can suppress cancellation or return before the loop delivers it.
+                    if time.monotonic() < deadline:
+                        return None if images is None else prepared_images_from_json(images)
+                    break
+        except TimeoutError:
+            pass
+        message = f"the template of task {rollout.task_name!r} was not ready after {TEMPLATE_WAIT_S:.0f} s"
+        if last_refusal is not None:
+            message += f": {last_refusal}"
+        raise ReefError(message) from last_refusal
 
 
 __all__ = [

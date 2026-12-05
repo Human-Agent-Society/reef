@@ -23,6 +23,7 @@ from reef.api.routed_inference import (
 from reef.api.wire import ReportPayload, RequestHeaders, parse_request_headers, scenario_header, with_request_tags
 from reef.control.dispatcher import Dispatcher
 from reef.core.records_types import AgentRecord, RequestType
+from reef.inference.interfaces import ProviderConnections
 from reef.routing.manifest import RoutingAdapter
 from reef.routing.selection import TargetSelector
 
@@ -58,12 +59,17 @@ class RequestHandling:
         writes: PendingWrites | None = None,
         selector: TargetSelector | None = None,
         retry_policy: InferenceRetryPolicy | None = None,
+        connection_limit: int | None = None,
     ) -> None:
         self._dispatcher = dispatcher
         self.routing = routing
         self.selector = selector
         self.routed = RoutedInference(
-            DispatcherRecords(dispatcher), selector, retry_policy or InferenceRetryPolicy(), writes
+            DispatcherRecords(dispatcher),
+            selector,
+            retry_policy or InferenceRetryPolicy(),
+            writes,
+            ProviderConnections(connection_limit),
         )
         self.inference_url = None if inference_url is None else inference_url.rstrip("/")
 

@@ -16,6 +16,9 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from tests.support.e2b_api import API_KEY as E2B_API_KEY
+from tests.support.e2b_api import CreateRun, FakeE2BApi
+from tests.support.e2b_api import serving as serving_e2b
 from tests.support.e2b_trials import E2B_TASK_TOML, TASK_IMAGE, VERIFIER_IMAGE, harbor_e2b_environments, prepared_image
 
 from reef.execution.sandbox.agentenv.compose import TransientStartError
@@ -195,8 +198,13 @@ def test_reefs_e2b_sandbox_is_created_as_harbors_and_asks_to_be_deleted_at_its_t
     assert harbor_call["envs"] == {"TASK_SETTING": "from-the-task", "TRIAL_SETTING": "from-the-trial"}
     assert harbor_call["network"] == {"allow_out": ["pypi.org"], "deny_out": [e2b.ALL_TRAFFIC]}
     assert harbor_call["timeout"] == 120 + 900 + 300 + 3600 and "lifecycle" not in harbor_call
-    # Every argument of Harbor's call, and one more: delete the sandbox at its timeout, never pause it.
-    assert calls["reef"][-1] == {**harbor_call, "lifecycle": {"on_timeout": "kill"}}
+    # Every argument of Harbor's call, and two more: delete the sandbox at its timeout, never pause it; and the
+    # idempotency key of the session, which the retry after an unknown outcome keeps.
+    from reef.execution.sandbox.e2b.trial import sandbox_create_key
+
+    key = sandbox_create_key("t__env")
+    assert calls["reef"][0]["idempotency_key"] == key and re.fullmatch(r"[a-z0-9-]{1,255}", key)
+    assert calls["reef"][-1] == {**harbor_call, "lifecycle": {"on_timeout": "kill"}, "idempotency_key": key}
 
 
 @pytest.mark.unit
@@ -349,6 +357,121 @@ def test_reefs_e2b_verifier_sandbox_waits_for_capacity_within_its_start_time_lim
         with pytest.raises(SandboxCapacityError):
             asyncio.run(environment._create_sandbox())
     assert slept == pauses
+
+
+def created_on_e2b(environment: object, api: FakeE2BApi, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run ``_create_sandbox()``, the method that Harbor's ``start`` calls, of ``environment`` against ``api``, which
+    ``E2B_API_URL`` names on a free local port."""
+
+    async def run() -> None:
+        async with serving_e2b(api) as api_url:
+            monkeypatch.setenv("E2B_API_URL", api_url)
+            monkeypatch.setenv("E2B_API_KEY", E2B_API_KEY)
+            await environment._create_sandbox()
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("run", ["lost-reply", "dropped-reply"])
+def test_a_reefs_e2b_create_whose_reply_is_lost_gets_the_sandbox_of_the_first_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: CreateRun
+) -> None:
+    pytest.importorskip("e2b")
+    environment = harbor_e2b_environments(tmp_path)["reef"]
+    api = FakeE2BApi([run, "create"])
+    # The SDK sends the call again after a 502; Reef's own retry sends it again after a lost connection.
+    created_on_e2b(environment, api, monkeypatch)
+    assert list(api.sandboxes) == ["sandbox-1"] and environment._sandbox.sandbox_id == "sandbox-1"
+    assert len(api.keys) == 2 and api.keys[0] is not None and api.keys[0] == api.keys[1]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "runs",
+    [
+        # The SDK sends a refused call 3 more times; then the verifier waits for capacity and sends it again.
+        ["capacity"] * 4 + ["create"],
+        # The first call made the sandbox, but a gateway lost its reply; E2B's idempotency store then fails for each
+        # retry of the SDK. The call after the verifier's wait gets the sandbox of the first call.
+        ["lost-reply"] + ["unavailable"] * 3 + ["create"],
+    ],
+    ids=["capacity", "lost-reply-then-store-unavailable"],
+)
+def test_a_reefs_e2b_verifier_refused_with_a_retryable_answer_keeps_its_key_and_makes_one_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runs: list[CreateRun]
+) -> None:
+    pytest.importorskip("e2b")
+    from reef.execution.sandbox.e2b import trial as reef_e2b
+
+    environment = harbor_e2b_environments(tmp_path)["reef"]
+    environment.session_id = "t__verifier__tests"
+    environment.started_at = 1000.0
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    monkeypatch.setattr(reef_e2b, "asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(reef_e2b, "time", SimpleNamespace(monotonic=lambda: 1000.0))
+    api = FakeE2BApi(runs)
+    created_on_e2b(environment, api, monkeypatch)
+    assert list(api.sandboxes) == ["sandbox-1"] and environment._sandbox.sandbox_id == "sandbox-1"
+    assert slept == [reef_e2b.VERIFIER_CAPACITY_FIRST_PAUSE_SECONDS]
+    # E2B keeps no outcome for a retryable refusal, so each call has the session's key.
+    assert api.keys == [reef_e2b.sandbox_create_key("t__verifier__tests")] * 5
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("in_progress_calls", [6, 10**6], ids=["ends-in-time", "outlasts-the-wait"])
+def test_a_reefs_e2b_create_whose_first_call_still_runs_waits_and_gets_its_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_progress_calls: int
+) -> None:
+    pytest.importorskip("e2b")
+    from reef.execution.sandbox.e2b import trial as reef_e2b
+
+    environment = harbor_e2b_environments(tmp_path)["reef"]
+    clock = {"seconds": 1000.0}
+    environment.started_at = clock["seconds"]
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        clock["seconds"] += seconds
+
+    monkeypatch.setattr(reef_e2b, "asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(reef_e2b, "time", SimpleNamespace(monotonic=lambda: clock["seconds"]))
+    # The gateway timed out (504) while E2B still placed the sandbox; the SDK's retries get 409 in progress.
+    api = FakeE2BApi(["in-progress"], in_progress_calls=in_progress_calls)
+    created_on_e2b(environment, api, monkeypatch)
+    # One sandbox, and every call with one key. A wait that outlasts the start time limit takes the session's
+    # running sandbox.
+    assert list(api.sandboxes) == ["sandbox-1"] and environment._sandbox.sandbox_id == "sandbox-1"
+    assert len(set(api.keys)) == 1 and slept[0] == reef_e2b.IN_PROGRESS_FIRST_PAUSE_SECONDS
+    assert api.listed == ([] if in_progress_calls < 10 else [{"session_id": "t__env"}])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("run", ["unknown", "unknown-nothing"])
+def test_a_reefs_e2b_create_with_an_unknown_outcome_takes_the_sessions_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: CreateRun
+) -> None:
+    pytest.importorskip("e2b")
+    from reef.execution.sandbox.agentenv.images import SandboxCreateError
+
+    environment = harbor_e2b_environments(tmp_path)["reef"]
+    api = FakeE2BApi([run, "create"])
+    if run == "unknown":
+        created_on_e2b(environment, api, monkeypatch)
+        assert list(api.sandboxes) == ["sandbox-1"] and environment._sandbox.sandbox_id == "sandbox-1"
+    else:
+        # The first call can still make a sandbox, so no call is sent after the 422.
+        with pytest.raises(SandboxCreateError):
+            created_on_e2b(environment, api, monkeypatch)
+        assert api.sandboxes == {}
+    # The SDK's retry of the 502 gets E2B's 422, and E2B runs it not; the environment looks the session's sandbox up.
+    assert len(api.keys) == 2 and api.keys[0] == api.keys[1]
+    assert api.listed == [{"session_id": "t__env"}]
 
 
 def harbor_modal_environment(tmp_path: Path) -> object:

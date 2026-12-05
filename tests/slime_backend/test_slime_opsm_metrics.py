@@ -2,10 +2,8 @@
 
 import ast
 import math
-import subprocess
 from argparse import Namespace
 from collections.abc import Callable
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,21 +11,14 @@ import pytest
 torch = pytest.importorskip("torch")
 
 pytestmark = pytest.mark.unit
-PATCH = Path(__file__).resolve().parents[2] / "docker/patch/slime_opsm_clip_fraction.patch"
 
 
 @pytest.fixture
-def slime_opsm_loss(tmp_path):
-    slime = pytest.importorskip("slime")
+def slime_opsm_loss(patched_slime):
     from slime.utils.ppo_utils import compute_opsm_mask, compute_policy_loss, get_pg_loss_type
 
-    source = Path(next(iter(slime.__path__)))
-    target = tmp_path / "slime/backends/megatron_utils/loss.py"
-    target.parent.mkdir(parents=True)
-    target.write_bytes((source / "backends/megatron_utils/loss.py").read_bytes())
-    check = subprocess.run(["git", "apply", "--reverse", "--check", str(PATCH)], cwd=tmp_path, capture_output=True)
-    if check.returncode != 0:
-        subprocess.run(["git", "apply", str(PATCH)], cwd=tmp_path, check=True)
+    source = patched_slime / "slime"
+    target = source / "backends/megatron_utils/loss.py"
 
     parallel = SimpleNamespace(size=1, rank=0)
     parallel.get_context_parallel_world_size = lambda: parallel.size

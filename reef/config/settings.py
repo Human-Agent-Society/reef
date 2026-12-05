@@ -292,6 +292,15 @@ class ServiceSettings:
     inference_timeout_s: float = config_option(
         300.0, public_path=("inference", "timeout_s"), help="Inference request timeout in seconds; a positive number."
     )
+    inference_connection_limit: int | None = config_option(
+        None,
+        public_path=("inference", "connection_limit"),
+        help=(
+            "Most provider connections in use at once in one connection pool; a positive integer. An inference "
+            "service has one pool for its model routes and, with a routing manifest, one for routed calls. Idle "
+            "connections do not count. A call waits for a free connection within its own timeout. Default: no limit."
+        ),
+    )
     train_timeout_s: float | None = config_option(
         None,
         public_path=("training", "timeout_s"),
@@ -509,7 +518,10 @@ class ServiceSettings:
     work_retention_s: float = config_option(
         7 * 24 * 3600.0,
         public_path=("storage", "work_retention_s"),
-        help="Seconds that control keeps an ended work item before it deletes it. Default: 7 days.",
+        help=(
+            "Seconds that control keeps an ended work item before it deletes it. The rollouts of an evaluation stay "
+            "while it runs, and for this time after it ends. Default: 7 days."
+        ),
     )
     job_directory_ttl_s: float = config_option(
         JOB_DIRECTORY_TTL_SECONDS,
@@ -717,6 +729,11 @@ class ServiceSettings:
                 "ServiceSettings.execution_config holds only the execution and executors sections, got "
                 + ", ".join(sorted(map(str, unknown_execution_keys)))
             )
+        connection_limit = self.inference_connection_limit
+        if connection_limit is not None and (
+            isinstance(connection_limit, bool) or not isinstance(connection_limit, int) or connection_limit < 1
+        ):
+            raise ValueError("inference.connection_limit must be a positive integer")
         if self.scenario_idle_unload_s is not None and self.scenario_idle_unload_s <= 0:
             raise ValueError("reef.scenario_idle_unload_s must be positive")
         adapters = self.inference_max_loaded_adapters

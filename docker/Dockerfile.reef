@@ -83,7 +83,10 @@ RUN pip uninstall -y slime && \
     PIP_CONSTRAINT= pip install --no-cache-dir --no-deps --group runtime && \
     pip install --no-cache-dir -e .
 
+# tests/slime_backend/test_slime_image_patches.py applies the Slime patches of
+# this file in their order here. Keep each patch in its own "git -C ... apply" step.
 # Count only active loss tokens in Slime's optimizer step. An empty step reports zero loss.
+# tests/slime_backend/test_slime_active_token_count.py checks the patch.
 RUN SLIME_SITE=$(python -c "from importlib.metadata import distribution; print(distribution('slime').locate_file(''))") && \
     git -C "$SLIME_SITE" apply "$PWD/docker/patch/slime_active_token_count.patch"
 
@@ -108,6 +111,14 @@ RUN python -c "from sglang.srt.server_args import ServerArgs; import transformer
 # `reef serve --help` loads the CLI, the deployment config and the record
 # storage modules without a GPU. A missing core dependency fails the build here.
 RUN reef serve --help > /dev/null
+
+# Run mismatch callbacks without correcting the loss unless TIS is enabled.
+# THUDM/slime#2591 fixes only the two built-in TIS functions, not this call
+# site. Remove the patch, this step and
+# tests/slime_backend/test_slime_mismatch_metrics.py when the Slime pin has
+# the fix.
+RUN SLIME_SITE=$(python -c "from importlib.metadata import distribution; print(distribution('slime').locate_file(''))") && \
+    git -C "$SLIME_SITE" apply "$PWD/docker/patch/slime_mismatch_metrics.patch"
 
 # Qwen3.5's fused Q/K norm + RoPE + gate kernel must rotate image tokens with
 # all three M-RoPE rows, as SGLang does from sgl-project/sglang#34446
