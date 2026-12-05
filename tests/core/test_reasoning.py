@@ -14,7 +14,8 @@ from reef.core.reasoning import ReasoningStreamSplitter, is_reasoning_pre_opened
         ("plan</think>\n\nanswer", True, ("plan", "answer")),
         ("<think>plan</think>answer", False, ("plan", "answer")),
         ("<think><think> plan\n</think>answer", False, ("plan", "answer")),
-        ("plan</think>answer", False, ("plan", "answer")),
+        # Without an opening tag or a pre-opened prompt, a closing tag is answer text, as SGLang's Qwen3 parser reads it.
+        ("plan</think>answer", False, ("", "plan</think>answer")),
         ("plan<tool_call>{}", True, ("plan", "<tool_call>{}")),
         ("cut off while thinking", True, ("cut off while thinking", "")),
         ("answer", False, ("", "answer")),
@@ -74,6 +75,21 @@ def test_leading_whitespace_preserves_reasoning_and_literal_answer_text(reply, e
         parts = splitter.feed(reply[:offset]) + splitter.feed(reply[offset:]) + splitter.finish()
         reasoning = "".join(value for kind, value in parts if kind == "thinking").strip()
         answer = "".join(value for kind, value in parts if kind == "text")
+        assert (reasoning, answer) == expected, offset
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("pre_opened", [False, True])
+@pytest.mark.parametrize("reply", ["plan</think>answer", "\nplan </think>\n\nanswer", "plan<tool_call>{}", "answer"])
+def test_a_reply_without_an_opening_tag_splits_the_same_buffered_and_streamed(reply, pre_opened):
+    expected = split_reasoning(reply, pre_opened=pre_opened)
+    for offset in range(len(reply) + 1):
+        splitter = ReasoningStreamSplitter(enabled=True, force_reasoning=pre_opened)
+        parts = splitter.feed(reply[:offset]) + splitter.feed(reply[offset:]) + splitter.finish()
+        reasoning = "".join(value for kind, value in parts if kind == "thinking").strip()
+        answer = "".join(value for kind, value in parts if kind == "text")
+        if expected[0]:
+            answer = answer.lstrip("\n")
         assert (reasoning, answer) == expected, offset
 
 

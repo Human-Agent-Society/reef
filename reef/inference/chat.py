@@ -15,6 +15,7 @@ native request and parses the native response into a
 from __future__ import annotations
 
 import json
+import logging
 import math
 import time
 import uuid
@@ -30,6 +31,8 @@ from reef.core.values import JsonValue, require_integer
 from reef.inference.anthropic import NATIVE_REQUEST_KEYS, anthropic_request, anthropic_response
 from reef.inference.http import HttpInferenceHandler, RequestHeadersFactory
 from reef.inference.interfaces import InferenceArtifact, InferenceStream, parse_full_weight_name
+
+logger = logging.getLogger(__name__)
 
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 ANTHROPIC_MESSAGES_PATH = "/v1/messages"
@@ -760,9 +763,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             tool_parser=self._configured_tool_parser(request),
         )
 
-    def _response_from_capture(
-        self, call: ChatCall, captured: CapturedGeneration, tool_parser: Any, *, infer_from_closing_tag: bool = True
-    ) -> dict[str, Any]:
+    def _response_from_capture(self, call: ChatCall, captured: CapturedGeneration, tool_parser: Any) -> dict[str, Any]:
         """The OpenAI-shaped response of one exact sample."""
         text = captured.text
         if text is None:
@@ -771,7 +772,6 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             text,
             tool_parser,
             force_reasoning=self.reasoning_is_pre_opened(call.prompt_ids),
-            infer_from_closing_tag=infer_from_closing_tag,
         )
         # Tool parsing must not hide an engine abort from the service's abort check.
         if parsed_tool_calls and captured.finish_reason != "abort":
@@ -841,10 +841,25 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         message_id: str,
         created: int,
     ) -> tuple[dict[str, Any], list[bytes]]:
-        """Reconcile the canonical response with what streamed; return the record and closing frames."""
+        """Reconcile the canonical response with what streamed; return the record and closing frames.
+
+        A reconcile failure is logged as a warning that names the stream's ``chat_id`` and the engine's request ID,
+        then raised: the stream ends without its terminal event."""
         response["id"] = chat_id
         response["created"] = created
-        frames = relay.reconcile(response["choices"][0]["message"])
+        try:
+            frames = relay.reconcile(response["choices"][0]["message"])
+        except ValueError as exc:
+            meta = response["choices"][0].get("meta_info")
+            # SGLang names the request ``id`` in its meta_info, vLLM ``request_id``.
+            engine_request_id = (meta.get("id") or meta.get("request_id")) if isinstance(meta, Mapping) else None
+            logger.warning(
+                "the stream %s (engine request %s) does not reconcile with its completed response: %s",
+                chat_id,
+                engine_request_id,
+                exc,
+            )
+            raise
         output_tokens = response["usage"]["completion_tokens"]
         if call.anthropic:
             provider_response = anthropic_response(call.payload, response)
@@ -1005,15 +1020,11 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         tool_parser: Any,
         *,
         force_reasoning: bool = False,
-        infer_from_closing_tag: bool = True,
     ) -> tuple[dict[str, Any], bool]:
-        # A buffered reply can infer reasoning from a closing tag. The live stream has already sent
-        # unmarked text in the answer channel by the time it sees a closing tag.
+        # A buffered reply splits as a live stream does: text before a closing tag without an opening tag is answer.
         reasoning = ""
         if cls.SPLIT_REASONING:
-            reasoning, text = split_reasoning(
-                text, pre_opened=force_reasoning, infer_from_closing_tag=infer_from_closing_tag
-            )
+            reasoning, text = split_reasoning(text, pre_opened=force_reasoning)
         message: dict[str, Any] = {"role": "assistant", "content": text}
         if reasoning:
             message["reasoning_content"] = reasoning
