@@ -29,6 +29,13 @@ class ScenarioStoreConflictError(ReefError):
     """A commit's expected commit number or content conflicts with the stored history."""
 
 
+#: The keys of a scenario's mounted recipe (``ScenarioSettings.recipe``): those of a deployment file's ``recipe``
+#: section that a mount sets, and the ``activation`` section.
+RECIPE_KEYS = ("implementation", "config", "samples", "jobs", "algorithm", "report", "activation")
+#: The keys of a mounted recipe whose value is an object.
+RECIPE_OBJECT_KEYS = ("config", "samples", "jobs", "algorithm", "activation")
+
+
 @dataclass(frozen=True)
 class ScenarioSettings:
     """The settings of one scenario, kept with its records and commits.
@@ -48,8 +55,13 @@ class ScenarioSettings:
     the artifacts beside it. When it is false, the scenario serves nothing: control withdraws its routes, and no
     artifact answers its inference requests. ``samples_config`` maps the name of a component of the scenario
     to a JSON object. Each key of that object replaces the same key of the deployment's
-    ``recipe.samples`` for the trainer of that component. An empty mapping changes no trainer.
-    Construction checks these types, and keeps its own copies of ``samples_config``.
+    ``recipe.samples`` for the trainer of that component. An empty mapping changes no trainer. ``recipe`` is the
+    recipe that the scenario mounts, as a JSON object with keys of ``RECIPE_KEYS``: ``implementation``, a non-empty
+    string, is required; ``report`` is a string; ``config``, ``samples``, ``jobs``, ``algorithm`` and ``activation``
+    are objects. The keys have the meaning of the same keys of a deployment file's ``recipe`` section, and
+    ``activation`` of its ``activation`` section. ``None`` mounts no recipe: the scenario runs the deployment's
+    recipe. The scenario registry loads and checks the recipe before it stores it.
+    Construction checks these types, and keeps its own copies of ``samples_config`` and ``recipe``.
 
     Purpose: the scenario registry and the dispatcher write the settings
     through ``ScenarioStorage.write_settings`` and read them back when a
@@ -63,6 +75,7 @@ class ScenarioSettings:
     serving_config: ServingConfig = field(default_factory=ServingConfig)
     serves: bool = True
     samples_config: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    recipe: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.training_mode is not None and not isinstance(self.training_mode, str):
@@ -88,6 +101,30 @@ class ScenarioSettings:
         except (TypeError, ValueError) as exc:
             raise ValueError(f"scenario settings samples_config must encode as JSON: {exc}") from exc
         object.__setattr__(self, "samples_config", copied)
+        if self.recipe is not None:
+            object.__setattr__(self, "recipe", checked_recipe(self.recipe))
+
+
+def checked_recipe(recipe: object) -> dict[str, Any]:
+    """A copy of ``recipe`` when it has the shape of ``ScenarioSettings.recipe``. Raise ``ValueError`` otherwise."""
+    if not isinstance(recipe, Mapping):
+        raise ValueError("scenario settings recipe must be an object or null")
+    unknown = sorted(set(recipe) - set(RECIPE_KEYS))
+    if unknown:
+        raise ValueError(f"scenario settings recipe takes the keys {', '.join(RECIPE_KEYS)}, not {unknown}")
+    implementation = recipe.get("implementation")
+    if not isinstance(implementation, str) or not implementation.strip():
+        raise ValueError("scenario settings recipe.implementation must be a non-empty string")
+    if "report" in recipe and not isinstance(recipe["report"], str):
+        raise ValueError("scenario settings recipe.report must be a string")
+    for key in RECIPE_OBJECT_KEYS:
+        if key in recipe and not isinstance(recipe[key], Mapping):
+            raise ValueError(f"scenario settings recipe.{key} must be an object")
+    try:
+        copied: dict[str, Any] = json.loads(json.dumps(dict(recipe), allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"scenario settings recipe must encode as JSON: {exc}") from exc
+    return copied
 
 
 class ScenarioStore(ABC):
@@ -239,4 +276,4 @@ class ScenarioStorage(Plugin, ABC):
         """Release shared storage resources; repeated closes are harmless."""
 
 
-__all__ = ["ScenarioSettings", "ScenarioStorage", "ScenarioStore", "ScenarioStoreConflictError"]
+__all__ = ["ScenarioSettings", "ScenarioStorage", "ScenarioStore", "ScenarioStoreConflictError", "checked_recipe"]

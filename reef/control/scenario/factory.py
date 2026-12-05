@@ -8,7 +8,9 @@ failure closes the trainer and opened storage session owned by this attempt.
 
 from __future__ import annotations
 
+import json
 import tempfile
+from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -34,7 +36,13 @@ from reef.artifact.repository import (
 )
 from reef.artifact.sources import SourceFiles
 from reef.control.scenario.binding import ScenarioBinding
-from reef.control.scenario.live_objects import LiveObjects, check_root_start, default_start, scenario_components
+from reef.control.scenario.live_objects import (
+    LiveObjects,
+    check_recipe_objects,
+    check_root_start,
+    default_start,
+    scenario_components,
+)
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
 from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers
@@ -51,6 +59,7 @@ from reef.recipe.base import Recipe, WeightTrainingRecipe
 from reef.recipe.composite import CompositeRecipe, component_recipes
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.harness import HarnessEvolutionRecipe
+from reef.recipe.registry import recipe_class_for
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.commits import (
     SCENARIO_METADATA_KEY,
@@ -63,7 +72,7 @@ from reef.storage.scenario.commits import (
     scenario_metadata_for,
     served_snapshot,
 )
-from reef.storage.scenario.store import ScenarioStorage, ScenarioStore
+from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
 from reef.train.component import ScenarioRoot
 from reef.train.jobs import NoJobData
 from reef.train.training_requests import TrainingRequestQueue
@@ -351,12 +360,39 @@ def read_trainer_specs(recipe: Recipe, live: LiveObjects) -> TrainerSpec | Compo
     return ComponentTrainerSpecs(specs, scenario_report_type(recipe))
 
 
+class RecipeLoader(ABC):
+    """Turns the recipe that a scenario mounts (``ScenarioSettings.recipe``) into a ``Recipe``.
+
+    Purpose: the service assembly makes one from the deployment's settings
+    (``reef.api.assembly.server.DeploymentRecipes``). It loads a mounted recipe as ``reef serve`` loads the recipe
+    sections of the deployment file, so equal sections give equal recipes. The scenario factory loads each mounted
+    recipe with it (``ScenarioFactory.mounted_recipe``).
+    """
+
+    @abstractmethod
+    def load(self, recipe: Mapping[str, Any]) -> Recipe:
+        """The recipe of ``recipe``, a ``ScenarioSettings.recipe``. Raise ``ValueError`` for one that does not
+        load."""
+
+
+#: Why a scenario cannot mount a harness or a composite recipe, or mount a recipe on a deployment of one.
+NOT_MOUNTABLE = "harness and composite recipes are not mountable yet"
+
+
+def mountable(recipe_class: type[Recipe]) -> bool:
+    """Whether a scenario can mount a recipe of ``recipe_class``, or mount a recipe on a deployment of it: the
+    record-only ``Recipe`` and the weight recipes."""
+    return recipe_class is Recipe or issubclass(recipe_class, WeightTrainingRecipe)
+
+
 class ScenarioFactory:
     """Register, assemble, and recover complete scenario instances.
 
     Inference loads each selected snapshot. ``served_models`` supplies the actual serving artifact for training.
     ``live`` holds the runtime, the job components and the data store that the scenarios of ``recipe`` use; the
-    default has none, which fits a recipe that only reads records.
+    default has none, which fits a recipe that only reads records. ``recipe`` is the deployment's recipe. A scenario
+    that mounts a recipe of its own runs that recipe instead (``scenario_recipe``), which ``recipes`` loads; None
+    loads no mounted recipe.
     """
 
     def __init__(
@@ -371,8 +407,12 @@ class ScenarioFactory:
         experiment_reports: ExperimentReportQueue | None = None,
         served_models: ServedModels | None = None,
         training_requests: TrainingRequestQueue | None = None,
+        recipes: RecipeLoader | None = None,
     ) -> None:
         self._recipe = recipe
+        self.recipes = recipes
+        #: The checked recipe that each scenario mounts, with the stored setting it was loaded from, as JSON.
+        self._mounted: dict[str, tuple[str, Recipe]] = {}
         self.live = LiveObjects() if live is None else live
         #: The training requests of every scenario; None builds scenarios that take no request.
         self._training_requests = training_requests
@@ -384,6 +424,61 @@ class ScenarioFactory:
         self.experiment_reports = (
             experiment_reports if experiment_reports is not None else ExperimentReportQueue(experiment_tracker)
         )
+
+    def scenario_recipe(self, scenario: str, settings: ScenarioSettings) -> Recipe:
+        """The recipe that ``scenario`` with ``settings`` runs: the recipe that it mounts (``mounted_recipe``), else
+        the deployment's recipe. A recipe is loaded and checked once for each stored setting: settings reads and
+        reloads reuse it, and a changed setting loads again."""
+        if settings.recipe is None:
+            return self._recipe
+        setting = json.dumps(settings.recipe, sort_keys=True)
+        cached = self._mounted.get(scenario)
+        if cached is not None and cached[0] == setting:
+            return cached[1]
+        recipe = self.mounted_recipe(scenario, settings.recipe)
+        self._mounted[scenario] = (setting, recipe)
+        return recipe
+
+    def mounted_recipe(self, scenario: str, recipe: Mapping[str, Any]) -> Recipe:
+        """The recipe that ``scenario`` mounts as ``recipe`` (``ScenarioSettings.recipe``), checked.
+
+        The checks: the deployment's recipe and the class that ``recipe.implementation`` names are each the
+        record-only ``Recipe`` or a weight recipe (``mountable``); ``recipes`` loads the recipe; the recipe declares
+        the same components as the deployment's recipe (``scenario_components``), so every service can keep the
+        deployment's components; and ``live`` has the objects that the recipe needs (``check_recipe_objects``), such
+        as an algorithm with a class for the training backend. ``live`` holds no component here, as in control of a
+        split deployment: the training service checks the parameters of each task job when control submits it.
+        Raise ``RecipeConfigError`` for a recipe that fails a check.
+        """
+        if not mountable(type(self._recipe)):
+            raise RecipeConfigError(f"the deployment's recipe is a {type(self._recipe).__name__}: {NOT_MOUNTABLE}")
+        recipe_class = recipe_class_for(recipe["implementation"])
+        if recipe_class is None:
+            raise RecipeConfigError("recipe.implementation is recipe or a package.module:ClassName")
+        if not mountable(recipe_class):
+            if issubclass(recipe_class, HarnessEvolutionRecipe | CompositeRecipe):
+                raise RecipeConfigError(f"{recipe_class.__name__}: {NOT_MOUNTABLE}")
+            raise RecipeConfigError(
+                f"{recipe_class.__name__} is no weight recipe: a scenario mounts the record-only recipe or a weight "
+                "recipe"
+            )
+        if self.recipes is None:
+            raise RecipeConfigError("this process loads no mounted recipe")
+        try:
+            mounted = self.recipes.load(recipe)
+        except RecipeConfigError:
+            raise
+        except ValueError as exc:
+            raise RecipeConfigError(f"the recipe does not load: {exc}") from exc
+        if not mountable(type(mounted)):
+            raise RecipeConfigError(f"the recipe loads as a {type(mounted).__name__}: {NOT_MOUNTABLE}")
+        if scenario_components(mounted, self.live, scenario) != scenario_components(self._recipe, self.live, scenario):
+            raise RecipeConfigError(
+                f"{type(mounted).__name__} declares other components than the deployment's recipe "
+                f"{type(self._recipe).__name__}: a mounted recipe trains the components that the deployment serves"
+            )
+        check_recipe_objects(mounted, replace(self.live, training_component=None, harness_component=None))
+        return mounted
 
     def has_registration(self, scenario: str) -> bool:
         """True when the scenario is durably registered with the backend."""
@@ -406,6 +501,8 @@ class ScenarioFactory:
             )
         metadata = backend.metadata()
         registration = None if metadata is None else metadata.get(SCENARIO_METADATA_KEY)
+        # A mounted recipe declares the deployment's components (``mounted_recipe``), so the deployment's recipe gives
+        # the components, the default start and the check of an item start of every scenario.
         components = scenario_components(self._recipe, self.live, scenario)
         if registration is None:
             if isinstance(self._backend_factory, CachedRepositoryBackendFactory) and (
@@ -557,6 +654,8 @@ class ScenarioFactory:
         start_artifact = backend.resolve_snapshot(start_artifact.revision)
         checkpoint_commit_number = 0 if checkpoint is None else checkpoint.commit_number
         runtime = self.live.runtime
+        settings = self._storage.read_settings(name)
+        recipe = self.scenario_recipe(name, settings)
         store = self._storage.open(name)
         store.use_snapshots(RepositoryCommitSnapshots(backend, start_artifact))
         scenario: Scenario | None = None
@@ -603,17 +702,17 @@ class ScenarioFactory:
                 training_artifacts = training_starts(training_artifacts, record)
             experiment_logger = self._experiment_tracker.bind_scenario(
                 scenario=name,
-                recipe=self._recipe.name,
+                recipe=recipe.name,
                 source_artifacts=training_artifacts,
                 run_segment=store.training_run_position()[0] if store.durable else 0,
             )
             # The scenario's own samples keys (RFC #1362). The instance keeps them, so that a process that
             # loaded the scenario can see that control changed them (``Scenario.samples_config``).
-            samples_config = self._storage.read_settings(name).samples_config
-            recipe = with_samples_configs(self._recipe, components, samples_config)
+            samples_config = settings.samples_config
+            trainer_recipe = with_samples_configs(recipe, components, samples_config)
             try:
                 trainers = build_trainers(
-                    read_trainer_specs(recipe, self.live),
+                    read_trainer_specs(trainer_recipe, self.live),
                     name,
                     store.records,
                     components=components,
@@ -632,7 +731,7 @@ class ScenarioFactory:
                 raise RecipeConfigError(str(exc)) from exc
             if any(
                 component_trainer.trainer.trains
-                and component_trainer.trainer.pipeline.training_mode != self._recipe.training_mode
+                and component_trainer.trainer.pipeline.training_mode != recipe.training_mode
                 for component_trainer in trainers
             ):
                 # A trainer that runs no step keeps no mode; every stepping trainer runs the recipe's.
@@ -647,7 +746,7 @@ class ScenarioFactory:
                 experiment_observer = CommitExperimentObserver(
                     self._experiment_tracker,
                     scenario=name,
-                    recipe=self._recipe.name,
+                    recipe=recipe.name,
                     source_artifacts=root_artifacts,
                     commit_number=commit_number,
                     store=store,
@@ -660,11 +759,11 @@ class ScenarioFactory:
                     components=components,
                     runtime=runtime,
                     training_component=self.live.training_component,
-                    activation_rule=self._recipe.activation_rule(),
+                    activation_rule=recipe.activation_rule(),
                     served_models=self.served_models,
                     # The deployment's contract, not the first trainer's: the components of a composite
                     # agree one, whatever order they are listed in.
-                    report_type=scenario_report_type(self._recipe),
+                    report_type=scenario_report_type(recipe),
                 ),
                 repository=repository,
                 root_source=root_source,
@@ -675,6 +774,7 @@ class ScenarioFactory:
                 experiment_observer=experiment_observer,
                 training_requests=None if self._training_requests is None else self._training_requests.of(name),
                 samples_config=samples_config,
+                recipe_setting=settings.recipe,
             )
             # Each trainer reads its records from the start again and skips the consumed ones. A commit's record
             # progress is not a cursor here: it can name a sequence of a record store that came before the record

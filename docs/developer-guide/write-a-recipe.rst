@@ -542,6 +542,18 @@ first command prints each setting with its source, and starts no process:
 The deployment file also holds where the recipe runs: the training backend, the engine that serves the model and
 the stores (`Run Reef in production <../user-guide/production.rst>`__).
 
+A running deployment can also try a weight recipe on one scenario, without a restart. Send the same sections as a
+JSON object in ``recipe`` of a scenario update, with the service token. The scenario runs the recipe from its next
+job, and other scenarios keep the deployment's recipe
+(`Mount a recipe on a scenario <../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__):
+
+.. code:: bash
+
+   curl -sS -X POST http://127.0.0.1:8900/reef/scenarios/hello-reef/update \
+     -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+     -d '{"recipe": {"implementation": "recipes.minimal.recipe:MinimalRecipe",
+                     "samples": {"min-score": 1.0}, "jobs": {"job-samples": 4}}}'
+
 To start a recipe of your own, copy ``recipes/minimal/`` to ``recipes/<name>/`` and change one class at a time.
 
 A recipe that evolves a harness

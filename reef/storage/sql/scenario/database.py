@@ -61,6 +61,7 @@ class SQLScenarioDatabase(Closeable):
             serving_config=ServingConfig.from_json(values.get("serving_config", {})),
             serves=values.get("serves", True),
             samples_config=values.get("samples_config", values.get("record2sample_config", {})),
+            recipe=values.get("recipe"),
         )
 
     def write_settings(self, settings: ScenarioSettings) -> None:
@@ -80,6 +81,7 @@ class SQLScenarioDatabase(Closeable):
             "serves": None if settings.serves else False,
             "samples_config": dict(settings.samples_config) or None,
             "record2sample_config": dict(settings.samples_config) or None,
+            "recipe": None if settings.recipe is None else dict(settings.recipe),
         }
         rows = [
             {**self._settings.scope, "name": name, "value_json": json.dumps(value, ensure_ascii=False)}

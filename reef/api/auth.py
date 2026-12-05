@@ -45,6 +45,19 @@ PAGE_KEY_CONTEXT = b"reef-page\n"
 #: Where the middleware keeps the digest of the service token a request presented, for ``page_query``.
 TOKEN_DIGEST = web.RequestKey("reef_token_digest", bytes)
 
+#: Where the middleware keeps whether a request holds the service's credential: it presented a service token, or
+#: the service has no tokens. ``holds_service_token`` reads it.
+SERVICE_CREDENTIAL = web.RequestKey("reef_service_credential", bool)
+
+
+def holds_service_token(request: web.Request) -> bool:
+    """Whether ``request`` presented a service token, or reached a service without tokens.
+
+    A service token is the admin credential of a deployment. Each other credential (an evaluation token, a page key,
+    a download signature) opens only its own routes, and a route that changes what the control process runs, such as
+    the mount of a recipe, refuses a request without the service token."""
+    return request.get(SERVICE_CREDENTIAL, False)
+
 
 def page_key_for_digest(digest: bytes, scenario: str) -> str:
     """The page key of ``scenario`` for the token whose sha256 is ``digest``, as hex.
@@ -267,6 +280,8 @@ def create_authentication_middleware(
         # bundled configs' ready checks, orchestrators) cannot authenticate.
         if accepted and request.path not in ("/healthz", "/readyz") and not _authorized(request):
             raise web.HTTPUnauthorized(text="invalid service token")
+        # Without tokens, authentication is off, and every client holds the service's credential.
+        request[SERVICE_CREDENTIAL] = not accepted or TOKEN_DIGEST in request
         return await handler(request)
 
     return authenticate
@@ -276,11 +291,13 @@ __all__ = [
     "EVALUATION_ROUTES",
     "PAGE_KEY_CONTEXT",
     "PAGE_ROUTES",
+    "SERVICE_CREDENTIAL",
     "SIGNED_DOWNLOADS",
     "add_signed_download",
     "create_authentication_middleware",
     "download_signature",
     "evaluation_token_for",
+    "holds_service_token",
     "is_signed_download",
     "normalize_tokens",
     "page_key_for_digest",

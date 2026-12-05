@@ -8,7 +8,7 @@ import hashlib
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from reef.api.auth import page_key_for_digest, page_query
+from reef.api.auth import holds_service_token, page_key_for_digest, page_query
 
 
 def _make_client(tokens, evaluation_tokens=None) -> TestClient:
@@ -23,6 +23,9 @@ def _make_client(tokens, evaluation_tokens=None) -> TestClient:
     async def _page_query(request: web.Request) -> web.Response:
         return web.Response(text=page_query(request, "mine"))
 
+    async def _service_token(request: web.Request) -> web.Response:
+        return web.Response(text=str(holds_service_token(request)))
+
     app.router.add_get("/protected", _ok)
     app.router.add_get("/page-query", _page_query)
     app.router.add_get("/healthz", _ok)
@@ -33,6 +36,8 @@ def _make_client(tokens, evaluation_tokens=None) -> TestClient:
     app.router.add_get("/reef/harness/artifacts", _ok)
     app.router.add_get(r"/reef/harness/artifacts/{step:\d{1,9}}/records", _ok)
     app.router.add_get("/reef/harness/requests/{record_id}/progress", _ok)
+    # An evaluation route that answers whether the request holds the service token.
+    app.router.add_post("/reef/scenarios/{scenario}/evaluation/v1/service-token", _service_token)
     app.router.add_post("/reef/scenarios/{scenario}/evaluation/v1/{route:.+}", _ok)
     app.router.add_post("/reef/scenarios/{scenario}/components/{component}/evaluation/v1/{route:.+}", _ok)
     app.router.add_post("/reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/{route:.+}", _ok)
@@ -240,5 +245,23 @@ def test_a_page_query_carries_the_key_of_the_service_token_the_request_presented
         client = _make_client(None)
         async with client:
             assert await (await client.get("/page-query")).text() == "scenario=mine"
+
+    asyncio.run(run())
+
+
+def test_only_a_service_token_or_a_service_without_tokens_holds_the_service_credential() -> None:
+    """A route that changes what the control process runs, such as the mount of a recipe, asks
+    ``holds_service_token``: an evaluation token opens its route but holds no service credential."""
+    path = "/reef/scenarios/agent/evaluation/v1/service-token"
+
+    async def run() -> None:
+        client = _make_client(["secret"], evaluation_tokens=["eval"])
+        async with client:
+            for token, holds in (("secret", "True"), ("eval", "False")):
+                resp = await client.post(path, headers={"Authorization": f"Bearer {token}"})
+                assert resp.status == 200 and await resp.text() == holds
+        client = _make_client(None)
+        async with client:
+            assert await (await client.post(path)).text() == "True"
 
     asyncio.run(run())

@@ -14,7 +14,7 @@ import os
 import signal
 from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +27,7 @@ from reef.api.lifecycle import LifecycleSettings
 from reef.api.routed_inference import InferenceRetryPolicy
 from reef.artifact.repository import ConfigurableRepositoryBackendFactory, RepositoryBackendContext
 from reef.artifact.sources import ArtifactSources
+from reef.config.parsing import mounted_recipe_settings
 from reef.config.settings import ServiceSettings, service_owned_keys
 from reef.config.training import training_deployment_for, training_recipe_config
 from reef.control.dispatcher import Dispatcher
@@ -36,6 +37,7 @@ from reef.control.operations.data_service import DataWorker, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.harness_imports import HarnessSyncWorker
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
+from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import (
     LiveObjects,
     ServedEndpoint,
@@ -385,15 +387,7 @@ def _load_deployment(
     if training_recipe_type is not None:
         return _training_recipe(training_recipe_type, settings, env, runs_training=runs_training)
     if ":" in selected:
-        config = _recipe_owned_settings(settings)
-        if settings.preset_config is not None:
-            config.update(
-                {
-                    key: settings.preset_config[key]
-                    for key in ("execution", "executors")
-                    if key in settings.preset_config
-                }
-            )
+        config = dotted_recipe_config(settings)
         recipe_type = recipe_class_for(selected)
         weight_training = None if recipe_type is None else weight_training_selection(recipe_type, config)
         if weight_training is not None and recipe_type is not None:
@@ -401,12 +395,7 @@ def _load_deployment(
             return composed_training_recipe(
                 selected, recipe_type, config, weight_type, settings, env, runs_training=runs_training
             )
-        if settings.pipeline_settings is not None:
-            config["pipeline"] = dict(settings.pipeline_settings)
-        if settings.activation_settings is not None:
-            config["activation"] = dict(settings.activation_settings)
-        if settings.report_setting is not None:
-            config["report"] = settings.report_setting
+        config = with_recipe_sections(config, settings)
         runtime_config = config.get("runtime")
         runtime = (
             RuntimeRegistry().build(
@@ -435,6 +424,60 @@ def _load_deployment(
         )
     recipe, runtime = load_named_recipe(selected, env, default_runtime=_upstream_runtime(settings))
     return recipe, LiveObjects(runtime=runtime)
+
+
+def dotted_recipe_config(settings: ServiceSettings) -> dict[str, Any]:
+    """The flat config of the recipe class that ``reef.recipe`` names by its ``package.module:ClassName``, when the
+    class trains no weights itself: the recipe's keys of the ``reef`` section, and the deployment's ``execution`` and
+    ``executors`` sections."""
+    config = _recipe_owned_settings(settings)
+    if settings.preset_config is not None:
+        config.update(
+            {key: settings.preset_config[key] for key in ("execution", "executors") if key in settings.preset_config}
+        )
+    return config
+
+
+def with_recipe_sections(config: Mapping[str, Any], settings: ServiceSettings) -> dict[str, Any]:
+    """``config`` with the deployment's ``pipeline``, ``activation`` and ``report`` sections that ``settings`` set."""
+    sections = dict(config)
+    if settings.pipeline_settings is not None:
+        sections["pipeline"] = dict(settings.pipeline_settings)
+    if settings.activation_settings is not None:
+        sections["activation"] = dict(settings.activation_settings)
+    if settings.report_setting is not None:
+        sections["report"] = settings.report_setting
+    return sections
+
+
+@dataclass(frozen=True)
+class DeploymentRecipes(RecipeLoader):
+    """Loads the recipe that a scenario mounts (``ScenarioSettings.recipe``) as ``reef serve`` loads the recipe
+    sections of the deployment file.
+
+    Values: ``settings`` are the deployment's settings, and ``environ`` is the environment that the recipe's config
+    fields fall back to. Purpose: ``build_dispatcher`` gives one to the dispatcher, whose scenario factory loads each
+    mounted recipe with it.
+    """
+
+    settings: ServiceSettings
+    environ: Mapping[str, str]
+
+    def load(self, recipe: Mapping[str, Any]) -> Recipe:
+        """The recipe of ``recipe``, read with the deployment's other settings (``mounted_recipe_settings``).
+
+        A weight recipe loads as the deployment's weight recipe does (``weight_recipe_config``). Any other class,
+        and ``recipe``, the record-only recipe, load as a deployment's ``package.module:ClassName`` does, without a
+        runtime. Raise ``ValueError`` for a recipe that does not load.
+        """
+        settings = mounted_recipe_settings(self.settings, recipe)
+        recipe_type = _training_recipe_type(settings.recipe)
+        if recipe_type is not None:
+            config, values = weight_recipe_config(recipe_type, settings, self.environ)
+            return load_recipe(recipe_type, config, self.environ, field_values=values)
+        return build_recipe(
+            settings.recipe, self.environ, config=with_recipe_sections(dotted_recipe_config(settings), settings)
+        )
 
 
 def default_served_url(host: str, port: int) -> str:
@@ -691,6 +734,7 @@ def build_dispatcher(
                 if settings.training_manager is None
                 else TrainingManager.from_setting(settings.training_manager, setting="training.manager")
             ),
+            recipes=DeploymentRecipes(settings, env),
         )
         if dispatcher.services.runs_evaluation:
             # The worker serves each rollout's candidate itself, from the scenario's repository.

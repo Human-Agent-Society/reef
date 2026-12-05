@@ -2,8 +2,9 @@
 
 The deployment configuration sets the infrastructure: the model, inference, the training backend, storage, the
 executors and the harness adapter. A recipe is not deployment configuration: a scenario mounts it at runtime
-(RFC #1861). Until that lands, the file's ``recipe``, ``pipeline`` and ``activation`` sections still select the
-deployment's recipe.
+(RFC #1861). The file's ``recipe``, ``pipeline`` and ``activation`` sections still select the deployment's recipe,
+which each scenario runs that mounts none. ``parsing.mounted_recipe_settings`` reads a mounted recipe as the same
+sections.
 
 - ``settings``: the schema. ``ServiceSettings`` is the typed settings of a Reef server, and
   ``service_config_arguments`` derives each public setting from its fields.
