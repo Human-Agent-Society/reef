@@ -110,14 +110,15 @@ def traffic_sessions(records: Sequence[AgentRecord]) -> tuple[TrafficSession, ..
 def record_files(sessions: Sequence[TrafficSession], max_bytes: int) -> tuple[dict[str, str], tuple[str, ...]]:
     """The files of a ``records`` run source, and the report IDs of the sessions that do not fit.
 
-    The files are ``{"<source folder>/session.json": text}``. The sessions fit in order while their files
+    The files are ``{"<source folder>/session.json": text}``, each in canonical JSON (sorted keys), so equal
+    sessions give equal files and the same start request ID. The sessions fit in order while their files
     together hold at most ``max_bytes`` bytes; a session that does not fit is left out, and a later one can fit.
     """
     files: dict[str, str] = {}
     left_out: list[str] = []
     size_bytes = 0
     for session in sessions:
-        text = json.dumps(session.document(), ensure_ascii=False)
+        text = json.dumps(session.document(), ensure_ascii=False, sort_keys=True)
         length_bytes = len(text.encode())
         if size_bytes + length_bytes > max_bytes:
             left_out.append(session.report.agent_record_id)

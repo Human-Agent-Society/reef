@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,9 @@ from tests.support.task_service_stubs import generator_state, task_for
 from recipes.beta.continual_envs import TrafficGeneratorSettings, TrafficTaskGenerator
 from recipes.beta.continual_envs import generator as generator_module
 from recipes.beta.continual_envs.sessions import record_files, traffic_sessions
+from reef.core import AgentRecord
 from reef.core.plugins import PluginConfigError
+from reef.core.tasks import read_harbor_task, write_harbor_task
 from reef.samples.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
 from reef.samples.generator.harbor import OracleResult
 from reef.samples.generator.inputs import TaskGenerationRequest
@@ -74,18 +77,27 @@ def test_distinct_report_ids_keep_their_sources_after_a_round_trip(tmp_path: Pat
     assert len(files) == len(names) and all(path.count("/") == 1 for path in files)
 
 
-def test_a_task_that_names_a_session_outside_its_run_is_rejected(tmp_path: Path) -> None:
-    class ForeignTask(MemoryGenerationService):
-        async def start(self, **body):
-            run = await super().start(**body)
-            (name,) = self.tasks[run.run_id]
-            self.sources[name] = "another-report"
-            return run
+def test_a_task_keeps_the_records_of_its_sessions_and_drops_the_other_names(tmp_path: Path) -> None:
+    class OtherNames(MemoryGenerationService):
+        async def download_task(self, published, directory):
+            task = read_harbor_task(await super().download_task(published, directory))
+            other_names = (*task.source_agent_record_ids, "env-mined-1", "another-report")
+            return write_harbor_task(replace(task, source_agent_record_ids=other_names), directory / "named")
 
-    generator = traffic_generator(tmp_path, ForeignTask())
-    assert asyncio.run(generator.generate(request(*session("a", 0.0), generation=1))) == ()
-    (key,) = generator.state.keys("delivered/")
-    assert "rejected" in json.loads(generator.state.read(key)) and generator.state.read("done/00001") is not None
+    generator = traffic_generator(tmp_path, OtherNames())
+    (task,) = asyncio.run(generator.generate(request(*session("a", 0.0), generation=1)))
+    assert task.source_agent_record_ids == ("a-call-0", "a-call-1", "a-report")
+
+
+def test_a_window_whose_payloads_come_back_in_another_key_order_sends_the_same_request_id(tmp_path: Path) -> None:
+    records = session("a", 0.0)
+    reordered = tuple(AgentRecord.from_json(json.loads(json.dumps(r.to_json(), sort_keys=True))) for r in records)
+    request_ids = []
+    for window in (records, reordered):
+        files, _ = record_files(traffic_sessions(window), 10**9)
+        source = {"name": "traffic", "kind": "records", "id": "generation-00001", "files": files}
+        request_ids.append(generator_module.start_request_id("tw-ours", source, 0))
+    assert request_ids[0] == request_ids[1]
 
 
 def test_two_runs_that_publish_one_task_name_each_deliver_their_revision(tmp_path: Path) -> None:

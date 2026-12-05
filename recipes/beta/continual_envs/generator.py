@@ -36,8 +36,7 @@ generation:
     attempt/<generation>    {attempt}: the attempt of the generation's next start, 0 when absent
     run/<generation>        {run_id, request_id, attempt, stage}: written when the service queued the run
     sessions/<generation>   {source folder: [record ID]}: the sessions that the run builds from, for source records
-    delivered/<run>/<stage>/<item>   {generation, rejected?}: the item's revision went to that generation, or was
-                            rejected with that reason
+    delivered/<run>/<stage>/<item>   {generation}: the item's revision went to that generation
     done/<generation>       {state}: the run ended, and each task that it published was delivered
 
 Each start carries a request ID that the attempt gives: the SHA-256 of the generator, the run's source (the window
@@ -388,8 +387,8 @@ class TrafficTaskGenerator(TaskGenerator):
         return now - since >= self.settings.stall_seconds
 
     def delivered(self, task: PublishedTask, record: Mapping[str, JsonValue]) -> bool:
-        """Whether the revision ``task`` of the run of ``record`` went to a generation or was rejected. The run of an
-        older record delivered its tasks by name."""
+        """Whether the revision ``task`` of the run of ``record`` went to a generation. The run of an older record
+        delivered its tasks by name."""
         if self.state.read(f"delivered/{task.run_id}/{task.stage}/{task.item_id}") is not None:
             return True
         return "request_id" not in record and self.state.read(f"delivered/{task.name}") is not None
@@ -398,9 +397,9 @@ class TrafficTaskGenerator(TaskGenerator):
         self, published: Mapping[str, list[PublishedTask]], generation: int
     ) -> tuple[HarborTask, ...]:
         """The task revisions ``published`` of each run's generation. A task's source records are those of the
-        sessions that it names as its own source records: the run names each session by its source folder. A task
-        that names no session, or a session outside its run's source, is rejected and is not delivered. A task that
-        does not download now, or whose files do not have its receipt's digest, is taken at a later collection."""
+        sessions that it names among its own source records: the run names each session by its source folder. A
+        name that is not a session of the run's source is dropped. A task that does not download now, or whose files
+        do not have its receipt's digest, is taken at a later collection."""
         tasks = []
         for run_generation, run_tasks in published.items():
             sessions = json.loads(self.state.read(f"sessions/{run_generation}") or "{}")
@@ -413,13 +412,8 @@ class TrafficTaskGenerator(TaskGenerator):
                     except GenerationServiceError as error:
                         logger.warning("the task %s is left for a later collection: %s", publication.name, error)
                         continue
-                folders = task.source_agent_record_ids
-                if not folders or any(folder not in sessions for folder in folders):
-                    reason = "the task names source records outside its run's sessions"
-                    logger.warning("the task %s of run %s is rejected: %s", task.name, publication.run_id, reason)
-                    self.state.write(delivered_key, json.dumps({"generation": generation, "rejected": reason}))
-                    continue
-                ids = tuple(dict.fromkeys(record_id for folder in folders for record_id in sessions[folder]))
+                named = [sessions[folder] for folder in task.source_agent_record_ids if folder in sessions]
+                ids = tuple(dict.fromkeys(record_id for record_ids in named for record_id in record_ids))
                 tasks.append(replace(task, source_agent_record_ids=ids))
                 self.state.write(delivered_key, json.dumps({"generation": generation}))
         return tuple(tasks)
