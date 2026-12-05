@@ -52,6 +52,7 @@ from unittest.mock import patch
 
 import pytest
 import yaml
+
 from tests.support.config_helpers import load_deployment
 from tests.support.objectives import SLIME_OBJECTIVES
 
@@ -294,8 +295,8 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     """The Slime arguments the Reef server builds, the recipe reference and its loss family."""
     from reef.config.layout import selected_weight_training
     from reef.config.parsing import service_config_from_mapping
-    from reef.recipe.registry import recipe_class_for
     from reef.execution.executor.arguments import native_arguments
+    from reef.recipe.registry import recipe_class_for
     from reef.train.objectives import RecipeObjectives
     from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, slime_arguments, teacher_options
     from reef.train.slime_backend.objectives import resolve_objective
