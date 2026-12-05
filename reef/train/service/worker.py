@@ -132,7 +132,7 @@ from reef.train.service.messages import (
     JobResult,
     StoredCheckpoint,
 )
-from reef.train.training_requests import TRAINING_REQUESTS_QUEUE, request_failure, request_of
+from reef.train.training_requests import TRAINING_REQUESTS_QUEUE, request_failure, request_of, training_request_kind
 
 logger = logging.getLogger(__name__)
 
@@ -449,6 +449,45 @@ def utc_time(seconds: float) -> str:
 def scenario_jobs(queue: WorkQueue, scenario: str) -> list[dict[str, JsonValue]]:
     """The training jobs of ``scenario`` in ``queue``, oldest first, each as ``job_json`` gives it."""
     return [job_json(item) for item in queue.items(JOBS_QUEUE, scenario=scenario)]
+
+
+def request_json(item: WorkItem) -> dict[str, JsonValue]:
+    """The training request of the ``training_requests`` item ``item`` as ``GET /reef/scenarios/{scenario}/requests``
+    lists it.
+
+    JSON keys:
+
+    - ``id``: the request's ID, which the ``request.id`` of its job repeats.
+    - ``text``: what the person asked.
+    - ``sample_count``: the number of samples that the request names, 0 or more.
+    - ``train_from``: the artifact that the job starts from, or None.
+    - ``created_at``: the ISO 8601 UTC time at which control stored the request.
+    - ``state``: ``queued`` while no commit consumed the request and its step did not fail; ``failed`` when its step
+      failed or a person cancelled it, before or after a commit consumed it; ``consumed`` when a commit consumed it
+      otherwise, so its job is in the scenario's jobs.
+    - ``error``: what the failed step said, ``REQUEST_CANCELLED_ERROR`` for a cancelled request; None unless
+      ``state`` is ``failed``.
+    """
+    request = request_of(item)
+    failure = request_failure(item)
+    return {
+        "id": request.id,
+        "text": request.text,
+        "sample_count": len(request.samples),
+        "train_from": request.train_from,
+        "created_at": utc_time(item.created_at),
+        "state": "failed" if failure is not None else "consumed" if item.final else "queued",
+        "error": failure,
+    }
+
+
+def scenario_requests(queue: WorkQueue, scenario: str) -> list[dict[str, JsonValue]]:
+    """The training requests of ``scenario`` that ``queue`` keeps, oldest first, each as ``request_json`` gives it.
+    The queue keeps a consumed request for its retention time."""
+    return [
+        request_json(item)
+        for item in queue.items(TRAINING_REQUESTS_QUEUE, scenario=scenario, kind=training_request_kind(scenario))
+    ]
 
 
 def cancel_scenario_job(queue: WorkQueue, scenario: str, job_id: str) -> dict[str, JsonValue] | None:
@@ -1204,8 +1243,10 @@ __all__ = [
     "job_json",
     "job_kind",
     "job_records_content",
+    "request_json",
     "resolved_job",
     "scenario_jobs",
+    "scenario_requests",
     "status_from_item",
     "unended_jobs",
 ]
