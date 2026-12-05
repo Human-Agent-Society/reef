@@ -33,13 +33,13 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import (
-    CALLS_SETTLE_SECONDS,
     ArtifactEvaluations,
     NewArtifact,
     NewArtifacts,
     RetrySelectionConflictError,
 )
 from reef.control.operations.data import DataAccess
+from reef.control.operations.evaluation_reads import CALLS_SETTLE_SECONDS
 from reef.control.operations.evaluation_results import (
     CANCELLED_ERROR,
     FAILURE_CHECK_ROLLOUTS,
@@ -2585,7 +2585,7 @@ def test_a_retry_runs_the_failed_rollouts_and_a_resume_runs_the_cancelled_and_un
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The reads of every rollout take the calls of the evaluation in one pass, as for a large evaluation.
-    monkeypatch.setattr("reef.control.operations.artifact_evaluations.SINGLE_ROLLOUT_READS", 0)
+    monkeypatch.setattr("reef.control.operations.evaluation_reads.SINGLE_ROLLOUT_READS", 0)
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
 
