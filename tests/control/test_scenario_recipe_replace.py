@@ -31,7 +31,8 @@ WAIT_SECONDS = 30.0
 
 class HeldJobs(StubTrainingComponent):
     """A component whose jobs run until ``finish_jobs``; ``records`` holds the inference records of each job's
-    samples, in submission order."""
+    samples, in submission order. A job enters ``submitted`` last: the test waits on ``submitted`` from another thread,
+    so the job's records and status are set when the job is seen."""
 
     def __init__(self, checkpoint_root: Path) -> None:
         super().__init__(checkpoint_root)
@@ -39,9 +40,9 @@ class HeldJobs(StubTrainingComponent):
 
     def submit(self, job: TrainingJob) -> None:
         if job.job_id not in self.statuses:
-            self.submitted.append(job)
             self.records.append([source_record_id(sample) for sample in job.read_data().samples])
             self.statuses[job.job_id] = JobStatus(job.job_id, "running")
+            self.submitted.append(job)
 
     def finish_jobs(self) -> None:
         for job in self.submitted:
