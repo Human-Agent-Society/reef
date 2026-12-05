@@ -28,7 +28,7 @@ import yaml
 from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
 from reef.harness.adapters.descriptor import AdapterRenderer, RenderError
 
-CONFIG = "hermes/config.yaml"
+CONFIG_PATH = "hermes/config.yaml"
 NO_BUNDLED_SKILLS_MARKER = "hermes/.no-bundled-skills"
 PLUGINS_DIR = "hermes/plugins/"
 # The commands root beside the home, HERMES_HOME/.. in a run and in a person's session on the rendered tree. A
@@ -98,7 +98,7 @@ def with_granted_plugins(config: dict[str, Any], plugins: list[str]) -> dict[str
 class HermesAdapterRenderer(AdapterRenderer):
     @staticmethod
     def process_config(path: str, config: dict[str, Any]) -> dict[str, Any]:
-        if path != CONFIG:
+        if path != CONFIG_PATH:
             return config
         # skills is an object here: the descriptor's check on skills.creation_nudge_interval keeps it one.
         tree_dirs = nested_setting(config, "skills", "external_dirs")
@@ -134,7 +134,7 @@ class HermesAdapterRenderer(AdapterRenderer):
             )
         if plugins:
             # hermes loads a rendered plugin only when config.yaml grants it.
-            config = with_granted_plugins(yaml.safe_load(files[CONFIG]), plugins)
-            files[CONFIG] = yaml.dump(config, sort_keys=True, default_flow_style=False, allow_unicode=True)
+            config = with_granted_plugins(yaml.safe_load(files[CONFIG_PATH]), plugins)
+            files[CONFIG_PATH] = yaml.dump(config, sort_keys=True, default_flow_style=False, allow_unicode=True)
         files[NO_BUNDLED_SKILLS_MARKER] = ""
         return files
