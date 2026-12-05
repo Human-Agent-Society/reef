@@ -58,8 +58,9 @@ class Member:
 
     @property
     def mean_score(self) -> float | None:
-        """The mean score of the ``runs`` that did not fail, as ``compare`` counts it (``mean_score``); ``None``
-        before the first run, or when every run failed."""
+        """The mean score of the ``runs`` that did not fail (``mean_score``); ``None`` before the first run, or
+        when every run failed. ``compare`` instead takes the mean over the runs that both trees scored, so the two
+        means differ when a run of either tree fails."""
         return mean_score(task_run.score for task_run in self.runs)
 
 

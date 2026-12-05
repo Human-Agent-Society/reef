@@ -157,7 +157,7 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
        Attempts of one work item (a job, a selection, a rollout, a data task) before it fails. An attempt that ends because its service stops does not count.
 
    ``storage.work-retention-s`` : number : 604800
-       Seconds that control keeps an ended work item before it deletes it. Default: 7 days.
+       Seconds that control keeps an ended work item before it deletes it. The rollouts of an evaluation stay while it runs, and for this time after it ends. Default: 7 days.
 
    ``storage.job-directory-ttl-s`` : number : 604800
        Seconds that the data store keeps a job data directory that no training job used; a job of the same samples uses it again. Default: 7 days.
