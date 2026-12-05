@@ -530,6 +530,57 @@ sessions.
    The same file serves three kinds of run: an evaluation run in Reef, a Harbor task in its container, and a
    person's machine.
 
+What Reef does, and what the adapter does
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Reef's shared code does the same work for every adapter. The adapter supplies only data for it, and code only for
+what the data cannot state.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Reef does, for every adapter
+     - The adapter supplies
+   * - Puts each file of the tree at the path of its kind, and refuses a path that no kind takes
+     - ``evolve``: the path where the agent reads each kind
+   * - Merges each config file: the defaults, then the tree's ``config/<target>.json``, then the model binding.
+       Writes the file as TOML, YAML, ``.env`` lines or JSON, by the suffix of its path.
+     - ``config``: the path and the ``defaults`` of each config file
+   * - Refuses a tree that sets a key that the binding writes. For a run, also refuses a config that fails a check.
+     - ``model``: the binding's templates. ``checks``: the conditions on each config file.
+   * - Moves the agent's directories into the run's root, keeps them writable, and reads the session log
+     - ``dirs`` and ``sessions``
+   * - Installs the pinned agent, and gives a client the files and the command of a layer
+     - ``install`` and ``run.layer``
+   * - Runs the steps of the renderer in this order: each config file, each skill and command, the check of the
+       model route, then ``finalize_render`` on all files
+     - ``renderer``: code for what the file cannot state, such as a header that the agent needs on a skill
+
+Put a rule in the file when a check can state it. For example, Codex reads only the provider that the binding
+writes. ``adapter.yaml`` of ``codex`` states this as a check:
+
+.. code:: yaml
+
+   - key: model_providers
+     match: Each(Key(Eq("reef")))
+     reason: Reef's model binding chooses the model provider
+
+Claude Code can read a model from the frontmatter of a skill, and no check reads frontmatter. So the renderer of
+``claude`` refuses it in code, in a step of its ``ClaudeAdapterRenderer``
+(`render.py <../../reef/harness/adapters/claude/render.py>`__):
+
+.. code:: python
+
+   @staticmethod
+   def check_model_route(
+       configs: Mapping[str, Mapping[str, Any]], skills: Mapping[str, str], commands: Mapping[str, str]
+   ) -> None:
+       for path, text in {**skills, **commands}.items():
+           if frontmatter_chooses_model(text):
+               raise RenderError(
+                   f"claude {path} must not set model in its frontmatter: Reef's model binding chooses the model"
+               )
+
 The file
 ~~~~~~~~
 
@@ -679,56 +730,6 @@ Meta-Harness recipe registers its adapter ``terminus`` this way
 A deployment selects the adapter by its name: ``recipe.config.evolution.adapter: terminus``. Reef refuses to start
 with a name that it cannot load, and the message lists the names that it knows.
 
-What Reef does, and what the adapter does
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Reef's shared code does the same work for every adapter. The adapter supplies only data for it, and code only for
-what the data cannot state.
-
-.. list-table::
-   :header-rows: 1
-
-   * - Reef does, for every adapter
-     - The adapter supplies
-   * - Puts each file of the tree at the path of its kind, and refuses a path that no kind takes
-     - ``evolve``: the path where the agent reads each kind
-   * - Merges each config file: the defaults, then the tree's ``config/<target>.json``, then the model binding.
-       Writes the file as TOML, YAML, ``.env`` lines or JSON, by the suffix of its path.
-     - ``config``: the path and the ``defaults`` of each config file
-   * - Refuses a tree that sets a key that the binding writes, and a config that fails a check
-     - ``model``: the binding's templates. ``checks``: the conditions on each config file.
-   * - Moves the agent's directories into the run's root, keeps them writable, and reads the session log
-     - ``dirs`` and ``sessions``
-   * - Installs the pinned agent, and gives a client the files and the command of a layer
-     - ``install`` and ``run.layer``
-   * - Runs the steps of the renderer, in a fixed order, on the files of each step
-     - ``renderer``: code for what the file cannot state, such as a header that the agent needs on a skill
-
-Put a rule in the file when a check can state it. For example, Codex reads only the provider that the binding
-writes. ``adapter.yaml`` of ``codex`` states this as a check:
-
-.. code:: yaml
-
-   - key: model_providers
-     match: Each(Key(Eq("reef")))
-     reason: Reef's model binding chooses the model provider
-
-Claude Code can read a model from the frontmatter of a skill, and no check reads frontmatter. So the renderer of
-``claude`` refuses it in code, in a step of its ``ClaudeAdapterRenderer``
-(`render.py <../../reef/harness/adapters/claude/render.py>`__):
-
-.. code:: python
-
-   @staticmethod
-   def check_model_route(
-       configs: Mapping[str, Mapping[str, Any]], skills: Mapping[str, str], commands: Mapping[str, str]
-   ) -> None:
-       for path, text in {**skills, **commands}.items():
-           if frontmatter_chooses_model(text):
-               raise RenderError(
-                   f"claude {path} must not set model in its frontmatter: Reef's model binding chooses the model"
-               )
-
 Rules for an adapter
 ~~~~~~~~~~~~~~~~~~~~
 
@@ -759,7 +760,7 @@ Test the adapter as `tests/harness/ <../../tests/harness>`__ tests the built-in 
      - What it checks
    * - `test_harness_config_checks.py <../../tests/harness/test_harness_config_checks.py>`__
      - The file loads: ``load_descriptor`` parses each key and each match expression of ``checks``
-   * - `test_adapter_contract.py <../../tests/harness/test_adapter_contract.py>`__
+   * - `test_harness_adapter_contract.py <../../tests/harness/test_harness_adapter_contract.py>`__
      - Every built-in adapter meets the same checks: each kind renders at its path, a kind that it does not list
        is refused, skills and commands keep their text, only the binding writes the model route, the files stay
        below the root, and the install is pinned. A new built-in adapter adds its data to the fixtures there.
