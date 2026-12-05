@@ -89,7 +89,7 @@ from reef.harness.tree import HarnessTree
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.recipe import Recipe
 from reef.recipe.composite import CompositeRecipe
-from reef.storage.coordination.work_queue import NewWork, WorkItem
+from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkQueue
 from reef.storage.data.store import NewItem
 from reef.storage.data.tasks import files_digest
 from reef.storage.scenario.commits import CommitRecord
@@ -259,7 +259,7 @@ async def created(
     return next(row["artifact_id"] for row in artifacts["artifacts"] if row["active"])
 
 
-async def taken(queue: Any, worker_id: str = "w", kind: str = EVALUATION_ROLLOUT_KIND) -> WorkItem:
+async def taken(queue: WorkQueue, worker_id: str = "w", kind: str = EVALUATION_ROLLOUT_KIND) -> WorkItem:
     """The next item of ``kind`` that ``worker_id`` takes from the evaluations queue. A rollout enters the queue when
     the results thread settles its evaluation, so the take waits up to 10 seconds."""
     for _ in range(200):
@@ -3309,7 +3309,7 @@ def test_the_end_of_an_evaluation_keeps_its_progress_and_a_list_reads_no_rollout
             with dispatcher.locked_scenario("s") as current:
                 store = current.store.evaluations
                 store.keep_ended_progress(stored.evaluation_id, stored.finished_at + 1, {"total": 9})
-                assert store.ended_progress([stored.evaluation_id]) != {stored.evaluation_id: {"total": 9}}
+                assert store.ended_progress([stored.evaluation_id]) == {stored.evaluation_id: progress}
                 store.reopen(stored.evaluation_id)
                 assert store.ended_progress([stored.evaluation_id]) == {}
 

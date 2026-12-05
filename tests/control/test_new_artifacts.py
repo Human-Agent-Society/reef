@@ -61,6 +61,7 @@ def test_a_commit_that_publishes_a_checkpoint_reports_a_new_artifact(tmp_path: P
 @pytest.mark.parametrize(
     ("component", "selected", "expected"),
     [
+        (None, {"weights": "artifact:weights"}, [NewArtifact("s", "artifact:weights", None, "storage:snapshot")]),
         (
             "harness",
             {"weights": "artifact:carried", "harness": "artifact:new"},
