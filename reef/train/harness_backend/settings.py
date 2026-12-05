@@ -85,7 +85,7 @@ class EvolutionSettings(Settings):
         help=(
             "Model metadata by exact model name: context_window, a positive token count, and reasoning, a"
             " boolean. Reef binds it only for an adapter whose model binding writes {model_metadata}, such as"
-            " codex. Without an entry, Reef reads the metadata from the provider's /models."
+            " codex. Without an entry for the model, such an adapter's binding reads the provider's /models."
         ),
     )
     state_dir: str = config_option(
