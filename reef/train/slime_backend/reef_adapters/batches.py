@@ -88,9 +88,9 @@ def check_step_counts(step_counts: Sequence[int], global_batch_sizes: Sequence[i
                 f"optimizer step {step} of the rollout trains nothing: it has {rollouts} rollouts and "
                 f"{samples} samples, {without_loss} of them removed or fully masked, and 0 tokens with loss. "
                 "Check the settings that remove, select or mask samples: --rollout-sample-filter-path (the "
-                "samples that it removes), --dynamic-sampling-filter-path and --over-sampling-batch-size (the "
-                "groups that reach the rollout), --rollout-max-response-len and --rollout-max-context-len "
-                "(responses with no generated token), and --mask-offpolicy-in-partial-rollout"
+                "samples that it removes), --dynamic-sampling-filter-path (the groups that it keeps, from batches "
+                "of --over-sampling-batch-size prompts), --rollout-max-response-len (responses with no generated "
+                "token), and --mask-offpolicy-in-partial-rollout (tokens generated before a partial rollout resumed)"
             )
 
 

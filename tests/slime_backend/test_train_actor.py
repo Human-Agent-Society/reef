@@ -409,10 +409,11 @@ def test_a_step_whose_samples_are_all_removed_fails_before_it_trains(monkeypatch
         "--dynamic-sampling-filter-path",
         "--over-sampling-batch-size",
         "--rollout-max-response-len",
-        "--rollout-max-context-len",
         "--mask-offpolicy-in-partial-rollout",
     ):
         assert setting in str(failure.value)
+    # Slime keeps each prompt below --rollout-max-context-len, so that setting cannot empty a response.
+    assert "--rollout-max-context-len" not in str(failure.value)
     # The data-parallel ranks sum their counts: each holds a part of the step.
     assert reduced_groups == ["dp"]
 
