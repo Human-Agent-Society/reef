@@ -46,9 +46,10 @@ from reef.control.scenario.live_objects import (
     harness_models,
 )
 from reef.control.workers.served_models import wait_for_control_lease
+from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
 from reef.evaluation.service.trials import TrialObserver
-from reef.evaluation.service.worker import EvaluationRolloutWorker, LocalCandidateEndpoints, TaskTemplateWorker
+from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceSet
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime

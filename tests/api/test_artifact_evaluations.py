@@ -65,21 +65,23 @@ from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks import write_harbor_task
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate, activation_reference
+from reef.evaluation.service.endpoints import LocalCandidateEndpoints
+from reef.evaluation.service.messages import (
+    EVALUATION_ROLLOUT_KIND,
+    TASK_TEMPLATE_KIND,
+    EvaluationRollout,
+    item_position,
+    rollout_item_id,
+    template_item_id,
+)
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.worker import (
     AGENT_CALLS_METADATA,
-    EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
     RETRY_WAIT_METADATA,
-    TASK_TEMPLATE_KIND,
-    EvaluationRollout,
     EvaluationRolloutWorker,
-    LocalCandidateEndpoints,
     TaskTemplateWorker,
-    item_position,
-    rollout_item_id,
     rollout_of,
-    template_item_id,
 )
 from reef.execution.sandbox.task_environment import HARBOR_MODAL_ENVIRONMENT
 from reef.harness.adapters import get_adapter
