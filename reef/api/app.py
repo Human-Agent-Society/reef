@@ -277,10 +277,11 @@ def create_app(
     no verified router runtime; its owner publishes one and opens admission
     through the control application stored under ``CONTROL_APPLICATION``.
 
-    ``evaluations`` runs the artifact evaluations of the evaluation routes, and
-    the automatic ones while the app runs; None runs the routes' evaluations
+    ``evaluations`` runs the artifact evaluations of the evaluation write routes,
+    and the automatic ones while the app runs; None runs the routes' evaluations
     with reef-eval's Harbor lab and evaluates no new artifact. The evaluation
-    read routes read through an ``EvaluationReads`` with its ``results``.
+    read routes read through an ``EvaluationReads`` that the app makes with the
+    ``results`` of ``evaluations``.
     ``artifact_imports`` reads and holds artifact imports; None reads the
     built-in sources into the system's temporary directory.
     ``harness_inference_url`` is ``harness.inference_url``: where a client's harness layer sends its model calls.
