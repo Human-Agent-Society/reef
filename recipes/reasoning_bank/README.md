@@ -64,7 +64,7 @@ The [settings reference](../../docs/reference/configuration-settings.rst#harness
   deployment sets no `evolution.method.module`.
 - `evolution.method.config`: the fields of `ReasoningBankSettings` in [`algorithm.py`](algorithm.py): `judge_model`,
   `extract_model`, `success_score`, `max_items_per_trace`, `max_items` and `max_traces_per_step`.
-- `evolution.models`: a stronger judge or extractor, named in `judge_model` or `extract_model`. The default is the
+- `harness.models`: a stronger judge or extractor, named in `judge_model` or `extract_model`. The default is the
   served model, as in the paper.
 - `evolution.max_model_calls_per_step`: unset in the example, which sets no limit. A job makes at most two calls for
   each run: one to the judge for a run without a score, and one to the extractor. A job past the limit fails.

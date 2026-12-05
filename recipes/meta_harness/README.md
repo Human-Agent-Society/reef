@@ -32,7 +32,7 @@ To learn from live sessions, use [ACE](../ace/README.md) or [ReasoningBank](../r
 
 ## Requirements
 
-- A Reef checkout, the model under test, and a separate proposer model in `evolution.models`. No GPU.
+- A Reef checkout, the model under test, and a separate proposer model in `harness.models`. No GPU.
 - The Terminal-Bench example needs Linux, Python 3.12+, Git LFS, bubblewrap, an E2B key, and a
   [Terminal-Bench 2](https://github.com/harbor-framework/terminal-bench-2) checkout at the pinned revision.
   `pip install -e examples/terminal_bench` installs its `terminus` adapter.
@@ -63,7 +63,7 @@ none of them: the method class; `training_mode: manual`, so each `POST /reef/tra
 
 - `evolution.method.config`: the fields of `MetaHarnessSettings` in [`algorithm.py`](algorithm.py): `mode`,
   `model`, `components`, `max_files`, `max_runs` and `run_chars`.
-- `evolution.models.proposer`: the proposer. The method refuses the served model, and the recipe refuses a
+- `harness.models.proposer`: the proposer. The method refuses the served model, and the recipe refuses a
   deployment that does not declare the proposer.
 - `evolution.evaluation`: fixed `tasks` and a `scorer`. Keep the tasks fixed (no task collection), so that the
   scores of all candidates stay comparable.

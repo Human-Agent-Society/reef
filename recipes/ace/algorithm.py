@@ -44,7 +44,7 @@ class ACESettings(PluginSettings):
     """The config of ``ACE``.
 
     Values: ``model`` is a non-empty name that ``ACE.run`` looks up in ``Services.models``: ``served`` or an
-    ``evolution.models`` entry. ``sections`` holds one or more names; each name is non-empty text on one line, with single spaces, and no
+    ``harness.models`` entry. ``sections`` holds one or more names; each name is non-empty text on one line, with single spaces, and no
     two names are equal by ``normalized``. ``max_bullets`` ≥ 1 and ``prune_margin`` ≥ 1.
     ``max_traces_per_step`` ≥ 0, where 0 sets no limit.
     Purpose: ``ACE.from_config`` parses ``evolution.method.config`` into it; ``ACE.run`` reads it.
@@ -63,7 +63,7 @@ class ACESettings(PluginSettings):
     def __post_init__(self) -> None:
         sections = tuple(" ".join(section.split()) for section in self.sections)
         if not self.model.strip():
-            raise ValueError("model must name a model binding: served or an evolution.models entry")
+            raise ValueError("model must name a model binding: served or an harness.models entry")
         if not sections or not all(sections) or len({normalized(section) for section in sections}) < len(sections):
             raise ValueError("sections must be one or more names, each non-empty and different from the others")
         if self.max_bullets < 1 or self.prune_margin < 1:

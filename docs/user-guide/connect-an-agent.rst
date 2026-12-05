@@ -317,17 +317,13 @@ A harness recipe changes this tree from your reports, and serves each new versio
 What it needs
 ~~~~~~~~~~~~~
 
-- A deployment of a harness recipe. ``recipe.config.evolution.adapter`` names the agent of the deployment, and the
+- A deployment of a harness recipe. ``harness.adapter`` names the agent of the deployment, and the
   default is ``pi`` (`gepa.yaml <../../recipes/gepa/examples/aime/gepa.yaml>`__):
 
   .. code:: yaml
 
-     recipe:
-       implementation: recipes.gepa.recipe:GEPARecipe
-
-       config:
-         evolution:
-           adapter: pi
+     harness:
+       adapter: pi
 
 - A model behind Reef that answers the API of the agent: see `The adapters <#the-adapters>`__.
 - On your machine: Linux or macOS, Python 3.10 or later, and ``reef-client``. ``connect`` installs a missing agent
@@ -508,7 +504,7 @@ eight:
   upstream provider, set ``inference.upstream-api`` to that API. Its default is ``openai``, so a deployment for
   ``claude`` sets ``anthropic``, and one for ``codex`` sets ``responses``.
 - **Reef runs it for evaluations**: a harness recipe runs the agent on tasks to score a new harness. Reef
-  installs the version that the adapter pins, on the host of the runs, unless ``evolution.binary`` names a binary.
+  installs the version that the adapter pins, on the host of the runs, unless ``harness.binary`` names a binary.
 - The adapter also lists the kinds of file that Reef may change. Most adapters take rules, skills, commands and
   extensions. ``codex`` takes skills and commands only. ``native`` takes rules, skills, and the tools, hooks,
   graphs, agents and loop code of the loop. ``python`` takes the modules of the program.
@@ -728,7 +724,7 @@ Meta-Harness recipe registers its adapter ``terminus`` this way
    [project.entry-points."reef.harness_adapters"]
    terminus = "reef_terminus:descriptor"
 
-A deployment selects the adapter by its name: ``recipe.config.evolution.adapter: terminus``. Reef refuses to start
+A deployment selects the adapter by its name: ``harness.adapter: terminus``. Reef refuses to start
 with a name that it cannot load, and the message lists the names that it knows.
 
 Rules for an adapter
@@ -788,7 +784,7 @@ Limits
 - The command of one agent runs one scenario. A second ``connect`` for the same agent replaces the first.
 - OpenCode has no command that removes a plugin. After ``disconnect``, its plugin entry stays, and OpenCode skips
   the path that no longer exists.
-- ``evolution.adapter`` takes a name, not a class reference: an adapter of your own needs an installed package.
+- ``harness.adapter`` takes a name, not a class reference: an adapter of your own needs an installed package.
 - The tests run each real agent against a stand-in model, not against the model of a provider.
 
 Next steps

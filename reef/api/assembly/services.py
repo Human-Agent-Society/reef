@@ -40,10 +40,10 @@ from reef.api.assembly.server import (
     build_dispatcher,
     build_task_files,
     default_served_url,
+    harness_components,
     load_deployment,
     open_scenario_storage,
     open_service_coordination,
-    with_harness_components,
 )
 from reef.api.auth import evaluation_token_for
 from reef.api.inference.routed import ReplicaRecords, add_replica_routing
@@ -213,7 +213,7 @@ class TrainingApp(ServiceApp):
         runtime = live.runtime
         try:
             # The harness training component reads the served endpoint, so it is built after ``live`` has it.
-            live = with_harness_components(recipe, live, environ, runs_training=True)
+            live = harness_components(recipe, live, settings, environ, runs_training=True)
         except BaseException:
             close_runtimes(live.job_components(), runtime)
             raise

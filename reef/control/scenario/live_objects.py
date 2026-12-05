@@ -12,13 +12,14 @@ scenario, the default start, the check of an item start, and the models of a har
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from reef.artifact.components import ComponentChecks, ComponentSpec, ScenarioComponents
 from reef.artifact.repository import DefaultStart
 from reef.core.errors import ConfigError
+from reef.core.model_metadata import ModelMetadata
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding
 from reef.inference.interfaces import InferenceRuntime
@@ -35,6 +36,7 @@ from reef.train.component import (
     TrainingComponent,
     component_root,
 )
+from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,8 @@ class LiveObjects:
     - ``data_store`` keeps the data directory of each training job, or is ``None`` for no store.
     - ``served_endpoint`` is where this Reef answers inference itself, or ``None`` when a harness run calls the
       runtime's own endpoint.
+    - ``harness_models`` are the models of the harness runs (``harness_models``): the runtime as the model under
+      test and the deployment's named models, or ``None`` when the deployment evolves no harness.
 
     A value with a component has the facts of the same backend: the two have the same name. The facts write the
     default start of a new scenario and check a root and an import (``default_start``, ``check_root_start``,
@@ -96,6 +100,7 @@ class LiveObjects:
     harness_facts: TrainingBackendFacts | None = None
     data_store: DataStore | None = None
     served_endpoint: ServedEndpoint | None = None
+    harness_models: HarnessModels | None = None
 
     def __post_init__(self) -> None:
         if self.runtime is not None and not isinstance(self.runtime, InferenceRuntime):
@@ -121,6 +126,8 @@ class LiveObjects:
             raise TypeError(f"data_store must be a DataStore, got {type(self.data_store).__name__}")
         if self.served_endpoint is not None and not isinstance(self.served_endpoint, ServedEndpoint):
             raise TypeError(f"served_endpoint must be a ServedEndpoint, got {type(self.served_endpoint).__name__}")
+        if self.harness_models is not None and not isinstance(self.harness_models, HarnessModels):
+            raise TypeError(f"harness_models must be HarnessModels, got {type(self.harness_models).__name__}")
         if (
             self.training_component is not None
             and self.harness_component is not None
@@ -325,22 +332,32 @@ def check_root_start(recipe: Recipe, live: LiveObjects, root: ScenarioRoot) -> N
 
 
 def harness_models(
-    recipe: HarnessEvolutionRecipe, live: LiveObjects, *, component: str | None = None
+    settings: HarnessDeploymentSettings,
+    live: LiveObjects,
+    environ: Mapping[str, str],
+    *,
+    model_name: str | None,
+    component: str | None = None,
 ) -> HarnessModels:
-    """The models of the runs of the harness recipe ``recipe``: the runtime of ``live`` as the model under test,
-    behind the served endpoint of ``live`` when it has one, and the recipe's named models.
+    """The models of the harness runs of the deployment whose ``harness`` section is ``settings``: the runtime of
+    ``live`` as the model under test, behind the served endpoint of ``live`` when it has one, and the section's
+    named models, whose keys come from the entries or from the environment variables in ``environ`` that they name.
 
-    ``component`` names the snapshot component that the harness is when the recipe is a component of a composite;
-    the evaluation calls then name it, so that the snapshot's hooks for it stay out. ``None`` is a harness recipe
-    on its own.
+    ``model_name`` is the served model's name when the runtime names none. ``component`` names the snapshot
+    component that the harness is when the deployment's recipe is a composite; the evaluation calls then name it,
+    so that the snapshot's hooks for it stay out. ``None`` is a harness recipe on its own. Raise ``ConfigError``
+    for a model entry that ``ModelBinding.from_config`` or ``ModelMetadata.from_config`` refuses.
     """
     endpoint = live.served_endpoint
     return HarnessModels(
         runtime=live.runtime,
-        adapter=recipe.evolution.adapter,
-        model_name=recipe.model_name,
-        model_metadata=recipe.model_metadata,
-        named=recipe.models,
+        adapter=settings.adapter,
+        model_name=model_name,
+        model_metadata={name: ModelMetadata.from_config(entry) for name, entry in settings.model_metadata.items()},
+        named={
+            name: ModelBinding.from_config(entry, environ, where=f"harness.models.{name}")
+            for name, entry in settings.models.items()
+        },
         service_url=None if endpoint is None else endpoint.url,
         service_token=None if endpoint is None else endpoint.token,
         service_component=None if endpoint is None else component,
@@ -352,13 +369,16 @@ def harness_served_model(recipe: Recipe, live: LiveObjects, scenario: str, compo
     name and dialect (``HarnessModels.served``).
 
     ``None`` when the recipe evolves no harness in ``component``: a recipe other than a harness recipe, or a
-    composite whose component of that name is none. Raise ``RecipeConfigError`` when ``live`` has no runtime.
+    composite whose component of that name is none. Raise ``RecipeConfigError`` when ``live`` has no runtime or no
+    harness models.
     """
     harness = harness_recipe(recipe)
     if harness is None or harness[0] not in (None, component):
         return None
+    if live.harness_models is None:
+        raise RecipeConfigError("the deployment's harness models are not built: the deployment has no harness section")
     try:
-        return harness_models(harness[1], live, component=harness[0]).served(scenario)
+        return live.harness_models.served(scenario)
     except ConfigError as exc:
         raise RecipeConfigError(str(exc)) from exc
 

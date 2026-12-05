@@ -101,7 +101,7 @@ def test_the_weights_deployment_names_a_class_that_reef_accepts_at_each_plug_poi
 
 @pytest.mark.unit
 def test_the_harness_deployment_names_an_adapter_and_a_cloud_sandbox_class(monkeypatch, tmp_path) -> None:
-    evolution = loaded("harness.yaml", monkeypatch, tmp_path).recipe_settings["evolution"]
-    assert get_adapter(evolution["adapter"]).name == "pi"
-    executor = build_executor(evolution)
+    harness = loaded("harness.yaml", monkeypatch, tmp_path).harness_settings
+    assert harness is not None and get_adapter(harness["adapter"]).name == "pi"
+    executor = build_executor(harness)
     assert isinstance(executor, StandInRemoteExecutor) and executor.region == "eu"

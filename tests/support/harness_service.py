@@ -13,6 +13,7 @@ scenario's catalog rows, without the commits that only follow a job.
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import replace
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
-from tests.support.harness_jobs import head_of
+from tests.support.harness_jobs import head_of, objects_of
 from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
 
@@ -57,9 +58,9 @@ def harness_repository(tmp_path: Path) -> CachedRepositoryBackendFactory:
 
 
 def seed_root(recipe: HarnessEvolutionRecipe) -> ScenarioRoot:
-    """The root snapshot of a scenario created from ``recipe``'s default start, as a local tree under the recipe's
-    ``evolution.state_dir``."""
-    directory = Path(recipe.evolution.state_dir).expanduser() / ".seed-root"
+    """The root snapshot of a scenario created from ``recipe``'s default start, as a local tree in the temporary
+    directory, under the seed tree's checksum."""
+    directory = Path(tempfile.gettempdir()) / "reef-test-seed-roots" / recipe.seed.checksum()
     if not directory.is_dir():
         recipe.seed.write(directory)
     return ScenarioRoot(Artifact.local(directory), RootSource("default", inputs=recipe.default_start().inputs))
@@ -207,7 +208,7 @@ def job_backend(
         harness = next(built for built in dispatcher.job_components if isinstance(built, HarnessTrainingComponent))
     if not isinstance(harness, HarnessTrainingComponent):
         raise TypeError(f"trainer {trainer.scenario!r} submits no harness jobs")
-    return harness.backend_for(trainer.scenario, component)
+    return harness.backend_for(trainer.scenario, component, objects_of(harness))
 
 
 def run_step(scenario: Scenario, suffix: str) -> TrainingCommit:

@@ -144,7 +144,7 @@ in place of the failed one costs extra.
 not bundle it. `pip install -e .` in this directory registers it as
 `terminus` on the `reef.harness_adapters` entry point group, and installs the
 `reef-terminus` runner that its runs launch. A deployment then names it
-with `evolution.adapter: terminus`, as `terminal_bench.yaml` does. The runner
+with `harness.adapter: terminus`, as `terminal_bench.yaml` does. The runner
 writes one trial file per run, and `reef_terminus.trajectory.TrialReader`,
 the adapter's `sessions` reader, reads it back.
 
@@ -215,7 +215,7 @@ To run tasks in a remote Harbor environment, use the sandbox executor and
 pass the switch and the credentials into it. For E2B:
 
 ``yaml
-evolution:
+harness:
   executor: sandbox
   sandbox:
     egress_hosts: [api.e2b.dev]

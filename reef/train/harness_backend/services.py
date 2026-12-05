@@ -101,7 +101,7 @@ class JobServices(Services):
 
     def run_agent(self, prompt: str, *, tree: HarnessTree, model: str) -> AgentOutcome:
         if self.agent_execution is None:
-            raise RuntimeError("no coding agent runs for this method: it needs runs_agent and evolution.agent")
+            raise RuntimeError("no coding agent runs for this method: it needs runs_agent and harness.agent")
         return run_agent(self.agent_execution, self.workspace, self, prompt, tree=tree, model=model)
 
 

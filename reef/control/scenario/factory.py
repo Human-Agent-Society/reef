@@ -257,7 +257,8 @@ def recovered_trainer_states(
 def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
     """The spec of the one trainer of ``recipe``, which is not a composite, on the objects of ``live``.
 
-    - A ``HarnessEvolutionRecipe`` submits each step as a job of ``live.harness_component``.
+    - A ``HarnessEvolutionRecipe`` submits each step as a job of ``live.harness_component``, with its
+      ``parameters_by_kind``: the method, the evaluation and the limits of each job.
     - A ``WeightTrainingRecipe`` submits jobs to ``live.training_component``, with its ``parameters_by_kind`` for
       the ``algorithm_backend`` of ``live.training_facts``.
       In a dispatcher's ``live``, both are the jobs queue's views (``reef.train.service.worker.JobQueueComponent``).
@@ -277,6 +278,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
                 "reef.api.assembly.server.with_harness_components"
             )
         job_component = live.harness_component
+        job_parameters = recipe.parameters_by_kind()
     elif isinstance(recipe, WeightTrainingRecipe):
         if type(recipe).pipeline_spec().jobs is NoJobData:
             raise TypeError(

@@ -26,7 +26,7 @@ class HarnessModels:
     has none; ``model_name`` names its model when the runtime names none. ``adapter`` names the harness adapter, and
     ``model_metadata`` the configured metadata by model name, which ``served`` binds only for an adapter whose model
     templates write ``{model_metadata}`` (``writes_model_metadata``). ``named`` are the method's own models
-    (``evolution.models``), none named ``served``. ``service_url`` is the base URL at which
+    (``harness.models``), none named ``served``. ``service_url`` is the base URL at which
     this Reef answers inference, ``None`` when a run calls the runtime's own endpoint; ``service_token`` is a bearer
     token that the service accepts, and ``service_component`` names the snapshot component that the harness is when
     the snapshot has several.

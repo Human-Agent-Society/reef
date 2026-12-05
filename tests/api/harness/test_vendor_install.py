@@ -182,7 +182,7 @@ def test_a_vendor_install_that_lands_no_binary_points_at_the_manual_escape_hatch
     log = tmp_path / "npm.log"
     on_path(_npm_shim(tmp_path, log))
 
-    with pytest.raises(VendorInstallError, match=r"evolution\.binary"):
+    with pytest.raises(VendorInstallError, match=r"harness\.binary"):
         resolve_binary(get_adapter("pi"), prefix=tmp_path / "prefix")
 
 

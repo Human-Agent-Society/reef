@@ -13,14 +13,6 @@ recipe:
 
   config:
     evolution:
-      adapter: pi
-      # The recipe's method, recipes.beta.reefine:ReefineMethod, answers each request. A coding agent (pi) does
-      # it: the agent edits the step's tree, runs the changed harness to prove it, and stops. Jailed with
-      # bubblewrap and pasta where the host has them; without them the served model answers in text, unless
-      # agent.sandbox (or REEF_AGENT_SANDBOX) is a cloud sandbox (e2b with E2B_API_KEY, or modal with Modal's
-      # token), or none, which runs the agent unisolated (trusted clients only).
-      agent:
-        timeout_s: 1800
       # The method's own settings. trial_timeout_s bounds each trial of the agent.
       # multimodal is the gateway for images, embeddings, speech and decisions: the agent's trials reach it with
       # its key, unrecorded. The key is REEF_MULTIMODAL_API_KEY or
@@ -32,13 +24,8 @@ recipe:
           multimodal:
             preset: openrouter
             api_key: ${REEF_MULTIMODAL_API_KEY}
-      # Each step's workspace (its tree, material, calls and output) and the history of every candidate, one
-      # directory per scenario. It stays outside the
-      # checkout: with agent.sandbox none the agent works in a step's directory, and pi reads every AGENTS.md
-      # and CLAUDE.md in the directories above it.
-      state_dir: ~/.reef/reefine/harness
       # No binary: at startup reef installs the descriptor's pinned pi under
-      # ~/.local/share/reef-harness/pi. Set evolution.binary to a path to use an install of your own instead.
+      # ~/.local/share/reef-harness/pi. Set harness.binary to a path to use an install of your own instead.
       evaluation:
         # The recipe's policy is the floor, and its scorer grades the health task. The floor runs the candidate
         # alone on the health task and publishes it when the task passes: it checks that the tree still works
@@ -52,6 +39,21 @@ recipe:
       # No seed: the first tree is the recipe's own (recipes/beta/reefine/seed), the starter skill.
     # One step per request and no failure driven step between them: the measurement counts a step per request.
     training-mode: manual
+
+harness:
+  adapter: pi
+  # The recipe's method, recipes.beta.reefine:ReefineMethod, answers each request. A coding agent (pi) does
+  # it: the agent edits the step's tree, runs the changed harness to prove it, and stops. Jailed with
+  # bubblewrap and pasta where the host has them; without them the served model answers in text, unless
+  # agent.sandbox (or REEF_AGENT_SANDBOX) is a cloud sandbox (e2b with E2B_API_KEY, or modal with Modal's
+  # token), or none, which runs the agent unisolated (trusted clients only).
+  agent:
+    timeout_s: 1800
+  # Each step's workspace (its tree, material, calls and output) and the history of every candidate, one
+  # directory per scenario. It stays outside the
+  # checkout: with agent.sandbox none the agent works in a step's directory, and pi reads every AGENTS.md
+  # and CLAUDE.md in the directories above it.
+  state_dir: ~/.reef/reefine/harness
 
 # An evolved extension runs in pi's process with your privileges, so a person activates it.
 activation:

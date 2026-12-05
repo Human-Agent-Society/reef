@@ -31,9 +31,10 @@ from reef.train.harness_backend import HarnessAlgorithm
 class ACERecipe(HarnessEvolutionRecipe):
     """ACE: a playbook of lessons in the agent's rules, grown from the agent's own runs.
 
-    Values: the fields of ``HarnessEvolutionRecipe``; the recipe adds none. Every value also meets two conditions,
-    which ``__post_init__`` checks: the tree of ``evolution.adapter`` takes the file ``rules.md``, and the
-    ``model`` of ``evolution.method.config`` is ``served`` or the name of an ``evolution.models`` entry.
+    Values: the fields of ``HarnessEvolutionRecipe``; the recipe adds none. Every value also meets a condition,
+    which ``__post_init__`` checks: the tree of the deployment's adapter takes the file ``rules.md``. The ``model``
+    of ``evolution.method.config`` is ``served`` or the name of an entry of the deployment's ``harness.models``,
+    which the method's model calls check when a job runs.
     Purpose: a deployment selects it as ``recipes.ace.recipe:ACERecipe``. A client reports each session of the
     agent. Each report becomes one trace, and each trace starts one job: ``ACE.run`` reflects on the run and
     writes the playbook into ``rules.md``. Each playbook that passes the tree check is kept, and no task runs.
@@ -59,22 +60,17 @@ class ACERecipe(HarnessEvolutionRecipe):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        adapter = self.evolution.adapter
+        adapter = self.adapter
         if get_adapter(adapter).layout.locate(RULES_FILE) is None:
             raise RecipeConfigError(
                 f"ACE writes its playbook into {RULES_FILE}, and the {adapter} harness tree takes no such file: "
-                "set evolution.adapter to an adapter whose tree has rules"
+                "set harness.adapter to an adapter whose tree has rules"
             )
         try:
             reference = HarnessAlgorithm.reference(self.evolution.method, setting="evolution.method")
-            settings = ACESettings.parse(reference.config, plugin_class=ACE)
+            ACESettings.parse(reference.config, plugin_class=ACE)
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
-        if settings.model != "served" and settings.model not in self.models:
-            raise RecipeConfigError(
-                f"evolution.method.config.model names {settings.model!r}, which is neither served nor an "
-                "evolution.models entry"
-            )
 
 
 __all__ = ["ACERecipe"]

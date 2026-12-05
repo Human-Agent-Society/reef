@@ -21,7 +21,7 @@ The agent holds no credential. Online model and provider calls go through a
 loopback gateway (:mod:`recipes.beta.reefine.agent_gateway`) that spends from
 the job's model-call budget and records into the job's ``calls.json``. Its
 isolation is the executor that the deployment's agent settings name
-(``evolution.agent.sandbox``). Scripted trials use a fixed local
+(``harness.agent.sandbox``). Scripted trials use a fixed local
 model in that same executor.
 """
 
@@ -97,7 +97,7 @@ AGENT_PROMPT = prompt("agent_request")
 class ReefineAgent:
     """Where Reefine's agent runs, for how long, and the multimodal gateway its trials reach.
 
-    Values: ``execution`` is ``evolution.agent`` bound to pi: the isolation
+    Values: ``execution`` is ``harness.agent`` bound to pi: the isolation
     the agent and its trials run under, pi's binary there, and the time limit
     of the whole agent run. ``trial_timeout_s`` > 0 bounds each trial.
     ``provider`` is the deployment's multimodal gateway, ``None`` for none.

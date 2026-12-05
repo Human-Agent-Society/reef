@@ -24,7 +24,7 @@
 name: opencode
 binary: opencode
 # The vendor's install channel at the pinned version. Harness evolution startup
-# installs it for the runs unless evolution.binary names a binary.
+# installs it for the runs unless harness.binary names a binary.
 install:
   kind: npm
   package: "opencode-ai"

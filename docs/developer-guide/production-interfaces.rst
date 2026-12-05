@@ -9,7 +9,7 @@ which base class a class of your own extends.
 `Run Reef in production <../user-guide/production.rst>`__ is the task guide for the same choices.
 
 .. figure:: ../assets/production-interfaces-light.svg
-   :alt: The plug points of a Reef deployment around its six services. Any client calls inference with POST /v1/chat/completions and control with POST /reef/report. A coding agent connects to the harness service with reef-client harness connect. Each plug point has a setting and a base class. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: evolution.executor, RemoteExecutor. The harness service gives the tree of the harness adapter: evolution.adapter, AdapterDescriptor. Every service reads and writes the stores: storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
+   :alt: The plug points of a Reef deployment around its six services. Any client calls inference with POST /v1/chat/completions and control with POST /reef/report. A coding agent connects to the harness service with reef-client harness connect. Each plug point has a setting and a base class. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: harness.executor, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Every service reads and writes the stores: storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
 
 .. list-table::
    :header-rows: 1
@@ -41,12 +41,12 @@ which base class a class of your own extends.
      - ``ActivationRule``
    * - `Sandbox <#sandbox>`__
      - evaluation, training
-     - ``environment`` of an evaluation; ``recipe.config.evolution.executor``
+     - ``environment`` of an evaluation; ``harness.executor``
      - Docker, E2B, Modal; the host, bubblewrap, Seatbelt
      - ``RemoteExecutor``
    * - `Harness adapter <#harness-adapter>`__
      - training, evaluation, harness
-     - ``recipe.config.evolution.adapter``
+     - ``harness.adapter``
      - ``claude``, ``codex``, ``dsh``, ``hermes``, ``native``, ``opencode``, ``pi``, ``python``
      - An ``adapter.yaml``, loaded as an ``AdapterDescriptor``
    * - `Storage <#storage>`__
@@ -776,8 +776,8 @@ the program of a harness run.
 **Who calls it, and when.** Two services start sandboxes:
 
 - The evaluation service runs each rollout of an evaluation in one Harbor environment: Docker, E2B or Modal.
-- The training service runs the evaluation runs of a harness recipe (``evolution.executor``) and the coding agent
-  of a harness method (``evolution.agent.sandbox``) on a program executor.
+- The training service runs the evaluation runs of a harness recipe (``harness.executor``) and the coding agent
+  of a harness method (``harness.agent.sandbox``) on a program executor.
 
 **Select it.** An evaluation names its environment in the request: ``"environment": "e2b"`` in the body of
 ``POST /reef/scenarios/{scenario}/evaluations``; the default is ``docker``. A harness recipe names its executor in
@@ -786,19 +786,16 @@ the deployment file, with the executor's options in ``sandbox``
 
 .. code:: yaml
 
-   recipe:
-     implementation: reef.recipe.harness:HarnessEvolutionRecipe
-     config:
-       evolution:
-         # The harness adapter: a built-in name, or a name of the reef.harness_adapters entry point group.
-         adapter: pi
-         # Where the evaluation runs execute: local, sandbox, e2b, modal, or a RemoteExecutor class.
-         executor: tests.support.remote_sandbox_plugin:StandInRemoteExecutor
-         # The options of the executor: its from_config gets this section.
-         sandbox:
-           region: eu
+   harness:
+     # The harness adapter: a built-in name, or a name of the reef.harness_adapters entry point group.
+     adapter: pi
+     # Where the evaluation runs execute: local, sandbox, e2b, modal, or a RemoteExecutor class.
+     executor: tests.support.remote_sandbox_plugin:StandInRemoteExecutor
+     # The options of the executor: its from_config gets this section.
+     sandbox:
+       region: eu
 
-``evolution.agent.sandbox`` selects the sandbox of the coding agent in the same way. It takes ``bwrap``,
+``harness.agent.sandbox`` selects the sandbox of the coding agent in the same way. It takes ``bwrap``,
 ``seatbelt``, ``none``, ``e2b``, ``modal`` or a class reference; unset, it is the local sandbox of the host,
 where the host has one.
 One evaluation process holds ``evaluation.max-sandboxes`` sandboxes at once (4 by default), in any environment.
@@ -974,20 +971,16 @@ agent reaches the model, how a run starts it, and where it writes its sessions.
 **Who calls it, and when.** The training and evaluation services render the harness tree for the agent, and run
 the agent on each task. The harness service gives the rendered tree to the clients that connect.
 
-**Select it.** ``recipe.config.evolution.adapter`` names the adapter; the default is ``pi``
+**Select it.** ``harness.adapter`` names the adapter; the default is ``pi``
 (`gepa.yaml <../../recipes/gepa/examples/aime/gepa.yaml>`__):
 
 .. code:: yaml
 
-   recipe:
-     implementation: recipes.gepa.recipe:GEPARecipe
-
-     config:
-       evolution:
-         adapter: pi
+   harness:
+     adapter: pi
 
 **Built in.** Reef installs the pinned version of each agent on the host that runs the runs, unless
-``evolution.binary`` names a binary. No adapter needs an install extra of Reef. The workflow ``harness-smoke``
+``harness.binary`` names a binary. No adapter needs an install extra of Reef. The workflow ``harness-smoke``
 runs the tests of the six real agents when a pull request changes the harness code.
 
 .. list-table::
@@ -1166,7 +1159,7 @@ example of the Meta-Harness recipe registers its adapter ``terminus`` this way
 
 **Limits and open gaps.**
 
-- ``evolution.adapter`` takes a name, not a class reference: an adapter of your own needs an installed package
+- ``harness.adapter`` takes a name, not a class reference: an adapter of your own needs an installed package
   with the entry point.
 - ``reef-client harness connect`` works with the four adapters that declare ``run.layer``: ``claude``, ``codex``,
   ``opencode`` and ``pi``.

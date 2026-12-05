@@ -5,7 +5,6 @@ Reef's inference service relays no multimodal call; only the agent's trials reac
 
 from __future__ import annotations
 
-
 import pytest
 
 from recipes.beta.reefine.multimodal import MultimodalSettings
@@ -23,7 +22,7 @@ def test_multimodal_settings_read_the_preset_address_and_key() -> None:
         "sk-or",
     )
     assert "sk-or" not in repr(settings)
-    # A variable instead, as evolution.models take one; a literal wins.
+    # A variable instead, as harness.models take one; a literal wins.
     assert MultimodalSettings.from_config({"api_key_env": "MM_KEY"}, {"MM_KEY": "sk-env"}).api_key == "sk-env"
     assert (
         MultimodalSettings.from_config({"api_key": "sk-lit", "api_key_env": "MM_KEY"}, {"MM_KEY": "x"}).api_key
@@ -52,7 +51,6 @@ def test_the_method_settles_its_gateway_key_against_the_served_model() -> None:
         "evolution": {
             "evaluation": {"tasks": ["[health] reply reef-ok"]},
             "method": {"config": {"multimodal": {"preset": "openrouter"}}},
-            "agent": None,
         }
     }
     recipe = load_recipe(ReefineRecipe, settings, {})

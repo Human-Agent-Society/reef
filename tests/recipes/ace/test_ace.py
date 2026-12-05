@@ -8,18 +8,21 @@ example deployment, and the deployments that the recipe refuses.
 
 from __future__ import annotations
 
-import dataclasses
 import json
 from pathlib import Path
 
 import pytest
+import yaml
 from tests.support.harness_jobs import (
     PI_SEED,
+    TEST_METHOD,
     TreeArtifacts,
     build_harness_backend,
     configured_component,
     configured_live,
     job_services,
+    objects_of,
+    rebuilt_recipe,
     with_harness_component,
 )
 from tests.support.harness_methods import QueueChat
@@ -39,7 +42,7 @@ from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.loading import build_recipe, load_recipe
 from reef.samples.traces import TraceSamples
 from reef.train.harness_backend import HarnessJob, Workspace
-from reef.train.harness_backend.settings import EvolutionSettings
+from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import JobOutput
 from reef.train.jobs.traces import TraceJobData
@@ -127,12 +130,17 @@ def test_two_steps_grow_the_playbook_that_pi_serves_with_no_run(tmp_path: Path) 
         curation(add("Common mistakes to avoid", "Do not report a fix before the tests pass.")),
     )
     recipe = HarnessEvolutionRecipe(
-        evolution=EvolutionSettings(state_dir=str(tmp_path / "harness")),
+        evolution=EvolutionSettings(method=TEST_METHOD),
         evaluation_settings=EvaluationSettings(policy="none"),
         seed=PI_SEED,
+    )
+    live = with_harness_component(
+        recipe,
+        ACE(ACESettings(model="ace")),
+        score=None,
+        deployment=HarnessDeploymentSettings(state_dir=str(tmp_path / "harness")),
         models={"ace": chat},
     )
-    live = with_harness_component(recipe, ACE(ACESettings(model="ace")), score=None)
     artifacts = TreeArtifacts(recipe.seed)
     backend = build_harness_backend(recipe, live, "demo", artifacts)
     # The first trace has no score and no feedback: ACE needs no correct answer.
@@ -289,10 +297,10 @@ def test_the_example_serves_ace_on_pi_with_no_evaluation(monkeypatch: pytest.Mon
     assert "module" not in config["evolution"]["method"] and "evaluation" not in config["evolution"]
     recipe = build_recipe(config["implementation"], {}, config=config)
     assert isinstance(recipe, ACERecipe)
-    component = configured_component(recipe)
-    assert isinstance(component.method, ACE)
-    assert component.method.settings == ACESettings(max_bullets=100, prune_margin=2)
-    assert (recipe.evolution.adapter, recipe.evaluation_settings.policy, component.scorer) == ("pi", "none", None)
+    component = configured_component(recipe, harness=yaml.safe_load(EXAMPLE.read_text())["harness"])
+    assert isinstance(objects_of(component).method, ACE)
+    assert objects_of(component).method.settings == ACESettings(max_bullets=100, prune_margin=2)
+    assert (recipe.adapter, recipe.evaluation_settings.policy, objects_of(component).scorer) == ("pi", "none", None)
     assert set(recipe.seed.files) == {"rules.md"}
 
 
@@ -307,25 +315,24 @@ def test_the_recipe_class_names_one_class_for_each_service() -> None:
     assert (ACERecipe.samples, ACERecipe.jobs, recipe.training_mode) == (TraceSamples, TraceJobData, "auto")
     # training: the recipe's method, with the settings' defaults.
     component = configured_component(recipe)
-    assert ACERecipe.algorithm is ACE and type(component.method) is ACE
-    assert component.method.settings == ACESettings()
+    assert ACERecipe.algorithm is ACE and type(objects_of(component).method) is ACE
+    assert objects_of(component).method.settings == ACESettings()
     # evaluation: each valid playbook is kept, and no task runs.
-    assert ACERecipe.evaluation is NoEvaluationPolicy and recipe.harness_settings().policy is NoEvaluationPolicy
-    assert (recipe.evaluation_settings.policy, component.scorer) == ("none", None)
+    assert ACERecipe.evaluation is NoEvaluationPolicy and recipe.publication_policy() is NoEvaluationPolicy
+    assert (recipe.evaluation_settings.policy, objects_of(component).scorer) == ("none", None)
 
 
 def test_a_reported_run_grows_the_playbook_through_the_recipe_class(tmp_path: Path) -> None:
     PI_SEED.write(tmp_path / "seed")
-    evolution = {
-        "seed": str(tmp_path / "seed"),
+    evolution = {"seed": str(tmp_path / "seed"), "method": {"config": {"model": "reflector"}}}
+    harness = {
         "state_dir": str(tmp_path / "harness"),
-        "method": {"config": {"model": "reflector"}},
         "models": {"reflector": {"url": "http://127.0.0.1:9", "model": "m"}},
     }
-    recipe = load_recipe(ACERecipe, {"evolution": evolution}, {})
+    recipe = load_recipe(ACERecipe, {"evolution": evolution, "harness": harness}, {})
     chat = QueueChat(reflection(), curation(add("Others", "Check the exit code of each command.")))
-    recipe = dataclasses.replace(recipe, models={"reflector": chat})
-    dispatcher = harness_dispatcher(tmp_path, recipe, configured_live(recipe), hold_local_cycles=True)
+    recipe, live = rebuilt_recipe(recipe, configured_live(recipe, harness=harness), models={"reflector": chat})
+    dispatcher = harness_dispatcher(tmp_path, recipe, live, hold_local_cycles=True)
     try:
         scenario = dispatcher.get_or_create_scenario("sessions")
         # samples and control: one report is one trace, and one trace starts one job.
@@ -343,21 +350,14 @@ def test_a_reported_run_grows_the_playbook_through_the_recipe_class(tmp_path: Pa
 
 
 def test_the_recipe_refuses_a_deployment_on_which_ace_cannot_run() -> None:
-    def load(**evolution: object) -> HarnessEvolutionRecipe:
-        recipe = load_recipe(ACERecipe, {"evolution": evolution}, {})
+    def load(harness: dict[str, object] | None = None, **evolution: object) -> HarnessEvolutionRecipe:
+        recipe = load_recipe(ACERecipe, {"evolution": evolution, "harness": harness or {}}, {})
         assert isinstance(recipe, ACERecipe)
         return recipe
 
     # The playbook is a block of rules.md, and the codex tree has no rules.
     with pytest.raises(RecipeConfigError, match="the codex harness tree takes no such file"):
-        load(adapter="codex")
-    # The Reflector's and the Curator's model is the served model or a model that the deployment declares.
-    with pytest.raises(RecipeConfigError, match=r"'reflector', which is neither served nor an evolution\.models"):
-        load(method={"config": {"model": "reflector"}})
-    declared = load(
-        method={"config": {"model": "reflector"}}, models={"reflector": {"url": "http://127.0.0.1:9", "model": "m"}}
-    )
-    assert set(declared.models) == {"reflector"}
+        load({"adapter": "codex"})
     with pytest.raises(RecipeConfigError, match="max_bullets and prune_margin must be at least 1"):
         load(method={"config": {"max_bullets": 0}})
     with pytest.raises(RecipeConfigError, match="ACERecipe runs the method ACE"):
@@ -366,4 +366,4 @@ def test_the_recipe_refuses_a_deployment_on_which_ace_cannot_run() -> None:
     selecting = load(
         evaluation={"policy": "floor", "tasks": ["t"], "scorer": "tests.support.harness_jobs:FixedScorer"}
     )
-    assert selecting.evaluation_settings.policy == "floor" and selecting.harness_settings().policy is None
+    assert selecting.evaluation_settings.policy == "floor" and selecting.publication_policy() is None

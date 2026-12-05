@@ -135,10 +135,10 @@ def test_build_executor_builds_a_provider_that_a_reference_names() -> None:
 @pytest.mark.parametrize(
     ("reference", "message"),
     [
-        ("tests.support.remote_sandbox_plugin:Missing", "cannot import evolution.executor"),
+        ("tests.support.remote_sandbox_plugin:Missing", "cannot import harness.executor"),
         ("tests.support.remote_sandbox_plugin:RemoteExecutor", "names an abstract class"),
         ("reef.execution.sandbox.process:LocalExecutor", "must name a class that inherits RemoteExecutor"),
-        ("no_such_package:Provider", "cannot import evolution.executor"),
+        ("no_such_package:Provider", "cannot import harness.executor"),
     ],
 )
 def test_build_executor_refuses_a_reference_without_a_usable_provider(reference: str, message: str) -> None:

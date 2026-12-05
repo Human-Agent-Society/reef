@@ -1,7 +1,7 @@
 """What the harness backend states from its settings alone, without a method, an executor or a component.
 
-``HarnessFacts`` reads the seed tree and the adapter of ``HarnessSettings``. ``HarnessTrainingComponent`` holds the
-value and answers from it.
+``HarnessFacts`` reads the adapter of the deployment's ``harness`` section (``HarnessDeploymentSettings``).
+``HarnessTrainingComponent`` holds the value and answers from it.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.storage.data.job_data import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
-from reef.train.harness_backend.settings import HarnessSettings
+from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 #: The name of the harness training component, which its jobs carry.
 HARNESS_COMPONENT = "harness"
@@ -31,39 +31,39 @@ HARNESS_COMPONENT = "harness"
 
 @dataclass(frozen=True)
 class HarnessFacts(TrainingBackendFacts):
-    """The facts of one harness evolution deployment: its seed tree and its adapter.
+    """The facts of one harness evolution deployment: its adapter.
 
-    Values: ``seed`` is the first tree of a new scenario. ``descriptor`` is the adapter that the trees render for.
+    Values: ``descriptor`` is the adapter that the trees render for.
 
     The members are those of ``TrainingBackendFacts``. A snapshot is a tree, so ``artifact_format`` is None. The
     component keeps the state of each scenario component apart, so scenarios share it; the jobs of one scenario
     run one at a time. The backend declares no parameters schema. ``check_tree(tree)`` raises ``ValueError`` for a
     tree that fails the adapter's validation; ``tree_in(directory)`` is the checked tree of the snapshot in
     ``directory``, its text files without the repository's own files (``TextFileTree``). ``default_start`` is
-    the seed tree's files, as ``HarnessEvolutionRecipe.default_start`` gives them. ``check_root_start`` and
+    the empty tree: the seed tree belongs to the recipe, and a scenario starts from the recipe's
+    (``HarnessEvolutionRecipe.default_start``). ``check_root_start`` and
     ``check_import_start`` accept files that are a tree that passes ``check_tree``. ``check_artifact`` accepts
     files that decode as such a tree, with nothing left to check on a service.
 
-    Purpose: ``from_settings`` makes one from the deployment's ``HarnessSettings``; ``HarnessTrainingComponent``
-    makes one from the same settings and answers from it.
+    Purpose: ``from_settings`` makes one from the deployment's ``harness`` section; ``HarnessTrainingComponent``
+    makes one from the same section and answers from it.
     """
 
-    seed: HarnessTree
     descriptor: AdapterDescriptor
 
     def __post_init__(self) -> None:
-        if not isinstance(self.seed, HarnessTree) or not isinstance(self.descriptor, AdapterDescriptor):
-            raise TypeError("HarnessFacts holds a HarnessTree and an AdapterDescriptor")
+        if not isinstance(self.descriptor, AdapterDescriptor):
+            raise TypeError("HarnessFacts holds an AdapterDescriptor")
 
     @classmethod
-    def from_settings(cls, settings: HarnessSettings) -> Self:
-        """The facts of the deployment whose configuration is ``settings``; ``ConfigError`` when
-        ``evolution.adapter`` names no adapter."""
+    def from_settings(cls, settings: HarnessDeploymentSettings) -> Self:
+        """The facts of the deployment whose ``harness`` section is ``settings``; ``ConfigError`` when
+        ``harness.adapter`` names no adapter."""
         try:
-            descriptor = get_adapter(settings.evolution.adapter)
+            descriptor = get_adapter(settings.adapter)
         except DescriptorError as exc:
             raise ConfigError(str(exc)) from exc
-        return cls(settings.seed, descriptor)
+        return cls(descriptor)
 
     @property
     def name(self) -> str:
@@ -83,11 +83,11 @@ class HarnessFacts(TrainingBackendFacts):
 
     @property
     def default_start_inputs(self) -> Mapping[str, str]:
-        return {"seed": self.seed.checksum()}
+        return {"seed": HarnessTree({}).checksum()}
 
     def default_start(self) -> DefaultStart:
-        """The seed tree's files; the empty seed makes a root with no files."""
-        return DefaultStart(files=dict(self.seed.files), inputs=self.default_start_inputs)
+        """The empty tree: a root with no files."""
+        return DefaultStart(files={}, inputs=self.default_start_inputs)
 
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
         return None

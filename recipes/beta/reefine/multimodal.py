@@ -94,7 +94,7 @@ class MultimodalSettings:
         """``{preset, url, api_key}``: the preset (``openrouter`` by default), the gateway's address when not the
         preset's, and its key, as ``inference.upstream_api_key`` takes the chat key (``${REEF_MULTIMODAL_API_KEY}``
         in the serve config, or ``--recipe.config.evolution.method.config.multimodal.api_key`` on the command
-        line); empty is no key. ``api_key_env`` names a variable instead, as for ``evolution.models``. No section
+        line); empty is no key. ``api_key_env`` names a variable instead, as for ``harness.models``. No section
         is no settings."""
         if section is None:
             return None

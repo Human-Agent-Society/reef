@@ -548,8 +548,8 @@ PLUG_POINTS = [
     ("inference", "Serving runtime", "inference.serving", "RuntimeFactory", 0),
     ("control", "Activation rule", "activation", "ActivationRule", 1),
     ("training", "Training backend", "training.backend", "TrainingDeployment", 2),
-    ("evaluation", "Sandbox", "evolution.executor", "RemoteExecutor", 3),
-    ("harness", "Harness adapter", "evolution.adapter", "AdapterDescriptor", 5),
+    ("evaluation", "Sandbox", "harness.executor", "RemoteExecutor", 3),
+    ("harness", "Harness adapter", "harness.adapter", "AdapterDescriptor", 5),
 ]
 # The band under the three columns: the stores. (name, the setting, the base class)
 STORES = [
@@ -573,8 +573,8 @@ def production_interfaces(theme: str, fonts) -> str:
         "connects to the harness service with reef-client harness connect. On the right, each plug point has a "
         "setting and a base class. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control "
         "calls the activation rule: activation, ActivationRule. Training calls the training backend: "
-        "training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: evolution.executor, "
-        "RemoteExecutor. The harness service gives the tree of the harness adapter: evolution.adapter, "
+        "training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: harness.executor, "
+        "RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, "
         "AdapterDescriptor. Below, every service reads and writes the stores: storage.record-backend, "
         "ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, "
         "DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.",

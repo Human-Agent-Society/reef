@@ -66,13 +66,13 @@ class EvaluationContext:
     """Everything a run's score depends on besides the tree and the task.
 
     Values: ``model`` is the served model. ``named_models`` pairs each name of
-    ``evolution.models`` with its model, sorted by name, each name once: a
+    ``harness.models`` with its model, sorted by name, each name once: a
     judge scorer reads these models. ``adapter`` and ``adapter_version`` name
     the harness adapter and its pinned version (``None`` for an adapter
     without one); ``binary`` is the deployment's own harness binary
-    (``evolution.binary``), ``None`` when the pinned one runs. ``executor`` is
-    the run executor's configuration (``evolution.executor`` and
-    ``evolution.sandbox``) as one canonical JSON text, which only ``key``
+    (``harness.binary``), ``None`` when the pinned one runs. ``executor`` is
+    the run executor's configuration (``harness.executor`` and
+    ``harness.sandbox``) as one canonical JSON text, which only ``key``
     reads. ``scorer`` names the scorer class and its configuration.
     ``task_timeout_s``, a finite number above 0, and ``forbid_residue``
     are the run settings.
@@ -168,7 +168,7 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
     is this adapter with a rendered tree as its plugin, and its model is the
     served model. The runs render each tree with the served model binding,
     which never enters a tree's files. ``binary`` is the installed binary the runs
-    run; ``binary_setting`` is the deployment's ``evolution.binary``, which
+    run; ``binary_setting`` is the deployment's ``harness.binary``, which
     the evaluation context names, and ``executor_setting`` is the run
     executor's configuration as canonical JSON text, which the context
     digests. ``task_directories`` says that every task is a Harbor task

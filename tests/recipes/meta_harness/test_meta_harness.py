@@ -12,7 +12,6 @@ recipe refuses.
 
 from __future__ import annotations
 
-import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -23,10 +22,11 @@ from tests.support.harness_jobs import (
     TreeArtifacts,
     build_harness_backend,
     configured_live,
-    harness_component,
     harness_recipe,
     head_of,
+    job_policy,
     make_pi_binary,
+    objects_of,
     rebuilt_recipe,
 )
 from tests.support.harness_methods import (
@@ -270,9 +270,9 @@ def test_the_settings_refuse_a_search_that_cannot_run(config: dict, message: str
 
 def test_a_proposer_model_that_the_deployment_does_not_declare_is_refused(tmp_path: Path) -> None:
     # Meta-Harness improves a fixed model's harness with a separate proposer. Falling back to the served model would
-    # let a typo in evolution.models turn the harness under test into its own author.
+    # let a typo in harness.models turn the harness under test into its own author.
     backend, _ = meta_harness_backend(tmp_path, QueueChat(), model="typo")
-    with pytest.raises(ValueError, match=r"is not declared under evolution\.models"):
+    with pytest.raises(ValueError, match=r"is not declared under harness\.models"):
         request = TrainingRequest("Propose the next candidate.", "", "", "ask-1")
         backend.prepare_job(
             JobData("demo:request:ask-1", (), request=request), HarnessState().to_json(), 0, head=head_of(backend)
@@ -285,11 +285,11 @@ def test_a_deployment_names_the_method_for_any_adapter(tmp_path: Path, adapter: 
     api = "openai"
     recipe = build_recipe(config["implementation"], {}, config=config)
 
-    live = configured_live(recipe, LiveObjects(runtime=served_runtime(api)))
-    method = harness_component(live).method
+    live = configured_live(recipe, LiveObjects(runtime=served_runtime(api)), harness=config["harness"])
+    method = objects_of(live).method
     assert isinstance(method, MetaHarness)
     assert method.settings == MetaHarnessSettings(mode="incumbent_only", components=("rules",))
-    assert recipe.evolution.adapter == adapter and recipe.seed == SEED
+    assert recipe.adapter == adapter and recipe.seed == SEED
     artifacts = ComponentArtifacts(TreeArtifacts(recipe.seed), COMPONENT)
     assert isinstance(
         recipe_trainer(
@@ -356,8 +356,8 @@ def test_terminus_extension_uses_shared_recipe_run_runner_and_publication(tmp_pa
     monkeypatch.setattr(BwrapExecutor, "launch", launch)
     config = meta_harness_sections(tmp_path, adapter="terminus")
     evolution = config["evolution"]
-    evolution.pop("binary")
-    evolution.update(
+    config["harness"].pop("binary")
+    config["harness"].update(
         executor="sandbox",
         sandbox={"egress_hosts": ["api.e2b.dev"], "env_from": ["REEF_TERMINUS_ENVIRONMENT", "E2B_API_KEY"]},
     )
@@ -366,7 +366,7 @@ def test_terminus_extension_uses_shared_recipe_run_runner_and_publication(tmp_pa
     recipe = build_recipe(config["implementation"], environ, config=config)
     recipe, live = rebuilt_recipe(
         recipe,
-        configured_live(recipe, LiveObjects(runtime=served_runtime()), environ),
+        configured_live(recipe, LiveObjects(runtime=served_runtime()), environ, config["harness"]),
         scorer=resolve_task_scorer(lambda task, result: result.trajectory[0]["reward"]),
         models={"proposer": QueueChat(proposal_reply(SEED, proposed))},
     )
@@ -399,7 +399,7 @@ def recipe_sections(tmp_path: Path, **method: Any) -> dict[str, Any]:
     evolution["method"].pop("module")
     evolution["evaluation"].pop("policy")
     evolution["evaluation"].pop("statistic")
-    evolution["models"] = {"proposer": {"url": "http://127.0.0.1:9", "model": "proposer"}}
+    config["harness"]["models"] = {"proposer": {"url": "http://127.0.0.1:9", "model": "proposer"}}
     return config
 
 
@@ -419,19 +419,22 @@ def test_the_recipe_class_names_one_class_for_each_service_and_a_training_reques
     stages = recipe.stages()
     assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (TraceSamples, TraceJobData)
     # evaluation: the recipe's policy class, which compares means unless the deployment sets the statistic.
-    assert MetaHarnessRecipe.evaluation is KeepHigherMean and recipe.harness_settings().policy is KeepHigherMean
+    assert MetaHarnessRecipe.evaluation is KeepHigherMean and recipe.publication_policy() is KeepHigherMean
     assert (recipe.evaluation_settings.policy, recipe.evaluation_settings.statistic) == ("compare", "mean")
     chat = QueueChat(proposal_reply(SEED, IMPROVED), proposal_reply(IMPROVED, ALTERNATE))
-    recipe = dataclasses.replace(recipe, models={"proposer": chat})
-    live = configured_live(recipe, LiveObjects(runtime=served_runtime()))
+    recipe, live = rebuilt_recipe(
+        recipe,
+        configured_live(recipe, LiveObjects(runtime=served_runtime()), harness=config["harness"]),
+        models={"proposer": chat},
+    )
     # training: the recipe's method, with the deployment's config.
-    method = harness_component(live).method
+    method = objects_of(live).method
     assert MetaHarnessRecipe.algorithm is MetaHarness and type(method) is MetaHarness
     assert method.settings == MetaHarnessSettings(components=("rules",))
     dispatcher = harness_dispatcher(tmp_path, recipe, live, hold_local_cycles=True)
     try:
         scenario = dispatcher.get_or_create_scenario("search")
-        policy = harness_component(live).build_policy(job_backend(scenario.trainer, dispatcher=dispatcher))
+        policy = job_policy(live, job_backend(scenario.trainer, dispatcher=dispatcher))
         assert type(policy) is KeepHigherMean and policy.statistic == "mean"
         request = {"text": "Prefer short answers.", "session": "", "artifact_id": ""}
         dispatcher.accept_request(scenario.name, request, request_id="step-1")
@@ -457,11 +460,6 @@ def test_the_recipe_refuses_a_deployment_on_which_the_search_cannot_run(tmp_path
         assert isinstance(recipe, MetaHarnessRecipe)
         return recipe
 
-    # The proposer is a model of its own, which the deployment declares.
-    undeclared = recipe_sections(tmp_path)
-    undeclared["evolution"].pop("models")
-    with pytest.raises(RecipeConfigError, match=r"'proposer' is not declared under evolution\.models"):
-        load(undeclared)
     # A part that a proposal may change is a part of the adapter's tree.
     with pytest.raises(RecipeConfigError, match="components names plugin, not a part of the pi tree"):
         load(recipe_sections(tmp_path, components=["plugin"]))
@@ -477,4 +475,4 @@ def test_the_recipe_refuses_a_deployment_on_which_the_search_cannot_run(tmp_path
     changed["evolution"]["evaluation"]["statistic"] = "wins"
     recipe = load(changed)
     assert (recipe.training_mode, recipe.evaluation_settings.statistic) == ("auto", "wins")
-    assert recipe.harness_settings().policy is KeepHigherMean
+    assert recipe.publication_policy() is KeepHigherMean

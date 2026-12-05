@@ -45,7 +45,9 @@ class TraceJobData(DistillJobData):
     In ``manual`` a queued request takes the samples that it names,
     possibly none, so the method reads the request beside them.
 
-    ``job_parameters(data)`` adds to the stage's parameters what a harness step reads beside its data:
+    ``job_parameters(data)`` is the stage's parameters (``Jobs.job_parameters``); data with no sample, such as a
+    request's, takes the recipe's parameters of trajectory jobs, since a harness recipe gives every kind the same
+    (``HarnessEvolutionRecipe.parameters_by_kind``). It adds what a harness step reads beside its data:
     ``request``, the job's training request (``request_parameter``), or None; and, with ``evaluation_split``,
     ``evaluation_tasks``, the task paths of the eval split of the scenario's imported tasks in arrival order, which
     the step evaluates on instead of its configured tasks.
@@ -85,10 +87,12 @@ class TraceJobData(DistillJobData):
         return stage
 
     def job_parameters(self, data: JobData) -> Mapping[str, Any]:
-        parameters = {
-            **super().job_parameters(data),
-            "request": None if data.request is None else request_parameter(data.request),
-        }
+        recipe = (
+            super().job_parameters(data)
+            if data.sample_kind is not None
+            else self.context.job_parameters.get("trajectory", {})
+        )
+        parameters = {**recipe, "request": None if data.request is None else request_parameter(data.request)}
         if self.evaluation_split:
             samples = self.context.samples
             stored = () if samples is None else samples.imported_tasks(split="eval")

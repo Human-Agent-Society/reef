@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from reef_terminus.runner import trial_record
-from tests.support.harness_jobs import configured_component
+from tests.support.harness_jobs import configured_component, configured_objects, objects_of
 
 from recipes.beta.reefine import ReefineMethod, ReefineRecipe
 from recipes.beta.reefine.multimodal import MultimodalSettings
@@ -34,8 +34,14 @@ HEALTH = "[health] Run `echo reef-ok` and reply with its output."
 
 
 def evolution(**section: object) -> dict[str, object]:
-    """A deployment's ``evolution`` section: the health task as its one evaluation task, then ``section``."""
+    """A recipe's ``evolution`` section: the health task as its one evaluation task, then ``section``."""
     return {"evaluation": {"tasks": [HEALTH]}, **section}
+
+
+def config(harness: dict[str, object] | None = None, **section: object) -> dict[str, object]:
+    """A recipe config whose ``evolution`` section is ``evolution(**section)``, with the deployment's ``harness``
+    section ``harness`` under ``harness``, as the server gives it to the recipe's config."""
+    return {"evolution": evolution(**section), **({} if harness is None else {"harness": harness})}
 
 
 def test_the_recipe_class_names_one_class_for_each_service() -> None:
@@ -57,52 +63,49 @@ def test_the_recipe_class_names_one_class_for_each_service() -> None:
         "method": {"module": "recipes.beta.reefine.algorithm:ReefineMethod"},
         "evaluation": {"policy": "floor", "scorer": "recipes.beta.reefine.scorer:AnswerScorer"},
         "seed": str(SEED_DIRECTORY),
-        "agent": {},
     }
-    built = load_recipe(ReefineRecipe, {"evolution": evolution(agent=None)}, {})
+    built = load_recipe(ReefineRecipe, config(), {})
     assert isinstance(built, ReefineRecipe) and built.report_type is ScoredRolloutReport
     stages = built.stages()
     assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (TraceSamples, TraceJobData)
-    assert isinstance(configured_component(built).method, ReefineMethod)
-    assert built.harness_settings().policy is FloorPolicy
+    assert isinstance(configured_objects(built).method, ReefineMethod)
+    assert built.publication_policy() is FloorPolicy
     # The policy is a default: a deployment that sets compare gets Reef's compare policy, with Reefine's scorer.
-    compared = load_recipe(
-        ReefineRecipe, {"evolution": {"evaluation": {"tasks": [HEALTH], "policy": "compare"}, "agent": None}}, {}
-    )
+    compared = load_recipe(ReefineRecipe, {"evolution": {"evaluation": {"tasks": [HEALTH], "policy": "compare"}}}, {})
     assert isinstance(compared, ReefineRecipe)
     assert compared.evaluation_settings.policy == ComparePolicy.policy_name
-    assert compared.harness_settings().policy is None
-    assert isinstance(configured_component(compared).scorer, AnswerScorer)
+    assert compared.publication_policy() is None
+    assert isinstance(configured_objects(compared).scorer, AnswerScorer)
     # The method is the recipe's own: a deployment gives its config, and names no other method.
-    other = evolution(agent=None, method="tests.support.harness_jobs:IdleMethod")
+    other = evolution(method="tests.support.harness_jobs:IdleMethod")
     with pytest.raises(RecipeConfigError, match="ReefineRecipe runs the method ReefineMethod"):
         load_recipe(ReefineRecipe, {"evolution": other}, {})
-    named = evolution(agent=None, method={"module": "recipes.beta.reefine:ReefineMethod"})
+    named = evolution(method={"module": "recipes.beta.reefine:ReefineMethod"})
     assert isinstance(load_recipe(ReefineRecipe, {"evolution": named}, {}), ReefineRecipe)
 
 
 def test_dotted_recipe_defaults_and_config_are_independent() -> None:
-    config = {"evolution": evolution(agent=None)}
-    original = copy.deepcopy(config)
-    built = build_recipe("recipes.beta.reefine.recipe:ReefineRecipe", {}, config)
+    section = config()
+    original = copy.deepcopy(section)
+    built = build_recipe("recipes.beta.reefine.recipe:ReefineRecipe", {}, section)
     assert recipe_class_for("recipes.beta.reefine.recipe:ReefineRecipe") is ReefineRecipe
     # The package exports the class too.
     assert recipe_class_for("recipes.beta.reefine:ReefineRecipe") is ReefineRecipe
     assert isinstance(built, ReefineRecipe)
     assert built.name == "reefine" and built.training_mode == "manual"
     component = configured_component(built)
-    assert isinstance(component.method, ReefineMethod) and component.agent is None
-    assert component.method.trial_timeout_s == 300.0 and component.method.multimodal is None
+    assert isinstance(objects_of(component).method, ReefineMethod) and component.agent is None
+    assert objects_of(component).method.trial_timeout_s == 300.0 and objects_of(component).method.multimodal is None
     # By default a person activates a tree that changes an extension.
     rule = built.activation_rule()
     assert isinstance(rule, AlwaysActivate) and rule.review_kinds == {"extension"}
     # The floor: the candidate alone must pass every evaluation task; the current snapshot is not run.
     assert (built.evaluation_settings.policy, built.evaluation_settings.floor_score) == ("floor", 1.0)
-    assert isinstance(component.scorer, AnswerScorer)
+    assert isinstance(objects_of(component).scorer, AnswerScorer)
     # Without evolution.seed the first tree is the packaged one: the starter skill.
     assert built.seed == HarnessTree.read(SEED_DIRECTORY)
     assert list(built.seed.files) == ["skills/answer-style/SKILL.md"]
-    assert config == original
+    assert section == original
     assert "training_mode" in {argument.name for argument in config_arguments(ReefineRecipe)}
 
 
@@ -118,7 +121,6 @@ def test_evolution_overrides_and_training_fields_remain_available(tmp_path: Path
             "evolution": {
                 "evaluation": {"tasks": ["[fib] Compute fib(90)."], "policy": "compare"},
                 "seed": str(seed),
-                "agent": None,
             },
             "activation": {"module": "never"},
         },
@@ -128,9 +130,7 @@ def test_evolution_overrides_and_training_fields_remain_available(tmp_path: Path
     assert built.training_mode == "manual" and built.stages().jobs.config == {"batch_size": 3}
     assert built.seed == HarnessTree({"rules.md": "Answer in one line.\n"})
     assert isinstance(built.activation_rule(), NeverActivate)
-    assert built.evaluation_settings.policy == "compare" and isinstance(
-        configured_component(built).scorer, AnswerScorer
-    )
+    assert built.evaluation_settings.policy == "compare" and isinstance(configured_objects(built).scorer, AnswerScorer)
 
 
 @pytest.mark.parametrize(
@@ -142,7 +142,8 @@ def test_evolution_overrides_and_training_fields_remain_available(tmp_path: Path
         {"evaluation": "floor"},
         {"evaluation": {"tasks": ["task"]}, "seed": 3},
         {"evaluation": {"tasks": ["task"]}, "seed": "/no/such/seed"},
-        {"evaluation": {"tasks": ["task"]}, "agent": "bwrap"},
+        # The agent is the deployment's harness.agent, not a recipe setting.
+        {"evaluation": {"tasks": ["task"]}, "agent": {}},
         # The key's old name is an unknown field.
         {"evaluation": {"tasks": ["task"]}, "proposer_agent": None},
     ],
@@ -161,8 +162,8 @@ def test_a_seed_that_fails_validation_is_refused_at_startup(tmp_path: Path) -> N
 def test_on_terminus_the_health_task_runs_as_the_shipped_task_directory(tmp_path: Path) -> None:
     """reef-terminus runs a Harbor task directory, not a prompt: the profile's health prompt becomes the same check
     as the directory beside the recipe, and the bundled scorer reads that directory's verifier reward."""
-    section = {"adapter": "terminus", "evaluation": {"tasks": [HEALTH, "/tasks/own-task"]}}
-    built = load_recipe(ReefineRecipe, {"evolution": section}, {})
+    section = {"evaluation": {"tasks": [HEALTH, "/tasks/own-task"]}}
+    built = load_recipe(ReefineRecipe, {"evolution": section, "harness": {"adapter": "terminus"}}, {})
     assert isinstance(built, ReefineRecipe)
     assert built.evaluation_settings.tasks == (HEALTH_TASK_DIRECTORY, "/tasks/own-task")
     health = Path(HEALTH_TASK_DIRECTORY)
@@ -170,7 +171,7 @@ def test_on_terminus_the_health_task_runs_as_the_shipped_task_directory(tmp_path
         assert (health / name).is_file(), name
     assert "reef-ok" in (health / "tests/test.sh").read_text()
     # A prompt adapter keeps the prompt.
-    pi = load_recipe(ReefineRecipe, {"evolution": {**section, "adapter": "pi", "agent": None}}, {})
+    pi = load_recipe(ReefineRecipe, {"evolution": section, "harness": {"adapter": "pi"}}, {})
     assert isinstance(pi, ReefineRecipe) and pi.evaluation_settings.tasks[0] == HEALTH
 
     def ran(rewards: dict[str, float], error: str = "") -> TaskResult:
@@ -188,29 +189,33 @@ def test_on_terminus_the_health_task_runs_as_the_shipped_task_directory(tmp_path
 
 def test_an_unknown_adapter_is_a_config_error() -> None:
     with pytest.raises(RecipeConfigError, match="acme"):
-        load_recipe(ReefineRecipe, {"evolution": evolution(adapter="acme")}, {})
+        load_recipe(ReefineRecipe, config({"adapter": "acme"}), {})
 
 
-def test_off_pi_no_agent_is_built_or_warned_about(caplog) -> None:
-    """The agent answers requests on pi alone: another adapter builds no agent, so an unjailed agent setting
-    neither warns nor needs a sandbox there, while pi still warns."""
+def test_the_agent_is_the_deployments_and_runs_on_pi_on_the_harness_binary(caplog, tmp_path: Path) -> None:
+    """The agent is the deployment's ``harness.agent``: without it the method answers in text, so no agent is
+    built or warned about; with it on pi, the agent runs on the harness's own binary."""
     environ = {"REEF_AGENT_SANDBOX": "none"}
     with caplog.at_level("WARNING"):
-        built = load_recipe(ReefineRecipe, {"evolution": evolution(adapter="dsh")}, environ)
-        off_pi = configured_component(built, environ=environ)
-    assert built.evolution.agent is None and off_pi.agent is None
+        built = load_recipe(ReefineRecipe, config({"adapter": "dsh"}), environ)
+        off_pi = configured_component(built, environ=environ, harness={"adapter": "dsh"})
+    assert off_pi.agent is None
     assert "sandbox is none" not in caplog.text
+    harness = {"adapter": "pi", "binary": str(tmp_path / "pi"), "agent": {}}
     with caplog.at_level("WARNING"):
-        pi = configured_component(load_recipe(ReefineRecipe, {"evolution": evolution()}, environ), environ=environ)
+        pi = configured_component(
+            load_recipe(ReefineRecipe, config(harness), environ), environ=environ, harness=harness
+        )
     assert pi.agent is not None and isinstance(pi.agent.executor, LocalExecutor)
+    assert pi.agent.binary == str(tmp_path / "pi")
     assert "sandbox is none" in caplog.text
 
 
 @pytest.mark.parametrize("adapter", ["pi", "claude", "codex", "opencode", "hermes", "dsh", "terminus"])
 def test_the_packaged_seed_is_the_first_tree_on_every_adapter(adapter: str) -> None:
     """The recipe validates its seed for the adapter at startup: the starter skill renders everywhere."""
-    built = load_recipe(ReefineRecipe, {"evolution": evolution(adapter=adapter, agent=None)}, {})
-    assert isinstance(built, ReefineRecipe) and built.evolution.adapter == adapter
+    built = load_recipe(ReefineRecipe, config({"adapter": adapter}), {})
+    assert isinstance(built, ReefineRecipe) and built.adapter == adapter
     assert built.seed == HarnessTree.read(SEED_DIRECTORY)
 
 
@@ -219,28 +224,21 @@ def test_each_scenarios_backend_binds_the_agent_and_the_method_holds_its_own_con
     scenario, with the deployment's binary, for the method to read from its job's services."""
     binary = tmp_path / "pi"
     method_config = {"trial_timeout_s": 30, "multimodal": {"preset": "openrouter"}}
-    section = evolution(
-        binary=str(binary),
-        state_dir=str(tmp_path / "state"),
-        agent={"timeout_s": 120},
-        method={"config": method_config},
-    )
+    harness = {"binary": str(binary), "state_dir": str(tmp_path / "state"), "agent": {"timeout_s": 120}}
     upstream = InferenceProxyRuntime(base_url="https://openrouter.ai/api", api_key="sk-upstream", model_path="m")
     environ = {"REEF_AGENT_SANDBOX": "none"}
-    built = load_recipe(ReefineRecipe, {"evolution": section}, environ)
+    built = load_recipe(ReefineRecipe, config(harness, method={"config": method_config}), environ)
     assert isinstance(built, ReefineRecipe)
     # The deployment's method config goes over the recipe's default method.
     assert built.evolution.method == {
         "module": "recipes.beta.reefine.algorithm:ReefineMethod",
         "config": method_config,
     }
-    # The agent runs on the harness's own binary.
-    assert built.evolution.agent == {"binary": str(binary), "timeout_s": 120}
-    component = configured_component(built, LiveObjects(runtime=upstream), environ)
-    method = component.method
+    component = configured_component(built, LiveObjects(runtime=upstream), environ, harness)
+    method = objects_of(component).method
     assert isinstance(method, ReefineMethod) and method.trial_timeout_s == 30.0
     assert isinstance(method.multimodal, MultimodalSettings)
-    backend = component.build_backend("demo", "harness")
+    backend = component.build_backend("demo", "harness", objects_of(component))
     execution = backend.agent
     assert backend.method is method and execution is not None
     assert isinstance(execution.executor, LocalExecutor) and execution.binary == str(binary)
@@ -260,9 +258,6 @@ def test_a_deployment_names_the_method_without_the_reefine_recipe() -> None:
     for config in ({"trial_timeout_s": 0}, {"multimodal": "openrouter"}, {"agent": {}}):
         with pytest.raises(PluginConfigError):
             ReefineMethod.from_config(config)
-    # The limit of a trial is the method's setting: the agent section does not take it.
-    with pytest.raises(RecipeConfigError, match=r"evolution\.method\.config\.trial_timeout_s"):
-        load_recipe(ReefineRecipe, {"evolution": evolution(agent={"trial_timeout_s": 30})}, {})
     with pytest.raises(RecipeConfigError, match="unknown config fields: multimodal"):
         load_recipe(ReefineRecipe, {"evolution": evolution(multimodal={"preset": "openrouter"})}, {})
 

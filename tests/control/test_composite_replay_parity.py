@@ -36,6 +36,7 @@ from tests.support.component_trainers import (
     seeded_start,
     two_trainer_recipe,
 )
+from tests.support.harness_jobs import TEST_METHOD
 from tests.support.records import report, token_inference
 from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
@@ -419,7 +420,7 @@ def tttd_report(record_id: str, reference: str, rollout: int, score: float) -> A
 
 def tttd_failed_step(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
     harness = _TTTDHarnessRecipe(
-        evolution=EvolutionSettings(),
+        evolution=EvolutionSettings(method=TEST_METHOD),
         evaluation_settings=EvaluationSettings(policy="none"),
         pipeline_stages=tttd_stages(),
         start=seeded_start(HARNESS),

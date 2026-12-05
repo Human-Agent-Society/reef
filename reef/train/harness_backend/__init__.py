@@ -22,7 +22,7 @@ What a method sees: ``contract`` defines what a method implements
 the ``Services``); ``workspace`` is the job's directory (``Workspace``,
 ``Trace``), where the method also writes what it says about its job
 (``write_output``). ``agent`` runs the deployment's coding agent for a method
-(``evolution.agent``) and holds ``AgentMethod``, a method that is a folder of
+(``harness.agent``) and holds ``AgentMethod``, a method that is a folder of
 prompts.
 
 The rest supports a job: ``services`` implements the services of a job, ``calls``

@@ -27,7 +27,7 @@ To improve a harness on fixed tasks with a scorer, use [GEPA](../../gepa/README.
 ## Requirements
 
 - A Reef checkout, with `PYTHONPATH` set to it: the recipe is not in the `reef-infra` wheel. Node.js, npm, `rg` and
-  `fd` for pi; Reef installs its pinned pi at startup when `evolution.binary` is unset.
+  `fd` for pi; Reef installs its pinned pi at startup when `harness.binary` is unset.
 - A model endpoint with tool calls: Chat Completions, Responses or Anthropic. No GPU.
 - To isolate the agent: `bwrap` and `pasta` (the `passt` package) for a non-root service with user namespaces, or
   Seatbelt on macOS, or a cloud sandbox (`reef-infra[e2b]` with `E2B_API_KEY`, or `reef-infra[modal]` with Modal's
@@ -70,10 +70,10 @@ The [settings reference](../../../docs/reference/configuration-settings.rst#harn
   `evolution.method: recipes.beta.reefine:ReefineMethod` runs the method without them.
 - `recipe.config.training-mode`: `manual` (the default) runs one job per request. `auto` also runs one job per
   report, which learns one skill from it. The method reads every report as a failure, so report failures only.
-- `evolution.adapter`: `pi` in the example. Serve `claude` with `--inference.upstream-api anthropic` and `codex` with
+- `harness.adapter`: `pi` in the example. Serve `claude` with `--inference.upstream-api anthropic` and `codex` with
   `responses`. `terminus` needs `pip install -e recipes/meta_harness/examples/terminal_bench`.
   [`harness_facts/`](harness_facts/) holds what the prompts say about each adapter other than pi.
-- `evolution.agent`: `sandbox` and `timeout_s` (1800 s) of the agent, as
+- `harness.agent`: `sandbox` and `timeout_s` (1800 s) of the agent, as
   [`agent_settings`](../../../reef/train/harness_backend/agent/settings.py) reads them. `null` answers in text, as
   [`configs/deployment.yaml`](examples/configs/deployment.yaml) does.
 - `evolution.method.config`: `trial_timeout_s` (300 s) and `multimodal` (`preset`, `url`, `api_key` or
@@ -82,7 +82,7 @@ The [settings reference](../../../docs/reference/configuration-settings.rst#harn
   health task's scorer are the defaults. Set your own `tasks`, a `scorer` and `policy: compare` to require a better
   score on your own tasks.
 - `evolution.max_model_calls_per_step`: the most model calls of one request. The agent makes one per turn.
-- `evolution.state_dir`: with `sandbox: none`, keep it outside every directory with an `AGENTS.md` or `CLAUDE.md`
+- `harness.state_dir`: with `sandbox: none`, keep it outside every directory with an `AGENTS.md` or `CLAUDE.md`
   above it, because pi reads them.
 - `activation`: by default, a person activates each tree that changes an `extension` file.
 - `REEF_REEFINE_CALL_TIMEOUT_S`, `REEF_REEFINE_CALL_MAX_TOKENS`: the time and reply tokens of each model call that the

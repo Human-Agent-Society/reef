@@ -84,7 +84,7 @@ class BwrapExecutor(SandboxExecutor):
         if shutil.which("bwrap") is None:
             raise SandboxUnavailableError(
                 "the sandbox executor requires bubblewrap (bwrap) on PATH; install it or set "
-                "evolution.executor: local for development"
+                "harness.executor: local for development"
             )
         if self.network not in ("default", "isolated"):
             raise SandboxUnavailableError(f"unknown sandbox network {self.network!r}; use 'default' or 'isolated'")

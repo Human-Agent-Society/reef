@@ -46,10 +46,12 @@ from reef.control.scenario.live_objects import (
     harness_models,
 )
 from reef.control.workers.served_models import wait_for_control_lease
+from reef.core.errors import ConfigError
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
 from reef.evaluation.service.trials import TrialObserver
 from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
+from reef.execution.executor.config import ExecutorSettings, role_executor_settings
 from reef.execution.workers import SERVICE_NAMES, ServiceSet
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
@@ -80,6 +82,7 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import build_training_component, training_backend_facts
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.facts import HarnessFacts
+from reef.train.harness_backend.settings import HarnessDeploymentSettings
 from reef.train.manager import TrainingManager
 
 
@@ -213,7 +216,7 @@ def _training_recipe(
 
 
 #: The keys a recipe that trains weights through a component reads at the top of its config.
-COMPOSED_RECIPE_KEYS = frozenset({"components", "model", "data", "execution", "executors"})
+COMPOSED_RECIPE_KEYS = frozenset({"components", "model", "data", "execution", "executors", "harness"})
 
 
 def composed_training_recipe(
@@ -278,35 +281,84 @@ def composed_training_recipe(
         raise
 
 
+def deployment_harness(settings: ServiceSettings, recipe: Recipe) -> HarnessDeploymentSettings | None:
+    """The deployment's ``harness`` section, parsed: the section of ``settings``, the defaults when the deployment
+    has none and its recipe ``recipe`` evolves a harness, else ``None``. Raise ``ConfigError`` for a section that
+    ``HarnessDeploymentSettings`` refuses."""
+    if settings.harness_settings is None and harness_recipe(recipe) is None:
+        return None
+    try:
+        return HarnessDeploymentSettings.from_config(settings.harness_settings or {}, setting="harness")
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
 def with_harness_components(
-    recipe: Recipe, live: LiveObjects, environ: Mapping[str, str], *, runs_training: bool
+    recipe: Recipe,
+    live: LiveObjects,
+    harness: HarnessDeploymentSettings | None,
+    environ: Mapping[str, str],
+    *,
+    runs_training: bool,
+    worker_executor: ExecutorSettings | None = None,
+    model_name: str | None = None,
 ) -> LiveObjects:
-    """``live`` with the harness objects of the harness recipe in ``recipe``.
+    """``live`` with the harness objects of the deployment whose ``harness`` section is ``harness``.
 
-    For a ``HarnessEvolutionRecipe``, alone or as a component of a ``CompositeRecipe``, the result holds the
-    ``HarnessFacts`` of the recipe's settings. With ``runs_training``, the process is a training service, and the
-    result also holds a new ``HarnessTrainingComponent``, built from the recipe's settings and the models of
-    ``live`` (``HarnessTrainingComponent.from_settings``, ``reef.control.scenario.live_objects.harness_models``);
-    ``environ`` holds the variables that its sandbox and its agent's isolation read. No other process builds the
-    component. For any other recipe, the result is ``live``.
-    The served endpoint must be in ``live`` before the call, because the component reads the models once.
+    For a deployment with a ``harness`` section, the result holds the ``HarnessFacts`` of the section and the
+    models of the harness runs (``reef.control.scenario.live_objects.harness_models``): the runtime of ``live``,
+    named the served model ``model_name`` when the runtime names none, and the section's named models. With
+    ``runs_training``, the process is a training service, and the result also holds a new
+    ``HarnessTrainingComponent`` built from the section and those models
+    (``HarnessTrainingComponent.from_settings``), whose run workers ``worker_executor`` places; ``environ`` holds
+    the variables that its sandbox and its agent's isolation read. No other process builds the component. For
+    ``harness`` None, the result is ``live``. The served endpoint must be in ``live`` before the call, because the
+    models read it once. When ``recipe``, the deployment's recipe, is a composite with a harness recipe, the
+    evaluation calls name that recipe's component.
 
-    Raise ``ConfigError`` for an ``evolution`` section that names no usable method, scorer, collector, executor or
-    agent. A deployment has at most one harness recipe (``CompositeRecipe``).
+    The training service also builds the job objects of the deployment's harness recipe once
+    (``HarnessTrainingComponent.job_objects``). Raise ``ConfigError`` for a ``harness`` section that names no
+    usable executor, agent or model, and for a recipe whose method, scorer, collector or evaluation class does not
+    build.
     """
-    harness = harness_recipe(recipe)
     if harness is None:
         return live
-    component, child = harness
-    settings = child.harness_settings()
+    found = harness_recipe(recipe)
+    models = harness_models(
+        harness, live, environ, model_name=model_name, component=None if found is None else found[0]
+    )
     built = (
-        HarnessTrainingComponent.from_settings(
-            settings, harness_models(child, live, component=component), environ=environ
-        )
+        HarnessTrainingComponent.from_settings(harness, models, environ=environ, worker_executor=worker_executor)
         if runs_training
         else None
     )
-    return replace(live, harness_component=built, harness_facts=HarnessFacts.from_settings(settings))
+    if built is not None and found is not None:
+        # The jobs of the deployment's harness recipe must build: a setting that names nothing usable refuses boot.
+        try:
+            built.job_objects(found[1].job_settings())
+        except ValueError as exc:
+            built.close()
+            raise ConfigError(str(exc)) from exc
+    return replace(
+        live, harness_component=built, harness_facts=HarnessFacts.from_settings(harness), harness_models=models
+    )
+
+
+def harness_components(
+    recipe: Recipe, live: LiveObjects, settings: ServiceSettings, environ: Mapping[str, str], *, runs_training: bool
+) -> LiveObjects:
+    """``live`` with the harness objects of the deployment of ``settings`` and ``recipe``
+    (``with_harness_components``): its ``harness`` section (``deployment_harness``), the run workers that
+    ``execution.evolution`` places, and the served model's name ``reef.model_path``."""
+    return with_harness_components(
+        recipe,
+        live,
+        deployment_harness(settings, recipe),
+        environ,
+        runs_training=runs_training,
+        worker_executor=role_executor_settings(settings.execution_config, "evolution"),
+        model_name=settings.model_path or None,
+    )
 
 
 def load_named_recipe(
@@ -429,13 +481,16 @@ def _load_deployment(
 
 def dotted_recipe_config(settings: ServiceSettings) -> dict[str, Any]:
     """The flat config of the recipe class that ``reef.recipe`` names by its ``package.module:ClassName``, when the
-    class trains no weights itself: the recipe's keys of the ``reef`` section, and the deployment's ``execution`` and
-    ``executors`` sections."""
+    class trains no weights itself: the recipe's keys of the ``reef`` section, the deployment's ``execution`` and
+    ``executors`` sections, and its ``harness`` section, whose adapter a harness recipe reads
+    (``HarnessEvolutionRecipe.adapter``)."""
     config = _recipe_owned_settings(settings)
     if settings.preset_config is not None:
         config.update(
             {key: settings.preset_config[key] for key in ("execution", "executors") if key in settings.preset_config}
         )
+    if settings.harness_settings is not None:
+        config["harness"] = dict(settings.harness_settings)
     return config
 
 
@@ -676,7 +731,7 @@ def build_dispatcher(
     dispatcher: Dispatcher | None = None
     try:
         # The harness training component reads the served endpoint, so it is built after ``live`` has it.
-        live = with_harness_components(recipe, live, env, runs_training=runs_training)
+        live = harness_components(recipe, live, settings, env, runs_training=runs_training)
         scenario_storage, data_store = open_scenario_storage(settings)
         live = replace(live, data_store=data_store)
         task_import = (

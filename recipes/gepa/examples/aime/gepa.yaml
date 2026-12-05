@@ -18,25 +18,12 @@ recipe:
 
   config:
     evolution:
-      adapter: pi
-      # The harness binary the evaluation tasks run headless, from the environment.
-      binary: ${REEF_PI_BINARY}
       # The first tree, beside this file: rules.md is the quickstart's system
       # prompt and the only evolvable file; config/primary.json (Pi starts with
       # no built-in tools, one model call per problem) and the extension that
       # makes the rules Pi's whole system prompt reproduce the quickstart's
       # request envelope and never change. run.py resolves the path.
       seed: seed
-      # The scenario's history (every candidate, run and decision) and its
-      # step records. A resumed run reads the history from here.
-      state_dir: ${REEF_WORK}/harness
-      models:
-        # GEPA's reflection model. The key stays out of this file and out of every
-        # published tree; only the named environment variable carries it.
-        reflection:
-          url: https://api.openai.com
-          model: gpt-5-2025-08-07
-          api_key_env: OPENAI_API_KEY
       method:
         config:
           # The archive is the method's state/archive.json, which Reef commits
@@ -69,6 +56,21 @@ recipe:
         # The recipe's policy is GEPA's rule: publish a candidate whose validation
         # mean is strictly above the served tree's. The served tree's scores come
         # from the score cache.
+
+harness:
+  adapter: pi
+  # The harness binary the evaluation tasks run headless, from the environment.
+  binary: ${REEF_PI_BINARY}
+  # The scenario's history (every candidate, run and decision) and its
+  # step records. A resumed run reads the history from here.
+  state_dir: ${REEF_WORK}/harness
+  models:
+    # GEPA's reflection model. The key stays out of this file and out of every
+    # published tree; only the named environment variable carries it.
+    reflection:
+      url: https://api.openai.com
+      model: gpt-5-2025-08-07
+      api_key_env: OPENAI_API_KEY
 
 inference:
   upstream-model: ${REEF_MODEL}

@@ -10,7 +10,7 @@ operator to install the agent by hand before ``reef serve``.
 Reef still never hosts or proxies binary bytes: the install runs the vendor's
 own command. An adapter that declares no ``install`` section (reef's native
 loop) resolves to its bare binary name and is found on ``PATH`` as
-before, and an explicit ``evolution.binary`` skips this module entirely.
+before, and an explicit ``harness.binary`` skips this module entirely.
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ def resolve_binary(descriptor: AdapterDescriptor, *, prefix: Path | None = None)
     if not os.access(binary, os.X_OK):
         raise VendorInstallError(
             f"installing {pin_label(install)} left no executable at {binary}; "
-            f"install the harness binary yourself and set evolution.binary to its path"
+            f"install the harness binary yourself and set harness.binary to its path"
         )
     return str(binary)
 
