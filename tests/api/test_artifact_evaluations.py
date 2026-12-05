@@ -1384,6 +1384,8 @@ def test_an_evaluation_on_a_collection_runs_its_eval_tasks_and_scores_each_bench
             queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
             running = (await (await client.get(route, headers=AUTH)).json())["progress"]
             ended = {"ended": 1, "scored": 1, "failed": 0, "cancelled": 0, "running": 0, "mean_score": 1.0}
+            # The result has no trial-end keys, as one that an older Reef stored: no trial end is known.
+            ended |= {"trial_end_known": 0, "timed_out": 0, "truncated": 0}
             assert running["benchmarks"] == [
                 {"benchmark": "lite", "total": 2, **ended},
                 {"benchmark": "full", "total": 4, **ended},
@@ -1476,14 +1478,24 @@ def test_collection_average_controls_progress_and_activation(
             assert answer["mean_score"] == expected_score
 
             if average == "benchmark" and scores == (None, 1.0, 1.0):
-                # Earlier versions kept the mean of the scored benchmarks after the evaluation ended.
+                # Earlier versions kept the mean of the scored benchmarks after the evaluation ended, and no
+                # trial-end counts.
+                trial_ends = ("trial_end_known", "timed_out", "truncated")
                 with dispatcher.locked_scenario("s") as current:
                     store = current.store.evaluations
                     stored = store.read(evaluation_id)
                     kept = store.ended_progress([evaluation_id])[evaluation_id]
-                    store.keep_ended_progress(evaluation_id, stored.finished_at, {**kept, "mean_score": 1.0})
+                    older = {key: value for key, value in kept.items() if key not in trial_ends}
+                    older["benchmarks"] = [
+                        {key: value for key, value in row.items() if key not in trial_ends}
+                        for row in kept["benchmarks"]
+                    ]
+                    store.keep_ended_progress(evaluation_id, stored.finished_at, {**older, "mean_score": 1.0})
                 later = ArtifactEvaluations(dispatcher)
-                assert later.status_json("s", [stored], score_levels=True)[0]["progress"]["mean_score"] is None
+                progress = later.status_json("s", [stored], score_levels=True)[0]["progress"]
+                assert progress["mean_score"] is None
+                for counts in (progress, *progress["benchmarks"]):
+                    assert [counts[key] for key in trial_ends] == [0, 0, 0]
                 assert later.summaries_json("s")[0]["progress"]["mean_score"] is None
 
     asyncio.run(run())
@@ -3295,7 +3307,7 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
     dispatcher = dispatcher_for(tmp_path, WeightRecipe(), live=LiveObjects(runtime=ArtifactRuntime()))
     queue = dispatcher.queue
 
-    async def end(score: float | None) -> None:
+    async def end(score: float | None, **limits: str | int) -> None:
         for _ in range(200):
             item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
             if item is not None:
@@ -3304,7 +3316,7 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
         else:
             raise AssertionError("no rollout was queued")
         queue.start(EVALUATIONS_QUEUE, item.id, "w")
-        queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(score).to_json()})
+        queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(score).to_json()} | limits)
 
     async def status(client: TestClient, route: str, ended: int) -> dict[str, Any]:
         for _ in range(200):
@@ -3331,8 +3343,13 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
             route = f"/reef/scenarios/s/evaluations/{accepted['evaluation_id']}"
 
             # 9 ended, 6 of them failed: more than half, but fewer than 10 ended, so the evaluation runs on.
-            for score in (1.0, 0.5, 0.0, None, None, None, None, None, None):
-                await end(score)
+            # A time limit cut short one scored rollout, and the token limit two. The failed one has no score to qualify.
+            await end(1.0, trial_exception="AgentTimeoutError", truncated_calls=3)
+            await end(0.5, truncated_calls=1)
+            await end(0.0, truncated_calls=0)
+            await end(None, trial_exception="AgentTimeoutError", truncated_calls=1)
+            for _ in range(5):
+                await end(None)
             answer = await status(client, route, 9)
             assert answer["state"] == "running"
             progress = answer["progress"]
@@ -3345,6 +3362,11 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
             }
             # The mean leaves out the failed rollouts.
             assert progress["mean_score"] == 0.5
+            assert (progress["trial_end_known"], progress["timed_out"], progress["truncated"]) == (3, 1, 2)
+            rollouts = (await (await client.get(f"{route}/rollouts", headers=AUTH)).json())["rollouts"]
+            assert sorted(
+                (entry["trial_exception"], entry["truncated_calls"]) for entry in rollouts if entry["score"] == 1.0
+            ) == [("AgentTimeoutError", 3)]
             assert progress["eta_seconds"] is not None and progress["eta_seconds"] > 0
             assert progress["benchmarks"] == []
             listed = (await (await client.get("/reef/scenarios/s/evaluations", headers=AUTH)).json())["evaluations"]

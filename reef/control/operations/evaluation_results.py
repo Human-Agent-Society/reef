@@ -133,7 +133,13 @@ def rollout_ended(item: WorkItem) -> bool:
 
 def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now: float) -> dict[str, JsonValue]:
     """The progress of ``stored`` from ``items``, its rollouts in the queue (RFC #1287): ``{total, ended, scored,
-    failed, cancelled, running, mean_score, eta_seconds, benchmarks}``.
+    failed, cancelled, running, trial_end_known, timed_out, truncated, mean_score, eta_seconds, benchmarks}``.
+
+    ``trial_end_known`` counts the scored rollouts whose result says how the trial ended: all but those that an older
+    Reef stored (``RolloutResult.truncated_calls`` is None). ``timed_out`` and ``truncated`` count among those, so they
+    say how much of ``mean_score`` a limit cut short: ``timed_out`` the ones whose agent ran out of the task's time
+    (``AgentTimeoutError``), and ``truncated`` the ones with one or more agent replies that a token limit cut short
+    (``RolloutResult.truncated_calls`` above 0). So ``timed_out <= trial_end_known <= scored``.
 
     ``ended`` counts the final rollouts that no cancel or stop ended. ``mean_score`` follows the request's weighting
     and includes only scores from those rollouts. ``eta_seconds`` divides the rollouts left by the rate in the last
@@ -146,7 +152,10 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
 
     def _counts(rollouts: Sequence[WorkItem], task_count: int) -> dict[str, JsonValue]:
         ended = [item for item in rollouts if rollout_ended(item) and not rollout_cancelled(item)]
-        scores = [rollout_result(item).score for item in ended if item.state == "finished"]
+        results = [rollout_result(item) for item in ended if item.state == "finished"]
+        scores = [result.score for result in results]
+        # The scored rollouts whose trial end is known: a result that an older Reef stored has no trial end.
+        known = [result for result in results if not result.score.is_failed and result.truncated_calls is not None]
         numbers = [score.value for score in scores if score.value is not None]
         scored = len(numbers)
         full = sum(score >= 1 for score in numbers)
@@ -167,6 +176,9 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
             "failed": len(ended) - scored,
             "cancelled": cancelled,
             "running": sum(item.state in ("assigned", "running") for item in rollouts),
+            "trial_end_known": len(known),
+            "timed_out": sum(result.trial_exception == "AgentTimeoutError" for result in known),
+            "truncated": sum(result.truncated_calls is not None and result.truncated_calls > 0 for result in known),
             "mean_score": mean_score(scores),
         }
 

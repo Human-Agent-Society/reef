@@ -514,6 +514,10 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
        the rewards of the task's verifier (``verifier_rewards``), reward name to number, at most ``MAX_VERIFIER_REWARDS``; null when the verifier wrote none. A reader checks that it is an object, but not its values: nothing scores with them. Missing reads as null.
    ``error`` : string or null
        why a ``"failed"`` score has no value; null for a scored rollout. Missing reads as null.
+   ``trial_exception`` : string or null
+       the class name of the error that ended the trial, as Harbor recorded it, such as ``AgentTimeoutError`` for a scored rollout whose agent ran out of the task's time; null for a trial with no error and for a trial with no result file. Missing reads as null.
+   ``truncated_calls`` : integer or null
+       the agent calls of the attempt whose reply a token limit cut short (``TRUNCATED_REASONS``), among the calls of the attempt that the worker gave to the store: those that the attempt's ``agent_calls`` counts. Missing reads as null: the result is older than these two keys, so how its trial ended is unknown, and its null ``trial_exception`` does not mean "no error".
 
 ``evaluation_task_template`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -1136,8 +1136,8 @@ class ArtifactEvaluations:
 
     def rollouts_json(self, scenario: str, evaluation_id: str, *, calls: bool = True) -> list[dict[str, Any]] | None:
         """The rollouts of one evaluation, in task and repeat order, each as ``{task, task_index, repeat, state,
-        attempt_count, started_at, ended_at, score, rewards, error, calls, verifier_calls}``; None when ``scenario`` has no
-        evaluation ``evaluation_id``.
+        attempt_count, started_at, ended_at, score, rewards, error, trial_exception, truncated_calls, calls,
+        verifier_calls}``; None when ``scenario`` has no evaluation ``evaluation_id``.
 
         ``state`` is the rollout's queue state, or ``waiting`` for a rollout that ``max_concurrent_rollouts`` keeps
         out of the queue yet, also one that a retry or a resume runs again (``rollout_waits``). ``started_at`` and
@@ -1198,6 +1198,8 @@ class ArtifactEvaluations:
                 # A rollout that finished with a failed score keeps its reason in its result. A rollout that
                 # waits for a retry shows no result of its last attempt.
                 "error": None if waits else (item.error if result is None else result.error),
+                "trial_exception": None if result is None else result.trial_exception,
+                "truncated_calls": None if result is None else result.truncated_calls,
             }
         request = stored.request
         ordered: Iterator[tuple[int, int]]
@@ -1223,6 +1225,8 @@ class ArtifactEvaluations:
                 "score": None,
                 "rewards": None,
                 "error": None,
+                "trial_exception": None,
+                "truncated_calls": None,
             }
             for index, repeat in ordered
         ]
@@ -1520,6 +1524,17 @@ class ArtifactEvaluations:
             kept, progress = self.ended_progress.read(scenario, stored)
             if not kept and stored.evaluation_id in stored_progress:
                 progress = stored_progress[stored.evaluation_id]
+                if progress is not None and "trial_end_known" not in progress:
+                    # Progress that an older Reef kept has no trial-end counts: none of its rollouts has a known end.
+                    unknown: dict[str, JsonValue] = {"trial_end_known": 0, "timed_out": 0, "truncated": 0}
+                    progress = {
+                        **unknown,
+                        **progress,
+                        "benchmarks": [
+                            {**unknown, **cast(dict[str, JsonValue], row)}
+                            for row in cast(list[JsonValue], progress["benchmarks"])
+                        ],
+                    }
                 collection = stored.request.collection
                 if progress is not None and collection is not None and collection.average == "benchmark":
                     # Older progress averaged only the benchmarks with scores. Their separate means survived retention.
