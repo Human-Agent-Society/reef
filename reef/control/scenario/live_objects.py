@@ -234,7 +234,9 @@ def declared_components(recipe: Recipe, scenario: str) -> ScenarioComponents:
 class RecipeChecks(ComponentChecks):
     """The admission checks that ``recipe`` declares for each scenario (``declared_components``).
 
-    Values: ``recipe`` is the deployment's recipe. ``validate(scenario, component, artifact)`` runs
+    Values: ``recipe`` is the deployment's recipe. A recipe that a scenario mounts declares the same components, with
+    the same checks (``reef.control.scenario.factory.ScenarioFactory.mounted_recipe``), so the checks of the
+    deployment's recipe apply to every scenario. ``validate(scenario, component, artifact)`` runs
     ``declared_components(recipe, scenario).validate(directory, component)``.
 
     Purpose: the training service gives it to each job worker, which checks every checkpoint with it before it

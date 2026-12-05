@@ -105,3 +105,43 @@ report type: the recipe's own when the file names none.
 See `job size <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__,
 `staleness <../developer-guide/write-a-recipe.rst#the-samples-control>`__ and
 `per-scenario overrides <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
+
+Mount a recipe on a scenario
+----------------------------
+
+The deployment file's recipe is the recipe of each scenario that mounts none. A scenario can mount a recipe of its
+own with ``recipe`` in `POST /reef/scenarios <http-api-scenarios.rst#post-reef-scenarios>`__ or `POST
+.../update <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__. Reef keeps the recipe in the scenario's
+settings. The scenario runs it until an update replaces it, or unmounts it with ``null``.
+
+A mounted recipe is a JSON object with these keys:
+
+- ``implementation`` (required): ``recipe`` or a ``package.module:ClassName``, as in the ``recipe`` section.
+- ``config``, ``samples``, ``jobs``, ``algorithm`` and ``report``: as in the ``recipe`` section.
+- ``activation``: as the ``activation`` section.
+
+Reef reads the object as it reads these sections of a deployment file, with the deployment's other settings, such
+as the model. The same sections give the same recipe. The object has no ``${...}`` references: give each value.
+
+.. code:: json
+
+   {
+     "implementation": "recipes.sao.recipe:SAORecipe",
+     "samples": {"max-artifact-lag": 18},
+     "jobs": {"job-samples": 128},
+     "algorithm": {"length-adaptive-lambda": true, "lambda-alpha": "1.5"}
+   }
+
+Reef checks the recipe before it stores it, and answers 400 for a recipe that fails a check:
+
+- Only the service token mounts a recipe (403 for another credential). A mounted recipe runs in the control
+  process.
+- The recipe is the record-only ``recipe`` or a weight recipe, and so is the deployment's recipe. Harness and
+  composite recipes are not mountable yet.
+- The recipe trains the same components as the deployment's recipe.
+- The training backend can run the recipe's algorithm.
+
+A new recipe applies from the next decision. A running job finishes. The scenario's trainers load again with the new
+recipe and make the samples of the records that no job consumed. The training start stays, so the next job
+continues from the current weights. A scenario's ``samples_config`` and ``activation`` settings apply over the
+mounted recipe.

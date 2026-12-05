@@ -22,7 +22,7 @@ from reef.control.operational_metrics import OperationalMetrics
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.committer import ComponentArtifact
-from reef.control.scenario.factory import ItemStart
+from reef.control.scenario.factory import ItemStart, RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects, RecipeChecks, check_recipe_objects, close_runtimes
 from reef.control.scenario.registry import CommitFollower, InstanceState, ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
@@ -143,8 +143,12 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         work_retention_seconds: float = 7 * 24 * 3600.0,
         training_max_jobs: int = 1,
         training_manager: TrainingManager | None = None,
+        recipes: RecipeLoader | None = None,
     ) -> None:
-        """``live``: the runtime, the job components, the data store and the served endpoint that this process
+        """``recipe``: the deployment's recipe. ``recipes`` loads the recipe that a scenario mounts in its place
+        (``ScenarioRegistry.set_recipe``); None loads none, so no scenario can mount a recipe.
+
+        ``live``: the runtime, the job components, the data store and the served endpoint that this process
         built for ``recipe`` (``LiveObjects``); None is a process with none of them, which fits a recipe that only
         reads records. The dispatcher owns them. Raise ``RecipeConfigError`` when ``recipe`` needs an object that
         ``live`` does not have (``check_recipe_objects``).
@@ -282,6 +286,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             lifecycle=self,
             served_models=coordination.served_models,
             training_requests=TrainingRequestQueue(self.queue),
+            recipes=recipes,
         )
         #: The loads of newer scenario instances, in a process that does not run control (``locked_scenario``).
         self.commit_follower = CommitFollower(self.registry)
@@ -1007,6 +1012,25 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         current = self.registry.set_samples_config(scenario, config)
         return {"samples_config": current.samples_config, "record2sample_config": current.samples_config}
 
+    def check_recipe(self, scenario: str, recipe: object) -> None:
+        """Check that ``scenario``, which need not exist, can mount ``recipe`` (``ScenarioRegistry.check_recipe``).
+        None, which unmounts a recipe, passes. Raise ``ValueError`` for a recipe that is not an object or null, or
+        that the registry refuses."""
+        if recipe is None:
+            return
+        if not isinstance(recipe, Mapping):
+            raise ValueError("recipe must be an object or null")
+        self.registry.check_recipe(scenario, recipe)
+
+    def set_recipe(self, scenario: str, recipe: object) -> dict[str, Any]:
+        """Mount ``recipe`` on ``scenario``, or unmount its recipe for None, and load the scenario again with it
+        (``ScenarioRegistry.set_recipe``). Return the stored setting under ``recipe``. Raise ``ValueError`` for a
+        recipe that is not an object or null, or that the registry refuses."""
+        if recipe is not None and not isinstance(recipe, Mapping):
+            raise ValueError("recipe must be an object or null")
+        current = self.registry.set_recipe(scenario, recipe)
+        return {"recipe": current.recipe_setting}
+
     def stored_settings(self, scenario: str) -> ScenarioSettings:
         """The settings stored for ``scenario``; defaults when none are stored."""
         return self.registry.stored_settings(scenario)
@@ -1023,7 +1047,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         after this process loaded the scenario, or the deployment's when the runtime refuses the stored config, as
         a load does. ``served`` is what the scenario serves, by component (``ScenarioServing.served_mapping``).
         ``samples_config`` (and its older name ``record2sample_config``) is the stored
-        ``ScenarioSettings.samples_config``. ``job_parameters`` are the parameters of a training job by the
+        ``ScenarioSettings.samples_config``. ``recipe`` is the stored ``ScenarioSettings.recipe``: the recipe that the
+        scenario mounts, or None for the deployment's. ``job_parameters`` are the parameters of a training job by the
         kind of its samples: the recipe's (``PipelineContext.job_parameters``) over the training component's own
         defaults (``TrainingComponent.job_defaults``), which is what a job of the kind trains with and what a
         request's ``parameters`` merge into. A kind that the recipe gives none is left out. Raise
@@ -1047,13 +1072,14 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                 ),
                 "artifact_evaluation": settings.artifact_evaluation,
                 "activation": settings.activation,
-                "effective_activation": self.registry.effective_activation(settings),
+                "effective_activation": self.registry.effective_activation(scenario, settings),
                 "serving_config": settings.serving_config.to_json(),
                 "effective_serving_config": effective_serving,
                 "served": self.serving.served_mapping(current),
                 "samples_config": settings.samples_config,
                 # The older name of samples_config.
                 "record2sample_config": settings.samples_config,
+                "recipe": settings.recipe,
                 "job_parameters": {
                     kind: (
                         dict(parameters) if component is None else deep_merge(component.job_defaults(kind), parameters)

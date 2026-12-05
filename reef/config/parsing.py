@@ -13,6 +13,13 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
+from reef.config.layout import (
+    component_config_arguments,
+    name_recipe_classes,
+    normalize_component_config,
+    normalize_component_layout,
+    translate_layout,
+)
 from reef.config.loading import interpolate_config, interpolate_config_values
 from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.core.config import ConfigArgument, parse_config_values
@@ -138,4 +145,34 @@ def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
     execution = {key: config[key] for key in ("execution", "executors") if key in config}
     return ServiceSettings(
         **values, recipe_settings=_reef_section(config), preset_config=preset, execution_config=execution
+    )
+
+
+def mounted_recipe_settings(settings: ServiceSettings, recipe: Mapping[str, Any]) -> ServiceSettings:
+    """``settings`` with the recipe sections of ``recipe``, the recipe that a scenario mounts
+    (``ScenarioSettings.recipe``), in place of the deployment's.
+
+    ``recipe`` holds a deployment file's ``recipe`` section and its ``activation`` section under ``activation``.
+    It goes through the steps that ``reef serve`` takes for a file: the layout translation, the check of the
+    values that the recipe class declares, and the naming of its stage classes, report type and activation rule
+    (``name_recipe_classes``). It has no references and no environment variables to expand. The result keeps the
+    deployment's other settings, such as the model path. Raise ``ValueError`` for a section that the translation
+    or the checks refuse.
+    """
+    public: dict[str, Any] = {"recipe": {key: value for key, value in recipe.items() if key != "activation"}}
+    if "activation" in recipe:
+        public["activation"] = recipe["activation"]
+    config = translate_layout(public)
+    arguments = component_config_arguments(config)
+    config = normalize_component_layout(config, arguments)
+    config = name_recipe_classes(normalize_component_config(normalize_service_config(config), arguments))
+    mounted = service_config_from_mapping(config)
+    return dataclasses.replace(
+        settings,
+        recipe=mounted.recipe,
+        recipe_settings=mounted.recipe_settings,
+        algorithm_options=mounted.algorithm_options,
+        pipeline_settings=mounted.pipeline_settings,
+        activation_settings=mounted.activation_settings,
+        report_setting=mounted.report_setting,
     )

@@ -54,6 +54,12 @@ def test_settings_default_replace_and_stay_per_scenario(open_storage):
         activation={"module": "evaluated", "config": {"min_mean_score": 0.5}},
         serving_config=ServingConfig({"weights": {"temperature": 0.6, "min_replicas": 1}}),
         samples_config={"records": {"window": 2, "steps": [{"keep_score": {"min": 1.0}}]}},
+        recipe={
+            "implementation": "reef.recipe.sft:SFTRecipe",
+            "config": {"job_parameters": {"marker": "mounted"}},
+            "jobs": {"job_samples": 2},
+            "activation": {"module": "never"},
+        },
     )
     storage.write_settings("math", settings)
     assert open_storage().read_settings("math") == settings
@@ -116,6 +122,23 @@ def test_reading_settings_of_an_unknown_scenario_creates_nothing(tmp_path):
     assert storage.read_settings("math") == ScenarioSettings()
     # Only the storage's own data store is there.
     assert [path.name for path in tmp_path.iterdir()] == ["data"]
+
+
+@pytest.mark.parametrize(
+    ("recipe", "message"),
+    [
+        ([], "an object or null"),
+        ({"config": {}}, "implementation must be a non-empty string"),
+        ({"implementation": " "}, "implementation must be a non-empty string"),
+        ({"implementation": "recipe", "pipeline": {}}, "takes the keys"),
+        ({"implementation": "recipe", "report": {}}, "report must be a string"),
+        ({"implementation": "recipe", "jobs": [1]}, "jobs must be an object"),
+        ({"implementation": "recipe", "config": {"limit": float("nan")}}, "encode as JSON"),
+    ],
+)
+def test_settings_refuse_a_recipe_of_another_shape(recipe, message):
+    with pytest.raises(ValueError, match=message):
+        ScenarioSettings(recipe=recipe)
 
 
 @pytest.mark.parametrize("value", [["not", "an", "object"], 3])
