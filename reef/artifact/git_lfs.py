@@ -29,14 +29,14 @@ from reef.artifact.artifact import (
 from reef.artifact.composite import link_or_copy
 from reef.artifact.git_client import GitClient
 from reef.artifact.git_lfs_workspace import (
-    _LFS_ATTRIBUTES,
     FETCH_BATCH_COMMITS,
     HUB_REFS,
+    LFS_ATTRIBUTES,
     REEF_REFS,
     REF_LAYOUTS,
+    GitWorkspace,
     LocalLFSObjects,
     RefLayout,
-    _GitWorkspace,
     local_directory,
     write_fresh,
 )
@@ -50,14 +50,14 @@ from reef.artifact.repository import (
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 
-_MANIFEST = "reef-artifact.json"
+MANIFEST_FILE = "reef-artifact.json"
 #: The directory of a content commit that holds the content's files, beside the backend's own LFS attributes.
 CONTENT_DIRECTORY = "content"
 #: A marker beside a cache entry ``<commit>`` of discarded content: ``<commit>.discarded``.
 DISCARDED_SUFFIX = ".discarded"
 
 
-def _check_tools() -> None:
+def check_tools() -> None:
     git = GitClient(Path())
     git.run(("git", "--version"), source_error=True)
     try:
@@ -66,7 +66,7 @@ def _check_tools() -> None:
         raise ArtifactSourceError(f"{exc}; install the Git LFS system package before starting Reef") from exc
 
 
-def _initialize_local_repository(repository: Path, git: GitClient) -> None:
+def initialize_local_repository(repository: Path, git: GitClient) -> None:
     repository.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=f".{repository.name}-", dir=repository.parent))
     try:
@@ -95,7 +95,7 @@ def token_config(repository: str, token: str) -> dict[str, str]:
 
 def materialized_metadata(checkout: Path) -> Mapping[str, object]:
     """The snapshot metadata recorded in a materialized checkout's manifest; a bootstrap tree has none."""
-    manifest_path = checkout / _MANIFEST
+    manifest_path = checkout / MANIFEST_FILE
     if not manifest_path.is_file():
         return {}
     try:
@@ -108,10 +108,10 @@ def materialized_metadata(checkout: Path) -> Mapping[str, object]:
     return dict(metadata)
 
 
-class _ArtifactManifest:
+class ArtifactManifest:
     """Read and write the reef-artifact.json manifest inside a git work tree."""
 
-    def __init__(self, workspace: _GitWorkspace) -> None:
+    def __init__(self, workspace: GitWorkspace) -> None:
         self._workspace = workspace
 
     @staticmethod
@@ -136,15 +136,15 @@ class _ArtifactManifest:
         metadata: Mapping[str, object],
     ) -> None:
         write_fresh(
-            self._workspace.clone_dir / _MANIFEST,
+            self._workspace.clone_dir / MANIFEST_FILE,
             self.text(parent_revision=parent_revision, source=source, metadata=metadata),
         )
 
     def read(self, version: str, *, local: bool = False) -> Mapping[str, object]:
         raw = (
-            self._workspace.git("show", f"{version}:{_MANIFEST}")
+            self._workspace.git("show", f"{version}:{MANIFEST_FILE}")
             if local
-            else self._workspace.show_file(version, _MANIFEST)
+            else self._workspace.show_file(version, MANIFEST_FILE)
         )
         try:
             manifest = json.loads(raw)
@@ -189,7 +189,7 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
     ) -> None:
         if not scenario:
             raise ValueError("scenario must be non-empty")
-        _check_tools()
+        check_tools()
         encoded = base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
         self.refs = refs
         self.artifact_ref_prefix = f"{refs.fixed}artifacts/{encoded}/"
@@ -202,15 +202,15 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
         self._git_client = GitClient(self.work_dir / "repository", git_config)
         local_repository = repository if isinstance(repository, Path) else None
         if local_repository is not None and not local_repository.exists():
-            _initialize_local_repository(local_repository, self._git_client)
+            initialize_local_repository(local_repository, self._git_client)
         self.repository = str(repository)
-        self._workspace = _GitWorkspace(
+        self._workspace = GitWorkspace(
             repository=self.repository,
             work_dir=self.work_dir,
             git_client=self._git_client,
             refs=refs,
         )
-        self._manifest = _ArtifactManifest(self._workspace)
+        self._manifest = ArtifactManifest(self._workspace)
         self._open_repository()
         other = HUB_REFS if refs == REEF_REFS else REEF_REFS
         if self._workspace.git("ls-remote", "origin", *other.patterns):
@@ -230,7 +230,7 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
         git_config: Mapping[str, str] | None = None,
     ) -> GitLFSRepositoryBackendFactory:
         """A factory of scenario backends over one repository."""
-        _check_tools()
+        check_tools()
         return GitLFSRepositoryBackendFactory(
             cls,
             repository,
@@ -277,7 +277,7 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
             if not entry:
                 continue
             descriptor, path = entry.split("\t", 1)
-            if path in (_MANIFEST, ".gitattributes") or not path.startswith(prefix):
+            if path in (MANIFEST_FILE, ".gitattributes") or not path.startswith(prefix):
                 continue
             files[path.removeprefix(prefix)] = descriptor
         return files, content_metadata(snapshot, component)
@@ -287,7 +287,7 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
 
     def push_binding(self, artifact_id: str, ref: SnapshotRef, *, uploads_lfs: bool) -> SnapshotRef | None:
         """Push the immutable binding ref of ``artifact_id`` unless it exists; fetch an existing one for comparison.
-        ``uploads_lfs`` is as for ``_GitWorkspace.push``."""
+        ``uploads_lfs`` is as for ``GitWorkspace.push``."""
         ref_name = self.artifact_ref_name(artifact_id)
         existing = self._workspace.ls_remote(ref_name)
         if existing is None:
@@ -362,13 +362,16 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
             paths = tuple(
                 path
                 for path in self._workspace.git("ls-files", "-z").split("\0")
-                if path and path != _MANIFEST and path != ".gitattributes"
+                if path and path != MANIFEST_FILE and path != ".gitattributes"
             )
             self._cache_snapshot(
                 commit,
                 self._workspace.clone_dir,
                 paths,
-                {".gitattributes": _LFS_ATTRIBUTES, _MANIFEST: (self._workspace.clone_dir / _MANIFEST).read_text()},
+                {
+                    ".gitattributes": LFS_ATTRIBUTES,
+                    MANIFEST_FILE: (self._workspace.clone_dir / MANIFEST_FILE).read_text(),
+                },
             )
             return self._manifest.snapshot(commit)
 
@@ -522,8 +525,8 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
                     f"repository is at {current}, not expected parent {expected_parent.revision}"
                 )
             files = {
-                ".gitattributes": _LFS_ATTRIBUTES,
-                _MANIFEST: _ArtifactManifest.text(
+                ".gitattributes": LFS_ATTRIBUTES,
+                MANIFEST_FILE: ArtifactManifest.text(
                     parent_revision=expected_parent.revision,
                     source={"kind": "training"},
                     metadata=artifact.storage_metadata,
@@ -558,7 +561,7 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
     ) -> None:
         """Bind the artifact IDs of the local snapshot ``commit`` and push it: to the scenario's ref when
         ``advance_head``, else under the snapshots namespace. The caller holds the workspace lock, and
-        ``uploads_lfs`` is as for ``_GitWorkspace.push``."""
+        ``uploads_lfs`` is as for ``GitWorkspace.push``."""
         snapshot = self.stored_snapshot(commit)
         for artifact_id in artifact_components(snapshot):
             bound = self.push_binding(artifact_id, snapshot.ref, uploads_lfs=uploads_lfs)
@@ -592,10 +595,10 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
         The files keep every name, also ``.gitattributes`` and the manifest's: the backend's own LFS attributes
         are at the commit's root, outside the content. Weight files are LFS objects, so Git LFS keeps one object
         for equal bytes, whatever content or snapshot holds them. A weight file with no other name becomes its
-        object by a hard link (``_GitWorkspace.write_tree``), and a local repository links it again. So the caller
+        object by a hard link (``GitWorkspace.write_tree``), and a local repository links it again. So the caller
         must not change such a file in place afterwards; it may remove the file or replace it by a rename. The
         push uploads the LFS objects before the ref moves, so content that exists has its objects on the remote.
-        Then the clone drops its links to them (``_GitWorkspace.drop_objects``): the repository holds the bytes.
+        Then the clone drops its links to them (``GitWorkspace.drop_objects``): the repository holds the bytes.
         """
         ref_name = self.content_ref(name)
         if not directory.is_dir():
@@ -612,7 +615,7 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
                 commit = self._workspace.commit_trees(
                     {CONTENT_DIRECTORY: self._workspace.write_tree(directory, paths)},
                     parent=None,
-                    files={".gitattributes": _LFS_ATTRIBUTES},
+                    files={".gitattributes": LFS_ATTRIBUTES},
                     message="store content",
                 )
             with self._workspace.writing_objects():
@@ -700,13 +703,13 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
                 trees[directory], flat_snapshot = self.stored_tree(part)
                 if flat_snapshot and directory is not None:
                     # The root of a flat snapshot holds the backend's own two files, which are no files of it.
-                    removed.extend(f"{directory}/{path}" for path in (".gitattributes", _MANIFEST))
+                    removed.extend(f"{directory}/{path}" for path in (".gitattributes", MANIFEST_FILE))
             commit = self._workspace.commit_trees(
                 trees,
                 parent=expected_parent.revision,
                 files={
-                    ".gitattributes": _LFS_ATTRIBUTES,
-                    _MANIFEST: _ArtifactManifest.text(
+                    ".gitattributes": LFS_ATTRIBUTES,
+                    MANIFEST_FILE: ArtifactManifest.text(
                         parent_revision=expected_parent.revision,
                         source={"kind": "training"},
                         metadata=metadata,
@@ -862,7 +865,7 @@ class GitLFSRepositoryBackendFactory(CachedRepositoryBackendFactory, Configurabl
             if not token:
                 raise ArtifactSourceError(f"the artifact repository's token needs the variable {settings.token_env}")
             git_config = token_config(repository, token)
-        _check_tools()
+        check_tools()
         return cls(
             GitLFSRepositoryBackend,
             repository if "://" in repository or repository.startswith("git@") else Path(repository),

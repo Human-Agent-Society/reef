@@ -53,7 +53,7 @@ def no_git_lfs(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("a plugin artifact backend must not build Git LFS")
 
     monkeypatch.setattr(GitLFSRepositoryBackendFactory, "from_config", refuse)
-    monkeypatch.setattr(git_lfs, "_check_tools", refuse)
+    monkeypatch.setattr(git_lfs, "check_tools", refuse)
 
 
 @pytest.mark.unit
