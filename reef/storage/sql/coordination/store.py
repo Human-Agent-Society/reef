@@ -1354,6 +1354,8 @@ class SQLWorkQueue(WorkQueue):
         deferred: bool = False,
         attempt: int | None = None,
         claim: WorkItem | None = None,
+        final: bool = False,
+        metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem:
         require_text(error, "error")
         if available_at is not None and not is_finite_time(available_at):
@@ -1363,24 +1365,33 @@ class SQLWorkQueue(WorkQueue):
             item = self.held(connection, queue, item_id, worker_id, moment, attempt, claim)
             # The count grows from the stored row in the give-back's own change, so a deferral counts once, and an
             # attempt that no longer holds the item counts none.
-            metadata = dict(item.metadata)
+            written = {**item.metadata, **(metadata or {})}
             if deferred:
-                metadata[DEFERRED_ATTEMPTS] = item.deferred_attempt_count + 1
+                written[DEFERRED_ATTEMPTS] = item.deferred_attempt_count + 1
             return self.write_item(
                 connection,
                 counter,
                 item,
                 moment,
-                state="queued",
+                state="failed" if final else "queued",
                 error=error,
                 worker_id=None,
                 lease_expires_at=None,
+                ended_at=moment if final else None,
                 available_at=moment if available_at is None else available_at,
                 stopped_attempt_count=item.stopped_attempt_count + 1,
-                metadata_json=canonical_json(metadata),
+                metadata_json=canonical_json(written),
             )
 
-    def retry(self, queue: str, item_id: str, *, now: float | None = None) -> WorkItem | None:
+    def retry(
+        self,
+        queue: str,
+        item_id: str,
+        *,
+        now: float | None = None,
+        keep_deferrals: bool = False,
+        metadata: Mapping[str, JsonValue] | None = None,
+    ) -> WorkItem | None:
         moment = clock(now)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             item = self.row(connection, queue, item_id, lock=True)
@@ -1388,7 +1399,10 @@ class SQLWorkQueue(WorkQueue):
                 return item
             # The retry waits for capacity as a new item does: an item that failed after its last deferral would
             # otherwise fail again at the first refusal.
-            metadata = {name: value for name, value in item.metadata.items() if name != DEFERRED_ATTEMPTS}
+            written = {
+                name: value for name, value in item.metadata.items() if keep_deferrals or name != DEFERRED_ATTEMPTS
+            }
+            written.update(metadata or {})
             return self.write_item(
                 connection,
                 counter,
@@ -1398,7 +1412,26 @@ class SQLWorkQueue(WorkQueue):
                 result=None,
                 ended_at=None,
                 available_at=moment,
-                metadata_json=canonical_json(metadata),
+                metadata_json=canonical_json(written),
+            )
+
+    def relabel_failed(
+        self, queue: str, item_id: str, error: str, metadata: Mapping[str, JsonValue]
+    ) -> WorkItem | None:
+        require_text(error, "error")
+        if RUN_SCOPE in metadata:
+            raise ValueError(f"{RUN_SCOPE} is reserved for queue assignments")
+        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+            item = self.row(connection, queue, item_id, lock=True)
+            if item is None or item.state != "failed":
+                return item
+            return self.write_item(
+                connection,
+                counter,
+                item,
+                time.time(),
+                error=error,
+                metadata_json=canonical_json({**item.metadata, **metadata}),
             )
 
     def cancel(self, queue: str, item_id: str, error: str) -> WorkItem | None:

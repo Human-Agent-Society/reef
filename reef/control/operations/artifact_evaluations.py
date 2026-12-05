@@ -97,7 +97,7 @@ from reef.harness.adapters.descriptor import DescriptorError
 from reef.harness.adapters.parts import PLACEHOLDER
 from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.tree import HarnessTree, validate_tree
-from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem
+from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, JsonValue, NewWork, WorkItem
 from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.store import DataStore, RolloutCallTotals, StoredItem, record_source, sum_evaluation_calls
 from reef.storage.data.task_collections import CollectionNotFoundError
@@ -458,10 +458,8 @@ class ArtifactEvaluations:
             self.queue.cancel_items(
                 EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], CANCELLED_ERROR
             )
-            for item in items:
-                if rollout_waits(item):
-                    # The rollout keeps the error of its last attempt.
-                    self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
+            # A waiting rollout keeps the error of its last attempt; one parked for capacity is cancelled.
+            self.results.clear_wait_marks(scenario, evaluation_id, CANCELLED_ERROR)
             self.results.keep_progress(scenario, current.store.evaluations, cancelled)
         return cancelled
 
@@ -742,6 +740,11 @@ class ArtifactEvaluations:
             free = len(runs) if limit is None else max(limit - sum(not item.final for item in items), 0)
             # Under the scenario lock, a settle sees each of these rollouts either queued or marked to wait.
             for item in (*waits, *runs[free:]):
+                # A chosen rollout waits for capacity again from the first wait, as one that is queued at once does
+                # (``WorkQueue.retry``). With a count of 0, it is no parked rollout (``rollout_parked``): the settle
+                # queues it without the rest of its old wait.
+                if item.deferred_attempt_count:
+                    self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, DEFERRED_ATTEMPTS, 0)
                 self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, True)
             for item in runs[:free]:
                 self.queue.retry(EVALUATIONS_QUEUE, item.id)
