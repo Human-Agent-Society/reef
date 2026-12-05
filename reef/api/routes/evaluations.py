@@ -20,15 +20,6 @@ def caller_query(request: web.Request) -> Caller:
     return cast(Caller, caller)
 
 
-def query_flag(request: web.Request, name: str) -> bool:
-    """The boolean query parameter ``name`` of ``request``: True for ``true``, and False for ``false`` or when the
-    query does not give it. Raise ``ValueError``, which answers HTTP 400, for any other value."""
-    value = request.query.get(name, "false")
-    if value not in ("true", "false"):
-        raise ValueError(f"{name} is true or false")
-    return value == "true"
-
-
 def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEvaluations) -> None:
     """The reads of stored evaluations and their rollouts."""
 
@@ -38,12 +29,16 @@ def register_evaluation_reads(app: web.Application, *, evaluations: ArtifactEval
         stored = await asyncio.to_thread(evaluations.get, scenario, evaluation_id)
         if stored is None:
             raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
+        score_levels = request.query.get("score_levels", "false")
+        if score_levels not in ("true", "false"):
+            raise ValueError("score_levels is true or false")
+        # The detail read of one evaluation gives its pinned task digests; the list and the summaries stay compact.
         [view] = await asyncio.to_thread(
             evaluations.status_json,
             scenario,
             [stored],
-            score_levels=query_flag(request, "score_levels"),
-            include_task_digests=query_flag(request, "task_digests"),
+            score_levels=score_levels == "true",
+            include_task_digests=True,
         )
         return web.json_response(view, headers={"Cache-Control": "no-store"})
 
