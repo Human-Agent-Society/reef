@@ -6,7 +6,7 @@ import argparse
 import math
 
 import pytest
-from tests.support.objectives import SLIME_OBJECTIVES
+from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.slime_launch import sao_args
 from tests.support.trajectories import policy_trajectory
 
@@ -119,7 +119,7 @@ def test_driver_accepts_sampled_opd_and_ships_sampler_heads(family: str, cap: fl
     from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
     from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
 
-    spec = resolve_loss_family(family, SLIME_OBJECTIVES)
+    spec = resolve_loss_family(SLIME_ALGORITHMS.get(family, family))
     args = sao_args(loss_family=family)
     settings = spec.settings_type(
         divergence="reverse",
@@ -193,12 +193,12 @@ def test_payload_carries_each_wire_rows_top_k_in_schedule_order() -> None:
     batch = JobData("batch", tuple(samples))
     # Two epochs repeat every row: the columns follow the wire rows.
     step = prepare_slime_job(
-        batch, "sao", {}, StepScheduling(epochs=2), step_size=1, objectives=SLIME_OBJECTIVES, sampler_topk=True
+        batch, SLIME_ALGORITHMS["sao"], {}, StepScheduling(epochs=2), step_size=1, sampler_topk=True
     )
     assert step.payload is not None
     rows = [row[0] for row in step.payload["samples"]]
     assert [ids[0][1] for ids in step.payload[TOPK_INDICES_KEY]] == [int(row[1:]) for row in rows]
-    plain = prepare_slime_job(batch, "sao", {}, StepScheduling(), step_size=1, objectives=SLIME_OBJECTIVES)
+    plain = prepare_slime_job(batch, SLIME_ALGORITHMS["sao"], {}, StepScheduling(), step_size=1)
     assert plain.payload is not None and TOPK_INDICES_KEY not in plain.payload
 
 

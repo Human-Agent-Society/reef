@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import tests
 from tests.support.records import memory_records
-from tests.support.runtime_stubs import STUB_ROOT, job_sized_stages, live_objects
+from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent, job_sized_stages, live_objects
 from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import policy_trajectory
 
@@ -77,7 +77,7 @@ def test_recipe_class_resolver_has_no_method_short_names() -> None:
 def test_cookbook_weight_training_recipe_loss_family_mappings() -> None:
     mappings = {
         recipe_type.__name__: resolve_objective(
-            recipe_type.default_parameters()["trajectory"]["objective"], recipe_type.objectives["slime"]
+            recipe_type.default_parameters("slime")["trajectory"]["objective"]
         ).loss_family
         for recipe_type in (OpenClawRLRecipe, SAORecipe, TTTDRecipe)
     }
@@ -118,7 +118,7 @@ def test_dotted_recipe_rejects_bad_references(reference: str, match: str) -> Non
             ),
             "openclawrl",
             OpenClawRLJobData,
-            "openclawrl",
+            "recipes.openclawrl.slime.algorithm:OpenclawrlAlgorithm",
             None,
         ),
         (
@@ -127,14 +127,14 @@ def test_dotted_recipe_rejects_bad_references(reference: str, match: str) -> Non
             ),
             "sao",
             SAOJobData,
-            "sao",
+            "recipes.sao.slime.algorithm:SaoAlgorithm",
             ScoredRolloutReport,
         ),
         (
             TTTDRecipe(pipeline_stages=tttd_grid(2, 3)),
             "tttd",
             TTTDJobData,
-            "tttd",
+            "recipes.tttd.slime.algorithm:TttdAlgorithm",
             TTTDGroupedRolloutReport,
         ),
     ],
@@ -176,9 +176,10 @@ def test_tttd_build_resolves_its_declared_objective_in_a_fresh_process() -> None
                 "from tests.support.trainers import recipe_trainer\n"
                 "recipe = TTTDRecipe(pipeline_stages=stages)\n"
                 "trainer = recipe_trainer(recipe, live_objects(), 'math', memory_records('math'), root=STUB_ROOT)\n"
-                "assert trainer.pipeline.context.job_parameters['trajectory']['objective'] == 'tttd'\n"
+                "objective = trainer.pipeline.context.job_parameters['trajectory']['objective']\n"
+                "assert objective == 'recipes.tttd.slime.algorithm:TttdAlgorithm'\n"
                 "from reef.train.slime_backend.objectives import resolve_objective\n"
-                "assert resolve_objective('tttd', TTTDRecipe.objectives['slime']).loss_family == 'tttd'\n"
+                "assert resolve_objective(objective).loss_family == 'tttd'\n"
             ),
         ],
         check=True,
@@ -296,6 +297,29 @@ def test_recipe_factory_refuses_a_stage_setting_in_the_recipe_config() -> None:
 def test_training_recipe_requires_its_training_component() -> None:
     with pytest.raises(RecipeConfigError, match="requires the facts of its training backend"):
         check_recipe_objects(build_recipe("recipes.tttd.recipe:TTTDRecipe", {}), LiveObjects())
+
+
+@pytest.mark.parametrize(
+    ("recipe", "algorithm_backend", "message"),
+    [
+        # SDFT has a Slime class only.
+        ("recipes.sdft.recipe:SDFTRecipe", "tinker", r"has a class for slime \(SdftAlgorithm\), and none for tinker"),
+        # A backend that runs only its built-in algorithms runs no class of a recipe.
+        ("recipes.tttd.recipe:TTTDRecipe", None, "and none for a backend that runs only its built-in algorithms"),
+        ("recipes.tttd.recipe:TTTDRecipe", "tinker", None),
+        ("reef.recipe.sft:SFTRecipe", None, None),
+    ],
+)
+def test_a_recipe_whose_algorithm_has_no_class_for_the_backend_is_refused_at_mount(
+    recipe: str, algorithm_backend: str | None, message: str | None
+) -> None:
+    live = live_objects(StubTrainingComponent(algorithm_backend=algorithm_backend))
+    built = build_recipe(recipe, {})
+    if message is None:
+        check_recipe_objects(built, live)
+        return
+    with pytest.raises(RecipeConfigError, match=f"cannot train on the stub training backend: .*{message}"):
+        check_recipe_objects(built, live)
 
 
 def test_recipe_config_routes_sections_to_their_consumers() -> None:
@@ -418,17 +442,15 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
     # Both driver selection and batch preparation use the same method binding.
     from dataclasses import replace
 
-    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+    from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
 
     first = policy_trajectory("i1", (5, 1), (1,), (-0.1,), 0.5)
     second = first.with_metadata(source_agent_record_id="i2", reward=1.5)
     third = first.with_metadata(source_agent_record_id="i3", reward=1.0)
     checked = set()
     for recipe_type in (OpenClawRLRecipe, SAORecipe, TTTDRecipe):
-        declared = recipe_type.objectives["slime"]
-        expected_family = resolve_objective(
-            recipe_type.default_parameters()["trajectory"]["objective"], declared
-        ).loss_family
+        objective = recipe_type.default_parameters("slime")["trajectory"]["objective"]
+        expected_family = resolve_objective(objective).loss_family
         assert recipe_type.pipeline_spec().jobs is not NoJobData
         if recipe_type is TTTDRecipe:
             batch = JobData(
@@ -447,11 +469,11 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
                     second,
                 ),
             )
-        algorithm = resolve_objective(recipe_type.default_parameters()["trajectory"]["objective"], declared)
+        algorithm = resolve_objective(objective)
         signal = algorithm.prepare_job(batch, {})
         assert signal.action == "train"
         assert algorithm.loss_family == expected_family, recipe_type.__name__
-        assert resolve_loss_family(algorithm.loss_family, declared).loss_family == expected_family
+        assert resolve_loss_family(loss_family_reference(algorithm)).loss_family == expected_family
         checked.add(recipe_type.__name__)
     assert checked == {"OpenClawRLRecipe", "SAORecipe", "TTTDRecipe"}
 

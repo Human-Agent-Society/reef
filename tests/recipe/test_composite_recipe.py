@@ -469,7 +469,7 @@ def test_the_deployments_algorithm_options_reach_the_recipe_that_trains_weights(
     for recipe in (alone, composite.components["weights"]):
         assert isinstance(recipe, WeightTrainingRecipe)
         assert recipe.algorithm_options == options
-        assert recipe.parameters_by_kind()["trajectory"]["algorithm_options"] == options
+        assert recipe.parameters_by_kind("slime")["trajectory"]["algorithm_options"] == options
 
 
 @pytest.mark.unit

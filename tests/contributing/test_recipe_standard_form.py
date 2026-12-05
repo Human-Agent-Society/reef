@@ -16,7 +16,6 @@ from reef.recipe.base import Recipe, WeightTrainingRecipe
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.train.jobs import DistillJobData
 from reef.train.jobs.traces import TraceJobData
-from reef.train.objectives import declared_algorithms
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 #: The built-in recipes are one module each; a cookbook recipe keeps its class in ``recipe.py``.
@@ -87,9 +86,6 @@ def test_a_recipe_class_names_one_class_for_each_service(recipe: type[Recipe]) -
     assert declared.get("jobs") is not default_jobs, f"{reference(recipe)} names the default jobs class: remove it"
     # One base class for the evaluation of every recipe, weights or harness.
     assert issubclass(recipe.evaluation, Evaluation)
-    if issubclass(recipe, WeightTrainingRecipe):
-        # The table of references is the one that the algorithm gives: the recipe writes none of its own.
-        assert recipe.objectives == declared_algorithms(recipe.algorithm)[1]
 
 
 @pytest.mark.unit

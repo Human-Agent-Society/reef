@@ -12,9 +12,9 @@ import pytest
 from reef.core.job_data import JobData, Sample, trajectories
 from reef.core.reports import Report, ReportValidationError
 from reef.core.trajectory.atif import trajectory_reward
-from reef.recipe import WeightTrainingRecipe, load_recipe
+from reef.recipe import Recipe, WeightTrainingRecipe, load_recipe
 from reef.samples import ReportContext, ReportSamples, SkippedReport
-from reef.testing import OfflinePipeline
+from reef.testing import OfflineJob, OfflinePipeline
 from reef.train.jobs import DistillJobData
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 from reef.train.tinker_backend.signals import TrainingSignal
@@ -74,9 +74,12 @@ class DefaultsRecipe(WeightTrainingRecipe):
     algorithm = "sft"
 
 
+def checked_recipe(job_samples: int = 2) -> CheckedRecipe:
+    return load_recipe(CheckedRecipe, {"pipeline": {"sample2job": {"config": {"job-samples": job_samples}}}}, {})
+
+
 def checked_pipeline(job_samples: int = 2) -> OfflinePipeline:
-    recipe = load_recipe(CheckedRecipe, {"pipeline": {"sample2job": {"config": {"job-samples": job_samples}}}}, {})
-    return OfflinePipeline(recipe)
+    return OfflinePipeline(checked_recipe(job_samples), backend="tinker")
 
 
 def run(pipeline: OfflinePipeline, question: str, *, passed: bool, score: float) -> str:
@@ -96,8 +99,8 @@ def test_jobs_follow_one_another_and_the_recipe_s_algorithm_prepares_each() -> N
 
     run(pipeline, "c", passed=True, score=1.0)
     first = pipeline.next_job()
-    assert first is not None and first.parameters == {"objective": "scored"}
-    signal = pipeline.prepare(first, "tinker")
+    assert first is not None and first.parameters == {"objective": f"{__name__}:ScoredRuns"}
+    signal = pipeline.prepare(first)
     assert signal.advantages == (0.5, 1.0)
     assert signal.next_algorithm_state == {"jobs": 1}
 
@@ -107,13 +110,13 @@ def test_jobs_follow_one_another_and_the_recipe_s_algorithm_prepares_each() -> N
     run(pipeline, "e", passed=True, score=0.0)
     second = pipeline.next_job()
     assert second is not None
-    assert pipeline.prepare(second, "tinker", signal.next_algorithm_state).next_algorithm_state == {"jobs": 2}
+    assert pipeline.prepare(second, signal.next_algorithm_state).next_algorithm_state == {"jobs": 2}
 
 
 @pytest.mark.unit
 def test_a_recipe_that_keeps_every_default_trains_each_report_with_sft() -> None:
     recipe = load_recipe(DefaultsRecipe, {"pipeline": {"sample2job": {"config": {"job-samples": 1}}}}, {})
-    pipeline = OfflinePipeline(recipe)
+    pipeline = OfflinePipeline(recipe, backend="slime")
     # Without a report type, control checks only the score and the references.
     receipt = pipeline.call([{"role": "user", "content": "q"}], "a")
     pipeline.report([receipt], metadata={"anything": "goes"})
@@ -124,19 +127,20 @@ def test_a_recipe_that_keeps_every_default_trains_each_report_with_sft() -> None
     (sample,) = pipeline.samples()
     job = pipeline.next_job()
     assert job is not None and job.data.samples == (sample,)
+    # A built-in name is the objective on every backend.
     assert job.parameters == {"objective": "sft"}
-    assert pipeline.prepare(job, "slime").action == "train"
-    assert pipeline.prepare(job, "tinker").action == "train"
+    assert pipeline.prepare(job).action == "train"
+    assert OfflinePipeline(recipe, backend="tinker").prepare(job).action == "train"
 
 
 @pytest.mark.unit
-def test_a_backend_without_the_recipe_s_algorithm_refuses_the_job() -> None:
-    pipeline = checked_pipeline(job_samples=1)
-    run(pipeline, "a", passed=True, score=1.0)
-    job = pipeline.next_job()
-    assert job is not None
-    with pytest.raises(ValueError, match="unknown Slime objective 'scored'"):
-        pipeline.prepare(job, "slime")
+def test_a_backend_without_the_recipe_s_algorithm_makes_no_job() -> None:
+    with pytest.raises(ValueError, match=r"has a class for tinker \(ScoredRuns\), and none for slime"):
+        OfflinePipeline(checked_recipe(), backend="slime")
+    # A job of another algorithm names it; Slime does not know Tinker's class.
+    job = OfflineJob(JobData("d", ()), {"objective": f"{__name__}:ScoredRuns"})
+    with pytest.raises(ValueError, match="must name a class that inherits SlimeAlgorithm"):
+        OfflinePipeline(Recipe(), backend="slime").prepare(job)
 
 
 @pytest.mark.unit

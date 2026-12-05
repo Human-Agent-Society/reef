@@ -19,7 +19,6 @@ from recipes.openclawrl.prm import (
     collect_hint_candidates,
     parse_hint_judgment,
 )
-from recipes.openclawrl.recipe import OpenClawRLRecipe
 from recipes.openclawrl.samples import OpenClawRLJudgingSettings, OpenClawRLSamples
 from recipes.openclawrl.turns import TurnJob
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -29,8 +28,8 @@ from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData, TrajectorySample
 
-#: The objectives and loss families that the OpenClaw-RL recipe provides on Slime.
-OPENCLAWRL = OpenClawRLRecipe.objectives["slime"]
+#: The reference of the OpenClaw-RL algorithm on Slime: each job's objective, and the workers' loss family.
+OPENCLAWRL = "recipes.openclawrl.slime.algorithm:OpenclawrlAlgorithm"
 
 pytestmark = pytest.mark.unit
 
@@ -193,7 +192,7 @@ def test_topk_preserves_external_advantages_through_slime_hook(topk_objective) -
     from reef.train.slime_backend.objectives.loss_families import resolve_objective_paths
 
     # The driver stamps the family's reference, which a worker imports.
-    args = SimpleNamespace(loss_family="openclawrl", loss_family_ref=OPENCLAWRL.loss_families["openclawrl"])
+    args = SimpleNamespace(loss_family="openclawrl", loss_family_ref=OPENCLAWRL)
     resolve_objective_paths(args)
 
     assert args.custom_advantage_function_path.endswith("openclawrl.slime.worker.openclawrl_advantages")
@@ -267,7 +266,7 @@ class TestOpenclawrlWireRow:
                 _sample(-1.0),
             ),
         )
-        step = prepare_slime_job(batch, "openclawrl", {}, StepScheduling(), step_size=2, objectives=OPENCLAWRL)
+        step = prepare_slime_job(batch, OPENCLAWRL, {}, StepScheduling(), step_size=2)
         assert step.payload["loss"] == "openclawrl"
         assert step.payload["advantages"] == [1.0, -1.0]
         # The family's wire row: policy 5-tuple + the teacher candidates; the actor computes the student's top-K.
@@ -280,7 +279,7 @@ class TestOpenclawrlWireRow:
     def test_a_row_of_another_shape_is_refused(self):
         from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
-        spec = resolve_loss_family("openclawrl", OPENCLAWRL)
+        spec = resolve_loss_family(OPENCLAWRL)
         # The retired 8-column row that carried the sampler's top-K: the builder refuses it at the wire boundary.
         payload = {
             "samples": [["a", [1, 2, 3, 4, 5], [1, 1, 1], [-1.0, -1.5, -2.0], 1.0, [], [], []]],
@@ -295,7 +294,7 @@ class TestOpenclawrlWireRow:
     def test_the_payload_builder_ships_candidate_sequences(self):
         from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
-        spec = resolve_loss_family("openclawrl", OPENCLAWRL)
+        spec = resolve_loss_family(OPENCLAWRL)
 
         def payload(cands):
             return {

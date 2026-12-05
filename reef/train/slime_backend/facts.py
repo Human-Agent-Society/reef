@@ -19,6 +19,7 @@ from reef.core.weight_layout import ArtifactFormat
 from reef.storage.data.job_data import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
 from reef.train.slime_backend.checkpoints import PUBLISHED_START, published_start
+from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.parameters import slime_parameters_schema
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 
@@ -83,7 +84,8 @@ class SlimeFacts(TrainingBackendFacts):
     snapshot. ``default_start`` is a base root of those
     inputs (``reef.artifact.base_root``): the workers make the startup weights themselves, the model and with LoRA
     the adapter that Megatron initializes, so the root holds no weight file. A component holds one job's weights at
-    a time, so neither scenarios nor the jobs of one scenario share it.
+    a time, so neither scenarios nor the jobs of one scenario share it. The backend runs the ``SlimeAlgorithm``
+    classes (``algorithm_backend`` is ``slime``).
 
     Purpose: ``SlimeComponentFactory.facts`` makes one from the deployment's options (``from_arguments``);
     ``SlimeJobs`` makes one from its parsed arguments (``from_parsed``) and answers from it.
@@ -150,6 +152,10 @@ class SlimeFacts(TrainingBackendFacts):
     @property
     def name(self) -> str:
         return SLIME_COMPONENT
+
+    @property
+    def algorithm_backend(self) -> str:
+        return SlimeAlgorithm.backend
 
     @property
     def artifact_format(self) -> ArtifactFormat:

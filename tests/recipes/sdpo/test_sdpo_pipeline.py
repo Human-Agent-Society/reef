@@ -33,11 +33,12 @@ from reef.train import PipelineContext
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 
-#: The objectives and loss families that the SDPO recipe provides on Slime.
-SDPO = SDPORecipe.objectives["slime"]
+#: The reference of the SDPO algorithm on Slime: each job's objective, and the workers' loss family.
+SDPO = "recipes.sdpo.slime.algorithm:SdpoAlgorithm"
 
 QUESTION = [{"role": "user", "content": "What is the boiling point of water?"}]
 TOOLS = [
@@ -271,7 +272,7 @@ def recipe_from(config: Mapping[str, Any]) -> SDPORecipe:
 def test_sdpo_recipe_trains_samples_from_the_paper_grid() -> None:
     recipe = recipe_from({})
     assert recipe.report_type is SDPOReport
-    assert resolve_objective(recipe.default_parameters()["trajectory"]["objective"], SDPO).rollout_unit == "sample"
+    assert resolve_objective(recipe.default_parameters("slime")["trajectory"]["objective"]).rollout_unit == "sample"
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", SDPOReport))
     samples, jobs = pipeline.samples, pipeline.jobs
     assert isinstance(samples, SDPOSamples)
@@ -290,9 +291,9 @@ def test_sdpo_recipe_trains_samples_from_the_paper_grid() -> None:
 
 @pytest.mark.unit
 def test_algorithm_trains_every_step_once_and_refuses_a_job_without_samples() -> None:
-    # A job's ``objective`` parameter ``sdpo`` resolves to the recipe's algorithm class.
-    algorithm = resolve_objective("sdpo", SDPO)
-    assert SDPO.objectives == SDPO.loss_families == {"sdpo": "recipes.sdpo.slime.algorithm:SdpoAlgorithm"}
+    # A job's ``objective`` parameter, the class's reference, resolves to the recipe's algorithm class.
+    algorithm = resolve_objective(SDPO)
+    assert SDPORecipe.default_parameters("slime")["trajectory"] == {"objective": SDPO}
     target = processor()
     push(target, 0, score=1.0)
     push(target, 1)
@@ -382,7 +383,7 @@ def wire(weights: list[float]) -> dict[str, Any]:
 @pytest.mark.unit
 @pytest.mark.parametrize("weights", [[1.0, 1.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]])
 def test_the_sample_weight_rides_the_shared_wire_row(weights: list[float]) -> None:
-    data = to_slime_rollout_data(wire(weights), SDPO)
+    data = to_slime_rollout_data(wire(weights), resolve_loss_family(SDPO))
     assert data["distill_sample_weights"] == weights
     assert data["loss_masks"] == [[1, 1], [1]]
     assert data["teacher_tokens"] == [[7, 1, 2], [7, 3]]

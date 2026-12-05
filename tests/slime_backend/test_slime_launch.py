@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from tests.support.runtime_stubs import StubTrainingComponent
-from tests.support.slime_launch import MODEL, SAO_OBJECTIVES, deployment_config, settings_of
+from tests.support.slime_launch import MODEL, deployment_config, settings_of
 
 from reef.api.assembly.serving import serving_runtime_config
 from reef.config.parsing import service_config_from_mapping
@@ -70,15 +70,15 @@ def test_slime_trains_and_the_inference_section_serves_its_checkpoints_on_an_inf
     assert [service["name"] for service in config["processes"]] == ["inference", "reef"]
     settings = settings_of(config)
     assert SlimeDeployment().http_environment(settings) == {}
-    runtime = SlimeDeployment().component_config(settings, objectives=SAO_OBJECTIVES)
+    runtime = SlimeDeployment().component_config(settings)
     assert (runtime["type"], runtime["ray_address"]) == (
         "reef.train.slime_backend.launch:component_factory",
         "ray://head:10001",
     )
-    # The config names no loss family: it holds the recipe's Slime objectives, through which the component
-    # resolves each job's objective. Each job's parameters give the algorithm's options.
+    # The config names no loss family and no algorithm: each job's parameters name the job's algorithm and its
+    # options.
     assert "loss_family" not in runtime
-    assert runtime["objectives"] == SAO_OBJECTIVES["slime"].to_json()
+    assert "objectives" not in runtime
     assert "algorithm_options" not in runtime
     assert "loss-type" not in runtime["settings"]["training_backend_options"]
     # Slime and the serving engines read the one resolved model path; Slime gets no serving settings.
@@ -130,13 +130,11 @@ def created_components(monkeypatch):
 
 
 def test_the_factory_builds_only_the_training_component(tmp_path, created_components):
-    runtime = SlimeDeployment().component_config(settings_of(deployment_config(tmp_path)), objectives=SAO_OBJECTIVES)
+    runtime = SlimeDeployment().component_config(settings_of(deployment_config(tmp_path)))
     component = component_factory({**runtime, "train_timeout_s": 600}, MODEL, {})
     assert component is created_components["components"][0]
     (settings,) = created_components["settings"]
     assert (settings.ray_address, settings.train_timeout_s) == ("ray://head:10001", 600)
-    # The drivers resolve each job's objective through the recipe's declaration.
-    assert settings.objectives == SAO_OBJECTIVES["slime"]
     assert settings.teacher_options == {}
     # The deployment's execution sections select the training workers' executor.
     assert settings.execution == runtime["execution"]
@@ -147,7 +145,7 @@ def test_the_factory_builds_only_the_training_component(tmp_path, created_compon
 
 
 def test_the_factory_hands_the_drivers_the_teacher_engines_options_by_name(tmp_path, created_components) -> None:
-    runtime = SlimeDeployment().component_config(settings_of(deployment_config(tmp_path)), objectives={})
+    runtime = SlimeDeployment().component_config(settings_of(deployment_config(tmp_path)))
     runtime["settings"] = {**runtime["settings"], "teacher_model_path": "/models/teacher", "teacher_timeout": 60.0}
     component_factory(runtime, MODEL, {TEACHER_URL_ENV: "http://teacher:30000"})
     (built,) = created_components["settings"]
@@ -161,7 +159,7 @@ def test_the_factory_hands_the_drivers_the_teacher_engines_options_by_name(tmp_p
 
 @pytest.mark.parametrize("value", [0, -1])
 def test_the_factory_refuses_a_train_timeout_that_is_not_positive(tmp_path, created_components, value):
-    runtime = SlimeDeployment().component_config(settings_of(deployment_config(tmp_path)), objectives=SAO_OBJECTIVES)
+    runtime = SlimeDeployment().component_config(settings_of(deployment_config(tmp_path)))
     with pytest.raises(ValueError, match="train_timeout_s must be positive"):
         component_factory({**runtime, "train_timeout_s": value}, MODEL, {})
     assert created_components["settings"] == []
@@ -169,7 +167,7 @@ def test_the_factory_refuses_a_train_timeout_that_is_not_positive(tmp_path, crea
 
 def test_the_factory_needs_a_ray_cluster(tmp_path, created_components, monkeypatch):
     monkeypatch.delenv("RAY_ADDRESS", raising=False)
-    runtime = SlimeDeployment().component_config(settings_of(deployment_config(tmp_path)), objectives=SAO_OBJECTIVES)
+    runtime = SlimeDeployment().component_config(settings_of(deployment_config(tmp_path)))
     with pytest.raises(RuntimeConfigError, match="Ray cluster"):
         component_factory({**runtime, "ray_address": ""}, MODEL, {})
     assert created_components["components"] == []

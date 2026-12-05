@@ -28,7 +28,6 @@ from reef.core.weight_layout import ArtifactFormat
 from reef.inference.tinker import TinkerInferenceRuntime
 from reef.integration.tinker.checkpoint import MANIFEST
 from reef.train.component import TrainingArtifactLayout, TrainingJob, job_id_for
-from reef.train.objectives import RecipeObjectives
 from reef.train.spindle_backend.component import SpindleFullTrainingComponent
 from reef.train.spindle_backend.export import checkpoint_directory, checkpoint_upload
 from reef.train.spindle_backend.launch import SpindleFullDeployment, spindle_full_settings
@@ -48,10 +47,6 @@ class Objective(ImportanceSamplingLoss):
 
     def prepare_job(self, batch, state):
         return TrainingSignal("train", {}, advantages=tuple(1.0 for _ in batch.samples))
-
-
-#: The declaration of a recipe that provides ``Objective``.
-OBJECTIVES = RecipeObjectives({Objective.name: f"{__name__}:Objective"})
 
 
 @pytest.fixture
@@ -78,7 +73,7 @@ def exporter():
 
 @pytest.fixture
 def component(tmp_path, client, exporter):
-    value = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter, objectives=OBJECTIVES)
+    value = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter)
     value.start_jobs()
     value.start_jobs()
     yield value
@@ -110,7 +105,7 @@ def train(component, start=None):
             ),
         ),
     )
-    parameters = {"objective": Objective.name}
+    parameters = {"objective": f"{__name__}:Objective"}
     start = component.base_start if start is None else start
     job_id = job_id_for(component.name, start, data.to_dict()["samples"], parameters)
     component.submit(TrainingJob(job_id, component.name, start, job_data_ref(data), parameters, scenario="s"))
@@ -151,13 +146,11 @@ def test_the_base_is_a_reference_to_the_base_revision_and_a_job_from_it_starts_f
 @pytest.mark.unit
 def test_a_new_base_commit_replaces_the_base_reference_in_the_state_dir(tmp_path, client, exporter):
     # The deployment restarts with a later commit of the same repo in its config.
-    first = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter, objectives=OBJECTIVES)
+    first = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter)
     assert read_reference(Path(first.base_start)) == HuggingFaceRevision(MODEL, COMMIT)
     first.close_resources()
     later = "f" * 40
-    component = SpindleFullTrainingComponent(
-        MODEL, settings(tmp_path, base=f"hf://{MODEL}@{later}"), client, exporter, objectives=OBJECTIVES
-    )
+    component = SpindleFullTrainingComponent(MODEL, settings(tmp_path, base=f"hf://{MODEL}@{later}"), client, exporter)
     component.start_jobs()
     assert read_reference(Path(component.base_start)) == HuggingFaceRevision(MODEL, later)
     assert component.start_at(Path(component.base_start)) == FreshStart(MODEL)

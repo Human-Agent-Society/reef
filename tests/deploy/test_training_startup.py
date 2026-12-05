@@ -53,7 +53,7 @@ def training_config():
 
 
 def slime_runtime_config(config):
-    return SlimeDeployment().component_config(asdict(service_config_from_mapping(config)), objectives={})
+    return SlimeDeployment().component_config(asdict(service_config_from_mapping(config)))
 
 
 def slime_argv(config):

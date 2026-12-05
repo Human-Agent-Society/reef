@@ -321,17 +321,16 @@ def default_activation(recipe_type: type[Recipe]) -> dict[str, Any]:
 
 
 def name_recipe_classes(config: Mapping[str, Any]) -> dict[str, Any]:
-    """A copy of the resolved deployment ``config`` that names each stage class, the report type, the activation
-    rule and the algorithm classes of the recipe.
+    """A copy of the resolved deployment ``config`` that names each stage class, the report type and the activation
+    rule of the recipe.
 
     It changes only a deployment whose ``reef.recipe`` is a ``package.module:ClassName``: a bare name is ``recipe``
     or a YAML preset, which sets its stages in its own file. The ``pipeline`` section names the stage classes of that
     recipe class (``named_stages``), ``report`` names its report type when the file sets none and the class
-    declares one, and ``activation`` names its rule when the file sets none (``default_activation``). For a recipe
-    that trains weights, itself or through a component, ``training.objectives`` names the algorithm classes of that
-    weight recipe by backend when the file sets none. For a ``CompositeRecipe``, each component's ``pipeline`` section and ``report`` name the classes
-    of that component's recipe, and a top-level ``pipeline`` section, which belongs to the component that trains
-    weights, names that component's classes. Thus a process can read these classes from the configuration, without
+    declares one, and ``activation`` names its rule when the file sets none (``default_activation``). For a
+    ``CompositeRecipe``, each component's ``pipeline`` section and ``report`` name the classes of that component's
+    recipe, and a top-level ``pipeline`` section, which belongs to the component that trains weights, names that
+    component's classes. Thus a process can read these classes from the configuration, without
     the recipe class.
     """
     reference = config.get("reef", {}).get("recipe")
@@ -342,10 +341,6 @@ def name_recipe_classes(config: Mapping[str, Any]) -> dict[str, Any]:
     if named.get("activation") is None:
         named["activation"] = default_activation(recipe_type)
     weight_training = weight_training_selection(recipe_type, named.setdefault("reef", {}))
-    if weight_training is not None and named["reef"].get("training_objectives") is None:
-        named["reef"]["training_objectives"] = {
-            backend: objectives.to_json() for backend, objectives in weight_training[0].objectives.items()
-        }
     if not issubclass(recipe_type, CompositeRecipe):
         named["pipeline"] = named_stages(named.get("pipeline"), recipe_type)
         if named.get("report") is None and recipe_type.report is not None:

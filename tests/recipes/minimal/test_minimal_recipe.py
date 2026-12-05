@@ -134,7 +134,7 @@ def test_a_run_trains_only_when_its_check_passes(environment) -> None:
     job = pipeline.next_job()
     assert job is not None and len(job.data.samples) == 4
     assert job.parameters == {"objective": "sft"}
-    assert pipeline.prepare(job, "tinker").action == "train"
+    assert pipeline.prepare(job).action == "train"
 
     # Control refuses a report without a score, as RunReport requires one.
     with pytest.raises(ReportValidationError, match="score is required"):

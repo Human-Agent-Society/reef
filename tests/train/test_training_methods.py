@@ -126,7 +126,7 @@ def task(name: str) -> JobData:
 def test_a_single_method_recipe_trains_every_job_with_its_default_objective() -> None:
     recipe = StagedRecipe(pipeline_stages=ONE_SAMPLE_JOBS)
     sft = {"objective": "sft"}
-    assert recipe.parameters_by_kind() == {"trajectory": sft, "task": sft}
+    assert recipe.parameters_by_kind("slime") == {"trajectory": sft, "task": sft}
     trainer = recipe_trainer(recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
     stage = trainer.pipeline.jobs
     assert stage.job_parameters(batch("b")) == stage.job_parameters(task("t")) == sft
@@ -138,7 +138,7 @@ def test_a_recipe_method_for_each_kind_reaches_the_component_through_the_default
     class SupervisedThenPolicy(StagedRecipe):
         """Supervised trajectories with a warmup, then policy training on tasks with a lower rate."""
 
-        def parameters_by_kind(self) -> Mapping[SampleKind, Mapping[str, Any]]:
+        def parameters_by_kind(self, algorithm_backend: str | None) -> Mapping[SampleKind, Mapping[str, Any]]:
             return {
                 "trajectory": {"objective": "sft", "learning_rate_schedule": SFT.to_dict()},
                 "task": {"objective": "rl-objective", "learning_rate_schedule": RL.to_dict()},

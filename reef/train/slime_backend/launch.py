@@ -26,9 +26,7 @@ from reef.execution.executor.config import role_executor_settings, select_execut
 from reef.execution.processes import http_readiness_command
 from reef.train.component import TrainingBackendFacts, TrainingComponent, TrainingComponentFactory
 from reef.train.deployment import TrainingDeployment
-from reef.train.objectives import NO_RECIPE_OBJECTIVES, RecipeObjectives
 from reef.train.slime_backend.facts import SlimeFacts
-from reef.train.slime_backend.objectives import OBJECTIVES_KEY
 
 
 def require_ray_roles(config: dict[str, Any], *roles: str, backend: str) -> None:
@@ -260,20 +258,17 @@ class SlimeDeployment(TrainingDeployment):
             return {}
         return {TEACHER_URL_ENV: f"${{endpoints.{TEACHER_PROCESS}}}"}
 
-    def component_config(
-        self, settings: Mapping[str, Any], *, objectives: Mapping[str, RecipeObjectives]
-    ) -> dict[str, Any]:
+    def component_config(self, settings: Mapping[str, Any]) -> dict[str, Any]:
         """The component config, which names no loss family: each job's driver starts the workers with the loss
         family of the job's objective.
 
-        The config holds the recipe's Slime objectives (``objectives["slime"]``), through which the component
-        resolves each job's objective. The Slime options are ``training.options``. The config holds no options of
-        an algorithm: each job's parameters give them (``SlimeJobParameters.algorithm_options``). A job's driver
-        sets ``loss-type`` to the family's unless ``training.options`` sets it.
+        The config names no algorithm: the component resolves each job's objective by a built-in name or as a
+        reference. The Slime options are ``training.options``. The config holds no options of an algorithm: each
+        job's parameters give them (``SlimeJobParameters.algorithm_options``). A job's driver sets ``loss-type`` to
+        the family's unless ``training.options`` sets it.
         """
         return {
             "type": self.component_type,
-            "objectives": objectives.get(OBJECTIVES_KEY, NO_RECIPE_OBJECTIVES).to_json(),
             "ray_address": settings["ray_address"] or os.environ.get("RAY_ADDRESS", ""),
             "namespace": settings["ray_namespace"],
             "execution": dict(settings["execution_config"]),
@@ -315,7 +310,6 @@ class SlimeComponentFactory(TrainingComponentFactory):
             SlimeSettings(
                 arguments=tuple(slime_arguments(settings)),
                 teacher_options=teacher_options(settings, environ),
-                objectives=RecipeObjectives.from_json(config["objectives"]),
                 execution=config["execution"],
                 ray_address=ray_address,
                 namespace=config["namespace"],

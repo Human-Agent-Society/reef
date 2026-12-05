@@ -1,11 +1,10 @@
-"""The algorithms that a recipe provides to one training backend, and their resolution by a job's ``objective``.
+"""The algorithms of a weight recipe, the ``objective`` of its jobs, and their resolution on a training backend.
 
-A recipe names its algorithm class in ``WeightTrainingRecipe.algorithm``; the class derives
-``WeightTrainingRecipe.objectives`` from it, and the service passes the selected backend's declaration in the
-training component's config. Each backend resolves a job's ``objective`` parameter to one algorithm instance
-(``resolve_algorithm``): through the declaration first, then through its built-in names, then as a
-``package.module:Name`` reference (``reef.train.slime_backend.objectives``, ``reef.train.tinker_backend.objectives``).
-This module imports no backend.
+A recipe names its algorithm in ``WeightTrainingRecipe.algorithm``: a built-in name, or one class for each backend.
+Each job's ``objective`` parameter is the name, or the ``package.module:Name`` reference of the class for the
+deployment's backend (``job_objective``). The backend resolves the objective to one algorithm instance
+(``resolve_algorithm``): through its built-in names first, then as a reference that its environment imports
+(``reef.train.slime_backend.objectives``, ``reef.train.tinker_backend.objectives``). This module imports no backend.
 """
 
 from __future__ import annotations
@@ -47,14 +46,15 @@ class WeightAlgorithm:
     a class gives its loss: ``SlimeAlgorithm`` and ``TinkerAlgorithm``. An algorithm of a recipe subclasses the
     one of its backend.
 
-    Values: ``backend`` is the key of the backend in ``WeightTrainingRecipe.objectives``, which the backend's own
-    base class sets (``slime``, or ``tinker`` for Tinker and Spindle). A concrete class declares
-    ``name``, the algorithm's non-empty name: the value of a job's ``objective`` parameter that selects the
-    algorithm. ``loss_family`` is the name of the loss on the backend, and the prefix of its options there; a
-    class that declares only ``name`` has it as ``loss_family`` too. A subclass of an algorithm that gives another
-    ``name`` keeps the ``loss_family`` of its base: another job name for the same loss. A class that declares
-    only ``loss_family`` has it as its name (``objective_name``).
-    Purpose: ``declared_algorithms`` reads the values of the classes that a recipe names. The training component
+    Values: ``backend`` is the key of the backends that run the class, which the backend's own base class sets
+    (``slime``, or ``tinker`` for Tinker and Spindle); a backend states its key as
+    ``TrainingBackendFacts.algorithm_backend``. A concrete class declares ``name``, the algorithm's non-empty name.
+    A job's ``objective`` parameter selects a built-in algorithm by its name, and any other class by its
+    ``package.module:Name`` reference (``job_objective``). ``loss_family`` is the name of the loss on the backend,
+    and the prefix of its options there; a class that declares only ``name`` has it as ``loss_family`` too. A
+    subclass of an algorithm that gives another ``name`` keeps the ``loss_family`` of its base: another algorithm
+    with the same loss. A class that declares only ``loss_family`` has it as its name (``objective_name``).
+    Purpose: ``declared_classes`` reads the values of the classes that a recipe names. The training component
     of the backend resolves a job's ``objective`` to one instance (``resolve_algorithm``), and calls its
     :meth:`prepare_job` and its loss.
     """
@@ -76,7 +76,7 @@ class WeightAlgorithm:
 
     @classmethod
     def objective_name(cls) -> str:
-        """The value of a job's ``objective`` parameter that selects the algorithm: ``name``, else ``loss_family``."""
+        """The algorithm's name: ``name``, else ``loss_family``. A job selects a built-in algorithm by it."""
         return cls.name or cls.loss_family
 
     def validate_scheduling(self, scheduling: StepScheduling) -> None:
@@ -117,65 +117,8 @@ def next_steps(state: Mapping[str, Any]) -> int:
     return steps + 1
 
 
-def check_reference_table(table: Mapping[str, str], setting: str) -> Mapping[str, str]:
-    """A copy of ``table``. ``ValueError`` unless each key is a non-empty name without ``:`` and each
-    value is a ``package.module:Name`` reference."""
-    if not isinstance(table, Mapping):
-        raise ValueError(f"{setting} must map names to 'package.module:Name' references")
-    for name, reference in table.items():
-        if not isinstance(name, str) or not name.strip() or ":" in name:
-            raise ValueError(f"{setting} has the name {name!r}: a name is non-empty and has no ':'")
-        if not isinstance(reference, str) or not all(reference.partition(":")[::2]):
-            raise ValueError(f"{setting}[{name!r}] must be a 'package.module:Name' reference, not {reference!r}")
-    return dict(table)
-
-
-@dataclass(frozen=True)
-class RecipeObjectives:
-    """The algorithm that a recipe provides to one training backend, by its name and by its loss family.
-
-    Values: ``objectives`` maps the name that a job's ``objective`` gives to the ``package.module:Name`` reference
-    of the backend's algorithm class, and ``loss_families`` maps the class's loss family to the same reference. A
-    name is non-empty and has no ``:``; the class that a reference names declares that name (its ``name``, or its
-    ``loss_family``), which the backend checks when it imports the class. Purpose: a recipe declares one for each
-    backend in ``WeightTrainingRecipe.objectives`` (``declared_algorithms``); the backend's training component gets
-    the one of its backend (``to_json``, ``from_json``) and resolves a job's algorithm through ``objectives``
-    (``resolve_algorithm``). Slime's driver and workers name an algorithm by its loss family, through
-    ``loss_families``.
-    """
-
-    objectives: Mapping[str, str] = field(default_factory=dict)
-    loss_families: Mapping[str, str] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "objectives", check_reference_table(self.objectives, "objectives"))
-        object.__setattr__(self, "loss_families", check_reference_table(self.loss_families, "loss_families"))
-
-    def to_json(self) -> dict[str, dict[str, str]]:
-        """This value as a JSON object, which ``from_json`` reads back."""
-        return {"objectives": dict(self.objectives), "loss_families": dict(self.loss_families)}
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, Mapping[str, str]]) -> RecipeObjectives:
-        """The value of a ``to_json`` object. ``ValueError``: a key is unknown, or a table is malformed."""
-        unknown = set(value) - {"objectives", "loss_families"}
-        if unknown:
-            raise ValueError(f"recipe objectives take no keys {sorted(unknown)}")
-        return cls(value.get("objectives", {}), value.get("loss_families", {}))
-
-
-#: The declaration of a recipe that provides no algorithm.
-NO_RECIPE_OBJECTIVES = RecipeObjectives()
-
-
-def resolution_choices(recipe_names: Mapping[str, str], builtin_names: Mapping[str, object]) -> str:
-    """The names that a backend resolves, for an error message: the recipe's, then the built-in ones."""
-    provided = ", ".join(sorted(recipe_names)) or "none"
-    return f"the recipe provides {provided}; the built-in ones are {', '.join(sorted(builtin_names))}"
-
-
 #: What a recipe's ``algorithm`` attribute holds: no algorithm, a built-in name or a reference, or its classes.
-AlgorithmDeclaration = None | str | type[BackendAlgorithm] | tuple[type[BackendAlgorithm], ...]
+AlgorithmDeclaration = None | str | type[WeightAlgorithm] | tuple[type[WeightAlgorithm], ...]
 
 
 def class_reference(declared: type) -> str:
@@ -183,65 +126,76 @@ def class_reference(declared: type) -> str:
     return f"{declared.__module__}:{declared.__qualname__}"
 
 
-def declared_algorithms(algorithm: AlgorithmDeclaration) -> tuple[str | None, dict[str, RecipeObjectives]]:
-    """The name of each job's objective and the declaration for each backend, of a recipe that names ``algorithm``.
+def declared_classes(algorithm: AlgorithmDeclaration) -> dict[str, type[WeightAlgorithm]]:
+    """The algorithm class of each backend that a recipe's ``algorithm`` names, by its ``WeightAlgorithm.backend``.
 
-    ``algorithm`` is None (the recipe trains no job by default), a name (a built-in algorithm such as ``sft``, or
-    a ``package.module:Name`` reference), one algorithm class, or one class for each backend. The name of a class
-    is its ``objective_name()``. The class of one backend goes into that backend's ``RecipeObjectives`` by
-    reference, under its name as the objective and under its ``loss_family`` as the loss family.
-    ``TypeError``: a value of another type, an empty name, a class without ``loss_family``, two classes of one
-    backend, or classes whose names differ.
+    ``algorithm`` is None (the recipe trains no job by default), a non-empty name (a built-in algorithm such as
+    ``sft``, or a ``package.module:Name`` reference), one algorithm class, or one class for each backend. The result
+    is empty for None and for a name. ``TypeError``: a value of another type, an empty name, a class without
+    ``backend`` or without a name, or two classes of one backend.
     """
     if algorithm is None:
-        return None, {}
+        return {}
     if isinstance(algorithm, str):
         if not algorithm.strip():
             raise TypeError("a recipe's algorithm is a non-empty name, or its algorithm classes")
-        return algorithm, {}
-    by_backend: dict[str, type[BackendAlgorithm]] = {}
+        return {}
+    by_backend: dict[str, type[WeightAlgorithm]] = {}
     for declared in algorithm if isinstance(algorithm, tuple) else (algorithm,):
-        if not (isinstance(declared, type) and issubclass(declared, BackendAlgorithm)):
+        if not (isinstance(declared, type) and issubclass(declared, WeightAlgorithm)):
             raise TypeError(f"a recipe's algorithm is a name or algorithm classes, not {declared!r}")
         if not declared.backend or not declared.loss_family:
             raise TypeError(f"{declared.__name__} declares no name: an algorithm class sets name")
         if declared.backend in by_backend:
             raise TypeError(f"a recipe names one algorithm for each backend, and two for {declared.backend}")
         by_backend[declared.backend] = declared
-    names = {declared.objective_name() for declared in by_backend.values()}
-    if len(names) != 1:
-        raise TypeError(f"the algorithm classes of a recipe have one name, not {sorted(names)}")
-    (name,) = names
-    return name, {
-        backend: RecipeObjectives({name: class_reference(declared)}, {declared.loss_family: class_reference(declared)})
-        for backend, declared in by_backend.items()
-    }
+    return by_backend
+
+
+def job_objective(algorithm: AlgorithmDeclaration, algorithm_backend: str | None) -> str | None:
+    """The ``objective`` parameter of a job that trains a recipe's ``algorithm`` on a training backend whose
+    algorithm classes have the ``WeightAlgorithm.backend`` key ``algorithm_backend``.
+
+    ``algorithm_backend`` is the backend's ``TrainingBackendFacts.algorithm_backend``: None for a backend that
+    resolves only its built-in names. The result is None for no algorithm, the name itself for a name, and the
+    ``package.module:Name`` reference (``class_reference``) of the class of that backend for algorithm classes.
+    ``TypeError``: ``declared_classes`` refuses ``algorithm``. ``ValueError``: ``algorithm`` names classes and none of
+    them is of that backend.
+    """
+    classes = declared_classes(algorithm)
+    if algorithm is None or isinstance(algorithm, str):
+        return algorithm
+    declared = None if algorithm_backend is None else classes.get(algorithm_backend)
+    if declared is None:
+        provided = ", ".join(f"{backend} ({cls.__name__})" for backend, cls in sorted(classes.items()))
+        backend = (
+            "a backend that runs only its built-in algorithms" if algorithm_backend is None else algorithm_backend
+        )
+        raise ValueError(f"the recipe's algorithm has a class for {provided}, and none for {backend}")
+    return class_reference(declared)
 
 
 #: A subclass of ``WeightAlgorithm``: the base class of one backend's algorithms.
 AlgorithmT = TypeVar("AlgorithmT", bound=WeightAlgorithm)
 
 
-def resolve_algorithm(
-    objective: str, recipe: RecipeObjectives, builtins: Mapping[str, str], base: type[AlgorithmT]
-) -> AlgorithmT:
-    """The algorithm that a job's ``objective`` parameter names, on the backend of ``base``, for a recipe that
-    provides ``recipe``.
+def resolve_algorithm(objective: str, builtins: Mapping[str, str], base: type[AlgorithmT]) -> AlgorithmT:
+    """The algorithm that a job's ``objective`` parameter names, on the backend of ``base``.
 
-    The order is fixed: a name of ``recipe.objectives``, then a name of ``builtins`` (the backend's built-in names,
-    as references), then ``objective`` itself as a ``package.module:Name`` reference. The class is imported
-    (``reef.core.plugins.import_plugin_class``) and built without arguments, at each call.
+    ``objective`` is a name of ``builtins`` (the backend's built-in names, as references), else itself a
+    ``package.module:Name`` reference, such as the class of a recipe's algorithm (``job_objective``). The class is
+    imported (``reef.core.plugins.import_plugin_class``) and built without arguments, at each call.
     ``ValueError``: the name is unknown; the algorithm declares no name (and so no ``loss_family``), or a
-    ``supports_multiple_epochs`` that is not a bool; or a name of the recipe or of ``builtins`` gives a class of
-    another name. ``PluginConfigError``, a ``ValueError``: a reference is malformed, its module does not import, or
-    it names no concrete subclass of ``base``.
+    ``supports_multiple_epochs`` that is not a bool; or a name of ``builtins`` gives a class of another name.
+    ``PluginConfigError``, a ``ValueError``: a reference is malformed, its module does not import, or it names no
+    concrete subclass of ``base``.
     """
     backend = base.backend.capitalize()
-    reference = recipe.objectives.get(objective) or builtins.get(objective)
+    reference = builtins.get(objective)
     if reference is None:
         if ":" not in objective:
             raise ValueError(
-                f"unknown {backend} objective {objective!r}: {resolution_choices(recipe.objectives, builtins)}; "
+                f"unknown {backend} objective {objective!r}: the built-in ones are {', '.join(sorted(builtins))}; "
                 "or name a 'package.module:WeightAlgorithm' class"
             )
         reference = objective
@@ -252,5 +206,5 @@ def resolve_algorithm(
     if not isinstance(algorithm.supports_multiple_epochs, bool):
         raise ValueError(f"{reference!r} must declare supports_multiple_epochs as a bool")
     if reference != objective and name != objective:
-        raise ValueError(f"the recipe provides objective {objective!r} as a class whose name is {name!r}")
+        raise ValueError(f"the built-in objective {objective!r} is a class whose name is {name!r}")
     return algorithm

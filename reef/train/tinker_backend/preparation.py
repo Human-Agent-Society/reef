@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.job_data import JobData, trajectories
-from reef.train.objectives import RecipeObjectives
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.objectives import resolve_objective
 from reef.train.tinker_backend.objectives.base import TinkerAlgorithm, TokenRow
@@ -49,18 +48,17 @@ def prepare_tinker_job(
     batch_size: int,
     kl_coef: float,
     score_centering: ScoreCentering | None,
-    objectives: RecipeObjectives,
 ) -> TinkerSteps:
     """The optimizer steps of ``data`` under ``scheduling``, at most ``batch_size`` rollouts each.
 
-    The job trains the algorithm that ``objective_reference`` names, which resolves through ``objectives``, the
-    recipe's declaration, first; the algorithm is its Tinker loss, which must accept ``kl_coef``. With
+    The job trains the algorithm that ``objective_reference`` names (``resolve_objective``); the algorithm is its
+    Tinker loss, which must accept ``kl_coef``. With
     ``score_centering``, a policy loss trains as ``ScoreCenteredLoss``, which only an ``ImportanceSamplingLoss``
     may; a loss without advantages, such as ``sft``, trains as it is. The samples class already dropped stale
     samples. ``ValueError``: the loss refuses ``kl_coef``, score centering meets another policy loss, the algorithm
     gives no advantage for each trajectory of a policy loss, or a row is not trainable.
     """
-    algorithm = resolve_objective(objective_reference, objectives)
+    algorithm = resolve_objective(objective_reference)
     signal = algorithm.prepare_job(data, state)
     if signal.action == "skip":
         return TinkerSteps(None, (), signal.next_algorithm_state, signal.metrics)

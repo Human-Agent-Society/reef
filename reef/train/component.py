@@ -434,6 +434,17 @@ class TrainingBackendFacts(ABC):
         return {}
 
     @property
+    def algorithm_backend(self) -> str | None:
+        """The ``WeightAlgorithm.backend`` key of the algorithm classes that the backend runs, or None for a backend
+        that runs only its built-in algorithms. The default is None.
+
+        Purpose: a weight recipe names the class of its algorithm for each backend. Control gives each job the
+        reference of the class of this key as its ``objective`` (``WeightTrainingRecipe.parameters_by_kind``), and
+        refuses a recipe that has no such class (``reef.control.scenario.live_objects.check_recipe_objects``).
+        """
+        return None
+
+    @property
     @abstractmethod
     def start_files(self) -> tuple[str, ...] | None:
         """The paths, relative to the trainer's component of a snapshot, of the only files that

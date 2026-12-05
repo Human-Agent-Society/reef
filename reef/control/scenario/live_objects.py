@@ -176,10 +176,13 @@ def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
     """Check that ``live`` has the objects that ``recipe`` needs.
 
     A recipe that trains weights, alone or as a component of a composite, needs a runtime and the facts of its
-    training backend (``LiveObjects.training_facts``). A weight recipe whose jobs are task jobs
-    (``WeightTrainingRecipe.trains_task_jobs``) needs a training component that takes the recipe's task parameters
-    (``TrainingComponent.check_task_jobs``); a process that holds the facts and no component runs no job and leaves
-    that check to the training service, which holds the component. Raise ``RecipeConfigError`` otherwise.
+    training backend (``LiveObjects.training_facts``). Its algorithm must run on that backend
+    (``WeightTrainingRecipe.parameters_by_kind``): a recipe that names algorithm classes needs a class of the facts'
+    ``algorithm_backend``, and a backend whose ``algorithm_backend`` is None runs only built-in names. A weight recipe
+    whose jobs are task jobs (``WeightTrainingRecipe.trains_task_jobs``) needs a training component that takes the
+    recipe's task parameters (``TrainingComponent.check_task_jobs``); a process that holds the facts and no component
+    runs no job and leaves that check to the training service, which holds the component. Raise
+    ``RecipeConfigError`` otherwise.
     """
     for _, one in component_recipes(recipe):
         if not isinstance(one, WeightTrainingRecipe):
@@ -188,9 +191,15 @@ def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
             raise RecipeConfigError(f"{type(one).__name__} requires the facts of its training backend")
         if live.runtime is None:
             raise RecipeConfigError("weight recipes require an independent inference runtime")
+        try:
+            parameters = one.parameters_by_kind(live.training_facts.algorithm_backend)
+        except ValueError as exc:
+            raise RecipeConfigError(
+                f"{type(one).__name__} cannot train on the {live.training_facts.name} training backend: {exc}"
+            ) from exc
         if live.training_component is not None and type(one).trains_task_jobs:
             try:
-                live.training_component.check_task_jobs(one.parameters_by_kind()["task"])
+                live.training_component.check_task_jobs(parameters["task"])
             except ValueError as exc:
                 raise RecipeConfigError(
                     f"{type(one).__name__} trains task jobs, whose recipe.config.job_parameters name the "

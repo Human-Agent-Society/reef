@@ -52,6 +52,8 @@ class StubTrainingComponent(TrainingComponent):
     for :attr:`TrainingComponent.shares_scenarios`, and ``artifact_format`` for
     :attr:`TrainingComponent.artifact_format` (full weights by default). Like
     the Tinker component, it runs task jobs that carry a ``rollout`` object.
+    ``algorithm_backend`` is the key of the algorithm classes that its facts state
+    (``StubFacts``): ``slime`` by default.
     """
 
     def __init__(
@@ -62,9 +64,12 @@ class StubTrainingComponent(TrainingComponent):
         shares_scenarios: bool = False,
         artifact_format: ArtifactFormat | None = FULL_WEIGHTS,
         job_defaults: Mapping[str, Any] | None = None,
+        algorithm_backend: str | None = "slime",
     ) -> None:
         self.checkpoint_root = checkpoint_root
         self.backend_name = name
+        #: The ``WeightAlgorithm.backend`` key that the component's facts state: by default, Slime's classes.
+        self.algorithm_backend = algorithm_backend
         self.scenarios_shared = shares_scenarios
         self.snapshot_format = artifact_format
         self.job_parameter_defaults = dict(job_defaults or {})
@@ -329,6 +334,10 @@ class StubFacts(TrainingBackendFacts):
 
     def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
         return self.component.job_defaults(kind)
+
+    @property
+    def algorithm_backend(self) -> str | None:
+        return self.component.algorithm_backend
 
     @property
     def start_files(self) -> tuple[str, ...] | None:

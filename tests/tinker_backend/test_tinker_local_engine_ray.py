@@ -289,11 +289,7 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     }
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert [service["name"] for service in config["processes"]] == ["reef"]
-    component, inference = connect_training_objects(
-        service_config_from_mapping(config),
-        model_path=MODEL,
-        objectives=TTTDRecipe.objectives,
-    )
+    component, inference = connect_training_objects(service_config_from_mapping(config), model_path=MODEL)
     dispatcher = None
     try:
         dispatcher = Dispatcher(

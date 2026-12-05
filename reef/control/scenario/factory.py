@@ -249,7 +249,8 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
     """The spec of the one trainer of ``recipe``, which is not a composite, on the objects of ``live``.
 
     - A ``HarnessEvolutionRecipe`` submits each step as a job of ``live.harness_component``.
-    - A ``WeightTrainingRecipe`` submits jobs to ``live.training_component``, with its ``parameters_by_kind``.
+    - A ``WeightTrainingRecipe`` submits jobs to ``live.training_component``, with its ``parameters_by_kind`` for
+      the ``algorithm_backend`` of ``live.training_facts``.
       In a dispatcher's ``live``, both are the jobs queue's views (``reef.train.service.worker.JobQueueComponent``).
     - Any other recipe only reads records.
 
@@ -273,11 +274,11 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
                 f"{type(recipe).__name__} names the jobs class NoJobData, which makes no job: name a Jobs subclass "
                 "in the attribute jobs, or remove the attribute to keep the default"
             )
-        if live.training_component is None:
+        if live.training_component is None or live.training_facts is None:
             raise RecipeConfigError(f"{type(recipe).__name__} requires a training component")
         # A weight trainer's job size has no default: the deployment sets recipe.jobs.job_samples.
         job_component = live.training_component
-        job_parameters = recipe.parameters_by_kind()
+        job_parameters = recipe.parameters_by_kind(live.training_facts.algorithm_backend)
     return TrainerSpec(
         name=recipe.name,
         stages=recipe.stages(),
