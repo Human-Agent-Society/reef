@@ -396,6 +396,21 @@ def test_the_results_of_a_generation_are_kept_for_analysis(tmp_path: Path) -> No
     ]
 
 
+def test_a_generation_that_ended_without_candidates_gives_its_offered_tasks_to_the_next_one(tmp_path: Path) -> None:
+    service = MemoryGenerationService(polls_to_end=2, publish_per_read=2)
+    generator = traffic_generator(tmp_path, service, min_tasks=2)
+    failures = [record for name in "ab" for record in session(name, 0.0)]
+    offered = [task.name for task in asyncio.run(generator.generate(request(*failures, generation=0)))]
+    assert offered
+    # The recipe never saved the candidates and ended generation 0 after its failed attempts: no task has a result.
+    asyncio.run(generator.record_results((), generation=0))
+    asyncio.run(generator.record_results((), generation=0))
+    assert generator.state.keys("offered/") == ()
+    later = asyncio.run(generator.generate(request(*session("c", 1.0), generation=1)))
+    assert [task.name for task in later][: len(offered)] == offered, "the offered tasks go out again"
+    assert generator.state.keys("delivered/") == ()
+
+
 def test_the_config_is_checked_and_the_token_comes_from_the_environment(tmp_path: Path) -> None:
     state = generator_state(tmp_path / "state")
     built = TrafficTaskGenerator.from_config(

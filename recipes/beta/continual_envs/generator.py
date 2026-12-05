@@ -17,13 +17,14 @@ The flow of one generation, in the order it runs:
                     scores below 1. The training rollouts run on this host, so a task whose environment does not
                     build here does not train.
     record_results  The first rollout rewards of each task of the generation go to the state document
-                    ``results/<generation>``, which an analysis reads.
+                    ``results/<generation>``, which an analysis reads. Results of no task release the
+                    generation's offer (below).
 
 A run has no time limit. A run that is stuck, whose stage counts have not changed for ``stall_seconds`` while it
 runs, is cancelled; its tasks that passed before still train. A run that ended ``failed`` or ``cancelled`` gives the
 tasks that it published, like one that finished. A run of the generation that ended so before it published a task
 fails the generation's attempt, after ``FAILED_START_SECONDS``: the next attempt starts a new run, and after the last
-attempt the stage gives the round's sessions to the next round.
+attempt the next round finishes the generation.
 
 The generation service owns the method: its spec mines environments from the failures, builds and reviews tasks,
 and keeps what the reviews learned about building tasks (the stage memory of its generator). The generator here only
@@ -43,14 +44,17 @@ generation:
 
 A task counts as delivered only after its generation kept it. A generate call writes ``offered/<generation>`` just
 before it returns, and the recipe saves the returned tasks as the generation's candidates before it can stop. The
-recipe calls generate for a generation only while the generation has no candidates. So the next generate call reads
-each offer: an offer of another generation was kept, and its items become ``delivered``; an offer of the called
-generation was not kept, and its items go out again. A call that a deadline cancels, or that fails, writes no offer,
-and the next generate call takes its tasks again. Each item is in at most one offer, so no two generations keep it.
-One case loses an offer: the save fails on the generation's last attempt, or the process stops between the offer and
-the save, and the next generate call is for another generation. That call takes the offer as kept. The next call is
-for another generation when the retried round has other sessions: a collection round takes the sessions that wait,
-and a round leaves out a session whose calls retention deleted.
+recipe calls generate for a generation only while the generation has no candidates, and for another generation only
+after it saved them: it finishes an incomplete generation first, also after a restart. So the next generate
+call reads each offer: an offer of another generation was kept, and its items become ``delivered``; an offer of the
+called generation was not kept, and its items go out again. A call that a deadline cancels, or that fails, writes no
+offer, and the next generate call takes its tasks again. Each item is in at most one offer, so no two generations
+keep it. A generation that ends after its failed attempts without saved candidates gets results of no task, before the
+next generate call; ``record_results`` then removes its offer, so its items go out again. If that delivery fails until
+the next generate call, that call takes the offer as kept. One case still loses an offer: a generation that saved its
+candidates and ended before their checks passed. Reef rejects them, so ``record_results`` gets their results and the
+next generate call takes the offer as kept, although no check ran. Telling those rejections apart needs a change of
+the ``TaskGenerator`` contract.
 
 Each start carries a request ID that the attempt gives: the SHA-256 of the generator, the run's source (the window
 of sessions) and the attempt (``start_request_id``). The service gives the run of an earlier start with the same
@@ -454,6 +458,12 @@ class TrafficTaskGenerator(TaskGenerator):
         return TaskValidationResult() if result.is_solvable else TaskValidationResult((result.reason,))
 
     async def record_results(self, results: tuple[GeneratedTaskResult, ...], *, generation: int) -> None:
+        offer = self.state.read(f"offered/{generation:05d}")
+        if not results and offer is not None:
+            # A generation with no candidate did not keep its offer: the offered tasks go out again.
+            if json.loads(offer):
+                logger.warning("generation %d ended without saving its offered tasks; they go out again", generation)
+            self.state.remove(f"offered/{generation:05d}")
         rows: list[JsonValue] = []
         for result in results:
             match result:
