@@ -369,6 +369,28 @@ def test_a_rollout_whose_sandbox_found_no_capacity_waits_and_its_worker_runs_oth
 
 
 @pytest.mark.unit
+def test_a_rollout_that_its_worker_lost_is_not_parked_and_a_stale_park_mark_goes_at_the_next_run(tmp_path):
+    queue = memory_coordination().work_queue
+    value = rollout()
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
+    lab = SandboxErrorLab(tmp_path / "t", "SandboxCapacityError", "full", frozenset({"none"}))
+    worker = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab)
+    held = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+    # A cancel ends the rollout while its worker parks it: the rollout stays cancelled, with no mark.
+    queue.cancel(EVALUATIONS_QUEUE, held.id, "cancelled by request")
+    assert not worker.defer(held, "waiting for sandbox capacity: full")
+    cancelled = queue.read(EVALUATIONS_QUEUE, held.id)
+    assert (cancelled.state, cancelled.error) == ("failed", "cancelled by request")
+    assert not cancelled.metadata.get(RETRY_WAIT_METADATA)
+    # A worker that stopped while it parked the rollout left the mark on: the next run takes it off.
+    queue.retry(EVALUATIONS_QUEUE, held.id)
+    queue.write_metadata(EVALUATIONS_QUEUE, held.id, RETRY_WAIT_METADATA, True)
+    assert worker.run_once()
+    ran = queue.read(EVALUATIONS_QUEUE, held.id)
+    assert ran.attempt_count == 2 and ran.metadata[RETRY_WAIT_METADATA] is False
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("exception_type", "state", "error", "given_back"),
     [

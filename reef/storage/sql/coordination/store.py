@@ -1380,7 +1380,9 @@ class SQLWorkQueue(WorkQueue):
                 metadata_json=canonical_json(metadata),
             )
 
-    def retry(self, queue: str, item_id: str, *, now: float | None = None) -> WorkItem | None:
+    def retry(
+        self, queue: str, item_id: str, *, now: float | None = None, keep_deferrals: bool = False
+    ) -> WorkItem | None:
         moment = clock(now)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             item = self.row(connection, queue, item_id, lock=True)
@@ -1388,7 +1390,9 @@ class SQLWorkQueue(WorkQueue):
                 return item
             # The retry waits for capacity as a new item does: an item that failed after its last deferral would
             # otherwise fail again at the first refusal.
-            metadata = {name: value for name, value in item.metadata.items() if name != DEFERRED_ATTEMPTS}
+            metadata = {
+                name: value for name, value in item.metadata.items() if keep_deferrals or name != DEFERRED_ATTEMPTS
+            }
             return self.write_item(
                 connection,
                 counter,

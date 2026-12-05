@@ -49,7 +49,7 @@ from reef.evaluation.service.worker import (
     rollout_of,
     template_item_id,
 )
-from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, JsonValue, NewWork, WorkItem
+from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem
 from reef.storage.scenario.evaluations import EvaluationStore, KeyedEvaluationStore, StoredEvaluation
 
 logger = logging.getLogger(__name__)
@@ -329,6 +329,15 @@ class EvaluationResults:
             if not changes:
                 self.stopped.wait(RESULT_POLL_SECONDS)
 
+    def clear_wait_marks(self, scenario: str, evaluation_id: str) -> None:
+        """Take ``RETRY_WAIT_METADATA`` off each rollout of an evaluation whose items a cancel or a stop just ended
+        (``WorkQueue.cancel_items``), so that none of them waits. The rollouts are read after the cancel: a worker
+        marks a rollout that it parks before the rollout is final, and cannot mark a final one
+        (``EvaluationRolloutWorker.defer``), so this read finds every mark."""
+        for item in self.rollouts(evaluation_id, scenario, payload=False):
+            if item.metadata.get(RETRY_WAIT_METADATA) is True:
+                self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
+
     def settle_after(self, scenario: str, evaluation_id: str, due_at: float) -> None:
         """Let ``read_results`` settle the evaluation at ``due_at``, or earlier when it has an earlier due time."""
         with self.due_settles_lock:
@@ -481,10 +490,7 @@ class EvaluationResults:
                 self.queue.cancel_items(
                     EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], ROLLOUTS_LOST_ERROR
                 )
-                for item in items:
-                    # A rollout that its worker parks now carries the mark before it is final.
-                    if item.metadata.get(RETRY_WAIT_METADATA) is True:
-                        self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
+                self.clear_wait_marks(scenario, evaluation_id)
                 lost = current.store.evaluations.fail(
                     evaluation_id, error=ROLLOUTS_LOST_ERROR, finished_at=time.time()
                 )
@@ -515,10 +521,7 @@ class EvaluationResults:
                 self.queue.cancel_items(
                     EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], FAILURES_ERROR
                 )
-                for item in items:
-                    # A rollout that its worker parks now carries the mark before it is final.
-                    if item.metadata.get(RETRY_WAIT_METADATA) is True:
-                        self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
+                self.clear_wait_marks(scenario, evaluation_id)
                 stopped = current.store.evaluations.fail(evaluation_id, error=error, finished_at=time.time())
                 self.keep_progress(scenario, current.store.evaluations, stopped)
                 return
@@ -557,12 +560,8 @@ class EvaluationResults:
                     # The mark goes first: once queued, a worker can take the rollout and park it again with a new
                     # mark, which a later write would take off. Under this lock, no settle sees the item between.
                     self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
-                    self.queue.retry(EVALUATIONS_QUEUE, item.id)
                     # A rollout that a retry or a resume chose gets a fresh deferral count; a parked one keeps its own.
-                    if item.error == CAPACITY_WAIT_ERROR and item.deferred_attempt_count:
-                        self.queue.write_metadata(
-                            EVALUATIONS_QUEUE, item.id, DEFERRED_ATTEMPTS, item.deferred_attempt_count
-                        )
+                    self.queue.retry(EVALUATIONS_QUEUE, item.id, keep_deferrals=item.error == CAPACITY_WAIT_ERROR)
                 # A ready rollout that the limit holds back leaves no place, so the next settle queues it first. A
                 # rollout whose template builds again keeps no place, so the ready tasks' rollouts can start.
                 free -= len(retried)

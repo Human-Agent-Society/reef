@@ -455,11 +455,8 @@ class ArtifactEvaluations:
             self.queue.cancel_items(
                 EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], CANCELLED_ERROR
             )
-            for item in items:
-                # A rollout that its worker parks now carries the mark before it is final.
-                if item.metadata.get(RETRY_WAIT_METADATA) is True:
-                    # The rollout keeps the error of its last attempt; one parked for capacity counts as cancelled.
-                    self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
+            # A waiting rollout keeps the error of its last attempt; one parked for capacity counts as cancelled.
+            self.results.clear_wait_marks(scenario, evaluation_id)
             self.results.keep_progress(scenario, current.store.evaluations, cancelled)
         return cancelled
 
