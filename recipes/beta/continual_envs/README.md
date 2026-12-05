@@ -84,8 +84,12 @@ generation's attempt. After a lost answer or a restart, the generator sends the 
 run. A run that ends before it publishes a task ends the attempt, and the next attempt starts a new run. A run keeps
 the build stage that it started with, also after `stage` changes.
 
-A start that fails stops only its own generation. If `spec`, `params` or `targets` change while a start of an
-earlier generation is pending, the service refuses that start (409), and its sessions go to a later round.
+If `spec`, `params` or `targets` change after a start whose answer was lost, the service refuses the start again
+(409). That ends the attempt, and the next attempt starts a new run; the run of the lost answer is not collected.
+
+A start that fails stops only its own generation. The start of an earlier generation that is still pending is tried
+again at each look after a failure that can pass. A refusal (4xx) ends it with an error in the log, and its sessions
+build no task.
 
 A `run/<generation>` record of an older version resumes directly. An older `starting/<generation>` record without a
 run record names no run: that generation fails until you write the verified run ID to `run/<generation>` as

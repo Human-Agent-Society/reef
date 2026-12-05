@@ -44,14 +44,16 @@ Each start carries a request ID that the attempt gives: the SHA-256 of the gener
 of sessions) and the attempt (``start_request_id``). The service gives the run of an earlier start with the same
 request ID, so a start whose answer was lost, a restart, and two callers of one attempt all get one run, and nothing
 is saved before the start. A run of the generation that ended before it published a task ends the attempt: the
-generator writes the next attempt, so the next start makes a new run. The service must keep the request ID of a run
-as long as a generation can start again.
+generator writes the next attempt, so the next start makes a new run. A start that the service refuses as a conflict
+(409) ends the attempt too: ``spec``, ``params`` or ``targets`` changed after a start whose answer was lost, and the
+run of that start is not collected. The service must keep the request ID of a run as long as a generation can start
+again.
 
 A start that the service refuses because the workspace has its most queued and running runs (429) waits in
-``pending/<generation>`` and is tried again at each look of a collection. A pending start that cannot start fails
-only its own generation: another refusal (4xx), for example a conflict (409) after ``spec``, ``params`` or ``targets``
-changed under one request ID, ends the start of an earlier generation, whose sessions the stage gives to a later
-round. A start that failed for a reason that can pass stays pending.
+``pending/<generation>`` and is tried again at each look of a collection; the generation waits for it. A pending
+start of an earlier generation, whose round already ended, does not stop or hold a later generation: a failure that
+can pass leaves it pending for the next look, and another refusal (4xx) ends it, with an error in the log, and its
+sessions build no task.
 
 Older records: a ``run`` record of only ``{run_id}`` reads its tasks from ``stage``, and its tasks that went out under
 ``delivered/<task name>`` are not delivered again. A ``starting/<generation>`` record of an older start without a
@@ -232,8 +234,12 @@ class TrafficTaskGenerator(TaskGenerator):
                 logger.warning(
                     "generation %d leaves out %d sessions over the source limit", request.generation, len(left_out)
                 )
-            # A task names its sessions by the folders of its run's source.
-            ids = {session.source_folder: list(session.record_ids) for session in sessions}
+            # A task names its sessions by the folders of its run's source; a session left out is not in it.
+            ids = {
+                session.source_folder: list(session.record_ids)
+                for session in sessions
+                if session.report.agent_record_id not in left_out
+            }
             self.state.write(f"sessions/{request.generation:05d}", json.dumps(ids))
             if self.state.read(f"run/{request.generation:05d}") is None:
                 self.state.write(f"pending/{request.generation:05d}", json.dumps(files))
@@ -260,14 +266,21 @@ class TrafficTaskGenerator(TaskGenerator):
             "files": dict(files),
         }
         request_id = start_request_id(self.settings.generator, source, attempt)
-        run = await self.service.start(
-            request_id=request_id,
-            spec=self.settings.spec,
-            generator=self.settings.generator,
-            sources=[source],
-            params=self.settings.params,
-            targets=self.settings.targets,
-        )
+        try:
+            run = await self.service.start(
+                request_id=request_id,
+                spec=self.settings.spec,
+                generator=self.settings.generator,
+                sources=[source],
+                params=self.settings.params,
+                targets=self.settings.targets,
+            )
+        except GenerationServiceError as error:
+            # The request ID has another body: ``spec``, ``params`` or ``targets`` changed after a start whose answer
+            # was lost. That ends the attempt, so the next start of the generation has a new request ID.
+            if "was refused (409)" in str(error):
+                self.state.write(f"attempt/{generation:05d}", json.dumps({"attempt": attempt + 1}))
+            raise
         record = {"run_id": run.run_id, "request_id": request_id, "attempt": attempt, "stage": self.settings.stage}
         self.state.write(f"run/{generation:05d}", json.dumps(record))
         logger.info(
@@ -281,21 +294,22 @@ class TrafficTaskGenerator(TaskGenerator):
         return run
 
     async def start_pending(self, current: int) -> int:
-        """Start the run of each generation that waits for one, oldest first, and return how many still wait to
-        start, not counting those that wait for an operator. A start that the service refuses because the workspace
-        has its most queued and running runs (429) waits for the next look, and the runs that work meanwhile give
-        their tasks. A start that fails otherwise raises its error for the generation ``current`` only; the start of
-        another generation does not stop this one's: a refusal (4xx) ends that start, a failure that can pass leaves
-        it pending, and an ``OlderStartError`` leaves it pending for an operator."""
-        for_operator = 0
-        for key in sorted(self.state.keys("pending/")):
+        """Start the run of each generation that waits for one, oldest first, and return how many wait for a free
+        run of the workspace. A start that the service refuses because the workspace has its most queued and running
+        runs (429) waits for the next look, with the starts after it, and the runs that work meanwhile give their
+        tasks. A start that fails otherwise raises its error for the generation ``current`` only; the start of
+        another generation does not stop this one's, and is not work that this one waits for: a refusal (4xx) ends
+        that start, a failure that can pass leaves it pending for the next look, and an ``OlderStartError`` leaves
+        it pending for an operator."""
+        pending = sorted(self.state.keys("pending/"))
+        for index, key in enumerate(pending):
             generation = int(key.removeprefix("pending/"))
             try:
                 await self.started_run(generation, json.loads(self.state.read(key) or "{}"))
             except GenerationServiceError as error:
                 if "(429)" in str(error):
                     logger.info("generation %d waits for a free run of the workspace", generation)
-                    break
+                    return len(pending) - index
                 if generation == current:
                     raise
                 if "was refused (" in str(error):
@@ -308,10 +322,9 @@ class TrafficTaskGenerator(TaskGenerator):
                 if generation == current:
                     raise
                 logger.error("the start of generation %d waits for an operator: %s", generation, error)
-                for_operator += 1
                 continue
             self.state.remove(key)
-        return len(self.state.keys("pending/")) - for_operator
+        return 0
 
     async def collected(self, generation: int, *, wait: bool) -> tuple[HarborTask, ...]:
         """The tasks that the runs published and no generation took yet. With ``wait``, once ``min_tasks`` of them

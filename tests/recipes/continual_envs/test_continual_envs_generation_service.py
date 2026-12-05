@@ -214,7 +214,7 @@ def test_a_refusal_is_not_tried_again() -> None:
     assert len(platform.calls) == 1
 
 
-def test_a_restart_downloads_the_receipted_revision_after_an_edit(tmp_path: Path) -> None:
+def test_each_publication_downloads_its_receipted_revision(tmp_path: Path) -> None:
     platform = FakePlatform()
     publications = served(platform, lambda service: service.published_tasks("run-1", "tasks"))
     for published in publications:

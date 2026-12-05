@@ -13,6 +13,7 @@ from tests.support.task_service_stubs import generator_state, task_for
 
 from recipes.beta.continual_envs import TrafficGeneratorSettings, TrafficTaskGenerator
 from recipes.beta.continual_envs import generator as generator_module
+from recipes.beta.continual_envs.sessions import record_files, traffic_sessions
 from reef.core.plugins import PluginConfigError
 from reef.samples.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
 from reef.samples.generator.harbor import OracleResult
@@ -183,7 +184,7 @@ def test_an_older_start_record_without_a_run_needs_its_verified_run_id(tmp_path:
     assert generator.state.read("pending/00002") is None
 
 
-def test_a_conflict_after_a_config_change_fails_only_its_own_generation(tmp_path: Path) -> None:
+def test_a_conflict_after_a_config_change_ends_the_attempt_and_the_next_one_starts_a_run(tmp_path: Path) -> None:
     class LostReply(MemoryGenerationService):
         lost = False
 
@@ -198,13 +199,36 @@ def test_a_conflict_after_a_config_change_fails_only_its_own_generation(tmp_path
     window = request(*session("a", 0.0), generation=2)
     with pytest.raises(generator_module.GenerationServiceError):
         asyncio.run(traffic_generator(tmp_path, service).generate(window))
-    # The spec changed: the same request ID with another body is refused, and only generation 2 fails.
+    # The spec changed: the same request ID with another body is refused, and that ends the attempt.
     changed = traffic_generator(tmp_path, service, spec="terminal-failures@2")
     with pytest.raises(generator_module.GenerationServiceError, match="409"):
         asyncio.run(changed.generate(window))
-    assert len(asyncio.run(changed.generate(request(*session("b", 0.0), generation=3)))) == 1
-    # The refusal ended the start of generation 2: a later look does not send it again.
-    assert changed.state.read("pending/00002") is None and len(service.started) == 2
+    assert changed.state.read("attempt/00002") == json.dumps({"attempt": 1})
+    # The stage's next attempt of generation 2 starts a run of the new spec.
+    assert len(asyncio.run(changed.generate(window))) == 1
+    assert len(service.started) == 2 and service.started[-1]["spec"] == "terminal-failures@2"
+
+
+@pytest.mark.parametrize(
+    ("failure", "kept"), [("answered 503: the Cell restarts", True), ("was refused (400)", False)]
+)
+def test_a_pending_start_of_an_earlier_generation_neither_stops_nor_holds_a_later_one(
+    tmp_path: Path, failure: str, kept: bool
+) -> None:
+    class FailingStart(MemoryGenerationService):
+        async def start(self, **body):
+            if body["sources"][0]["id"] == "generation-00002":
+                raise generator_module.GenerationServiceError(f"POST /runs {failure}")
+            return await super().start(**body)
+
+    service = FailingStart(polls_to_end=3)
+    generator = traffic_generator(tmp_path, service, min_tasks=8)
+    generator.state.write("pending/00002", json.dumps({"x-report/session.json": "{}"}))
+    tasks = asyncio.run(generator.generate(request(*session("b", 0.0), generation=3)))
+    # Generation 3 returns once its own run ended, with fewer than min_tasks: the start of generation 2 is no work
+    # that it waits for.
+    assert len(tasks) == 1 and service.reads["run-1"] == 3
+    assert (generator.state.read("pending/00002") is not None) == kept
 
 
 @pytest.mark.parametrize("end_state", ["failed", "cancelled"])
@@ -369,3 +393,12 @@ def test_a_task_that_does_not_download_does_not_count_and_is_taken_at_the_next_l
     tasks = asyncio.run(generator.generate(request(*failures, generation=0)))
     # The first task did not download at the first look: it did not count, and the next look took it.
     assert not refused and len(tasks) == 2 and len({task.name for task in tasks}) == 2
+
+
+def test_a_session_left_out_of_the_source_is_no_source_of_a_task(tmp_path: Path) -> None:
+    files, _ = record_files(traffic_sessions(session("a", 0.0)), 10**9)
+    one_session = len(next(iter(files.values())).encode())
+    generator = traffic_generator(tmp_path, MemoryGenerationService(), max_source_bytes=one_session)
+    asyncio.run(generator.generate(request(*session("a", 0.0), *session("b", 0.0), generation=1)))
+    # Only the session in the run's source can be named by its tasks.
+    assert list(json.loads(generator.state.read("sessions/00001"))) == ["a-report"]
