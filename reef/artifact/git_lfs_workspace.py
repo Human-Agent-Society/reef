@@ -28,6 +28,7 @@ from reef.artifact.git_client import GitClient
 
 #: How many commits one ``git fetch`` names: 40 hexadecimal digits each stay far below the limit of a command line.
 FETCH_BATCH_COMMITS = 1000
+#: The file name patterns that Git LFS stores, and the ``.gitattributes`` text that names them.
 LFS_PATTERNS = ("*.safetensors", "*.bin", "*.pt", "*.pth", "*.ckpt")
 LFS_ATTRIBUTES = "".join(f"{pattern} filter=lfs diff=lfs merge=lfs -text\n" for pattern in LFS_PATTERNS)
 #: The text of an LFS pointer, as the LFS clean filter writes it for a file that is not empty.

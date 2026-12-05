@@ -50,6 +50,7 @@ from reef.artifact.repository import (
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 
+#: The file of a snapshot commit that holds its parent revision, source and metadata (``ArtifactManifest``).
 MANIFEST_FILE = "reef-artifact.json"
 #: The directory of a content commit that holds the content's files, beside the backend's own LFS attributes.
 CONTENT_DIRECTORY = "content"
