@@ -131,7 +131,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
   {
     // The recipe file: what a scenario mounts.
     title: "Recipe Reference",
-    files: ["reference/configuration-recipe.rst", "reference/configuration-generated-tasks.rst"],
+    files: ["reference/recipe-classes.rst", "reference/configuration-recipe.rst", "reference/configuration-generated-tasks.rst"],
   },
   {
     title: "API Reference",
@@ -541,7 +541,7 @@ const docDescriptions: Partial<Record<string, string>> = {
   "user-guide/use-reef":
     "One workload through the whole loop: call, report, train, serve.",
   "developer-guide/write-a-recipe":
-    "Define a training method as four classes, each with a base class.",
+    "Write a whole recipe, one class for each step of the loop.",
   "user-guide/recipes":
     "Choose a recipe for your workload, feedback and compute budget.",
   "user-guide/evolve-your-harness":

@@ -1,0 +1,328 @@
+Recipe classes
+==============
+
+A recipe names four classes: ``report``, ``samples``, ``algorithm`` and ``evaluation``. This page gives the full
+contract of each base class: its methods, the rules that a subclass follows, the types that it reads and returns,
+and the classes that Reef has. To learn how the classes fit together, read
+`Write a recipe <../developer-guide/write-a-recipe.rst>`__ first.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Attribute
+     - Base class
+     - Called by
+     - Called
+   * - ``report``
+     - ``Report``
+     - control
+     - For each ``POST /reef/report``, before the report is stored
+   * - ``samples``
+     - ``ReportSamples``
+     - samples service
+     - Once for each stored report
+   * - ``jobs``
+     - ``Jobs``
+     - control
+     - When ``recipe.jobs.job-samples`` samples wait
+   * - ``algorithm``
+     - ``WeightAlgorithm`` or ``HarnessAlgorithm``
+     - training service
+     - Once for each job
+   * - ``evaluation``
+     - ``Evaluation``
+     - control
+     - Once for each new version
+
+Report
+------
+
+.. code:: text
+
+   @dataclass(frozen=True)
+   class Report:                                  # reef/core/reports/base.py
+       def validate(self) -> None                 # optional: rules between fields
+
+A subclass is a frozen dataclass. Each field is one field of the report body:
+
+- The field ``score`` is the body's top-level ``score``. Every other field is ``metadata.<field>``.
+- A field has the type ``float``, ``int``, ``str``, ``bool`` or ``Mapping[str, str]``, optionally ``| None``. A
+  ``float`` takes any JSON number. An ``int`` takes a number with an integral value. Neither takes a boolean.
+- A field without a default is required. ``null`` passes only for a ``| None`` field.
+- ``validate()`` raises ``ReportValidationError`` for a rule between fields.
+
+Control answers 400 for a body that does not parse, and the message names the field. Every report also passes two
+checks of Reef, with or without a report class: its ``score`` is a finite number, and its ``references`` name stored
+calls.
+
+**Classes that Reef has.** ``ScoredRolloutReport``: a required ``score``.
+
+Samples
+-------
+
+.. code:: text
+
+   class ReportSamples:                           # reef/samples/reports.py
+       settings_type: type = NoSettings           # the dataclass that recipe.samples fills
+       settings: settings_type
+       def make_sample(self, context: ReportContext) -> Sample | SkippedReport
+       def make_grouping(self) -> ReportGrouping  # optional: which reports train together
+
+``make_sample`` makes one sample of one report:
+
+- It returns a ``Sample``, or ``SkippedReport(reason)`` for a valid report that trains nothing.
+- It raises ``ValueError`` for a report that breaks the recipe's contract. The item of the report fails.
+- It makes no network call and no model call.
+- The default returns the report's calls as one ``TrajectorySample``, with the report's ``score`` and its
+  ``feedback`` (`make_trajectory <../../reef/core/trajectory/atif.py>`__).
+
+``ReportContext`` (`reports.py <../../reef/samples/reports.py>`__):
+
+.. list-table::
+   :header-rows: 1
+
+   * - Field
+     - Type
+     - Value
+   * - ``report``
+     - ``AgentRecord``
+     - The stored report. ``payload`` is its body, and ``references`` its receipts
+   * - ``score``
+     - ``float | None``
+     - The report's ``score``
+   * - ``parsed_report``
+     - ``Report | None``
+     - The report, parsed with the recipe's ``report`` class. None when the recipe names none
+   * - ``inferences``
+     - ``tuple[AgentRecord, ...]``
+     - The calls of the runs that the report references, oldest first, each call once. A call's ``payload``
+       holds the request in ``messages`` and the model's answer in ``response``
+   * - ``ends``
+     - ``tuple[AgentRecord, ...]``
+     - The last call of each run, in reference order. Its request holds the whole run
+
+``Sample`` is ``TrajectorySample | TaskSample`` (`job_data.py <../../reef/core/job_data.py>`__):
+
+.. list-table::
+   :header-rows: 1
+
+   * - Field
+     - Value
+   * - ``TrajectorySample.trajectory``
+     - An ATIF document: ``schema_version`` ``ATIF-v…``, an ``agent`` object and a non-empty ``steps`` list. Reef's
+       fields are in ``extra.reef``. The training backend renders the tokens
+   * - ``TrajectorySample.group_id``
+     - The comparison group of the sample in the job, or None
+   * - ``TrajectorySample.source_agent_record_ids``
+     - The calls that the sample came from
+   * - ``TaskSample.task_path``
+     - A task directory, for a training backend that rolls the task out
+   * - ``TaskSample.metadata``, ``TaskSample.files``
+     - The task's metadata, and its files in the task file store
+
+**Other base classes.**
+
+.. list-table::
+   :header-rows: 1
+
+   * - Base class
+     - Makes
+   * - ``JudgedSamples`` (`judging.py <../../reef/samples/judging.py>`__)
+     - Samples that a model judge scores
+   * - ``InferenceSamples`` (`traces.py <../../reef/samples/traces.py>`__)
+     - Samples without a report, such as one sample for each run that ends
+   * - ``TrajectorySamples`` (`trajectories.py <../../reef/samples/trajectories.py>`__)
+     - One sample for each uploaded trajectory
+
+Jobs
+----
+
+.. code:: text
+
+   class Jobs:                                    # reef/train/jobs/base.py
+       def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData
+
+- ``samples`` are the samples of the job, oldest first. The job uses up every one of them, also one that the result
+  leaves out.
+- The result has the ID ``data_id``. Its ``samples`` are the samples that the job trains, in training order.
+- The default holds the samples as they come (`distill.py <../../reef/train/jobs/distill.py>`__).
+- ``recipe.jobs.job-samples`` sets how many samples start a job.
+
+``JobData`` (`job_data.py <../../reef/core/job_data.py>`__): ``data_id``, the job's ID, and ``samples``, the samples
+that the job trains.
+
+Algorithm
+---------
+
+A weight recipe's algorithm subclasses the class of its training backend: ``SlimeAlgorithm`` or
+``TinkerAlgorithm``. Both are a ``WeightAlgorithm``.
+
+.. code:: text
+
+   class WeightAlgorithm:                         # reef/train/objectives.py
+       name: str
+       def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal
+       # and the loss, in the form of the backend
+
+- ``prepare_job`` runs once for each job, before the training. It gets all the samples of the job. The default
+  trains every job without advantages.
+- ``prepare_job`` changes neither argument, and reads no model and no GPU.
+- ``state`` is the ``next_algorithm_state`` of the job before, empty for the first job.
+
+``TrainingSignal`` (`objectives.py <../../reef/train/objectives.py>`__):
+
+.. list-table::
+   :header-rows: 1
+
+   * - Field
+     - Value
+   * - ``action``
+     - ``"train"``, or ``"skip"``: the job trains nothing and saves no checkpoint
+   * - ``next_algorithm_state``
+     - The state for the next job. A skipped job does not keep it
+   * - ``metrics``
+     - Values that the job reports
+   * - ``advantages``
+     - One value for each trajectory, in the order of the job's data, or None for a loss that reads none
+
+The loss depends on the backend:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Backend
+     - Base class
+     - The loss
+   * - Slime
+     - ``SlimeAlgorithm``
+     - ``loss`` names a function on the GPU workers, or ``loss_type`` names a loss of Slime. ``before_train`` can
+       name a function that runs before the workers train the job
+   * - Tinker, Spindle
+     - ``TinkerAlgorithm``
+     - ``loss_fn`` names a loss of Tinker, and ``inputs(rows, ...)`` gives the values that it reads
+
+The attribute ``algorithm`` takes the name of a class that Reef has, one class, or one class for each backend. The
+deployment's ``training.backend`` selects the class that runs, and Reef refuses to mount a recipe that has no class
+for it (400). Each job names its class as ``package.module:Class``, so the class must be importable where the
+backend runs. ``recipe.algorithm`` of the recipe file sets its options, which each job carries as
+``algorithm_options``.
+
+**Classes that Reef has.** ``sft`` on both backends: cross-entropy on each reply of the model. ``slime_dataset`` on
+Slime: Slime's own rollouts and loss on a prompt dataset.
+
+`Write an algorithm <../developer-guide/write-an-algorithm.rst>`__ lists every member of the three classes.
+
+Harness algorithm
+~~~~~~~~~~~~~~~~~
+
+.. code:: text
+
+   class HarnessAlgorithm:                        # reef/train/harness_backend/contract.py
+       def run(self, job: HarnessJob) -> None
+
+- ``run`` is called once for each job, in a new workspace.
+- Write only files that a part of the adapter takes: ``workspace.host()["parts"]`` lists them.
+- An unchanged tree skips the job. An exception fails the job, and Reef keeps none of its changes.
+- Take the models and the coding agent from ``job.services``. Wrap trace text in ``untrusted_text``. Keep
+  credentials out of the tree.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Directory of ``job.workspace``
+     - Holds
+   * - ``harness/``
+     - A copy of the tree that serves. What the method leaves here is the candidate
+   * - ``material/``
+     - The traces and the tasks of the job
+   * - ``state/``
+     - The method's files from the job before. What it leaves here goes to the next job
+   * - ``output/``
+     - The method's summary of the job
+
+Evaluation
+----------
+
+.. code:: text
+
+   class Evaluation:                              # reef/core/evaluation.py
+       sides: tuple[str, ...] = ("candidate",)
+       def accepts(self, scores: VersionScores) -> bool
+
+- ``accepts`` returns True to accept the version. It decides from ``scores`` alone. Reef builds the class without
+  arguments.
+- ``sides`` is ``()``, ``("candidate",)`` or ``("candidate", "current")``. Before it asks, Reef runs the evaluation
+  tasks with each side. With ``()``, no task runs. Only a harness recipe has the side ``current``.
+
+``VersionScores`` (`evaluation.py <../../reef/core/evaluation.py>`__):
+
+.. list-table::
+   :header-rows: 1
+
+   * - Member
+     - Value
+   * - ``candidate``
+     - The scores of the new version, a ``RolloutScores``: for each task, one ``RolloutScore`` for each run. A
+       score's ``value`` is None when the run failed
+   * - ``current``
+     - The same for the version that the new one would replace
+   * - ``mean_score``, ``current_mean_score``
+     - Each side's mean over its own scored runs
+   * - ``paired_means()``
+     - ``candidate_mean`` and ``current_mean`` over the runs that both sides scored, ``paired`` and ``dropped``
+       (counts of pairs), and ``difference``. Use it to compare two versions
+
+What an accepted version is:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Recipe
+     - Accepted
+     - Not accepted
+     - The tasks
+   * - Weights
+     - Serves
+     - Is stored, and does not serve
+     - The scenario's ``artifact_evaluation``; the evaluation service runs them
+   * - Harness
+     - Is kept as a new version of the tree
+     - Is dropped
+     - ``recipe.config.evolution.evaluation``; the training job runs them after the method
+
+**Classes that Reef has.**
+
+.. list-table::
+   :header-rows: 1
+
+   * - Class
+     - Recipe
+     - Sides
+     - Accepts
+   * - ``AlwaysActivate``
+     - Weights
+     - None
+     - Every version. The default of a weight recipe
+   * - ``NeverActivate``
+     - Weights
+     - None
+     - No version. A person selects what serves
+   * - ``EvaluatedActivation``
+     - Weights
+     - Candidate
+     - A version whose mean score is at least ``min_mean_score``
+   * - ``NoEvaluationPolicy``
+     - Harness
+     - None
+     - Every tree
+   * - ``FloorPolicy``
+     - Harness
+     - Candidate
+     - A tree whose every task reaches ``floor_score``
+   * - ``ComparePolicy``
+     - Harness
+     - Candidate and current
+     - A tree that scores better than the current tree
+
+The ``activation`` section of the recipe file can name another class
+(`the activation section <configuration-recipe.rst#the-activation-section>`__).

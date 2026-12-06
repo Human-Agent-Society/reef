@@ -82,7 +82,7 @@ policy. So ``GEPA.run`` reads the validation scores of job N when job N+1 starts
 ---------
 
 GEPA uses ``ScoredRolloutReport`` (`scored_rollout.py <../../reef/core/reports/scored_rollout.py>`__), which Reef
-has (`definition <../developer-guide/write-a-recipe.rst#report>`__). It has one required field, ``score``.
+has (`definition <../developer-guide/write-a-recipe.rst#the-report>`__). It has one required field, ``score``.
 
 **Data.** A client pulls the served tree, runs a training task with it through Reef, and reports the run with its
 score. The report's ``references`` name the model calls of the run.
@@ -95,7 +95,7 @@ score. The report's ``references`` name the model calls of the run.
 ----------
 
 GEPA uses ``TraceSamples`` (`traces.py <../../reef/samples/traces.py>`__), which Reef has
-(`definition <../developer-guide/write-a-recipe.rst#samples>`__). It makes one sample of each report: the calls that
+(`definition <../developer-guide/write-a-recipe.rst#the-samples>`__). It makes one sample of each report: the calls that
 the report references, as Reef served them, with the reported score.
 
 **Data.** In the job, the method reads each sample as a ``Trace`` (``workspace.traces()``,
@@ -126,7 +126,7 @@ The job data: one minibatch
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 GEPA writes ``MinibatchJobData`` (`jobs.py <../../recipes/gepa/jobs.py>`__), a subclass of Reef's ``TraceJobData``.
-It keeps ``make_job_data`` (`the job data <../developer-guide/write-a-recipe.rst#the-job-data>`__) and changes only
+It keeps ``make_job_data`` (`the job data <../developer-guide/write-a-recipe.rst#the-job>`__) and changes only
 the constructor.
 
 **Rules**
@@ -253,7 +253,7 @@ tree:
 
 GEPA writes ``ValidationMeanPolicy`` (`evaluation.py <../../recipes/gepa/evaluation.py>`__). It is Reef's
 ``ComparePolicy`` with one fixed setting, the statistic ``mean``. It reads the scores of the child and of the served
-tree (`definition <../developer-guide/write-a-recipe.rst#evaluation>`__).
+tree (`definition <../developer-guide/write-a-recipe.rst#the-evaluation>`__).
 
 .. code:: python
 

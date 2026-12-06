@@ -156,7 +156,7 @@ student's own tokens.
 - ``recipe.samples`` of the recipe file sets ``SDFTSettings``. ``max-teacher-tokens`` is the longest teacher sequence
   that trains. ``context-template`` is the demonstration block. It must contain ``{context}``, and its default asks
   for "a response of your own, including the thinking process".
-- SDFT keeps the default `job data <../developer-guide/write-a-recipe.rst#the-job-data>`__: a job holds its samples as
+- SDFT keeps the default `job data <../developer-guide/write-a-recipe.rst#the-job>`__: a job holds its samples as
   they come. The example sets ``recipe.jobs.job-samples`` to the batch of one optimizer step, so each job is one step.
 
 3. Algorithm: the self-teacher and the KL loss

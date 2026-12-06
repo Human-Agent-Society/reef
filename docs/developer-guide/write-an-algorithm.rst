@@ -3,7 +3,7 @@ Write an algorithm
 
 An algorithm is the class of a recipe that the training service runs. Once for each job it says what the job
 trains, and at each optimizer step it gives the loss. A recipe names it in its attribute ``algorithm``
-(`Write a recipe <write-a-recipe.rst#algorithm>`__).
+(`Write a recipe <../reference/recipe-classes.rst#algorithm>`__).
 
 The base class is ``WeightAlgorithm`` (`objectives.py <../../reef/train/objectives.py>`__): it defines the name and
 ``prepare_job``. The loss runs in the training backend, so ``WeightAlgorithm`` has one subclass for each backend, which
@@ -298,7 +298,7 @@ Test it
 -------
 
 - ``prepare_job`` without a GPU: ``OfflinePipeline(recipe, backend="slime").prepare(job)``
-  (`Write a recipe <write-a-recipe.rst#test-and-run>`__).
+  (`Write a recipe <write-a-recipe.rst#run-the-recipe>`__).
 - The loss on small tensors on a CPU, as `test_sdft_worker.py <../../tests/recipes/sdft/test_sdft_worker.py>`__
   does.
 - The conventions of a Slime algorithm: add its name to
