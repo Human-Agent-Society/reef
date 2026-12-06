@@ -18,6 +18,7 @@ from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario import Scenario
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
+from reef.control.scenario.factory import FixedRecipe
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import ScenarioCapacityFullError, ScenarioLimitReachedError
 from reef.evaluation.harness import EvaluationSettings
@@ -74,8 +75,6 @@ def make_dispatcher(
     initial.mkdir(exist_ok=True)
     (initial / "model.txt").write_text("initial", encoding="utf-8")
     return Dispatcher(
-        # A dispatcher with no backend trains nothing: its recipe only reads records.
-        Recipe() if backend is None else step_recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=storage if storage is not None else SQLiteScenarioStorage(tmp_path / "records"),
@@ -83,6 +82,7 @@ def make_dispatcher(
         scenario_idle_unload_seconds=idle_unload_seconds,
         coordination=memory_coordination(),
         live=None if backend is None else harness_live_objects(backend),
+        recipes=FixedRecipe(Recipe() if backend is None else step_recipe()),
     )
 
 

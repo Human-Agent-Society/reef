@@ -24,6 +24,7 @@ from reef.artifact import (
 from reef.artifact.components import ScenarioComponents
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.admission import ScenarioLimits
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.workers.scenario_deletes import DELETES_QUEUE, request_cleanup
@@ -48,7 +49,6 @@ from reef.train.service.worker import (
 
 def _dispatcher(tmp_path, *, allow_implicit_creation: bool = True) -> Dispatcher:
     return Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "local",
         allow_implicit_creation=allow_implicit_creation,
@@ -116,10 +116,10 @@ def test_scenario_contract_route_serves_the_report_types_schema(tmp_path) -> Non
             return ScoredRolloutReport
 
     dispatcher = Dispatcher(
-        Scored(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         scenario_storage=SQLiteScenarioStorage(None),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(Scored()),
     )
     dispatcher.get_or_create_scenario("math")
 
@@ -197,7 +197,6 @@ def test_a_delete_refuses_before_it_changes_anything_and_a_failed_cleanup_is_fin
 ) -> None:
     factory = FailingDiscard.factory(directory=tmp_path / "artifacts")
     value = Dispatcher(
-        Recipe(),
         factory,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
@@ -249,7 +248,6 @@ def swept_by_the_test(monkeypatch) -> None:
 def durable_dispatcher(tmp_path, factory) -> Dispatcher:
     """A dispatcher over the store of the directory ``tmp_path``, as a process of a deployment builds it."""
     return Dispatcher(
-        Recipe(),
         factory,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None),
@@ -378,7 +376,6 @@ def test_delete_scenario_archives_its_records_and_commit_log(tmp_path) -> None:
     directory keeps nothing of the name at the top level, so a restart does not find it."""
     record_dir = tmp_path / "records"
     value = Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(record_dir),
@@ -432,7 +429,6 @@ def test_delete_scenario_over_http() -> None:
 @pytest.mark.unit
 def test_scenario_limits_answer_409_and_503_over_http(tmp_path) -> None:
     dispatcher = Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),

@@ -68,7 +68,7 @@ class Scenario:
         #: The scenario's ``ScenarioSettings.samples_config`` that its trainers were built with.
         self.samples_config: Mapping[str, Mapping[str, Any]] = {} if samples_config is None else samples_config
         #: The scenario's ``ScenarioSettings.recipe`` that its trainers, its activation rule and its report type were
-        #: built from; None for the deployment's recipe. A process that loaded the scenario compares it with the
+        #: built from; None for a scenario that mounts none. A process that loaded the scenario compares it with the
         #: stored setting (``CommitFollower.newer``).
         self.recipe_setting = recipe_setting
         self.operations = OperationMetrics(

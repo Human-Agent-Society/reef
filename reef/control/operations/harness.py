@@ -349,9 +349,8 @@ def file_scenario(dispatcher: Dispatcher, scenario_name: str) -> Scenario:
         raise ReefError(f"scenario {scenario_name!r} disappeared during lookup")
     if scenario.components.files_component is None:
         raise ArtifactNotFoundError(
-            f"scenario {scenario_name!r} serves no files: the deployment's recipe "
-            "declares no harness component (record-only or weight-training recipes have "
-            "no file tree). Point 'recipe.implementation' at a harness evolution recipe."
+            f"scenario {scenario_name!r} serves no files: its recipe trains no harness. Mount a harness evolution recipe "
+            "on a deployment with a harness section."
         )
     return dispatcher.at_newest_commit(scenario)
 
@@ -363,8 +362,7 @@ def harness_descriptor(scenario: Scenario) -> AdapterDescriptor:
     files = None if component is None else scenario.components.components[component].files
     if not isinstance(files, HarnessFiles):
         raise ArtifactNotFoundError(
-            f"scenario {scenario.name!r} evolves no harness: the deployment's recipe is not a harness "
-            "evolution recipe"
+            f"scenario {scenario.name!r} evolves no harness: its recipe is not a harness evolution recipe"
         )
     return files.descriptor
 
@@ -393,9 +391,8 @@ def harness_manifest_for_artifact(scenario: Scenario, artifact: Artifact, *, sou
     component = scenario.components.files_component
     if component is None:
         raise ArtifactNotFoundError(
-            f"scenario {scenario.name!r} serves no files: the deployment's recipe "
-            "declares no harness component (record-only or weight-training recipes have "
-            "no file tree). Point 'recipe.implementation' at a harness evolution recipe."
+            f"scenario {scenario.name!r} serves no files: its recipe trains no harness. Mount a harness evolution recipe "
+            "on a deployment with a harness section."
         )
     files = (
         component_files(scenario.components, artifact, component)

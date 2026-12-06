@@ -49,6 +49,7 @@ from reef.api.app import create_app
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -908,11 +909,11 @@ def test_a_logless_scenario_ends_a_failed_requests_job_and_runs_the_next_request
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     recipe, live = recipe_in("manual", tmp_path, method)
     dispatcher = Dispatcher(
-        recipe,
         factory,
         live=live,
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
     try:
         scenario = dispatcher.get_or_create_scenario("s")

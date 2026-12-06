@@ -41,6 +41,7 @@ from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.recipe import Recipe
+from reef.recipe.composite import component_recipes
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.stages import PipelineSettings
 from reef.train.backend import ArtifactTextFiles, CommittedArtifacts
@@ -283,23 +284,33 @@ def configured_live(
     harness: Mapping[str, Any] | None = None,
     execution: Mapping[str, Any] | None = None,
 ) -> LiveObjects:
-    """``live`` with the harness objects that the service builds for a deployment whose ``harness`` section is
-    ``harness`` (the defaults when None) and whose recipe is ``recipe`` (``with_harness_components``). ``live``
-    defaults to the runtime ``runtime()`` alone; ``environ`` holds the variables that the component's sandbox and
-    agent read, none by default. ``execution`` is a config whose ``execution.evolution`` places the run workers."""
+    """``live`` with the harness objects that the training service builds for a deployment whose ``harness``
+    section is ``harness`` (the defaults when None) (``with_harness_components``), and the job objects of the harness
+    recipe of ``recipe``, as the service builds them for a job of that recipe. ``live`` defaults to the runtime
+    ``runtime()`` alone; ``environ`` holds the variables that the component's sandbox and agent read, none by
+    default. ``execution`` is a config whose ``execution.evolution`` places the run workers. Raise ``ConfigError``
+    for a setting that builds nothing usable."""
     live = LiveObjects(runtime=runtime()) if live is None else live
     try:
         settings = HarnessDeploymentSettings.from_config(harness or {}, setting="harness")
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
-    return with_harness_components(
-        recipe,
+    built = with_harness_components(
         live,
         settings,
         {} if environ is None else environ,
         runs_training=True,
         worker_executor=role_executor_settings(execution or {}, "evolution"),
     )
+    component = built.harness_component
+    for _, child in component_recipes(recipe):
+        if isinstance(child, HarnessEvolutionRecipe) and isinstance(component, HarnessTrainingComponent):
+            try:
+                component.job_objects(child.job_settings())
+            except ValueError as exc:
+                component.close()
+                raise ConfigError(str(exc)) from exc
+    return built
 
 
 def configured_component(

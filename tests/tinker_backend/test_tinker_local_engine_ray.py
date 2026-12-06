@@ -36,6 +36,7 @@ from tests.support.stub_engine import adapter_weights_id
 
 from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import UpstreamStatusError
@@ -293,9 +294,6 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     dispatcher = None
     try:
         dispatcher = Dispatcher(
-            TTTDRecipe(
-                pipeline_stages=PipelineSettings.from_setting(pipeline, spec=TTTDRecipe.pipeline_spec(), environ={}),
-            ),
             repository,
             live=LiveObjects(runtime=inference, training_component=component, training_facts=component.facts),
             local_artifact_dir=tmp_path / "staged",
@@ -303,6 +301,13 @@ def control_plane(tmp_path, monkeypatch, url, repository):
             # A file, as a deployment keeps it: a restarted control plane reads what the engines serve.
             coordination=open_coordination(
                 "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
+            ),
+            recipes=FixedRecipe(
+                TTTDRecipe(
+                    pipeline_stages=PipelineSettings.from_setting(
+                        pipeline, spec=TTTDRecipe.pipeline_spec(), environ={}
+                    ),
+                )
             ),
         )
         yield dispatcher, component, inference

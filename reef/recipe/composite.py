@@ -95,7 +95,7 @@ class CompositeRecipe(Recipe):
     Purpose: the loader makes it from the ``components`` section (``reef.recipe.loading.load_composite_recipe``).
     Each owner of a result reads the children with ``component_recipes``: the scenario's components, default start
     and root check (``reef.control.scenario.live_objects``), the trainers and the report contract
-    (``reef.control.scenario.factory``), and the harness and state directory questions (``reef.recipe.deployment``).
+    (``reef.control.scenario.factory``).
     """
 
     components: Mapping[str, Recipe] = field(default_factory=dict)

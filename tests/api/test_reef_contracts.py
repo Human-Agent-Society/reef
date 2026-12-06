@@ -24,6 +24,7 @@ from reef.artifact import (
 )
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core import ReefError, RequestType
 from reef.core.records_types import ROLLOUT_HEADER
@@ -88,12 +89,12 @@ def weight_dispatcher(tmp_path, *, training: bool = False):
     """A dispatcher of weight scenarios that a stub runtime serves; ``training`` gives them a training component.
     The commit history is durable, so a commit's activation queues a serving request."""
     return Dispatcher(
-        WeightRecipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(runtime=serving_runtime()) if training else LiveObjects(runtime=serving_runtime()),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(WeightRecipe()),
     )
 
 
@@ -108,7 +109,6 @@ def serving_dispatcher(tmp_path, *, inference_timeout_s: float = 300.0) -> Dispa
     """A dispatcher of the record-only recipe whose runtime serves the created scenario "chat"; a /v1 call answers
     only for a scenario that exists. A commit's activation queues a serving request."""
     dispatcher = Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(runtime=serving_runtime(inference_timeout_s=inference_timeout_s)),
         local_artifact_dir=tmp_path / "local",
@@ -218,10 +218,10 @@ def test_a_release_header_on_a_report_neither_selects_nor_binds_the_scenarios_st
 def test_the_dispatcher_builds_a_scenarios_trainers_from_the_served_recipe(tmp_path) -> None:
     stages = PipelineSettings.from_setting(None, spec=PipelineSpec(samples=ServedRecipeSamples), environ={})
     dispatcher = Dispatcher(
-        Recipe(name="tttd", pipeline_stages=stages),
         InMemoryRepositoryBackend.factory(),
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(Recipe(name="tttd", pipeline_stages=stages)),
     )
 
     scenario = dispatcher.get_or_create_scenario("discovery")
@@ -622,7 +622,6 @@ def test_published_candidate_is_used_after_inference_startup(tmp_path) -> None:
 
     repository_backend = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     dispatcher = Dispatcher(
-        Recipe(),
         repository_backend,
         live=LiveObjects(runtime=serving_runtime()),
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
@@ -1080,7 +1079,6 @@ def test_default_local_artifact_root_is_cleaned_up_with_repository(tmp_path) -> 
 @pytest.mark.unit
 def test_artifact_ids_are_independent_and_ignore_results_without_candidates(tmp_path) -> None:
     dispatcher = Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(),
@@ -1115,7 +1113,6 @@ def test_artifact_publication_failure_leaves_runtime_unchanged(tmp_path) -> None
             raise ArtifactPublicationError("repository failed")
 
     dispatcher = Dispatcher(
-        Recipe(),
         FailingBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(),
@@ -1270,12 +1267,12 @@ def test_a_record_names_the_served_artifact_and_keeps_the_artifact_the_client_ru
         return {"ok": True}
 
     dispatcher = Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(runtime=serving_runtime()),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
     artifacts = [dispatcher.get_or_create_scenario("chat").serving_artifact_id()]
     for version in (1, 2):

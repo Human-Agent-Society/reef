@@ -11,6 +11,7 @@ from reef.api.assembly.server import deployment_objects
 from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.served_models import ServedArtifact
@@ -90,7 +91,6 @@ def test_runtime_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> Non
     monkeypatch.setattr("urllib.request.urlopen", unexpected_probe)
     live = deployment_objects(settings, {}, runs_training=False)
     dispatcher = Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(),
         live=live,
         scenario_storage=SQLiteScenarioStorage(),
@@ -145,11 +145,11 @@ def test_http_app_routes_scenarios_to_runtime_specific_inference_services(tmp_pa
         backend_factory = InMemoryRepositoryBackend.factory()
         dispatchers = {
             recipe: Dispatcher(
-                Recipe(name=recipe),
                 backend_factory,
                 live=LiveObjects(runtime=RoutingRuntime(recipe)),
                 scenario_storage=SQLiteScenarioStorage(),
                 coordination=memory_coordination(),
+                recipes=FixedRecipe(Recipe(name=recipe)),
             )
             for recipe in ("qwen", "gemma")
         }
@@ -182,11 +182,11 @@ def test_a_deployment_without_an_inference_engine_serves_no_model(tmp_path, path
     async def run() -> None:
         runtime = RuntimeRegistry().build({"type": "none"}, model_path="model")
         dispatcher = Dispatcher(
-            Recipe(name="sft"),
             InMemoryRepositoryBackend.factory(),
             live=LiveObjects(runtime=runtime),
             scenario_storage=SQLiteScenarioStorage(),
             coordination=memory_coordination(),
+            recipes=FixedRecipe(Recipe(name="sft")),
         )
         dispatcher.get_or_create_scenario("roleplay")
         client = TestClient(TestServer(create_app(dispatcher)))

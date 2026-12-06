@@ -26,6 +26,7 @@ from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.sources import DirectorySource
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.trainer import Trainer
 from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ReefError
@@ -99,16 +100,16 @@ def test_a_harness_artifact_served_beside_the_active_one_answers_under_its_own_i
     coordination = memory_coordination()
     storage = SQLiteScenarioStorage(tmp_path / "agent-record")
     control = Dispatcher(
-        recipe,
         backends,
         live=live,
         scenario_storage=storage,
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "staged",
+        recipes=FixedRecipe(recipe),
     )
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
     tree, imported = tmp_path / "tree", tmp_path / "imported"
     tree.mkdir()
@@ -302,12 +303,12 @@ def test_a_scenario_that_serves_nothing_serves_nothing_after_a_restart(tmp_path)
 
     component = NamedComponent(tmp_path / "restarted-export")
     restarted = Dispatcher(
-        TestPolicyRecipe(),
         backend_factory,
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "restarted-staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     assert not restarted.get_or_create_scenario("math").serves
     assert restarted.publisher.desired("math") == WITHDRAWAL
@@ -357,12 +358,12 @@ def test_the_served_artifacts_survive_a_restart(tmp_path) -> None:
     component = ImportingComponent(tmp_path / "restarted-export")
     answering_each_artifact(component)
     restarted = Dispatcher(
-        TestPolicyRecipe(),
         backend_factory,
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "restarted-staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     scenario = restarted.get_or_create_scenario("math")
     assert scenario.served_beside()[older["artifact_id"]].selection.components == {"weights": older["artifact_id"]}

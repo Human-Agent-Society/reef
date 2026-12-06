@@ -27,6 +27,7 @@ from tests.support.samples_service import make_samples
 
 from reef.artifact import Artifact, CachedRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import SNAPSHOT_ROW_KEYS, Scenario
 from reef.control.trainers.trainer import Trainer
@@ -82,7 +83,6 @@ def harness_dispatcher(
     """
     storage = data_storage(tmp_path / "agent-record")
     return Dispatcher(
-        recipe,
         harness_repository(tmp_path),
         live=replace(live, data_store=storage.data),
         local_artifact_dir=tmp_path / "staged",
@@ -91,6 +91,7 @@ def harness_dispatcher(
         hold_local_cycles=hold_local_cycles,
         coordination=memory_coordination(),
         training_manager=training_manager,
+        recipes=FixedRecipe(recipe),
     )
 
 

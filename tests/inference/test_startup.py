@@ -29,6 +29,7 @@ from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import Artifact, SnapshotRef
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers import serving
 from reef.control.workers.serving import ServingWorker
@@ -124,16 +125,16 @@ def startup(tmp_path):
     coordination = memory_coordination()
     storage = SQLiteScenarioStorage(tmp_path / "records")
     control = Dispatcher(
-        recipe,
         backends,
         live=live,
         scenario_storage=storage,
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
+        recipes=FixedRecipe(recipe),
     )
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
     inference = build_inference_app(coordination.served_models, storage, FixedEngineClients(Answer()), tokens=None)
     try:
@@ -225,16 +226,16 @@ def test_full_weight_worker_restores_its_component_after_a_failed_load_and_takeo
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = memory_coordination()
     control = Dispatcher(
-        recipe,
         backends,
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
+        recipes=FixedRecipe(recipe),
     )
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
     try:
         control.create_scenario("math")
@@ -267,7 +268,6 @@ def test_full_weight_worker_restores_its_component_after_a_failed_load_and_takeo
         attached = AttachedEngines(engines)
         restarted = WaitingRuntime(attached)
         worker = ServingWorker(
-            recipe,
             replace(live, runtime=restarted),
             backends,
             coordination,
@@ -423,9 +423,8 @@ def test_a_standby_recovers_completed_selections_after_the_owner_stops(startup, 
     runtime.release.set()
     assert worker.run_once()
     replacement = PausedRuntime()
-    recipe = TestPolicyRecipe()
     live = live_objects(StubTrainingComponent(tmp_path / "replacement"), replacement)
-    standby = ServingWorker(recipe, live, worker.backends, control.coordination, worker_id="standby")
+    standby = ServingWorker(live, worker.backends, control.coordination, worker_id="standby")
 
     async def run() -> None:
         async with TestClient(TestServer(inference_app)) as client:
@@ -471,7 +470,7 @@ def test_a_new_owner_removes_the_routes_at_another_url_before_it_opens_its_runti
 
     monkeypatch.setattr(replacement, "open", open_slowly)
     live = live_objects(StubTrainingComponent(tmp_path / "replacement"), replacement)
-    standby = ServingWorker(TestPolicyRecipe(), live, worker.backends, control.coordination, worker_id="standby")
+    standby = ServingWorker(live, worker.backends, control.coordination, worker_id="standby")
     # As in production, the replica reaches a row at a URL that its runtime does not serve through a plain proxy.
     clients = DeploymentEngineClients(replacement, provider_key=None, timeout_seconds=5)
     inference_app = build_inference_app(routes, control.storage, clients, tokens=None)
@@ -523,7 +522,7 @@ def test_a_new_owner_offers_its_runtime_only_the_routes_at_its_url(startup, tmp_
     monkeypatch.setattr(replacement, "adopt", lambda served: offered.append(served) or adopts)
     monkeypatch.setattr(replacement, "activate_checkpoint", activate_checkpoint)
     live = live_objects(StubTrainingComponent(tmp_path / "replacement"), replacement)
-    standby = ServingWorker(TestPolicyRecipe(), live, worker.backends, control.coordination, worker_id="standby")
+    standby = ServingWorker(live, worker.backends, control.coordination, worker_id="standby")
     try:
         assert standby.run_once()
     finally:
@@ -550,9 +549,8 @@ def test_a_fresh_owner_opens_the_runtime_before_cleanup(startup, tmp_path):
     )
     worker.stop()
     replacement = PausedRuntime()
-    recipe = TestPolicyRecipe()
     live = live_objects(StubTrainingComponent(tmp_path / "replacement"), replacement)
-    standby = ServingWorker(recipe, live, worker.backends, control.coordination, worker_id="standby")
+    standby = ServingWorker(live, worker.backends, control.coordination, worker_id="standby")
     try:
         assert standby.run_once()
         assert replacement.opens == 1 and replacement.stops == [served]
@@ -707,12 +705,12 @@ def test_an_offline_training_runtime_has_no_startup_request(tmp_path):
     live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
     coordination = memory_coordination()
     control = Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=coordination,
         components=frozenset({"control"}),
+        recipes=FixedRecipe(recipe),
     )
     try:
         control.create_scenario("math")
@@ -732,16 +730,16 @@ def served_scenarios(tmp_path, recipe, live, *scenarios):
     coordination = memory_coordination()
     storage = SQLiteScenarioStorage(tmp_path / "records")
     control = Dispatcher(
-        recipe,
         backends,
         live=live,
         scenario_storage=storage,
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
+        recipes=FixedRecipe(recipe),
     )
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
     try:
         for scenario in scenarios:
@@ -879,16 +877,16 @@ def stoppable(tmp_path, monkeypatch, request):
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = memory_coordination()
     control = Dispatcher(
-        recipe,
         backends,
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
+        recipes=FixedRecipe(recipe),
     )
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
     try:
         yield control, worker, runtime
@@ -1022,16 +1020,16 @@ def test_lease_loss_stops_the_start_of_a_candidate(tmp_path, monkeypatch, lost_q
     # renewal on a busy CI machine does not miss it: at 0.3 s the owner lost its lease and the test failed.
     coordination = memory_coordination(lease_seconds=2.0)
     control = Dispatcher(
-        recipe,
         backends,
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
+        recipes=FixedRecipe(recipe),
     )
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
     started, stopped, release = threading.Event(), threading.Event(), threading.Event()
 
@@ -1162,16 +1160,16 @@ def deployment(tmp_path, runtime):
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None)
     control = Dispatcher(
-        recipe,
         backends,
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
+        recipes=FixedRecipe(recipe),
     )
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
     return control, worker
 

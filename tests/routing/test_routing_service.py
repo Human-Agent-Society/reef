@@ -28,6 +28,7 @@ from tests.routing.routing_fakes import (
     routing_headers,
     running_router,
 )
+from tests.support.runtime_stubs import DeclaredFacts
 
 from reef.api.app import REQUEST_HANDLING_KEY, InferenceRetryPolicy, create_app
 from reef.api.request_handling import RequestHandling
@@ -35,13 +36,13 @@ from reef.api.routed_inference import RoutedAttempt
 from reef.api.streaming import stream_record
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.live_objects import LiveObjects
 from reef.core import RequestType
 from reef.core.records_types import AgentRecord
 from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceStream
 from reef.observability.operations import OperationMetrics
-from reef.recipe import Recipe
 from reef.routing.manifest import RoutingDecision
 from reef.routing.preview import PreviewSettings
 from reef.storage.scenario.record_items import ItemRecordStore
@@ -744,26 +745,18 @@ def test_persistence_failure_has_no_receipt_and_releases_the_attempt(
     asyncio.run(run())
 
 
-class SpecializedRecipe(Recipe):
-    """A ``Recipe`` subclass that changes nothing.
-
-    Routing accepts only the base ``Recipe`` type itself, so this stands for any extension whose processors
-    may fall outside record-only routing's contract.
-    """
-
-
 @pytest.mark.unit
-def test_routing_rejects_specialized_recipes(tmp_path: Path) -> None:
+def test_routing_refuses_a_deployment_that_trains(tmp_path: Path) -> None:
     dispatcher = Dispatcher(
-        SpecializedRecipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=LiveObjects(training_facts=DeclaredFacts(name="weights")),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
     )
     try:
         adapter = routing_adapter(tmp_path, "http://127.0.0.1:1")
-        with pytest.raises(ValueError, match="record-only"):
+        with pytest.raises(ValueError, match="trains nothing"):
             create_app(
                 dispatcher,
                 tokens=SERVICE_TOKEN,

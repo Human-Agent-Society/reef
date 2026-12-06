@@ -1,4 +1,4 @@
-"""Errors raised while selecting and configuring a deployment recipe."""
+"""Errors raised while selecting and configuring a recipe."""
 
 from reef.core.errors import ConfigError
 

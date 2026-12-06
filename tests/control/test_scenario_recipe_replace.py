@@ -52,10 +52,13 @@ class HeldJobs(StubTrainingComponent):
 
 class PolicyRecipes(RecipeLoader):
     """Loads ``TestPolicyRecipe`` with the ``job_parameters`` of the mounted recipe's ``config``. A record of the
-    artifact before the newest one trains, as with the deployment's recipe of these tests."""
+    artifact before the newest one trains, as with the recipe of a scenario that mounts none in these tests."""
 
     def load(self, recipe: Mapping[str, Any]) -> Recipe:
         return TestPolicyRecipe(job_parameters=recipe.get("config", {}).get("job_parameters"), max_artifact_lag=1)
+
+    def unmounted(self) -> Recipe:
+        return TestPolicyRecipe(max_artifact_lag=1)
 
 
 def finished_jobs(dispatcher: Dispatcher) -> int:
@@ -77,9 +80,8 @@ def wait_until(condition: Callable[[], bool], what: str) -> None:
 def held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     component = HeldJobs(tmp_path / "checkpoints")
+    # A record that waits for a running job is one artifact behind when it trains (PolicyRecipes).
     dispatcher = Dispatcher(
-        # A record that waits for a running job is one artifact behind when it trains.
-        TestPolicyRecipe(max_artifact_lag=1),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component),
         local_artifact_dir=tmp_path / "staged",
@@ -133,13 +135,15 @@ class RefusingRecipes(RecipeLoader):
     def load(self, recipe: Mapping[str, Any]) -> Recipe:
         raise ValueError("the recipe no longer loads")
 
+    def unmounted(self) -> Recipe:
+        return TestPolicyRecipe()
+
 
 def test_a_stored_recipe_that_no_longer_loads_is_replaced_by_the_next_mount(tmp_path: Path) -> None:
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
 
     def restart(recipes: RecipeLoader) -> Dispatcher:
         return Dispatcher(
-            TestPolicyRecipe(),
             repository,
             live=live_objects(StubTrainingComponent(tmp_path / "checkpoints")),
             local_artifact_dir=tmp_path / "staged",

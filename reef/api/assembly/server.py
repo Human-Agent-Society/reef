@@ -60,7 +60,6 @@ from reef.observability import build_experiment_tracker, build_record_observer
 from reef.recipe import Recipe, WeightTrainingRecipe
 from reef.recipe.base import ALGORITHM_SECTION
 from reef.recipe.config_fields import resolve_config_field_values
-from reef.recipe.deployment import harness_recipe
 from reef.recipe.loading import build_recipe, load_recipe, weight_training_selection
 from reef.recipe.registry import recipe_class_for
 from reef.routing.manifest import RoutingAdapter
@@ -306,7 +305,6 @@ def deployment_adapter(settings: ServiceSettings) -> str | None:
 
 
 def with_harness_components(
-    recipe: Recipe,
     live: LiveObjects,
     harness: HarnessDeploymentSettings | None,
     environ: Mapping[str, str],
@@ -325,17 +323,14 @@ def with_harness_components(
     (``HarnessTrainingComponent.from_settings``), whose run workers ``worker_executor`` places; ``environ`` holds
     the variables that its sandbox and its agent's isolation read. No other process builds the component. For
     ``harness`` None, the result is ``live``. The served endpoint must be in ``live`` before the call, because the
-    models read it once. When ``recipe``, the deployment's recipe, is a composite with a harness recipe, the
-    evaluation calls name that recipe's component.
+    models read it once. A deployment that also trains weights names the harness component in the evaluation calls.
 
-    The training service also builds the job objects of the deployment's harness recipe once
-    (``HarnessTrainingComponent.job_objects``). Raise ``ConfigError`` for a ``harness`` section that names no
-    usable executor, agent or model, and for a recipe whose method, scorer, collector or evaluation class does not
-    build.
+    Raise ``ConfigError`` for a ``harness`` section that names no usable executor, agent or model. The training
+    service builds the job objects of each job's harness settings when the job runs
+    (``HarnessTrainingComponent.job_objects``).
     """
     if harness is None:
         return live
-    found = harness_recipe(recipe)
     # A deployment that also trains weights keeps each component in its own directory: the evaluation calls name
     # the harness component, so that the snapshot's hooks for it stay out.
     component = None if live.training_facts is None else HARNESS_COMPONENT
@@ -345,26 +340,17 @@ def with_harness_components(
         if runs_training
         else None
     )
-    if built is not None and found is not None:
-        # The jobs of the deployment's harness recipe must build: a setting that names nothing usable refuses boot.
-        try:
-            built.job_objects(found[1].job_settings())
-        except ValueError as exc:
-            built.close()
-            raise ConfigError(str(exc)) from exc
     return replace(
         live, harness_component=built, harness_facts=HarnessFacts.from_settings(harness), harness_models=models
     )
 
 
 def harness_components(
-    recipe: Recipe, live: LiveObjects, settings: ServiceSettings, environ: Mapping[str, str], *, runs_training: bool
+    live: LiveObjects, settings: ServiceSettings, environ: Mapping[str, str], *, runs_training: bool
 ) -> LiveObjects:
-    """``live`` with the harness objects of the deployment of ``settings`` and ``recipe``
-    (``with_harness_components``): its ``harness`` section (``deployment_harness``), the run workers that
+    """``live`` with the harness objects of the deployment of ``settings`` (``with_harness_components``): its ``harness`` section (``deployment_harness``), the run workers that
     ``execution.evolution`` places, and the served model's name ``reef.model_path``."""
     return with_harness_components(
-        recipe,
         live,
         deployment_harness(settings),
         environ,
@@ -379,19 +365,6 @@ def composes_components(settings: ServiceSettings) -> bool:
     (``training.backend``) and evolves a harness (a ``harness`` section). Its harness runs then call this Reef,
     so that they sample the snapshot that the scenario serves."""
     return settings.training_backend is not None and settings.harness_settings is not None
-
-
-def load_deployment(
-    settings: ServiceSettings, env: Mapping[str, str], *, runs_training: bool
-) -> tuple[Recipe, LiveObjects]:
-    """The record-only recipe that every scenario without a mounted recipe runs, and the objects that a process of
-    the deployment builds from its sections (``deployment_objects``): the runtime, the facts of the training backend,
-    and, with ``runs_training``, the training component.
-
-    The runtime is the same in each process, and only the inference service opens it (``InferenceRuntime.open``).
-    The result has no harness objects, data store or served endpoint yet: the caller adds what its process needs
-    (``harness_components``)."""
-    return Recipe(), deployment_objects(settings, env, runs_training=runs_training)
 
 
 def dotted_recipe_config(settings: ServiceSettings) -> dict[str, Any]:
@@ -613,7 +586,7 @@ def build_dispatcher(
     try:
         # Only a process that runs the training service builds a training component.
         runs_training = ServiceSet.of(components).runs_training
-        recipe, live = load_deployment(settings, env, runs_training=runs_training)
+        live = deployment_objects(settings, env, runs_training=runs_training)
     except BaseException:
         coordination.close()
         raise
@@ -628,7 +601,7 @@ def build_dispatcher(
     dispatcher: Dispatcher | None = None
     try:
         # The harness training component reads the served endpoint, so it is built after ``live`` has it.
-        live = harness_components(recipe, live, settings, env, runs_training=runs_training)
+        live = harness_components(live, settings, env, runs_training=runs_training)
         scenario_storage, data_store = open_scenario_storage(settings)
         live = replace(live, data_store=data_store)
         task_import = (
@@ -655,7 +628,6 @@ def build_dispatcher(
             training_config=settings.training_settings,
         )
         dispatcher = Dispatcher(
-            recipe,
             backend_factory,
             live=live,
             local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",

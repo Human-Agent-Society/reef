@@ -11,8 +11,6 @@ from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.training_errors import TrainingErrors, error_text
-from reef.recipe.base import Recipe
-from reef.recipe.composite import CompositeRecipe
 
 logger = logging.getLogger(__name__)
 
@@ -21,8 +19,7 @@ class TrainingStatus:
     """Build the training status from the registry and the recorded errors; ``live`` holds the runtime that the
     serving status asks."""
 
-    def __init__(self, recipe: Recipe, live: LiveObjects, registry: ScenarioRegistry, errors: TrainingErrors) -> None:
-        self.recipe = recipe
+    def __init__(self, live: LiveObjects, registry: ScenarioRegistry, errors: TrainingErrors) -> None:
         self.live = live
         self.registry = registry
         self.errors = errors
@@ -136,22 +133,19 @@ class TrainingStatus:
         return errors
 
     def serving_status(self) -> dict[str, Any]:
-        """The adapter residency that the runtime of the recipe's weights reports, under the recipe's name.
+        """The adapter residency that the runtime of the deployment's weights reports, as
+        ``{"adapters": residency}`` (``InferenceRuntime.adapter_residency_status``).
 
-        The reader asks the runtime (``InferenceRuntime.adapter_residency_status``). A weight recipe's block is
-        ``{"adapters": residency}``; a composite's holds that block under the name of its weight component. The
-        result is empty for a recipe that trains no weights and for a runtime that reports no residency. A
+        The result is empty for a deployment that trains no weights and for a runtime that reports no residency. A
         runtime that raises gives ``{"error": text}``.
         """
-        component = weight_component_name(self.live)
         runtime = self.live.runtime
-        if component is None or runtime is None:
+        if weight_component_name(self.live) is None or runtime is None:
             return {}
         try:
             residency = runtime.adapter_residency_status()
         except Exception as exc:
-            return {self.recipe.name: {"error": error_text(exc)}}
+            return {"error": error_text(exc)}
         if residency is None:
             return {}
-        status: dict[str, Any] = {"adapters": residency}
-        return {self.recipe.name: {component: status} if isinstance(self.recipe, CompositeRecipe) else status}
+        return {"adapters": residency}

@@ -14,6 +14,7 @@ from reef.artifact import GitLFSRepositoryBackendFactory, InMemoryRepositoryBack
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 from reef.recipe import Recipe
@@ -52,12 +53,12 @@ def dispatcher_for(recipe: Recipe, live: LiveObjects, tmp_path) -> Dispatcher:
     initial = tmp_path / "initial"
     initial.mkdir()
     return Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(),
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
         components=frozenset({"control", "training"}),
+        recipes=FixedRecipe(recipe),
     )
 
 
@@ -155,10 +156,9 @@ def test_service_app_cleanup_closes_its_owned_runtime_once(monkeypatch, tmp_path
     component, runtime = owned_pair(events)
     monkeypatch.setattr(
         assembly,
-        "load_deployment",
-        lambda *args, **kwargs: (
-            Recipe(),
-            LiveObjects(runtime=runtime, training_component=component, training_facts=StubFacts(component)),
+        "deployment_objects",
+        lambda *args, **kwargs: LiveObjects(
+            runtime=runtime, training_component=component, training_facts=StubFacts(component)
         ),
     )
     monkeypatch.setattr(GitLFSRepositoryBackendFactory, "from_config", lambda *args, **kwargs: lambda name: object())
@@ -179,10 +179,9 @@ def test_failed_service_assembly_releases_its_runtime(monkeypatch, tmp_path):
     component, runtime = owned_pair(events)
     monkeypatch.setattr(
         assembly,
-        "load_deployment",
-        lambda *args, **kwargs: (
-            Recipe(),
-            LiveObjects(runtime=runtime, training_component=component, training_facts=StubFacts(component)),
+        "deployment_objects",
+        lambda *args, **kwargs: LiveObjects(
+            runtime=runtime, training_component=component, training_facts=StubFacts(component)
         ),
     )
     monkeypatch.setattr(GitLFSRepositoryBackendFactory, "from_config", lambda *args, **kwargs: lambda name: object())

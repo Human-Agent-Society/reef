@@ -11,6 +11,7 @@ from tests.support.harness_service import checkpoint_result, report_once
 from reef.artifact import GitLFSRepositoryBackend, InMemoryRepositoryBackend
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPublicationError
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -45,12 +46,12 @@ def publication_case(tmp_path, request):
 def test_failed_selected_commit_never_serves_or_recovers_staged_artifact(publication_case, monkeypatch, recovery):
     recipe, live, factory, chat, records = publication_case
     dispatcher = Dispatcher(
-        recipe,
         factory(),
         live=live,
         scenario_storage=SQLiteScenarioStorage(records),
         hold_local_cycles=True,
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
     try:
         scenario = dispatcher.get_or_create_scenario("selected-commit")
@@ -94,12 +95,12 @@ def test_failed_selected_commit_never_serves_or_recovers_staged_artifact(publica
     # Each process makes its own harness component, as each service process builds its recipe.
     restarted_recipe, restarted_live = rebuilt_recipe(recipe, live)
     restarted = Dispatcher(
-        restarted_recipe,
         factory(),
         live=restarted_live,
         scenario_storage=SQLiteScenarioStorage(records),
         hold_local_cycles=True,
         coordination=memory_coordination(),
+        recipes=FixedRecipe(restarted_recipe),
     )
     try:
         scenario = restarted.get_or_create_scenario("selected-commit")
@@ -114,12 +115,12 @@ def test_failed_selected_commit_never_serves_or_recovers_staged_artifact(publica
 def test_restart_repairs_artifact_head_from_successful_journal_commit(publication_case, monkeypatch):
     recipe, live, factory, chat, records = publication_case
     dispatcher = Dispatcher(
-        recipe,
         factory(),
         live=live,
         scenario_storage=SQLiteScenarioStorage(records),
         hold_local_cycles=True,
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
     try:
         scenario = dispatcher.get_or_create_scenario("stale-artifact-head")
@@ -150,12 +151,12 @@ def test_restart_repairs_artifact_head_from_successful_journal_commit(publicatio
     # Each process makes its own harness component, as each service process builds its recipe.
     restarted_recipe, restarted_live = rebuilt_recipe(recipe, live)
     restarted = Dispatcher(
-        restarted_recipe,
         factory(),
         live=restarted_live,
         scenario_storage=SQLiteScenarioStorage(records),
         hold_local_cycles=True,
         coordination=memory_coordination(),
+        recipes=FixedRecipe(restarted_recipe),
     )
     try:
         scenario = restarted.get_or_create_scenario("stale-artifact-head")
@@ -169,12 +170,12 @@ def test_restart_repairs_artifact_head_from_successful_journal_commit(publicatio
 def test_without_a_journal_the_backend_publication_remains_the_commit(publication_case, monkeypatch):
     recipe, live, factory, _, _ = publication_case
     dispatcher = Dispatcher(
-        recipe,
         factory(),
         live=live,
         scenario_storage=SQLiteScenarioStorage(),
         hold_local_cycles=True,
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
     try:
         scenario = dispatcher.get_or_create_scenario("no-journal")
@@ -203,12 +204,12 @@ def test_without_a_journal_the_backend_publication_remains_the_commit(publicatio
 def test_lost_journal_ack_retries_the_committed_snapshot_without_evaluating_again(publication_case, monkeypatch):
     recipe, live, factory, chat, records = publication_case
     dispatcher = Dispatcher(
-        recipe,
         factory(),
         live=live,
         scenario_storage=SQLiteScenarioStorage(records),
         hold_local_cycles=True,
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
     try:
         scenario = dispatcher.get_or_create_scenario("lost-journal-ack")
@@ -238,12 +239,12 @@ def test_lost_journal_ack_retries_the_committed_snapshot_without_evaluating_agai
 def test_postcommit_conflict_keeps_durable_step_and_rejects_unrelated_head(publication_case, monkeypatch):
     recipe, live, factory, chat, records = publication_case
     dispatcher = Dispatcher(
-        recipe,
         factory(),
         live=live,
         scenario_storage=SQLiteScenarioStorage(records),
         hold_local_cycles=True,
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
     try:
         scenario = dispatcher.get_or_create_scenario("postcommit-head-conflict")
@@ -288,12 +289,12 @@ def test_postcommit_conflict_keeps_durable_step_and_rejects_unrelated_head(publi
     # Each process makes its own harness component, as each service process builds its recipe.
     restarted_recipe, restarted_live = rebuilt_recipe(recipe, live)
     restarted = Dispatcher(
-        restarted_recipe,
         factory(),
         live=restarted_live,
         scenario_storage=SQLiteScenarioStorage(records),
         hold_local_cycles=True,
         coordination=memory_coordination(),
+        recipes=FixedRecipe(restarted_recipe),
     )
     try:
         with pytest.raises(ArtifactConflictError):

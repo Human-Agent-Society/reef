@@ -12,7 +12,6 @@ from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core import AgentRecord, RequestType
-from reef.recipe import Recipe
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
@@ -27,7 +26,6 @@ def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path)
         # The records are record items of the data store, which retention prunes.
         data = SQLiteDataStore(tmp_path / "data", LocalTaskFileStore(None))
         dispatcher = Dispatcher(
-            Recipe(),
             InMemoryRepositoryBackend.factory(),
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records", data=data),
             live=LiveObjects(data_store=data),

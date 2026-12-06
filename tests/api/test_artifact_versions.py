@@ -28,6 +28,7 @@ from tests.support.serving import wait_for_serving
 
 from reef.api.app import create_app
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer import Trainer
 from reef.inference.interfaces import InferenceArtifact, InferenceHandler
@@ -61,12 +62,12 @@ def restart(tmp_path: Path, backend_factory) -> tuple[Dispatcher, ImportingCompo
     """A new process on the same repository and commit storage."""
     component = ImportingComponent(tmp_path / "restarted-export")
     value = Dispatcher(
-        TestPolicyRecipe(),
         backend_factory,
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "restarted-staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
     return value, component
 

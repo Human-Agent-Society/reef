@@ -40,7 +40,6 @@ from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import activation_setting, scenario_activation_reference
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import ExperimentReportQueue
-from reef.recipe.base import Recipe
 from reef.recipe.errors import RecipeConfigError
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, checked_recipe
@@ -105,7 +104,6 @@ class ScenarioRegistry:
 
     def __init__(
         self,
-        recipe: Recipe,
         backend_factory: RepositoryBackendFactory,
         *,
         live: LiveObjects | None = None,
@@ -119,14 +117,13 @@ class ScenarioRegistry:
         training_requests: TrainingRequestQueue | None = None,
         recipes: RecipeLoader | None = None,
     ) -> None:
-        """``recipe`` is the deployment's recipe, and ``recipes`` loads the recipe that a scenario mounts
-        (``ScenarioFactory``); None loads none, so a scenario cannot mount a recipe."""
+        """``recipes`` gives each scenario its recipe (``ScenarioFactory``); None loads none, so a scenario cannot
+        mount a recipe and runs the record-only ``Recipe``."""
         self._storage = scenario_storage
         tracker = experiment_tracker if experiment_tracker is not None else NullExperimentTracker()
         #: Delivers the experiment events of every scenario in this registry.
         self.experiment_reports = ExperimentReportQueue(tracker)
         self._scenario_factory = ScenarioFactory(
-            recipe,
             backend_factory,
             live=live,
             local_artifact_dir=local_artifact_dir,
@@ -138,7 +135,6 @@ class ScenarioRegistry:
             recipes=recipes,
         )
         self._backend_factory = backend_factory
-        self._recipe = recipe
         self._scenarios: dict[str, Scenario] = {}
         self._scenario_locks: dict[str, RLock] = {}
         self._lock = Lock()
@@ -451,8 +447,8 @@ class ScenarioRegistry:
 
     def set_recipe(self, scenario: str, recipe: Mapping[str, Any] | None) -> Scenario:
         """Store ``recipe`` as the ``ScenarioSettings.recipe`` of an existing scenario, and load the scenario again,
-        so that it runs that recipe; None unmounts the scenario's recipe, and the scenario runs the record-only
-        recipe.
+        so that it runs that recipe; None unmounts the scenario's recipe, and the scenario runs the recipe of a
+        scenario that mounts none (``RecipeLoader.unmounted``).
 
         The recipe is checked first (``check_recipe``). The new instance recovers as a restart does: a running job
         goes on, and each trainer reads the records after its committed progress again, so the new recipe makes the

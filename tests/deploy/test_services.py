@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent
-from tests.support.harness_jobs import evolution_config, runtime
+from tests.support.harness_jobs import runtime
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
 from tests.support.runtime_stubs import (
@@ -47,6 +47,7 @@ from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.scenario_files import artifact_directory
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import (
     LiveObjects,
     check_recipe_components,
@@ -67,10 +68,7 @@ from reef.deploy.orchestrator import resolve_deployment_config
 from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
 from reef.inference.serving import AdapterServingRuntime
-from reef.recipe import CompositeRecipe, Recipe
 from reef.recipe.errors import RecipeConfigError
-from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.recipe.loading import load_recipe
 from reef.samples.service import RECORD_SELECTION_KIND, SAMPLES_QUEUE, SamplesWorker, Selection, request_selection
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.sql.coordination.store import memory_coordination, open_coordination
@@ -152,8 +150,8 @@ def test_the_training_service_runs_queued_jobs_without_opening_scenario_stores(
     backend = assembly.build_artifact_backend(control_config)("math")
     backend.register(Artifact.local(root), metadata={})
     component = StubTrainingComponent(tmp_path / "checkpoints")
-    deployment = (Recipe(), LiveObjects(training_component=component, training_facts=StubFacts(component)))
-    monkeypatch.setattr(service_apps, "load_deployment", lambda settings, environ, runs_training: deployment)
+    deployment = LiveObjects(training_component=component, training_facts=StubFacts(component))
+    monkeypatch.setattr(service_apps, "deployment_objects", lambda settings, environ, runs_training: deployment)
     trajectory = policy_trajectory("sample", (1, 2), (1,), (-0.1,), 1.0, artifact_id="v1")
     coordination = assembly.open_service_coordination(config)
     view = JobQueueComponent(StubFacts(component), coordination.work_queue)
@@ -197,9 +195,9 @@ def test_a_training_worker_start_failure_closes_its_component_and_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_stage: str
 ) -> None:
     component = StubTrainingComponent()
-    deployment = (Recipe(), LiveObjects(training_component=component, training_facts=StubFacts(component)))
+    deployment = LiveObjects(training_component=component, training_facts=StubFacts(component))
     coordination = memory_coordination()
-    monkeypatch.setattr(service_apps, "load_deployment", lambda settings, environ, runs_training: deployment)
+    monkeypatch.setattr(service_apps, "deployment_objects", lambda settings, environ, runs_training: deployment)
     monkeypatch.setattr(service_apps, "open_service_coordination", lambda settings: coordination)
     threads: list[Thread | None] = []
     start = TrainingJobWorker.start
@@ -239,13 +237,9 @@ def test_the_training_service_keeps_composite_harness_evaluation_on_the_served_e
     )
     # The training service builds the harness training component from the harness section, after the live
     # objects have the served endpoint.
-    harness = load_recipe(HarnessEvolutionRecipe, evolution_config(state_dir=str(tmp_path / "harness")), {})
     # No job trains the weights: each component keeps its own directory.
-    deployment = (
-        CompositeRecipe(components={"harness": harness, "weights": Recipe()}),
-        LiveObjects(runtime=runtime(), training_facts=DeclaredFacts(name="weights")),
-    )
-    monkeypatch.setattr(service_apps, "load_deployment", lambda settings, environ, runs_training: deployment)
+    deployment = LiveObjects(runtime=runtime(), training_facts=DeclaredFacts(name="weights"))
+    monkeypatch.setattr(service_apps, "deployment_objects", lambda settings, environ, runs_training: deployment)
     bindings = []
     start = TrainingJobWorker.start
 
@@ -580,7 +574,7 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
         "remote": {"url": "https://gpu.example"},
     }
     deployment = weight_settings(tmp_path, training, inference)
-    _, live = assembly.load_deployment(deployment, {}, runs_training=False)
+    live = assembly.deployment_objects(deployment, {}, runs_training=False)
     try:
         # SAO's algorithm has a Slime class only: Tinker cannot train it. TTTD's can.
         recipes = assembly.DeploymentRecipes(deployment, {})
@@ -743,12 +737,12 @@ def test_control_and_data_load_a_scenario_without_activating_its_engine(tmp_path
 
     def dispatcher(components: frozenset[str]) -> Dispatcher:
         return Dispatcher(
-            TestPolicyRecipe(),
             repository,
             live=live_objects(component, component.inference),
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
             components=components,
+            recipes=FixedRecipe(TestPolicyRecipe()),
         )
 
     control = dispatcher(frozenset({"control"}))
@@ -774,12 +768,12 @@ def _control_and_data(tmp_path: Path) -> tuple[Dispatcher, Dispatcher]:
 
     def dispatcher(components: frozenset[str]) -> Dispatcher:
         return Dispatcher(
-            TestPolicyRecipe(),
             repository,
             live=live_objects(component, component.inference),
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
             components=components,
+            recipes=FixedRecipe(TestPolicyRecipe()),
         )
 
     return dispatcher(frozenset({"control"})), dispatcher(frozenset({"data"}))

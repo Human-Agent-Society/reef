@@ -17,7 +17,6 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.scenario_deletes import DELETES_QUEUE
 from reef.core import AgentRecord, RequestType
-from reef.recipe import Recipe
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore
 from reef.storage.scenario.record_items import record_item
@@ -36,7 +35,6 @@ def trace(record_id: str, scenario: str = "math") -> AgentRecord:
 def retention_dispatcher(tmp_path, data: DataStore, task_files: TaskFileStore) -> Dispatcher:
     """A dispatcher whose scenario storage keeps its records in ``data``, which the dispatcher prunes."""
     return Dispatcher(
-        Recipe(),
         InMemoryRepositoryBackend.factory(),
         scenario_storage=SQLiteScenarioStorage(tmp_path, task_files=task_files, data=data),
         live=LiveObjects(data_store=data),

@@ -61,16 +61,15 @@ class ServedEndpoint:
 
 @dataclass(frozen=True, kw_only=True)
 class LiveObjects:
-    """The objects of one process that run the deployment's recipe.
+    """The objects of one process of a deployment, which the scenarios' recipes use.
 
     Values:
 
     - ``runtime`` is the serving runtime, or ``None`` for a process with none.
-    - ``training_facts`` are the facts of the training backend of the recipe that trains weights, as its
-      configuration states them (``reef.train.component.training_backend_facts``), or ``None`` when no recipe of
-      the deployment trains weights.
-    - ``harness_facts`` are the facts of the deployment's harness recipe (``HarnessFacts``), or ``None`` when the
-      deployment evolves no harness.
+    - ``training_facts`` are the facts of the deployment's training backend, as its configuration states them
+      (``reef.train.component.training_backend_facts``), or ``None`` when the deployment trains no weights.
+    - ``harness_facts`` are the facts of the deployment's ``harness`` section (``HarnessFacts``), or ``None`` when
+      the deployment evolves no harness.
     - ``training_component`` and ``harness_component`` are the components of those two backends, or ``None``. In
       the value that the service assembly builds, a component is the one that runs the jobs, and only a process
       that runs the training service has it. In the value that the dispatcher gives the scenarios, a component is
@@ -391,8 +390,8 @@ def harness_models(
     named models, whose keys come from the entries or from the environment variables in ``environ`` that they name.
 
     ``model_name`` is the served model's name when the runtime names none. ``component`` names the snapshot
-    component that the harness is when the deployment's recipe is a composite; the evaluation calls then name it,
-    so that the snapshot's hooks for it stay out. ``None`` is a harness recipe on its own. Raise ``ConfigError``
+    component that the harness is when the deployment also trains weights; the evaluation calls then name it, so
+    that the snapshot's hooks for it stay out. ``None`` is a deployment that evolves only a harness. Raise ``ConfigError``
     for a model entry that ``ModelBinding.from_config`` or ``ModelMetadata.from_config`` refuses.
     """
     endpoint = live.served_endpoint

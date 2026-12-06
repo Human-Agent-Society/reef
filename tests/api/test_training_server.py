@@ -26,6 +26,7 @@ from reef.api.assembly.server import recipe_of
 from reef.artifact import Artifact, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend, RepositoryBackendContext
 from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import NeverActivate
@@ -275,7 +276,7 @@ def test_training_configs_make_checkpoint_budget_mandatory(relative_path, monkey
 
 
 @pytest.mark.unit
-def test_build_dispatcher_builds_the_training_component_and_runs_the_record_only_recipe(monkeypatch, tmp_path) -> None:
+def test_build_dispatcher_builds_the_training_component(monkeypatch, tmp_path) -> None:
     backend = {}
 
     def factory(config, *, context):
@@ -289,8 +290,6 @@ def test_build_dispatcher_builds_the_training_component_and_runs_the_record_only
         environ={},
     )
 
-    # A scenario without a mount runs the record-only recipe, whatever recipe fields the settings hold.
-    assert dispatcher.recipe.name == "recipe"
     # A mounted recipe's trainers add their jobs to the jobs queue; the training worker runs them on the component.
     queued = dispatcher.live.training_component
     assert isinstance(queued, JobQueueComponent)
@@ -513,12 +512,12 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
     component = HeldJobComponent(tmp_path / "checkpoints")
     runtime = AdapterInference(per_scenario_adapters=per_scenario_adapters)
     dispatcher = Dispatcher(
-        TestPolicyRecipe(),
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component, runtime),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
     )
 
     async def math_status(client: TestClient) -> dict:

@@ -19,6 +19,7 @@ import reef.control.operations.harness_imports as harness_imports
 from reef.api.app import create_harness_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness_imports import HarnessSyncWorker
+from reef.control.scenario.factory import FixedRecipe
 from reef.execution.workers import SERVICE_NAMES
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -33,12 +34,12 @@ def open_service(tmp_path: Path, repository, components: frozenset[str]) -> Disp
     """One process's dispatcher over the shared stores and ``repository``; each process builds its own recipe."""
     recipe, live = rebuilt_recipe(*harness_recipe(tmp_path, lambda workspace, services: None))
     return Dispatcher(
-        recipe,
         repository,
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
         components=components,
+        recipes=FixedRecipe(recipe),
     )
 
 

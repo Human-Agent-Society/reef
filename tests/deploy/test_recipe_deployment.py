@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from reef.api.assembly.server import DeploymentRecipes, load_deployment
+from reef.api.assembly.server import DeploymentRecipes, deployment_objects
 from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
 from reef.deploy import orchestrator
@@ -92,7 +92,7 @@ def test_declared_runtime_starts_http_without_upstream_fields(tmp_path):
     raw = {"inference": {"runtime": {"type": "inference_proxy", "base-url": "http://localhost:8000"}}}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert [process["name"] for process in validate_processes(config, "test")] == ["reef"]
-    _, live = load_deployment(service_config_from_mapping(config), {}, runs_training=True)
+    live = deployment_objects(service_config_from_mapping(config), {}, runs_training=True)
     assert live.runtime.base_url == "http://localhost:8000"
 
 

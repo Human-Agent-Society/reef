@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-
 import pytest
 from tests.support.harness_jobs import configured_live, evolution_config
 from tests.support.runtime_stubs import DeclaredFacts
@@ -9,6 +8,7 @@ from reef.artifact import Artifact, ArtifactNotFoundError, DefaultStart, InMemor
 from reef.artifact.components import ScenarioComponents
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, harness_adapter
 from reef.harness.adapters import get_adapter
 from reef.harness.tree import HarnessTree, render_tree
@@ -34,12 +34,12 @@ def pull_delivery(rules: str | None) -> LiveObjects:
 
 def _dispatcher(tmp_path, *, recipe, live: LiveObjects | None = None) -> Dispatcher:
     dispatcher = Dispatcher(
-        recipe,
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(None),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
     dispatcher.get_or_create_scenario("delivery")
     return dispatcher
@@ -64,7 +64,7 @@ def test_current_files_rejects_a_weights_scenario_without_materializing(tmp_path
         raise AssertionError("weights artifact must not be materialized for a files read")
 
     monkeypatch.setattr(dispatcher.get_or_create_scenario("delivery").repository, "materialize", fail_materialize)
-    with pytest.raises(ArtifactNotFoundError, match="the deployment's recipe declares no harness component"):
+    with pytest.raises(ArtifactNotFoundError, match="its recipe trains no harness"):
         harness_manifest(dispatcher, "delivery")
 
 

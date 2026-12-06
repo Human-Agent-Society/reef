@@ -14,6 +14,7 @@ from reef.api.app import create_app
 from reef.api.inference.service import build_inference_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.workers.serving import ServingWorker
 from reef.core.values import JsonValue
 from reef.inference.interfaces import FixedEngineClients, InferenceHandler
@@ -77,17 +78,17 @@ def serving(tmp_path):
 
     def control(coordination=coordination, storage=storage) -> Dispatcher:
         return Dispatcher(
-            recipe,
             backends,
             live=live,
             scenario_storage=storage,
             coordination=coordination,
             components=frozenset({"control"}),
             local_artifact_dir=tmp_path / "control",
+            recipes=FixedRecipe(recipe),
         )
 
     worker = ServingWorker(
-        recipe, live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+        live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
     inference = build_inference_app(coordination.served_models, storage, FixedEngineClients(handler), tokens=None)
     # Each test stops the worker before it closes control, which closes the coordination store.

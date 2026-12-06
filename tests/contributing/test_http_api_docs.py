@@ -21,7 +21,6 @@ from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.operations.harness_imports import QueuedImports
 from reef.inference.interfaces import FixedEngineClients
 from reef.inference.null import NullInferenceHandler
-from reef.recipe import Recipe
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -87,7 +86,6 @@ def test_each_section_names_the_split_services_that_answer_its_route() -> None:
     def dispatcher(service: str) -> Dispatcher:
         # Each dispatcher closes its own stores.
         return Dispatcher(
-            Recipe(),
             InMemoryRepositoryBackend.factory(),
             scenario_storage=SQLiteScenarioStorage(),
             coordination=memory_coordination(),

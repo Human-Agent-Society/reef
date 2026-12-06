@@ -23,14 +23,7 @@ from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.committer import ComponentArtifact
 from reef.control.scenario.factory import ItemStart, RecipeLoader
-from reef.control.scenario.live_objects import (
-    LiveObjects,
-    check_recipe_components,
-    check_recipe_objects,
-    close_runtimes,
-    deployment_checks,
-    refuses_images,
-)
+from reef.control.scenario.live_objects import LiveObjects, close_runtimes, deployment_checks, refuses_images
 from reef.control.scenario.registry import CommitFollower, InstanceState, ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
@@ -56,7 +49,6 @@ from reef.core.trajectory.atif import has_image_content
 from reef.core.values import deep_merge
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.observability import ExperimentTracker, NullExperimentTracker
-from reef.recipe.base import Recipe
 from reef.samples.service import SamplesWorker, request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
@@ -130,7 +122,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
 
     def __init__(
         self,
-        recipe: Recipe,
         backend_factory: RepositoryBackendFactory,
         *,
         live: LiveObjects | None = None,
@@ -151,13 +142,13 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         training_manager: TrainingManager | None = None,
         recipes: RecipeLoader | None = None,
     ) -> None:
-        """``recipe``: the deployment's recipe. ``recipes`` loads the recipe that a scenario mounts in its place
-        (``ScenarioRegistry.set_recipe``); None loads none, so no scenario can mount a recipe.
+        """``recipes`` gives each scenario its recipe: the recipe that it mounts (``ScenarioRegistry.set_recipe``),
+        or the recipe of a scenario that mounts none (``RecipeLoader.unmounted``); None loads no mounted recipe, so
+        each scenario runs the record-only ``Recipe``.
 
-        ``live``: the runtime, the job components, the data store and the served endpoint that this process
-        built for ``recipe`` (``LiveObjects``); None is a process with none of them, which fits a recipe that only
-        reads records. The dispatcher owns them. Raise ``RecipeConfigError`` when ``recipe`` needs an object that
-        ``live`` does not have (``check_recipe_objects``).
+        ``live``: the runtime, the job components, the data store and the served endpoint that this process built
+        (``LiveObjects``); None is a process with none of them, which fits a recipe that only reads records. The
+        dispatcher owns them.
 
         ``hold_local_cycles``: run no local cycle until :meth:`open_local_cycles`.
         Use it when the recipe calls this same service. The service does not
@@ -223,8 +214,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         # training service runs one worker for each of them.
         #: The store of the job data directories of the training jobs.
         live = LiveObjects() if live is None else live
-        check_recipe_objects(recipe, live)
-        check_recipe_components(recipe, live)
         data_store = live.data_store
         self.job_directory_store: DataStore = (
             MemoryDataStore(LocalTaskFileStore()) if data_store is None else data_store
@@ -256,8 +245,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                         local_artifact_dir=local_artifact_dir,
                     )
                 )
-        #: The deployment's recipe: configuration only.
-        self.recipe = recipe
         #: The live objects as the trainers see them: each component is the jobs queue's view of the backend whose
         #: facts the process holds, and the data store is the store of the job data directories.
         self.live = replace(
@@ -282,7 +269,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         #: Opens the artifact store of a scenario.
         self.backend_factory = backend_factory
         self.registry = ScenarioRegistry(
-            recipe,
             backend_factory,
             live=self.live,
             local_artifact_dir=local_artifact_dir,
@@ -369,7 +355,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         if self.services.runs_inference and self.live.runtime is not None and self.live.runtime.serves_requests:
             self.workers.add(
                 ServingWorker(
-                    recipe,
                     self.live,
                     backend_factory,
                     coordination,
@@ -379,7 +364,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             )
         #: What each scenario serves, and the changes to it.
         self.serving = ScenarioServing(self.registry, coordination, self.publisher, self)
-        self.training_status = TrainingStatus(recipe, self.live, self.registry, self.errors)
+        self.training_status = TrainingStatus(self.live, self.registry, self.errors)
         if self.services.runs_control and isinstance(backend_factory, EnumerableRepositoryBackendFactory):
             self.background_threads.preload_thread = Thread(
                 target=self.preload_scenarios,
@@ -883,13 +868,14 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
 
     def check_record_images(self, items: Sequence[AgentRecord]) -> None:
         """Raise ``ValueError`` for an inference record that holds an image (``has_image_content``) when the
-        deployment refuses image content (``reef.recipe.deployment.refuses_images``), before any record is stored."""
+        deployment refuses image content (``reef.control.scenario.live_objects.refuses_images``), before any record is stored.
+        """
         if not refuses_images(self.live):
             return
         for item in items:
             if item.request_type is RequestType.INFERENCE and has_image_content(item.payload):
                 raise ValueError(
-                    f"record {item.agent_record_id!r} holds an image, and the deployment's recipe does not train on images"
+                    f"record {item.agent_record_id!r} holds an image, and the deployment does not train on images"
                 )
 
     def accept_records(self, items: Sequence[AgentRecord]) -> tuple[AgentRecord, ...]:
@@ -1259,11 +1245,9 @@ def build_default_dispatcher(
     scenario_storage: ScenarioStorage,
     coordination: Coordination,
 ) -> Dispatcher:
-    """Build a Dispatcher serving the core record-only ``recipe``.
+    """Build a Dispatcher whose scenarios mount no recipe, so each runs the record-only ``Recipe``.
 
-    Convenience for tests and service entrypoints that want a working
-    dispatcher. The recipe is the same base ``Recipe`` a deployment gets
-    from ``reef.recipe: recipe``.
+    Convenience for tests and service entrypoints that want a working dispatcher.
     Uses an in-memory artifact backend when ``backend_factory`` is not
     provided. Record and commit storage must be supplied explicitly through
     ``scenario_storage``, and the coordination store through ``coordination``; this helper selects neither.
@@ -1271,7 +1255,6 @@ def build_default_dispatcher(
     if backend_factory is None:
         backend_factory = InMemoryRepositoryBackend.factory()
     return Dispatcher(
-        Recipe(),
         backend_factory,
         local_artifact_dir=local_artifact_dir,
         scenario_storage=scenario_storage,

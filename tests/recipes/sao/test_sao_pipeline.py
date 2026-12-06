@@ -36,6 +36,7 @@ from recipes.sao.samples import SAOSamples
 from reef.artifact import CachedRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.artifact.artifact import SnapshotRef
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -406,12 +407,12 @@ def _sao_dispatcher(
     agent_dir: Path | None = None,
 ) -> Dispatcher:
     return Dispatcher(
-        recipe,
         _repository(tmp_path) if repository is None else repository,
         live=live,
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(agent_dir),
         coordination=memory_coordination(),
+        recipes=FixedRecipe(recipe),
     )
 
 
