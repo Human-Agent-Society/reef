@@ -159,8 +159,16 @@ A method that learns from the recorded traffic alone subclasses ``TrajectorySamp
    * - ``RunSamples`` of ReasoningBank (`samples.py <../../recipes/reasoning_bank/samples.py>`__)
      - Each call by itself; only a call that ends with a final reply trains
 
-``JudgedSamples`` (`judging.py <../../reef/samples/judging.py>`__) makes samples that a model judge scores on a
-background worker, after later traffic completes each call.
+A class can also:
+
+- admit only some calls as calls of a conversation (``admits``), such as an agent's main turns and not its side
+  calls;
+- name the call that a call follows when its messages do not continue it (``follows``), such as by a session tag;
+- have a model judge each run on a background worker before its sample (``judge_job`` and ``worker``): the stage
+  forms the run with the judge's answer in ``TrajectorySet.judgment``.
+
+OpenClaw-RL uses all three (`samples.py <../../recipes/openclawrl/samples.py>`__): a turn ends when its next turn
+arrives, and a judge scores it by that next turn.
 
 Jobs
 ----

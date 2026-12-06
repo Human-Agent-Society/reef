@@ -28,6 +28,7 @@ from reef.core.plugins import PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import TrajectoryIndex, declared_parent
+from reef.execution.jobs import BackgroundJobWorker, Failed, SupportsReceipt
 from reef.samples.base import SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet
@@ -41,11 +42,13 @@ class TrajectorySet(RecordSet):
 
     Values: a record set whose records are ``calls``, at least one, each an inference record of the stage's
     scenario. ``set_id`` is the ID of the last call, so the sample of a run is named after the call that ended it.
-    The constructor checks both.
+    The constructor checks both. ``judgment`` is the answer of the class's judge about the run
+    (``TrajectorySamples.judge_job``), or None for a run that no judge read.
     Purpose: ``TrajectorySamples`` forms it and makes its sample (``trajectory_sample``).
     """
 
     calls: tuple[AgentRecord, ...]
+    judgment: SupportsReceipt | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -86,6 +89,10 @@ class TrajectorySamples(Samples):
     Config: ``TrajectorySettings``.
     """
 
+    #: The worker that runs the jobs of ``judge_job`` in the background, or None: then no run is judged. A class
+    #: that judges its runs sets it.
+    worker: BackgroundJobWorker | None = None
+
     def __init__(self, context: PipelineContext, *, trajectory_idle_seconds: float = 300.0) -> None:
         self.trajectory_idle_seconds = trajectory_idle_seconds
 
@@ -104,6 +111,25 @@ class TrajectorySamples(Samples):
         ``trajectory_idle_seconds``. The stage asks again after each record and each time it advances, so the answer
         can change when ``next_call`` arrives."""
         return None if next_call is not None else self.trajectory_idle_seconds
+
+    def admits(self, record: AgentRecord) -> bool:
+        """Whether the stage reads the inference record ``record`` as a call of a conversation. A call that the class
+        does not admit, such as a side call of an agent, ends at once, and no run holds it. The default admits every
+        call."""
+        return True
+
+    def follows(self, record: AgentRecord) -> str | None:
+        """The ID of the earlier call that ``record`` follows, when its messages need not continue that call, such
+        as after an agent rewrote its transcript; or None. The stage gives ``record`` to ``run_ends_after`` as that
+        call's ``next_call``. The default is None: a call follows the call that its messages continue."""
+        return None
+
+    def judge_job(self, run: TrajectorySet, next_call: AgentRecord | None) -> SupportsReceipt | None:
+        """The job that judges the run ``run`` on ``worker`` before the class makes its sample, or None to make the
+        sample at once. ``next_call`` is the call that followed the run's last call, or None. The job's ``receipt``
+        is the run's ``set_id``. The stage forms the run with the job's answer (``TrajectorySet.judgment``). A run
+        whose job fails, or that has a job and no worker, ends without a sample. The default judges no run."""
+        return None
 
     def trajectory_sample(self, record_set: TrajectorySet) -> TrajectorySample | None:
         """The sample of a run without a report, or None for a run that trains nothing. The default is the run's
@@ -150,11 +176,15 @@ class TrajectoryStage(SampleStage):
         self.trajectories = TrajectoryIndex()
         #: The calls at which a run ended. A later call of the conversation starts the next run.
         self.cuts: set[str] = set()
+        #: The first call that follows each call by the class's ``follows``, by the ID of the call it follows.
+        self.followers: dict[str, str] = {}
+        #: The runs whose judgment runs on the class's worker, by set ID.
+        self.in_flight: dict[str, TrajectorySet] = {}
 
     def push(self, record: AgentRecord) -> None:
         if record.scenario != self.scenario:
             raise ValueError("records must belong to the pipeline's scenario")
-        if record.request_type is not RequestType.INFERENCE:
+        if record.request_type is not RequestType.INFERENCE or not self.samples.admits(record):
             self.terminal.add(record.agent_record_id)
             return
         if record.agent_record_id in self.inferences:
@@ -171,22 +201,39 @@ class TrajectoryStage(SampleStage):
         # A run whose end condition waits no time ends as the record arrives: at the call that the record continues
         # or retries, whose next call it is, or at the record itself. A run that waits for time ends at ``advance``,
         # so a replay of old records reads a whole conversation before it ends a run.
+        followed = self.samples.follows(record)
+        if followed is not None and followed in self.inferences and followed not in self.followers:
+            self.followers[followed] = record.agent_record_id
         path = self.trajectories.path(record.agent_record_id)
-        for call in path[-2:]:
+        for call in dict.fromkeys((*path[-2:-1], *(() if followed is None else (followed,)), path[-1])):
             if call in self.called_at and self.run_end(call) == self.called_at[call]:
                 self.end_run(call)
 
+    def next_call(self, record_id: str) -> AgentRecord | None:
+        """The call that follows the call ``record_id``: the first that the class says follows it (``follows``), else
+        the first that continued or retried it, when the stage still holds it."""
+        next_id = self.followers.get(record_id) or self.trajectories.next_call(record_id)
+        return None if next_id is None else self.inferences.get(next_id)
+
     def run_end(self, record_id: str) -> float | None:
         """The monotonic time at which a run ends at the waiting call ``record_id``, or None when none ends there."""
-        next_call = self.trajectories.next_call(record_id)
-        seconds = self.samples.run_ends_after(
-            self.inferences[record_id], None if next_call is None else self.inferences.get(next_call)
-        )
+        seconds = self.samples.run_ends_after(self.inferences[record_id], self.next_call(record_id))
         return None if seconds is None else self.called_at[record_id] + seconds
 
     def advance(self, now: float) -> None:
-        """Form the set of each run that ended by ``now``, in the order of the calls."""
+        """Form the set of each run whose judgment the worker finished, then of each run that ended by ``now``, in
+        the order of the calls."""
         super().advance(now)
+        if self.samples.worker is not None:
+            for judgment in self.samples.worker.poll():
+                # Only runs still in flight resolve; anything else was already released or closed.
+                run = self.in_flight.pop(judgment.receipt, None)
+                if run is None:
+                    continue
+                if isinstance(judgment, Failed):
+                    self.terminal.update(run.record_ids())
+                else:
+                    self.form(replace(run, judgment=judgment))
         for record_id in list(self.called_at):
             # An earlier run of this pass can hold the call.
             if record_id not in self.called_at:
@@ -203,12 +250,20 @@ class TrajectoryStage(SampleStage):
         span = path[last_cut + 1 :]
         calls = [call for call in self.trajectories.trajectory(record_id) if call in span]
         self.cuts.add(record_id)
-        for call in span:
+        # A call that a retry replaced ends with the run, unless its own run may still end: the class's end condition
+        # gives it an end time, as for a turn whose first answer keeps its slot.
+        replaced = [
+            call
+            for call in span
+            if call not in calls
+            and not (call in self.called_at and call != record_id and self.run_end(call) is not None)
+        ]
+        for call in (*calls, *replaced):
             self.called_at.pop(call, None)
         # The calls that a retry replaced end with the run, as do all its free calls when it cannot train.
         unavailable = [call for call in calls if call not in self.inferences]
         taken = [call for call in calls if call in self.set_of_record]
-        ending = [call for call in span if call not in calls] if not (unavailable or taken) else list(span)
+        ending = replaced if not (unavailable or taken) else [*calls, *replaced]
         self.terminal.update(call for call in ending if call in self.inferences and call not in self.set_of_record)
         if unavailable or taken:
             logger.warning(
@@ -219,7 +274,14 @@ class TrajectoryStage(SampleStage):
                 taken or unavailable,
             )
             return
-        self.form(TrajectorySet(set_id=record_id, calls=tuple(self.inferences[call] for call in calls)))
+        run = TrajectorySet(set_id=record_id, calls=tuple(self.inferences[call] for call in calls))
+        job = self.samples.judge_job(run, self.next_call(record_id))
+        if job is None:
+            self.form(run)
+        elif self.samples.worker is not None and self.samples.worker.submit(job):
+            self.in_flight[record_id] = run
+        else:
+            self.terminal.update(run.record_ids())
 
     def next_due(self) -> float | None:
         """The time at which the earliest waiting run ends, unless a call continues it first."""
@@ -231,11 +293,22 @@ class TrajectoryStage(SampleStage):
         for record_id in agent_record_ids:
             self.inferences.pop(record_id, None)
             self.called_at.pop(record_id, None)
+            self.followers.pop(record_id, None)
         self.trajectories.forget(agent_record_ids)
 
+    def background_jobs_running(self) -> bool:
+        """Whether a run's judgment runs on the class's worker."""
+        return bool(self.in_flight)
+
+    def close(self) -> None:
+        if self.samples.worker is not None:
+            self.samples.worker.close()
+
     def operational_metrics(self) -> Mapping[str, float | int]:
-        """The calls that wait for their run to end."""
-        return {"waiting_calls": len(self.called_at)}
+        """The calls that wait for their run to end, and, for a class that judges, the runs whose judgment runs."""
+        if self.samples.worker is None:
+            return {"waiting_calls": len(self.called_at)}
+        return {"waiting_calls": len(self.called_at), "judging_runs": len(self.in_flight)}
 
 
 def trajectory_set(record_set: RecordSet) -> TrajectorySet:
