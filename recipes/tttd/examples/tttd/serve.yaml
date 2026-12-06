@@ -53,8 +53,9 @@ training:
     reef-checkpoint-policy: "${training.config.checkpoint_retention.policy}"
     megatron-to-hf-mode: "bridge"
     num-rollout: "${training.config.steps}"
-    rollout-batch-size: "${recipe.samples.groups-per-step}"
-    n-samples-per-prompt: "${recipe.samples.rollouts-per-group}"
+    # The grid of recipe.yaml: groups-per-step and rollouts-per-group.
+    rollout-batch-size: "8"
+    n-samples-per-prompt: "64"
     global-batch-size: "512"
     actor-num-nodes: "1"
     actor-num-gpus-per-node: "${training.config.num_gpus}"

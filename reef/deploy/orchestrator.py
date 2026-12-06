@@ -12,6 +12,7 @@ import copy
 import ipaddress
 import json
 import os
+import re
 import signal
 import socket
 import sys
@@ -446,6 +447,10 @@ class ResolvedConfig:
     weight_training: bool
 
 
+#: A ``${...}`` reference to a value of a recipe section, which a deployment file does not hold.
+RECIPE_REFERENCE = re.compile(rf"\$\{{(?:{'|'.join(RECIPE_SECTIONS)})[.}}][^}}]*\}}?")
+
+
 def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, source: str | Path) -> ResolvedConfig:
     """Resolve a public layout, its selected schemas, ``overrides`` and the environment of the file ``source``.
 
@@ -477,6 +482,11 @@ def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, 
                 raise DeployConfigError(f"unknown configuration flag --{key}")
         config = _apply_overrides(config, overrides or {}, arguments=arguments)
         config = translate_references(config, arguments)
+        recipe_reference = RECIPE_REFERENCE.search(json.dumps(config))
+        if recipe_reference is not None:
+            raise DeployConfigError(
+                f"{recipe_reference[0]} refers to a recipe, and the deployment file holds none: give the value itself"
+            )
         config = interpolate_environment(config, resolved_config_path)
         # A deployment trains weights exactly when it names a training backend; ${VAR} is applied by now.
         training = bool(config_value(config, "reef", "training_backend"))

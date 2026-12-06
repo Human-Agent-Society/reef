@@ -45,7 +45,8 @@ training:
     reef-checkpoint-policy: "${training.config.checkpoint_retention.policy}"
     num-rollout: "${training.config.steps}"
     rollout-batch-size: "2"
-    n-samples-per-prompt: "${recipe.samples.group-size}"
+    # The group-size of recipe.yaml.
+    n-samples-per-prompt: "2"
     global-batch-size: "4"
     actor-num-gpus-per-node: "${training.config.num_gpus}"
     num-gpus-per-node: "4"

@@ -138,7 +138,7 @@ def test_cli_and_yaml_share_native_option_parsing(tmp_path):
         ({"inference.options.pp-size": "2"}, "managed by Reef"),
         ({"inference.options.sglang-context-length": "1024"}, "without the sglang- prefix"),
         ({"execution.training.backend": "uni"}, "requires execution.training.backend: ray"),
-        ({"recipe.config.max-stalenes": "2"}, "unknown configuration flag"),
+        ({"recipe.config.max-stalenes": "2"}, "sets a recipe, and the deployment file holds none"),
         (
             {"inference.backend": "vllm", "inference.num-gpus": "2", "inference.tensor-parallel-size": "1"},
             "vllm serves one engine",

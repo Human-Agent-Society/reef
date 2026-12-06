@@ -242,11 +242,23 @@ def test_a_deployment_file_holds_no_recipe_section(tmp_path):
             orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
-@pytest.mark.parametrize("key", ["recipe.implementation", "recipe.jobs.job-samples", "activation.module", "pipeline.jobs.config.job_samples"])
+@pytest.mark.parametrize(
+    "key",
+    ["recipe.implementation", "recipe.jobs.job-samples", "activation.module", "pipeline.jobs.config.job_samples"],
+)
 def test_reef_serve_refuses_an_override_of_a_recipe_section(tmp_path, key):
     raw = {"inference": {"model-path": "/models/demo"}}
     with pytest.raises(DeployConfigError, match="the deployment file holds none"):
         orchestrator.resolve_deployment_config(raw, {key: "x"}, tmp_path / "config.yaml")
+
+
+def test_a_deployment_file_refuses_a_reference_to_a_recipe_value(tmp_path):
+    raw = {
+        "inference": {"model-path": "/models/demo"},
+        "training": {"backend": "slime", "options": {"n-samples-per-prompt": "${recipe.samples.rollouts-per-group}"}},
+    }
+    with pytest.raises(DeployConfigError, match="refers to a recipe"):
+        orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
 def test_recipe_config_refuses_the_removed_artifact_cadence():

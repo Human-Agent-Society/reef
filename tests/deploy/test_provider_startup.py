@@ -202,7 +202,7 @@ def test_invalid_readiness_commands_are_rejected(ready):
         (["--model", "ollama/demo", "--inference.model-path", "org/model"], "cannot be combined"),
         (
             ["--model", "ollama/demo", "--recipe.implementation", "missing.module:Recipe"],
-            "cannot import recipe reference",
+            "sets a recipe, and the deployment file holds none",
         ),
         (["--model", "ollama/demo", "--upstream-modle", "typo"], "unknown configuration flag"),
         (["--model", "ollama/demo", "--services", "[]"], "unknown configuration flag"),
