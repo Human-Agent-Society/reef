@@ -59,19 +59,20 @@ HARNESS_COMPONENT = "harness"
 TOKEN_PLACEHOLDER = "REEF_TOKEN_PLACEHOLDER"
 
 
+@dataclass(frozen=True)
 class HarnessFiles(FileTree):
     """A snapshot's files as the adapter's binary reads them: its source tree rendered without a model binding.
 
-    A snapshot stores the source tree; the client gets the adapter's files,
-    and binds its own model endpoint.
+    Values: ``descriptor`` is the adapter whose files the tree renders. Two values with equal descriptors are equal,
+    so two loads of a recipe declare equal components.
+    Purpose: a harness recipe declares it as the files of its component; a client pulls them. A snapshot stores
+    the source tree; the client gets the adapter's files, and binds its own model endpoint.
     """
 
-    def __init__(self, descriptor: AdapterDescriptor) -> None:
-        self.descriptor = descriptor
-        self.source = TextFileTree()
+    descriptor: AdapterDescriptor
 
     def read_files(self, artifact: Artifact) -> Mapping[str, str] | None:
-        files = self.source.read_files(artifact)
+        files = TextFileTree().read_files(artifact)
         if files is None:
             return None
         return render_tree(HarnessTree(files), self.descriptor)

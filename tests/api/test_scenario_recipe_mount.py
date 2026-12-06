@@ -29,6 +29,7 @@ MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
 TOKEN = "service-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 SFT = "reef.recipe.sft:SFTRecipe"
+HARNESS = "reef.recipe.harness:HarnessEvolutionRecipe"
 #: The deployment's recipe: SFT, whose jobs carry the marker ``deployment``.
 DEPLOYMENT_RECIPE = {
     "implementation": SFT,
@@ -129,8 +130,10 @@ CHECKED_REFUSALS = [
     pytest.param({"implementation": SFT, "colour": "red"}, "takes the keys", id="unknown-key"),
     pytest.param({"implementation": "no_such_package.recipe:Recipe"}, "cannot import", id="unknown-class"),
     pytest.param({"implementation": SFT, "config": {"no_such_field": 1}}, "no_such_field", id="unknown-field"),
-    pytest.param({"implementation": "reef.recipe.harness:HarnessEvolutionRecipe"}, "not mountable yet", id="harness"),
-    pytest.param({"implementation": "reef.recipe.composite:CompositeRecipe"}, "not mountable yet", id="composite"),
+    pytest.param(
+        {"implementation": HARNESS, "config": evolution_config()}, "other components", id="harness-on-weights"
+    ),
+    pytest.param({"implementation": "reef.recipe.composite:CompositeRecipe"}, "'components'", id="composite-empty"),
     pytest.param({"implementation": "recipe"}, "other components", id="record-only-on-weights"),
     pytest.param(
         {"implementation": f"{__name__}:TinkerOnlyRecipe", "jobs": {"job_samples": 1}},
@@ -198,24 +201,83 @@ def test_a_new_scenario_whose_recipe_fails_its_first_load_runs_the_deployment_re
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_a_harness_deployment_refuses_a_mount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def harness_deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ServiceSettings:
+    """The settings of a harness deployment: its recipe runs ``IdleMethod`` (``evolution_config``), and its
+    ``harness`` section names pi and a state directory under ``tmp_path``."""
     monkeypatch.setattr(
         assembly, "build_artifact_backend", lambda settings: InMemoryRepositoryBackend.factory(directory=tmp_path)
     )
-    settings = replace(
+    return replace(
         deployment(tmp_path, DEPLOYMENT_RECIPE),
-        recipe="reef.recipe.harness:HarnessEvolutionRecipe",
-        recipe_settings=evolution_config(adapter="pi", state_dir=str(tmp_path / "state")),
+        recipe=HARNESS,
+        recipe_settings=evolution_config(),
+        harness_settings={"adapter": "pi", "state_dir": str(tmp_path / "state")},
         pipeline_settings=None,
         report_setting=None,
         activation_settings=None,
     )
-    with (
-        closing(assembly.build_dispatcher(settings, environ={})) as dispatcher,
-        pytest.raises(ValueError, match="HarnessEvolutionRecipe: harness and composite recipes are not mountable"),
-    ):
-        dispatcher.check_recipe("math", MOUNTED)
+
+
+@pytest.mark.unit
+def test_a_harness_deployment_mounts_a_harness_recipe_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each job of a scenario carries the method, the evaluation and the limits of the scenario's own recipe; the
+    deployment's harness section stays the deployment's."""
+    app = assembly.build_app(harness_deployment(tmp_path, monkeypatch), environ={})
+    mounted = {"implementation": HARNESS, "config": evolution_config(max_steps=7, evaluation={"repeats": 3})}
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "agents", "recipe": mounted})
+            assert created.status == 201, await created.text()
+            harness = (await settings_of(client, "agents"))["job_parameters"]["trajectory"]["harness"]
+            assert harness["limits"]["max_steps"] == 7 and harness["evaluation"]["repeats"] == 3
+            # A scenario without a mount runs the deployment's recipe.
+            default = await client.post("/reef/scenarios", headers=AUTH, json={"name": "plain"})
+            assert default.status == 201, await default.text()
+            harness = (await settings_of(client, "plain"))["job_parameters"]["trajectory"]["harness"]
+            assert harness["limits"]["max_steps"] == 0 and harness["evaluation"]["repeats"] == 1
+            # A weight recipe needs a training backend, which a harness deployment does not have.
+            refused = await client.post("/reef/scenarios/agents/update", headers=AUTH, json={"recipe": MOUNTED})
+            assert refused.status == 400 and "requires the facts of its training backend" in await refused.text()
+            # A harness key of the recipe is the deployment's.
+            moved = {"implementation": HARNESS, "config": evolution_config(adapter="codex")}
+            refused = await client.post("/reef/scenarios/agents/update", headers=AUTH, json={"recipe": moved})
+            assert refused.status == 400, await refused.text()
+
+    asyncio.run(run())
+
+
+def composite_section(**evolution: Any) -> dict[str, Any]:
+    """The ``recipe`` section of a composite of a harness recipe that runs ``IdleMethod`` with ``evolution`` and a
+    config component."""
+    return {
+        "components": {
+            "harness": {"implementation": HARNESS, "config": evolution_config(**evolution)},
+            "config": {"implementation": "tests.recipe.test_composite_recipe:_ConfigRecipe"},
+        }
+    }
+
+
+@pytest.mark.unit
+def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = replace(
+        harness_deployment(tmp_path, monkeypatch),
+        recipe="reef.recipe.composite:CompositeRecipe",
+        recipe_settings=composite_section(),
+    )
+    mounted = {"implementation": "reef.recipe.composite:CompositeRecipe", "config": composite_section(max_steps=5)}
+    with closing(assembly.build_dispatcher(settings, environ={})) as dispatcher:
+        assert dispatcher.get_or_create_scenario("agents") is not None
+        dispatcher.set_recipe("agents", mounted)
+        job_parameters = dispatcher.scenario_settings("agents")["job_parameters"]
+        assert job_parameters["trajectory"]["harness"]["limits"]["max_steps"] == 5
+        # A composite of other components does not mount.
+        other = {"implementation": "reef.recipe.composite:CompositeRecipe", "config": composite_section()}
+        other["config"]["components"]["tools"] = other["config"]["components"].pop("config")
+        with pytest.raises(ValueError, match="other components"):
+            dispatcher.check_recipe("agents", other)
 
 
 @pytest.mark.unit

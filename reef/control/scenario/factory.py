@@ -38,6 +38,7 @@ from reef.artifact.sources import SourceFiles
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.live_objects import (
     LiveObjects,
+    check_harness_objects,
     check_recipe_objects,
     check_root_start,
     default_start,
@@ -378,15 +379,6 @@ class RecipeLoader(ABC):
 
 
 #: Why a scenario cannot mount a harness or a composite recipe, or mount a recipe on a deployment of one.
-NOT_MOUNTABLE = "harness and composite recipes are not mountable yet"
-
-
-def mountable(recipe_class: type[Recipe]) -> bool:
-    """Whether a scenario can mount a recipe of ``recipe_class``, or mount a recipe on a deployment of it: the
-    record-only ``Recipe`` and the weight recipes."""
-    return recipe_class is Recipe or issubclass(recipe_class, WeightTrainingRecipe)
-
-
 class ScenarioFactory:
     """Register, assemble, and recover complete scenario instances.
 
@@ -444,26 +436,16 @@ class ScenarioFactory:
     def mounted_recipe(self, scenario: str, recipe: Mapping[str, Any]) -> Recipe:
         """The recipe that ``scenario`` mounts as ``recipe`` (``ScenarioSettings.recipe``), checked.
 
-        The checks: the deployment's recipe and the class that ``recipe.implementation`` names are each the
-        record-only ``Recipe`` or a weight recipe (``mountable``); ``recipes`` loads the recipe; the recipe declares
-        the same components as the deployment's recipe (``scenario_components``), so every service can keep the
-        deployment's components; and ``live`` has the objects that the recipe needs (``check_recipe_objects``), such
-        as an algorithm with a class for the training backend. ``live`` holds no component here, as in control of a
-        split deployment: the training service checks the parameters of each task job when control submits it.
-        Raise ``RecipeConfigError`` for a recipe that fails a check.
+        The checks: ``recipes`` loads the recipe; the recipe declares the same components as the deployment's recipe
+        (``scenario_components``), so every service can keep the deployment's components; and ``live`` has the
+        objects that the recipe needs (``check_recipe_objects``, ``check_harness_objects``), such as an algorithm
+        with a class for the training backend, or the facts of the deployment's harness for a harness recipe. ``live`` holds no component here, as
+        in control of a split deployment: the training service checks each job when control submits it, such as the
+        parameters of a task job or the method of a harness job. Raise ``RecipeConfigError`` for a recipe that fails
+        a check.
         """
-        if not mountable(type(self._recipe)):
-            raise RecipeConfigError(f"the deployment's recipe is a {type(self._recipe).__name__}: {NOT_MOUNTABLE}")
-        recipe_class = recipe_class_for(recipe["implementation"])
-        if recipe_class is None:
+        if recipe_class_for(recipe["implementation"]) is None:
             raise RecipeConfigError("recipe.implementation is recipe or a package.module:ClassName")
-        if not mountable(recipe_class):
-            if issubclass(recipe_class, HarnessEvolutionRecipe | CompositeRecipe):
-                raise RecipeConfigError(f"{recipe_class.__name__}: {NOT_MOUNTABLE}")
-            raise RecipeConfigError(
-                f"{recipe_class.__name__} is no weight recipe: a scenario mounts the record-only recipe or a weight "
-                "recipe"
-            )
         if self.recipes is None:
             raise RecipeConfigError("this process loads no mounted recipe")
         try:
@@ -472,14 +454,14 @@ class ScenarioFactory:
             raise
         except ValueError as exc:
             raise RecipeConfigError(f"the recipe does not load: {exc}") from exc
-        if not mountable(type(mounted)):
-            raise RecipeConfigError(f"the recipe loads as a {type(mounted).__name__}: {NOT_MOUNTABLE}")
         if scenario_components(mounted, self.live, scenario) != scenario_components(self._recipe, self.live, scenario):
             raise RecipeConfigError(
                 f"{type(mounted).__name__} declares other components than the deployment's recipe "
                 f"{type(self._recipe).__name__}: a mounted recipe trains the components that the deployment serves"
             )
-        check_recipe_objects(mounted, replace(self.live, training_component=None, harness_component=None))
+        live = replace(self.live, training_component=None, harness_component=None)
+        check_recipe_objects(mounted, live)
+        check_harness_objects(mounted, live)
         return mounted
 
     def has_registration(self, scenario: str) -> bool:

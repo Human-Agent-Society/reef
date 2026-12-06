@@ -214,6 +214,21 @@ def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
                 ) from exc
 
 
+def check_harness_objects(recipe: Recipe, live: LiveObjects) -> None:
+    """Check that ``live`` has what each harness recipe of ``recipe`` (``component_recipes``) needs: the facts of the
+    deployment's harness (``LiveObjects.harness_facts``), which a deployment with a ``harness`` section has, and
+    settings for the recipe's jobs (``HarnessEvolutionRecipe.job_settings``). The training service checks the
+    method, the scorer and the evaluation class of each job. Raise ``RecipeConfigError`` otherwise."""
+    for _, one in component_recipes(recipe):
+        if not isinstance(one, HarnessEvolutionRecipe):
+            continue
+        if live.harness_facts is None:
+            raise RecipeConfigError(
+                f"{type(one).__name__} evolves a harness, and the deployment has no harness section"
+            )
+        one.job_settings()
+
+
 def declared_components(recipe: Recipe, scenario: str) -> ScenarioComponents:
     """The components that every snapshot of ``scenario`` binds, as the configuration of ``recipe`` declares them.
 
@@ -387,6 +402,7 @@ __all__ = [
     "LiveObjects",
     "RecipeChecks",
     "ServedEndpoint",
+    "check_harness_objects",
     "check_recipe_objects",
     "check_root_start",
     "close_runtimes",

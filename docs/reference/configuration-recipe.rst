@@ -136,12 +136,12 @@ Reef checks the recipe before it stores it, and answers 400 for a recipe that fa
 
 - Only the service token mounts a recipe (403 for another credential). A mounted recipe runs in the control
   process.
-- The recipe is the record-only ``recipe`` or a weight recipe, and so is the deployment's recipe. Harness and
-  composite recipes are not mountable yet.
-- The recipe trains the same components as the deployment's recipe.
-- The training backend can run the recipe's algorithm.
+- The recipe trains the same components as the deployment's recipe. For example, a harness deployment mounts a
+  harness recipe, and a composite deployment mounts a composite of the same component names and kinds.
+- The training backend can run the recipe's algorithm. A harness recipe needs a deployment with a ``harness``
+  section; the training service checks the method, the scorer and the evaluation class of each job.
 
 A new recipe applies from the next decision. A running job finishes. The scenario's trainers load again with the new
 recipe and make the samples of the records that no job consumed. The training start stays, so the next job
-continues from the current weights. A scenario's ``samples_config`` and ``activation`` settings apply over the
+continues from the current weights or the current harness tree. A scenario's ``samples_config`` and ``activation`` settings apply over the
 mounted recipe.
