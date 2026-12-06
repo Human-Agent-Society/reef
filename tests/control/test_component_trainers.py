@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Hashable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Self
@@ -36,14 +36,13 @@ from tests.support.component_trainers import (
     component_stages,
     finish_job,
     harness_recipe,
-    seeded_start,
     stop_workers,
     two_trainer_recipe,
     wait_for_job_check,
 )
 from tests.support.polling import became_true
 from tests.support.records import memory_records, report
-from tests.support.runtime_stubs import StubInferenceRuntime, harness_live_objects, job_sized_stages
+from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, harness_live_objects, job_sized_stages
 from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
@@ -51,13 +50,13 @@ from tests.support.trajectories import policy_trajectory
 
 from reef.api.app import create_app
 from reef.api.pages.artifact import harness_artifact_page
-from reef.artifact import Artifact, ArtifactNotFoundError, DefaultStart, SnapshotRef
+from reef.artifact import Artifact, ArtifactNotFoundError, SnapshotRef
 from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
 from reef.artifact.repository import Repository
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.scenario import Scenario
-from reef.control.scenario.live_objects import LiveObjects, RecipeChecks
+from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.scenario.scenario import validate_component_trainers
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -664,39 +663,28 @@ def test_a_sibling_waiting_at_the_cycle_lock_looks_again_after_a_reload_under_it
     assert training_components(rebuilt) == [HARNESS]
 
 
-@dataclass(frozen=True)
-class _NamedComponentRecipe(Recipe):
-    """A recipe serving the one component ``component``, which its trainer does not evolve."""
-
-    component: str = ""
-
-    def default_start(self) -> DefaultStart:
-        return seeded_start(self.component)
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        spec = ComponentSpec(files=TextFileTree()) if self.component == HARNESS else ComponentSpec()
-        return ScenarioComponents(components={self.component: spec})
-
-
-def named_components_recipe(names: tuple[str, ...]) -> CompositeRecipe:
-    """A composite recipe serving the named components."""
-    return CompositeRecipe(components={name: _NamedComponentRecipe(component=name) for name in names})
+def declared_live(*, harness: bool) -> LiveObjects:
+    """The live objects of a deployment that declares the weights and, with ``harness``, the harness component,
+    and trains neither: its scenarios run the record-only recipe."""
+    return LiveObjects(
+        runtime=StubInferenceRuntime(),
+        training_facts=DeclaredFacts(),
+        harness_facts=DeclaredFacts(ComponentSpec(files=TextFileTree()), name="declared-harness") if harness else None,
+    )
 
 
 @pytest.mark.unit
-def test_a_recipe_serving_fewer_components_than_registered_is_refused(
+def test_a_deployment_serving_fewer_components_than_registered_is_refused(
     tmp_path: Path, dispatchers: _Dispatchers
 ) -> None:
-    """A step carries forward only the components the recipe serves; one it does not serve would leave every snapshot."""
-    names = ("weights", "harness", "config")
+    """A step carries forward only the components the deployment serves; one it does not serve would leave every
+    snapshot."""
     factory = _repository(tmp_path)
-    first, _ = dispatchers.open(recipe=named_components_recipe(names), live=LiveObjects(), backend_factory=factory)
+    first, _ = dispatchers.open(recipe=Recipe(), live=declared_live(harness=True), backend_factory=factory)
     assert first.get_or_create_scenario("agent") is not None
     first.close()
-    second, _ = dispatchers.open(
-        recipe=named_components_recipe(("weights", "harness")), live=LiveObjects(), backend_factory=factory
-    )
-    with pytest.raises(ReefError, match=r"does not serve \['config'\]"):
+    second, _ = dispatchers.open(recipe=Recipe(), live=declared_live(harness=False), backend_factory=factory)
+    with pytest.raises(ReefError, match=r"registered with components \['weights', 'harness'\]"):
         second.get_or_create_scenario("agent")
 
 
@@ -1098,41 +1086,6 @@ def test_training_mode_switches_every_trainer_or_none(dispatchers: _Dispatchers)
     ]
     with pytest.raises(ValueError, match="training_mode must be 'auto' or 'manual'"):
         scenario.set_training_mode("hybrid")
-
-
-@dataclass(frozen=True)
-class _FlatStartRecipe(Recipe):
-    """A recipe that declares the weights and the harness component itself and starts a scenario from ``files``. A
-    composite recipe keeps each component's start under the component's directory, so only such a recipe can keep
-    a file outside them."""
-
-    files: Mapping[str, str] = field(default_factory=dict)
-
-    def default_start(self) -> DefaultStart:
-        return DefaultStart(files=dict(self.files))
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        return ScenarioComponents(components={WEIGHTS: ComponentSpec(), HARNESS: ComponentSpec(files=TextFileTree())})
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("layout", "outside"),
-    [
-        # Files at the root of the default start belong to no component and would be carried forward by none.
-        ({"harness.txt": "harness seed"}, "harness.txt"),
-        # A component keeps a directory; a file of that name would fail on every component view.
-        ({f"{HARNESS}/{HARNESS}.txt": "harness seed", WEIGHTS: "not a directory"}, WEIGHTS),
-    ],
-)
-def test_composite_registration_refuses_files_outside_its_components(
-    tmp_path: Path, dispatchers: _Dispatchers, layout: dict[str, str], outside: str
-) -> None:
-    dispatcher, _ = dispatchers.open(recipe=_FlatStartRecipe(files=layout), live=LiveObjects())
-    with pytest.raises(ReefError, match=rf"keeps \['{outside}'\] outside its components"):
-        dispatcher.get_or_create_scenario("agent")
-    # A refused root registers nothing.
-    assert not dispatcher.has_scenario("agent")
 
 
 @pytest.mark.unit
@@ -2023,7 +1976,7 @@ def test_a_job_queued_after_the_delete_does_not_run_when_the_cycle_stops_before_
             dispatcher.queue,
             dispatcher.job_directory_store,
             factory,
-            checks=RecipeChecks(Recipe()),
+            checks=DeploymentChecks(ScenarioComponents()),
             worker_id="training",
         )
         assert worker.run_once()

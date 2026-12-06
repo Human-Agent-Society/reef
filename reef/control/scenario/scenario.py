@@ -693,8 +693,9 @@ class Scenario:
 def validate_component_trainers(
     trainers: tuple[ComponentTrainer, ...], components: ScenarioComponents
 ) -> tuple[ComponentTrainer, ...]:
-    """Check that the trainers match ``components``: each names a declared component, and a scenario that declares
-    no component has exactly one trainer, bound to ``records``."""
+    """Check that the trainers match ``components``: each names a declared component or ``records``, the trainer of
+    a recipe that trains no component, and a scenario that declares no component has exactly one trainer, bound to
+    ``records``."""
     if not trainers or any(not isinstance(component_trainer, ComponentTrainer) for component_trainer in trainers):
         raise ReefError("a scenario requires at least one ComponentTrainer")
     names = [component_trainer.component for component_trainer in trainers]
@@ -706,7 +707,7 @@ def validate_component_trainers(
                 f"a scenario serving no component has one trainer bound to {RECORDS_COMPONENT!r}, not {names}"
             )
         return trainers
-    unknown = [name for name in names if name not in components.names]
+    unknown = [name for name in names if name not in components.names and name != RECORDS_COMPONENT]
     if unknown:
         raise ReefError(f"scenario trainers name components the scenario does not serve: {unknown}")
     return trainers

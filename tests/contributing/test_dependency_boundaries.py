@@ -940,7 +940,8 @@ KEPT_LIVE_OBJECT_ANNOTATIONS: dict[tuple[str, str, str], str] = {
 
 #: The methods that held, swapped or asked a live object on a recipe before RFC #1390 gave the live objects to
 #: ``reef.control.scenario.live_objects.LiveObjects``, and the three methods that a recipe may only define as a pure
-#: function of its configuration.
+#: function of its configuration. The deployment declares the components (``scenario_components``), so no recipe
+#: defines ``build_components``.
 LIVE_OBJECT_METHODS = frozenset(
     {
         "job_components",
@@ -957,19 +958,8 @@ LIVE_OBJECT_METHODS = frozenset(
 #: ``(file, class, method)`` of each such method that is kept on purpose, with the reason. Each one reads the
 #: recipe's configuration fields alone; ``reef.control.scenario.live_objects`` adds what a live object knows.
 KEPT_LIVE_OBJECT_METHODS: dict[tuple[str, str, str], str] = {
-    ("reef/recipe/base.py", "Recipe", "build_components"): (
-        "pure configuration: declares no component; a record or tree recipe overrides it with its own components"
-    ),
     ("reef/recipe/base.py", "Recipe", "default_start"): (
         "pure configuration: the empty start; a tree recipe overrides it with the seed of its configuration"
-    ),
-    ("reef/recipe/base.py", "WeightTrainingRecipe", "build_components"): (
-        "pure configuration: declares the weights component without kind and layout, which scenario_components "
-        "takes from the runtime and the training component; step 6 of RFC #1390 gives both a source in "
-        "configuration"
-    ),
-    ("reef/recipe/harness.py", "HarnessEvolutionRecipe", "build_components"): (
-        "pure configuration: the harness component of the adapter that harness.adapter names"
     ),
     ("reef/recipe/harness.py", "HarnessEvolutionRecipe", "default_start"): (
         "pure configuration: the seed tree that evolution.seed names"

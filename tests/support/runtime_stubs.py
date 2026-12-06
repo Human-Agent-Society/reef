@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from reef.artifact import Artifact, DefaultStart
+from reef.artifact.components import ComponentSpec
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import ReefError
 from reef.core.evaluation import PolicyModel
@@ -16,6 +17,7 @@ from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
+from reef.harness.adapters import get_adapter
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceBackend, InferenceHandler, InferenceRuntime
 from reef.inference.serving import OpenedEngines, ServingEngines
@@ -30,6 +32,7 @@ from reef.train.component import (
     TrainingComponent,
     TrainingJob,
 )
+from reef.train.harness_backend.facts import HarnessFacts
 
 #: The artifact format of a stub component that does not name one.
 FULL_WEIGHTS = ArtifactFormat("full")
@@ -301,10 +304,15 @@ class StubFacts(TrainingBackendFacts):
     gives the facts of the backend's configuration.
     """
 
-    def __init__(self, component: StubTrainingComponent) -> None:
+    def __init__(self, component: StubTrainingComponent, spec: ComponentSpec | None = None) -> None:
         if not isinstance(component, StubTrainingComponent):
             raise TypeError("StubFacts states the facts of a StubTrainingComponent")
         self.component = component
+        self.spec = ComponentSpec() if spec is None else spec
+
+    def component_spec(self) -> ComponentSpec:
+        """The component that ``spec`` declares; the default declares none of its parts."""
+        return self.spec
 
     @property
     def name(self) -> str:
@@ -348,6 +356,73 @@ class StubFacts(TrainingBackendFacts):
 
     def check_import_start(self, artifact_dir: Path) -> None:
         self.component.check_import_start(artifact_dir)
+
+
+class DeclaredFacts(TrainingBackendFacts):
+    """The facts of a backend that runs no job and declares one component, ``spec``.
+
+    A test gives the value to ``LiveObjects.training_facts`` or ``LiveObjects.harness_facts``, so that the
+    deployment declares the component (``reef.control.scenario.live_objects.scenario_components``) and the
+    scenario's recipe trains nothing. The default start is ``start``; every root and import passes the checks.
+    """
+
+    def __init__(
+        self, spec: ComponentSpec | None = None, start: DefaultStart | None = None, *, name: str = "declared"
+    ) -> None:
+        self.spec = ComponentSpec() if spec is None else spec
+        self.start = DefaultStart() if start is None else start
+        self.backend_name = name
+
+    @property
+    def name(self) -> str:
+        return self.backend_name
+
+    @property
+    def artifact_format(self) -> ArtifactFormat | None:
+        return None
+
+    @property
+    def shares_scenarios(self) -> bool:
+        return True
+
+    @property
+    def concurrent_jobs(self) -> bool:
+        return False
+
+    @property
+    def default_start_inputs(self) -> Mapping[str, str]:
+        return self.start.inputs
+
+    def default_start(self) -> DefaultStart:
+        return self.start
+
+    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
+        return None
+
+    def component_spec(self) -> ComponentSpec:
+        return self.spec
+
+    @property
+    def start_files(self) -> None:
+        return None
+
+    def check_root_start(self, root: ScenarioRoot) -> None:
+        return None
+
+    def check_import_start(self, artifact_dir: Path) -> None:
+        return None
+
+
+def served_weights_live(runtime: InferenceRuntime, **live: Any) -> LiveObjects:
+    """The live objects of a test deployment whose runtime serves a ``weights`` component that no job trains:
+    ``runtime`` and ``DeclaredFacts`` as the facts of the training backend, with the other fields ``live``."""
+    return LiveObjects(runtime=runtime, training_facts=DeclaredFacts(), **live)
+
+
+def served_harness_live(adapter: str = "pi", **live: Any) -> LiveObjects:
+    """The live objects of a test deployment that declares a ``harness`` component of ``adapter`` that no job
+    trains: the harness facts of the adapter, with the other fields ``live``."""
+    return LiveObjects(harness_facts=HarnessFacts(get_adapter(adapter)), **live)
 
 
 def live_objects(

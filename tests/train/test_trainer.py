@@ -82,8 +82,9 @@ def preparing_trainer(records: ItemRecordStore, **options) -> Trainer:
 
 
 @pytest.mark.unit
-def test_one_trainer_spec_is_bound_to_the_only_component_and_refused_for_several() -> None:
-    spec = TrainerSpec(name="recipe", stages=PipelineSettings.from_setting(None, spec=PipelineSpec(), environ={}))
+def test_one_trainer_spec_is_bound_to_the_component_it_trains_or_to_the_records() -> None:
+    stages = PipelineSettings.from_setting(None, spec=PipelineSpec(), environ={})
+    spec = TrainerSpec(name="recipe", stages=stages)
 
     def components(*names: str) -> ScenarioComponents:
         return ScenarioComponents({name: ComponentSpec() for name in names})
@@ -95,8 +96,15 @@ def test_one_trainer_spec_is_bound_to_the_only_component_and_refused_for_several
         (component_trainer,) = build(served)
         assert component_trainer.component == bound and not component_trainer.trainer.trains
         component_trainer.trainer.close()
-    with pytest.raises(ValueError, match="only a composite recipe binds one trainer per component"):
-        build(components("weights", "harness"))
+    # Of several components, a trainer binds the one that its recipe trains, and a recipe that trains none the
+    # records.
+    (records,) = build(components("weights", "harness"))
+    assert records.component == "records"
+    records.trainer.close()
+    spec = TrainerSpec(name="recipe", stages=stages, component="harness")
+    (harness,) = build(components("weights", "harness"))
+    assert harness.component == "harness"
+    harness.trainer.close()
 
 
 def finish(trainer: Trainer) -> None:

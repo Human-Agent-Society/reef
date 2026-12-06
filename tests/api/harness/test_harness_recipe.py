@@ -103,6 +103,7 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.backend import ComponentArtifacts
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
+from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
@@ -780,9 +781,7 @@ def test_the_method_receives_the_served_model_binding(tmp_path: Path) -> None:
 @pytest.mark.unit
 def test_the_served_binding_targets_the_scenario_evaluation_route() -> None:
     """Told where Reef answers inference, runs sample the snapshot the scenario serves through it."""
-    config = {"model": {"path": "qwen3-8b"}, **evolution_config()}
     environ = {"REEF_UPSTREAM_URL": "http://upstream.test"}
-    recipe = load_recipe(HarnessEvolutionRecipe, config, environ)
     deployment = HarnessDeploymentSettings()
 
     def models_of(live: LiveObjects, component: str | None = None) -> HarnessModels:
@@ -799,8 +798,10 @@ def test_the_served_binding_targets_the_scenario_evaluation_route() -> None:
     assert served.served("org/project").base_url == "http://127.0.0.1:8900/reef/scenarios/org%2Fproject/evaluation"
     assert served.served().base_url == "http://upstream.test"
     # The harness service reads the same model for the layer that a client installs.
-    with_models = dataclasses.replace(live, harness_models=models_of(live))
-    assert harness_served_model(recipe, with_models, "agent", "harness") == models_of(live).served("agent")
+    with_models = dataclasses.replace(
+        live, harness_facts=HarnessFacts(get_adapter("pi")), harness_models=models_of(live)
+    )
+    assert harness_served_model(with_models, "agent", "harness") == models_of(live).served("agent")
     # A component of a composite names itself, so its candidate's calls leave its own served hooks out.
     component = models_of(
         dataclasses.replace(live, served_endpoint=ServedEndpoint("http://127.0.0.1:8900")), "harness"

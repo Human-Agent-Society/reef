@@ -333,7 +333,7 @@ def test_backend_passes_raw_rewards_through_without_normalization() -> None:
 def test_recipe_serves_loaded_weights_and_builds_a_trainer() -> None:
     recipe = OpenClawRLRecipe(pipeline_stages=job_sized_stages(OpenClawRLRecipe.pipeline_spec()))
     live = live_objects()
-    components = scenario_components(recipe, live, "s")
+    components = scenario_components(live)
     assert components.loaded_component == "weights"
     trainer = recipe_trainer(recipe, live, "s", memory_records("s"), root=STUB_ROOT)
     assert trainer.job_loop is not None

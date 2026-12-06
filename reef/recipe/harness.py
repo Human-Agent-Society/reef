@@ -38,8 +38,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
-from reef.artifact.components import ArtifactLayout, ComponentSpec, ScenarioComponents
-from reef.artifact.files import ArtifactFiles
 from reef.artifact.repository import DefaultStart
 from reef.core.activation import ActivationRule
 from reef.core.config import Settings
@@ -54,7 +52,7 @@ from reef.evaluation.harness import EvaluationSettings, PublicationPolicy, polic
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError
 from reef.harness.harbor.agent import can_run_in_task_container
-from reef.harness.sync import HARNESS_COMPONENT, HarnessFiles
+from reef.harness.sync import HARNESS_COMPONENT
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.recipe.base import Recipe
 from reef.recipe.config_fields import ConfigReader, reader_field, section_field
@@ -72,26 +70,6 @@ from reef.train.harness_backend.settings import (
 from reef.train.jobs.base import Jobs
 from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
 from reef.train.objectives import class_reference
-
-
-@dataclass(frozen=True)
-class HarnessLayout(ArtifactLayout):
-    """The layout of a harness artifact for the adapter ``descriptor``, which an import must meet (RFC #980).
-
-    A directory meets it when its files, read as UTF-8 text, form a
-    ``HarnessTree`` that passes ``validate_tree`` for ``descriptor``: the
-    files a snapshot of the harness component stores.
-    Purpose: ``HarnessEvolutionRecipe.build_components`` binds it on the harness
-    component; the committer checks an imported harness with it.
-    """
-
-    descriptor: AdapterDescriptor
-
-    def check(self, files: ArtifactFiles) -> None:
-        tree = HarnessTree({relative: files.read_bytes(relative).decode("utf-8") for relative in files.paths()})
-        validation = validate_tree(tree, self.descriptor)
-        if not validation.passed:
-            raise ValueError(f"the harness tree fails validation: {validation.message()}")
 
 
 def evolution_section(sections: Mapping[str, Settings]) -> EvolutionSettings:
@@ -162,6 +140,8 @@ class HarnessEvolutionRecipe(Recipe):
     seed: HarnessTree = reader_field(SeedTree(), default_factory=lambda: HarnessTree({}))
     adapter: str = reader_field(DeploymentAdapter(), default="pi")
     config_sections: ClassVar[tuple[str, ...]] = ("evolution",)
+
+    trained_component: ClassVar[str | None] = HARNESS_COMPONENT
 
     # control: a report holds the run's score, and names the run by its references.
     report: ClassVar[type[Report] | None] = ScoredRolloutReport
@@ -331,13 +311,6 @@ class HarnessEvolutionRecipe(Recipe):
         reviewed = frozenset(name for name, part in layout.parts.items() if part.review)
         return AlwaysActivate(rule.review_kinds | reviewed)
 
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        descriptor = get_adapter(self.adapter)
-        harness = ComponentSpec(
-            files=HarnessFiles(descriptor), kind="harness_plugin", layout=HarnessLayout(descriptor)
-        )
-        return ScenarioComponents({HARNESS_COMPONENT: harness})
-
     def default_start(self) -> DefaultStart:
         """The seed tree, which a new scenario's root snapshot holds unless an artifact item starts it.
 
@@ -347,4 +320,4 @@ class HarnessEvolutionRecipe(Recipe):
         return DefaultStart(files=dict(self.seed.files), inputs={"seed": self.seed.checksum()})
 
 
-__all__ = ["HarnessEvolutionRecipe", "HarnessLayout"]
+__all__ = ["HarnessEvolutionRecipe"]

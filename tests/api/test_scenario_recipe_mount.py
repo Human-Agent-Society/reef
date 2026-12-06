@@ -131,10 +131,11 @@ CHECKED_REFUSALS = [
     pytest.param({"implementation": "no_such_package.recipe:Recipe"}, "cannot import", id="unknown-class"),
     pytest.param({"implementation": SFT, "config": {"no_such_field": 1}}, "no_such_field", id="unknown-field"),
     pytest.param(
-        {"implementation": HARNESS, "config": evolution_config()}, "other components", id="harness-on-weights"
+        {"implementation": HARNESS, "config": evolution_config()},
+        "trains the harness component, which the deployment does not declare",
+        id="harness-on-weights",
     ),
     pytest.param({"implementation": "reef.recipe.composite:CompositeRecipe"}, "'components'", id="composite-empty"),
-    pytest.param({"implementation": "recipe"}, "other components", id="record-only-on-weights"),
     pytest.param(
         {"implementation": f"{__name__}:TinkerOnlyRecipe", "jobs": {"job_samples": 1}},
         "cannot train on the stub training backend",
@@ -238,9 +239,14 @@ def test_a_harness_deployment_mounts_a_harness_recipe_of_its_own(
             assert default.status == 201, await default.text()
             harness = (await settings_of(client, "plain"))["job_parameters"]["trajectory"]["harness"]
             assert harness["limits"]["max_steps"] == 0 and harness["evaluation"]["repeats"] == 1
-            # A weight recipe needs a training backend, which a harness deployment does not have.
+            # A weight recipe trains a weights component, which a harness deployment does not declare.
             refused = await client.post("/reef/scenarios/agents/update", headers=AUTH, json={"recipe": MOUNTED})
-            assert refused.status == 400 and "requires the facts of its training backend" in await refused.text()
+            assert refused.status == 400 and "trains the weights component" in await refused.text()
+            # A recipe that trains no component fits every deployment.
+            records = await client.post(
+                "/reef/scenarios/agents/update", headers=AUTH, json={"recipe": {"implementation": "recipe"}}
+            )
+            assert records.status == 200, await records.text()
             # A harness key of the recipe is the deployment's.
             moved = {"implementation": HARNESS, "config": evolution_config(adapter="codex")}
             refused = await client.post("/reef/scenarios/agents/update", headers=AUTH, json={"recipe": moved})
@@ -250,12 +256,18 @@ def test_a_harness_deployment_mounts_a_harness_recipe_of_its_own(
 
 
 def composite_section(**evolution: Any) -> dict[str, Any]:
-    """The ``recipe`` section of a composite of a harness recipe that runs ``IdleMethod`` with ``evolution`` and a
-    config component."""
+    """The ``recipe`` section of a composite of an SFT recipe of the weights and a harness recipe that runs
+    ``IdleMethod`` with ``evolution``."""
     return {
         "components": {
+            "weights": {
+                "implementation": SFT,
+                "config": {
+                    "job_parameters": {"marker": "deployment"},
+                    "pipeline": {"jobs": {"config": {"job_samples": 1}}},
+                },
+            },
             "harness": {"implementation": HARNESS, "config": evolution_config(**evolution)},
-            "config": {"implementation": "tests.recipe.test_composite_recipe:_ConfigRecipe"},
         }
     }
 
@@ -271,12 +283,13 @@ def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, mo
     with closing(assembly.build_dispatcher(settings, environ={})) as dispatcher:
         assert dispatcher.get_or_create_scenario("agents") is not None
         dispatcher.set_recipe("agents", mounted)
-        job_parameters = dispatcher.scenario_settings("agents")["job_parameters"]
+        harness = dispatcher.registry.require("agents").trainer_for("harness")
+        job_parameters = harness.pipeline.jobs.context.job_parameters
         assert job_parameters["trajectory"]["harness"]["limits"]["max_steps"] == 5
-        # A composite of other components does not mount.
+        # A composite of a component that the deployment does not declare does not mount.
         other = {"implementation": "reef.recipe.composite:CompositeRecipe", "config": composite_section()}
-        other["config"]["components"]["tools"] = other["config"]["components"].pop("config")
-        with pytest.raises(ValueError, match="other components"):
+        other["config"]["components"]["tools"] = {"implementation": "recipe"}
+        with pytest.raises(ValueError, match="'tools', which the deployment does not declare"):
             dispatcher.check_recipe("agents", other)
 
 

@@ -4,7 +4,7 @@ A recipe is *how records and their feedback become a new version of the
 weights or the harness*. This package holds everything a method binds to:
 
 - ``base`` — ``Recipe`` (the default record-only recipe and base contract:
-  its stages, its report type and ``build_components``) and
+  its stages, its report type and ``trained_component``) and
   ``WeightTrainingRecipe``, with its default job parameters.
 - ``stages`` — ``PipelineSettings``, the samples class and the jobs class of a
   recipe with their configs, read from the deployment's ``pipeline`` section.
@@ -55,11 +55,10 @@ builds none. The process that runs a service builds those objects and holds
 them in ``reef.control.scenario.live_objects.LiveObjects``; the service assembly
 (``reef.api.assembly.server``) makes that value. The scenario factory builds each
 scenario's trainers from the recipe's values and those objects
-(``reef.control.scenario.factory.read_trainer_specs``). ``build_components`` declares
-the snapshot's components with their kinds, admission checks and client file
-trees from the configuration, and
-``reef.control.scenario.live_objects.scenario_components`` adds what the runtime and
-the training component know about the weight component. Scenario coordination
+(``reef.control.scenario.factory.read_trainer_specs``). The deployment declares
+the snapshot's components with their kinds, import layouts and client file trees
+(``reef.control.scenario.live_objects.scenario_components``); a recipe names the
+one it trains (``Recipe.trained_component``). Scenario coordination
 consumes recipes. Recipes depend on ``train``, ``harness``, ``artifact`` and
 ``storage`` for the types of their values; none imports this package.
 """

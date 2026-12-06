@@ -455,7 +455,7 @@ class ServingWorker(QueueWorker):
         artifact_id = request.artifact_id
         repository = self.repository(item.scenario)
         artifact = repository.select(request.selection)
-        components = scenario_components(self.recipe, self.live, item.scenario)
+        components = scenario_components(self.live)
         # The runtime reports each artifact's startup phases to the item's progress (RFC #1283).
         reporter = QueueStartupReporter(self.queue, item, self.worker_id)
         # Before the activation, so that an engine that starts for the artifact starts with the override.
@@ -554,7 +554,7 @@ class ServingWorker(QueueWorker):
         """Serve the artifact that ``candidate`` names for ``scenario``, with no route, and give its ``ServedArtifact``,
         or None for a runtime with no address that another process can call. This worker is the only one that starts
         engines, one item at a time, so a second item for a served artifact starts nothing."""
-        components = scenario_components(self.recipe, self.live, scenario)
+        components = scenario_components(self.live)
         artifact = components.component_artifact(
             self.repository(scenario).select(candidate.selection), candidate.component
         )

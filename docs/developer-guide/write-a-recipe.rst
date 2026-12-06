@@ -642,9 +642,9 @@ Less common parts of a recipe
   (`traces.py <../../reef/samples/traces.py>`__), as
   `ReasoningBank <../user-guide/evolve-your-harness-memory.rst>`__ does, or ``TrajectorySamples``
   (`trajectories.py <../../reef/samples/trajectories.py>`__) for one sample of each trajectory.
-- **Components.** A recipe whose versions hold more than weights or a harness tree overrides
-  ``Recipe.build_components(scenario)``. It returns a ``ComponentSpec`` for each named part of a version
-  (`components.py <../../reef/artifact/components.py>`__).
+- **Components.** The deployment declares the components of a version: ``weights`` with a training backend, and
+  ``harness`` with a ``harness`` section. A recipe names the one that it trains in ``trained_component``; a
+  ``CompositeRecipe`` binds one recipe to each.
 - **A task generator.** The recipe ``reef.recipe.generated_tasks:GeneratedTaskRecipe`` trains on tasks that a
   ``TaskGenerator`` makes (`generator.py <../../reef/samples/generated_tasks/generator.py>`__;
   `Generated tasks <../reference/configuration-generated-tasks.rst>`__).

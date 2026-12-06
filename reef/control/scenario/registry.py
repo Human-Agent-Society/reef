@@ -32,7 +32,7 @@ from reef.artifact.repository import (
 )
 from reef.control.scenario.admission import LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import ItemStart, RecipeLoader, ScenarioFactory
-from reef.control.scenario.live_objects import LiveObjects
+from reef.control.scenario.live_objects import LiveObjects, harness_adapter
 from reef.control.scenario.scenario import Scenario
 from reef.core.activation import ActivationRule
 from reef.core.errors import ReefError, ScenarioCapacityFullError, ScenarioNotFoundError
@@ -41,7 +41,6 @@ from reef.evaluation.activation import activation_setting, scenario_activation_r
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import ExperimentReportQueue
 from reef.recipe.base import Recipe
-from reef.recipe.deployment import harness_adapter
 from reef.recipe.errors import RecipeConfigError
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, checked_recipe
@@ -283,7 +282,7 @@ class ScenarioRegistry:
             registered = self._backend_factory.list_registrations()
         with self._lock:
             loaded = dict(self._scenarios)
-        adapter = harness_adapter(self._recipe)
+        adapter = harness_adapter(self._scenario_factory.live)
         rows = []
         for name in sorted(set(registered) | set(loaded)):
             current = loaded.get(name)

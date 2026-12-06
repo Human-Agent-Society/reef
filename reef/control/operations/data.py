@@ -28,11 +28,11 @@ from harbor.models.task.task import Task as HarborTaskLoader
 
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_archive
+from reef.control.scenario.live_objects import refuses_images
 from reef.core.errors import ReefError
 from reef.core.job_data import TrajectorySample
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.core.trajectory.atif import has_image_content
-from reef.recipe.deployment import refuses_images
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.queue import DATA_SYNC_QUEUE
@@ -88,7 +88,7 @@ class DataAccess:
 
     @classmethod
     def of(cls, dispatcher: Dispatcher) -> DataAccess:
-        return cls(dispatcher.data_store, dispatcher.queue, dispatcher, refuses_images(dispatcher.recipe))
+        return cls(dispatcher.data_store, dispatcher.queue, dispatcher, refuses_images(dispatcher.live))
 
     def require_store(self) -> DataStore:
         """The data store; ``DataStoreUnavailableError`` for a deployment without one."""
