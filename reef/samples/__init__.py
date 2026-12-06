@@ -31,14 +31,14 @@ Samples classes, each with its stage:
 * ``NoSamples`` (``base.py``, ``NoStage``): the default of a pipeline that trains nothing.
 * ``TrajectorySamples`` (``trajectories.py``, ``TrajectoryStage``): each run that ended without a report into one ATIF
   trajectory sample. The class's end condition (``run_ends_after``) says where a run ends; by default after
-  ``trajectory_idle_seconds`` without a continuing call. A method without reports extends it.
+  ``trajectory_idle_seconds`` without a continuing call. A class can admit only some calls (``admits``), name the call
+  that a call follows when its messages do not (``follows``), and have a model judge each run on a background worker
+  before its sample (``judge_job``). A method without reports extends it.
 * ``ReportSamples`` (``reports.py``, ``ReportStage``): one valid report and the calls of the trajectories that it scores into one
   sample, alone or in groups. A report references the last call of each trajectory; the stage expands it to the
   trajectory's calls (``reef.core.trajectory.index``). The default sample is the trajectory with the report's score;
   a recipe overrides ``make_sample``, and its ``ReportGrouping`` decides which reports train and how they form
   groups.
-* ``JudgedSamples`` (``judging.py``, ``JudgedStage``): records that a model judges on a background worker after later traffic
-  completes them, one sample each. A recipe's ``RecordJudging`` holds the correlation and the judge.
 * ``InferenceSamples`` (``traces.py``): a ``TrajectorySamples`` whose every call is its own run: each recorded request,
   as served, into one unscored trace sample, for harness evolution without reports.
 * ``DistillSamples`` (``distill.py``): one report into one distillation sample, the student's sample plus the
@@ -72,7 +72,6 @@ and ``reef.samples.context``. Thus the trainer can use them without the generato
 """
 
 from reef.samples.base import NoSamples, NoStage, ReadyUnit, SampleResult, Samples, SampleStage, SampleStatus
-from reef.samples.judging import JudgedSamples, JudgedSet, JudgedStage, RecordJudging
 from reef.samples.reports import (
     GroupDecision,
     ReportCandidate,
@@ -88,13 +87,9 @@ from reef.samples.trajectories import TrajectorySamples, TrajectorySet, Trajecto
 
 __all__ = [
     "GroupDecision",
-    "JudgedSamples",
-    "JudgedSet",
-    "JudgedStage",
     "NoSamples",
     "NoStage",
     "ReadyUnit",
-    "RecordJudging",
     "RecordSet",
     "RecordSetUnit",
     "ReportCandidate",
