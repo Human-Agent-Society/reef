@@ -86,9 +86,10 @@ The [settings reference](../../docs/reference/configuration-settings.rst) descri
 
 ## Results
 
-- [SciKnowEval Chemistry](examples/sciknoweval/README.md#results): one 100-step run on Qwen3-8B. Test avg@8 goes
-  from 41.2% to 74.4% at step 75 and ends at 71.7%. The run's teacher restarted from the policy's weights at each
-  step, and its importance weights used the actor's own log-probabilities.
+- [SciKnowEval and tool use](examples/sciknoweval/README.md#results): one run on Qwen3-8B for each of the five
+  tasks of Table 3, to the step that the reference reached in 5 h. Within the steps that the reference reached in
+  1 h and 5 h, the mean of the best test avg@16 is 66.0% and 70.6%. The reference code on H100 GPUs gives 67.1%
+  and 72.9%, and the paper gives 66.1% and 72.0%.
 
 ## Files
 
