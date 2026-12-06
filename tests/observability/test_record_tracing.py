@@ -92,10 +92,10 @@ def test_tracing_settings_parses_every_setting() -> None:
 @pytest.mark.unit
 def test_service_config_carries_the_tracing_section() -> None:
     settings = service_config_from_mapping(
-        {"reef": {"recipe": "recipe"}, "observability": {"tracing": {"enabled": True, "endpoint": "http://c:4318"}}}
+        {"reef": {}, "observability": {"tracing": {"enabled": True, "endpoint": "http://c:4318"}}}
     )
     assert settings.tracing_config == {"enabled": True, "endpoint": "http://c:4318"}
-    assert service_config_from_mapping({"reef": {"recipe": "recipe"}}).tracing_config == {}
+    assert service_config_from_mapping({"reef": {}}).tracing_config == {}
 
 
 @pytest.mark.unit

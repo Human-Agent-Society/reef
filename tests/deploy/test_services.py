@@ -92,7 +92,6 @@ from reef.core.errors import ReefError
 
 def settings(tmp_path: Path) -> ServiceSettings:
     return ServiceSettings(
-        recipe="recipe",
         agent_record_dir=str(tmp_path / "records"),
         artifact_work_dir=str(tmp_path / "work"),
         artifact_cache_dir=str(tmp_path / "cache"),
@@ -687,7 +686,7 @@ def test_the_one_process_app_begins_to_stop_its_workers_in_its_first_shutdown_ho
 
 @pytest.mark.unit
 def test_the_harness_service_needs_a_recipe_that_evolves_a_harness(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="evolves no harness, so it has no harness service"):
+    with pytest.raises(ValueError, match="has no harness section, so it has no harness service"):
         build_service_app("harness", settings(tmp_path))
 
 

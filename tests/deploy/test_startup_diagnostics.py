@@ -66,7 +66,8 @@ def test_file_command_line_automatic_and_default_sources(tmp_path):
     assert settings["inference.options"] == '{"mem-fraction-static": "0.6"}  (file, command line)'
     assert settings["inference.upstream-api-key"] == "null  (file)"
     assert settings["reef.host"] == "127.0.0.1  (default)"
-    assert settings["recipe.implementation"] == "recipe  (default)"
+    # A deployment holds no recipe, so the report names none.
+    assert not any(key.startswith("recipe.") for key in settings)
     assert "reef.console-origins" not in settings
 
 

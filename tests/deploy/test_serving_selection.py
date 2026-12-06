@@ -24,13 +24,11 @@ ADAPTER = ArtifactFormat("adapter", 16, ("all",))
 
 
 def tinker(**changes) -> ServiceSettings:
-    return ServiceSettings(
-        recipe=RECIPE, training_backend="tinker", training_backend_options={"state-dir": "state"}, **changes
-    )
+    return ServiceSettings(training_backend="tinker", training_backend_options={"state-dir": "state"}, **changes)
 
 
 def slime(**changes) -> ServiceSettings:
-    return ServiceSettings(recipe=RECIPE, training_backend="slime", **changes)
+    return ServiceSettings(training_backend="slime", **changes)
 
 
 def test_without_settings_each_backend_serves_in_its_default_mode():

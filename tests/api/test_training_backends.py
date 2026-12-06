@@ -111,7 +111,7 @@ def test_a_component_factory_that_builds_no_training_component_is_refused(monkey
     runtime = InferenceProxyRuntime(base_url="http://unused")
     monkeypatch.setattr(type(component_factory), "__call__", lambda *args: runtime)
     with pytest.raises(TypeError, match="must build a TrainingComponent"):
-        connect_training_objects(ServiceSettings(recipe=RECIPE, training_backend=BACKEND), model_path="demo")
+        connect_training_objects(ServiceSettings(training_backend=BACKEND), model_path="demo")
 
 
 def test_recipe_build_submits_jobs_to_the_backend_component_and_preserves_cleanup(tmp_path):

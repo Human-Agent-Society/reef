@@ -115,7 +115,7 @@ def test_startup_stop_joins_slow_create_before_cleanup_and_second_signal_is_forc
         deployment_id="test-managed", drain_timeout_seconds=0.03, finalization_timeout_seconds=0.03
     )
     controller = RoutingDeploymentController(
-        policy, ServiceSettings(recipe="base").routed_service(), runtime, registry_root=tmp_path / "registry"
+        policy, ServiceSettings().routed_service(), runtime, registry_root=tmp_path / "registry"
     )
     controller.registry.acquire()
     controller.directory = tmp_path / "generation"

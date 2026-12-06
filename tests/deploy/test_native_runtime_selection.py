@@ -45,7 +45,6 @@ def created(monkeypatch):
 
 def training_settings(**changes) -> ServiceSettings:
     values = {
-        "recipe": "recipes.sao.recipe:SAORecipe",
         "training_backend": "slime",
         "inference_backend": "none",
         "inference_num_gpus": 0,
@@ -80,12 +79,13 @@ def test_slime_without_serving_builds_the_component_and_a_null_runtime(created):
 def test_the_component_holds_no_algorithm_options(created):
     options = {"global-batch-size": 8, "hf-checkpoint": "model", "loss-type": "policy_loss"}
     component, runtime = connect_training_objects(
-        training_settings(training_backend_options=options, algorithm_options={"lambda_alpha": 0.5}),
+        training_settings(training_backend_options=options),
         model_path="model",
     )
     try:
         [(settings, _)] = created
-        # The algorithm's options travel in each job's parameters: the component's arguments hold none of them.
+        # The algorithm's options travel in each job's parameters (a recipe's ``recipe.algorithm``): the
+        # component's arguments hold none of them.
         assert settings.arguments.count("--loss-type=policy_loss") == 1
         assert not any(argument.startswith("--sao-") for argument in settings.arguments)
     finally:

@@ -89,7 +89,7 @@ def test_provider_settings_use_shared_types_and_reach_the_child(tmp_path, monkey
     assert settings.tokens == ("test-reef-secret",)
     assert settings.port == 9001 and settings.host == "127.0.0.1"
     assert settings.allow_implicit_scenario_creation is False
-    assert settings.recipe == "recipe" and settings.model_path is None
+    assert settings.model_path is None
     assert config["processes"][0]["ready"][-1] == "http://127.0.0.1:9001/healthz"
     assert captured_stack["run_dir"] == tmp_path / ".reef/run"
     assert captured_stack["started"] and captured_stack["stopped"]
@@ -228,7 +228,6 @@ def test_invalid_provider_inputs_fail_before_downloads_or_processes(tmp_path, mo
 def test_provider_probe_uses_a_reachable_bind_address(host, probe_host):
     config = {
         "reef": {
-            "recipe": "recipe",
             "host": host,
             "token": "test-token",
             "upstream_url": "http://localhost:8000",
@@ -241,7 +240,7 @@ def test_provider_probe_uses_a_reachable_bind_address(host, probe_host):
 
 
 def provider_config(**reef):
-    return {"reef": {"recipe": "recipe", "upstream_url": "http://localhost:8000", "upstream_model": "demo", **reef}}
+    return {"reef": {"upstream_url": "http://localhost:8000", "upstream_model": "demo", **reef}}
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.10", "reef.internal"])

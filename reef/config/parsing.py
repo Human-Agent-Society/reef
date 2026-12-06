@@ -22,7 +22,13 @@ from reef.config.layout import (
     translate_layout,
 )
 from reef.config.loading import interpolate_config, interpolate_config_values
-from reef.config.settings import ServiceSettings, service_config_arguments
+from reef.config.settings import (
+    RecipeSettings,
+    ServiceSettings,
+    recipe_config_arguments,
+    recipe_owned_config,
+    service_config_arguments,
+)
 from reef.core.config import ConfigArgument, parse_config_values
 from reef.routing.managed.settings import routing_deployment_settings
 
@@ -132,8 +138,6 @@ def normalize_service_config(config: Mapping[str, Any]) -> dict[str, Any]:
 def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
     """Read the Reef server settings from a resolved deployment's ``reef`` section."""
     values = parse_service_arguments(config)
-    if not isinstance(values["recipe"], str) or not values["recipe"]:
-        raise ValueError("config must declare a non-empty reef.recipe")
     # ``reef.token`` (one) and ``reef.tokens`` (a list) are equivalent credentials;
     # several let a caller rotate without downtime. An empty entry, such as an
     # unset ``${REEF_TOKEN}``, is not a credential.
@@ -142,19 +146,40 @@ def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
     values["console_origins"] = console_origins(values["console_origins"])
     values["routing_deployment"] = routing_deployment_settings(values["routing_deployment"])
     execution = {key: config[key] for key in ("execution", "executors") if key in config}
-    return ServiceSettings(**values, recipe_settings=_reef_section(config), execution_config=execution)
+    runtime = _reef_section(config).get("runtime")
+    return ServiceSettings(**values, inference_runtime=runtime or None, execution_config=execution)
 
 
-def mounted_recipe_settings(settings: ServiceSettings, recipe: Mapping[str, Any]) -> ServiceSettings:
-    """``settings`` with the recipe sections of ``recipe``, the recipe that a scenario mounts
-    (``ScenarioSettings.recipe``), in place of the deployment's.
+def recipe_settings_from_mapping(config: Mapping[str, Any]) -> RecipeSettings:
+    """Read the settings of a recipe from its resolved sections (``translate_layout`` with ``recipe``).
+
+    The declared settings (``recipe_config_arguments``) parse with the shared component parser. The keys of the
+    ``reef`` section that neither the server nor these settings consume are the recipe's own config
+    (``RecipeSettings.recipe_config``, ``recipe_owned_config``). Raise ``ValueError`` for a setting that does not parse, and for an empty
+    ``recipe.implementation``.
+    """
+    arguments = recipe_config_arguments()
+    supplied = {}
+    for argument in arguments:
+        value = _argument_value(config, argument)
+        if value is not None:
+            supplied[argument.name] = value
+    values = parse_config_values(
+        tuple(dataclasses.replace(argument, required=False) for argument in arguments), supplied, environ=os.environ
+    )
+    return RecipeSettings(**values, recipe_config=recipe_owned_config(_reef_section(config)))
+
+
+def mounted_recipe_settings(recipe: Mapping[str, Any]) -> RecipeSettings:
+    """The settings of ``recipe``, the recipe object that a scenario mounts (``ScenarioSettings.recipe``).
 
     ``recipe`` holds a recipe object: the keys of a ``recipe`` section, and the ``activation`` and ``pipeline``
     sections under their names. It goes through the layout translation of a recipe (``translate_layout`` with
     ``recipe``), the check of the values that the recipe class declares, and the naming of its stage classes, report
     type and activation rule (``name_recipe_classes``). It has no references and no environment variables to expand.
-    The result keeps the deployment's other settings, such as the model path. Raise ``ValueError`` for a section that
-    the translation or the checks refuse, and for a null value of a setting that takes none.
+    ``reef.api.assembly.server.recipe_of`` builds the recipe of the result with the deployment's settings, such as
+    the model path. Raise ``ValueError`` for a section that the translation or the checks refuse, and for a null
+    value of a setting that takes none.
     """
     public: dict[str, Any] = {
         "recipe": {key: value for key, value in recipe.items() if key not in ("activation", "pipeline")}
@@ -167,13 +192,4 @@ def mounted_recipe_settings(settings: ServiceSettings, recipe: Mapping[str, Any]
     config = normalize_component_layout(config, arguments)
     reject_null_settings(config, arguments)
     config = name_recipe_classes(normalize_component_config(normalize_service_config(config), arguments))
-    mounted = service_config_from_mapping(config)
-    return dataclasses.replace(
-        settings,
-        recipe=mounted.recipe,
-        recipe_settings=mounted.recipe_settings,
-        algorithm_options=mounted.algorithm_options,
-        pipeline_settings=mounted.pipeline_settings,
-        activation_settings=mounted.activation_settings,
-        report_setting=mounted.report_setting,
-    )
+    return recipe_settings_from_mapping(config)

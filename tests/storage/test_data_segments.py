@@ -284,7 +284,6 @@ def test_a_store_without_segments_refuses_to_guess_moved_content(open_store):
 
 def test_the_deployment_gives_its_segment_store_to_the_data_store(tmp_path):
     settings = ServiceSettings(
-        recipe="recipe",
         agent_record_dir=str(tmp_path / "records"),
         artifact_repository=str(tmp_path / "artifacts.git"),
         artifact_work_dir=str(tmp_path / "work"),
@@ -299,7 +298,7 @@ def test_the_deployment_gives_its_segment_store_to_the_data_store(tmp_path):
         dispatcher.close()
     assert len(list((tmp_path / "records" / "segments").glob("*/*.jsonl"))) == 1
     with pytest.raises(ValueError, match="segment_backend"):
-        ServiceSettings(recipe="recipe", segment_backend="unknown")
+        ServiceSettings(segment_backend="unknown")
 
 
 def test_a_replaced_trajectory_goes_to_a_new_segment_and_maintain_deletes_the_old_one(

@@ -1303,7 +1303,6 @@ def test_items_survive_a_restart(open_durable_store):
 
 def deployment(tmp_path, **storage) -> ServiceSettings:
     return ServiceSettings(
-        recipe="recipe",
         agent_record_dir=str(tmp_path / "records"),
         artifact_repository=str(tmp_path / "artifacts.git"),
         artifact_work_dir=str(tmp_path / "work"),
@@ -1346,7 +1345,7 @@ def test_the_deployment_builds_the_data_store_it_names_and_closes_it(tmp_path, d
 )
 def test_the_deployment_refuses_an_invalid_data_store(data_store, reason):
     with pytest.raises(ValueError, match=reason):
-        ServiceSettings(recipe="recipe", data_store=data_store)
+        ServiceSettings(data_store=data_store)
 
 
 def test_archiving_a_scenario_never_moves_an_owners_task_files(tmp_path):

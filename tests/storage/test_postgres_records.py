@@ -7,11 +7,11 @@ from threading import Barrier
 
 import pytest
 
-from reef.api.assembly.server import _recipe_owned_settings, build_dispatcher
+from reef.api.assembly.server import build_dispatcher
 from reef.config.layout import translate_layout
 from reef.config.loading import load_config
 from reef.config.parsing import service_config_from_mapping
-from reef.config.settings import ServiceSettings, service_config_arguments
+from reef.config.settings import ServiceSettings, recipe_owned_config, service_config_arguments
 from reef.core.errors import ReefError, ScenarioDeletedError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.snapshot import SnapshotRef
@@ -118,7 +118,7 @@ def test_factory_commit_recovery_and_archive(postgres_config, tmp_path):
 )
 def test_deployment_rejects_invalid_record_backend(values):
     with pytest.raises(ValueError):
-        ServiceSettings(recipe="recipe", **values)
+        ServiceSettings(**values)
 
 
 def test_deployment_file_names_a_storage_plugin_with_its_config(tmp_path):
@@ -145,15 +145,17 @@ def test_config_interpolation_and_credentials(monkeypatch, tmp_path):
     monkeypatch.setenv("TEST_RECORD_URL", "postgresql://user:secret@example.invalid/db")
     path = tmp_path / "deployment.yaml"
     path.write_text(
-        "reef:\n  recipe: recipe\n  record_backend: postgres\n"
+        "reef:\n  record_backend: postgres\n"
         "  record_database_url: ${TEST_RECORD_URL}\n  record_database_schema: deployment_one\n"
     )
-    settings = service_config_from_mapping(load_config(path))
+    config = load_config(path)
+    settings = service_config_from_mapping(config)
     assert settings.record_database_url == "postgresql://user:secret@example.invalid/db"
     assert settings.record_database_schema == "deployment_one"
     assert "secret" not in repr(settings)
-    assert _recipe_owned_settings(settings) == {}
-    assert ServiceSettings(recipe="recipe").record_backend == "sqlite"
+    # The server's settings never reach a recipe's own config.
+    assert recipe_owned_config(config["reef"]) == {}
+    assert ServiceSettings().record_backend == "sqlite"
     with pytest.raises(ValueError) as error:
         postgres_url("secret is not a url")
     assert "secret" not in str(error.value)
@@ -203,7 +205,6 @@ def test_deployment_selects_record_backend(backend, request, tmp_path):
             "record_database_schema": schema,
         }
     settings = ServiceSettings(
-        recipe="recipe",
         agent_record_dir=str(tmp_path / "records"),
         artifact_repository=str(tmp_path / "artifacts.git"),
         artifact_work_dir=str(tmp_path / "work"),

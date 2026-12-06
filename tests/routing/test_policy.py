@@ -335,7 +335,7 @@ def started_case(tmp_path: Path, source: Path, *, resolved_image: str | None = N
         container_stop_timeout_seconds=0.05,
     )
     settings = ServiceSettings(
-        recipe="recipe", host="127.0.0.1", routing_manifest=str(source), tokens=("service",), routing_deployment=policy
+        host="127.0.0.1", routing_manifest=str(source), tokens=("service",), routing_deployment=policy
     )
     runtime = FakeRuntime(actions)
     controller = RoutingDeploymentController(

@@ -12,7 +12,7 @@ from sqlalchemy.exc import OperationalError
 from reef.api.assembly import server as assembly
 from reef.artifact import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
-from reef.config.settings import ServiceSettings
+from reef.config.settings import ServiceSettings, recipe_owned_config
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.scenario_deletes import DELETES_QUEUE
@@ -49,13 +49,14 @@ def test_retention_rejects_invalid_budgets(size):
 
 
 def test_service_config_defaults_to_twenty_gib_and_accepts_overrides():
-    defaults = service_config_from_mapping({"reef": {"recipe": "recipe"}})
+    defaults = service_config_from_mapping({"reef": {}})
     assert defaults.agent_record_retention_max_bytes == 20 * 1024**3
-    settings = service_config_from_mapping({"reef": {"recipe": "recipe", "agent_record_retention_max_bytes": 1024}})
+    section = {"agent_record_retention_max_bytes": 1024}
+    settings = service_config_from_mapping({"reef": section})
     assert settings.agent_record_retention_max_bytes == 1024
-    assert "agent_record_retention_max_bytes" not in assembly._recipe_owned_settings(settings)
+    assert "agent_record_retention_max_bytes" not in recipe_owned_config(section)
     with pytest.raises(ValueError, match="retention_max_bytes"):
-        service_config_from_mapping({"reef": {"recipe": "recipe", "agent_record_retention_max_bytes": 0}})
+        service_config_from_mapping({"reef": {"agent_record_retention_max_bytes": 0}})
 
 
 def test_service_runs_retention_retries_failure_and_stops_on_cleanup(tmp_path, monkeypatch, caplog):
@@ -79,9 +80,7 @@ def test_service_runs_retention_retries_failure_and_stops_on_cleanup(tmp_path, m
     data.create("math", [record_item(trace("expired"))])
 
     async def run():
-        app = assembly.build_app(
-            ServiceSettings(recipe="recipe", agent_record_dir=str(tmp_path), agent_record_retention_max_bytes=1)
-        )
+        app = assembly.build_app(ServiceSettings(agent_record_dir=str(tmp_path), agent_record_retention_max_bytes=1))
         runner = web.AppRunner(app)
         await runner.setup()
         try:

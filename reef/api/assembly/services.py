@@ -177,7 +177,7 @@ class HarnessApp(ServiceApp):
         dispatcher = build_dispatcher(settings, environ=environ, components=frozenset({"harness"}))
         if harness_adapter(dispatcher.live) is None:
             dispatcher.close()
-            raise ValueError(f"recipe {settings.recipe!r} evolves no harness, so it has no harness service")
+            raise ValueError("the deployment has no harness section, so it has no harness service")
         return create_harness_app(
             dispatcher,
             tokens=settings.tokens,
@@ -253,7 +253,9 @@ class TrainingApp(ServiceApp):
 
         try:
             if not components:
-                raise ValueError(f"recipe {settings.recipe!r} submits no training job, so it has no training service")
+                raise ValueError(
+                    "the deployment has no training.backend and no harness section, so it has no training service"
+                )
             coordination = open_service_coordination(settings)
             task_files = build_task_files(settings)
             data_store = build_data_store(settings, task_files)

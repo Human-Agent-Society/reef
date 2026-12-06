@@ -11,8 +11,13 @@ import yaml
 
 from reef.cli import main as cli_main
 from reef.config.loading import DeployConfigError, interpolate_environment, load_config
-from reef.config.parsing import normalize_service_config, parse_service_arguments, service_config_from_mapping
-from reef.config.settings import ServiceSettings, service_config_arguments
+from reef.config.parsing import (
+    normalize_service_config,
+    parse_service_arguments,
+    recipe_settings_from_mapping,
+    service_config_from_mapping,
+)
+from reef.config.settings import ServiceSettings, recipe_config_arguments, service_config_arguments
 from reef.deploy import inference, load_service_settings, orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_parser
 
@@ -48,22 +53,20 @@ def test_yaml_and_cli_use_the_same_field_types(name, yaml_value, cli_value):
 def test_parser_defaults_come_from_settings():
     defaults = parse_service_arguments({})
     for argument in service_config_arguments():
-        if argument.name in {"token", "recipe", "routing_deployment"}:
+        if argument.name in {"token", "routing_deployment"}:
             continue
         field = next(field for field in fields(ServiceSettings) if field.name == argument.name)
-        assert defaults[argument.name] == getattr(ServiceSettings(recipe="recipe"), field.name)
+        assert defaults[argument.name] == getattr(ServiceSettings(), field.name)
 
 
 def test_recipe_setting_has_one_flag():
-    args = build_serve_parser().parse_args(["--recipe.implementation", "custom-preset"])
-    assert args.recipe == "custom-preset"
-    with pytest.raises(SystemExit):
-        build_serve_parser().parse_args(["--recipe", "custom-preset"])
-    assert parse_service_arguments({"reef": {"recipe": "custom-preset"}})["recipe"] == "custom-preset"
+    (argument,) = (argument for argument in recipe_config_arguments() if argument.name == "recipe")
+    assert argument.flags == ("--recipe.implementation",)
+    assert recipe_settings_from_mapping({"reef": {"recipe": "custom-preset"}}).recipe == "custom-preset"
 
 
 def test_cli_beats_yaml_and_omitted_cli_leaves_yaml_value():
-    config = {"reef": {"recipe": "recipe", "port": 9123}}
+    config = {"reef": {"port": 9123}}
     assert service_config_from_mapping(config).port == 9123
     updated = _apply_overrides(config, _parse_overrides(["--reef.port", "8123"]))
     assert service_config_from_mapping(normalize_service_config(updated)).port == 8123
@@ -72,7 +75,7 @@ def test_cli_beats_yaml_and_omitted_cli_leaves_yaml_value():
 
 def test_last_cli_occurrence_of_a_flag_wins():
     overrides = _parse_overrides(["--reef.port", "7000", "--reef.port", "9000"])
-    config = _apply_overrides({"reef": {"recipe": "recipe", "port": 6000}}, overrides)
+    config = _apply_overrides({"reef": {"port": 6000}}, overrides)
     assert service_config_from_mapping(config).port == 9000
 
 
@@ -101,14 +104,14 @@ def test_declared_cli_options_reject_missing_or_unexpected_values(arguments):
 )
 def test_boolean_flags_can_enable_and_disable_yaml_settings(arguments, expected):
     config = _apply_overrides(
-        {"reef": {"recipe": "recipe", "allow_implicit_scenario_creation": not expected}}, _parse_overrides(arguments)
+        {"reef": {"allow_implicit_scenario_creation": not expected}}, _parse_overrides(arguments)
     )
     assert service_config_from_mapping(config).allow_implicit_scenario_creation is expected
 
 
 def test_empty_container_overrides_replace_yaml_values_and_survive_child_serialization():
     config = _apply_overrides(
-        {"reef": {"recipe": "recipe", "tokens": ["old"], "inference_handler_config": {"old": 1}}},
+        {"reef": {"tokens": ["old"], "inference_handler_config": {"old": 1}}},
         {"reef.tokens": "[]", "inference.handler-config": "{}"},
     )
     normalized = normalize_service_config(config)
@@ -123,7 +126,6 @@ def test_override_replaces_required_environment_reference_before_validation(monk
     config = _apply_overrides(
         {
             "reef": {
-                "recipe": "recipe",
                 "port": "${REEF_CONFIG_TEST_PORT:?}",
                 "inference_url": "http://localhost:${reef.port}",
             }
@@ -137,16 +139,15 @@ def test_override_replaces_required_environment_reference_before_validation(monk
 
 
 def test_string_lists_resolve_config_references():
-    config = {"reef": {"recipe": "recipe", "tokens": ["${auth.current}"]}, "auth": {"current": "credential"}}
+    config = {"reef": {"tokens": ["${auth.current}"]}, "auth": {"current": "credential"}}
     assert service_config_from_mapping(config).tokens == ("credential",)
 
 
 def test_non_reef_objects_and_generic_recipe_overrides_keep_their_ownership():
     config = _apply_overrides(
-        {"reef": {"recipe": "recipe"}},
+        {"reef": {}},
         {
             "training.config": '{"global_batch_size": 2}',
-            "activation": '{"module": "example:Rule"}',
             "observability.wandb": '{"enabled": false}',
             "batch_size": "4",
             "execution.services.backend": "uni",
@@ -155,9 +156,8 @@ def test_non_reef_objects_and_generic_recipe_overrides_keep_their_ownership():
     normalized = normalize_service_config(config)
     settings = service_config_from_mapping(normalized)
     assert settings.training_settings == {"global_batch_size": 2}
-    assert settings.activation_settings == {"module": "example:Rule"}
     assert settings.wandb_config == {"enabled": False}
-    assert settings.recipe_settings["batch_size"] == 4
+    assert recipe_settings_from_mapping(normalized).recipe_config["batch_size"] == 4
     assert "batch_size" not in parse_service_arguments(normalized)
     assert normalized["execution"] == {"services": {"backend": "uni"}}
 
@@ -176,7 +176,7 @@ def test_non_reef_objects_and_generic_recipe_overrides_keep_their_ownership():
 )
 def test_invalid_public_values_report_the_field_without_echoing_values(name, value):
     with pytest.raises(ValueError, match=name) as caught:
-        service_config_from_mapping({"reef": {"recipe": "recipe", name: value}})
+        service_config_from_mapping({"reef": {name: value}})
     assert "secret-invalid-integer" not in str(caught.value)
 
 
@@ -270,7 +270,7 @@ def test_invalid_cli_setting_fails_before_download_or_spawn(tmp_path, monkeypatc
 
 def test_scenario_limits_and_idle_unload_are_reef_settings():
     settings = service_config_from_mapping(
-        {"reef": {"recipe": "recipe", "scenario_idle_unload_s": 600, "max_loaded_scenarios": 4, "max_scenarios": 100}}
+        {"reef": {"scenario_idle_unload_s": 600, "max_loaded_scenarios": 4, "max_scenarios": 100}}
     )
     assert (settings.scenario_idle_unload_s, settings.max_loaded_scenarios, settings.max_scenarios) == (600, 4, 100)
     assert settings.scenario_admission is None
@@ -294,16 +294,14 @@ def test_scenario_limits_and_idle_unload_are_reef_settings():
 )
 def test_invalid_scenario_admission_settings_are_refused(values, message):
     with pytest.raises(ValueError, match=message):
-        service_config_from_mapping({"reef": {"recipe": "recipe", **values}})
+        service_config_from_mapping({"reef": {**values}})
 
 
 def test_a_routing_manifest_is_none_or_a_non_empty_path() -> None:
     with pytest.raises(ValueError, match="routing_manifest must be a non-empty path"):
-        ServiceSettings(recipe="recipe", routing_manifest="")
+        ServiceSettings(routing_manifest="")
     # The public reader takes a blank value, such as an unset environment reference, as not supplied.
-    assert (
-        service_config_from_mapping({"reef": {"recipe": "recipe", "routing_manifest": " "}}).routing_manifest is None
-    )
+    assert service_config_from_mapping({"reef": {"routing_manifest": " "}}).routing_manifest is None
 
 
 def write_config(path: Path, config: dict) -> Path:

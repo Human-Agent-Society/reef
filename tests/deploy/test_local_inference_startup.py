@@ -269,7 +269,6 @@ def test_backend_definition_controls_launch_without_backend_specific_code(monkey
     )
     config = {"reef": {"model_path": "org/model"}}
     settings = ServiceSettings(
-        recipe="recipe",
         model_path="org/model",
         inference_backend="example",
         tensor_parallel_size=2,
@@ -296,7 +295,6 @@ def test_vllm_backend_launches_the_openai_server_with_native_options():
 
     config = {"reef": {"model_path": "org/model"}}
     settings = ServiceSettings(
-        recipe="recipe",
         model_path="org/model",
         inference_backend="vllm",
         tensor_parallel_size=2,

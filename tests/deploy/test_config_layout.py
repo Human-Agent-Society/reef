@@ -21,7 +21,6 @@ from reef.config.layout import (
 )
 from reef.config.loading import DeployConfigError, load_config
 from reef.config.parsing import mounted_recipe_settings, normalize_service_config, service_config_from_mapping
-from reef.config.settings import ServiceSettings
 from reef.core.activation import ActivationRule
 from reef.core.reports import report_class_for
 from reef.deploy import orchestrator
@@ -223,8 +222,8 @@ def test_null_is_kept_for_optional_fields(tmp_path):
 
 
 def mounted(recipe):
-    """The settings of a deployment of the model ``/models/demo`` that mounts the recipe object ``recipe``."""
-    return mounted_recipe_settings(ServiceSettings(model_path="/models/demo"), recipe)
+    """The settings of the recipe object ``recipe`` that a scenario mounts."""
+    return mounted_recipe_settings(recipe)
 
 
 def test_a_mounted_recipe_refuses_null_for_a_field_that_takes_no_null():
@@ -622,7 +621,7 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_deployment_
             }
         },
     }
-    components = mounted(recipe).recipe_settings["components"]
+    components = mounted(recipe).recipe_config["components"]
     assert components["weights"]["report"] == "reef.core.reports.teacher_context:TeacherContextReport"
     assert "report" not in components["records"]
     assert components["weights"]["config"]["pipeline"] == {

@@ -10,7 +10,7 @@ from tests.support.config_helpers import mounted_deployment
 from tests.support.task_service_stubs import generator_state
 
 from recipes.beta.continual_envs import TrafficTaskGenerator
-from reef.config.parsing import service_config_from_mapping
+from reef.config.parsing import recipe_settings_from_mapping
 from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "recipes/beta/continual_envs/examples/terminalworld/serve.yaml"
@@ -29,7 +29,7 @@ def test_the_example_waits_for_whole_windows_of_traffic_and_builds_its_generator
     }
     for name, value in environ.items():
         monkeypatch.setenv(name, value)
-    stage = service_config_from_mapping(mounted_deployment(EXAMPLE)).pipeline_settings["samples"]["config"]
+    stage = recipe_settings_from_mapping(mounted_deployment(EXAMPLE)).pipeline_settings["samples"]["config"]
     # The generator process of the deployment's generator section, at its default host and port.
     assert stage["generator-url"] == "http://127.0.0.1:8910"
     settings = GeneratedTaskSettings.parse(stage, plugin_class=GeneratedTaskSamples)

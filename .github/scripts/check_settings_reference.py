@@ -29,7 +29,7 @@ import reef
 from reef.artifact.git_lfs import GitLFSSettings
 from reef.artifact.sources import S3ReaderSettings
 from reef.config.layout import deployment_config_arguments, public_name, translate_layout
-from reef.config.settings import service_config_arguments
+from reef.config.settings import recipe_config_arguments, service_config_arguments
 from reef.deploy.generator import GeneratorSettings
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.executor.config import ExecutorSettings, WorkerResources
@@ -292,6 +292,7 @@ DERIVED_DEFAULTS = {"inference.retry-timeout-s": "``inference.timeout-s``"}
 #: Settings classes that the page does not list, each with the reason.
 EXCLUDED = {
     "reef.config.settings.ServiceSettings": "its fields are the top-level keys, listed by their public paths",
+    "reef.config.settings.RecipeSettings": "its fields are the top-level keys of the recipe file, by public paths",
     "reef.config.layout.DeploymentSettings": "its fields are top-level keys of the reef section",
     "reef.recipe.base.Recipe": "listed with WeightTrainingRecipe, which inherits its fields",
     "reef.samples.assembly.SampleAssemblySettings": "the base of DistillSamplesSettings",
@@ -402,7 +403,7 @@ def top_level_rows() -> dict[str, list[str]]:
     """The rows of the top-level keys, by first segment, in declaration order."""
     seeds = translate_layout({})
     rows: dict[str, list[str]] = {}
-    for argument in (*service_config_arguments(), *deployment_config_arguments()):
+    for argument in (*service_config_arguments(), *recipe_config_arguments(), *deployment_config_arguments()):
         key = public_name(argument)
         default = lookup(seeds, argument.path)
         if default is dataclasses.MISSING and not argument.required:
