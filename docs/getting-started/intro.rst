@@ -16,8 +16,7 @@ per run. You choose how Reef learns from those reports with a recipe.
 Start here
 ----------
 
-#. `Install Reef <installation.rst>`__. A laptop is enough to record calls; training weights needs GPUs or a
-   Tinker key.
+#. `Quickstart <quickstart.rst>`__: record your first model call and report on a laptop, with no GPU. Five minutes.
 #. `How Reef works <concepts.rst>`__: the five ideas, and which file sets what. Five minutes.
 #. Choose your path:
 
@@ -50,6 +49,7 @@ Start here
 Look things up
 --------------
 
+- `Install Reef <installation.rst>`__: the server, the GPU image for training, or the client only.
 - `The deployment file <../reference/configuration.rst>`__ and `The recipe file <../reference/configuration-recipe.rst>`__:
   what each file holds.
 - `Settings <../reference/configuration-settings.rst>`__: every key, with its type and default.

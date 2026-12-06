@@ -62,6 +62,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     title: "Getting Started",
     files: [
       "getting-started/intro.rst",
+      "getting-started/quickstart.rst",
       "getting-started/installation.rst",
       "getting-started/concepts.rst",
     ],
@@ -537,6 +538,8 @@ function tableOfContents(html: string) {
 const docDescriptions: Partial<Record<string, string>> = {
   "getting-started/intro":
     "Train model weights or update an agent's harness from feedback.",
+  "getting-started/quickstart":
+    "Record a model call and a report on a laptop, with no GPU.",
   "getting-started/installation":
     "Install the service, GPU training image, or client.",
   "user-guide/use-reef":

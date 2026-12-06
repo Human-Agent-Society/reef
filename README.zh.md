@@ -37,25 +37,37 @@ Reef 根据这些反馈训练模型权重或 Agent harness（提示词、规则�
 
 ## ⚡ 五分钟看到效果
 
-你需要 Python 3.12 或更新版本、[uv](https://docs.astral.sh/uv/)、`git-lfs` 和一个 OpenAI API key，不需要 GPU。从源码检出启动 Reef，放在 OpenAI 前面：
+你需要 Python 3.12 或更新版本、[uv](https://docs.astral.sh/uv/)、`git-lfs`，以及一个 OpenAI API key 或
+[Ollama](https://ollama.com)（`--model ollama/<model>`，不需要 key）。不需要 GPU。把 Reef 启动在模型前面：
 
 ```bash
+git lfs install
 git clone https://github.com/Human-Agent-Society/reef.git && cd reef
 uv venv && source .venv/bin/activate && uv pip install -e .
 export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
 reef serve --model openai/gpt-4o-mini
 ```
 
-在第二个终端中，把下文“使用 Reef”第 3 步的 Python 客户端保存为 `client.py`。运行它，然后查看 Reef 记录的内容：
+在第二个终端中，使用同一个 `REEF_TOKEN`，创建一个 scenario，并通过 Reef 调用模型：
 
 ```bash
-export REEF_TOKEN=reef-local MODEL_PATH=gpt-4o-mini
-python client.py          # one model call through Reef, and one report on it
-curl -H "Authorization: Bearer $REEF_TOKEN" http://127.0.0.1:8900/reef/scenarios/hello-reef/records
+H="Authorization: Bearer $REEF_TOKEN"
+curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" -d '{"name": "hello"}'
+curl -i http://127.0.0.1:8900/v1/chat/completions -H "$H" -H "x-reef-scenario: hello" \
+  -H "content-type: application/json" -d '{"model": "active", "messages": [{"role": "user", "content": "Hi"}]}'
 ```
 
-你会看到两条记录：模型调用和你的 report，二者通过这次调用的回执关联。该 scenario 没有挂载 recipe，所以 Reef
-暂时不训练。如需训练，请继续阅读“使用 Reef”。
+响应头 `x-reef-agent-record-id` 是这次调用的**回执**。如果返回 `inference_starting`，请一秒后再发一次。用回执对这次调用发送
+report，然后查看 Reef 记录的内容：
+
+```bash
+curl http://127.0.0.1:8900/reef/report -H "$H" -H "x-reef-scenario: hello" \
+  -H "content-type: application/json" -d '{"score": 1.0, "references": ["<the receipt>"]}'
+curl http://127.0.0.1:8900/reef/scenarios/hello/records -H "$H"
+```
+
+你会看到两条记录：这次调用，以及通过回执关联到它的 report。该 scenario 没有挂载 recipe，所以 Reef 暂时不训练。
+[Quickstart](docs/getting-started/quickstart.rst) 逐步解释每一步；如需训练，请继续阅读“使用 Reef”。
 
 ## 📰 最新动态
 

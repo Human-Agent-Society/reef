@@ -40,27 +40,38 @@ your GPUs with Slime and SGLang or on Tinker, or evolve a harness with only a mo
 
 ## ⚡ See it work in five minutes
 
-You need Python 3.12 or newer, [uv](https://docs.astral.sh/uv/), `git-lfs` and an OpenAI API key. No GPU. Start Reef
-in front of OpenAI, from a source checkout:
+You need Python 3.12 or newer, [uv](https://docs.astral.sh/uv/), `git-lfs`, and an OpenAI API key or
+[Ollama](https://ollama.com) (`--model ollama/<model>`, no key). No GPU. Start Reef in front of the model:
 
 ```bash
+git lfs install
 git clone https://github.com/Human-Agent-Society/reef.git && cd reef
 uv venv && source .venv/bin/activate && uv pip install -e .
 export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
 reef serve --model openai/gpt-4o-mini
 ```
 
-In a second terminal, save the Python client of step 3 of Using Reef (below) as `client.py`. Run it, then read what
-Reef recorded:
+In a second terminal, with the same `REEF_TOKEN`, create a scenario and call the model through Reef:
 
 ```bash
-export REEF_TOKEN=reef-local MODEL_PATH=gpt-4o-mini
-python client.py          # one model call through Reef, and one report on it
-curl -H "Authorization: Bearer $REEF_TOKEN" http://127.0.0.1:8900/reef/scenarios/hello-reef/records
+H="Authorization: Bearer $REEF_TOKEN"
+curl http://127.0.0.1:8900/reef/scenarios -H "$H" -H "content-type: application/json" -d '{"name": "hello"}'
+curl -i http://127.0.0.1:8900/v1/chat/completions -H "$H" -H "x-reef-scenario: hello" \
+  -H "content-type: application/json" -d '{"model": "active", "messages": [{"role": "user", "content": "Hi"}]}'
 ```
 
-You see two records: the model call and your report, linked by the call's receipt. The scenario mounts no recipe, so
-Reef trains nothing yet. To train, continue with Using Reef.
+The response header `x-reef-agent-record-id` is the **receipt** of the call. If the answer is `inference_starting`,
+send the call again a second later. Report on the call with its receipt, and read what Reef recorded:
+
+```bash
+curl http://127.0.0.1:8900/reef/report -H "$H" -H "x-reef-scenario: hello" \
+  -H "content-type: application/json" -d '{"score": 1.0, "references": ["<the receipt>"]}'
+curl http://127.0.0.1:8900/reef/scenarios/hello/records -H "$H"
+```
+
+You see two records: the call, and your report linked to it by the receipt. The scenario mounts no recipe, so Reef
+trains nothing yet. [Quickstart](docs/getting-started/quickstart.rst) explains each step; to train, continue with
+Using Reef.
 
 ## 📰 News
 
