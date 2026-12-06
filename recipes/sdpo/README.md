@@ -5,8 +5,8 @@ questions that it answers several times. The correct attempts become teachers fo
 from its own successes, with no demonstrations. The reference implementation is
 [lasgroup/SDPO](https://github.com/lasgroup/SDPO) at `7c457fc1b1f6`.
 
-- **You will:** train Qwen3-8B on the Chemistry split of SciKnowEval, 32 questions eight times per step, and score the
-  test split every five steps.
+- **You will:** train Qwen3-8B on one of the five tasks of Table 3 of the paper, 32 questions eight times per step, and
+  score the test split every five steps.
 - **You need:**
   - The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
   - Docker and `uv` on the host: the example's stage runs in a task container.
@@ -21,7 +21,8 @@ cd recipes/sdpo/examples/sciknoweval
 ```
 
 When the rollout ends, `run.py` prints `rollout ...:` and its rewards. To check the stack first, run
-`SDPO_STEPS=2 ./run.sh`. [SDPO on SciKnowEval Chemistry](examples/sciknoweval/README.md) gives the protocol.
+`SDPO_STEPS=2 ./run.sh`. `SDPO_TASK` chooses one of the five tasks of Table 3 of the paper; `chemistry` is the
+default. [SDPO on SciKnowEval and tool use](examples/sciknoweval/README.md) gives the tasks and the protocol.
 
 ## What it trains
 
@@ -104,7 +105,7 @@ sdpo/
     algorithm.py         training service: SDPO's settings; a sample's row holds its teacher sequence and weight
     worker.py            GPU workers: the self-teacher's pass before each step, and the loss of each step
   examples/
-    sciknoweval/         the Chemistry split of SciKnowEval on Qwen3-8B
+    sciknoweval/         the five tasks of Table 3 on Qwen3-8B: four SciKnowEval domains and tool use
 ```
 
 The tests are in [`tests/recipes/sdpo/`](../../tests/recipes/sdpo/).

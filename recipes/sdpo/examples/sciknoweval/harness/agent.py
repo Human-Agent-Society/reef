@@ -1,4 +1,4 @@
-"""One Harbor trial, one SDPO run on Chemistry: the stage runner in the task container.
+"""One Harbor trial, one SDPO run on the task ``SDPO_TASK`` names: the stage runner in the task container.
 
 The agent makes no model calls of its own. ``stage.py`` in the task's image
 samples, reports and waits for training against the Reef server on the host,
@@ -23,7 +23,7 @@ from harbor.models.agent.context import AgentContext
 #: The runner the task image ships; its output streams into the trial's agent log.
 STAGE_COMMAND = (
     "bash -c 'set -o pipefail; mkdir -p /logs/agent; "
-    "python3 /opt/chemistry/stage.py 2>&1 | tee -a /logs/agent/stage.log'"
+    "python3 /opt/sdpo/stage.py 2>&1 | tee -a /logs/agent/stage.log'"
 )
 #: Host variables forwarded into the container: the run's settings and how to reach Reef.
 FORWARDED_PREFIXES = ("SDPO_", "REEF_")

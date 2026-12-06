@@ -5,7 +5,7 @@ author_name = "Reef"
 benchmark = "sdpo-sciknoweval"
 difficulty = "hard"
 category = "reinforcement-learning"
-tags = ["reef", "harbor", "sdpo", "sciknoweval", "chemistry"]
+tags = ["reef", "harbor", "sdpo", "sciknoweval", "tooluse"]
 
 [verifier]
 # The verifier reads the run's curve; no model calls happen here.
@@ -13,8 +13,8 @@ timeout_sec = 300.0
 
 [agent]
 # Every step is a 32x8 sampling grid, one optimizer step and a weight snapshot,
-# with an avg@16 evaluation of 210 questions every five steps; the harness runs
-# the whole run as one exec inside this container.
+# with an avg@16 evaluation of the test split every five steps; the harness
+# runs the whole run as one exec inside this container.
 timeout_sec = 172800.0
 
 [environment]
