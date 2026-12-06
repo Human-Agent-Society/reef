@@ -1,21 +1,11 @@
 # Minimal recipe
 
-The smallest complete recipe. Copy it to start a new recipe:
-[Write a recipe](../../docs/developer-guide/write-a-recipe.rst) explains it step by step.
+The smallest complete recipe. It fine-tunes the served model on the agent runs that pass your own check, such as a
+test suite. Copy it to start a new recipe: [Write a recipe](../../docs/developer-guide/write-a-recipe.rst) explains
+it step by step.
 
-## What it trains
-
-The served model's weights, with supervised fine-tuning on the agent runs that pass a check of the client.
-A client reports every run, with the last call of the run and the score of its check.
-Each run that scores at least `min-score` becomes one sample. Each job trains every reply of the served model in its
-runs, with cross-entropy (the built-in `sft` algorithm).
-
-## When to use it
-
-- As the starting point of a new recipe.
-- To train on the runs that pass a check of your own, such as a test suite (rejection-sampling fine-tuning).
-
-To train on target responses that you write, use [SFT](../../docs/user-guide/recipes/sft.rst).
+- **You will:** send runs until four pass, and see Reef train and serve a new version of the model.
+- **You need:** two GPUs in the Reef GPU image, or a Tinker account.
 
 ## Requirements
 
@@ -37,8 +27,8 @@ export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
 reef serve -c recipes/minimal/examples/slime/serve.yaml    # or examples/tinker/serve.yaml
 ```
 
-When `/healthz` answers, mount the recipe file beside the deployment file on the client's scenario, `demo`, and
-run the client, in a second terminal:
+When `/healthz` answers, open a second terminal. Mount the recipe file beside the deployment file on the client's
+scenario, `demo`, and run the client:
 
 ```bash
 export REEF_TOKEN=reef-local
@@ -48,6 +38,21 @@ python recipes/minimal/examples/client.py
 
 The client sends runs until four have scored 1, and prints `a new version serves` when Reef has trained them.
 [Use Reef](../../docs/user-guide/use-reef.rst) goes through each step.
+
+## What it trains
+
+The served model's weights, with supervised fine-tuning on the agent runs that pass a check of the client.
+A client reports every run, with the last call of the run and the score of its check.
+
+Each run that scores at least `min-score` becomes one sample. Each job trains every reply of the served model in its
+runs, with cross-entropy (the built-in `sft` algorithm).
+
+## When to use it
+
+- As the starting point of a new recipe.
+- To train on the runs that pass a check of your own, such as a test suite (rejection-sampling fine-tuning).
+
+To train on target responses that you write, use [SFT](../../docs/user-guide/recipes/sft.rst).
 
 ## Configuration
 

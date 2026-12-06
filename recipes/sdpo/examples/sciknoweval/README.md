@@ -1,15 +1,82 @@
 # SDPO on SciKnowEval Chemistry
 
-This example trains Qwen3-8B on the Chemistry split of SciKnowEval with the
-`sdpo` recipe (`recipes/sdpo/`). Each step samples 32 questions eight times
-through Reef and scores every attempt. An attempt is distilled toward a
-teacher that read a correct attempt at the same question. Every five steps
-the served model is scored on the test split and that series is the learning
-curve.
+This example trains Qwen3-8B on the Chemistry split of SciKnowEval with the [`sdpo` recipe](../../README.md). Each
+step samples 32 questions eight times through Reef and scores every attempt. Each attempt is distilled toward a
+teacher that read a correct attempt at the same question.
 
-The data, the prompts, the scoring rule and the training settings come from
-the reference implementation ([lasgroup/SDPO](https://github.com/lasgroup/SDPO)
-at `7c457fc1b1f6`), which the task image clones.
+- **You will:** train the model and get its learning curve: the score of the served model on the test split every
+  five steps.
+- **You need:** eight GPUs with the GPU environment of
+  [Evolve your model](../../../../docs/user-guide/evolve-your-model.rst), Docker for the task container, and `uv`.
+
+The data, the prompts, the scoring rule and the training settings come from the reference implementation
+([lasgroup/SDPO](https://github.com/lasgroup/SDPO) at `7c457fc1b1f6`), which the task image clones.
+
+## Setup (once)
+
+On the host:
+
+```bash
+pip install uv
+hf download Qwen/Qwen3-8B --local-dir ~/models/Qwen3-8B
+```
+
+## Run
+
+```bash
+cd recipes/sdpo/examples/sciknoweval
+./run.sh
+```
+
+`run.sh` does these steps:
+
+1. It starts the stack from `serve.yaml` and waits for it. The stack takes eight GPUs: four for the actor and four
+   for the serving engines.
+2. It mounts `recipe.yaml` on the rollout's scenario (`REEF_SCENARIO`, `sdpo-chemistry`).
+3. It runs the rollout. When the rollout ends, `run.py` prints `rollout ...:` and its rewards.
+
+The state of the run goes to `work/`.
+
+## The protocol
+
+The split has 1890 training questions and 210 test questions. A question has four options and a system prompt that
+asks for the answer letter inside `<answer>` tags. An attempt is correct when the letter in its last `<answer>` tags
+is the dataset's.
+
+Each training step:
+
+- samples 32 questions eight times each, at temperature 1, with thinking off;
+- takes one optimizer step on the grid at learning rate 1e-5;
+- gives the teacher the question with the first correct attempt of another rollout appended. The teacher scores the
+  attempt's own tokens. An attempt whose question no other rollout got right stays in the step with weight 0.
+
+The teacher is a copy of the weights that moves 5% toward the policy after every step. The loss is the
+Jensen-Shannon divergence over the student's top 100 tokens plus one bucket for the rest of the vocabulary, with
+per-token importance weights capped at 2.
+
+Every five steps (`SDPO_EVAL_EVERY`), the test split is scored at temperature 0.6, with `SDPO_EVAL_SAMPLES` samples
+per question (16 by default; the recorded run used eight). Evaluation samples are never reported, so they never
+train.
+
+The schedule runs at most 30 epochs (`SDPO_EPOCHS`). `SDPO_STEPS` sets the most steps; the recorded run
+took 100 steps.
+
+## Results
+
+![Test avg@8 against optimizer steps](results/2026-09-28-chemistry-qwen3-8b/learning_curve.png)
+
+One run of 100 steps with seed 42. The actor and the serving engines ran on
+separate GPUs.
+
+Test accuracy goes from 41.2% to 66.2% in 15 steps and to 74.4% at step 75.
+It stays between 72% and 74% from step 40 on and ends at 71.7%.
+
+The rollouts stay diverse and the answer format holds through the run. A
+question seen a second time is answered as well as the rest of the grid, so
+the gain is not memorization. Responses shorten from 471 to 216 tokens on the
+test split, and the model answers A less often than the split does.
+
+## Files
 
 ```text
 run.sh                          starts the Reef stack and runs the rollout
@@ -28,62 +95,3 @@ serve.yaml                      the training stack: Qwen3-8B on four GPUs
 recipe.yaml                     the sdpo recipe, which run.sh mounts on the rollout's scenario
 results/                        the learning curve of the recorded run
 ```
-
-## The protocol
-
-The split has 1890 training questions and 210 test questions. A question
-has four options and a system prompt that asks for the answer letter inside
-`<answer>` tags. An attempt is correct when the letter in its last
-`<answer>` tags is the dataset's.
-
-A step samples 32 questions eight times each at temperature 1 and takes one
-optimizer step on the grid at learning rate 1e-5. The teacher reads the
-question with the first correct attempt by another rollout appended and
-scores the attempt's own tokens. An attempt whose question no other rollout
-got right stays in the step with weight 0. The teacher is a copy of the
-weights that moves 5% toward the policy after every step. The loss is the
-Jensen-Shannon divergence over the student's top 100 tokens plus one bucket
-for the rest of the vocabulary, with per-token importance weights capped at
-2. Thinking is off.
-
-The test split is scored every five steps at temperature 0.6 with eight
-samples per question. Evaluation samples are never reported, so they never
-train.
-
-## Setup (once)
-
-The training stack needs the GPU environment described in
-[Evolve your model](../../../../docs/user-guide/evolve-your-model.rst). The
-task container needs Docker. On the host:
-
-```bash
-pip install uv
-hf download Qwen/Qwen3-8B --local-dir ~/models/Qwen3-8B
-```
-
-## Run
-
-```bash
-cd recipes/sdpo/examples/sciknoweval
-./run.sh
-```
-
-`run.sh` starts the stack from `serve.yaml`, waits for it, mounts
-`recipe.yaml` on the rollout's scenario (`REEF_SCENARIO`, `sdpo-chemistry`)
-and runs the rollout. The stack takes eight GPUs: four for the actor and four for the
-serving engines. The run's state goes to `work/`.
-
-## Results
-
-![Test avg@8 against optimizer steps](results/2026-09-28-chemistry-qwen3-8b/learning_curve.png)
-
-One run of 100 steps with seed 42. The actor and the serving engines ran on
-separate GPUs.
-
-Test accuracy goes from 41.2% to 66.2% in 15 steps and to 74.4% at step 75.
-It stays between 72% and 74% from step 40 on and ends at 71.7%.
-
-The rollouts stay diverse and the answer format holds through the run. A
-question seen a second time is answered as well as the rest of the grid, so
-the gain is not memorization. Responses shorten from 471 to 216 tokens on the
-test split, and the model answers A less often than the split does.

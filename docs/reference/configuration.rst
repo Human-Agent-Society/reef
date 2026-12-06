@@ -1,18 +1,14 @@
 The deployment file
 ===================
 
-The deployment file sets the parts of Reef that do not change while it runs: the server, the model, the training
-backend, the harness, storage and the processes. ``reef serve -c serve.yaml`` reads it once, at startup. To change
-it, stop Reef, edit the file and start Reef again. See the `settings reference <configuration-settings.rst>`__ for
-all keys, types and defaults.
+The deployment file, such as ``serve.yaml``, sets what Reef runs: the server, the model, the training backend, the
+harness, storage and the processes. This page shows a minimal file, lists its sections, and explains how Reef reads
+its values. The `settings reference <configuration-settings.rst>`__ lists every key, with its type and default.
 
-The deployment file holds no recipe. Each scenario mounts its recipe from a separate recipe file, while Reef runs
-(`The recipe file <configuration-recipe.rst>`__).
-
-A typical file
+A minimal file
 --------------
 
-Save this deployment file as ``serve.yaml`` to connect a local Reef server to a hosted model.
+This deployment file (``serve.yaml``) connects a local Reef server to a hosted model:
 
 .. code:: yaml
 
@@ -21,8 +17,20 @@ Save this deployment file as ``serve.yaml`` to connect a local Reef server to a 
      upstream-api-key: ${REEF_UPSTREAM_API_KEY:?}
      upstream-model: gpt-4o
 
-Set your provider key and run ``reef serve -c serve.yaml``. Use ``--print-config`` to inspect settings before startup.
-For local inference, use ``inference.model-path`` with the engine and GPU-enabled PyTorch installed. Remove upstream URL and model settings.
+Set your provider key and start Reef:
+
+.. code:: bash
+
+   export REEF_UPSTREAM_API_KEY=sk-...
+   reef serve -c serve.yaml
+
+For local inference, remove the upstream keys and set ``inference.model-path``. Local inference needs the engine
+and GPU-enabled PyTorch.
+
+Reef reads the file once, at startup. To change it, stop Reef, edit the file and start Reef again.
+
+The deployment file holds no recipe. Each scenario mounts its recipe from a separate recipe file, while Reef runs
+(`The recipe file <configuration-recipe.rst>`__).
 
 The sections
 ------------
@@ -66,21 +74,31 @@ recipe file, and mount it on a scenario (`Mount a recipe on a scenario
 What the deployment declares
 ----------------------------
 
-The sections decide the components that a recipe can train, and how the deployment serves:
+The sections decide which components a recipe can train, and how the deployment serves:
 
 - The deployment trains weights only when it sets ``training.backend``. There is no default backend.
 - The deployment has a harness component only when it has a ``harness`` section.
 - A deployment without ``training.backend`` serves through ``inference.runtime`` when it sets one (``type:
   inference_proxy``, ``tinker`` or another registered type). Otherwise it serves through the proxy to
-  ``inference.upstream-url``. A deployment with ``training.backend`` selects its serving with ``inference.serving``.
+  ``inference.upstream-url``.
+- A deployment with ``training.backend`` selects its serving with ``inference.serving``.
 
 A scenario that mounts no recipe keeps its records and trains nothing, whatever the deployment declares.
 
 How Reef reads values
 ---------------------
 
-Command-line flags override file values, then environment fallbacks, then defaults. The last repeated flag wins.
-Without a file, Reef reads ``REEF_UPSTREAM_URL``, ``REEF_UPSTREAM_MODEL``, ``REEF_UPSTREAM_API_KEY`` and ``REEF_TOKEN``.
+Reef takes each value from the first source that sets it:
+
+#. a command-line flag (the last repeated flag wins);
+#. the deployment file;
+#. an environment fallback;
+#. the default.
+
+Without a file, Reef reads ``REEF_UPSTREAM_URL``, ``REEF_UPSTREAM_MODEL``, ``REEF_UPSTREAM_API_KEY`` and
+``REEF_TOKEN``.
+
+Rules for values:
 
 - A flag uses the path of a deployment key, such as ``--inference.model-path``. Flags take deployment keys only: set
   recipe keys in the recipe file.
@@ -89,5 +107,23 @@ Without a file, Reef reads ``REEF_UPSTREAM_URL``, ``REEF_UPSTREAM_MODEL``, ``REE
 - Pass lists and objects as quoted JSON or YAML on the command line. Use ``--no-<path>`` to disable a boolean option.
 - Use the spelling in the settings reference. Some nested sections require underscores.
 
+Check a file before you start
+-----------------------------
+
+``reef serve -c serve.yaml --print-config`` prints each resolved value and its source, and exits without starting
+processes:
+
+.. code:: text
+
+   resolved settings:
+     reef.port = 8900  (file)
+     inference.upstream-url = https://api.openai.com  (file)
+     inference.upstream-api-key = ****  (file)
+     training.backend = null  (default)
+
 Reef masks secret fields in ``--print-config``. Credentials embedded in ordinary URLs can still appear.
-An invalid configuration exits with status 2. A failed startup exits with status 1 and identifies the process and the log directory.
+
+When Reef cannot start:
+
+- An invalid configuration exits with status 2.
+- A failed startup exits with status 1, and names the process and the log directory.

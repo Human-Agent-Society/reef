@@ -1,29 +1,13 @@
 # SDPO
 
-Self-Distillation Policy Optimization ([arXiv:2601.20802](https://arxiv.org/abs/2601.20802)) samples each question
-several times and makes the correct attempts teachers for the others. The reference implementation is
+Self-Distillation Policy Optimization ([arXiv:2601.20802](https://arxiv.org/abs/2601.20802)) trains the served model on
+questions that it answers several times. The correct attempts become teachers for the others, so the model learns
+from its own successes, with no demonstrations. The reference implementation is
 [lasgroup/SDPO](https://github.com/lasgroup/SDPO) at `7c457fc1b1f6`.
 
-## What it trains
-
-The served model's weights, on the student's own tokens. Each report gives an attempt's receipt, its score and its
-place in the step's grid of questions (`group`) and attempts (`rollout`):
-
-```json
-{"references": ["<inference receipt>"], "score": 1.0, "metadata": {"step": 3, "group": 12, "rollout": 5}}
-```
-
-The teacher is the served model that reads the question with a correct sibling's response. The student reads the
-question alone. The `sdpo` loss is the Jensen-Shannon divergence over the student's top 100 tokens, plus one bucket
-for the rest of the vocabulary. One complete grid is one job and one optimizer step. An attempt without a correct
-sibling has weight 0, but stays in the step's mean.
-
-## When to use it
-
-- Each question gets several scored attempts, and some of them succeed.
-
-For one scored attempt per prompt, use [SAO](../sao/README.md). To learn from demonstrations, use
-[SDFT](../sdft/README.md).
+- **You will:** train Qwen3-8B on the Chemistry split of SciKnowEval, 32 questions eight times per step, and score the
+  test split every five steps.
+- **You need:** eight GPUs with the Slime GPU environment, Docker, and `uv`.
 
 ## Requirements
 
@@ -39,8 +23,33 @@ cd recipes/sdpo/examples/sciknoweval
 ./run.sh
 ```
 
-[SDPO on SciKnowEval Chemistry](examples/sciknoweval/README.md) samples 32 questions eight times per step and scores
-the test split every five steps. `SDPO_STEPS=2 ./run.sh` checks the stack.
+When the rollout ends, `run.py` prints `rollout ...:` and its rewards. To check the stack first, run
+`SDPO_STEPS=2 ./run.sh`. [SDPO on SciKnowEval Chemistry](examples/sciknoweval/README.md) gives the protocol.
+
+## What it trains
+
+The served model's weights, on the student's own tokens. Each report gives an attempt's receipt, its score and its
+place in the step's grid of questions (`group`) and attempts (`rollout`):
+
+```json
+{"references": ["<inference receipt>"], "score": 1.0, "metadata": {"step": 3, "group": 12, "rollout": 5}}
+```
+
+The teacher is the served model that reads the question with a correct sibling's response. The student reads the
+question alone. The `sdpo` loss is the Jensen-Shannon divergence over the student's top 100 tokens, plus one bucket
+for the rest of the vocabulary.
+
+One complete grid is one job and one optimizer step. An attempt without a correct
+sibling has weight 0, but stays in the step's mean.
+
+## When to use it
+
+- Each question gets several scored attempts, and some of them succeed.
+
+Use another recipe for other feedback:
+
+- One scored attempt per prompt: [SAO](../sao/README.md).
+- Demonstrations: [SDFT](../sdft/README.md).
 
 ## Configuration
 
@@ -55,9 +64,9 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configu
 - `recipe.jobs.success-reward-threshold`: the score of a correct attempt (0.5 by default). `recipe.jobs` also
   chooses the demonstration and the environment feedback ([`SDPODemonstrationSettings`](jobs.py)).
 - `recipe.algorithm`: the options of the
-  [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py), each the Slime flag `sdpo-<name>`.
-  SDPO's method is `teacher: self` with `top-k-source: student` and `top-k-distribution: tail`. With another
-  value of these, or a `top-k` of 0, the workers run the general hooks of the distillation base.
+  [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py). Each is the Slime flag
+  `sdpo-<name>`. SDPO's method is `teacher: self` with `top-k-source: student` and `top-k-distribution: tail`. With
+  another value of these, or a `top-k` of 0, the workers run the general hooks of the distillation base.
 - The recipe refuses a `recipe.config.optimization` section.
 
 Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):

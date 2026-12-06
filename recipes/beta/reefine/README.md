@@ -1,42 +1,24 @@
 # Reefine
 
-A beta harness evolution recipe that refines a coding harness from plain-language requests. It stays in
-`recipes/beta/` until it has complete, reproducible results
-([RFC #938](https://github.com/Human-Agent-Society/reef/issues/938)).
+Reefine changes a coding harness from plain-language requests, such as "reproduce a bug with a failing test first".
+Each request becomes a new harness tree with a design and a review that a person reads, and a person activates each
+tree that changes an extension. The recipe is beta: it stays in `recipes/beta/` until it has complete, reproducible
+results ([RFC #938](https://github.com/Human-Agent-Society/reef/issues/938)).
 
-## What it trains
-
-The harness: skills, rules, agent commands and, on pi, extensions. Each request (`POST /reef/train`) starts one job.
-On pi, where the host can isolate it, a pi coding agent edits the job's tree, checks it, runs the changed harness in
-trials, and stops. Otherwise the served model writes a design and the files, and a second call reviews them against
-the request, up to three answers. A job without a request learns one skill from its reports; the method reads each
-report as a failure. The evaluation runs a health task: it checks that the tree still works, not that the change
-does what was asked. The job page shows the design and the review, and a person activates each tree that changes an
-extension. [`recipe.py`](recipe.py) names the class of each Reef service, and [`algorithm.py`](algorithm.py),
-[`agent.py`](agent.py) and [`answer.py`](answer.py) describe the job.
-
-## When to use it
-
-- To turn a person's instructions into harness changes that the person reviews.
-- On pi for extensions; on claude, codex, opencode, hermes, dsh and terminus for rules, skills, commands and config.
-
-To improve a harness on fixed tasks with a scorer, use [GEPA](../../gepa/README.md) or
-[Meta-Harness](../../meta_harness/README.md). To learn from sessions without requests, use
-[ACE](../../ace/README.md) or [ReasoningBank](../../reasoning_bank/README.md).
-
-## Requirements
-
-- A Reef checkout, with `PYTHONPATH` set to it: the recipe is not in the `reef-infra` wheel. Node.js, npm, `rg` and
-  `fd` for pi; Reef installs its pinned pi at startup when `harness.binary` is unset.
-- A model endpoint with tool calls: Chat Completions, Responses or Anthropic. No GPU.
-- To isolate the agent: `bwrap` and `pasta` (the `passt` package) for a non-root service with user namespaces, or
-  Seatbelt on macOS, or a cloud sandbox (`reef-infra[e2b]` with `E2B_API_KEY`, or `reef-infra[modal]` with Modal's
-  credentials). Without one, the served model answers in text.
-- Optional: an OpenRouter key in `REEF_MULTIMODAL_API_KEY`, for image, speech, embedding and decision models.
+- **You will:** send a request over HTTP, read its result on the request's page, and serve the new tree.
+- **You need:**
+  - a Reef checkout, with `PYTHONPATH` set to it: the recipe is not in the `reef-infra` wheel;
+  - Node.js, npm, `rg` and `fd` for pi. Reef installs its pinned pi at startup when `harness.binary` is unset;
+  - a model endpoint with tool calls: Chat Completions, Responses or Anthropic. No GPU;
+  - to isolate the agent: `bwrap` and `pasta` (the `passt` package) for a non-root service with user namespaces, or
+    Seatbelt on macOS, or a cloud sandbox (`reef-infra[e2b]` with `E2B_API_KEY`, or `reef-infra[modal]` with Modal's
+    credentials). Without one, the served model answers in text;
+  - optional: an OpenRouter key in `REEF_MULTIMODAL_API_KEY`, for image, speech, embedding and decision models.
+- **Time:** several minutes per request on a local model.
 
 ## Run the example
 
-From the repository root:
+From the repository root, start Reef:
 
 ```bash
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
@@ -55,10 +37,35 @@ curl -sS -H "x-reef-scenario: my-harness" -H "Content-Type: application/json" \
   http://127.0.0.1:8901/reef/train
 ```
 
-The reply's `page_path` is the request's page. It shows the job's state, then the result with the design, how to
-use the change, and the review. A tree that changes an extension stays inactive until you set it as `served` with
+The reply's `page_path` is the request's page. It shows the job's state, then the result with the design, how to use
+the change, and the review. A tree that changes an extension stays inactive until you set it as `served` with
 `POST /reef/scenarios/my-harness/update`. The [example](examples/README.md) walks through these steps, and its
 `run.sh` runs scripted demos.
+
+## What it trains
+
+The harness: skills, rules, agent commands and, on pi, extensions. Each request (`POST /reef/train`) starts one job.
+
+- **On pi, where the host can isolate it:** a pi coding agent edits the job's tree, checks it, runs the changed
+  harness in trials, and stops.
+- **Otherwise:** the served model writes a design and the files, and a second call reviews them against the request,
+  up to three answers.
+- **A job without a request** learns one skill from its reports. The method reads each report as a failure.
+
+The evaluation runs a health task: it checks that the tree still works, not that the change does what was asked. The
+job page shows the design and the review.
+
+[`recipe.py`](recipe.py) names the class of each Reef service, and [`algorithm.py`](algorithm.py),
+[`agent.py`](agent.py) and [`answer.py`](answer.py) describe the job.
+
+## When to use it
+
+- To turn a person's instructions into harness changes that the person reviews.
+- On pi for extensions; on claude, codex, opencode, hermes, dsh and terminus for rules, skills, commands and config.
+
+To improve a harness on fixed tasks with a scorer, use [GEPA](../../gepa/README.md) or
+[Meta-Harness](../../meta_harness/README.md). To learn from sessions without requests, use
+[ACE](../../ace/README.md) or [ReasoningBank](../../reasoning_bank/README.md).
 
 ## Configuration
 
@@ -73,12 +80,13 @@ Recipe file ([`configs/recipe.yaml`](examples/configs/recipe.yaml),
   `evolution.method: recipes.beta.reefine:ReefineMethod` runs the method without them.
 - `recipe.config.training-mode`: `manual` (the default) runs one job per request. `auto` also runs one job per
   report, which learns one skill from it. The method reads every report as a failure, so report failures only.
-- `evolution.method.config`: `trial_timeout_s` (300 s) and `multimodal` (`preset`, `url`, `api_key` or
+- `recipe.config.evolution.method.config`: `trial_timeout_s` (300 s) and `multimodal` (`preset`, `url`, `api_key` or
   `api_key_env`; see [`multimodal.py`](multimodal.py)).
-- `evolution.evaluation`: `tasks` is required, and the example names the health task. The `floor` policy and the
-  health task's scorer are the defaults. Set your own `tasks`, a `scorer` and `policy: compare` to require a better
-  score on your own tasks.
-- `evolution.max_model_calls_per_step`: the most model calls of one request. The agent makes one per turn.
+- `recipe.config.evolution.evaluation`: `tasks` is required, and the example names the health task. The `floor`
+  policy and the health task's scorer are the defaults. Set your own `tasks`, a `scorer` and `policy: compare` to
+  require a better score on your own tasks.
+- `recipe.config.evolution.max_model_calls_per_step`: the most model calls of one request. The agent makes one per
+  turn.
 - `activation`: by default, a person activates each tree that changes an `extension` file.
 
 Deployment file ([`configs/serve.yaml`](examples/configs/serve.yaml),
@@ -93,8 +101,8 @@ Deployment file ([`configs/serve.yaml`](examples/configs/serve.yaml),
 - `harness.state_dir`: with `sandbox: none`, keep it outside every directory with an `AGENTS.md` or `CLAUDE.md`
   above it, because pi reads them.
 
-The method reads two environment variables: `REEF_REEFINE_CALL_TIMEOUT_S` and
-`REEF_REEFINE_CALL_MAX_TOKENS`, the time and reply tokens of each model call that the method makes itself.
+Two environment variables set the time and the reply tokens of each model call that the method makes itself:
+`REEF_REEFINE_CALL_TIMEOUT_S` and `REEF_REEFINE_CALL_MAX_TOKENS`.
 
 ## Results
 

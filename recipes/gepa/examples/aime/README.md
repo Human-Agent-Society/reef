@@ -1,21 +1,50 @@
 # GEPA on AIME: validating the method
 
-[GEPA](https://github.com/gepa-ai/gepa) is reflective prompt evolution: keep an
-archive of candidate prompts, Pareto-sample a parent from it, evaluate that
-parent on a small training minibatch, ask a stronger model to rewrite one
-component in light of what went wrong, keep the child only if it beats its
-parent on that minibatch, then score it on the whole validation set and serve
-the best. `recipes/gepa/` is that algorithm written as a Reef harness recipe -
-`recipes.gepa.recipe:GEPARecipe`, whose method is `recipes.gepa:GEPA` under the
-`evolution:` contract, with the archive in the method's `state/archive.json`,
-which Reef commits with each step - and this example is what validates it. The
-benchmark is the upstream AIME
-quickstart: 45 training problems, 45 validation problems, a sealed 150-problem
-AIME-2025 test split, a 150-call search budget, seed 0. Nothing here imports `gepa`; the two places the example
-reproduces upstream text (the scorer's feedback wording and the epoch-shuffled
-minibatch order) say so in `harness/aime.py`.
+This example validates the [GEPA recipe](../../README.md) against upstream [GEPA](https://github.com/gepa-ai/gepa) on
+the upstream AIME quickstart. It runs the search with Pi, then scores the seed tree and the selected tree on a sealed
+test split.
 
-## What maps to what
+The benchmark is the quickstart's: 45 training problems, 45 validation problems, a sealed 150-problem AIME-2025 test
+split, a 150-call search budget, and seed 0. Nothing here imports `gepa`. The two places that reproduce upstream text,
+the scorer's feedback wording and the epoch-shuffled minibatch order, say so in `harness/aime.py`.
+
+- **You will:** run one GEPA search on AIME and get the seed and selected scores on the test split in
+  `work/summary.json`.
+- **You need:**
+  - Pi `0.84.2` (`REEF_PI_BINARY`);
+  - an `OPENAI_API_KEY` for a live run. The dry run needs no key;
+  - no GPU and no Git LFS: the embedded service keeps its artifacts under `./work`.
+
+## Set up and run
+
+```bash
+pip install -e .                       # datasets, reef-client
+REEF_PI_BINARY=/path/to/pi ./run.sh --dry-run
+```
+
+The dry run makes no model call. It:
+
+- checks that the Pi binary is `0.84.2`;
+- loads and hash-checks the pinned splits;
+- boots the recipe from `recipe.yaml` with the validation set filled in, and prints the plan.
+
+Then start a live run:
+
+```bash
+OPENAI_API_KEY=... REEF_PI_BINARY=/path/to/pi ./run.sh
+```
+
+A live run is roughly 150 search runs plus the evaluation's validation passes, then 300 test runs. Everything goes to
+`./work`, and a rerun resumes from it.
+
+The credential is read once and given to the embedded service as its upstream. It is never written into a candidate,
+a checkpoint or a published tree; the Pi runs authenticate to the local service with a placeholder.
+
+## How it maps to GEPA
+
+`recipes/gepa/` is GEPA written as a Reef harness recipe: `recipes.gepa.recipe:GEPARecipe`, whose method is
+`recipes.gepa:GEPA` under the `evolution:` contract. The archive is the method's `state/archive.json`, which Reef
+commits with each step.
 
 | GEPA | Reef |
 | --- | --- |
@@ -27,57 +56,44 @@ minibatch order) say so in `harness/aime.py`.
 | Full validation pass, then Pareto update | `evolution.evaluation.tasks` is the validation set: the step's evaluation scores the child on it, and the next step reads the per-task scores from the history into the archive |
 | Serve the argmax-mean candidate | the recipe's policy, `compare` with `statistic: mean`, publishes a strict mean improvement over the served tree's validation scores, which the score cache keeps, so the served tree stays the archive's best; it publishes the tree for `GET /reef/harness` |
 
-The request envelope is reproduced by seed files rather than by a custom Pi
-command line: `seed/config/primary.json` sets `defaultTools: []`, which Reef's own
-extension applies, and the fixed extension `seed/extensions/reef-quickstart-system.ts`
-makes the rendered rules text Pi's entire system prompt at
-`before_agent_start` and flattens a single-part user message to the plain
-string upstream sends. Neither is evolvable (`components: [rules]`). The
-extension reads the package's `rules.md` at startup, so `rules.md`
-underneath it can evolve freely.
+Seed files, not a custom Pi command line, reproduce the upstream request. Neither is evolvable (`components: [rules]`):
 
-## Setup and run
+- `seed/config/primary.json` sets `defaultTools: []`, which Reef's own extension applies.
+- The extension `seed/extensions/reef-quickstart-system.ts` makes the rendered rules text Pi's entire system prompt at
+  `before_agent_start`, and flattens a single-part user message to the plain string upstream sends. It reads the
+  package's `rules.md` at startup, so `rules.md` can evolve freely.
 
-```bash
-pip install -e .                       # datasets, reef-client
-REEF_PI_BINARY=/path/to/pi ./run.sh --dry-run
-```
+### One round
 
-A dry run verifies the Pi binary is `0.84.2`, loads and hash-checks the pinned
-splits, boots the recipe from `recipe.yaml` with the validation set filled in,
-and prints the plan. It makes no model call. Git LFS is not needed: the
-embedded service keeps its artifacts in memory under `./work`.
+1. Pull the served source tree (`GET /reef/harness?form=source`).
+2. Read the archive from the latest commit and settle it from the history.
+3. Draw the iteration's plan as the method will: its parent choice and its three training problems.
+4. Render the tree with a model binding pointed back at the embedded service, and run each problem as a Pi run.
+5. Score each run, find its recorded request by problem text, and report the score against it.
 
-```bash
-OPENAI_API_KEY=... REEF_PI_BINARY=/path/to/pi ./run.sh
-```
+The third report fills the step's job data (the method's `minibatch_size: 3`) and schedules the training step. There
+the method proposes, the evaluation validates, and a win publishes. Rounds stop when the archive reaches the
+metric-call budget.
 
-A live run is roughly 150 search runs plus the evaluation's validation
-passes, then 300 test runs. Runs are independent, so `REEF_GEPA_WORKERS`
-(default 128) run at once everywhere: the evaluation's validation pass through
-`execution.evolution.workers`, the driver's minibatch, and the test passes. It
-changes wall time only. `--budget` lowers the search budget for a
-shorter run. `REEF_GEPA_MULTI=1` adds an `aime-solver` skill to the seed tree
-and evolves it alongside `rules.md`, which is the extension case, not the
-comparison. The credential is read once, handed to the embedded service as its
-upstream, and never written into a candidate, a checkpoint, or a published
-tree; the Pi runs authenticate to the local service with a placeholder.
+## Workers and executors
 
-The validation pool defaults to `auto`: one worker selects `uni`, multiple
-workers select `mp` (or Ray in an existing multi-worker placement group).
-The former `local` thread-pool executor has been removed. The retained
-concurrency default of 128 now means 128 persistent Python worker processes;
-reduce `REEF_GEPA_WORKERS` to fit host memory and provider rate limits, for
-example `REEF_GEPA_WORKERS=4 ./run.sh`. Set `REEF_GEPA_EXECUTOR=ray` for Ray
-actors, or `REEF_GEPA_EXECUTOR=uni REEF_GEPA_WORKERS=1` for one in-process
-worker. After it builds the recipe,
-the driver replaces the configured scorer and feedback classes with one
-`AIMEScorer` built from a serializable snapshot of the answer and context
-tables. Workers do not rely on driver globals, and later
-registrations do not change an existing recipe. Labels stay in scorer state,
-not in the task prompts or rendered harness files. Run subprocesses and
-temporary directories remain isolated. Custom hooks are preserved; they must
-carry their own serializable state when used across processes.
+Runs are independent. `REEF_GEPA_WORKERS` (default 128) sets the runs at once everywhere: the evaluation's validation
+pass (through `execution.evolution.workers`), the driver's minibatch and the test passes. It changes wall time only.
+
+- 128 workers are 128 persistent Python worker processes. Reduce `REEF_GEPA_WORKERS` to fit host memory and provider
+  rate limits, for example `REEF_GEPA_WORKERS=4 ./run.sh`.
+- `REEF_GEPA_EXECUTOR` selects the validation pool. `auto` (the default) selects `uni` for one worker and `mp` for
+  more (or Ray in an existing multi-worker placement group). `ray` runs Ray actors; `uni` with `REEF_GEPA_WORKERS=1`
+  runs one in-process worker.
+- `--budget` lowers the search budget for a shorter run.
+- `REEF_GEPA_MULTI=1` adds an `aime-solver` skill to the seed tree and evolves it with `rules.md`. This is the
+  extension case, not the comparison.
+
+The driver gives every worker one `AIMEScorer` with a serializable snapshot of the answers. Labels stay in scorer
+state, not in the task prompts or rendered harness files. A custom hook must carry its own serializable state to run
+across processes.
+
+### Run on Ray
 
 For example, a two-worker local Ray run:
 
@@ -86,70 +102,38 @@ pip install 'ray[default]'
 REEF_GEPA_EXECUTOR=ray REEF_GEPA_WORKERS=2 ./run.sh
 ```
 
-To use an existing cluster, also set `RAY_ADDRESS` to its connection address
-(for example `ray://head-node:10001`). Use compatible Python/Ray versions and
-install the same Reef revision, Node.js, and Pi `0.84.2` on every worker node.
-`REEF_PI_BINARY` must resolve on every node (use `pi` on PATH or a common
-absolute installation path). The driver uploads only this example's
-`harness/` Python package through Ray's runtime environment, not the work
-directory or credentials. If embedding the driver in an already initialized
-Ray runtime, provision that package there yourself; the driver neither
-reconfigures nor shuts down a runtime it does not own.
+- **An existing cluster:** also set `RAY_ADDRESS` (for example `ray://head-node:10001`). Every node needs compatible
+  Python and Ray, the same Reef revision, Node.js, and Pi `0.84.2` at a path that `REEF_PI_BINARY` resolves.
+- **What Ray gets:** only this example's `harness/` package, through Ray's runtime environment; not the work directory
+  or credentials. In a Ray runtime that you started, provision that package yourself: the driver does not reconfigure
+  or shut down a runtime it does not own.
+- **What runs on Ray:** only the evaluation's worker pool: the validation passes, every child, and a parent that never
+  served. The driver's minibatch and test passes use local threads.
+- **Trust:** validation workers call the upstream model directly and receive the model credential in their run
+  binding. Use only trusted Ray nodes. The embedded service stays bound to `127.0.0.1`.
+- **Size:** each worker requests one logical CPU and no GPU, so 128 workers need 128 free logical CPUs. Change
+  `execution.evolution.resources.cpus_per_worker` only when the workload needs it. The worker count does not
+  autoscale.
+- The driver forwards top-level `execution` and `executors`, including named profiles and Ray actor options such as
+  `runtime_env`. `--dry-run` does not launch workers or check remote dependencies.
 
-Ray affects **only the evaluation's worker pool**, which runs the validation
-passes and the method's own runs (every child, and a parent that never
-served). The
-driver's minibatch and held-out test passes still use local threads. Validation
-workers call the configured upstream model directly; they do not need access
-to the embedded loopback service. They do need network access to the provider,
-and receive the model credential in their transient run binding, so use
-only trusted Ray nodes. The embedded service remains bound to `127.0.0.1`.
-
-Size the Ray pool to available resources and provider rate limits: each worker
-requests one logical CPU and zero GPUs by default, so the default 128 workers
-would require 128 available logical CPUs for the whole pool to become ready.
-Override `execution.evolution.resources.cpus_per_worker` only when appropriate
-for the workload. Worker count is fixed for a run, not autoscaling.
-The driver still forwards top-level `execution` and `executors`, including
-named profiles and Ray actor options such as `runtime_env`. `--dry-run`
-validates the recipe but does not launch workers or check remote dependencies.
-
-One round is: pull the served source tree (`GET /reef/harness?form=source`),
-read the archive from the latest commit, settle it from the history, and draw
-the iteration's plan as the method will (its parent choice and its three
-training problems), render the tree with a model binding pointed back at the
-embedded service, run each problem as a Pi run, score it, find its
-recorded request by problem text, and report the score against it. The third
-report fills the step's job data (the method's `minibatch_size: 3`, which the
-recipe gives to the job stage) and schedules the training step, which is where
-the method proposes, the evaluation validates, and a win publishes. Rounds stop when the archive reaches the metric-call
-budget.
-
-## What a run retains
+## What a run keeps
 
 Everything under `./work`, and a rerun resumes from it:
 
-- `reef-data/` - the scenario's records and commit history. Each commit
-  carries the method's `archive.json`: candidates and their texts, parents,
-  per-problem validation vectors, the round-robin cursors, the metric-call
-  count, each reflection's minibatch scores and result, and the seeded
-  generator's state - which parent and which training problems each round
-  uses, drawn in upstream's own order, so seed 0 here shows the reflection
-  model the same problems the official seed-0 run showed it.
-- `harness/` - the scenario's history (every candidate tree, every scored
-  run, every decision) and its step records. The history is the score
-  cache, and the next step settles the archive from it. Each step record's
-  `calls.json` keeps the reflection's prompt and reply.
-- `artifacts/` - the snapshot chain.
-- `heldout/{frozen,selected}/example-NNNN.json` - one checkpoint per test
-  run, keyed by the problem and the tree it ran on; a checkpoint written
-  for a different tree is refused, never folded into the score.
-- `seed/`, `served/`, `selected/` - the seed tree the recipe boots from,
-  which the scenario's root snapshot holds, and the source trees the last
-  round and the test pass pulled.
-- `summary.json` - validation seed and selected means from the archive, both
-  test scores, the candidate count, the metric calls, and the retained official
-  numbers beside them.
+- `reef-data/`: the scenario's records and commits. Each commit carries the method's `archive.json`: the candidates,
+  their validation vectors, the metric-call count and the seeded generator's state. The generator draws parents and
+  training problems in upstream's order, so seed 0 here shows the reflection model the same problems as the official
+  seed-0 run.
+- `harness/`: the scenario's history (every candidate tree, scored run and decision), which is the score cache, and
+  the step records. Each step record's `calls.json` keeps the reflection's prompt and reply.
+- `artifacts/`: the snapshot chain.
+- `heldout/{frozen,selected}/example-NNNN.json`: one checkpoint per test run, keyed by the problem and the tree it ran
+  on. A checkpoint written for a different tree is refused, never folded into the score.
+- `seed/`, `served/`, `selected/`: the seed tree the recipe boots from (the scenario's root snapshot holds it), and the
+  source trees that the last round and the test pass pulled.
+- `summary.json`: the validation seed and selected means from the archive, both test scores, the candidate count, the
+  metric calls, and the retained official numbers beside them.
 
 ## The validation contract
 
@@ -190,21 +174,13 @@ iteration.
 
 ## Deviations
 
-- Every run goes through the score cache. A (tree, problem) pair that the
-  history holds a score for is not run again, except a run that could not
-  run, which runs again: the served tree's validation is its stored one, as
-  upstream keeps it, and a parent that ran a minibatch problem before reuses
-  that score where upstream would sample it again. The archive charges every
-  metric call that upstream charges, cached or not, so the budget means what
-  it means upstream. A change of the evaluation context starts a new cache.
-  The context is the served model and the named models, the adapter and its
-  version, the harness binary (`harness.binary`), the scorer, the run
-  settings (`task_timeout_s`, `forbid_residue`), and the run executor
-  (`harness.executor`, `harness.sandbox`).
-- The training minibatch is real recorded traffic through the service rather
-  than a direct evaluation call, which is the point of the exercise but means
-  a minibatch problem is scored by the driver and re-read by the method from
-  the transcript, not scored twice.
-- `evolution.evaluation.tasks` is data, not configuration, so `recipe.yaml`
-  ships it empty and `run.py` fills it from the pinned split before
-  `build_recipe`.
+- **The score cache.** A (tree, problem) pair with a score in the history does not run again, except a run that
+  could not run. So a parent reuses an earlier minibatch score where upstream would sample it again. The archive still
+  charges every metric call that upstream charges, so the budget means the same.
+- **A new cache.** A change of the evaluation context starts a new cache. The context is the served model and the
+  named models, the adapter and its version, the harness binary (`harness.binary`), the scorer, the run settings
+  (`task_timeout_s`, `forbid_residue`), and the run executor (`harness.executor`, `harness.sandbox`).
+- **The training minibatch** is recorded traffic through the service, not a direct evaluation call. The driver
+  scores it once, and the method reads the score from the transcript.
+- **The validation set.** `evolution.evaluation.tasks` is data, not configuration, so `recipe.yaml` ships it empty and
+  `run.py` fills it from the pinned split before `build_recipe`.

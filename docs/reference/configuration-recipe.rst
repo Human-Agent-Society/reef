@@ -1,8 +1,32 @@
 The recipe file
 ===============
 
-A recipe file sets how one scenario learns: the recipe class, its samples and jobs, its algorithm options and the
-rule that activates new artifacts. It is a YAML file, such as ``recipe.yaml``, with these sections:
+A recipe file, such as ``recipe.yaml``, sets how one scenario learns: the recipe class, its samples and jobs, its
+algorithm options and the rule that activates new artifacts. A scenario mounts it while Reef runs. This page shows a
+minimal file, how to mount it, and each of its sections. The `settings reference
+<configuration-settings.rst#recipe-file>`__ lists the keys and defaults.
+
+A minimal file
+--------------
+
+This recipe file (``recipe.yaml``) trains with the ``minimal`` recipe of the cookbook:
+
+.. code:: yaml
+
+   recipe:
+     implementation: recipes.minimal.recipe:MinimalRecipe
+     samples:
+       min-score: 1.0  # a run trains when your check scores it 1 or more
+     jobs:
+       job-samples: 4  # four such runs make one training job
+
+Mount it on the scenario ``demo`` of a running Reef:
+
+.. code:: bash
+
+   reef scenario mount demo recipe.yaml
+
+A recipe file has these sections:
 
 - ``recipe`` (required): the recipe class and its settings (`The recipe section <#the-recipe-section>`__).
 - ``activation`` (optional): the rule that decides whether a new artifact serves (`The activation section
@@ -10,9 +34,7 @@ rule that activates new artifacts. It is a YAML file, such as ``recipe.yaml``, w
 - ``pipeline`` (optional): the classes that replace the recipe's samples class or jobs class (`The pipeline section
   <#the-pipeline-section>`__).
 
-A scenario mounts a recipe file while Reef runs. The deployment file, which ``reef serve`` reads, holds no recipe
-(`The deployment file <configuration.rst>`__). The `settings reference <configuration-settings.rst#recipe-file>`__
-lists the keys and defaults of the recipe file.
+The deployment file, which ``reef serve`` reads, holds no recipe (`The deployment file <configuration.rst>`__).
 
 Mount a recipe on a scenario
 ----------------------------
@@ -27,6 +49,9 @@ on it with ``reef scenario mount`` (`Reef CLI <cli.rst#reef-scenario-mount>`__):
 The command reads ``recipe.yaml`` and expands its ``${VAR}`` references from the environment. It sends the sections
 as one recipe object to `POST /reef/scenarios <http-api-scenarios.rst#post-reef-scenarios>`__ with the service
 token. Reef creates the scenario when it does not exist.
+
+Send the recipe object over HTTP
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 A client can also send the recipe object itself, as ``recipe`` in ``POST /reef/scenarios`` or in `POST
 .../update <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__. A recipe object is a JSON object with
@@ -48,17 +73,26 @@ model.
      "algorithm": {"length-adaptive-lambda": true, "lambda-alpha": "1.5"}
    }
 
-Only the service token mounts a recipe (403 for another credential), because a mounted recipe runs in the control
-process. Reef checks the recipe when a scenario mounts it, not at startup. It answers 400 for a recipe that fails
-a check:
+What Reef checks
+~~~~~~~~~~~~~~~~
+
+Only the service token mounts a recipe, because a mounted recipe runs in the control process. Another credential
+gets 403.
+
+Reef checks the recipe when a scenario mounts it, not at startup. It answers 400 when one of these checks fails:
 
 - The recipe loads, and its settings, such as ``recipe.config.training-mode``, are valid.
 - The deployment declares each component that the recipe trains (`The trained component
   <#the-trained-component>`__).
-- The training backend can run the recipe's algorithm. For a harness recipe, the training service checks the method,
-  the scorer and the evaluation class of each job when control submits it.
+- The training backend can run the recipe's algorithm.
 
-Reef keeps the recipe in the scenario's settings. The scenario runs it until an update replaces it, or unmounts it
+For a harness recipe, the training service also checks the method, the scorer and the evaluation class of each job
+when control submits it.
+
+Replace or remove a recipe
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Reef keeps the recipe in the scenario's settings. The scenario runs it until an update replaces it, or removes it
 with ``null``. A new recipe applies from the next decision:
 
 - A running job finishes.
@@ -110,27 +144,35 @@ This recipe file (``recipe.yaml``) trains with SDFT:
        divergence: forward
 
 Each key names the recipe's attribute that it configures (`Write a recipe <../developer-guide/write-a-recipe.rst>`__).
+For backend job parameters, see `Job parameters <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__.
 
-Choose a ``recipe.implementation``:
+Choose the implementation
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``recipe.implementation`` takes one of two values:
 
 - ``recipe`` records requests and reports without training. A scenario that mounts no recipe does the same.
-- A class such as ``my_pkg.method:MyRecipe`` loads from an installed package, or from the ``recipes`` package at
-  the project root above the deployment file: the nearest directory with a ``pyproject.toml``, such as a Reef
-  source checkout. Existing ``PYTHONPATH`` entries take priority.
+- A class, such as ``my_pkg.method:MyRecipe``. Reef loads it from an installed package, or from the ``recipes``
+  package at the project root above the deployment file: the nearest directory with a ``pyproject.toml``, such as a
+  Reef source checkout. Existing ``PYTHONPATH`` entries take priority.
 
-Only dotted classes accept ``samples``, ``jobs``, ``report`` and the ``pipeline`` and ``activation`` sections.
-For backend job parameters see `Job parameters <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__.
+Only a class accepts ``samples``, ``jobs``, ``report`` and the ``pipeline`` and ``activation`` sections.
 
-The ``algorithm`` options belong to the recipe's `algorithm <../developer-guide/write-an-algorithm.rst>`__. The
-recipe puts them in the parameters of each job that trains its algorithm, as ``algorithm_options``. A training
-request that names another objective does not get them. The request can give its own ``algorithm_options``.
-A recipe that names no algorithm refuses ``algorithm`` options.
+Algorithm options
+~~~~~~~~~~~~~~~~~
 
-On Slime, the driver of each job gives each option ``name`` to the workers as the flag ``--<algorithm>-<name>``
-of the job's algorithm, here ``--sdft-divergence``. Reef also sets ``training.options.loss-type`` to that
-algorithm's. Set a flag in one place only: a job whose flag is both in ``recipe.algorithm`` and in the deployment
-file's ``training.options`` fails its check. The Tinker and Spindle backends refuse a job with
-``algorithm_options``.
+The ``algorithm`` options belong to the recipe's `algorithm <../developer-guide/write-an-algorithm.rst>`__:
+
+- The recipe puts them in the parameters of each job that trains its algorithm, as ``algorithm_options``.
+- A training request that names another objective does not get them. The request can give its own
+  ``algorithm_options``.
+- A recipe that names no algorithm refuses ``algorithm`` options.
+
+On Slime, the driver of each job gives each option ``name`` to the workers as the flag ``--<algorithm>-<name>`` of
+the job's algorithm, here ``--sdft-divergence``. Reef also sets ``training.options.loss-type`` to that algorithm's.
+
+Set a flag in one place only. A job whose flag is both in ``recipe.algorithm`` and in the deployment file's
+``training.options`` fails its check. The Tinker and Spindle backends refuse a job with ``algorithm_options``.
 
 The trained component
 ---------------------
@@ -146,22 +188,27 @@ Composite recipes
 -----------------
 
 Use ``reef.recipe.composite:CompositeRecipe`` to train both components in one scenario. Each entry in
-``recipe.config.components`` is named after its component and needs an ``implementation`` and ``config``: a weight
-recipe under ``weights``, a harness recipe under ``harness``, or the record-only ``recipe``, whose trainer only reads
-records. Put its ``pipeline`` inside that component's config, and its ``report`` beside its ``implementation``.
+``recipe.config.components`` is named after its component and needs an ``implementation`` and a ``config``:
 
-All components share a model and training mode.
+- a weight recipe under ``weights``;
+- a harness recipe under ``harness``;
+- or the record-only ``recipe``, whose trainer only reads records.
+
+Put an entry's ``pipeline`` inside that component's ``config``, and its ``report`` beside its ``implementation``.
+All components share a model and a training mode.
 
 Harness evolution
 -----------------
 
 A harness recipe, such as ``reef.recipe.harness:HarnessEvolutionRecipe`` or a class of the cookbook, sets how it
 evolves the harness in ``recipe.config.evolution``: the method, the seed tree, the limits of the jobs and the
-evaluation. Control gives these settings to each job of the recipe. The harness itself, with its adapter, models and
-executor, is in the deployment file's ``harness`` section (`The harness section <configuration-harness.rst>`__).
+evaluation. Control gives these settings to each job of the recipe.
 
-Use the `recipe file of GEPA's example <../../recipes/gepa/examples/aime/recipe.yaml>`__ as a model. This recipe
-file (``recipe.yaml``) evolves a harness with GEPA:
+The harness itself, with its adapter, models and executor, is in the deployment file's ``harness`` section (`The
+harness section <configuration-harness.rst>`__).
+
+This recipe file (``recipe.yaml``) evolves a harness with GEPA. The `recipe file of GEPA's example
+<../../recipes/gepa/examples/aime/recipe.yaml>`__ is a complete model.
 
 .. code:: yaml
 
@@ -174,10 +221,13 @@ file (``recipe.yaml``) evolves a harness with GEPA:
            tasks: []
            scorer: harness.aime:AIMEAnswerScorer
 
-Select a seed directory, a method and one evaluation task source: ``tasks``, ``task-manifest`` with ``tasks-root``,
-or ``imported-tasks``. A relative ``seed`` resolves against the working directory of the Reef process. A seed change
-applies only to new scenarios. A recipe class that names its method or its evaluation sets the defaults of
-``evolution.method`` and ``evolution.evaluation.policy``.
+Set a seed directory, a method and one evaluation task source: ``tasks``, ``task-manifest`` with ``tasks-root``,
+or ``imported-tasks``.
+
+- A relative ``seed`` resolves against the working directory of the Reef process.
+- A seed change applies only to new scenarios.
+- A recipe class that names its method or its evaluation sets the defaults of ``evolution.method`` and
+  ``evolution.evaluation.policy``.
 
 ``recipe.config.evolution`` refuses the keys of the ``harness`` section. For example, ``evolution.adapter`` fails
 with a message that names ``harness.adapter``. The `settings reference <configuration-settings.rst#harness-evolution>`__
@@ -186,14 +236,8 @@ lists the keys and defaults of ``recipe.config.evolution``.
 The ``activation`` section
 --------------------------
 
-Without this section, the ``evaluation`` class of a weight recipe, an ``Evaluation``, decides whether a new artifact activates
-(`Write a recipe <../developer-guide/write-a-recipe.rst#the-evaluation-evaluation>`__). Its default is ``always``.
-Every other recipe activates each new artifact at once. The section names another rule in its place. Use ``never``
-to keep new artifacts inactive. A scenario can override the rule through `scenario updates
-<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__. The scenario's settings show the rule that applies
-as ``effective_activation`` (`GET .../settings <http-api-scenarios.rst#get-reef-scenarios-scenario-settings>`__).
-
-This ``activation`` section of a recipe file (``recipe.yaml``) activates an artifact after an evaluation:
+The ``activation`` section sets the rule that decides whether a new artifact activates. This section of a recipe
+file (``recipe.yaml``) activates an artifact after an evaluation:
 
 .. code:: yaml
 
@@ -201,10 +245,37 @@ This ``activation`` section of a recipe file (``recipe.yaml``) activates an arti
      module: evaluated
      config: {min_mean_score: 0.8}
 
-``evaluated`` requires a minimum mean score and `automatic evaluation <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
-Without a scenario evaluation, Reef logs a warning and leaves new artifacts inactive.
-For ``always``, use ``review_kinds`` to require manual activation for selected harness part kinds supported by the adapter.
-``never`` takes no config. A custom ``ActivationRule`` receives the config in ``from_config``. Use underscores in config keys.
+Without this section:
+
+- The ``evaluation`` class of a weight recipe, an ``Evaluation``, decides
+  (`Write a recipe <../developer-guide/write-a-recipe.rst#the-evaluation-evaluation>`__). Its default is ``always``.
+- Every other recipe activates each new artifact at once.
+
+The rules:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Rule
+     - What it does
+   * - ``always``
+     - Activates each new artifact at once. ``review_kinds`` requires manual activation for selected harness part
+       kinds that the adapter supports.
+   * - ``evaluated``
+     - Activates an artifact that reaches a minimum mean score. It needs `automatic evaluation
+       <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__. Without a scenario evaluation, Reef logs a
+       warning and leaves new artifacts inactive.
+   * - ``never``
+     - Keeps new artifacts inactive. It takes no config.
+   * - A custom ``ActivationRule``
+     - Receives the config in ``from_config``.
+
+Use underscores in config keys.
+
+A scenario can override the rule through `scenario updates
+<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__. The scenario's settings show the rule that applies
+as ``effective_activation`` (`GET .../settings <http-api-scenarios.rst#get-reef-scenarios-scenario-settings>`__).
 
 The ``pipeline`` section
 ------------------------
@@ -213,6 +284,9 @@ Omit ``pipeline`` to use the recipe's classes. To replace the samples class or t
 ``pipeline.samples.module`` or ``pipeline.jobs.module`` to a ``package.module:ClassName``. Their settings stay in
 ``recipe.samples`` or ``recipe.jobs``.
 
-See `job size <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__,
-`staleness <../developer-guide/write-a-recipe.rst#the-samples-control>`__ and
+The recipe's samples class decides which untrained samples are stale, and stale samples do not train. Reef refuses a
+``max-staleness`` key in ``recipe.samples``. A samples class can take its own limit, such as ``max-artifact-lag`` of
+`SAO <../../recipes/sao/README.md>`__.
+
+See also `job size <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__ and
 `per-scenario overrides <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.

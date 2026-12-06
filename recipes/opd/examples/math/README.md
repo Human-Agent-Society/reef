@@ -1,28 +1,80 @@
 # OPD on mathematical reasoning
 
-This example distils `Qwen/Qwen3-32B` into a Qwen3-8B-Base student that was
-fine-tuned on OpenThoughts3 math with the `opd` recipe (`recipes/opd/`), and
-evaluates on AIME'24. The teacher is four times the student's size and shares
-only its tokenizer, so it runs on the recipe's teacher engine instead of inside
-the actor. Each update samples 64 prompts four times through Reef, the teacher
-scores every token the student generated, and one optimizer step moves the
-student toward the teacher. Every five updates the served student is scored on
-AIME'24 and that series is the learning curve.
+This example distils `Qwen/Qwen3-32B` into a Qwen3-8B-Base student with the [`opd` recipe](../../README.md), and
+evaluates on AIME'24. Each update samples 64 prompts four times through Reef. The teacher scores every token that the
+student generated, and one optimizer step moves the student toward the teacher.
+
+- **You will:** run 55 updates and get a learning curve: the AIME'24 score of the served student every five updates.
+- **You need:** eight 80 GB GPUs with the repository's Slime GPU image (`docker/README.md`).
+
+The teacher is four times the student's size and shares only its tokenizer. So it runs on the recipe's teacher
+engine, not inside the actor.
 
 The method follows the
-[Thinking Machines write-up](https://thinkingmachines.ai/blog/on-policy-distillation/),
-which used the same Qwen3-8B/Qwen3-32B pair after SFT on about 400k examples
-and reported AIME'24 moving from about 60% to 70%. This example starts from a
-published SFT checkpoint instead of training one.
+[Thinking Machines write-up](https://thinkingmachines.ai/blog/on-policy-distillation/), which used the same
+Qwen3-8B/Qwen3-32B pair after SFT on about 400k examples, and reported AIME'24 moving from about 60% to 70%. This
+example starts from a published SFT checkpoint; it does not train one.
 
-```text
-run.sh                          starts the Reef stack and runs the campaign
-run.py                          samples, reports and evaluates against the live service
-prepare.py                      pins the datasets and writes the prompts and the evaluation set
-serve.yaml                      the stack: TP2 actor, four serving engines and the TP2 teacher engine on eight GPUs
-recipe.yaml                     the opd recipe, which run.sh mounts on the campaign's scenario
-results/                        the learning curve of the recorded run
+## Setup (once)
+
+`serve.yaml` puts the TP2 actor, four single-GPU serving engines and the TP2 teacher engine on separate GPUs. It
+expects the models, the data and the output under `/work`.
+
+```bash
+hf download seomh/Qwen3-8B-Base-OpenThoughts3Math-SFT-step750-lr5e-6 \
+  --revision 273e685cf58c09149986e058e4a1a391d45c6b7e --local-dir /work/models/Qwen3-8B-Base-SFT
+hf download Qwen/Qwen3-32B --revision 9216db5781bf21249d130ec9da846c4624c16137 --local-dir /work/models/Qwen3-32B
+python -c "import json; print(json.load(open('/work/models/Qwen3-32B/tokenizer_config.json'))['chat_template'], end='')" \
+  > /work/models/Qwen3-8B-Base-SFT/chat_template.jinja
+python recipes/opd/examples/math/prepare.py --output /work/data --tokenizer /work/models/Qwen3-8B-Base-SFT
 ```
+
+- The third command writes the teacher's chat template into the student directory, as the measured run did.
+- `prepare.py` pins the two datasets. It writes `deepmath.jsonl` and `aime24.jsonl`, with their checksums in
+  `manifest.json`.
+
+## Run
+
+```bash
+export OPD_MODEL_PATH=/work/models/Qwen3-8B-Base-SFT
+export OPD_TEACHER_PATH=/work/models/Qwen3-32B
+export OPD_RUN_DIR=/work/opd
+recipes/opd/examples/math/run.sh
+```
+
+`run.sh` does these steps:
+
+1. It writes a new service token, starts `reef serve` with `serve.yaml`, and waits for `/healthz`.
+2. It mounts `recipe.yaml` on the campaign's scenario.
+3. It runs the campaign. After each evaluation, the driver prints the metric as one JSON line.
+
+The output goes to `$OPD_RUN_DIR/results`:
+
+- the responses and receipts of every job and evaluation;
+- `metrics.jsonl`: the accuracy and the truncations of each evaluated step.
+
+These variables change the run:
+
+- `OPD_DATA`: the output of `prepare.py` (default `/work/data`).
+- `OPD_STEPS`, `OPD_EVAL_EVERY`, `OPD_EVAL_TOKENS` and `OPD_EVAL_REPEATS`: the schedule and the budgets.
+- `REEF_PORT` and `REEF_SCENARIO`: they must belong to this experiment.
+
+### How the driver trains
+
+The driver collects the responses of a complete job before it sends any training report. It checks that every
+response came from one snapshot. Then it waits for exactly one committed update.
+
+### Resume an interrupted run
+
+The driver refuses an existing output directory or scenario, unless `--resume` is given. `run.sh --resume` recovers
+an interrupted driver against the same live service, scenario and output directory. It reuses the completed
+responses, and generates again only the missing samples of the active selection. Resume does not restore a stopped
+trainer or its optimizer.
+
+### Evaluate a frozen model
+
+`run.py --steps 0` against a separately served frozen model gives a control evaluation under the same data, seeds,
+budget, prompt and scorer. The teacher control below was measured that way.
 
 ## The protocol
 
@@ -56,58 +108,6 @@ results/                        the learning curve of the recorded run
   pinned runtime otherwise ignores per-request seeds.
 - Control: the teacher evaluated under the same protocol scores 385/480, 80.2%.
 
-## Setup (once)
-
-Use the repository's Slime GPU image (`docker/README.md`) on eight 80 GB GPUs.
-`serve.yaml` places the TP2 actor, four single-GPU serving engines and the TP2
-teacher engine on separate GPUs and expects models, data and output under
-`/work`.
-
-```bash
-hf download seomh/Qwen3-8B-Base-OpenThoughts3Math-SFT-step750-lr5e-6 \
-  --revision 273e685cf58c09149986e058e4a1a391d45c6b7e --local-dir /work/models/Qwen3-8B-Base-SFT
-hf download Qwen/Qwen3-32B --revision 9216db5781bf21249d130ec9da846c4624c16137 --local-dir /work/models/Qwen3-32B
-python -c "import json; print(json.load(open('/work/models/Qwen3-32B/tokenizer_config.json'))['chat_template'], end='')" \
-  > /work/models/Qwen3-8B-Base-SFT/chat_template.jinja
-python recipes/opd/examples/math/prepare.py --output /work/data --tokenizer /work/models/Qwen3-8B-Base-SFT
-```
-
-The template command writes the teacher's chat template into the student
-directory, as the measured run did. `prepare.py` pins the two datasets and
-writes `deepmath.jsonl` and `aime24.jsonl` with their checksums in
-`manifest.json`.
-
-## Run
-
-```bash
-export OPD_MODEL_PATH=/work/models/Qwen3-8B-Base-SFT
-export OPD_TEACHER_PATH=/work/models/Qwen3-32B
-export OPD_RUN_DIR=/work/opd
-recipes/opd/examples/math/run.sh
-```
-
-`run.sh` mints the service token, starts `reef serve` with `serve.yaml`, waits
-for `/healthz`, mounts `recipe.yaml` on the campaign's scenario and runs the campaign, whose output goes to
-`$OPD_RUN_DIR/results`. `OPD_DATA` names `prepare.py`'s output (default
-`/work/data`). `OPD_STEPS`, `OPD_EVAL_EVERY`, `OPD_EVAL_TOKENS` and
-`OPD_EVAL_REPEATS` change the schedule and budgets, and `REEF_PORT` and
-`REEF_SCENARIO` must belong to this experiment.
-
-The driver collects a complete job's responses before submitting any training report,
-checks that every response came from one snapshot, then waits for exactly one
-committed update. It refuses an existing output directory or scenario unless
-`--resume` is given. `run.sh --resume` recovers an interrupted driver against
-the same live service, scenario and output directory: completed responses are
-reused and only the missing samples of the active selection are regenerated.
-Resume does not restore a stopped trainer or its optimizer.
-
-`run.py --steps 0` against a separately served frozen model gives a control
-evaluation under the same data, seeds, budget, prompt and scorer. The teacher
-control above was measured that way.
-
-`results/` holds the responses and receipts of every job and evaluation, and
-`metrics.jsonl` the accuracy and truncations per evaluated step.
-
 ## Results
 
 ![AIME'24 avg@16 against optimizer steps](results/2026-10-13-aime24-qwen3-8b-32b/learning_curve.png)
@@ -128,3 +128,14 @@ accuracy agree: as the student matches the teacher more closely, it answers
 more AIME'24 questions. No training response reaches the 16384-token limit.
 The evaluation responses that hit the 30720-token budget go from 30 at the
 checkpoint to 191 at update 5 and stay between 70 and 118 from update 20 on.
+
+## Files
+
+```text
+run.sh                          starts the Reef stack and runs the campaign
+run.py                          samples, reports and evaluates against the live service
+prepare.py                      pins the datasets and writes the prompts and the evaluation set
+serve.yaml                      the stack: TP2 actor, four serving engines and the TP2 teacher engine on eight GPUs
+recipe.yaml                     the opd recipe, which run.sh mounts on the campaign's scenario
+results/                        the learning curve of the recorded run
+```

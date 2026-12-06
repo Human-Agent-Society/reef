@@ -1,21 +1,13 @@
 # OpenClaw-RL
 
-OpenClaw-RL ([arXiv:2603.10165](https://arxiv.org/abs/2603.10165)) trains an agent from its use. A judge reads the
-user's next message as feedback on the agent's last reply.
+OpenClaw-RL ([arXiv:2603.10165](https://arxiv.org/abs/2603.10165)) trains an agent from its normal use, while it
+serves. A judge model reads the user's next message as feedback on the agent's last reply: a follow-up that moves on
+accepts it, a complaint rejects it. The agent learns what its users want without a task that checks each attempt.
 
-## What it trains
-
-The served model's weights, while the model serves. The agent uses Reef as its inference endpoint and sends no
-report. The samples class rebuilds sessions from the recorded traffic. A judge model (the PRM) scores each
-turn by its next state: a follow-up that moves on is acceptance, a complaint is rejection. The judge also writes
-hindsight hints. The `openclawrl` objective combines the rewards with distillation toward the frozen base model
-that reads an accepted hint.
-
-## When to use it
-
-- Users' reactions show what they want, and no task checks each attempt.
-
-When a task scores each attempt, use [SAO](../sao/README.md).
+- **You will:** run 72 GSM8K homework sessions of a Hermes agent with a simulated student, and train the agent on the
+  student's reactions.
+- **You need:** seven GPUs with the Slime GPU environment as the `reef-openclawrl` image, Docker, and `uv`.
+- **Time:** the stack starts in about six minutes on B200s; then the 72 sessions run in order.
 
 ## Requirements
 
@@ -35,8 +27,23 @@ OPENCLAWRL_USER_LLM_MODEL=qwen3-32b-user-llm \
 bash recipes/openclawrl/examples/openclawrl/run.sh
 ```
 
-[OpenClaw-RL on Reef](examples/openclawrl/README.md) runs 72 GSM8K homework sessions of a Hermes agent with a
-simulated student. Each session's result is in `~/reef-run/lab/trials/gsm8k-sNNN__*/verifier/final.json`.
+The result of each session is in `~/reef-run/lab/trials/gsm8k-sNNN__*/verifier/final.json`.
+[OpenClaw-RL on Reef](examples/openclawrl/README.md) describes the run.
+
+## What it trains
+
+The served model's weights, while the model serves. The agent uses Reef as its inference endpoint and sends no
+report. The samples class rebuilds sessions from the recorded traffic.
+
+A judge model (the PRM) scores each turn by
+its next state, and also writes hindsight hints. The `openclawrl` objective combines the rewards with distillation
+toward the frozen base model that reads an accepted hint.
+
+## When to use it
+
+- Users' reactions show what they want, and no task checks each attempt.
+
+When a task scores each attempt, use [SAO](../sao/README.md).
 
 ## Configuration
 

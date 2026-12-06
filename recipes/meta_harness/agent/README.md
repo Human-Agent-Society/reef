@@ -1,14 +1,24 @@
 # Meta-Harness with a coding agent as the proposer
 
-This folder is a method made of prompts (`reef.train.harness_backend:AgentMethod`). In each job, the deployment's
-coding agent reads the search's history as files, branches from any candidate, writes one complete tree in
-`harness/`, and checks and scores it through Reef's tools. This is the upstream Meta-Harness proposer: a coding
-agent with the filesystem of the search. `recipes.meta_harness:MetaHarness` is the same search with one model call
-per job, which sees an excerpt of the history in its prompt.
+This folder runs the upstream form of Meta-Harness: a coding agent with the filesystem of the search proposes each
+tree. It is a method made of prompts (`reef.train.harness_backend:AgentMethod`), not Python code.
+`recipes.meta_harness:MetaHarness` is the same search with one model call per job, which sees an excerpt of the
+history in its prompt.
 
-`START.md` is the prompt of every job. The search keeps its state in the history, so the folder has no
-`RESUME.md`. Start the jobs and select as for `MetaHarness`: a training request starts each job, and the
-`compare` policy on means selects. The recipe file sets both:
+## How a job runs
+
+In each job, the deployment's coding agent:
+
+1. reads the search's history as files;
+2. branches from any candidate and writes one complete tree in `harness/`;
+3. checks and scores the tree through Reef's tools.
+
+`START.md` is the prompt of every job. The search keeps its state in the history, so the folder has no `RESUME.md`.
+
+## Configure it
+
+Start the jobs and select as for `MetaHarness`: a training request starts each job, and the `compare` policy on means
+selects. The recipe file (`recipe.yaml`) sets both:
 
 ```yaml
 # The recipe file: the recipe section that a scenario mounts.
@@ -27,7 +37,7 @@ recipe:
         statistic: mean
 ```
 
-The coding agent is the deployment's, in the `harness` section of the deployment file:
+The coding agent is the deployment's. Set it in the `harness` section of the deployment file (`serve.yaml`):
 
 ```yaml
 harness:
