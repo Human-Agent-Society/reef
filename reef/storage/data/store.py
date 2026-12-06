@@ -34,7 +34,7 @@ from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTo
 from reef.core.job_data import JobData, Sample, TaskFiles
 from reef.core.plugins import Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType, stored_record_artifact_id
-from reef.core.trajectory.index import TrajectoryIndex
+from reef.core.trajectory.index import RecordLink, TrajectoryIndex
 from reef.core.values import canonical_json, require_integer
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition
 from reef.storage.data.job_data import (
@@ -554,30 +554,6 @@ class ScenarioHold:
             "split": self.split,
             "item_count": self.item_count,
         }
-
-
-@dataclass(frozen=True)
-class RecordLink:
-    """The place of one record item in its owner's trajectory tree (RFC #1054).
-
-    Values: ``parent`` is None or a non-empty item ID: the item of the nearest ancestor of the item's trajectory node
-    whose item the owner still stores, None when there is none. ``entry_count`` is a non-negative int, the number of
-    ATIF entries of the item's request (``CallKey.entry_count``). An ancestor's ``entry_count`` is at most its
-    descendant's; it is equal when the descendant retries the ancestor's request.
-
-    Purpose: ``DataStore.record_links`` returns it. A reader of record items forms each trajectory from the links:
-    an end is a call that no stored call names as ``parent``, and its calls are
-    ``reef.core.trajectory.index.trajectory_calls`` of the path of ``(item ID, entry_count)`` from the root to it.
-    """
-
-    parent: str | None
-    entry_count: int
-
-    def __post_init__(self) -> None:
-        if self.parent is not None and (not isinstance(self.parent, str) or not self.parent):
-            raise ValueError("a record link's parent is None or a non-empty item ID")
-        if isinstance(self.entry_count, bool) or not isinstance(self.entry_count, int) or self.entry_count < 0:
-            raise ValueError("a record link's entry_count is a non-negative int")
 
 
 #: How long a data store keeps a job data directory that no job used: 7 days.
