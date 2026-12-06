@@ -198,6 +198,12 @@ ALGORITHM_SECTION = "algorithm"
 MAX_ARTIFACT_LAG_OPTION = "max-artifact-lag"
 
 
+def job_algorithm_options(options: Mapping[str, object]) -> dict[str, object]:
+    """The options of the ``algorithm`` section that each job carries to its training component: all but the ones
+    that control reads itself (``MAX_ARTIFACT_LAG_OPTION``). On Slime, each becomes a flag of the job's driver."""
+    return {name: value for name, value in options.items() if name != MAX_ARTIFACT_LAG_OPTION}
+
+
 class AlgorithmOptionsReader(ConfigReader):
     """Reads a weight recipe's ``algorithm_options``: the ``algorithm`` section of its flat config, or no options
     without one. ``WeightTrainingRecipe.__post_init__`` checks the value."""
@@ -388,8 +394,7 @@ class WeightTrainingRecipe(Recipe):
         result must be the same at every call: it is part of each job's identity.
         """
         parameters = type(self).configured_parameters(self.job_parameters, algorithm_backend)
-        # Control reads the staleness bound itself; the training component gets only the algorithm's own options.
-        options = {name: value for name, value in self.algorithm_options.items() if name != MAX_ARTIFACT_LAG_OPTION}
+        options = job_algorithm_options(self.algorithm_options)
         if not options:
             return parameters
         objective = job_objective(type(self).algorithm, algorithm_backend)
