@@ -154,11 +154,13 @@ CEO-Bench advances in weeks. The agent works in one conversation until it calls 
 conversation again from the next dashboard. Once enough later weeks have opened, each decision turn of week N is
 reported with the week's credit as its score:
 
-    run_rate_N = the engine's MRR at the week's start (the dashboard's listed-price
-                 estimate when the books cannot be read)
-    V_N        = cash_N + run_rate_N x 7/30 x min(weeks left after week N, H)
-    credit_N   = sum over j < K of gamma^j x (V_{N+j+1} - V_{N+j}) / $1,000,000
-    score_N    = clip(credit_N, +-C) / max(median |credit| so far, F), capped at +-3
+```text
+run_rate_N = the engine's MRR at the week's start (the dashboard's listed-price
+             estimate when the books cannot be read)
+V_N        = cash_N + run_rate_N x 7/30 x min(weeks left after week N, H)
+credit_N   = sum over j < K of gamma^j x (V_{N+j+1} - V_{N+j}) / $1,000,000
+score_N    = clip(credit_N, +-C) / max(median |credit| so far, F), capped at +-3
+```
 
 - `V_N` is the company's value at the week's start: cash plus its monthly recurring revenue over the weeks left, at
   most `H` = 26 of them (`CEOBENCH_VALUE_HORIZON_WEEKS`).
@@ -268,8 +270,10 @@ an earlier rollout, and the pacer on.
 | Rewards | one positive week (week 6, +0.006) and every other week negative, with weeks 12 to 16 at the clip |
 
 Week 0 bought R&D for $178,070. Weeks 1 to 9 grew the base to 499 subscribers at $6,000 to $10,000 a week, or $80 to
-$170 per subscriber, reaching an MRR of $8,367 a month. Each of those weeks was credited between -0.002 and -0.023,
-because under a 26-week horizon a $14 subscriber is worth about $85, which is less than it cost.
+$170 per subscriber, reaching an MRR of $8,367 a month.
+
+Each of those weeks was credited between -0.002 and -0.023, because under a 26-week horizon a $14 subscriber is worth
+about $85, which is less than it cost.
 
 From week 10 the base plateaued after a capacity outage left 92 open issues and conversion fell from 22% to 5%. The
 policy spent more, with ops at $1,200 a day, ads at $800, and a 25% promotion, and bought a $333,000 R&D tier in week
@@ -279,14 +283,16 @@ week.
 ### What the comparison shows
 
 The trained rollout ends with cash and the untrained one does not, which is what the benchmark scores. Both rollouts
-still take the same shape of growth at a loss, one large purchase, and an empty company. The scheme did what it was
-built to do. Only decision turns were reported, the engine's MRR was read, scores stayed inside +-3, and the actor was
-updated from week 9.
+still take the same shape of growth at a loss, one large purchase, and an empty company.
+
+The scheme did what it was built to do. Only decision turns were reported, the engine's MRR was read, scores stayed
+inside +-3, and the actor was updated from week 9.
 
 Yet the credit was negative in 70 of 71 weeks. At $80 to $170 per subscriber against $85 of horizon value no week of
-growth scores positive under a 26-week horizon, so the policy learns to act less. The horizon
-(`CEOBENCH_VALUE_HORIZON_WEEKS`) is the lever to change first. The 24k training window is a second limit, since weeks
-11 and 19 contributed no decision turns.
+growth scores positive under a 26-week horizon, so the policy learns to act less.
+
+The horizon (`CEOBENCH_VALUE_HORIZON_WEEKS`) is the lever to change first. The 24k training window is a second limit,
+since weeks 11 and 19 contributed no decision turns.
 
 ## Files
 

@@ -186,14 +186,14 @@ storage:
   artifact-cache-dir: ${REEF_WORK}/artifact-cache
 ```
 
-Training examples set `training.backend`, and put native training flags in
-`training.options`, engine flags in `inference.options`, and inference GPU capacity/parallelism in `inference.num-gpus`
-and `inference.tensor-parallel-size`; Reef assembles their worker topology. Do not add `service` or `services` to Reef YAML. HTTP
-settings belong in `reef`. Deploy method-owned servers independently and pass
-their endpoints through recipe fields; Reef coordinates only native inference
-and training. See `recipes/openclawrl/examples/openclawrl/docker-compose.yaml`
-for starting external servers and GPU isolation. Docker Compose and third-party
-task files retain their own schemas.
+Training examples set `training.backend`, and put native training flags in `training.options`, engine flags in
+`inference.options`, and inference GPU capacity/parallelism in `inference.num-gpus` and
+`inference.tensor-parallel-size`; Reef assembles their worker topology. Do not add `service` or `services` to Reef
+YAML. HTTP settings belong in `reef`.
+
+Deploy method-owned servers independently and pass their endpoints through recipe fields; Reef coordinates only native
+inference and training. See `recipes/openclawrl/examples/openclawrl/docker-compose.yaml` for starting external servers
+and GPU isolation. Docker Compose and third-party task files retain their own schemas.
 
 ## `recipe.yaml`
 
@@ -206,12 +206,12 @@ this rule:
   `serve-30b.yaml` and `recipe-30b.yaml`. A variant that mounts the same recipe
   as the main pair has no recipe file of its own and uses `recipe.yaml`.
 
-The recipe file holds the `recipe` section
-and, optionally, `activation` and `pipeline`, nothing else. The settings of the
-recipe's classes go in `recipe.samples`, `recipe.jobs` and `recipe.algorithm`;
-recipe fields and owned sections go under `recipe.config`. Only `${ENV_VAR}`
-references expand in a recipe file: write the values that the deployment file
-sets, such as its global batch size, as literals. `reef scenario mount
+The recipe file holds the `recipe` section and, optionally, `activation` and `pipeline`, nothing else. The settings of
+the recipe's classes go in `recipe.samples`, `recipe.jobs` and `recipe.algorithm`; recipe fields and owned sections go
+under `recipe.config`.
+
+Only `${ENV_VAR}` references expand in a recipe file: write the values that the deployment file sets, such as its
+global batch size, as literals. `reef scenario mount
 <scenario> recipe.yaml` mounts it on a scenario of a running Reef.
 
 ## `run.sh`
@@ -263,12 +263,12 @@ from Harbor's `instruction` argument and passes it to the model.
 
 ## harbor/`solutions/` (optional)
 
-Seed or initial solution files the harness loads to bootstrap its search.
-The harness reads them at startup (e.g. to seed a PUCT archive or provide a
-baseline the model must improve on). Not every task needs this — `basic/`
-has none; `tttd/` seeds its archive with empty strings at runtime. The
-directory is a convention for when the task ships concrete starting points
-that are too large or too structured to inline in code.
+Seed or initial solution files the harness loads to bootstrap its search. The harness reads them at startup (e.g. to
+seed a PUCT archive or provide a baseline the model must improve on).
+
+Not every task needs this — `basic/` has none; `tttd/` seeds its archive with empty strings at runtime. The directory
+is a convention for when the task ships concrete starting points that are too large or too structured to inline in
+code.
 
 ## harbor/environment/`Dockerfile`
 

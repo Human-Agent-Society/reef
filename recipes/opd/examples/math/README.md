@@ -84,9 +84,10 @@ budget, prompt and scorer. The teacher control below was measured that way.
   `knowledge-distillation/openthoughts3_math` at learning rate 5e-6.
 
   The weights are used as published, and OPD trains a fresh rank/alpha 128 adapter on every attention and MLP
-  projection, the adapter shape of the reference recipe. The checkpoint ships a plain ChatML template without thinking
-  tags. The setup below replaces it with the teacher's Qwen3 template, which renders a single-turn prompt identically,
-  so student and teacher read the same ids.
+  projection, the adapter shape of the reference recipe.
+
+  The checkpoint ships a plain ChatML template without thinking tags. The setup below replaces it with the teacher's
+  Qwen3 template, which renders a single-turn prompt identically, so student and teacher read the same ids.
 - Teacher: [`Qwen/Qwen3-32B`](https://huggingface.co/Qwen/Qwen3-32B), frozen on
   its own TP2 SGLang engine. It scores the student's prompt and response ids,
   which the training component renders with the student's chat template. The
