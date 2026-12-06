@@ -8,16 +8,12 @@ the model, and later attempts run on the new weights. The recipe is beta
 
 - **You will:** run two CORAL agents on a small coding task until 8 attempts are graded, and train a LoRA of Qwen3-8B
   on their scores.
-- **You need:** one node with four GPUs and Reef's Slime training environment, CORAL at the pinned commit, and a
-  CORAL runtime CLI such as `opencode`. Without GPUs, a smoke run checks the wiring.
-
-## Requirements
-
-- One node with 4 GPUs: 2 for the Slime actor and 2 for two SGLang engines.
-- Reef's Slime training environment ([Train model weights](../../../docs/user-guide/evolve-your-model.rst)).
-- CORAL at the pinned commit: `pip install -e .[coral]` in `examples/coral_demo`.
-- A CORAL runtime CLI on `PATH`, `opencode` by default (`npm install -g opencode-ai`). Any runtime that CORAL
-  registers works (`--runtime claude_code`, `codex`), if it accepts an OpenAI-compatible endpoint for a local model.
+- **You need:**
+  - One node with 4 GPUs: 2 for the Slime actor and 2 for two SGLang engines.
+  - Reef's Slime training environment ([Train model weights](../../../docs/user-guide/evolve-your-model.rst)).
+  - CORAL at the pinned commit: `pip install -e .[coral]` in `examples/coral_demo`.
+  - A CORAL runtime CLI on `PATH`, `opencode` by default (`npm install -g opencode-ai`). Any runtime that CORAL
+    registers works (`--runtime claude_code`, `codex`), if it accepts an OpenAI-compatible endpoint for a local model.
 
 ## Run the example
 

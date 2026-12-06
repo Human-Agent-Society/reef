@@ -7,17 +7,14 @@ the teacher without answer labels. The reference implementation is the
 at `dfe4d77e8e8c`; Reef runs it on Slime.
 
 - **You will:** distil Qwen3-32B into a Qwen3-8B-Base SFT student on math prompts for 55 updates, and score AIME'24.
-- **You need:** eight 80 GB GPUs with the Slime GPU environment.
-
-## Requirements
-
-- The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
-- Eight 80 GB GPUs for the example.
-- One of two teachers:
-  - a teacher engine: the `teacher` section starts a frozen SGLang model on its own GPUs. It must use the student's
-    tokenizer, and Slime's `rollout-temperature` must be 1;
-  - a teacher checkpoint (`recipe.algorithm.teacher-checkpoint`) with the student's architecture, parallel layout and token ids.
-- Sequences that fit the teacher's context. A scoring failure stops training before the step.
+- **You need:**
+  - The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
+  - Eight 80 GB GPUs for the example.
+  - One of two teachers:
+    - a teacher engine: the `teacher` section starts a frozen SGLang model on its own GPUs. It must use the student's
+      tokenizer, and Slime's `rollout-temperature` must be 1;
+    - a teacher checkpoint (`recipe.algorithm.teacher-checkpoint`) with the student's architecture, parallel layout and token ids.
+  - Sequences that fit the teacher's context. A scoring failure stops training before the step.
 
 ## Run the example
 

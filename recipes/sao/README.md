@@ -5,13 +5,10 @@ model on one scored rollout per prompt. A scored rollout joins the next optimize
 other rollouts. A critic (value model) gives the baseline that a group of rollouts gives in GRPO.
 
 - **You will:** train Qwen2.5-1.5B-Instruct on three IMOAnswerBench problems, one optimizer step per scored rollout.
-- **You need:** two GPUs in the Slime GPU environment, and Docker ([Requirements](#requirements)).
-
-## Requirements
-
-- The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
-- Docker: Harbor runs the verifier of each task in a container.
-- Two GPUs for the example: the actor and the critic share one, and the serving engine uses the other.
+- **You need:**
+  - The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
+  - Docker: Harbor runs the verifier of each task in a container.
+  - Two GPUs for the example: the actor and the critic share one, and the serving engine uses the other.
 
 ## Run the example
 

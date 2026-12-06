@@ -5,17 +5,12 @@ test suite. Copy it to start a new recipe: [Write a recipe](../../docs/developer
 it step by step.
 
 - **You will:** send runs until four pass, and see Reef train and serve a new version of the model.
-- **You need:** two GPUs in the Reef GPU image, or a Tinker account.
-
-## Requirements
-
-One of these, from a Reef checkout:
-
-- **Two GPUs**, one to serve the model and one to train it, inside the Reef GPU image
-  (`docker/Dockerfile.reef`), with `Qwen/Qwen2.5-1.5B-Instruct` in
-  `~/models/`.
-- **A Tinker account** with access to `Qwen/Qwen3-8B`, its key in `TINKER_API_KEY`, and the Tinker extra:
-  `uv pip install -e '.[tinker]' -e ./third_party/reef-client`.
+- **You need** one of these, from a Reef checkout:
+  - **Two GPUs**, one to serve the model and one to train it, inside the Reef GPU image
+    (`docker/Dockerfile.reef`), with `Qwen/Qwen2.5-1.5B-Instruct` in
+    `~/models/`.
+  - **A Tinker account** with access to `Qwen/Qwen3-8B`, its key in `TINKER_API_KEY`, and the Tinker extra:
+    `uv pip install -e '.[tinker]' -e ./third_party/reef-client`.
 
 ## Run the example
 

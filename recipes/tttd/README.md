@@ -7,15 +7,12 @@ search goes on.
 
 - **You will:** run one step of Erdős minimum overlap with Qwen3-8B: eight groups of 64 rollouts, then one LoRA
   update.
-- **You need:** four GPUs with Linux, Docker and the Slime GPU environment, or a Tinker account.
-
-## Requirements
-
-- Linux, Docker and the Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
-- Four GPUs for the example: two train and two serve. The example's README recommends at least 256 GiB of host
-  memory for the 8 by 64 grid.
-- On [Tinker](../../docs/user-guide/production.rst#train-with-tinker) instead of Slime: a Tinker account and `TINKER_API_KEY`. Start with
-  the [Tinker smoke](../../tutorials/tinker/README.md).
+- **You need:**
+  - Linux, Docker and the Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
+  - Four GPUs for the example: two train and two serve. The example's README recommends at least 256 GiB of host
+    memory for the 8 by 64 grid.
+  - On [Tinker](../../docs/user-guide/production.rst#train-with-tinker) instead of Slime: a Tinker account and `TINKER_API_KEY`. Start with
+    the [Tinker smoke](../../tutorials/tinker/README.md).
 
 ## Run the example
 

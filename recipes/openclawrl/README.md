@@ -6,16 +6,13 @@ accepts it, a complaint rejects it. The agent learns what its users want without
 
 - **You will:** run 72 GSM8K homework sessions of a Hermes agent with a simulated student, and train the agent on the
   student's reactions.
-- **You need:** seven GPUs with the Slime GPU environment as the `reef-openclawrl` image, Docker, and `uv`.
+- **You need:**
+  - The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst), as the image
+    `docker build -f docker/Dockerfile.reef -t reef-openclawrl .`.
+  - A judge model on an SGLang server. Reef does not start it; the example's `docker-compose.yaml` does.
+  - Docker and `uv` on the host.
+  - Seven GPUs for the example: four train, and one each for the policy, the judge and the simulated student.
 - **Time:** the stack starts in about six minutes on B200s; then the 72 sessions run in order.
-
-## Requirements
-
-- The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst), as the image
-  `docker build -f docker/Dockerfile.reef -t reef-openclawrl .`.
-- A judge model on an SGLang server. Reef does not start it; the example's `docker-compose.yaml` does.
-- Docker and `uv` on the host.
-- Seven GPUs for the example: four train, and one each for the policy, the judge and the simulated student.
 
 ## Run the example
 

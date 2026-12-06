@@ -6,15 +6,12 @@ responses: the same model, with the demonstration in its prompt, is the teacher.
 [idanshen/Self-Distillation](https://github.com/idanshen/Self-Distillation) at `d77573212fa0`.
 
 - **You will:** train Qwen2.5-7B-Instruct on Tool Use and then on Science Q&A, and score both skills every ten steps.
-- **You need:** eight GPUs with the Slime GPU environment as the `reef` image, Docker, and `uv`.
-
-## Requirements
-
-- The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst), as the `reef`
-  image (`docker/Dockerfile.reef`).
-- Docker and `uv` on the host.
-- Eight GPUs for the example: four train and four serve.
-- One chat template for serving and training.
+- **You need:**
+  - The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst), as the `reef`
+    image (`docker/Dockerfile.reef`).
+  - Docker and `uv` on the host.
+  - Eight GPUs for the example: four train and four serve.
+  - One chat template for serving and training.
 
 ## Run the example
 

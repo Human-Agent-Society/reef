@@ -7,13 +7,10 @@ from its own successes, with no demonstrations. The reference implementation is
 
 - **You will:** train Qwen3-8B on the Chemistry split of SciKnowEval, 32 questions eight times per step, and score the
   test split every five steps.
-- **You need:** eight GPUs with the Slime GPU environment, Docker, and `uv`.
-
-## Requirements
-
-- The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
-- Docker and `uv` on the host: the example's stage runs in a task container.
-- Eight GPUs for the example: four train and four serve.
+- **You need:**
+  - The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
+  - Docker and `uv` on the host: the example's stage runs in a task container.
+  - Eight GPUs for the example: four train and four serve.
 
 ## Run the example
 
