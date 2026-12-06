@@ -122,7 +122,7 @@ function validateLink(file, href) {
 // GitHub renders RST with docutils and prints a directive it does not know as
 // source text, so a page uses only docutils directives that the site renders.
 // This runs first: the compiler below stops at a directive it does not know.
-const githubDirectives = new Set(["code", "code-block", "container", "figure", "image", "list-table", "warning"]);
+const githubDirectives = new Set(["code", "code-block", "container", "figure", "image", "list-table", "note", "tip", "warning"]);
 const unknownDirectives = filesWithExtension(docsRoot, ".rst").flatMap((file) =>
   [...readFileSync(file, "utf8").matchAll(/^\s*\.\. ([a-z-]+)::/gm)]
     .filter((match) => !githubDirectives.has(match[1]))

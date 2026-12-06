@@ -1,29 +1,34 @@
 Generated tasks
 ===============
 
-Use ``reef.recipe.generated_tasks:GeneratedTaskRecipe`` to generate Harbor tasks and train on their rollouts.
-Start from the `SPADE deployment file <../../recipes/beta/spade/examples/tinker/serve.yaml>`__ and its
-`recipe file <../../recipes/beta/spade/examples/tinker/recipe.yaml>`__, which a scenario mounts.
+This page covers the generated-task recipe, ``reef.recipe.generated_tasks:GeneratedTaskRecipe``, which generates
+Harbor tasks and trains on their rollouts. Its settings are in two files:
 
-The settings are in two files:
+.. list-table::
+   :header-rows: 1
 
-- The deployment file (``serve.yaml``) has the ``generator`` section: the generator process and its host
-  (`The generator section <#the-generator-section>`__), and the training backend.
-- The recipe file (``recipe.yaml``) has the rounds and splits in ``recipe.samples``, the job size in
-  ``recipe.jobs``, and the rollout configuration in ``recipe.config.job-parameters``.
+   * - File
+     - What it sets
+   * - Deployment file (``serve.yaml``)
+     - The ``generator`` section (`The generator section <#the-generator-section>`__), and the training backend.
+   * - Recipe file (``recipe.yaml``), which a scenario mounts
+     - The rounds and splits in ``recipe.samples``, the job size in ``recipe.jobs``, and the rollout configuration in
+       ``recipe.config.job-parameters``.
 
-The recipe's samples
---------------------
+A minimal example
+-----------------
 
-Set training and evaluation splits in ``recipe.samples`` of the recipe file. Set ``rounds: 0`` to train on previously generated tasks.
-A positive ``pool-capacity`` reuses generated training tasks across jobs. Imported tasks train once.
-For review thresholds and other stage options, see the `settings reference <configuration-settings.rst#recipe>`__.
+These blocks are cut from the `SPADE example <../../recipes/beta/spade/examples/tinker/>`__ on Tinker. Start from
+its two complete files. The deployment file (``serve.yaml``) runs the generator and trains on Tinker:
 
-Rollout job parameters
-----------------------
+.. code:: yaml
 
-Under ``recipe.config.job-parameters`` of the recipe file, set an ``objective`` and the backend's rollout
-configuration. This recipe file (``recipe.yaml``) rolls out each task four times on Tinker:
+   generator:
+     tasks-root: ${REEF_SPADE_STATE_DIR}/tasks
+   training:
+     backend: tinker
+
+The recipe file (``recipe.yaml``) runs 20 rounds of generation and rolls out each task four times:
 
 .. code:: yaml
 
@@ -35,24 +40,67 @@ configuration. This recipe file (``recipe.yaml``) rolls out each task four times
          rollout:
            rollouts_per_task: 4
            environment: docker
+     samples:
+       rounds: 20
+       generator-url: http://127.0.0.1:8910
+       description: shell tasks with hidden state under /var and /etc
+       generator:
+         module: recipes.beta.spade:SpadeTaskGenerator
 
-- With Tinker, set ``rollout.rollouts_per_task`` to at least two.
-- With Slime, use ``harbor`` for the rollout configuration. Set the repeats with ``training.options.n-samples-per-prompt``
-  in the deployment file. See `Task jobs on Slime <configuration-training.rst#task-jobs-on-slime>`__.
+Set the rounds and splits
+-------------------------
 
-Both training backends exclude verifier timeouts by default. To score a timeout, set
-``rollout.verifier_timeout_reward`` on Tinker or ``harbor.verifier_timeout_reward`` on Slime to a number.
+Set the training and evaluation splits in ``recipe.samples`` of the recipe file.
 
-Both configurations use underscore keys. The agent defaults to ``terminus-2``. Its model calls must use text chat without tools.
-Set ``environment`` for the sandbox provider and ``agent_host`` if a sandboxed agent needs to reach the rollout host.
+- ``rounds: 0`` generates nothing: the jobs train on tasks generated before.
+- A positive ``pool-capacity`` reuses generated training tasks across jobs. Imported tasks train once.
+
+For review thresholds and the other options, see the `settings reference <configuration-settings.rst#recipe>`__.
+
+Set the rollout job parameters
+------------------------------
+
+Under ``recipe.config.job-parameters`` of the recipe file, set an ``objective`` and the backend's rollout
+configuration. Both configurations use underscore keys.
+
+.. list-table::
+   :header-rows: 1
+
+   * - You want to set
+     - Tinker
+     - Slime
+   * - Rollout configuration
+     - ``rollout``
+     - ``harbor`` (`Task jobs on Slime <configuration-training.rst#task-jobs-on-slime>`__)
+   * - Rollouts per task
+     - ``rollout.rollouts_per_task``, at least 2
+     - ``training.options.n-samples-per-prompt`` in the deployment file
+   * - Score a verifier timeout
+     - ``rollout.verifier_timeout_reward``
+     - ``harbor.verifier_timeout_reward``
+
+- Both backends exclude verifier timeouts by default. To score them, set the timeout reward to a number.
+- The agent defaults to ``terminus-2``. Its model calls must use text chat without tools.
+- Set ``environment`` to the sandbox provider. Set ``agent_host`` when a sandboxed agent must reach the rollout host.
 
 The ``generator`` section
 -------------------------
 
-The ``generator`` section of the deployment file configures the generator process. Install Harbor and the sandbox
-provider on the generator host. With Tinker, install them on the training host too.
-Docker needs a running daemon. E2B needs ``reef-infra[e2b]`` and ``E2B_API_KEY``.
-Modal needs ``reef-infra[modal]``, ``MODAL_TOKEN_ID`` and ``MODAL_TOKEN_SECRET``.
+The ``generator`` section of the deployment file configures the generator process. Reef starts the generator before
+the HTTP server. Select its executor with ``execution.generator``.
 
-Reef starts the generator before HTTP. Select its executor with ``execution.generator``.
-To implement a generator, see `Task generators <../developer-guide/write-a-recipe.rst#where-to-go-next>`__.
+Install Harbor and the sandbox provider on the generator host. With Tinker, install them on the training host too.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Provider
+     - Needs
+   * - Docker
+     - A running daemon
+   * - E2B
+     - ``reef-infra[e2b]`` and ``E2B_API_KEY``
+   * - Modal
+     - ``reef-infra[modal]``, ``MODAL_TOKEN_ID`` and ``MODAL_TOKEN_SECRET``
+
+To write a task generator, see `Task generators <../developer-guide/write-a-recipe.rst#where-to-go-next>`__.

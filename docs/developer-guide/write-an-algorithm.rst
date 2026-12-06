@@ -1,18 +1,65 @@
 Write an algorithm
 ==================
 
-An algorithm is the class of a recipe that the training service runs. Once for each job it says what the job
-trains, and at each optimizer step it gives the loss. A recipe names it in its attribute ``algorithm``
-(`Write a recipe <../reference/recipe-classes.rst#algorithm>`__).
+An algorithm is the part of a recipe that trains each job
+(`Write a recipe <../reference/recipe-classes.rst#algorithm>`__): it decides what the job trains, and gives the loss
+of each optimizer step. This page shows the smallest algorithm, then each member of the base classes.
 
-The base class is ``WeightAlgorithm`` (`objectives.py <../../reef/train/objectives.py>`__): it defines the name and
-``prepare_job``. The loss runs in the training backend, so ``WeightAlgorithm`` has one subclass for each backend, which
-says how a class gives its loss: ``TinkerAlgorithm`` for Tinker and Spindle, and ``SlimeAlgorithm`` for Slime. An
-algorithm is one class for each backend that the method supports. This page gives every member of the three
-classes.
+- **You will:** write an algorithm class, name it in a recipe, and test it without a GPU.
+- **You need:** a recipe (`Write a recipe <write-a-recipe.rst>`__). To train: a deployment with the class's
+  ``training.backend``, and on Slime the `GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__.
+
+The smallest algorithm
+----------------------
+
+This class gives each run its score as the advantage. It subclasses ``ImportanceSamplingLoss``, Tinker's
+importance-sampling loss that Reef has, and writes only ``prepare_job``
+(`test_offline_pipeline.py <../../tests/recipe/test_offline_pipeline.py>`__):
+
+.. code:: python
+
+   class ScoredRuns(ImportanceSamplingLoss):
+       """Train each run with its score as the advantage, on Tinker's importance-sampling loss."""
+
+       name = "scored"
+
+       def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
+           # The state is what the job before returned: here the count of the jobs.
+           jobs = int(state.get("jobs", 0)) + 1
+           # One advantage for each trajectory of the job, in the order of the job's data.
+           advantages = tuple(trajectory_reward(sample) for sample in trajectories(data))
+           return TrainingSignal("train", {"jobs": jobs}, {"jobs": jobs}, advantages)
+
+The recipe names the class in its attribute ``algorithm``:
+
+.. code:: python
+
+   name: str = "checked"
+   report = CheckedReport
+   samples = CheckedRuns
+   jobs = DistillJobData
+   algorithm = ScoredRuns
+
+Each job of the recipe then names the class in its ``objective`` parameter. The test reads a job and the
+algorithm's result for it, without a GPU:
+
+.. code:: python
+
+   first = pipeline.next_job()
+   assert first is not None and first.parameters == {"objective": f"{__name__}:ScoredRuns"}
+   signal = pipeline.prepare(first)
+   assert signal.advantages == (0.5, 1.0)
+   assert signal.next_algorithm_state == {"jobs": 1}
+
+Compute a group statistic, such as an advantage relative to the group's mean, in ``prepare_job``. It gets the
+whole job, so the result does not depend on how the backend cuts the job into steps.
 
 What the training service calls
 -------------------------------
+
+The base class is ``WeightAlgorithm`` (`objectives.py <../../reef/train/objectives.py>`__). The loss runs in the
+training backend, so an algorithm subclasses the class of its backend: ``TinkerAlgorithm`` (Tinker and Spindle) or
+``SlimeAlgorithm``. For both backends, write one class for each.
 
 .. code:: text
 
@@ -32,8 +79,8 @@ What the training service calls
    for step in steps:
        loss, metrics = loss(args, micro_batch, logits, ...)             # on the GPU workers: algorithm.loss
 
-The base class: ``WeightAlgorithm``
------------------------------
+The members of every algorithm
+------------------------------
 
 .. list-table::
    :header-rows: 1
@@ -60,27 +107,8 @@ The base class: ``WeightAlgorithm``
      - No
      - The rows that one optimizer step keeps together: ``"sample"``, the default, or ``"comparison_set"``.
 
-``prepare_job`` gets the complete data of the job. A statistic over a group of samples, such as an advantage
-relative to the group's mean, is computed there, so that it does not depend on how the backend cuts the job into
-steps. This class gives each run its score as the advantage
-(`test_offline_pipeline.py <../../tests/recipe/test_offline_pipeline.py>`__):
-
-.. code:: python
-
-   class ScoredRuns(ImportanceSamplingLoss):
-       """Train each run with its score as the advantage, on Tinker's importance-sampling loss."""
-
-       name = "scored"
-
-       def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
-           # The state is what the job before returned: here the count of the jobs.
-           jobs = int(state.get("jobs", 0)) + 1
-           # One advantage for each trajectory of the job, in the order of the job's data.
-           advantages = tuple(trajectory_reward(sample) for sample in trajectories(data))
-           return TrainingSignal("train", {"jobs": jobs}, {"jobs": jobs}, advantages)
-
-On Tinker and Spindle: ``TinkerAlgorithm``
-------------------------------------------
+Train on Tinker or Spindle: ``TinkerAlgorithm``
+-----------------------------------------------
 
 Tinker computes the loss on its side. The class names a loss of Tinker and shapes the values that the loss reads
 (`base.py <../../reef/train/tinker_backend/objectives/base.py>`__).
@@ -137,11 +165,11 @@ The built-in ``sft`` algorithm on Tinker is the whole contract in one class:
 `recipes/tttd/tinker.py <../../recipes/tttd/tinker.py>`__ is an algorithm with its own ``prepare_job`` and
 ``inputs``.
 
-On Slime: ``SlimeAlgorithm``
-----------------------------
+Train on Slime: ``SlimeAlgorithm``
+----------------------------------
 
-On Slime the loss runs in the GPU workers of Megatron, in another process than the training service. So a Slime
-algorithm has two files, and the class names each function of the second one:
+On Slime the loss runs in Megatron's GPU workers, outside the training service. So a Slime algorithm has two
+files, and the class names each function of the second one:
 
 .. code:: text
 
@@ -193,7 +221,7 @@ are in three layers. Most algorithms write only the first:
      - For an algorithm with a second model, such as a critic (SAO), or a teacher engine (the distillation
        base): how one job runs on the worker groups.
 
-SDFT's class sets only the names, because its base class ``DistillAlgorithm`` holds the rest
+SDFT's class sets only names: its base class ``DistillAlgorithm`` holds the rest
 (`recipes/sdft/slime/algorithm.py <../../recipes/sdft/slime/algorithm.py>`__):
 
 .. code:: python
@@ -205,9 +233,8 @@ SDFT's class sets only the names, because its base class ``DistillAlgorithm`` ho
    # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
    loss = "recipes.sdft.slime.worker:sdft_loss"
 
-**The worker functions.** Each attribute names the function that the workers call at one point of the training.
-The training service sends a job to the workers in one call for each checkpoint that the job saves. So a job that
-saves only its last checkpoint is one call, and a call holds one or more optimizer steps.
+**The worker functions.** The training service sends a job to the workers in one call for each checkpoint that the
+job saves. A call holds one or more optimizer steps.
 
 .. list-table::
    :header-rows: 1
@@ -235,12 +262,11 @@ saves only its last checkpoint is one call, and a call holds one or more optimiz
      - Once when the worker starts.
      - ``at_worker_start(actor)``
 
-The training service never imports the module of the functions, which imports torch. When it resolves the
-algorithm, it reads the module's source file and checks that the file defines each function, and that the class
-names each function that the algorithm needs: ``loss`` for ``loss_type = "custom_loss"``, ``token_loss`` for
-``uses_pg_loss_primitive``, and the attributes of ``required_worker_functions``. A misspelt reference thus fails
-when Reef starts, with an error that names the class, the attribute and the reference. Each worker imports the
-functions when it starts.
+Only the workers import the worker module. The training service reads its source and checks that each named
+function exists, and that the class names the functions it needs: ``loss`` for ``loss_type = "custom_loss"``,
+``token_loss`` for ``uses_pg_loss_primitive``, and the attributes of ``required_worker_functions``.
+
+So a misspelt reference fails when Reef starts, with an error that names the class, the attribute and the reference.
 
 SDFT's loss function (`recipes/sdft/slime/worker.py <../../recipes/sdft/slime/worker.py>`__):
 
@@ -253,54 +279,45 @@ SDFT's loss function (`recipes/sdft/slime/worker.py <../../recipes/sdft/slime/wo
        sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
 
-`Example: SDFT <../user-guide/evolve-your-model.rst>`__ goes through both files.
-
-An older form named a module in ``worker_module``, whose functions had the decorator ``@worker_hook``. It is
-removed: a class that sets ``worker_module``, ``required_objective_hooks`` or ``before_step`` is refused when
-Python defines it, with the attribute to set instead.
+`Evolve a model <../user-guide/evolve-your-model.rst>`__ goes through both files.
 
 An algorithm with a second model
 --------------------------------
 
-- **A critic.** SAO trains a value model beside the policy. The deployment turns the critic on with Slime's option
-  ``training.options.use-critic``, and ``SaoAlgorithm`` refuses a deployment without it. The class's ``train``
-  method runs the critic's updates and then the policy's update
-  (`recipes/sao/slime/algorithm.py <../../recipes/sao/slime/algorithm.py>`__).
-- **A teacher.** A distillation algorithm reads a teacher's distribution. The teacher is the model itself (SDFT),
-  a checkpoint that the workers load, or a teacher engine that the deployment starts with its ``teacher`` section
-  (`recipes/opd/slime/algorithm.py <../../recipes/opd/slime/algorithm.py>`__).
+The GPUs and the engine of a second model are settings of the deployment. The algorithm checks that the deployment
+gives what it needs.
 
-The GPUs and the engine of a second model are settings of the deployment. The algorithm says what it needs, and
-checks that the deployment gives it.
+- **A critic.** SAO trains a value model beside the policy. ``SaoAlgorithm`` refuses a deployment without
+  ``training.options.use-critic``. Its ``train`` runs the critic's updates, then the policy's
+  (`recipes/sao/slime/algorithm.py <../../recipes/sao/slime/algorithm.py>`__).
+- **A teacher.** A distillation algorithm reads a teacher's distribution: the model itself (SDFT), a checkpoint
+  that the workers load, or the deployment's ``teacher`` engine
+  (`recipes/opd/slime/algorithm.py <../../recipes/opd/slime/algorithm.py>`__).
 
 Rules
 -----
 
-- The module of the class imports no torch, Ray, Slime or Tinker at module scope: a process without the GPU stack
-  imports it, to read the algorithm's name and to check a job.
+- The module of the class imports no torch, Ray, Slime or Tinker at module scope. A process without the GPU stack
+  imports it to read the algorithm's name and to check a job.
 - The class has a constructor without arguments: each process that needs it builds it from its reference.
-- The training backend imports the class by the reference in each job's ``objective``. Install the class's
-  package, or put it on ``PYTHONPATH``, where the training service runs. On Slime, the GPU workers import it too.
-- On Slime, name the algorithm's own flags ``--<name>-<option>``. Two files can set a flag: the recipe file in
-  ``recipe.algorithm``, and the deployment file in ``training.options``. Set each flag in one of them only. The
-  training service refuses a job whose ``algorithm_options`` set a flag that ``training.options`` also sets.
-- A ``loss-type`` that the deployment file sets in ``training.options`` must agree with the algorithm's
-  ``loss_type``, or the training service refuses a job of the algorithm.
-- The jobs of one deployment can name different algorithms, because each scenario mounts its own recipe. On Slime,
-  the driver of each job starts the workers with the job's algorithm and the job's ``algorithm_options``. The
-  recipe's options go only to the jobs of the recipe's algorithm. The training service refuses a job whose
-  algorithm cannot run with the deployment's options, for example an algorithm that needs a critic when the
-  deployment starts none.
+- Install the class's package, or put it on ``PYTHONPATH``, for the training service and, on Slime, the GPU
+  workers.
+- On Slime, name the algorithm's own flags ``--<name>-<option>``. Set each flag in one file only: the recipe file
+  (``recipe.algorithm``) or the deployment file (``training.options``). The training service refuses a job whose
+  ``algorithm_options`` set a flag that ``training.options`` also sets.
+- A ``loss-type`` in ``training.options`` must agree with the algorithm's ``loss_type``, or the training service
+  refuses the algorithm's jobs.
+- The jobs of one deployment can name different algorithms, one for each scenario's recipe. On Slime, each job's
+  driver starts the workers with the job's algorithm and ``algorithm_options``. The training service refuses a job
+  whose algorithm cannot run with the deployment's options, such as a critic when the deployment starts none.
 - An algorithm supports `score centering <../../reef/train/slime_backend/objectives/score_centering/__init__.py>`__ only
   when it declares ``policy_gradient_weight``.
 
 Test it
 -------
 
-- ``prepare_job`` without a GPU: ``OfflinePipeline(recipe, backend="slime").prepare(job)``
-  (`Write a recipe <write-a-recipe.rst#run-the-recipe>`__).
-- The loss on small tensors on a CPU, as `test_sdft_worker.py <../../tests/recipes/sdft/test_sdft_worker.py>`__
-  does.
-- The conventions of a Slime algorithm: add its name to
+- ``prepare_job``: ``OfflinePipeline(recipe, backend="slime").prepare(job)``, as above.
+- The loss on small CPU tensors, as `test_sdft_worker.py <../../tests/recipes/sdft/test_sdft_worker.py>`__ does.
+- A Slime algorithm's conventions: add its name to
   `test_slime_algorithm_contract.py <../../tests/slime_backend/test_slime_algorithm_contract.py>`__.
 - One job on the GPU stack.

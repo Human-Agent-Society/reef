@@ -297,7 +297,7 @@ Common tasks
      - ``recipe.config.training-mode: manual``, mount again, then
        `POST /reef/train <../reference/http-api-training.rst#post-reef-train>`__
    * - Hold new versions back, or serve only evaluated ones
-     - The `activation rule <operate.rst#activation-rule>`__ ``never`` or ``evaluated``
+     - The `activation rule <operate.rst#hold-new-versions-back>`__ ``never`` or ``evaluated``
    * - Go back to an earlier version
      - `Set what the scenario serves <operate.rst#set-what-a-scenario-serves>`__, as in step 5
    * - Run a second workload

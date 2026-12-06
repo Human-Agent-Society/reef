@@ -1,39 +1,14 @@
 # AutoEnvScaling
 
-A task generator for AutoEnvScaling (preprint forthcoming): a coding agent rebuilds recorded coding-agent sessions as
-Harbor tasks, or varies seed tasks such as TMax, and the policy trains on the tasks. The recipe is beta
+AutoEnvScaling generates the Harbor tasks that a model's weights train on. A coding agent, the Designer, rebuilds
+recorded coding-agent sessions as tasks, or varies seed tasks such as TMax, and the policy trains on the tasks with
+their verifier rewards. The method's preprint is forthcoming. The recipe is beta
 ([issue #422](https://github.com/Human-Agent-Society/reef/issues/422)).
 
-## What it trains
-
-The served model's weights, on generated Harbor tasks, with their verifier rewards. Each round of the built-in
-generated-task recipe is one generation of `count` tasks. The Designer, pi or Claude Code in a cloud sandbox, rebuilds
-one session as a task from the session and the repository at its base commit, and runs the task's oracle and nop check
-until it passes. `validate` then runs the task checks ([`checks.py`](checks.py)). A pass-rate band marks the tasks
-that the solver can reach. With `adaptive`, a training task outside the band becomes a parent, and a later generation
-writes a harder or simpler variant of it. Each rollout's advantage is its reward minus its task's mean reward
-([`tinker.py`](tinker.py) on Tinker, GRPO without the std division on Slime). The Designer is not trained.
-[`generator.py`](generator.py) and [`designer.py`](designer.py) give the details.
-
-## When to use it
-
-- Recorded coding-agent sessions on repositories that the sandbox can clone, to rebuild as tasks.
-- Harbor seed tasks, such as TMax, to vary around the policy's pass rate.
-- For tasks that the policy writes from a description, use [SPADE](../spade/README.md). For tasks from the failures
-  of live traffic, use [continual environments](../continual_envs/README.md).
-
-Known limitations:
-
-- Task names do not hold the scenario. Give each scenario, and each Designer that you compare, its own deployment.
-- By default each train task trains once, before its pass rate is known. The training pool review or
-  `calibration: refuse` keeps tasks outside the band from training.
-- Unlike upstream, the pool review does not run the current model again and asks for no replacement tasks, and a
-  variant's prompt gives the parent's pass rate, not the solver's most common failure.
-- A long outage, such as a spent Claude Code weekly limit, uses up the rounds within minutes. Restart the run after it.
-- With `agent_reef_url` on the training deployment, the stage keeps the Designer's calls in memory. Use a separate
-  Reef.
-- After stage `credential`, a task held the Claude Code token: make a new token.
-- Claude Code has run only in E2B, on seed variants.
+- **You will:** generate tasks from recorded sessions or TMax seeds, and train Qwen on them on Tinker or Slime.
+- **You need:** an E2B or Modal sandbox for the Designer, `git` and the `harbor` command line, and Tinker or one
+  8-GPU node. [Requirements](#requirements) lists each.
+- **Time:** pi takes 10 to 25 minutes per session; Claude Code takes 6 to 20 minutes per seed variant.
 
 ## Requirements
 
@@ -50,8 +25,11 @@ Known limitations:
 
 ## Run the example
 
-**From recorded sessions, on Tinker.** Import the sessions on the Designer's Reef (`POST /reef/records/batch`) and list
-them in a sources file ([`sources.py`](sources.py)). Then:
+### From recorded sessions, on Tinker
+
+Import the sessions on the Designer's Reef (`POST /reef/records/batch`) and list them in a sources file
+([`sources.py`](sources.py)). Then start the deployment, mount its recipe file, and create the scenario on the
+Designer's Reef:
 
 ```bash
 export REEF_TOKEN=reef-local REEF_AUTOENVSCALING_STATE_DIR="$PWD/work/autoenvscaling"   # and TINKER_API_KEY, E2B_API_KEY
@@ -63,13 +41,14 @@ curl -s -X POST -H "Authorization: Bearer $REEF_AUTOENVSCALING_DESIGNER_TOKEN" -
   -d '{"name": "autoenvscaling"}' "$REEF_AUTOENVSCALING_DESIGNER_URL/reef/scenarios"
 ```
 
-The Designer's Reef records the Designer's calls. pi takes 10 to 25 minutes per session. Each generation's
-report is the state document `report/<n>` of the task store `generated-tasks`, in the table `task_state_document` of
-the scenario's SQLite database. It gives each session the stage where it stopped (`STAGE_*` in
-[`generator.py`](generator.py)).
+The Designer's Reef records the Designer's calls. Each generation's report is the state document `report/<n>` of the
+task store `generated-tasks`, in the table `task_state_document` of the scenario's SQLite database. It gives each
+session the stage where it stopped (`STAGE_*` in [`generator.py`](generator.py)).
 
-**From seed tasks.** Convert unzipped TMax-15K tasks, or extracted TMax v1.1 tasks with `--harbor`
-([`tmax.py`](tmax.py)); 6,844 of the 13,565 v1.1 tasks convert. Then start a deployment and mount its recipe file on the scenario as above:
+### From seed tasks
+
+Convert unzipped TMax-15K tasks, or extracted TMax v1.1 tasks with `--harbor` ([`tmax.py`](tmax.py)); 6,844 of the
+13,565 v1.1 tasks convert. Then start a deployment and mount its recipe file on the scenario:
 
 ```bash
 python -m recipes.beta.autoenvscaling.tmax --harbor --tasks tmax-v11-tasks --out /data/tmax-seeds
@@ -79,25 +58,56 @@ reef scenario mount autoenvscaling recipes/beta/autoenvscaling/examples/tmax_see
 ```
 
 On Slime, run [`tmax_seeds/serve.yaml`](examples/tmax_seeds/serve.yaml) and its `recipe.yaml` as its header says, with
-`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. The first round trains seeds only; later rounds give up to half
-their slots to Claude Code's variants, 6 to 20 minutes each.
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. The first round trains seeds only. Later rounds give up to half
+their slots to Claude Code's variants.
 
-**Train from saved tasks.** Run the generations with no trainer, as
-[`test_autoenvscaling_generator.py`](../../../tests/recipes/autoenvscaling/test_autoenvscaling_generator.py) does:
-`run(GenerationJob(...))` of the stage of `GeneratedTaskSamples` for each generation, on the scenario's storage, with the generator
-service of a deployment that trains nothing. Then mount the example's recipe file with `recipe.samples.rounds` set to
-`<n>`; it trains the saved tasks and generates no more.
+### Train from saved tasks
+
+1. Run the generations with no trainer, as
+   [`test_autoenvscaling_generator.py`](../../../tests/recipes/autoenvscaling/test_autoenvscaling_generator.py) does:
+   `run(GenerationJob(...))` of the stage of `GeneratedTaskSamples` for each generation, on the scenario's storage,
+   with the generator service of a deployment that trains nothing.
+2. Mount the example's recipe file with `recipe.samples.rounds` set to `<n>`. It trains the saved tasks and generates
+   no more.
+
+## What it trains
+
+The served model's weights, on generated Harbor tasks, with their verifier rewards. Each round of the built-in
+generated-task recipe is one generation of `count` tasks:
+
+1. The Designer, pi or Claude Code in a cloud sandbox, rebuilds one session as a task from the session and the
+   repository at its base commit. It runs the task's oracle and nop check until it passes.
+2. `validate` runs the task checks ([`checks.py`](checks.py)).
+3. A pass-rate band marks the tasks that the solver can reach. With `adaptive`, a training task outside the band
+   becomes a parent, and a later generation writes a harder or simpler variant of it.
+4. Each rollout's advantage is its reward minus its task's mean reward ([`tinker.py`](tinker.py) on Tinker, GRPO
+   without the std division on Slime).
+
+The Designer is not trained. [`generator.py`](generator.py) and [`designer.py`](designer.py) give the details.
+
+## When to use it
+
+- Recorded coding-agent sessions on repositories that the sandbox can clone, to rebuild as tasks.
+- Harbor seed tasks, such as TMax, to vary around the policy's pass rate.
+
+For tasks that the policy writes from a description, use [SPADE](../spade/README.md). For tasks from the failures of
+live traffic, use [continual environments](../continual_envs/README.md).
 
 ## Configuration
 
+See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst) and the
+[settings reference](../../../docs/reference/configuration-settings.rst#recipe).
+
+### Recipe file
+
 The recipe file (`recipe.yaml` or `recipe-tinker.yaml`,
 [mounted on a scenario](../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)) sets the
-generator's keys, in `recipe.samples.generator.config`; a mode `off` may be a bare YAML `off`:
+generator's keys in `recipe.samples.generator.config`. A mode `off` may be a bare YAML `off`.
 
 - `generator_url` (required): the generator of the deployment's `generator` section, `http://127.0.0.1:8910` at its
   default host and port.
-- `sources_path`, or `seed_tasks_path` (needs `adaptive`): the sessions or the seeds. Keep the seeds fixed for a scenario;
-  without sessions, give enough seeds for the rounds before the first parents exist.
+- `sources_path`, or `seed_tasks_path` (needs `adaptive`): the sessions or the seeds. Keep the seeds fixed for a
+  scenario; without sessions, give enough seeds for the rounds before the first parents exist.
 - `count` (8), `designer_concurrency` (1): the tasks of a generation, and the Designer runs at once.
 - `band_low`, `band_high` (0.25, 0.75): the pass-rate band; null is no bound.
 - `designer` (`agent`): or `prompt`, the one-reply baseline (`agent_api` `openai` or `responses`); compare it with
@@ -127,13 +137,14 @@ The recipe file also sets, in `recipe.samples`:
   `review-min-reward-std: 0.1`, and `review-band-low` and `review-band-high` equal to the generator's band.
 - Keep `eval-fraction` and `split-seed` fixed for the life of a scenario.
 
+### Deployment file
+
 The deployment file (`serve.yaml` or `serve-tinker.yaml`, [the deployment file](../../../docs/reference/configuration.rst))
 starts the generator process in its `generator` section: `tasks-root`, `environment`, `concurrency` (the calibration
 rollouts in flight) and the `agent` of the calibration rollouts.
 
 The examples' YAML explains their agent settings. With compaction on, set `model_info.max_input_tokens` well under the
-context window. See [generated tasks](../../../docs/reference/configuration-generated-tasks.rst) and the
-[settings reference](../../../docs/reference/configuration-settings.rst#recipe).
+context window.
 
 ## Results
 
@@ -162,6 +173,19 @@ Qwen3.5-9B on TMax seeds and Claude Code's variants, with paired bootstrap 95% i
 
 The Slime base model scored 49.7 and 18.2, and moved up to 4.7 and 2.9 points when scored again. No Terminal-Bench
 difference clears zero, nor does any difference between the run with variants and seeds only.
+
+## Limits
+
+- Task names do not hold the scenario. Give each scenario, and each Designer that you compare, its own deployment.
+- By default each train task trains once, before its pass rate is known. The training pool review or
+  `calibration: refuse` keeps tasks outside the band from training.
+- Unlike upstream, the pool review does not run the current model again and asks for no replacement tasks. A
+  variant's prompt gives the parent's pass rate, not the solver's most common failure.
+- A long outage, such as a spent Claude Code weekly limit, uses up the rounds within minutes. Restart the run after it.
+- With `agent_reef_url` on the training deployment, the stage keeps the Designer's calls in memory. Use a separate
+  Reef.
+- After stage `credential`, a task held the Claude Code token: make a new token.
+- Claude Code has run only in E2B, on seed variants.
 
 ## Files
 

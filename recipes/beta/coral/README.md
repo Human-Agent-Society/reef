@@ -1,36 +1,19 @@
 # Coral
 
-Test-time training of the served model on a [CORAL](https://github.com/Human-Agent-Society/CORAL) task: CORAL's
-coding agents work on one problem in git worktrees, every model call goes through Reef, and the graded attempts
-train the model. The recipe is beta ([issue #422](https://github.com/Human-Agent-Society/reef/issues/422));
+Test-time training of the served model on a [CORAL](https://github.com/Human-Agent-Society/CORAL) task. CORAL's
+coding agents work on one problem in git worktrees, and every model call goes through Reef. The graded attempts train
+the model, and later attempts run on the new weights. The recipe is beta
+([issue #422](https://github.com/Human-Agent-Society/reef/issues/422));
 [issue #3](https://github.com/Human-Agent-Society/reef/issues/3) tracks the experiment.
 
-## What it trains
-
-The served model's weights; the example trains a rank-32 LoRA of Qwen3-8B on Slime. The feedback is CORAL's grader
-score of each attempt: a watcher reports each finalized attempt once, with the inference records of its calls. The
-scored attempts that start from one parent commit form a group. When `group_size` of them have a score, the group
-trains one step with the `tttd` algorithm (grouped leave-one-out advantages), and later attempts run
-on the new weights. [`samples.py`](samples.py) gives the grouping, and [`recipe.py`](recipe.py) names the training.
-
-## When to use it
-
-- A CORAL task: several coding agents, graded attempts on one problem, and a model that Reef serves and trains.
-- For one problem without CORAL's runtime, use [TTT-Discover](../../tttd/README.md).
-
-Known limitations:
-
-- A parent commit with fewer than `group_size` scored attempts never trains.
-- The adapter puts its middleware inside CORAL's gateway ([`gateway_launcher.py`](gateway_launcher.py)). It is
-  written against CORAL commit `0123dfb`, which the example pins.
-
-## Requirements
-
-- One node with 4 GPUs: 2 for the Slime actor and 2 for two SGLang engines.
-- Reef's Slime training environment ([Train model weights](../../../docs/user-guide/evolve-your-model.rst)).
-- CORAL at the pinned commit: `pip install -e .[coral]` in `examples/coral_demo`.
-- A CORAL runtime CLI on `PATH`, `opencode` by default (`npm install -g opencode-ai`). Any runtime that CORAL
-  registers works (`--runtime claude_code`, `codex`), if it accepts an OpenAI-compatible endpoint for a local model.
+- **You will:** run two CORAL agents on a small coding task until 8 attempts are graded, and train a LoRA of Qwen3-8B
+  on their scores.
+- **You need:**
+  - One node with 4 GPUs: 2 for the Slime actor and 2 for two SGLang engines.
+  - Reef's Slime training environment ([Train model weights](../../../docs/user-guide/evolve-your-model.rst)).
+  - CORAL at the pinned commit: `pip install -e .[coral]` in `examples/coral_demo`.
+  - A CORAL runtime CLI on `PATH`, `opencode` by default (`npm install -g opencode-ai`). Any runtime that CORAL
+    registers works (`--runtime claude_code`, `codex`), if it accepts an OpenAI-compatible endpoint for a local model.
 
 ## Run the example
 
@@ -41,15 +24,42 @@ npm install -g opencode-ai
 ./run.sh
 ```
 
-`run.sh` downloads `Qwen/Qwen3-8B` to `work/model` on the first run, starts `reef serve -c serve.yaml`, waits for
-`/healthz`, and mounts `recipe.yaml` on the demo's scenario (`reef scenario mount coral-demo recipe.yaml`). Then
-`run.py` starts CORAL's `AgentManager` on the task in `task/`: implement a stable merge of two sorted lists, scored
-by the fraction of checks that pass. Two agents run until 8 attempts are graded (`--agents`, `--max-attempts`). The
-run then writes `work/coral-demo/bundle.json`: the score over time, the best attempt, the model revisions served
-and the token counts.
+`run.sh` does these steps:
 
-Without GPUs, `smoke/run_smoke.sh` runs `run.py` against the Reef service with a canned model and a scripted CORAL
-runtime. `coral validate task/` checks the task package.
+1. It downloads `Qwen/Qwen3-8B` to `work/model` on the first run.
+2. It starts `reef serve -c serve.yaml` and waits for `/healthz`.
+3. It mounts `recipe.yaml` on the demo's scenario (`reef scenario mount coral-demo recipe.yaml`).
+4. It runs `run.py`, which starts CORAL's `AgentManager` on the task in `task/`: implement a stable merge of two
+   sorted lists, scored by the fraction of checks that pass. Two agents run until 8 attempts are graded (`--agents`,
+   `--max-attempts`).
+
+At the end, `run.py` prints the path of `work/coral-demo/bundle.json` and its token counts. The bundle holds the score
+over time, the best attempt, the model revisions served and the token counts.
+
+- Without GPUs, `smoke/run_smoke.sh` runs `run.py` against the Reef service with a canned model and a scripted CORAL
+  runtime.
+- `coral validate task/` checks the task package.
+
+## What it trains
+
+The served model's weights; the example trains a rank-32 LoRA of Qwen3-8B on Slime. The feedback is CORAL's grader
+score of each attempt: a watcher reports each finalized attempt once, with the inference records of its calls.
+
+The scored attempts that start from one parent commit form a group. When `group_size` of them have a score, the group
+trains one step with the `tttd` algorithm (grouped leave-one-out advantages), and later attempts run
+on the new weights. [`samples.py`](samples.py) gives the grouping, and [`recipe.py`](recipe.py) names the training.
+
+## When to use it
+
+- A CORAL task: several coding agents, graded attempts on one problem, and a model that Reef serves and trains.
+
+For one problem without CORAL's runtime, use [TTT-Discover](../../tttd/README.md).
+
+Known limitations:
+
+- A parent commit with fewer than `group_size` scored attempts never trains.
+- The adapter puts its middleware inside CORAL's gateway ([`gateway_launcher.py`](gateway_launcher.py)). It is
+  written against CORAL commit `0123dfb`, which the example pins.
 
 ## Configuration
 

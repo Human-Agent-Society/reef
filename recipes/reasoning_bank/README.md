@@ -1,51 +1,20 @@
 # ReasoningBank
 
-A harness evolution method after [ReasoningBank](https://arxiv.org/abs/2509.25140) (Ouyang et al.): a memory of
-strategies and lessons that the agent distills from its own runs, without ground truth.
+ReasoningBank builds a memory of strategies and lessons that the agent distills from its own runs, without ground
+truth. Each memory item is an Agent Skill, and the agent opens the skills whose description fits its task. The recipe
+follows [ReasoningBank](https://arxiv.org/abs/2509.25140) (Ouyang et al.).
 
-## What it trains
-
-The harness: one Agent Skill `skills/rb-<slug>/SKILL.md` for each memory item. The recipe reads the recorded model
-calls: a call that ends with a final reply is a run, and a call that ends with a tool call is the middle of a run.
-Each run is one sample, and each sample starts one job. A run's score sets its outcome, success or failure; a judge
-model labels a run without a score. An extractor model then writes memory items from the run: strategies from a
-success, lessons from a failure. The bank of items is the method's state.
-
-Retrieval is no Reef code. The harness lists each skill's description, and the agent opens the skills that fit its
-task, so the description is the retrieval key.
-
-[`recipe.py`](recipe.py) names the class that each Reef service runs, [`algorithm.py`](algorithm.py) describes the
-job, and [`memory.py`](memory.py) the item format.
-
-Differences from the paper:
-
-- Retrieval: the paper puts the most similar items, by embedding, into the system prompt. Here the agent chooses
-  from the skill list.
-- Labels: only a run without a score goes to the judge.
-- Consolidation: an item whose title gives the slug of a bank item replaces it, and the bank keeps at most
-  `max_items`.
-- Screening: an item with a credential or an instruction override stays out of the bank.
-- The prompts are Reef's own, ask for JSON, and set no sampling temperature.
-- Memory-aware test-time scaling (MaTTS) is not part of the method.
-
-## When to use it
-
-- To learn from live agent sessions, scored or not, on any adapter (every adapter renders skills).
-- When the lessons are many and each fits a situation that the agent can recognise from a description.
-
-To keep the lessons in one file that every session reads, with helpful and harmful counts, use
-[ACE](../ace/README.md). To improve harness text on fixed tasks with a scorer, use [GEPA](../gepa/README.md).
-
-## Requirements
-
-- A Reef checkout (`recipes/` is not in the wheel) and an OpenAI-compatible model endpoint. No GPU.
-- The pi harness on each client's host. The example runs no task, so Reef installs no pi: it installs its pinned pi
-  only for the task runs of a recipe that sets `evolution.evaluation.scorer`.
+- **You will:** serve pi clients whose published harness gains a `skills/rb-*` skill for each lesson that Reef learns
+  from their runs.
+- **You need:**
+  - a Reef checkout (`recipes/` is not in the wheel) and an OpenAI-compatible model endpoint, no GPU;
+  - the pi harness on each client's host. The example runs no task, so Reef installs no pi: it installs its pinned pi
+    only for the task runs of a recipe that sets `evolution.evaluation.scorer`.
 
 ## Run the example
 
-The example serves `qwen3-8b` from `http://127.0.0.1:8000`; edit its `inference` section for another model. From
-the repository root:
+The example serves `qwen3-8b` from `http://127.0.0.1:8000`; edit its `inference` section for another model. From the
+repository root:
 
 ```bash
 reef serve -c recipes/reasoning_bank/examples/serve.yaml
@@ -58,8 +27,33 @@ reef scenario mount reasoning-bank recipes/reasoning_bank/examples/recipe.yaml
 ```
 
 Connect pi clients to that scenario as [Evolve your harness](../../docs/user-guide/connect-an-agent.rst#a-coding-agent)
-describes. Reef records every model call, and each call that ends a run starts one job, so no client reports a
-score. Each published snapshot carries the bank as `skills/rb-*`.
+describes. Reef records every model call, and each call that ends a run starts one job, so no client reports a score.
+Each published snapshot carries the bank as `skills/rb-*`.
+
+## What it trains
+
+The harness: one Agent Skill `skills/rb-<slug>/SKILL.md` for each memory item. The bank of items is the method's
+state.
+
+1. The recipe reads the recorded model calls. A call that ends with a final reply is a run; a call that ends with a
+   tool call is the middle of a run.
+2. Each run is one sample, and each sample starts one job.
+3. A run's score sets its outcome, success or failure. A judge model labels a run without a score.
+4. An extractor model writes memory items from the run: strategies from a success, lessons from a failure.
+
+Retrieval is no Reef code. The harness lists each skill's description, and the agent opens the skills that fit its
+task, so the description is the retrieval key.
+
+[`recipe.py`](recipe.py) names the class that each Reef service runs, [`algorithm.py`](algorithm.py) describes the
+job, and [`memory.py`](memory.py) the item format.
+
+## When to use it
+
+- To learn from live agent sessions, scored or not, on any adapter (every adapter renders skills).
+- When the lessons are many and each fits a situation that the agent can recognise from a description.
+
+To keep the lessons in one file that every session reads, with helpful and harmful counts, use
+[ACE](../ace/README.md). To improve harness text on fixed tasks with a scorer, use [GEPA](../gepa/README.md).
 
 ## Configuration
 
@@ -71,12 +65,13 @@ Recipe file ([`recipe.yaml`](examples/recipe.yaml),
 
 - `recipe.implementation`: `recipes.reasoning_bank.recipe:ReasoningBankRecipe`. The class names the method, so a
   recipe file sets no `evolution.method.module`.
-- `evolution.method.config`: the fields of `ReasoningBankSettings` in [`algorithm.py`](algorithm.py): `judge_model`,
-  `extract_model`, `success_score`, `max_items_per_trace`, `max_items` and `max_traces_per_step`.
-- `evolution.max_model_calls_per_step`: unset in the example, which sets no limit. A job makes at most two calls for
-  each run: one to the judge for a run without a score, and one to the extractor. A job past the limit fails.
-- `evolution.evaluation.policy`: `none` is the recipe's default. With `compare` or `floor`, the bank keeps every item
-  that it learned, also from a rejected job, and each job proposes the whole bank again.
+- `recipe.config.evolution.method.config`: the fields of `ReasoningBankSettings` in [`algorithm.py`](algorithm.py):
+  `judge_model`, `extract_model`, `success_score`, `max_items_per_trace`, `max_items` and `max_traces_per_step`.
+- `recipe.config.evolution.max_model_calls_per_step`: unset in the example, which sets no limit. A job makes at most
+  two calls for each run: one to the judge for a run without a score, and one to the extractor. A job past the limit
+  fails.
+- `recipe.config.evolution.evaluation.policy`: `none` is the recipe's default. With `compare` or `floor`, the bank
+  keeps every item that it learned, also from a rejected job, and each job proposes the whole bank again.
 - `recipe.jobs.job-samples`: the runs of one job. The default is 1.
 - `pipeline.samples.module`: unset, the recipe learns from the recorded model calls. Set it to
   `reef.samples.traces:TraceSamples` when clients report a score for each run (`POST /reef/report`); the score then
@@ -90,6 +85,17 @@ Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../.
 ## Results
 
 No measured results.
+
+## Differences from the paper
+
+- Retrieval: the paper puts the most similar items, by embedding, into the system prompt. Here the agent chooses from
+  the skill list.
+- Labels: only a run without a score goes to the judge.
+- Consolidation: an item whose title gives the slug of a bank item replaces it, and the bank keeps at most
+  `max_items`.
+- Screening: an item with a credential or an instruction override stays out of the bank.
+- The prompts are Reef's own, ask for JSON, and set no sampling temperature.
+- Memory-aware test-time scaling (MaTTS) is not part of the method.
 
 ## Files
 

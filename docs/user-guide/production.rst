@@ -402,6 +402,9 @@ Inference serves the current version of each scenario. Choose where the model ru
      - ``inference.serving: package.module:Factory``
      - `Serving runtimes <../developer-guide/production-interfaces.rst#serving-runtime>`__
 
+Serve from a remote GPU host
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 To serve on a GPU host apart from Reef, install Reef and SGLang on that host and run:
 
 .. code:: bash
