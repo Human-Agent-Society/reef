@@ -3,7 +3,7 @@
 - ``training`` runs one worker thread per trainer: it trains harness
   backends and submits and polls the jobs of weight trainers, and closes
   replaced instances. ``training_manager`` runs the training manager.
-- ``samples`` makes the samples of the record selections of control's scenarios.
+- ``samples`` makes the samples of the scenarios of this process for the samples service.
 - ``store_changes`` watches the shared store for what other processes add, and ``data_sync`` syncs a
   loaded scenario with the items of its owner.
 - ``served_models`` queues artifact startup and renews its lease in control. ``serving`` loads the selected artifacts in

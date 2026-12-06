@@ -68,7 +68,7 @@ class Samples(ABC, Plugin):
     the trainer thread and must not block on network or model calls. Raise on a broken training contract.
 
     The class also decides when its stored samples are stale (``is_stale``). No other part of Reef checks how far
-    training data lags behind the weights. Control's samples worker asks it about each group of stored samples that no
+    training data lags behind the weights. The samples service asks it about each group of stored samples that no
     job trained, against the artifacts that the scenario served (``TrainingPipeline.mark_stale``), and marks the
     stale ones in the store. Control's automatic jobs leave them out.
 
@@ -109,11 +109,11 @@ class Samples(ABC, Plugin):
         """Whether ``samples``, the stored samples of one group that no job trained, may no longer train now that the
         scenario serves ``served``.
 
-        Control's samples worker calls it only when ``goes_stale`` is True, and marks every sample of a stale group in the
+        The samples service calls it only when ``goes_stale`` is True, and marks every sample of a stale group in the
         store. The default is on-policy: the samples are stale when the data of one of them is of an artifact other
         than the one that the scenario serves now, or one that it serves beside it (``lags_behind(samples, served,
         0)``). A task never goes stale. A class whose method accepts a bounded lag passes its own bound to
-        ``lags_behind``. The result may depend on the class's config: control's samples worker judges again when the
+        ``lags_behind``. The result may depend on the class's config: the samples service judges again when the
         config changes.
         """
         return lags_behind(samples, served, 0)
@@ -160,12 +160,12 @@ class SampleStage(ABC):
     The stage never calls the pipeline.
 
     A record that the stage ends, for example a record that can no longer train, appears in
-    ``releasable_record_ids``. Control's samples worker stores those IDs, and the trainer's next commit names them, so the
-    record never trains after a restart. Once that commit is durable, control's samples worker releases them. A restart
+    ``releasable_record_ids``. The samples service stores those IDs, and the trainer's next commit names them, so the
+    record never trains after a restart. Once that commit is durable, the samples service releases them. A restart
     before that commit reads the records again, so the stage rebuilds what it decided. The default bookkeeping keeps
     the ended records in ``terminal`` until their release.
 
-    Only control's samples worker feeds a stage (``push``, ``advance``, ``job_ended``). ``push`` and ``advance`` run on
+    Only the samples service feeds a stage (``push``, ``advance``, ``job_ended``). ``push`` and ``advance`` run on
     the trainer thread and must not block on network or model calls. A stage with slow work runs it on a worker that
     it owns, forms sets when the work ends, and ``close`` stops the worker. A stage can also make samples from no
     record set, such as generated tasks (``made_samples``).
@@ -290,7 +290,7 @@ class SampleStage(ABC):
     def job_ended(self, outcome: JobOutcome) -> None:
         """A training job ended and the commit of its end is durable; the default does nothing.
 
-        Control's samples worker calls it. A stage that made tasks reads their
+        The samples service calls it, also when control runs in another process. A stage that made tasks reads their
         results from ``outcome``. A trainer that starts with no running job calls it again for the last job that
         ended, before it reads a record, so a stage that starts in that process takes it as the end of the last job
         that may have trained its samples.

@@ -1,62 +1,43 @@
 Use Reef
 ========
 
-This page runs one workload through the whole loop of Reef, with the ``minimal`` example of the repository. You
-call a model through Reef, report on each run, and see Reef train a new version and serve it.
+Reef sits between your agent and its model. It records each model call, takes your feedback on the run, trains the
+model on that feedback, and serves the new version on the same endpoint. This page takes one small workload through
+that whole loop. Then it shows what to change for your own workload.
 
-- **You will:** start Reef, send model calls and reports, and watch a new version train and serve.
-- **You need:** a `Reef checkout <../getting-started/installation.rst>`__, and the five ideas of
-  `How Reef works <../getting-started/concepts.rst>`__.
-- **You need:** two GPUs in the
-  `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__, or a Tinker API
-  key on a host without GPUs.
-- **Time:** about five minutes for the training run on two GPUs, after the model download.
+How the loop runs
+-----------------
 
 .. figure:: ../assets/reef-loop-light.svg
-   :alt: The agent calls the model through Reef and reports on the run. Reef makes samples, trains a job, commits the new version, and serves it.
+   :alt: One model call and its report through Reef. The agent calls the model, and inference answers, stores the call and returns its receipt. The agent reports on the run. Control checks the report and queues the work, samples makes samples, control makes a job, training trains it, and control commits the new version. With the activation rule evaluated, evaluation scores the version on tasks. Control activates the version by the activation rule, and inference serves it.
 
-To improve an agent's harness (its rules and skills) with no GPU, see
-`Evolve a harness <evolve-your-harness.rst>`__ instead. To record calls and reports and train nothing, see
-`Connect an agent <connect-an-agent.rst>`__.
+Your agent calls the model through Reef's inference service, which answers and stores the call. When a run ends, your
+agent sends a report: how good the run was. Control checks the report and queues the next piece of work. The samples
+service turns the report into training data. When enough data waits, control makes a training job, and the training
+service trains it. Control commits the result as a new version and decides whether it serves. From the next call on,
+inference answers with the new version. You write two things: the model calls and the reports. Reef does the rest.
 
-The example
------------
+The example is the recipe ``minimal`` (`recipes/minimal/ <../../recipes/minimal/README.md>`__). It fine-tunes the
+model on the runs that pass your own check. Each step below says what you do and why, gives the command, shows what
+you should see, and says where to read more.
 
-The ``minimal`` recipe fine-tunes the model on the runs that pass your own check. Its files are in
-`recipes/minimal/ <../../recipes/minimal/README.md>`__:
+Before you start, you need a `Reef checkout <../getting-started/installation.rst>`__ and one of these:
 
-.. list-table::
-   :header-rows: 1
+- Two GPUs, as on this page: one serves the model, the other trains it. Use the
+  `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__.
+- A Tinker API key, on a host without GPUs. Step 1 gives the commands that differ.
 
-   * - File
-     - What it is
-   * - `recipe.py <../../recipes/minimal/recipe.py>`__
-     - The recipe: a Python class of about 40 lines that names what each Reef service does.
-   * - `examples/slime/serve.yaml <../../recipes/minimal/examples/slime/serve.yaml>`__
-     - The deployment file: the model, the training backend and the storage.
-   * - `examples/slime/recipe.yaml <../../recipes/minimal/examples/slime/recipe.yaml>`__
-     - The recipe file that the scenario ``demo`` mounts.
-   * - `examples/client.py <../../recipes/minimal/examples/client.py>`__
-     - Your side: about 60 lines that call the model through Reef and report on each run.
-
-The recipe class names one class for each step of the loop
-(`Write a recipe <../developer-guide/write-a-recipe.rst>`__ defines each one):
-
-.. code:: python
-
-   # control: what a report holds. Control refuses a report that this type does not parse.
-   report = RunReport
-   # samples: what a report becomes. Control calls PassedRuns.make_sample once for each report.
-   samples = PassedRuns
-   # training: the built-in sft algorithm. Every job trains, with cross-entropy on each reply of the model.
-   algorithm = "sft"
-   # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
-   evaluation = AlwaysActivate
+To improve an agent's harness (its rules and skills) instead of its weights, you need no GPU: see
+`Evolve a harness <evolve-your-harness.rst>`__.
 
 1. Start Reef and mount the recipe
 ----------------------------------
 
-Start the deployment, then give the scenario ``demo`` its recipe.
+Reef reads two files. The deployment file says what Reef runs: the model, the training backend and the storage. Reef
+reads it once, at start. The recipe file says how one workload learns. You mount it on a scenario, and you can change
+it while Reef runs. A scenario is one workload, with its own records, samples and versions.
+
+Download the model and start Reef with the deployment file of the example:
 
 .. code:: bash
 
@@ -65,24 +46,16 @@ Start the deployment, then give the scenario ``demo`` its recipe.
    export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
    reef serve -c recipes/minimal/examples/slime/serve.yaml
 
-``reef serve`` starts the inference engine and the Reef services, and stays in the foreground. In a second
-terminal, check that Reef answers:
+``reef serve`` starts the inference engine and the Reef services in the foreground. In a second terminal, check
+that Reef answers, then mount the recipe file on the scenario ``demo``:
 
 .. code:: bash
 
    curl -f http://127.0.0.1:8900/healthz
-
-.. code:: text
-
-   {"ok": true}
-
-Then mount the recipe file on ``demo``. The command creates the scenario, and prints the scenario and its recipe:
-
-.. code:: bash
-
    reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
 
-The recipe file, ``recipe.yaml``, that the command mounts:
+``healthz`` answers ``{"ok": true}``. The mount creates the scenario and stores the recipe. This is the recipe file
+(`recipe.yaml <../../recipes/minimal/examples/slime/recipe.yaml>`__):
 
 .. code:: yaml
 
@@ -95,13 +68,10 @@ The recipe file, ``recipe.yaml``, that the command mounts:
        # A job starts when four runs that passed wait: one optimizer step, training.config.global_batch_size.
        job-samples: 4
 
-``serve.yaml`` is what Reef runs, and Reef reads it once, at startup. ``recipe.yaml`` is how ``demo`` learns, and
-you can mount another one while Reef runs (`What goes where <../getting-started/concepts.rst#what-goes-where>`__).
-``implementation`` names the recipe class as ``<module>:<class>``. Reef checks the recipe when you mount it, and
-refuses a recipe that fails a check.
+``implementation`` names the recipe class as ``<module>:<class>``. Reef checks the recipe before it stores it, and
+refuses a recipe that fails a check. A scenario without a recipe keeps its records and trains nothing.
 
-**On Tinker**, use these commands in place of the first block. Then mount ``examples/tinker/recipe.yaml`` in place of
-``examples/slime/recipe.yaml``. Every later step is the same.
+On Tinker, start the Tinker files instead. Every later step is the same:
 
 .. code:: bash
 
@@ -110,47 +80,52 @@ refuses a recipe that fails a check.
    export REEF_TOKEN=reef-local
    export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
    reef serve -c recipes/minimal/examples/tinker/serve.yaml
+   reef scenario mount demo recipes/minimal/examples/tinker/recipe.yaml
 
-2. Call the model through Reef
-------------------------------
+`The deployment file <../reference/configuration.rst>`__ and `The recipe file
+<../reference/configuration-recipe.rst>`__ list every key.
 
-Send one model call through Reef, and get its receipt. Steps 2 and 3 show the two calls of a client; step 4 runs
-them in one script.
+2. Call the model
+-----------------
 
-.. code:: python
-
-   request = {"model": "active", "messages": [{"role": "user", "content": question}], "max_tokens": 64}
-   body, receipt = client.inference_with_record(SCENARIO, "/v1/chat/completions", request)
-
-``body`` is the OpenAI chat completion. ``receipt`` is the ID of the record that Reef stored for the call, from the
-response header ``x-reef-agent-record-id``.
-
-- ``model: active`` asks for the version that the scenario serves now.
-- Any OpenAI-compatible client works the same way (`Connect an agent <connect-an-agent.rst>`__).
-
-3. Report on the call
----------------------
-
-Tell Reef how the run went, with the receipt and your feedback.
+Your agent calls the model through Reef, so Reef can record the call. A model call is an OpenAI chat completion. The
+example client sends it with ``reef-client``
+(`client.py <../../recipes/minimal/examples/client.py>`__):
 
 .. code:: python
 
-   client.report(SCENARIO, {"score": score}, references=[receipt])
+   def ask(question: str) -> tuple[str, str]:
+       """One model call through Reef; return the answer and the call's receipt."""
+       request = {"model": "active", "messages": [{"role": "user", "content": question}], "max_tokens": 64}
+       body, receipt = client.inference_with_record(SCENARIO, "/v1/chat/completions", request)
+       return body["choices"][0]["message"]["content"], receipt
 
-Reef stores the report. A report without a score gets 400 and the message ``score is required``.
+``model: active`` asks for the version that the scenario serves now. Reef answers as any OpenAI endpoint does, and
+stores the call as a record. The receipt is the record's ID. Reef returns it in the response header
+``x-reef-agent-record-id``, and you need it for the report. Any OpenAI-compatible client works:
+`Connect an agent <connect-an-agent.rst>`__.
 
-- ``references`` names the run by the receipt of its last model call. Reef finds the earlier calls of the run from
-  it.
-- ``score`` is your own check of the run: here 1 for a correct answer and 0 for a wrong one.
-- The recipe decides what a report holds. The ``minimal`` recipe requires a ``score``; other recipes take a
-  demonstration or a reward (`Recipes <recipes.rst>`__).
+3. Report the run
+-----------------
 
-4. Run the whole loop
----------------------
+A report tells Reef how a run went, so the recipe knows what to learn from. Send one report when a run ends:
 
-Send runs until one job trains, and see the new version serve. A job needs four runs that score 1
-(``recipe.jobs.job-samples``), so the core of `client.py <../../recipes/minimal/examples/client.py>`__ loops until
-four pass:
+.. code:: python
+
+   def report(receipt: str, score: float) -> None:
+       """Report on the run that ends with the call ``receipt``: the score of your own check."""
+       client.report(SCENARIO, {"score": score}, references=[receipt])
+
+``references`` names the run by the receipt of its last model call, and Reef finds the earlier calls of the run from
+it. ``score`` is your own check of the run: here 1 for a correct answer and 0 for a wrong one. The recipe decides what
+a report must hold. ``minimal`` requires ``score``, so a report without one gets 400 ``score is required``. Each
+`recipe's page <recipes.rst>`__ gives the report that it needs.
+
+4. Run the loop until a new version serves
+------------------------------------------
+
+One job of ``minimal`` trains four runs that scored 1 (``recipe.jobs.job-samples``). So the client sends runs until
+four have passed, and then waits until the new version serves:
 
 .. code:: python
 
@@ -162,23 +137,19 @@ four pass:
        print(f"{left} + 2 -> {answer!r}: score {score}")
        passed, left = passed + int(score), left + 1
 
-Then it waits for the trained version, and calls the model again:
-
-.. code:: python
-
+   # 2. Reef trains one job on the four runs, commits the new version and serves it.
    while (commit := trained_version()) is None:
        time.sleep(10)
-   print(f"a new version serves: commit {commit['commit_number']}, train/loss {commit['metrics'].get('train/loss')}")
 
-Run it in the second terminal:
+``ask`` is the call of step 2, ``report`` is the report of step 3, and ``trained_version`` reads the scenario's
+commits. Run the client in the second terminal:
 
 .. code:: bash
 
    export REEF_TOKEN=reef-local
    python recipes/minimal/examples/client.py
 
-The client prints each run, the new version, and the answer of that version. On two GPUs this takes about five
-minutes:
+On two GPUs it takes about five minutes. You should see four passed runs, the new version, and an answer from it:
 
 .. code:: text
 
@@ -189,21 +160,36 @@ minutes:
    a new version serves: commit 2, train/loss 0.13790160417556763
    20 + 2 -> '20 + 2 is 22.'
 
-After the fourth passed run, control makes a job, training trains it, and control commits the new version and
-activates it. From then on, ``model: active`` gets the new version. A job makes two commits: one when control
-submits it, and one that holds the new version.
+Between the fourth report and ``a new version serves``, the whole loop of the figure ran. The samples service made a
+sample of each report. Control made a job of the four samples, and the training service trained it. Control committed
+the new version and served it at once, because the default rule serves every new version, so no evaluation ran. A job
+makes two commits: one when control submits the job, and one that holds the new version. The task is small on
+purpose: it shows the loop, not a gain. `Recipes <recipes.rst>`__ gives measured results.
 
-The task is small on purpose: it shows the loop, not a gain. One job of four runs makes no change that you can
-measure. `Recipes <recipes.rst>`__ links the recipes with measured results.
+5. Choose which version serves
+------------------------------
 
-5. Read the versions and choose which one serves
-------------------------------------------------
+Reef keeps every version as an artifact, so you can go back to an earlier one at any time. The example
+`versions.py <../../recipes/minimal/examples/versions.py>`__ lists the versions, newest first, and serves the first
+one again:
 
-List the versions of ``demo``, and serve the first one again.
+.. code:: python
+
+   artifacts = client.get(f"/reef/scenarios/{SCENARIO}/artifacts")["artifacts"]
+   for artifact in artifacts:
+       print(artifact["artifact_id"], artifact["operation"], "active" if artifact["active"] else "not active")
+
+   # 2. Serve the first version again: it takes 100 percent of the scenario's traffic.
+   first = artifacts[-1]["artifact_id"]
+   body, _ = client.post(f"/reef/scenarios/{SCENARIO}/update", SCENARIO, {"served": {first: 100}})
+
+Run it:
 
 .. code:: bash
 
    python recipes/minimal/examples/versions.py
+
+You should see the trained version, the start version, and an answer from the start version:
 
 .. code:: text
 
@@ -212,124 +198,67 @@ List the versions of ``demo``, and serve the first one again.
    served: {'artifact:464477f295e240de9ad6b2249826a9d2': 100}
    answered by: artifact:464477f295e240de9ad6b2249826a9d2
 
-The first two lines are the versions, newest first. The last two lines show that the first version serves again and
-answers the next call. `versions.py <../../recipes/minimal/examples/versions.py>`__ does three things. It lists the
-artifacts (the versions) of the scenario:
+Each artifact has an ``artifact_id``. Its ``operation`` says what made it: ``creation`` for the start model and
+``training`` for a job. ``active`` is true for the version that ``model: active`` gets, ``metrics`` holds the
+training metrics of its job, and ``parent_artifact_id`` names the version that it was trained from. ``served`` maps
+artifact IDs to their share of the traffic, in percent. Each model response names the version that answered, in the
+header ``x-reef-artifact-id``.
 
-.. code:: python
+To hold new versions back instead of serving each one at once, add an ``activation`` section to the recipe file and
+mount it again. ``never`` waits for you, and ``evaluated`` serves a version when its evaluation score reaches your
+minimum. `Operate a deployment <operate.rst>`__ explains both.
 
-   artifacts = client.get(f"/reef/scenarios/{SCENARIO}/artifacts")["artifacts"]
-   for artifact in artifacts:
-       print(artifact["artifact_id"], artifact["operation"], "active" if artifact["active"] else "not active")
+Use it for your own workload
+----------------------------
 
-- ``operation`` is ``creation`` for the model that the scenario started with, and ``training`` for each version
-  that a job made.
-- ``active`` marks the version that ``model: active`` gets.
-- Each artifact also has ``metrics``, the training metrics of its job, and ``parent_artifact_id``.
+Three things change for your own workload: the agent, the model and the recipe.
 
-It serves another version, with its share of the traffic:
+Your agent
+~~~~~~~~~~
 
-.. code:: python
+Point any OpenAI-compatible client at ``http://<host of Reef>:8900/v1``. Use the Reef token as the API key, and set
+the header ``x-reef-scenario`` to your scenario. Send one report for each run, with the receipt of its last call.
+`Connect an agent <connect-an-agent.rst>`__ also connects Claude Code, Codex, OpenCode and pi.
 
-   first = artifacts[-1]["artifact_id"]
-   body, _ = client.post(f"/reef/scenarios/{SCENARIO}/update", SCENARIO, {"served": {first: 100}})
-   print("served:", body["served"])
+Your model
+~~~~~~~~~~
 
-It reads which version answered, from the header ``x-reef-artifact-id``:
-
-.. code:: python
-
-   _, headers = client.post("/v1/chat/completions", SCENARIO, request)
-   print("answered by:", headers.get("x-reef-artifact-id"))
-
-By default every new version serves at once. To hold new versions back, or to serve one only after an evaluation,
-see `Hold new versions back <operate.rst#hold-new-versions-back>`__.
-
-6. Change the settings
-----------------------
-
-Change what the example does. Edit ``serve.yaml`` and restart Reef, or edit ``recipe.yaml`` and mount it again.
-`What goes where <../getting-started/concepts.rst#what-goes-where>`__ tells which file holds each setting. For this
-example:
-
-.. list-table::
-   :header-rows: 1
-
-   * - To change
-     - Set in ``recipe.yaml``, then mount again
-   * - The runs that train
-     - ``recipe.samples.min-score``: the lowest score that trains.
-   * - The size of a job
-     - ``recipe.jobs.job-samples``. A weight recipe has no default. On Slime, set it to the batch of one optimizer
-       step, ``global_batch_size``.
-   * - When jobs start
-     - ``recipe.config.training-mode``: by default jobs start on their own; ``manual`` waits for
-       `POST /reef/train <../reference/http-api-training.rst#post-reef-train>`__.
-   * - When a new version serves
-     - ``activation``: by default every new version serves at once.
-
-Check a deployment file before you start it. The command prints each setting with its source, and starts no
-process:
-
-.. code:: bash
-
-   reef serve -c recipes/minimal/examples/slime/serve.yaml --print-config
-
-A recipe file is checked when you mount it: Reef answers 400 with the failed check. The
-`settings reference <../reference/configuration-settings.rst>`__ gives every key.
-
-7. Use it for your own workload
--------------------------------
-
-Three changes make the loop yours: your agent, your model, and the recipe that fits your feedback.
-
-Connect your agent
-~~~~~~~~~~~~~~~~~~
-
-Point any OpenAI-compatible client at ``http://<host of Reef>:8900/v1``, with the Reef token as its API key and the
-header ``x-reef-scenario`` set to the scenario. Send one report for each run, with the receipt of its last call.
-`Connect an agent <connect-an-agent.rst>`__ has the settings, and the command that connects Claude Code, Codex,
-OpenCode or pi.
-
-Use your own model
-~~~~~~~~~~~~~~~~~~
-
-Change these lines of ``serve.yaml`` together, then check the file with ``--print-config``:
+The model is in the deployment file. Change these lines together:
 
 .. list-table::
    :header-rows: 1
 
    * - Backend
      - Line
-     - What to set
+     - Set
    * - Slime
      - ``inference.model-path``
      - The directory of a Hugging Face model on this host
    * - Slime
-     - ``training.options``: the block below the comment ``architecture flags``
-     - The flags of the model's architecture, and ``padded-vocab-size``. Reef reads the layer sizes from the
-       model's config.
+     - ``training.options``, the block below ``architecture flags``
+     - The model's architecture flags and ``padded-vocab-size``
    * - Slime
-     - ``inference.num-gpus``, and ``actor-num-gpus-per-node`` and ``num-gpus-per-node`` of ``training.options``
+     - ``inference.num-gpus``; ``actor-num-gpus-per-node`` and ``num-gpus-per-node`` of ``training.options``
      - The GPUs that serve, the GPUs that train, and their sum
    * - Tinker
      - ``inference.model-path``
-     - The name of a model that Tinker offers, such as ``Qwen/Qwen3-8B``
+     - A model that Tinker offers, such as ``Qwen/Qwen3-8B``
 
-For larger models, copy the lines from ``Qwen3-4B`` in
-`OpenClaw-RL's example <../../recipes/openclawrl/examples/openclawrl/serve.yaml>`__ or ``Qwen3-30B`` in
-`SAO's example <../../recipes/sao/examples/imo_answerbench/serve-30b.yaml>`__.
+Then check the file. This prints each setting with its source, and starts nothing:
 
-Use another recipe
-~~~~~~~~~~~~~~~~~~
+.. code:: bash
 
-#. Start from the recipe file of the recipe's example. It sets ``recipe.implementation`` and the recipe's own
-   settings.
-#. Check that ``serve.yaml`` has what the recipe needs: ``training.backend`` for a weight recipe, a ``harness``
-   section for a harness recipe.
-#. Mount the file: ``reef scenario mount demo recipe.yaml``. The new recipe applies from the next decision of
-   control. A running job finishes, and the scenario keeps its training start.
-#. Change the report that your agent sends:
+   reef serve -c recipes/minimal/examples/slime/serve.yaml --print-config
+
+``Qwen3-4B`` in `OpenClaw-RL's file <../../recipes/openclawrl/examples/openclawrl/serve.yaml>`__ and ``Qwen3-30B`` in
+`SAO's <../../recipes/sao/examples/imo_answerbench/serve-30b.yaml>`__ are larger examples. The
+`settings reference <../reference/configuration-settings.rst>`__ lists every key.
+
+Your recipe
+~~~~~~~~~~~
+
+Pick the recipe that fits the feedback you have, start from its example ``recipe.yaml``, and mount it with
+``reef scenario mount demo recipe.yaml``. A running job finishes, and the next job uses the new recipe.
 
 .. list-table::
    :header-rows: 1
@@ -347,10 +276,12 @@ Use another recipe
      - `SDFT <../../recipes/sdft/README.md>`__
      - ``{"metadata": {"teacher_context": "<the demonstration>"}}``
 
-`Recipes <recipes.rst>`__ lists every recipe with the feedback that it needs.
+A weight recipe needs ``training.backend`` in the deployment file, and a harness recipe needs a ``harness`` section.
+`Recipes <recipes.rst>`__ lists every recipe and the feedback that it needs. To write your own, see
+`Write a recipe <../developer-guide/write-a-recipe.rst>`__.
 
 Common tasks
-~~~~~~~~~~~~
+------------
 
 .. list-table::
    :header-rows: 1
@@ -358,23 +289,29 @@ Common tasks
    * - Task
      - How
    * - See why nothing trains
-     - ``GET /reef/status``: the scenario's ``pipeline`` gives the samples that wait (``ready_samples``) and the
-       size of a job (``job_samples``). A report that the recipe skipped made no sample.
+     - ``GET /reef/status``: the scenario's ``pipeline`` gives ``ready_samples`` and ``job_samples``. A report that the
+       recipe skipped made no sample
+   * - Change the size of a job
+     - Edit ``recipe.jobs.job-samples`` and mount again. On Slime, match ``global_batch_size``
+   * - Train only when you ask
+     - ``recipe.config.training-mode: manual``, mount again, then
+       `POST /reef/train <../reference/http-api-training.rst#post-reef-train>`__
+   * - Hold new versions back, or serve only evaluated ones
+     - The `activation rule <operate.rst#hold-new-versions-back>`__ ``never`` or ``evaluated``
    * - Go back to an earlier version
-     - `Set what the scenario serves <operate.rst#set-what-a-scenario-serves>`__ to its artifact ID, as in step 5.
+     - `Set what the scenario serves <operate.rst#set-what-a-scenario-serves>`__, as in step 5
    * - Run a second workload
-     - Mount a recipe file on a second scenario. Slime trains one scenario for each deployment, so a second
-       workload on Slime is a second deployment.
+     - ``reef scenario mount <scenario> recipe.yaml``. Slime trains one scenario per deployment
    * - Keep the records in PostgreSQL
-     - `Storage <production.rst#keep-the-state>`__.
+     - `Keep the state <production.rst#keep-the-state>`__
    * - Run the services on several hosts
-     - `Split the services <production.rst#split-the-services>`__.
+     - `Split the services <production.rst#split-the-services>`__
 
-Next steps
-----------
+Where to go next
+----------------
 
-- `Write a recipe <../developer-guide/write-a-recipe.rst>`__: your own method, as four classes.
+- `Write a recipe <../developer-guide/write-a-recipe.rst>`__: your own training method, one class for each step.
 - `Evolve a model <evolve-your-model.rst>`__ and `Evolve a harness <evolve-your-harness.rst>`__: one recipe of each
-  kind, from its ideas to its code.
-- `Run Reef in production <production.rst>`__: your GPUs or Tinker, PostgreSQL, and sandboxes on E2B or Modal.
-- `Operate a deployment <operate.rst>`__: day-to-day tasks on a running deployment.
+  kind, in full.
+- `Run Reef in production <production.rst>`__: your GPUs or Tinker, PostgreSQL, and sandboxes.
+- `Services <../reference/services.rst>`__: what each of Reef's seven services does.

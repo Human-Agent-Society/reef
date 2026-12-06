@@ -144,7 +144,7 @@ This recipe file (``recipe.yaml``) trains with SDFT:
        divergence: forward
 
 Each key names the recipe's attribute that it configures (`Write a recipe <../developer-guide/write-a-recipe.rst>`__).
-For backend job parameters, see `Job parameters <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__.
+For backend job parameters, see `Job parameters <recipe-classes.rst#jobs>`__.
 
 Choose the implementation
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -248,7 +248,7 @@ file (``recipe.yaml``) activates an artifact after an evaluation:
 Without this section:
 
 - The ``evaluation`` class of a weight recipe, an ``Evaluation``, decides
-  (`Write a recipe <../developer-guide/write-a-recipe.rst#the-evaluation-evaluation>`__). Its default is ``always``.
+  (`Write a recipe <recipe-classes.rst#evaluation>`__). Its default is ``always``.
 - Every other recipe activates each new artifact at once.
 
 The rules:
@@ -288,5 +288,5 @@ The recipe's samples class decides which untrained samples are stale, and stale 
 ``max-staleness`` key in ``recipe.samples``. A samples class can take its own limit, such as ``max-artifact-lag`` of
 `SAO <../../recipes/sao/README.md>`__.
 
-See also `job size <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__ and
+See also `job size <recipe-classes.rst#jobs>`__ and
 `per-scenario overrides <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.

@@ -1,6 +1,6 @@
 """Samples: what a report becomes in TTT-Discover, one rollout as one sample, held until its step is complete.
 
-Control calls ``make_sample`` once for each stored report, with the report and the model call that it
+The samples service calls ``make_sample`` once for each stored report, with the report and the model call that it
 references. The sample is the rollout: the model call as a trajectory, with the report's score as its reward. Its
 metadata holds the rollout's place in the grid: the step, the group and the rollout number.
 

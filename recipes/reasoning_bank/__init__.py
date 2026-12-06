@@ -2,7 +2,7 @@
 
 - ``recipe`` — ``ReasoningBankRecipe``: the class of each step of the loop. A deployment selects it as
   ``recipes.reasoning_bank.recipe:ReasoningBankRecipe``.
-- ``samples`` — control: ``RunSamples`` makes one unscored trace sample of each model call that ends
+- ``samples`` — the samples service: ``RunSamples`` makes one unscored trace sample of each model call that ends
   a run.
 - ``algorithm`` — the training service: ``ReasoningBank`` labels the runs of a job, extracts memory items, screens
   them, consolidates the bank and writes it as skills. ``prompts/`` holds the judge's and the extractor's prompts.

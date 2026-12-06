@@ -320,14 +320,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             # The publisher extends the lease; it starts now, so a slow start-up does not let the lease expire.
             publisher.start()
             self.workers.add(StoreChangesWatcher(self.registry, coordination.work_queue, self))
-            # Control runs each scenario's recipe: its samples worker makes the samples of the record selections.
-            self.workers.add(
-                SamplesWorker(
-                    self.queue,
-                    LocalSampleProducers(self.registry, self.local_workers),
-                    worker_id=instance_id("samples"),
-                )
-            )
             deletions = DeletedScenarioCleanup(
                 coordination.work_queue,
                 self.registry,
@@ -360,6 +352,16 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                     coordination,
                     worker_id=instance_id("inference-startup"),
                     local_artifact_dir=local_artifact_dir,
+                )
+            )
+        if self.services.runs_samples:
+            # The samples service makes the samples of the record selections. With control in this process, it uses
+            # control's loaded scenarios and wakes their trainers; else it loads each scenario on demand.
+            self.workers.add(
+                SamplesWorker(
+                    self.queue,
+                    LocalSampleProducers(self.registry, self.local_workers if self.services.runs_control else None),
+                    worker_id=instance_id("samples"),
                 )
             )
         #: What each scenario serves, and the changes to it.
@@ -515,11 +517,11 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
 
     def scenario_committed(self, instance: Scenario) -> None:
         """Write what ``instance`` serves now to ``served_models``, in the step of the commit that changed it, ask
-        the data service to copy the scenario's artifacts to artifact items, ask control's samples worker to read the
+        the data service to copy the scenario's artifacts to artifact items, ask the samples service to read the
         commit, and finish the items of the requests that the commit consumed.
 
         The commit is durable already, so a failed write does not undo it: the publisher's next round writes the rows
-        again, and the next commit asks again. Control's samples worker reads job ends and train counts from the commits,
+        again, and the next commit asks again. The samples service reads job ends and train counts from the commits,
         and a stage can act on them without a new record, such as the next round of generated tasks.
         """
         try:
@@ -535,7 +537,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             instance.refresh_requests()
         except Exception:
             logger.exception(
-                "scenario %r: the commit is durable, but control's samples worker was not asked, or the requests of the "
+                "scenario %r: the commit is durable, but the samples service was not asked, or the requests of the "
                 "commit were not finished",
                 instance.name,
             )
@@ -549,7 +551,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
             return newest
 
     def scenario_reloaded(self, instance: Scenario) -> None:
-        """A failure rebuilt ``instance``: ask control's samples worker again for the records after its progress. Its
+        """A failure rebuilt ``instance``: ask the samples service again for the records after its progress. Its
         workers keep the failure until the samples come and the next cycle runs."""
         if self.services.runs_control:
             self.request_samples(instance, "reload")
@@ -945,8 +947,8 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                     self.apply_sync(current, owner)
 
     def apply_sync(self, current: Scenario, owner: str) -> None:
-        """Wake the workers of the loaded scenario ``current``, which read the items that the write changed, , and ask
-        control's samples worker for a selection, which reads the record items that it uses. The caller holds the scenario's lock.
+        """Wake the workers of the loaded scenario ``current``, which read the items that the write changed, and ask
+        the samples service for a selection, which reads the record items that it uses. The caller holds the scenario's lock.
         """
         if self.data_store is None:
             raise ReefError("this dispatcher has no data store")
@@ -1093,7 +1095,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
 
     def process_accepted_records(self, current: Scenario) -> None:
         """Start consumption only after the accepted records are durable."""
-        # Every component's trainer sees the record. Control's samples worker makes the samples of a trainer that
+        # Every component's trainer sees the record. The samples service makes the samples of a trainer that
         # trains, and its worker builds jobs from them. A trainer that trains nothing only advances its record
         # cursor, here.
         self.request_samples(current, "records")
@@ -1118,7 +1120,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         self.request_samples(current, "records")
 
     def samples_added(self, scenario: str) -> None:
-        """Control's samples worker stored samples of ``scenario``: its local workers build the next job from them."""
+        """The samples service stored samples of ``scenario``: its local workers build the next job from them."""
         current = self.registry.get_loaded(scenario)
         if current is not None:
             self.local_workers.wake(current)
@@ -1134,7 +1136,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         self.samples_added(scenario)
 
     def request_samples(self, current: Scenario, trigger: str) -> None:
-        """Ask control's samples worker for a selection of the new records of each trainer of ``current`` that trains,
+        """Ask the samples service for a selection of the new records of each trainer of ``current`` that trains,
         because of ``trigger`` (``reef.samples.service.TRIGGERS``)."""
         for component_trainer in current.trainers:
             if component_trainer.trainer.trains:

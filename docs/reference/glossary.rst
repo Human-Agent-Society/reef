@@ -138,8 +138,8 @@ request names it in the header ``x-reef-scenario``. See `How Reef works <../gett
 Service
 -------
 
-One of the six parts of a deployment, each with one kind of work: ``control``, ``inference``, ``training``,
-``evaluation``, ``data`` and ``harness``. A service is not a component. See `Services <services.rst>`__.
+One of the seven parts of a deployment, each with one kind of work: ``control``, ``inference``, ``samples``,
+``training``, ``evaluation``, ``data`` and ``harness``. A service is not a component. See `Services <services.rst>`__.
 
 Skill
 -----

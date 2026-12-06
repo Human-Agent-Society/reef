@@ -288,7 +288,7 @@ class Scenario:
             component_trainer.trainer.set_training_mode(training_mode)
 
     def produce_samples(self, component: str | None = None, selection: Selection | None = None) -> ProducedSamples:
-        """Do the samples worker's step for ``component``'s trainer: read its newer commits, then make the samples of
+        """Do the samples service's step for ``component``'s trainer: read its newer commits, then make the samples of
         the new records and judge the stored samples against the artifacts that the scenario served
         (``Trainer.produce_samples``, ``served_artifacts``).
 
@@ -361,8 +361,8 @@ class Scenario:
         ``train_from`` starts from that artifact (``ScenarioCommitter.request_start``); any other job continues the
         training start.
 
-        An automatic job waits until control's samples worker judged the trainer's samples against what the scenario
-        serves now (``TrainingPipeline.mark_staled``), so that it takes no sample that control's samples worker marks stale.
+        An automatic job waits until the samples service judged the trainer's samples against what the scenario
+        serves now (``TrainingPipeline.mark_staled``), so that it takes no sample that the samples service marks stale.
         A request's job does not wait: the request names its samples."""
         component_trainer = self._committer.component_trainer(component)
         trainer = component_trainer.trainer
@@ -385,7 +385,8 @@ class Scenario:
         """The artifacts that the scenario served (``ServedArtifacts``).
 
         With a durable store, they come from the newest commit history that the store holds, not from the commit
-        that this instance loaded, so the samples worker reads every activation that control committed. Before the first commit, the scenario serves the artifact that it was created with. A store without a
+        that this instance loaded: a samples service in another process reads the activations of control without a
+        reload. Before the first commit, the scenario serves the artifact that it was created with. A store without a
         durable history is the memory of one process, so the instance keeps the artifacts that it saw selected, in
         order, with the commit number at each change; an artifact that served before this instance saw it is not in
         that history, so an on-policy stage finds its samples stale. A scenario that loads no weights serves one fixed model: the
@@ -419,7 +420,7 @@ class Scenario:
 
     def next_job_listing(self, component: str | None = None) -> Mapping[str, Any]:
         """The training mode of ``component``'s trainer and the samples of its next automatic job
-        (``Trainer.next_job_listing``): the held samples that control's samples worker did not mark stale."""
+        (``Trainer.next_job_listing``): the held samples that the samples service did not mark stale."""
         return self.trainer_for(component).next_job_listing()
 
     def fail_pending_request(self, error: str, component: str | None = None) -> bool:

@@ -2,7 +2,7 @@ Write an algorithm
 ==================
 
 An algorithm is the part of a recipe that trains each job
-(`Write a recipe <write-a-recipe.rst#the-algorithm-training>`__): it decides what the job trains, and gives the loss
+(`Write a recipe <../reference/recipe-classes.rst#algorithm>`__): it decides what the job trains, and gives the loss
 of each optimizer step. This page shows the smallest algorithm, then each member of the base classes.
 
 - **You will:** write an algorithm class, name it in a recipe, and test it without a GPU.

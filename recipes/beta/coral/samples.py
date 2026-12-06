@@ -1,6 +1,6 @@
 """Samples: what a report becomes in the CORAL recipe, one attempt as one sample, held until its group is complete.
 
-Control calls ``make_sample`` once for each stored report, with the report and the model calls that
+The samples service calls ``make_sample`` once for each stored report, with the report and the model calls that
 it references. A report is one finalized CORAL attempt, as ``recipes.beta.coral.reporter`` posts it: the grader's
 ``score``, the ordered inference ``references``, and ``metadata.coral`` with ``agent_id``, ``commit_hash`` and
 ``parent_hash``. The sample is the attempt's calls as one trajectory, with the score as its reward. An attempt is

@@ -133,7 +133,7 @@ class ReasoningBank(HarnessAlgorithm):
         known = {slug for item in bank for slug in (item.slug, slug_of(item.title))}
         traces = workspace.traces()
         # 1. Choose the runs among the job's traces, at most max_traces_per_step. For recorded traffic, RunSamples
-        #    applied the same rule in control.
+        #    applied the same rule in the samples service.
         runs = self.runs_of(traces)
         outcomes = dict.fromkeys(OUTCOMES, 0)
         learned: list[str] = []
@@ -194,7 +194,7 @@ class ReasoningBank(HarnessAlgorithm):
 
         A run is a trace with a task and a score or a final reply. A model call that ends on a tool call is the
         middle of a run, so it has no reply, and the call that ends with the reply carries the whole run.
-        ``RunSamples`` applies the same rule to recorded traffic in control, so a job of the recipe
+        ``RunSamples`` applies the same rule to recorded traffic in the samples service, so a job of the recipe
         holds only runs. The method keeps the rule for the traces that pass no ``RunSamples``: the runs that the
         backend rolls out in an offline job, and the samples of another stage that a deployment names.
         """
@@ -209,7 +209,7 @@ class ReasoningBank(HarnessAlgorithm):
 
         Raise ``ReplyError`` for a judge reply that is not the asked JSON.
 
-        The label reads one run alone, so it is the concern of the samples class. It stays in the method for
+        The label reads one run alone, so it is the concern of the samples service. It stays in the method for
         three reasons. A samples stage gets its own config and the ``PipelineContext``, which holds no model: it
         cannot call ``services.models[judge_model]``, which is the served model on Reef's evaluation route or an
         ``harness.models`` entry, under the job's call budget and in the job's call record. The runs that an

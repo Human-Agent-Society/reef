@@ -469,7 +469,7 @@ def test_the_trainer_builds_jobs_only_from_samples_that_the_samples_service_made
     assert trainer.advance_job() is None
     assert trainer.pipeline_status()["ready_samples"] == 0
 
-    # The samples worker makes the samples; the next cycle builds the job from them.
+    # The samples service makes the samples; the next cycle builds the job from them.
     assert trainer.produce_samples() == ProducedSamples(
         changed=True, background=False, records_read=2, samples_created=1, record_sequences=(1, 3)
     )
@@ -516,7 +516,7 @@ def test_trainer_takes_job_samples_and_buffers_one_job_only_with_a_backend() -> 
     assert trainer.advance_job() is not None
     data = trainer.pending_job_data
     assert data is not None and len(data.samples) == 2
-    # The samples worker read every record; the third sample waits in the buffer for the next job.
+    # The samples service read every record; the third sample waits in the buffer for the next job.
     assert trainer.pipeline_status() == {
         "ready_samples": 1,
         "buffer_size": 2,
@@ -633,7 +633,7 @@ def test_trainer_restores_algorithm_state_from_metadata() -> None:
     record_commit(session, 1, prepared)
     finish(first)
     assert JobLoopState.from_dict(first.state).finished_jobs == 1
-    # The samples worker read every record: both pairs are stored samples, and only i1's trained.
+    # The samples service read every record: both pairs are stored samples, and only i1's trained.
     assert first.data_offset == prepared.high_water_offset == 4
 
     # Recovery restores consumption independently of the retained record bodies; i2's stored sample trains next.

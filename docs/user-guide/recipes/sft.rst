@@ -67,7 +67,7 @@ These keys are in the recipe file:
 - ``recipe.samples.target``: ``demonstration`` (default) or ``response``.
 - ``recipe.samples.max_tokens``: the longest rendered segment, prompt included, that trains. 0 sets no limit.
 - ``recipe.jobs.job_samples`` (required), and ``recipe.config.job_parameters``
-  (`job parameters <../../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__).
+  (`job parameters <../../developer-guide/write-a-recipe.rst#the-job>`__).
 
 To train on whole conversations,
 `upload ATIF trajectories <../../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__:

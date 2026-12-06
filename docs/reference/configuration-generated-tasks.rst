@@ -103,4 +103,4 @@ Install Harbor and the sandbox provider on the generator host. With Tinker, inst
    * - Modal
      - ``reef-infra[modal]``, ``MODAL_TOKEN_ID`` and ``MODAL_TOKEN_SECRET``
 
-To write a task generator, see `Task generators <../developer-guide/write-a-recipe.rst#less-common-parts-of-a-recipe>`__.
+To write a task generator, see `Task generators <../developer-guide/write-a-recipe.rst#where-to-go-next>`__.

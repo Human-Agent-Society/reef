@@ -189,7 +189,7 @@ def test_judged_samples_behind_the_serving_version_leave_the_buffer_before_a_bat
     worker.push(_Judgment("new"))
     worker.push(_Judgment("old"))
     processor.produce()
-    # A judging stage is on-policy: the samples worker marks the sample of v1 stale once v2 serves.
+    # A judging stage is on-policy: the samples service marks the sample of v1 stale once v2 serves.
     processor.mark_stale(ServedArtifacts(("v1", "v2")))
     assert not processor.ready(2)  # the stale sample is not in the buffer
     assert {"old", "new"} <= processor.stage.releasable_record_ids()

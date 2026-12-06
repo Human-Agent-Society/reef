@@ -87,7 +87,7 @@ Each file holds the part of the method that one service runs:
 opd/
   __init__.py            exports the recipe and its samples stage
   recipe.py              OPDRecipe: the class of each step; the report is TeacherContextReport
-  samples.py             control: the student's call, whose rendered sequence the teacher scores
+  samples.py             samples service: the student's call, whose rendered sequence the teacher scores
   slime/
     algorithm.py         training service: OPD's settings; a teacher engine scores the batch here
     worker.py            GPU workers: the pass of a teacher checkpoint before each step, and the loss of each step

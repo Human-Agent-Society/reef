@@ -139,21 +139,21 @@ The class subclasses ``HarnessEvolutionRecipe``: the algorithm edits the tree, a
 the job keeps it
 (`A recipe that evolves a harness <../developer-guide/write-a-recipe.rst#a-recipe-that-evolves-a-harness>`__).
 
-1. The report (control): no report is needed
+1. Report: no report is needed
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 **Class:** ``ScoredRolloutReport`` (`scored_rollout.py <../../reef/core/reports/scored_rollout.py>`__), from Reef.
-**Implements:** the field ``score`` (`definition <../developer-guide/write-a-recipe.rst#the-report-control>`__).
+**Implements:** the field ``score`` (`definition <../developer-guide/write-a-recipe.rst#the-report>`__).
 
 The method learns from the model calls that Reef stores, so the example sends no report. The report class serves
 clients that report a score for each run (`Configuration <../../recipes/reasoning_bank/README.md#configuration>`__).
 
-2. The samples (control): one run, one sample
+2. Samples: one run, one sample
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 **Class:** ``RunSamples`` (`samples.py <../../recipes/reasoning_bank/samples.py>`__), written by ReasoningBank.
 **Implements:** ``make_samples(record_set)``
-(`definition <../developer-guide/write-a-recipe.rst#the-samples-control>`__).
+(`definition <../developer-guide/write-a-recipe.rst#the-samples>`__).
 
 Each model call of a run holds the transcript before it. So the call that ends with a final reply holds the whole
 run. The class reads model calls, not reports (its base class is ``InferenceSamples``), and Reef calls
@@ -170,7 +170,7 @@ A call with a user message (``prompt_of``) and a final reply (``reply_of``) make
 call that ends with a tool call makes none. The sample has no score and no label: the algorithm labels the run.
 
 **The data of a job** is the default of a harness recipe, one sample per job
-(`definition <../developer-guide/write-a-recipe.rst#the-data-of-a-job>`__). So each finished run starts one job,
+(`definition <../developer-guide/write-a-recipe.rst#the-job>`__). So each finished run starts one job,
 as in the paper. To learn from more runs in one job, set ``recipe.jobs.job-samples`` in the recipe file.
 
 3. The algorithm (training): runs become memory items
@@ -256,7 +256,7 @@ Each skill file is a header with the name and the description, then the title an
 
 **Class:** ``NoEvaluationPolicy`` (`policy.py <../../reef/evaluation/harness/policy.py>`__), from Reef.
 **Implements:** ``accepts(scores)``, with no sides
-(`definition <../developer-guide/write-a-recipe.rst#the-evaluation-evaluation>`__).
+(`definition <../developer-guide/write-a-recipe.rst#the-evaluation>`__).
 
 As the paper adds items with "a simple addition operation", the recipe keeps every tree that passed validation.
 No task runs, so the recipe file needs no evaluation tasks and no scorer. The tree becomes a new version. With the

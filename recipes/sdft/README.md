@@ -88,7 +88,7 @@ Each file holds the part of the method that one service runs:
 sdft/
   __init__.py            exports the recipe and its samples stage
   recipe.py              SDFTRecipe: the class of each step; the report is TeacherContextReport
-  samples.py             control: the teacher's request is the student's request with the demonstration
+  samples.py             samples service: the teacher's request is the student's request with the demonstration
   slime/
     algorithm.py         training service: every job trains; SDFT's settings; a sample's row holds its teacher sequence
     worker.py            GPU workers: the self-teacher's pass before each step, and the KL loss of each step

@@ -1,14 +1,14 @@
 """What the reflection model reads about one run of a minibatch: the example, and the feedback text about it.
 
 Each value here is computed from one run alone: its task, its answer and its score. In the standard form of a
-recipe that is the concern of the samples class. GEPA keeps it in the training service, for two reasons:
+recipe that is the concern of the samples service. GEPA keeps it in the training service, for two reasons:
 
-- A minibatch is the parent's runs. Control makes samples only of the runs that clients report, which
+- A minibatch is the parent's runs. The samples service makes samples only of the runs that clients report, which
   are runs of the served tree. When the parent is another candidate of the archive, ``GEPA.minibatch`` starts its
   runs in the job (``Services.evaluate``), and no samples stage reads them.
 - The ``Feedback`` is a setting of the method (``evolution.method.config.feedback``), and a driver may bind it to
   data that only its process holds, as the AIME example does. A samples stage builds its plugins from its own
-  config, in the control process.
+  config, in the process of the samples service.
 
 So ``GEPA.run`` calls ``reflective_dataset`` for every parent, in one place.
 """

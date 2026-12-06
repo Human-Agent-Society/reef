@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 #: The services of a deployment. ``reef serve --service NAME`` runs one in a process; the one-process layout runs
 #: all of them in one process, on the same interfaces.
-SERVICE_NAMES = ("control", "inference", "training", "evaluation", "data", "harness")
+SERVICE_NAMES = ("control", "inference", "samples", "training", "evaluation", "data", "harness")
 
 
 def service_names(names: object) -> frozenset[str]:
@@ -70,6 +70,10 @@ class ServiceSet:
     @property
     def runs_inference(self) -> bool:
         return "inference" in self.names
+
+    @property
+    def runs_samples(self) -> bool:
+        return "samples" in self.names
 
     @property
     def runs_training(self) -> bool:

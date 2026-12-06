@@ -1,6 +1,6 @@
 """Samples: what a report becomes in SDFT, the student's call with the request that its teacher reads.
 
-Control calls ``make_sample`` once for each stored report, with the report and the model call that it
+The samples service calls ``make_sample`` once for each stored report, with the report and the model call that it
 references. The report's ``teacher_context`` is the demonstration. The sample is the student's call as it ran.
 The teacher's request is the same request with the demonstration block added, and the sample holds it in its
 metadata.

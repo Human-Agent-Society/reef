@@ -2,7 +2,7 @@
 
 - ``recipe`` — ``TTTDRecipe``: the class of each step of the loop.
 - ``report`` — control: ``TTTDGroupedRolloutReport``, one rollout's score and its place in the step's grid.
-- ``samples`` — control: ``TTTDSamples`` makes each rollout one sample and holds a step until its
+- ``samples`` — the samples service: ``TTTDSamples`` makes each rollout one sample and holds a step until its
   grid is complete (``TTTDGrouping``); ``TTTDSettings`` is the grid.
 - ``jobs`` — control: ``TTTDJobData`` makes the data of one job from one complete step, without its
   constant-reward groups.

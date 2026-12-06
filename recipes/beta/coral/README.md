@@ -90,7 +90,7 @@ No measured results. The tests and the smoke run check the wiring, not learning.
 coral/
   __init__.py            exports the adapter and CoralRecipe
   recipe.py              CoralRecipe: the class of each step; the algorithm is TTT-Discover's
-  samples.py             control: CoralSamples and CoralGrouping, sibling groups of one parent commit
+  samples.py             samples service: CoralSamples and CoralGrouping, sibling groups of one parent commit
   jobs.py                samples, the data of a job: CoralJobData, complete sibling groups as one job
   middleware.py          ReefGatewayMiddleware: Reef scenario and tag headers on CORAL's gateway calls, and receipts
   gateway_launcher.py    puts the middleware inside CORAL's gateway
