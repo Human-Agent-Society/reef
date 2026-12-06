@@ -1,5 +1,5 @@
-# The sdpo recipe of serve.yaml beside this file. run.sh mounts it on the rollout's scenario (REEF_SCENARIO,
-# sdpo-chemistry by default) once Reef serves:
+# The sdpo recipe of serve.yaml beside this file, the same for all five tasks. run.sh mounts it on the rollout's
+# scenario (REEF_SCENARIO, sdpo-<task>: sdpo-chemistry by default) once Reef serves:
 #   reef scenario mount sdpo-chemistry recipes/sdpo/examples/sciknoweval/recipe.yaml --url http://127.0.0.1:28902
 recipe:
   implementation: recipes.sdpo.recipe:SDPORecipe

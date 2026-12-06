@@ -1,5 +1,6 @@
-# SciKnowEval Chemistry through Reef with the sdpo recipe, for run.py
-# (recipes/sdpo/examples/sciknoweval).
+# One task of SDPO's Table 3 through Reef with the sdpo recipe, for run.py
+# (recipes/sdpo/examples/sciknoweval). The stage's SDPO_TASK chooses the
+# task; the stack is the same for all five tasks.
 #
 # Qwen3-8B fully fine-tuned with the settings of the reference implementation's
 # generalization sweep (lasgroup/SDPO at 7c457fc1b1f6: sdpo.yaml and user.yaml):
@@ -30,10 +31,11 @@ inference:
   # Four single-GPU engines on their own four GPUs.
   num-gpus: "4"
   tensor-parallel-size: "1"
+  # SGLang's ServerArgs and RouterArgs receive these values as they are: write numbers, not strings.
   options:
-    router-port: "23002"
-    context-length: "18944"
-    mem-fraction-static: "0.55"
+    router-port: 23002
+    context-length: 18944
+    mem-fraction-static: 0.55
   handler-factory: reef.inference.engines.sglang.chat:SGLangInferenceHandler
   handler-config:
     # The reference samples through vLLM with no nucleus, top-k or repetition
