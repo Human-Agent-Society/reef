@@ -267,8 +267,8 @@ def control_plane(tmp_path, monkeypatch, url, repository):
         # The serving executor of the component's SGLang stack. The engine, receiver and handler stay built in.
         "execution": {"rollout": SERVING_EXECUTOR},
         "pipeline": {
-            "record2sample": {"config": {"groups_per_step": 1, "rollouts_per_group": 4}},
-            "sample2job": {"config": {"job_samples": 4}},
+            "samples": {"config": {"groups_per_step": 1, "rollouts_per_group": 4}},
+            "jobs": {"config": {"job_samples": 4}},
         },
         "inference": {
             "model-path": MODEL,

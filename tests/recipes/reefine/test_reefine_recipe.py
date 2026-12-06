@@ -117,7 +117,7 @@ def test_evolution_overrides_and_training_fields_remain_available(tmp_path: Path
         ReefineRecipe,
         {
             "data": {"training_mode": "manual"},
-            "pipeline": {"sample2job": {"config": {"batch_size": 3}}},
+            "pipeline": {"jobs": {"config": {"batch_size": 3}}},
             "evolution": {
                 "evaluation": {"tasks": ["[fib] Compute fib(90)."], "policy": "compare"},
                 "seed": str(seed),

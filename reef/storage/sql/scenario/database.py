@@ -8,13 +8,34 @@ from abc import abstractmethod
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 
-from sqlalchemy import Table, select
+from sqlalchemy import Table, delete, insert, select
 from sqlalchemy.engine import Connection
 
 from reef.core.serving_config import ServingConfig
 from reef.storage.scenario.commit_history import Closeable
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.tables import ScopedTable
+
+
+#: The name under which a Reef before RFC #1918 stored the ``samples_config`` setting.
+OLDER_SAMPLES_CONFIG_NAME = "record2sample_config"
+
+
+def move_older_samples_config(connection: Connection, table: Table) -> None:
+    """Store each ``record2sample_config`` row of the settings ``table`` as ``samples_config``, and delete it.
+
+    A row moves only when its scenario has no ``samples_config`` row: a Reef that wrote both keys wrote one value.
+    The key of a row is every primary key column of ``table`` except ``name``. The call changes nothing when no
+    older row is left, so a store can run it each time it opens its database.
+    """
+    scope = [column for column in table.primary_key.columns if column.name != "name"]
+    older = connection.execute(select(table).where(table.c.name == OLDER_SAMPLES_CONFIG_NAME)).mappings().all()
+    for row in older:
+        same_scope = [column == row[column.name] for column in scope]
+        if connection.execute(select(table.c.name).where(table.c.name == "samples_config", *same_scope)).first():
+            continue
+        connection.execute(insert(table).values({**row, "name": "samples_config"}))
+    connection.execute(delete(table).where(table.c.name == OLDER_SAMPLES_CONFIG_NAME))
 
 
 class SQLScenarioDatabase(Closeable):
@@ -47,8 +68,7 @@ class SQLScenarioDatabase(Closeable):
         result without assuming that every driver gives the INSERT rowcount."""
 
     def read_settings(self) -> ScenarioSettings:
-        """The scenario's settings; defaults when none are stored. ``samples_config`` is read under its key
-        ``samples_config``, or under ``record2sample_config``, where a Reef before RFC #1918 stored it."""
+        """The scenario's settings; defaults when none are stored."""
         table = self._settings.table
         with self._transaction(write=False) as connection:
             rows = connection.execute(select(table.c.name, table.c.value_json).where(self._settings.condition()))
@@ -60,15 +80,13 @@ class SQLScenarioDatabase(Closeable):
             owner=values.get("owner"),
             serving_config=ServingConfig.from_json(values.get("serving_config", {})),
             serves=values.get("serves", True),
-            samples_config=values.get("samples_config", values.get("record2sample_config", {})),
+            samples_config=values.get("samples_config", {}),
             recipe=values.get("recipe"),
         )
 
     def write_settings(self, settings: ScenarioSettings) -> None:
         """Replace the stored settings in one transaction; a ``None`` setting, a true ``serves`` and an empty
-        ``samples_config`` are not stored. ``samples_config`` is stored under its key and under
-        ``record2sample_config``, so that a Reef before RFC #1918, which reads only the older key, reads it during a
-        rolling upgrade."""
+        ``samples_config`` are not stored."""
         table = self._settings.table
         values = {
             "training_mode": settings.training_mode,
@@ -80,7 +98,6 @@ class SQLScenarioDatabase(Closeable):
             "serving_config": settings.serving_config.to_json() or None,
             "serves": None if settings.serves else False,
             "samples_config": dict(settings.samples_config) or None,
-            "record2sample_config": dict(settings.samples_config) or None,
             "recipe": None if settings.recipe is None else dict(settings.recipe),
         }
         rows = [

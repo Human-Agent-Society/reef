@@ -8,7 +8,6 @@ from reef.api.auth import holds_service_token
 from reef.api.inference.service import TrafficWeights
 from reef.api.payload import read_object
 from reef.api.request_handling import RequestHandling
-from reef.api.wire import contract_with_older_keys
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.core.errors import ScenarioNotFoundError
@@ -82,7 +81,7 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
     async def scenario_contract(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
         contract = request_handling.dispatcher.scenario_contract(scenario)
-        return web.json_response(contract_with_older_keys(contract), headers={"Cache-Control": "no-store"})
+        return web.json_response(contract, headers={"Cache-Control": "no-store"})
 
     app.router.add_get("/reef/scenarios", list_scenarios)
     app.router.add_get("/reef/scenarios/{scenario}/settings", scenario_settings)
@@ -186,8 +185,6 @@ def register_scenario_writes(
             "served",
             "component",
             "samples_config",
-            # The older name of samples_config.
-            "record2sample_config",
             "recipe",
         }
         if not payload or set(payload) - settings:
@@ -197,8 +194,6 @@ def register_scenario_writes(
             )
         if "recipe" in payload:
             require_service_token(request)
-        if "samples_config" in payload and "record2sample_config" in payload:
-            raise ValueError("samples_config and record2sample_config name one setting; send samples_config")
         component = payload.get("component")
         if "component" in payload and ("served" not in payload or not isinstance(component, str) or not component):
             raise ValueError("component is the non-empty name of the component whose served artifacts change")
@@ -224,10 +219,11 @@ def register_scenario_writes(
                     request_handling.dispatcher.set_serving_config, name, payload["serving_config"]
                 )
             )
-        samples_config = payload.get("samples_config", payload.get("record2sample_config"))
-        if "samples_config" in payload or "record2sample_config" in payload:
+        if "samples_config" in payload:
             result.update(
-                await asyncio.to_thread(request_handling.dispatcher.set_samples_config, name, samples_config)
+                await asyncio.to_thread(
+                    request_handling.dispatcher.set_samples_config, name, payload["samples_config"]
+                )
             )
         if "served" in payload:
             if not isinstance(payload["served"], dict):

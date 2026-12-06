@@ -98,8 +98,8 @@ def test_group_size_in_the_recipe_config_is_refused(key):
 @pytest.mark.parametrize(
     ("pipeline", "message"),
     [
-        ({"record2sample": {"config": {"group_size": 1}}}, "at least two"),
-        ({"sample2job": {"config": {"group_size": 2}}}, "CoralJobData: unknown config fields: group_size"),
+        ({"samples": {"config": {"group_size": 1}}}, "at least two"),
+        ({"jobs": {"config": {"group_size": 2}}}, "CoralJobData: unknown config fields: group_size"),
     ],
 )
 def test_bad_stage_config_is_refused_when_the_pipeline_builds(pipeline, message):

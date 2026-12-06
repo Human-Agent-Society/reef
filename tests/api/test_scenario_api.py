@@ -129,8 +129,7 @@ def test_scenario_contract_route_serves_the_report_types_schema(tmp_path) -> Non
             assert response.status == 200
             contract = await response.json()
             assert contract["report_schema"] == ScoredRolloutReport.json_schema()
-            # The jobs class also under its older keys.
-            assert contract["processor"] == contract["sample2job"] == contract["jobs"]
+            assert contract["jobs"] and "sample2job" not in contract and "processor" not in contract
 
     try:
         asyncio.run(run())

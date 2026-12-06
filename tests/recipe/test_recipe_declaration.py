@@ -186,7 +186,7 @@ def module_reference(declared: type) -> str:
 
 @pytest.mark.unit
 def test_the_declared_classes_are_what_each_service_reads() -> None:
-    recipe = load_recipe(DeclaredRecipe, {"pipeline": {"sample2job": {"config": {"job-samples": 2}}}}, {})
+    recipe = load_recipe(DeclaredRecipe, {"pipeline": {"jobs": {"config": {"job-samples": 2}}}}, {})
     # control: the report type.
     assert recipe.report_type is ScoredReport
     # samples and control: the two stages.
@@ -201,7 +201,7 @@ def test_the_declared_classes_are_what_each_service_reads() -> None:
 
 @pytest.mark.unit
 def test_the_report_setting_replaces_the_declared_report_type() -> None:
-    settings = {"pipeline": {"sample2job": {"config": {"job-samples": 2}}}}
+    settings = {"pipeline": {"jobs": {"config": {"job-samples": 2}}}}
     reference = "reef.core.reports:TeacherContextReport"
     assert load_recipe(DeclaredRecipe, {**settings, "report": reference}, {}).report_type is TeacherContextReport
     with pytest.raises(RecipeConfigError, match="must name a class that inherits Report"):
@@ -212,7 +212,7 @@ def test_the_report_setting_replaces_the_declared_report_type() -> None:
 
 @pytest.mark.unit
 def test_the_evaluation_class_decides_whether_a_new_version_serves() -> None:
-    settings = {"pipeline": {"sample2job": {"config": {"job-samples": 2}}}}
+    settings = {"pipeline": {"jobs": {"config": {"job-samples": 2}}}}
     # Without an activation section, the recipe's class decides. It reads scores, so a new version does not serve
     # when training makes it: it serves after the evaluation service scored it, when the class accepts the scores.
     rule = load_recipe(DeclaredRecipe, settings, {}).activation_rule()
@@ -257,7 +257,7 @@ def test_the_evaluation_class_decides_whether_a_new_version_serves() -> None:
 
 @pytest.mark.unit
 def test_the_named_activation_of_a_weight_recipe_is_the_rule_of_its_evaluation_class() -> None:
-    settings = {"pipeline": {"sample2job": {"config": {"job-samples": 2}}}}
+    settings = {"pipeline": {"jobs": {"config": {"job-samples": 2}}}}
     named = default_activation(DeclaredRecipe)
     assert named == {
         "module": "reef.evaluation.activation:EvaluationActivation",
@@ -276,7 +276,7 @@ def test_the_named_activation_of_a_weight_recipe_is_the_rule_of_its_evaluation_c
 
 @pytest.mark.unit
 def test_the_algorithm_class_prepares_each_job_and_checks_its_schedule() -> None:
-    recipe = load_recipe(DeclaredRecipe, {"pipeline": {"sample2job": {"config": {"job-samples": 1}}}}, {})
+    recipe = load_recipe(DeclaredRecipe, {"pipeline": {"jobs": {"config": {"job-samples": 1}}}}, {})
     signals = {}
     for backend in ("slime", "tinker"):
         pipeline = OfflinePipeline(recipe, backend=backend)
@@ -332,8 +332,8 @@ def test_a_recipe_class_that_sets_the_older_objective_is_refused_when_it_is_defi
 def test_a_stage_reads_its_settings_without_a_constructor_of_its_own() -> None:
     config = {
         "pipeline": {
-            "record2sample": {"config": {"min-score": 0.8}},
-            "sample2job": {"config": {"job-samples": 2}},
+            "samples": {"config": {"min-score": 0.8}},
+            "jobs": {"config": {"job-samples": 2}},
         }
     }
     pipeline = OfflinePipeline(load_recipe(DeclaredRecipe, config, {}), backend="slime")
@@ -378,7 +378,7 @@ def test_a_grouping_reads_the_settings_of_a_stage_without_a_constructor_of_its_o
 
 @pytest.mark.unit
 def test_a_stage_refuses_a_setting_that_its_settings_type_does_not_have() -> None:
-    recipe = load_recipe(DeclaredRecipe, {"pipeline": {"record2sample": {"config": {"minimum": 1}}}}, {})
+    recipe = load_recipe(DeclaredRecipe, {"pipeline": {"samples": {"config": {"minimum": 1}}}}, {})
     with pytest.raises(PluginConfigError, match="minimum"):
         OfflinePipeline(recipe, backend="slime")
 

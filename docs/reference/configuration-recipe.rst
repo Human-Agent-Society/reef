@@ -47,7 +47,7 @@ A recipe that names no algorithm refuses ``algorithm`` options.
 On Slime, the driver of each job gives each option ``name`` to the workers as the flag ``--<algorithm>-<name>``
 of the job's algorithm, here ``--sdft-divergence``. Reef also sets ``training.options.loss-type`` to that
 algorithm's. Set a flag in one section only: a job whose flag is in both sections fails its check. The Tinker and
-Spindle backends refuse a job with ``algorithm_options``. A file with the older key ``objective`` still loads.
+Spindle backends refuse a job with ``algorithm_options``.
 
 A command line override uses the same names, such as ``--recipe.jobs.job-samples 8``.
 
@@ -100,7 +100,7 @@ The ``pipeline`` section
 
 Omit ``pipeline`` to use the recipe's classes. To replace the samples class or the jobs class of the recipe, set
 ``pipeline.samples.module`` or ``pipeline.jobs.module`` to a ``package.module:ClassName``. Their settings stay in
-``recipe.samples`` or ``recipe.jobs``. The older keys ``record2sample`` and ``sample2job`` still load.
+``recipe.samples`` or ``recipe.jobs``.
 In the resolved configuration that ``--print-config`` shows, each stage names its class, and ``report`` names the
 report type: the recipe's own when the file names none.
 

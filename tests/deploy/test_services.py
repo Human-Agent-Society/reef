@@ -449,7 +449,7 @@ def weight_settings(
         "recipe": {"implementation": recipe},
         "inference": {"model-path": "/models/test", **(inference or {})},
         "training": training,
-        "pipeline": {"sample2job": {"config": {"job_samples": 1}}},
+        "pipeline": {"jobs": {"config": {"job_samples": 1}}},
     }
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     stores = settings(tmp_path)

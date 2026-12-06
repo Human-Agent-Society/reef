@@ -353,24 +353,10 @@ class TaskFileStore(Plugin, ABC):
 
     @abstractmethod
     def write(self, scenario: str, source: Path) -> str:
-        """Save a copy of the task directory ``source`` and return the digest of its files.
-
-        The digest is ``files_digest(source)`` when the store holds that digest or holds no older copy. A store that
-        holds the same files, with the same executable flags, only under their older content-only digest
-        (``FilesDigest``) returns that digest: a task item made before the current digest names it, and a retried
-        create of the item must give it again. Read the copy by the digest that the method returns.
+        """Save a copy of the task directory ``source`` and return the digest of its files, ``files_digest(source)``.
 
         The copy is durable when the method returns. Raises ``TaskStoreError``
         if ``source`` holds an entry that is not a file or a directory.
-        """
-
-    @abstractmethod
-    def write_current(self, scenario: str, source: Path) -> str:
-        """Save a copy of the task directory ``source`` under ``files_digest(source)`` and return that digest.
-
-        Unlike ``write``, it never returns an older digest. The data store calls it when it moves a task item to its
-        current digest (``DataStore.move_task_digests``). The copy is durable when the method returns. Raises
-        ``TaskStoreError`` if ``source`` holds an entry that is not a file or a directory.
         """
 
     @abstractmethod
@@ -551,16 +537,6 @@ def task_directory_digest(source: Path) -> TaskDirectoryDigest:
     return digest
 
 
-def task_file_executable_flags(source: Path) -> dict[str, bool]:
-    """Return the executable flag of each regular file by its path in the directory."""
-    flags = {}
-    for path in source.rglob("*"):
-        mode = path.lstat().st_mode
-        if stat.S_ISREG(mode):
-            flags[path.relative_to(source).as_posix()] = bool(mode & 0o111)
-    return flags
-
-
 @dataclass(frozen=True)
 class TaskLimitError:
     """One limit that a task breaks.
@@ -667,21 +643,7 @@ class LocalTaskFileStore(TaskFileStore):
         return cls(directory)
 
     def write(self, scenario: str, source: Path) -> str:
-        computed = task_directory_digest(source)
-        scenario_dir = self.scenario_directory(scenario)
-        if (scenario_dir / computed.hexdigest()).exists():
-            return computed.hexdigest()
-        older_digest = computed.content.hexdigest()
-        older = scenario_dir / older_digest / source.name
-        if older.is_dir() and task_file_executable_flags(older) == task_file_executable_flags(source):
-            return older_digest
-        return self.copy_under(scenario, source, computed.hexdigest())
-
-    def write_current(self, scenario: str, source: Path) -> str:
-        return self.copy_under(scenario, source, files_digest(source))
-
-    def copy_under(self, scenario: str, source: Path, digest: str) -> str:
-        """Copy ``source`` into ``scenario`` under ``digest``, unless that copy exists, and return ``digest``."""
+        digest = files_digest(source)
         target = self.scenario_directory(scenario) / digest
         if target.exists():
             return digest
@@ -774,7 +736,6 @@ __all__ = [
     "TaskStoreError",
     "files_digest",
     "task_directory_digest",
-    "task_file_executable_flags",
     "task_file_order",
     "task_limit_errors",
 ]

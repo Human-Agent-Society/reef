@@ -257,7 +257,7 @@ def test_composite_recipe_merges_components_seeds_and_trainers(tmp_path: Path) -
 
 @pytest.mark.unit
 def test_each_component_trainer_takes_only_its_own_samples_keys(tmp_path: Path) -> None:
-    trajectories = {"record2sample": {"module": "reef.samples.trajectories:TrajectorySamples"}}
+    trajectories = {"samples": {"module": "reef.samples.trajectories:TrajectorySamples"}}
     stages = PipelineSettings.from_setting(trajectories, spec=PipelineSpec(), environ={})
     recipe = CompositeRecipe(components={"harness": _TreeRecipe(), "weights": _ConfigRecipe(pipeline_stages=stages)})
     live = composite_live()

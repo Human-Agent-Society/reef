@@ -218,8 +218,8 @@ def test_sdft_recipe_hands_each_stage_its_pipeline_config() -> None:
     recipe = sdft_recipe(
         {
             "pipeline": {
-                "record2sample": {"config": {"max_teacher_tokens": 24000, "context_template": "Example: {context}"}},
-                "sample2job": {"config": {"job_samples": 4, "buffer_size": 16}},
+                "samples": {"config": {"max_teacher_tokens": 24000, "context_template": "Example: {context}"}},
+                "jobs": {"config": {"job_samples": 4, "buffer_size": 16}},
             },
         }
     )
@@ -233,7 +233,7 @@ def test_sdft_recipe_hands_each_stage_its_pipeline_config() -> None:
 
 @pytest.mark.unit
 def test_sdft_recipe_validates_the_demonstration_template_when_the_pipeline_builds() -> None:
-    recipe = sdft_recipe({"pipeline": {"record2sample": {"config": {"context_template": "bare"}}}})
+    recipe = sdft_recipe({"pipeline": {"samples": {"config": {"context_template": "bare"}}}})
     with pytest.raises(PluginConfigError, match=r"context_template must contain \{context\}"):
         TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
 
@@ -241,7 +241,7 @@ def test_sdft_recipe_validates_the_demonstration_template_when_the_pipeline_buil
 @pytest.mark.unit
 def test_sdft_recipe_refuses_a_tokenizer_path_and_backend_objective_config() -> None:
     # The training component renders with its own chat template; the stage has no tokenizer to configure.
-    recipe = sdft_recipe({"pipeline": {"record2sample": {"config": {"tokenizer_path": "/models/served"}}}})
+    recipe = sdft_recipe({"pipeline": {"samples": {"config": {"tokenizer_path": "/models/served"}}}})
     with pytest.raises(PluginConfigError, match="unknown config fields: tokenizer_path"):
         TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
     with pytest.raises(RecipeConfigError, match=r"recipe\.algorithm"):
@@ -256,7 +256,7 @@ def test_sdft_recipe_refuses_stage_settings_in_the_recipe_config() -> None:
     with pytest.raises(RecipeConfigError, match="does not consume"):
         training_recipe_config(SDFTRecipe, {"context-template": "Example: {context}"}, model_path="/models/served")
     # A key in the wrong stage fails when the pipeline builds.
-    recipe = sdft_recipe({"pipeline": {"record2sample": {"config": {"batch_size": 4}}}})
+    recipe = sdft_recipe({"pipeline": {"samples": {"config": {"batch_size": 4}}}})
     with pytest.raises(PluginConfigError, match="batch_size"):
         TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
 

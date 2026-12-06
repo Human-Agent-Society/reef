@@ -588,7 +588,7 @@ def test_each_step_evaluates_on_the_eval_split_of_the_imported_tasks_as_the_step
 
 def test_offline_runs_need_task_directories_to_evaluate_on_and_a_scorer() -> None:
     """A prompt adapter's offline steps play train task directories, so its evaluation tasks are directories too."""
-    offline = {"pipeline": {"sample2job": {"module": "reef.train.jobs.traces:TrainTaskJobData"}}}
+    offline = {"pipeline": {"jobs": {"module": "reef.train.jobs.traces:TrainTaskJobData"}}}
     store = {"tasks": [], "imported_tasks": True}
     built, _ = from_config({**evolution_config(evaluation=store), **offline}, runtime=runtime())
     assert built.stages().jobs.plugin_class is TrainTaskJobData and built.runs_offline()
@@ -626,8 +626,8 @@ def test_recipe_builds_the_stages_its_pipeline_section_names(tmp_path: Path) -> 
         *from_config(
             settings(
                 pipeline={
-                    "record2sample": {"module": "reef.samples.traces:InferenceSamples"},
-                    "sample2job": {"config": {"buffer_size": 6, "job_samples": 2}},
+                    "samples": {"module": "reef.samples.traces:InferenceSamples"},
+                    "jobs": {"config": {"buffer_size": 6, "job_samples": 2}},
                 },
             ),
             runtime=proxy,
@@ -643,14 +643,14 @@ def test_recipe_builds_the_stages_its_pipeline_section_names(tmp_path: Path) -> 
     assert [type(stage).__name__ for stage in stages] == ["TraceSamples", "TraceJobData"]
     # A job takes one sample by default, and the default buffer holds the data of one job.
     assert (reported.job_samples, reported.pipeline.buffer_size) == (1, 1)
-    sized = trainer_of(*from_config(settings(pipeline={"sample2job": {"config": {"job_samples": 3}}}), runtime=proxy))
+    sized = trainer_of(*from_config(settings(pipeline={"jobs": {"config": {"job_samples": 3}}}), runtime=proxy))
     assert (sized.job_samples, sized.pipeline.buffer_size) == (3, 3)
 
     with pytest.raises(RecipeConfigError, match="does not consume"):
         from_config(settings({"batch_size": 2}))
     with pytest.raises(RecipeConfigError, match="batch_policy"):
         from_config(settings({"batch_policy": "records"}))
-    # The record-to-record stage merged into record2sample, so its key is unknown.
+    # The record-to-record stage merged into the samples stage, so its key is unknown.
     with pytest.raises(RecipeConfigError, match="pipeline has unknown key"):
         from_config(settings(pipeline={"record2record": {}}), runtime=proxy)
     # A bad stage config fails when the scenario's pipeline builds.
@@ -661,11 +661,9 @@ def test_recipe_builds_the_stages_its_pipeline_section_names(tmp_path: Path) -> 
         ({"buffer_size": 1, "job_samples": 2}, "buffer_size 1 is smaller than job_samples 2"),
     ):
         with pytest.raises(PluginConfigError, match=message):
-            trainer_of(*from_config(settings(pipeline={"sample2job": {"config": stage_config}}), runtime=proxy))
+            trainer_of(*from_config(settings(pipeline={"jobs": {"config": stage_config}}), runtime=proxy))
     with pytest.raises(PluginConfigError, match="batch_policy"):
-        trainer_of(
-            *from_config(settings(pipeline={"sample2job": {"config": {"batch_policy": "records"}}}), runtime=proxy)
-        )
+        trainer_of(*from_config(settings(pipeline={"jobs": {"config": {"batch_policy": "records"}}}), runtime=proxy))
 
 
 def test_recipe_selects_the_run_executor(monkeypatch: pytest.MonkeyPatch) -> None:

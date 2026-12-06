@@ -150,14 +150,10 @@ def item_columns() -> list[Column[Any]]:
 
 def data_tables(
     metadata: MetaData, *, sqlite: bool
-) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
+) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
     """Define ``data_item``, ``data_item_use``, ``data_record_node``, ``data_segment``, ``data_job_directory``,
     ``data_scenario``, ``data_record_loss``, ``data_collection``, ``data_scenario_hold``, ``data_item_set``,
-    ``data_deleted_item``, ``data_evaluation_call_total``, ``data_evaluation_call_total_fill``,
-    ``data_task_digest_move`` and ``data_task_digest_cursor`` in ``metadata``. ``data_task_digest_move`` has one row
-    for each ``TaskDigestMove``, with the time of the move; ``data_task_digest_cursor`` has at most one row, ``id`` 1,
-    with ``through_sequence``, the cursor of ``move_task_digests``. The partial index ``data_item_task_by_sequence``
-    orders the task items by sequence for it.
+    ``data_deleted_item``, ``data_evaluation_call_total`` and ``data_evaluation_call_total_fill`` in ``metadata``.
     ``data_evaluation_call_total`` has one row for each attempt and ``Caller`` of an evaluation rollout with a counted
     call: the key ``CALL_TOTAL_KEY``, where ``scenario`` is the origin of the calls, and the ``EvaluationCallTotals``
     of these calls in ``CALL_TOTAL_COLUMNS``, with ``call_count`` from 1. ``data_evaluation_call_total_fill`` has at
@@ -208,8 +204,6 @@ def data_tables(
         # SQLite reuses the largest rowid after a delete without it; other dialects ignore the option.
         sqlite_autoincrement=sqlite,
     )
-    is_task = items.c.kind == "task"
-    Index("data_item_task_by_sequence", items.c.sequence, sqlite_where=is_task, postgresql_where=is_task)
     uses = Table(
         USES_TABLE,
         metadata,
@@ -346,22 +340,6 @@ def data_tables(
         Column("end_sequence", BigInteger, nullable=False),
         Column("through_sequence", BigInteger, nullable=False),
     )
-    task_digest_moves = Table(
-        "data_task_digest_move",
-        metadata,
-        Column("owner", Text, nullable=False),
-        Column("item_id", Text, nullable=False),
-        Column("older_digest", String(64), nullable=False),
-        Column("digest", String(64), nullable=False),
-        Column("moved_at", Float, nullable=False),
-        PrimaryKeyConstraint("owner", "item_id", "older_digest"),
-    )
-    task_digest_cursor = Table(
-        "data_task_digest_cursor",
-        metadata,
-        Column("id", Integer, primary_key=True, autoincrement=False),
-        Column("through_sequence", BigInteger, nullable=False),
-    )
     return (
         items,
         uses,
@@ -376,8 +354,6 @@ def data_tables(
         deleted,
         call_totals,
         call_total_fill,
-        task_digest_moves,
-        task_digest_cursor,
     )
 
 
@@ -607,10 +583,11 @@ class DeletedItems(SchemaStep):
 
 
 class TaskDigestMoves(SchemaStep):
-    """Version 7 to 8 of the data tables: ``data_task_digest_move`` and ``data_task_digest_cursor``, which
-    ``upgrade_schema`` makes, empty, and the partial index ``data_item_task_by_sequence`` of the task items, which the
-    step makes. ``move_task_digests`` reads and writes them. An earlier Reef refuses the tables: it would give a moved
-    task item's files under the older digest again, and the data store would refuse its retried create."""
+    """Version 7 to 8 of the data tables: the step makes the partial index ``data_item_task_by_sequence`` of the task
+    items. A Reef of RFC #1918 also made ``data_task_digest_move`` and ``data_task_digest_cursor``, and moved each task
+    item to the current digest of its files with them. The move ended, and no code reads the index or the tables now;
+    a later step drops them. An earlier Reef refuses the tables: it would give a moved task item's files under the
+    older digest again, and the data store would refuse its retried create."""
 
     def apply(self, connection: Connection, schema: str | None) -> None:
         items = Table("data_item", MetaData(schema=schema), Column("sequence", BigInteger), Column("kind", String(16)))

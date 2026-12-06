@@ -210,7 +210,7 @@ def test_a_stage_setting_in_the_recipe_config_is_refused_with_its_pipeline_key()
     with pytest.raises(RecipeConfigError, match="does not consume"):
         load_recipe(SAORecipe, {"data": {"batch_size": 4}}, {})
     # The stage's own range check fails when the pipeline builds.
-    recipe = load_recipe(SAORecipe, {"pipeline": {"sample2job": {"config": {"buffer_size": -1}}}}, {})
+    recipe = load_recipe(SAORecipe, {"pipeline": {"jobs": {"config": {"buffer_size": -1}}}}, {})
     with pytest.raises(PluginConfigError, match="buffer_size must be None or a positive int"):
         TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
 
@@ -229,7 +229,7 @@ def test_config_field_annotations_outside_the_supported_scalars_fail_at_declarat
 @pytest.mark.unit
 def test_default_build_uses_declared_stages_and_their_pipeline_config() -> None:
     stages = PipelineSettings.from_setting(
-        {"sample2job": {"config": {"job_samples": 2, "buffer_size": 8}}}, spec=StagedRecipe.pipeline_spec(), environ={}
+        {"jobs": {"config": {"job_samples": 2, "buffer_size": 8}}}, spec=StagedRecipe.pipeline_spec(), environ={}
     )
     recipe = StagedRecipe(pipeline_stages=stages)
     trainer = recipe_trainer(recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
@@ -245,21 +245,17 @@ def test_default_build_uses_declared_stages_and_their_pipeline_config() -> None:
 
 
 @pytest.mark.unit
-def test_the_pipeline_section_names_its_stages_samples_and_jobs_and_reads_their_older_keys() -> None:
+def test_the_pipeline_section_names_its_stages_samples_and_jobs_and_refuses_their_older_keys() -> None:
     spec = PipelineSpec(samples=ThresholdSamples, jobs=ThresholdJobData)
-    new = PipelineSettings.from_setting({"jobs": {"config": {"job_samples": 2}}}, spec=spec, environ={})
-    older = PipelineSettings.from_setting({"sample2job": {"config": {"job_samples": 2}}}, spec=spec, environ={})
-    assert new == older and new.jobs.config == {"job_samples": 2}
-    assert pipeline_section({"record2sample": {}, "sample2job": {}}) == {"samples": {}, "jobs": {}}
-    with pytest.raises(PluginConfigError, match="sets the jobs stage under jobs and under sample2job; keep jobs"):
-        pipeline_section({"jobs": {}, "sample2job": {}})
-    with pytest.raises(PluginConfigError, match=r"unknown key\(s\) record2record; expected samples, jobs"):
-        pipeline_section({"record2record": {}})
-    # A file's section, and a command-line override, get the new keys.
-    resolved = stage_config_in_pipeline({"recipe": {"jobs": {"job-samples": 4}}, "pipeline": {"record2sample": {}}})
+    assert PipelineSettings.from_setting(
+        {"jobs": {"config": {"job_samples": 2}}}, spec=spec, environ={}
+    ).jobs.config == {"job_samples": 2}
+    # The older keys record2sample and sample2job were removed (RFC #1918).
+    with pytest.raises(PluginConfigError, match=r"unknown key\(s\) record2sample, sample2job; expected samples, jobs"):
+        pipeline_section({"record2sample": {}, "sample2job": {}})
+    resolved = stage_config_in_pipeline({"recipe": {"jobs": {"job-samples": 4}}, "pipeline": {"samples": {}}})
     assert resolved["pipeline"] == {"samples": {}, "jobs": {"config": {"job-samples": 4}}}
-    assert translate_override_key("pipeline.sample2job.config.job_samples") == "pipeline.jobs.config.job_samples"
-    assert translate_override_key("pipeline.record2sample") == "pipeline.samples"
+    assert translate_override_key("pipeline.sample2job.config.job_samples") == "pipeline.sample2job.config.job_samples"
     assert translate_override_key("pipeline.samples.config.window") == "pipeline.samples.config.window"
 
 

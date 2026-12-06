@@ -152,7 +152,7 @@ def harness_recipe(
     fields, and the fields of the deployment's ``harness`` section (``HarnessDeploymentSettings``) by their names.
     ``worker_executor`` places the run workers (``execution.evolution``), ``models`` are the deployment's named
     models, and ``activation`` is the scenario's activation rule (the ``activation`` section; none is ``always``).
-    ``job_samples`` is the traces of one job (``pipeline.sample2job.config.job_samples``); None keeps the stage's
+    ``job_samples`` is the traces of one job (``pipeline.jobs.config.job_samples``); None keeps the stage's
     default of 1. ``method``, ``score`` and ``agent`` are the method, the scorer and the coding agent of the
     component (``with_harness_component``).
     """
@@ -173,7 +173,7 @@ def harness_recipe(
             None
             if job_samples is None
             else PipelineSettings.from_setting(
-                {"sample2job": {"config": {"job_samples": job_samples}}},
+                {"jobs": {"config": {"job_samples": job_samples}}},
                 spec=HarnessEvolutionRecipe.pipeline_spec(),
                 environ={},
             )

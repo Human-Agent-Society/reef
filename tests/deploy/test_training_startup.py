@@ -46,7 +46,7 @@ INFERENCE_TOKEN_ENV = "REEF_REMOTE_INFERENCE_TOKEN"
 def training_config():
     return {
         "recipe": {"implementation": RECIPE},
-        "pipeline": {"sample2job": {"config": {"buffer_size": 4}}},
+        "pipeline": {"jobs": {"config": {"buffer_size": 4}}},
         "inference": {"model-path": "/models/demo"},
         "training": {"options": {"lr": 0.000001, "use-critic": True, "global-batch-size": 4}},
     }
@@ -79,7 +79,7 @@ def test_cli_and_yaml_share_selected_recipe_and_native_option_parsing(tmp_path):
     overrides = {
         "recipe.implementation": RECIPE,
         "inference.model-path": "/models/demo",
-        "pipeline.sample2job.config.buffer_size": "8",
+        "pipeline.jobs.config.buffer_size": "8",
         "training.options.lr": "0.000002",
         "training.options.use-critic": "true",
         "training.options.global-batch-size": "4",
@@ -90,7 +90,6 @@ def test_cli_and_yaml_share_selected_recipe_and_native_option_parsing(tmp_path):
     cli_config, _ = resolve_deployment_config(command_line_config({}), overrides, tmp_path / "cli")
     for config in (file_config, cli_config):
         reef = config["reef"]
-        # The file and the override write the older key sample2job; the resolved section has the key jobs.
         assert config["pipeline"] == SAO_STAGES
         assert reef["training_backend_options"] == {
             "lr": "0.000002",
@@ -251,7 +250,7 @@ def test_cli_only_training_downloads_once_and_transports_the_resolved_config(tmp
                 RECIPE,
                 "--inference.model-path",
                 "org/model",
-                "--pipeline.sample2job.config.buffer_size",
+                "--pipeline.jobs.config.buffer_size",
                 "8",
                 "--training.options.use-critic",
                 "true",
@@ -286,7 +285,7 @@ assert config['processes'][-1]['name'] == 'reef'
     raw = training_config()
     raw["recipe"]["implementation"] = recipe
     if "openclawrl" in recipe:
-        raw["pipeline"]["record2sample"] = {
+        raw["pipeline"]["samples"] = {
             "config": {"prm_url": "http://external:23001", "prm_tokenizer_path": "/models/judge"}
         }
     result = subprocess.run(

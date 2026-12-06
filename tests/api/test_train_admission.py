@@ -139,8 +139,8 @@ def test_requests_beyond_eight_are_accepted_and_pending_status_tracks_consumptio
             assert status.status == 200, await status.text()
             block = (await status.json())["scenarios"]["agents"]
             pipeline = block["pipeline"]
-            # The route gives the same object under the older key.
-            assert block["processor"] == pipeline
+            # The older key processor was removed (RFC #1918).
+            assert "processor" not in block
             assert pipeline["pending_requests"] == 9
             # The recipe sets job_samples 3; the default buffer holds the data of one job.
             assert (pipeline["ready_samples"], pipeline["job_samples"], pipeline["buffer_size"]) == (0, 3, 3)

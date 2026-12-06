@@ -456,10 +456,10 @@ def job_sized_stages(
 ) -> PipelineSettings:
     """The stages of ``spec`` configured by a deployment ``pipeline`` section, with ``job_samples`` set.
 
-    A weight recipe needs ``pipeline.sample2job.config.job_samples``; a ``job_samples`` in ``section`` wins.
+    A weight recipe needs ``pipeline.jobs.config.job_samples``; a ``job_samples`` in ``section`` wins.
     """
     stages = {key: dict(value) for key, value in (section or {}).items()}
-    jobs = stages.setdefault("sample2job", {})
+    jobs = stages.setdefault("jobs", {})
     jobs["config"] = {"job_samples": job_samples, **jobs.get("config", {})}
     return PipelineSettings.from_setting(stages, spec=spec, environ={})
 

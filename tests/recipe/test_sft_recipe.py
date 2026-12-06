@@ -334,8 +334,8 @@ def test_sft_recipe_resolves_by_dotted_reference_and_builds_its_stages() -> None
         {},
         {
             "pipeline": {
-                "record2sample": {"config": {"target": "response", "max_tokens": 8}},
-                "sample2job": {"config": {"buffer_size": 256}},
+                "samples": {"config": {"target": "response", "max_tokens": 8}},
+                "jobs": {"config": {"buffer_size": 256}},
             }
         },
     )
@@ -365,7 +365,7 @@ def test_sft_recipe_builds_without_stage_config_and_rejects_removed_keys_and_obj
 
     context = PipelineContext("science", TeacherContextReport)
     assert TrainingPipeline.of(sft_recipe({}).stages(), context).samples.target == "demonstration"
-    removed = {"pipeline": {"record2sample": {"config": {"tokenizer_path": "/models/served"}}}}
+    removed = {"pipeline": {"samples": {"config": {"tokenizer_path": "/models/served"}}}}
     with pytest.raises(PluginConfigError, match="unknown config fields: tokenizer_path"):
         TrainingPipeline.of(sft_recipe(removed).stages(), context)
     with pytest.raises(RecipeConfigError, match=r"training\.options"):

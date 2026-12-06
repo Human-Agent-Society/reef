@@ -257,12 +257,11 @@ def test_the_recipe_section_holds_the_settings_of_the_recipe_s_stages_and_algori
             "jobs": {"job-samples": 4},
             "algorithm": {"lambda-alpha": 0.5},
         },
-        "pipeline": {"record2sample": {"module": "recipes.sao.samples:SAOSamples"}},
+        "pipeline": {"samples": {"module": "recipes.sao.samples:SAOSamples"}},
         "training": {"options": {"global-batch-size": 4}},
     }
     config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
     settings = service_config_from_mapping(config)
-    # The file names the samples class under the older key record2sample; the resolved section has the new keys.
     # The jobs stage names the recipe's own class (RFC #1861).
     assert settings.pipeline_settings == {
         "samples": {"module": "recipes.sao.samples:SAOSamples", "config": {"max-artifact-lag": 2}},
@@ -279,36 +278,19 @@ def test_the_recipe_section_holds_the_settings_of_the_recipe_s_stages_and_algori
     }
     assert settings.algorithm_options == {"lambda-alpha": 0.25}
 
-    raw["pipeline"] = {"sample2job": {"config": {"job-samples": 2}}}
+    raw["pipeline"] = {"jobs": {"config": {"job-samples": 2}}}
     with pytest.raises(DeployConfigError, match=r"recipe\.jobs and pipeline\.jobs\.config both set"):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
-def test_the_older_key_recipe_objective_still_sets_the_algorithm_s_options(tmp_path):
+def test_the_older_key_recipe_objective_is_refused(tmp_path):
+    # recipe.objective was the older key of recipe.algorithm (removed by RFC #1918).
     raw = {
         "inference": {"model-path": "/models/demo"},
-        "recipe": {
-            "implementation": "recipes.sao.recipe:SAORecipe",
-            "jobs": {"job-samples": "${recipe.objective.batch}"},
-            "objective": {"lambda-alpha": 0.5, "batch": 4},
-        },
+        "recipe": {"implementation": "recipes.sao.recipe:SAORecipe", "objective": {"lambda-alpha": 0.5}},
         "training": {"options": {"global-batch-size": 4}},
     }
-    config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
-    settings = service_config_from_mapping(config)
-    assert settings.algorithm_options == {"lambda-alpha": 0.5, "batch": 4}
-    # A reference to the older key resolves too.
-    assert settings.pipeline_settings["jobs"] == {
-        "module": "recipes.sao.jobs:SAOJobData",
-        "config": {"job-samples": "4"},
-    }
-
-    overrides = {"recipe.objective.lambda-alpha": "0.25"}
-    config, _ = orchestrator.resolve_deployment_config(raw, overrides, tmp_path / "config.yaml")
-    assert service_config_from_mapping(config).algorithm_options["lambda-alpha"] == 0.25
-
-    raw["recipe"]["algorithm"] = {"lambda-alpha": 0.1}
-    with pytest.raises(DeployConfigError, match=r"recipe\.algorithm and recipe\.objective both set"):
+    with pytest.raises(DeployConfigError, match=r"recipe\.objective"):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
@@ -623,7 +605,7 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_bare_name_n
                 "components": {
                     "weights": {
                         "implementation": "reef.recipe.sft:SFTRecipe",
-                        "config": {"pipeline": {"sample2job": {"config": {"job_samples": 8}}}},
+                        "config": {"pipeline": {"jobs": {"config": {"job_samples": 8}}}},
                     },
                     "records": {"implementation": "recipe"},
                 }

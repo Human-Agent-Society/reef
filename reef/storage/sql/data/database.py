@@ -51,9 +51,7 @@ class SQLDataDatabase(ABC):
 
     def __init__(
         self,
-        tables: tuple[
-            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
-        ],
+        tables: tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table],
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directories: SegmentStore | None = None,
@@ -73,8 +71,6 @@ class SQLDataDatabase(ABC):
             self.deleted_table,
             self.call_totals_table,
             self.call_total_fill_table,
-            self.task_digest_moves_table,
-            self.task_digest_cursor_table,
         ) = tables
         self.task_files = task_files
         self.segments = segments

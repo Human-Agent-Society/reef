@@ -257,7 +257,7 @@ class ServiceSettings:
                 "Options of the recipe's algorithm, by name. The recipe puts them in the parameters of each job "
                 "that trains its algorithm, as algorithm_options. On Slime, each option is the flag "
                 "<loss_family>-<name> of the job's loss family. Other backends refuse a job with algorithm "
-                "options. The older key recipe.objective still loads."
+                "options."
             ),
             public_path=("recipe", "algorithm"),
         ),
@@ -670,9 +670,9 @@ class ServiceSettings:
         default=None,
         metadata=config_metadata(
             (
-                "The recipe's samples class and jobs class as a JSON/YAML object: samples and jobs (older keys "
-                "record2sample and sample2job), each with an optional module, a package.module:ClassName. Without "
-                "module, the class is the recipe's own. A file sets their config in recipe.samples and recipe.jobs."
+                "The recipe's samples class and jobs class as a JSON/YAML object: samples and jobs, each with an "
+                "optional module, a package.module:ClassName. Without module, the class is the recipe's own. A file "
+                "sets their config in recipe.samples and recipe.jobs."
             ),
             path=("pipeline",),
         ),
