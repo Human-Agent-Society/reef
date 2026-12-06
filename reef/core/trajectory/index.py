@@ -199,7 +199,7 @@ class ParentCandidate:
     """A stored call whose request is a prefix of a new call's request.
 
     Values: ``sequence`` orders the calls as they arrived; ``entry_count``, ``reply_count`` and ``reply_sha256``
-    are those of the stored call's key.
+    are those of the stored call's key. ``record_id`` is the ID by which its reader names the call, or empty.
     Purpose: a record store or ``TrajectoryIndex`` reads the calls whose ``list_sha256`` is one of a new key's
     prefix hashes, and ``best_parent`` chooses among them.
     """
@@ -208,14 +208,23 @@ class ParentCandidate:
     entry_count: int
     reply_count: int
     reply_sha256: str | None
+    record_id: str = ""
 
 
-def best_parent(key: CallKey, candidates: Iterable[ParentCandidate]) -> ParentCandidate | None:
-    """The parent of the call of ``key`` among ``candidates``: the longest prefix; among one length, a call whose
-    reply the request resends; then the newest. ``None`` when there is no candidate."""
+def best_parent(
+    key: CallKey, candidates: Iterable[ParentCandidate], declared: str | None = None
+) -> ParentCandidate | None:
+    """The parent of the call of ``key`` among ``candidates``: the candidate whose ``record_id`` is ``declared``, the
+    call that the client named (``declared_parent``); else the longest prefix; among one length, a call whose reply
+    the request resends; then the newest. ``None`` when there is no candidate. A declared call that is no candidate
+    is not the parent: its messages are not a prefix of the call's."""
     found = list(candidates)
     if not found:
         return None
+    if declared:
+        named = [candidate for candidate in found if candidate.record_id == declared]
+        if named:
+            return named[0]
     # Only the longest prefix can win, so only its candidates need the hash of the span that follows it, once per
     # reply length.
     longest = max(candidate.entry_count for candidate in found)
@@ -235,6 +244,14 @@ def best_parent(key: CallKey, candidates: Iterable[ParentCandidate]) -> ParentCa
         (candidate for candidate in found if candidate.entry_count == longest),
         key=lambda candidate: (continues(candidate), candidate.sequence),
     )
+
+
+def declared_parent(payload: Mapping[str, Any]) -> str | None:
+    """The receipt of the call that a model call says it follows: the record's ``metadata.parent``, which the service
+    takes from the ``x-reef-parent`` header (RFC #1964), or None."""
+    metadata = payload.get("metadata")
+    parent = metadata.get("parent") if isinstance(metadata, Mapping) else None
+    return parent if isinstance(parent, str) and parent else None
 
 
 def trajectory_calls(path: Sequence[tuple[str, int]]) -> tuple[str, ...]:
@@ -314,9 +331,18 @@ class TrajectoryIndex:
     keyless: set[str] = field(default_factory=set)
     next_sequence: int = 0
 
-    def add(self, record: AgentRecord, values: RequestValues | None = None, *, link: RecordLink | None = None) -> None:
+    def add(
+        self,
+        record: AgentRecord,
+        values: RequestValues | None = None,
+        *,
+        link: RecordLink | None = None,
+        named_parent: str | None = None,
+    ) -> None:
         """Link an inference record into its trajectory; a record added before, or that is not an inference, is
-        ignored. ``values`` goes to ``call_key``: it changes the work, not the links.
+        ignored. ``values`` goes to ``call_key``: it changes the work, not the links. ``named_parent`` is the ID, in
+        this index, of the call that the record says it follows (``declared_parent``): the parent when its messages
+        are a prefix of the record's (``best_parent``).
 
         With ``link``, the link that the record's store made when it wrote the record (``DataStore.record_links``),
         the call takes that parent, when the index holds it, and that entry count, and the index hashes nothing. Such
@@ -336,12 +362,15 @@ class TrajectoryIndex:
             self.keyless.add(record_id)
             return
         candidates = [
-            (candidate_id, ParentCandidate(call.sequence, call.entry_count, call.reply_count, call.reply_sha256))
+            (
+                candidate_id,
+                ParentCandidate(call.sequence, call.entry_count, call.reply_count, call.reply_sha256, candidate_id),
+            )
             for prefix in key.prefix_sha256
             for candidate_id in self.by_list.get(prefix, ())
             for call in (self.calls[candidate_id],)
         ]
-        chosen = best_parent(key, (candidate for _, candidate in candidates))
+        chosen = best_parent(key, (candidate for _, candidate in candidates), named_parent)
         parent = next((candidate_id for candidate_id, candidate in candidates if candidate is chosen), None)
         self.link_child(parent, record_id, key.entry_count)
         self.calls[record_id] = IndexedCall(
@@ -446,6 +475,7 @@ __all__ = [
     "best_parent",
     "call_key",
     "conversations",
+    "declared_parent",
     "reply_sha256",
     "sha256_text",
     "trajectory_calls",

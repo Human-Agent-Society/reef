@@ -25,7 +25,7 @@ from reef.core.plugins import NoSettings, PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import Report, ReportValidationError, validate_report_payload
 from reef.core.trajectory.atif import make_trajectory
-from reef.core.trajectory.index import TrajectoryIndex
+from reef.core.trajectory.index import TrajectoryIndex, declared_parent
 from reef.samples.base import SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet, RecordSetUnit
@@ -408,7 +408,11 @@ class ReportStage(SampleStage):
         if record.request_type is RequestType.INFERENCE:
             self.inferences[record.agent_record_id] = record
             # The store linked the record when it wrote it; a record that the trainer does not give is linked by content.
-            self.trajectories.add(record, link=None if self.records is None else self.records.link_of(record))
+            self.trajectories.add(
+                record,
+                link=None if self.records is None else self.records.link_of(record),
+                named_parent=declared_parent(record.payload),
+            )
             return
         if record.request_type is not RequestType.REPORT:
             return

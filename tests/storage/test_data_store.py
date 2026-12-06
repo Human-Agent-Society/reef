@@ -863,6 +863,33 @@ def test_a_stores_links_give_the_trajectories_that_the_calls_content_gives(store
         assert by_link.next_call(record_id) == by_content.next_call(record_id), record_id
 
 
+def following(record: AgentRecord, parent: str) -> AgentRecord:
+    """``record`` with the receipt that its ``x-reef-parent`` header named (``metadata.parent``)."""
+    return replace(record, payload={**record.payload, "metadata": {"parent": parent}})
+
+
+@pytest.mark.parametrize(
+    ("named", "linked"),
+    [
+        (None, "coding/same-1"),
+        ("first-1", "coding/first-1"),
+        ("other-1", "coding/same-1"),
+        ("unknown", "coding/same-1"),
+    ],
+)
+def test_a_call_that_names_the_call_it_follows_is_linked_to_it_when_its_content_continues_it(store, named, linked):
+    """Two calls with the same messages, as two users who open alike: by content, the newest is the parent. A call
+    that names one (``x-reef-parent``) is linked to that one. A named call whose messages the call does not continue,
+    or that does not exist, changes nothing."""
+    first, same = conversation("first-1", 1, scenario="coding"), conversation("same-1", 1, scenario="coding")
+    other = conversation("other-1", 1, scenario="coding", tools=("search",))
+    second = conversation("second-2", 2, scenario="coding")
+    if named is not None:
+        second = following(second, named)
+    store.create("acme", [record_item(record) for record in (first, same, other, second)])
+    assert store.record_links("acme", ["coding/second-2"])["coding/second-2"].parent == linked
+
+
 def test_writes_of_one_scenario_wait_and_writes_of_another_do_not(postgres_config, tmp_path):
     url, schema = postgres_config
     task_files = LocalTaskFileStore(tmp_path / "task-files")

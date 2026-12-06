@@ -30,6 +30,7 @@ from reef.storage.data.store import (
     StoredItem,
     check_item_id,
     check_owner,
+    declared_item_id,
     generation_origin,
     held_sets,
     patched_metadata,
@@ -158,6 +159,7 @@ class ItemWrites:
                     key,
                     shape,
                     node_call_json(payload, shape),
+                    declared_item_id(payload, metadata),
                 )
             values[item.item_id] = {
                 "owner": owner,
