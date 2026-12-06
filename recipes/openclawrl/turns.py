@@ -12,9 +12,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from recipes.openclawrl.sessions import Binding
 from reef.core.records_types import AgentRecord
 from reef.core.trajectory.atif import exchange_messages
+from reef.core.trajectory.rendering import flatten_content
 from reef.execution.jobs import SupportsReceipt
 
 
@@ -93,13 +93,17 @@ def turn_request_messages(payload: Any) -> list[Any]:
     return list(exchange_messages(payload)[0]) if isinstance(payload, dict) else []
 
 
-def turn_job(record: AgentRecord, binding: Binding) -> TurnJob:
+def turn_job(record: AgentRecord, next_call: AgentRecord) -> TurnJob:
+    """The judgment job of the turn ``record``, whose next state is the trailing message of the request of
+    ``next_call``, the turn that followed it: the user's next message, or the result of a tool."""
+    messages = turn_request_messages(next_call.payload)
+    trailing = messages[-1] if messages and isinstance(messages[-1], Mapping) else {}
     payload = record.payload
     return TurnJob(
-        receipt=binding.receipt,
+        receipt=record.agent_record_id,
         request_messages=tuple(turn_request_messages(payload)),
         request_tools=payload.get("tools"),
         response_message=main_turn_message(payload) or {},
-        next_state_text=binding.next_state_text,
-        next_state_role=binding.next_state_role,
+        next_state_text=flatten_content(trailing.get("content")),
+        next_state_role=str(trailing.get("role", "user")),
     )

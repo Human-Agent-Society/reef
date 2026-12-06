@@ -1,7 +1,7 @@
 """Focused unit tests for the computed-feedback pipeline's state machine.
 
 tests.recipes.openclawrl.test_openclawrl_contracts pins the real recipe's behavior; these tests pin the
-mechanics of a pipeline with a ``JudgedSamples`` stage of a
+mechanics of a pipeline with a judged ``TrajectorySamples`` stage of a
 toy recipe, where recipe policy cannot blur the state machine.
 """
 
@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.support.record_stages import JudgedTurns
 from tests.support.trajectories import policy_trajectory
 
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -26,7 +27,6 @@ from reef.core import AgentRecord, RequestType
 from reef.core.trajectory.atif import source_record_id
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, JobContext, SupportsReceipt
 from reef.execution.sandbox.process import LocalExecutor, ProgramLaunchError
-from reef.samples import JudgedSamples, RecordJudging
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
 from reef.train.jobs import Jobs
@@ -67,27 +67,21 @@ class _FakeWorker:
         self._judgments.append(judgment)
 
 
-class _ToyJudging(RecordJudging):
-    """A record tracks itself; a record whose payload names ``completes`` finishes that receipt."""
+class _ToySamples(JudgedTurns):
+    """A record that ``track`` marks waits; a record whose payload names ``completes`` finishes that receipt. One-token
+    stub samples; a judgment that is not good cannot train."""
 
-    def observe(self, item: AgentRecord, now: float, stage: JudgedSamples) -> None:
-        completes = item.payload.get("completes")
-        if completes:
-            stage.dispatch(_Job(completes))
-        if item.payload.get("track"):
-            stage.track(item)
-        else:
-            stage.retire(item.agent_record_id)
+    def tracks(self, record: AgentRecord) -> bool:
+        return bool(record.payload.get("track"))
 
-    async def judge(self, job: SupportsReceipt) -> SupportsReceipt:
-        return _Judgment(job.receipt)
+    def completes(self, record: AgentRecord) -> str | None:
+        return record.payload.get("completes")
 
+    def job(self, receipt: str) -> SupportsReceipt:
+        return _Job(receipt)
 
-class _ToySamples(JudgedSamples):
-    """One-token stub samples; a judgment that is not good cannot train."""
-
-    def make_sample(self, record: AgentRecord, judgment: _Judgment) -> TrajectorySample | None:
-        if not judgment.good:
+    def make_sample(self, record: AgentRecord, judgment: SupportsReceipt) -> TrajectorySample | None:
+        if not isinstance(judgment, _Judgment) or not judgment.good:
             return None
         return policy_trajectory(
             source_agent_record_id=record.agent_record_id,
@@ -112,7 +106,7 @@ class _ToyProcessor(TrainingPipeline):
     def __init__(self, context: PipelineContext, *, worker: Any) -> None:
         super().__init__(
             context,
-            samples=_ToySamples(_ToyJudging(), worker),
+            samples=_ToySamples(worker),
             jobs=ToyJobData(context, None, None),
         )
 

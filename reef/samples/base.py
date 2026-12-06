@@ -61,8 +61,9 @@ class SampleResult:
 class Samples(ABC, Plugin):
     """What a recipe writes to turn records into samples: the samples of one record set.
 
-    A recipe subclasses one of Reef's bases and implements its hook: ``ReportSamples.make_sample`` for a report,
-    ``JudgedSamples.make_sample`` for a judged record, or ``make_samples`` for a set of another base. Each base names
+    A recipe subclasses one of Reef's bases and implements its hook: ``ReportSamples.make_sample`` for a report, the
+    hooks of ``TrajectorySamples`` for a run without a report (its end condition, an optional judge, its sample), or
+    ``make_samples`` for a set of another base. Each base names
     the stage that forms its record sets (``make_stage``); a recipe does not write a stage. ``make_samples`` runs on
     the trainer thread and must not block on network or model calls. Raise on a broken training contract.
 

@@ -44,8 +44,11 @@ When a task scores each attempt, use [SAO](../sao/README.md).
 
 ## Configuration
 
-The agent sends the `x-reef-tag-session` request header: one value for each conversation, unique in the
-scenario. Without it, the stage matches transcripts; identical histories or compaction can break the match.
+Each turn is judged by the turn after it. The agent says which turn that is in one of two ways: the
+`x-reef-parent` request header, the receipt of the turn before; or the `x-reef-tag-session` header, one value
+for each conversation, unique in the scenario. Without either, the stage links a turn to the turn whose messages it
+continues; an agent that rewrites its history (compaction, a fresh process each turn) then links nothing. Without a
+session tag, a client's retry of a turn takes the turn's place; with one, the first turn keeps it.
 
 Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
 

@@ -2,8 +2,8 @@
 # OpenClawRL Compose owns PRM and user-simulation services independently.
 # Reef trains with Slime in the Reef server on a local Ray runtime.
 # The whole method is the cookbook `openclawrl` recipe: its judging stage
-# correlates sessions from the harness's conversation-unique
-# x-reef-tag-session value, with trace matching as a fallback, and judges next
+# finds each turn's next turn from the harness's conversation-unique
+# x-reef-tag-session value (or x-reef-parent), with the message content as a fallback, and judges next
 # states through the independently deployed PRM endpoint. Clients use reef as their inference
 # endpoint; the example shim only injects Reef routing/correlation headers,
 # and there is no grader proxy.
