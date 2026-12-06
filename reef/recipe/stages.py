@@ -20,8 +20,6 @@ from reef.train.jobs import Jobs, NoJobData
 #: The keys of the deployment's ``pipeline`` section, one for each stage: the recipe's samples class and its jobs
 #: class.
 PIPELINE_STAGES = ("samples", "jobs")
-#: The older key of each stage, which a deployment file may still write.
-OLDER_PIPELINE_STAGES: Mapping[str, str] = {"record2sample": "samples", "sample2job": "jobs"}
 
 
 @dataclass(frozen=True)
@@ -82,29 +80,20 @@ class PipelineSettings:
 
 
 def pipeline_section(value: object) -> dict[str, Any]:
-    """The ``pipeline`` section ``value`` with the older key of each stage in its new spelling: ``record2sample`` is
-    ``samples`` and ``sample2job`` is ``jobs``. ``None`` is an empty section.
+    """A copy of the ``pipeline`` section ``value``. ``None`` is an empty section.
 
-    ``PluginConfigError``: the section is not a mapping, it has a key that names no stage, or it sets one stage under
-    both spellings.
+    ``PluginConfigError``: the section is not a mapping, or it has a key that names no stage.
     """
     if value is None:
         return {}
     if not isinstance(value, Mapping):
         raise PluginConfigError(f"pipeline must be a mapping with {', '.join(PIPELINE_STAGES)}")
-    unknown = sorted(str(key) for key in value if key not in PIPELINE_STAGES and key not in OLDER_PIPELINE_STAGES)
+    unknown = sorted(str(key) for key in value if key not in PIPELINE_STAGES)
     if unknown:
         raise PluginConfigError(
             f"pipeline has unknown key(s) {', '.join(unknown)}; expected {', '.join(PIPELINE_STAGES)}"
         )
-    section: dict[str, Any] = {}
-    for key, stage_value in value.items():
-        stage = OLDER_PIPELINE_STAGES.get(key, key)
-        if stage in section:
-            older = next(name for name, new in OLDER_PIPELINE_STAGES.items() if new == stage)
-            raise PluginConfigError(f"pipeline sets the {stage} stage under {stage} and under {older}; keep {stage}")
-        section[stage] = stage_value
-    return section
+    return dict(value)
 
 
 def staleness_rule(stage: PluginReference) -> str:

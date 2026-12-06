@@ -32,7 +32,7 @@ from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
 from reef.storage.sql.data.store import PostgresDataStore
 from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
-from reef.storage.sql.scenario.database import SQLScenarioDatabase
+from reef.storage.sql.scenario.database import SQLScenarioDatabase, move_older_samples_config
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
     evaluation_digest_table,
@@ -48,8 +48,11 @@ from reef.storage.sql.tables import ScopedTable, batches
 #: The most parameters that one PostgreSQL statement takes.
 MAX_PARAMETERS = 65535
 
-#: The version of the record schema that this adapter writes and reads; it opens no other version.
-POSTGRES_SCHEMA_VERSION = 23
+#: The version of the record schema that this adapter writes and reads.
+POSTGRES_SCHEMA_VERSION = 24
+#: The one earlier version that the adapter upgrades when it opens the schema: version 24 stores the samples config
+#: of a scenario only under ``samples_config`` (``move_older_samples_config``). It opens no other version.
+UPGRADED_POSTGRES_SCHEMA_VERSION = 23
 
 
 class PostgresRecordDatabase:
@@ -102,11 +105,14 @@ class PostgresRecordDatabase:
                 connection.execute(CreateSchema(schema, if_not_exists=True))
                 version.create(connection, checkfirst=True)
                 versions: list[int] = list(connection.execute(select(version.c.version)).scalars().all())
-                if versions and versions != [POSTGRES_SCHEMA_VERSION]:
+                if versions and versions not in ([POSTGRES_SCHEMA_VERSION], [UPGRADED_POSTGRES_SCHEMA_VERSION]):
                     raise ReefError("unsupported PostgreSQL record schema version")
                 metadata.create_all(connection)
                 if not versions:
                     connection.execute(version.insert().values(version=POSTGRES_SCHEMA_VERSION))
+                elif versions == [UPGRADED_POSTGRES_SCHEMA_VERSION]:
+                    move_older_samples_config(connection, self.settings_table)
+                    connection.execute(version.update().values(version=POSTGRES_SCHEMA_VERSION))
         except BaseException:
             self._engine.dispose()
             raise

@@ -45,12 +45,12 @@ def channel_dispatcher(
     candidates = iter(patches)
     stages: dict = (
         {
-            "record2sample": {"module": "reef.samples.traces:InferenceSamples"},
+            "samples": {"module": "reef.samples.traces:InferenceSamples"},
         }
         if inference_stages
         else {}
     )
-    stages["sample2job"] = {"config": {"job_samples": job_samples}}
+    stages["jobs"] = {"config": {"job_samples": job_samples}}
     recipe, live = rebuilt_recipe(
         *harness_recipe(
             tmp_path,

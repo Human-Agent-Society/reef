@@ -61,7 +61,7 @@ def test_an_activation_section_names_a_built_in_rule_or_a_plugin_class() -> None
 def test_the_recipe_carries_its_activation_rule_into_each_scenario() -> None:
     config = training_recipe_config(SAORecipe, {}, model_path="/models/student")
     config["activation"] = {"module": "never"}
-    config["pipeline"] = {"sample2job": {"config": {"job_samples": 1}}}
+    config["pipeline"] = {"jobs": {"config": {"job_samples": 1}}}
     recipe = load_recipe(SAORecipe, config, {})
     assert isinstance(recipe.activation_rule(), NeverActivate)
 

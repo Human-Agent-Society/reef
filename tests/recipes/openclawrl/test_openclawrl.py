@@ -355,7 +355,7 @@ def openclawrl_recipe(pipeline: dict | None = None, **data) -> OpenClawRLRecipe:
 def test_the_pipeline_section_configures_the_stages() -> None:
     recipe = openclawrl_recipe(
         {
-            "record2sample": {
+            "samples": {
                 "config": {
                     "prm_url": "http://prm:23001",
                     "prm_tokenizer_path": "/models/prm",
@@ -366,9 +366,7 @@ def test_the_pipeline_section_configures_the_stages() -> None:
                     "max_open_sessions": 16,
                 }
             },
-            "sample2job": {
-                "config": {"job_samples": 2, "buffer_size": 8, "prm_record_file": "/tmp/prm-records.jsonl"}
-            },
+            "jobs": {"config": {"job_samples": 2, "buffer_size": 8, "prm_record_file": "/tmp/prm-records.jsonl"}},
         }
     )
     built = TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
@@ -392,7 +390,7 @@ def test_the_pipeline_section_configures_the_stages() -> None:
 @pytest.mark.unit
 def test_the_default_stages_are_correlate_only_and_buffer_one_job() -> None:
     built = TrainingPipeline.of(
-        openclawrl_recipe({"sample2job": {"config": {"job_samples": 16}}}).stages(), PipelineContext("s")
+        openclawrl_recipe({"jobs": {"config": {"job_samples": 16}}}).stages(), PipelineContext("s")
     )
     assert isinstance(built.samples, OpenClawRLSamples)
     assert built.samples.openclawrl_judging.prm is None and built.stage.worker is None
@@ -404,7 +402,7 @@ def test_the_default_stages_are_correlate_only_and_buffer_one_job() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("key", "stage"),
-    [("batch_size", "sample2job"), ("prm_timeout_s", "record2sample"), ("prm-url", "record2sample")],
+    [("batch_size", "jobs"), ("prm_timeout_s", "samples"), ("prm-url", "samples")],
 )
 def test_a_stage_setting_in_the_recipe_config_is_refused(key: str, stage: str) -> None:
     with pytest.raises(RecipeConfigError, match="does not consume"):
@@ -421,12 +419,12 @@ def test_the_retired_teacher_settings_are_refused() -> None:
 @pytest.mark.parametrize(
     ("pipeline", "match"),
     [
-        ({"record2sample": {"config": {"prm_url": "http://prm:23001"}}}, "prm_tokenizer_path"),
-        ({"record2sample": {"config": {"prm_concurrency": 0}}}, "prm_concurrency must be positive"),
-        ({"record2sample": {"config": {"batch_size": 2}}}, "batch_size"),
-        ({"sample2job": {"config": {"batch_size": 16}}}, "OpenClawRLJobData: unknown config fields: batch_size"),
-        ({"sample2job": {"config": {"buffer_size": 0}}}, "buffer_size must be None or a positive int"),
-        ({"sample2job": {"config": {"prm_url": "http://prm:23001"}}}, "prm_url"),
+        ({"samples": {"config": {"prm_url": "http://prm:23001"}}}, "prm_tokenizer_path"),
+        ({"samples": {"config": {"prm_concurrency": 0}}}, "prm_concurrency must be positive"),
+        ({"samples": {"config": {"batch_size": 2}}}, "batch_size"),
+        ({"jobs": {"config": {"batch_size": 16}}}, "OpenClawRLJobData: unknown config fields: batch_size"),
+        ({"jobs": {"config": {"buffer_size": 0}}}, "buffer_size must be None or a positive int"),
+        ({"jobs": {"config": {"prm_url": "http://prm:23001"}}}, "prm_url"),
     ],
 )
 def test_the_recipe_refuses_a_bad_stage_config_when_the_pipeline_builds(pipeline: dict, match: str) -> None:
@@ -437,7 +435,7 @@ def test_the_recipe_refuses_a_bad_stage_config_when_the_pipeline_builds(pipeline
 
 @pytest.mark.unit
 def test_the_batches_need_the_openclawrl_sample_stage() -> None:
-    recipe = openclawrl_recipe({"record2sample": {"module": "reef.samples:NoSamples"}})
+    recipe = openclawrl_recipe({"samples": {"module": "reef.samples:NoSamples"}})
     with pytest.raises(PluginConfigError, match="OpenClawRLJobData needs OpenClawRLSamples"):
         TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
 

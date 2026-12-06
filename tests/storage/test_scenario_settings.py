@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from contextlib import closing
 
 import pytest
+import sqlalchemy
 
 from reef.core.errors import ScenarioDeletedError
 from reef.core.serving_config import ServingConfig
@@ -15,6 +15,7 @@ from reef.storage.scenario.commits import CommitHistoryError, CommitRecord
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.setup import postgres_url
 
 EVALUATION = {"harness": {"name": "terminus-2"}}
 
@@ -68,19 +69,51 @@ def test_settings_default_replace_and_stay_per_scenario(open_storage):
     assert open_storage().read_settings("math") == ScenarioSettings(training_mode="auto")
 
 
-def test_a_samples_config_is_stored_under_both_names_and_read_from_either(tmp_path):
-    # A Reef before RFC #1918 reads only record2sample_config, and stored only that key. During a rolling upgrade
-    # both Reefs share the database, so a write keeps both keys and a read takes either.
-    storage = SQLiteScenarioStorage(tmp_path)
+def test_opening_a_sqlite_database_moves_the_older_samples_config_name(tmp_path):
+    # A Reef before RFC #1918 stored the setting as record2sample_config; a Reef of its expand step wrote both names.
     config = {"records": {"window": 2}}
-    storage.write_settings("math", ScenarioSettings(samples_config=config))
+    SQLiteScenarioStorage(tmp_path).write_settings("math", ScenarioSettings(samples_config=config))
     (database,) = tmp_path.glob("*.sqlite3")
-    with closing(sqlite3.connect(database)) as connection:
-        stored = dict(connection.execute("SELECT name, value_json FROM scenario_setting"))
-        assert json.loads(stored["samples_config"]) == json.loads(stored["record2sample_config"]) == config
-        with connection:
-            connection.execute("DELETE FROM scenario_setting WHERE name = 'samples_config'")
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("UPDATE scenario_setting SET name = 'record2sample_config' WHERE name = 'samples_config'")
+
     assert SQLiteScenarioStorage(tmp_path).read_settings("math").samples_config == config
+    with closing(sqlite3.connect(database)) as connection:
+        assert [name for (name,) in connection.execute("SELECT name FROM scenario_setting")] == ["samples_config"]
+
+
+def test_opening_a_postgres_schema_of_version_23_moves_the_older_samples_config_name(postgres_config, tmp_path):
+    url, schema = postgres_config
+    config = {"records": {"window": 2}}
+    with closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as storage:
+        storage.write_settings("math", ScenarioSettings(samples_config=config))
+        storage.write_settings("code", ScenarioSettings(samples_config={"records": {"window": 3}}))
+    engine = sqlalchemy.create_engine(postgres_url(url))
+    with engine.begin() as connection:
+        # math: stored by a Reef before RFC #1918. code: stored under both names by a Reef of the expand step.
+        connection.execute(
+            sqlalchemy.text(
+                f"UPDATE {schema}.scenario_setting s SET name = 'record2sample_config' FROM {schema}.record_store r "
+                "WHERE s.storage_id = r.storage_id AND r.name = 'math' AND s.name = 'samples_config'"
+            )
+        )
+        connection.execute(
+            sqlalchemy.text(
+                f"INSERT INTO {schema}.scenario_setting (storage_id, name, value_json) "
+                f"SELECT storage_id, 'record2sample_config', value_json FROM {schema}.scenario_setting "
+                "WHERE name = 'samples_config'"
+            )
+        )
+        connection.execute(sqlalchemy.text(f"UPDATE {schema}.schema_version SET version = 23"))
+
+    with closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as storage:
+        assert storage.read_settings("math").samples_config == config
+        assert storage.read_settings("code").samples_config == {"records": {"window": 3}}
+    with engine.begin() as connection:
+        names = connection.execute(sqlalchemy.text(f"SELECT DISTINCT name FROM {schema}.scenario_setting")).scalars()
+        assert set(names) == {"samples_config"}
+        assert connection.execute(sqlalchemy.text(f"SELECT version FROM {schema}.schema_version")).scalar() == 24
+    engine.dispose()
 
 
 @pytest.mark.parametrize(

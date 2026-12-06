@@ -450,7 +450,7 @@ Recipe selection, artifact activation and pipeline stages.
        Recipe of the deployment: recipe (records only), a package.module:ClassName, or the name of a YAML preset under REEF_RECIPE_CONFIG_DIR.
 
    ``recipe.algorithm`` : object : {}
-       Options of the recipe's algorithm, by name. The recipe puts them in the parameters of each job that trains its algorithm, as algorithm_options. On Slime, each option is the flag <loss_family>-<name> of the job's loss family. Other backends refuse a job with algorithm options. The older key recipe.objective still loads.
+       Options of the recipe's algorithm, by name. The recipe puts them in the parameters of each job that trains its algorithm, as algorithm_options. On Slime, each option is the flag <loss_family>-<name> of the job's loss family. Other backends refuse a job with algorithm options.
 
    ``recipe.report`` : string : unset
        The report type of the recipe, a package.module:ClassName of a Report class. Omitted is the recipe's own report type. A composite recipe sets it on each component.
@@ -459,7 +459,7 @@ Recipe selection, artifact activation and pipeline stages.
        Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated or a package.module:ClassName) and config (review_kinds for always, min_mean_score for evaluated). Omitted is always.
 
    ``pipeline`` : object : unset
-       The recipe's samples class and jobs class as a JSON/YAML object: samples and jobs (older keys record2sample and sample2job), each with an optional module, a package.module:ClassName. Without module, the class is the recipe's own. A file sets their config in recipe.samples and recipe.jobs.
+       The recipe's samples class and jobs class as a JSON/YAML object: samples and jobs, each with an optional module, a package.module:ClassName. Without module, the class is the recipe's own. A file sets their config in recipe.samples and recipe.jobs.
 
 **recipe.config.** Every recipe has ``training-mode``.
 

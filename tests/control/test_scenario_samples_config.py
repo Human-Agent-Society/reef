@@ -54,7 +54,7 @@ class WindowSamples(Samples):
 
 @pytest.fixture
 def dispatcher(tmp_path):
-    section = {"record2sample": {"module": STAGE, "config": {"window": 1}}}
+    section = {"samples": {"module": STAGE, "config": {"window": 1}}}
     recipe = Recipe(pipeline_stages=PipelineSettings.from_setting(section, spec=PipelineSpec(), environ={}))
     opened = harness_dispatcher(tmp_path, recipe, LiveObjects())
     opened.get_or_create_scenario("s")
@@ -75,25 +75,14 @@ def test_a_scenario_builds_its_stage_with_its_own_keys_over_the_deployment_confi
         async with TestClient(TestServer(create_app(dispatcher))) as client:
             response = await client.post(url, json={"samples_config": {"records": {"window": 3}}})
             assert response.status == 200
-            # The answer holds the setting under its name and under its older name.
-            assert await response.json() == {
-                "scenario": "s",
-                "samples_config": {"records": {"window": 3}},
-                "record2sample_config": {"records": {"window": 3}},
-            }
+            assert await response.json() == {"scenario": "s", "samples_config": {"records": {"window": 3}}}
             assert window(dispatcher) == 3
             settings = await (await client.get("/reef/scenarios/s/settings")).json()
-            assert settings["samples_config"] == settings["record2sample_config"] == {"records": {"window": 3}}
+            assert settings["samples_config"] == {"records": {"window": 3}} and "record2sample_config" not in settings
 
-            # A client of an older version sends the older name, and a request with both names is refused.
+            # The older name of the setting was removed (RFC #1918): it is an unknown key.
             response = await client.post(url, json={"record2sample_config": {"records": {"window": 2}}})
-            assert response.status == 200 and window(dispatcher) == 2
-            both = {"samples_config": {"records": {"window": 3}}, "record2sample_config": {"records": {"window": 3}}}
-            response = await client.post(url, json=both)
-            assert response.status == 400 and "send samples_config" in await response.text()
-            assert window(dispatcher) == 2
-            response = await client.post(url, json={"samples_config": {"records": {"window": 3}}})
-            assert response.status == 200
+            assert response.status == 400 and window(dispatcher) == 3
 
             # A refused config stores nothing, and the loaded instance stays.
             loaded = dispatcher.registry.require("s")
@@ -105,13 +94,13 @@ def test_a_scenario_builds_its_stage_with_its_own_keys_over_the_deployment_confi
                 {"records": 3},
                 [],
             ):
-                response = await client.post(url, json={"record2sample_config": refused})
+                response = await client.post(url, json={"samples_config": refused})
                 assert response.status == 400, refused
                 assert dispatcher.registry.require("s") is loaded
             assert dispatcher.stored_settings("s").samples_config == {"records": {"window": 3}}
 
             # An empty mapping goes back to the deployment's config.
-            response = await client.post(url, json={"record2sample_config": {}})
+            response = await client.post(url, json={"samples_config": {}})
             assert response.status == 200
             assert window(dispatcher) == 1
 
@@ -130,7 +119,6 @@ def test_the_setter_repairs_a_stored_config_that_no_longer_loads(dispatcher):
     assert dispatcher.stored_settings("s").samples_config == {"records": {"max_staleness": 1}}
 
     assert dispatcher.set_samples_config("s", {"records": {"window": 2}}) == {
-        "samples_config": {"records": {"window": 2}},
-        "record2sample_config": {"records": {"window": 2}},
+        "samples_config": {"records": {"window": 2}}
     }
     assert window(dispatcher) == 2

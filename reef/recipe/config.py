@@ -47,11 +47,9 @@ def stage_config_in_pipeline(config: Mapping[str, Any]) -> dict[str, Any]:
     """A copy of ``config``, a file's sections, with ``recipe.samples`` and ``recipe.jobs`` moved into ``pipeline``.
 
     ``recipe.samples`` becomes ``pipeline.samples.config``, the config of the recipe's samples class, and
-    ``recipe.jobs`` becomes ``pipeline.jobs.config``, the config of its jobs class. A ``pipeline`` section that
-    writes the older key of a stage (``record2sample``, ``sample2job``) gets the new one. The rest of the file is
-    copied as it is. ``RecipeConfigError``: ``recipe``, ``pipeline`` or a stage section is not an object, the
-    ``pipeline`` section sets one stage under both spellings, or the file sets the config of one stage in both
-    places.
+    ``recipe.jobs`` becomes ``pipeline.jobs.config``, the config of its jobs class. The rest of the file is copied as
+    it is. ``RecipeConfigError``: ``recipe``, ``pipeline`` or a stage section is not an object, the ``pipeline``
+    section has a key that names no stage, or the file sets the config of one stage in both places.
     """
     resolved = dict(config)
     if isinstance(resolved.get("pipeline"), Mapping):

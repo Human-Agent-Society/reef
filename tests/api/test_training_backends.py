@@ -122,7 +122,7 @@ def test_recipe_build_submits_jobs_to_the_backend_component_and_preserves_cleanu
     from recipes.sao.recipe import SAORecipe
 
     config, _ = resolve_deployment_config(
-        {**deployment(), "pipeline": {"sample2job": {"config": {"job_samples": 2}}}}, None, tmp_path / "serve.yaml"
+        {**deployment(), "pipeline": {"jobs": {"config": {"job_samples": 2}}}}, None, tmp_path / "serve.yaml"
     )
     recipe, live = _training_recipe(SAORecipe, service_config_from_mapping(config), {}, runs_training=True)
     records = memory_records("scenario")
@@ -257,7 +257,7 @@ raw = {
         'ray-address': 'ray://head:10001',
         'options': {'global-batch-size': 4, 'lr': 1e-6, 'megatron-lora-rank': 8},
     },
-    'pipeline': {'sample2job': {'config': {'job_samples': 2}}},
+    'pipeline': {'jobs': {'config': {'job_samples': 2}}},
 }
 config, _ = resolve_deployment_config(raw, None, directory / 'serve.yaml')
 settings = replace(

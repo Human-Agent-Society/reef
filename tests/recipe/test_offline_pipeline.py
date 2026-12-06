@@ -75,7 +75,7 @@ class DefaultsRecipe(WeightTrainingRecipe):
 
 
 def checked_recipe(job_samples: int = 2) -> CheckedRecipe:
-    return load_recipe(CheckedRecipe, {"pipeline": {"sample2job": {"config": {"job-samples": job_samples}}}}, {})
+    return load_recipe(CheckedRecipe, {"pipeline": {"jobs": {"config": {"job-samples": job_samples}}}}, {})
 
 
 def checked_pipeline(job_samples: int = 2) -> OfflinePipeline:
@@ -115,7 +115,7 @@ def test_jobs_follow_one_another_and_the_recipe_s_algorithm_prepares_each() -> N
 
 @pytest.mark.unit
 def test_a_recipe_that_keeps_every_default_trains_each_report_with_sft() -> None:
-    recipe = load_recipe(DefaultsRecipe, {"pipeline": {"sample2job": {"config": {"job-samples": 1}}}}, {})
+    recipe = load_recipe(DefaultsRecipe, {"pipeline": {"jobs": {"config": {"job-samples": 1}}}}, {})
     pipeline = OfflinePipeline(recipe, backend="slime")
     # Without a report type, control checks only the score and the references.
     receipt = pipeline.call([{"role": "user", "content": "q"}], "a")

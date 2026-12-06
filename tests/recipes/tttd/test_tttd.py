@@ -135,7 +135,7 @@ def test_tttd_pipeline_section_sets_the_grid_once_for_every_stage() -> None:
         {
             "data": {},
             "pipeline": {
-                "record2sample": {
+                "samples": {
                     "config": {"groups_per_step": 2, "rollouts_per_group": 3, "accept_multi_turn_policy_samples": True}
                 },
             },
@@ -179,11 +179,11 @@ def test_tttd_refuses_the_grid_in_the_recipe_config(key: str) -> None:
 @pytest.mark.parametrize(
     ("pipeline", "message"),
     [
-        ({"record2sample": {"config": {"groups_per_step": 0}}}, "groups_per_step must be positive"),
-        ({"record2sample": {"config": {"rollouts_per_group": 1}}}, "rollouts_per_group must be at least three"),
-        ({"record2sample": {"config": {"rollouts_per_group": 2}}}, "rollouts_per_group must be at least three"),
-        ({"sample2job": {"config": {"groups_per_step": 2}}}, "groups_per_step"),
-        ({"sample2job": {"config": {"batch_size": 2}}}, "TTTDJobData: unknown config fields: batch_size"),
+        ({"samples": {"config": {"groups_per_step": 0}}}, "groups_per_step must be positive"),
+        ({"samples": {"config": {"rollouts_per_group": 1}}}, "rollouts_per_group must be at least three"),
+        ({"samples": {"config": {"rollouts_per_group": 2}}}, "rollouts_per_group must be at least three"),
+        ({"jobs": {"config": {"groups_per_step": 2}}}, "groups_per_step"),
+        ({"jobs": {"config": {"batch_size": 2}}}, "TTTDJobData: unknown config fields: batch_size"),
     ],
 )
 def test_tttd_refuses_a_bad_stage_config_when_the_pipeline_builds(pipeline: dict, message: str) -> None:

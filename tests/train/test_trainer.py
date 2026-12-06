@@ -525,7 +525,7 @@ def test_the_stage_config_sets_the_trainer_job_samples() -> None:
     def pipeline(context: PipelineContext) -> TrainingPipeline:
         return TrainingPipeline.of(
             PipelineSettings.from_setting(
-                {"sample2job": {"config": {"job_samples": 3}}},
+                {"jobs": {"config": {"job_samples": 3}}},
                 spec=PipelineSpec(jobs=ThresholdJobData),
                 environ={},
             ),

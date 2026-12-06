@@ -25,7 +25,7 @@ def method_config():
         "inference": {"model-path": "/models/policy"},
         "recipe": {"implementation": OPENCLAW, "config": {}},
         "pipeline": {
-            "record2sample": {
+            "samples": {
                 "config": {"prm_url": "http://external:23001", "prm_tokenizer_path": "/models/judge"},
             },
         },
@@ -85,7 +85,7 @@ def test_recipe_endpoint_follows_cli_over_yaml_without_launching_a_process(tmp_p
         "prm_url": "http://other:9000",
         "prm_tokenizer_path": "/models/other",
     }
-    assert raw["pipeline"]["record2sample"]["config"]["prm_url"] == "http://external:23001"
+    assert raw["pipeline"]["samples"]["config"]["prm_url"] == "http://external:23001"
     assert "services" not in raw
 
 
@@ -158,7 +158,7 @@ def _exercise_reef_lifecycle(tmp_path, external, fail_inference):
     port = int(external.stdout.readline())
     raw = method_config()
     endpoint = f"http://127.0.0.1:{port}"
-    raw["pipeline"]["record2sample"]["config"]["prm_url"] = endpoint
+    raw["pipeline"]["samples"]["config"]["prm_url"] = endpoint
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert [process["name"] for process in config["processes"]] == [INFERENCE_COMPONENT_PROCESS, "reef"]
     for process in config["processes"]:
@@ -196,7 +196,6 @@ def _exercise_reef_lifecycle(tmp_path, external, fail_inference):
         else:
             stack.start()
             assert all((tmp_path / process["name"]).exists() for process in config["processes"])
-            # The file writes the older key record2sample; the resolved config has the key samples.
             assert stack.config["pipeline"]["samples"]["config"]["prm_url"] == endpoint
     finally:
         stack.shutdown(grace=1)

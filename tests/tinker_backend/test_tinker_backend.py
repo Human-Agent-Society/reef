@@ -1079,8 +1079,8 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
     inference = TinkerInferenceRuntime(remote, base_model=MODEL)
     step_grid = PipelineSettings.from_setting(
         {
-            "record2sample": {"config": {"groups_per_step": 1, "rollouts_per_group": 4}},
-            "sample2job": {"config": {"job_samples": 4}},
+            "samples": {"config": {"groups_per_step": 1, "rollouts_per_group": 4}},
+            "jobs": {"config": {"job_samples": 4}},
         },
         spec=TTTDRecipe.pipeline_spec(),
         environ={},

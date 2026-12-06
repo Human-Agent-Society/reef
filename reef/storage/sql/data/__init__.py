@@ -16,7 +16,6 @@
   - ``call_totals``: the call totals of the evaluation rollouts (``CallTotals``, RFC #1770).
   - ``retention``: the prune of record items and their losses (``RecordRetention``).
   - ``compaction``: the move of content into segments, and the delete of unused segments (``SegmentCompaction``).
-  - ``task_digests``: the moves of the digests of task items (``TaskDigests``).
   - ``job_directories``: the uses of the job data directories (``JobDirectoryUses``).
 - ``trajectory_nodes`` holds the trajectory nodes of the record items (``TrajectoryNodes``, RFC #1054).
 

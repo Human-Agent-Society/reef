@@ -1140,7 +1140,7 @@ def test_the_pipeline_section_configures_the_stages_and_builds_the_generator_onc
     recipe = generated_pipeline_recipe(
         environ,
         {
-            "record2sample": {
+            "samples": {
                 "module": "reef.samples.generated_tasks:GeneratedTaskSamples",
                 "config": {
                     "rounds": 1,
@@ -1149,7 +1149,7 @@ def test_the_pipeline_section_configures_the_stages_and_builds_the_generator_onc
                     "generator": generator,
                 },
             },
-            "sample2job": {
+            "jobs": {
                 "module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData",
                 "config": {"buffer_size": 2},
             },
@@ -1190,7 +1190,7 @@ def test_the_pipeline_section_configures_the_stages_and_builds_the_generator_onc
 def test_a_generator_without_the_task_storage_of_a_scenario_session_is_refused() -> None:
     generator = {"module": f"{SUPPORT_MODULE}:ScriptedGenerator"}
     samples = {"module": "reef.samples.generated_tasks:GeneratedTaskSamples", "config": {"generator": generator}}
-    recipe = generated_pipeline_recipe({}, {"record2sample": samples})
+    recipe = generated_pipeline_recipe({}, {"samples": samples})
     ScriptedGenerator.built.clear()
     with pytest.raises(PluginConfigError, match="generator needs the task storage of a scenario session"):
         TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
@@ -1201,7 +1201,7 @@ def test_a_generator_without_the_task_storage_of_a_scenario_session_is_refused()
     ("pipeline", "message"),
     [
         (
-            {"record2sample": {"module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData"}},
+            {"samples": {"module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData"}},
             "inherits Samples",
         ),
         ({"record2samples": {"module": "reef.samples.generated_tasks:GeneratedTaskSamples"}}, "unknown key"),
@@ -1225,7 +1225,7 @@ def test_a_generator_setting_that_names_no_usable_generator_is_refused(generator
     recipe = generated_pipeline_recipe(
         {},
         {
-            "record2sample": {
+            "samples": {
                 "module": "reef.samples.generated_tasks:GeneratedTaskSamples",
                 "config": {"generator": {"module": generator}},
             }
@@ -1240,7 +1240,7 @@ def test_the_rollout_settings_of_a_task_job_are_no_jobs_config() -> None:
         "module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData",
         "config": {"rollouts_per_task": 4},
     }
-    recipe = generated_pipeline_recipe({}, {"sample2job": jobs})
+    recipe = generated_pipeline_recipe({}, {"jobs": jobs})
     with pytest.raises(PluginConfigError, match="unknown config fields: rollouts_per_task"):
         TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
 
@@ -1256,7 +1256,7 @@ class ConfiglessSamples(Samples):
 
 
 def test_a_stage_without_from_config_cannot_be_named_in_the_pipeline_section() -> None:
-    recipe = generated_pipeline_recipe({}, {"record2sample": {"module": f"{MODULE}:ConfiglessSamples"}})
+    recipe = generated_pipeline_recipe({}, {"samples": {"module": f"{MODULE}:ConfiglessSamples"}})
     with pytest.raises(PluginConfigError, match="ConfiglessSamples cannot be built from a deployment file"):
         TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
 

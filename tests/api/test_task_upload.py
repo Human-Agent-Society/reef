@@ -49,7 +49,7 @@ class RecordOnlyJobData(TaskReadingJobData):
 
 
 def task_recipe(jobs: type[Jobs] = TaskReadingJobData) -> Recipe:
-    """A recipe that trains nothing, whose jobs class is ``sample2job``."""
+    """A recipe that trains nothing, whose jobs class is ``jobs``."""
     return Recipe(
         pipeline_stages=PipelineSettings(samples=PluginReference(NoSamples, {}), jobs=PluginReference(jobs, {}))
     )
@@ -193,7 +193,7 @@ def test_a_train_use_needs_a_recipe_that_reads_imported_tasks_and_an_eval_use_do
         dispatcher.close()
 
 
-OFFLINE_STAGE = {"pipeline": {"sample2job": {"module": "reef.train.jobs.traces:TrainTaskJobData"}}}
+OFFLINE_STAGE = {"pipeline": {"jobs": {"module": "reef.train.jobs.traces:TrainTaskJobData"}}}
 
 
 @pytest.mark.parametrize(

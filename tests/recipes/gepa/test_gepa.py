@@ -665,7 +665,7 @@ def test_one_job_of_the_recipe_is_one_minibatch(tmp_path: Path) -> None:
 def test_a_job_size_that_is_not_the_minibatch_size_is_refused(tmp_path: Path) -> None:
     def with_jobs(**jobs: int) -> dict[str, Any]:
         config = recipe_config(tmp_path, method={"minibatch_size": 2})
-        return {**config, "pipeline": {"sample2job": {"config": jobs}}}
+        return {**config, "pipeline": {"jobs": {"config": jobs}}}
 
     with pytest.raises(
         RecipeConfigError, match=r"job-samples is 3 and evolution\.method\.config\.minibatch_size is 2"

@@ -230,9 +230,8 @@ def component_stages(
     *,
     samples_config: Mapping[str, Any] | None = None,
 ) -> PipelineSettings:
-    """The stages of one trainer of the two trainer recipe: ``record2sample`` with ``record2sample_config``, by
-    default the threshold stage with the lag bound ``MAX_ARTIFACT_LAG``, and ``sample2job`` with jobs of one
-    sample."""
+    """The stages of one trainer of the two trainer recipe: ``samples`` with ``samples_config``, by default
+    the threshold stage with the lag bound ``MAX_ARTIFACT_LAG``, and ``jobs`` with jobs of one sample."""
     config = {"max_artifact_lag": MAX_ARTIFACT_LAG} if samples_config is None else dict(samples_config)
     return job_sized_stages(PipelineSpec(samples, jobs), {"samples": {"config": config}})
 

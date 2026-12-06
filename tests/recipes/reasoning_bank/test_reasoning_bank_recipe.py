@@ -85,7 +85,7 @@ def test_the_recipe_names_one_class_for_each_service_and_the_example_names_only_
 
 def test_a_deployment_may_name_the_stage_of_reported_runs_and_no_other_method() -> None:
     reported = recipe_config_from_file_layout(
-        {**example_file(), "pipeline": {"record2sample": {"module": "reef.samples.traces:TraceSamples"}}}
+        {**example_file(), "pipeline": {"samples": {"module": "reef.samples.traces:TraceSamples"}}}
     )
     assert load_recipe(ReasoningBankRecipe, reported, {}).stages().samples.plugin_class is TraceSamples
     # The method keeps its name in the package, so a deployment may still name it.

@@ -176,9 +176,7 @@ def test_service_config_preserves_the_activation_section() -> None:
 
 @pytest.mark.unit
 def test_service_config_reads_the_pipeline_section() -> None:
-    section = {
-        "record2sample": {"module": "reef.samples.generated_tasks:GeneratedTaskSamples", "config": {"rounds": 1}}
-    }
+    section = {"samples": {"module": "reef.samples.generated_tasks:GeneratedTaskSamples", "config": {"rounds": 1}}}
 
     args = deploy.service_config_from_mapping({"reef": {"recipe": SAO_RECIPE}, "pipeline": section})
 
@@ -331,18 +329,14 @@ def test_build_dispatcher_passes_recipe_settings_to_a_dotted_reference(stub_repo
 
 @pytest.mark.unit
 def test_build_dispatcher_applies_common_recipe_controls(stub_repository, tmp_path) -> None:
-    dispatcher = build(
-        tmp_path, recipe=OPENCLAWRL_RECIPE, pipeline_settings={"sample2job": {"config": {"buffer_size": 4}}}
-    )
+    dispatcher = build(tmp_path, recipe=OPENCLAWRL_RECIPE, pipeline_settings={"jobs": {"config": {"buffer_size": 4}}})
     assert TrainingPipeline.of(dispatcher.recipe.stages(), PipelineContext("s")).buffer_size == 4
 
 
 @pytest.mark.unit
 def test_a_jobs_batch_size_is_an_unknown_stage_key(stub_repository, tmp_path) -> None:
     # The training backend owns the batch size; the stage config has no batch_size key and no fallback.
-    dispatcher = build(
-        tmp_path, recipe=OPENCLAWRL_RECIPE, pipeline_settings={"sample2job": {"config": {"batch_size": 4}}}
-    )
+    dispatcher = build(tmp_path, recipe=OPENCLAWRL_RECIPE, pipeline_settings={"jobs": {"config": {"batch_size": 4}}})
     # Stage configs are checked when a scenario builds its pipeline.
     with pytest.raises(PluginConfigError, match="unknown config fields: batch_size"):
         TrainingPipeline.of(dispatcher.recipe.stages(), PipelineContext("s"))
@@ -379,7 +373,7 @@ def test_build_dispatcher_refuses_an_activation_section_for_a_preset(stub_reposi
 def test_build_dispatcher_hands_the_pipeline_section_to_the_recipe(stub_repository, tmp_path) -> None:
     generator = {"module": "tests.recipe.test_generated_tasks:ScriptedGenerator", "config": {"count": 1}}
     pipeline = {
-        "record2sample": {
+        "samples": {
             "module": "reef.samples.generated_tasks:GeneratedTaskSamples",
             "config": {"generator": generator},
         },
@@ -413,7 +407,7 @@ def test_build_dispatcher_hands_the_pipeline_section_to_the_recipe(stub_reposito
 def test_build_dispatcher_rejects_a_pipeline_section_it_cannot_use(
     stub_repository, tmp_path, recipe, error, message
 ) -> None:
-    pipeline = {"record2sample": {"module": "tests.recipe.test_generated_tasks:ScriptedGenerator"}}
+    pipeline = {"samples": {"module": "tests.recipe.test_generated_tasks:ScriptedGenerator"}}
     with pytest.raises(error, match=message):
         build(tmp_path, recipe=recipe, pipeline_settings=pipeline)
 
@@ -471,7 +465,7 @@ def test_build_dispatcher_treats_sao_as_training_recipe(stub_repository, tmp_pat
 
 @pytest.mark.unit
 def test_build_dispatcher_gives_a_stage_key_to_the_record_to_sample_stage_only(stub_repository, tmp_path) -> None:
-    pipeline = {"record2sample": {"config": {"prm_m": 2}}}
+    pipeline = {"samples": {"config": {"prm_m": 2}}}
     dispatcher = build(tmp_path, recipe=OPENCLAWRL_RECIPE, pipeline_settings=pipeline)
 
     # The key belongs to the samples class; the training component never receives it.

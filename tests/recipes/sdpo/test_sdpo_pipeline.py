@@ -314,7 +314,7 @@ def test_the_pipeline_section_configures_each_stage_and_the_job_stage_reads_the_
     recipe = recipe_from(
         {
             "pipeline": {
-                "record2sample": {
+                "samples": {
                     "config": {
                         "groups_per_step": 4,
                         "rollouts_per_group": 2,
@@ -322,7 +322,7 @@ def test_the_pipeline_section_configures_each_stage_and_the_job_stage_reads_the_
                         "max_teacher_tokens": 4096,
                     }
                 },
-                "sample2job": {"config": {"success_reward_threshold": 1.0, "include_environment_feedback": True}},
+                "jobs": {"config": {"success_reward_threshold": 1.0, "include_environment_feedback": True}},
             }
         }
     )
@@ -348,7 +348,7 @@ def test_the_pipeline_section_configures_each_stage_and_the_job_stage_reads_the_
 @pytest.mark.parametrize(("key", "value"), [("tokenizer_path", "/models/test"), ("enable_thinking", True)])
 def test_the_sample_stage_refuses_rendering_settings(key: str, value: Any) -> None:
     # The training component renders with its own chat template and template arguments.
-    recipe = recipe_from({"pipeline": {"record2sample": {"config": {key: value}}}})
+    recipe = recipe_from({"pipeline": {"samples": {"config": {key: value}}}})
     with pytest.raises(PluginConfigError, match=f"unknown config fields: {key}"):
         TrainingPipeline.of(recipe.stages(), PipelineContext("science", SDPOReport))
 
@@ -364,11 +364,11 @@ def test_the_recipe_refuses_stage_settings_in_the_wrong_place() -> None:
     context = PipelineContext("science", SDPOReport)
     with pytest.raises(PluginConfigError, match="success_reward_threshold"):
         TrainingPipeline.of(
-            recipe_from({"pipeline": {"record2sample": {"config": {"success_reward_threshold": 1}}}}).stages(), context
+            recipe_from({"pipeline": {"samples": {"config": {"success_reward_threshold": 1}}}}).stages(), context
         )
     with pytest.raises(PluginConfigError, match="max_teacher_prompt_tokens"):
         TrainingPipeline.of(
-            recipe_from({"pipeline": {"record2sample": {"config": {"max_teacher_tokens": 0}}}}).stages(), context
+            recipe_from({"pipeline": {"samples": {"config": {"max_teacher_tokens": 0}}}}).stages(), context
         )
 
 

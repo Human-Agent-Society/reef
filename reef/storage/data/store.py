@@ -21,9 +21,8 @@ import tempfile
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
@@ -50,7 +49,7 @@ from reef.storage.data.job_data import (
 )
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.task_collections import TaskCollection, check_names
-from reef.storage.data.tasks import FILES_DIGEST_PATTERN, SPLIT_NAMES, TaskFileStore, TaskStoreError, files_digest
+from reef.storage.data.tasks import FILES_DIGEST_PATTERN, SPLIT_NAMES, TaskFileStore
 
 ItemKind = Literal["trajectory", "task", "record", "artifact"]
 ITEM_KINDS: tuple[ItemKind, ...] = get_args(ItemKind)
@@ -492,33 +491,6 @@ def held_sets(metadata: Mapping[str, Any]) -> tuple[str, tuple[str, ...]] | None
 
 
 @dataclass(frozen=True)
-class TaskDigestMove:
-    """One task item that ``DataStore.move_task_digests`` moved from the older digest of its files to the current one.
-
-    Values: ``owner`` and ``item_id`` name the task item. ``older_digest`` is the digest that the item had: the older
-    content-only digest of its files, from before #1504. ``digest`` is ``files_digest`` of the same files. Both
-    match ``FILES_DIGEST_PATTERN``, and they differ. Construction checks these conditions.
-
-    Purpose: ``move_task_digests`` records one for each item that it moves, and ``task_digest_moves`` lists them for a
-    plugin that keeps its own state by a task's digest, such as a Cell's template catalog.
-    """
-
-    owner: str
-    item_id: str
-    older_digest: str
-    digest: str
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.owner, str) or not self.owner or not isinstance(self.item_id, str) or not self.item_id:
-            raise ValueError("a task digest move names an owner and an item ID")
-        for digest in (self.older_digest, self.digest):
-            if not isinstance(digest, str) or FILES_DIGEST_PATTERN.fullmatch(digest) is None:
-                raise ValueError(f"{digest!r} is not a files digest")
-        if self.older_digest == self.digest:
-            raise ValueError("a task digest move changes the digest")
-
-
-@dataclass(frozen=True)
 class ItemUse:
     """One use of an item by a scenario.
 
@@ -612,13 +584,6 @@ class RecordLink:
 JOB_DIRECTORY_TTL_SECONDS = 7 * 24 * 3600.0
 #: How long a data store keeps a deleted item before ``maintain`` purges it: 30 days.
 DELETED_ITEM_TTL_SECONDS = 30 * 24 * 3600.0
-#: The seconds that one ``maintain`` pass moves task items to their current digest at most (``move_task_digests``).
-#: Each move reads the files of the item; a pass ends the moves that are running when the time is up.
-TASK_DIGEST_MOVE_SECONDS = 240.0
-#: The task items that ``move_task_digests`` reads at a time, after its cursor.
-TASK_DIGEST_MOVE_BATCH = 64
-#: The task items that ``move_task_digests`` moves at the same time. A move mostly waits for the task file store.
-TASK_DIGEST_MOVERS = 16
 
 
 class DataStore(Plugin, JobDataReader, ABC):
@@ -700,14 +665,6 @@ class DataStore(Plugin, JobDataReader, ABC):
       with ``replace_task``; the same content changes nothing. It returns the item without content. An unknown ID is
       an ``ItemNotFoundError``; an item of another kind, or content that a trajectory may not have, is a
       ``ValueError``, and nothing changes.
-    * ``task_items_after(sequence, limit)`` returns the task items, across owners, with a sequence above
-      ``sequence``, in sequence order, at most ``limit``, without content.
-    * ``move_task_digest(owner, item_id, older_digest, digest)`` gives the task item ``item_id`` the digest ``digest``
-      in place of ``older_digest`` and records the ``TaskDigestMove``, when the item still has ``older_digest``. Its
-      uses keep their sequences: the files do not change, only the digest that names them. It returns whether it
-      moved the item. ``task_digest_moves()`` returns the recorded moves.
-    * ``task_digest_cursor()`` returns the largest sequence that ``move_task_digests`` passed, or 0, and
-      ``advance_task_digest_cursor(sequence)`` makes it ``sequence`` when that is larger.
     * ``delete(owner, item_id)`` removes the item and returns True, or returns False for an unknown ID. The store
       keeps the removed item, with its sequence, metadata and content, as a deleted item of ``owner`` with the time
       of the delete (``DeletedItem``). No read, query, set, group, use or record link has a deleted item. An owner
@@ -957,21 +914,6 @@ class DataStore(Plugin, JobDataReader, ABC):
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem: ...
 
     @abstractmethod
-    def task_items_after(self, sequence: int, limit: int) -> tuple[StoredItem, ...]: ...
-
-    @abstractmethod
-    def move_task_digest(self, owner: str, item_id: str, older_digest: str, digest: str) -> bool: ...
-
-    @abstractmethod
-    def task_digest_moves(self) -> tuple[TaskDigestMove, ...]: ...
-
-    @abstractmethod
-    def task_digest_cursor(self) -> int: ...
-
-    @abstractmethod
-    def advance_task_digest_cursor(self, sequence: int) -> None: ...
-
-    @abstractmethod
     def delete(self, owner: str, item_id: str) -> bool: ...
 
     @abstractmethod
@@ -1084,88 +1026,11 @@ class DataStore(Plugin, JobDataReader, ABC):
         return tuple(group for group in newest if before is None or group.first_sequence < before)[:limit]
 
     def maintain(self) -> None:
-        """Do the store's periodic work: delete the job data directories that no job used for the time to live, purge
-        the items deleted ``DELETED_ITEM_TTL_SECONDS`` ago or earlier, and move task items to their current digest for
-        ``TASK_DIGEST_MOVE_SECONDS``."""
+        """Do the store's periodic work: delete the job data directories that no job used for the time to live, and
+        purge the items deleted ``DELETED_ITEM_TTL_SECONDS`` ago or earlier."""
         now = time.time()
         self.delete_unused_job_directories(now - self.job_directory_ttl_seconds)
         self.purge_deleted(now - DELETED_ITEM_TTL_SECONDS)
-        self.move_task_digests(TASK_DIGEST_MOVE_SECONDS)
-
-    def move_task_digests(self, seconds: float) -> int:
-        """Move the task items after ``task_digest_cursor()`` to the current digest of their files for ``seconds``, and
-        return the number moved. The call starts no move when the time is up, waits for the moves that are running
-        then, and ends. It also ends when no task item is left after the cursor. It keeps ``TASK_DIGEST_MOVERS`` moves
-        running: when one ends, the next item starts, so one slow item does not stop the others. It reads
-        ``TASK_DIGEST_MOVE_BATCH`` items at a time. It moves nothing when another caller holds
-        ``task_digest_move_lock()``, so the deployments that share the store do not read the same items.
-
-        A task item made before #1504 has the older content-only digest of its files. For each item, the store reads
-        its files, and when ``files_digest`` of them differs from the item's digest, it saves a copy under the current
-        digest (``TaskFileStore.write_current``) and moves the item (``move_task_digest``). The copy under the older
-        digest stays: a pinned evaluation or a sample that names it still reads it. An item whose files the store
-        cannot read is logged and passed. The cursor passes each item when it and all items before it are done, so a
-        later call goes on from the first item not done.
-        """
-        deadline = time.monotonic() + seconds
-        moved = 0
-        with self.task_digest_move_lock() as locked:
-            if not locked:
-                return 0
-            after = self.task_digest_cursor()
-            waiting: deque[StoredItem] = deque()
-            started: deque[int] = deque()
-            done: set[int] = set()
-            running: dict[Future[bool], StoredItem] = {}
-            with ThreadPoolExecutor(TASK_DIGEST_MOVERS, thread_name_prefix="task-digest-move") as movers:
-                while True:
-                    while len(running) < TASK_DIGEST_MOVERS and time.monotonic() < deadline:
-                        if not waiting:
-                            waiting.extend(self.task_items_after(after, TASK_DIGEST_MOVE_BATCH))
-                            if not waiting:
-                                break
-                            after = waiting[-1].sequence
-                        item = waiting.popleft()
-                        running[movers.submit(self.move_task_item, item)] = item
-                        started.append(item.sequence)
-                    if not running:
-                        return moved
-                    finished, _ = wait(running, return_when=FIRST_COMPLETED)
-                    for future in finished:
-                        moved += future.result()
-                        done.add(running.pop(future).sequence)
-                    passed = None
-                    while started and started[0] in done:
-                        passed = started.popleft()
-                        done.discard(passed)
-                    if passed is not None:
-                        self.advance_task_digest_cursor(passed)
-
-    def move_task_item(self, item: StoredItem) -> bool:
-        """Move one task item to the current digest of its files; return whether it moved (``move_task_digests``)."""
-        partition = task_partition(item.owner)
-        try:
-            path = self.task_files.path(partition, item.digest)
-            digest = files_digest(path)
-            if digest == item.digest:
-                return False
-            self.task_files.write_current(partition, path)
-            return self.move_task_digest(item.owner, item.item_id, item.digest, digest)
-        except TaskStoreError as exc:
-            logger.warning(
-                "task item %r of %r keeps digest %s: its files cannot be read: %s",
-                item.item_id,
-                item.owner,
-                item.digest,
-                exc,
-            )
-            return False
-
-    @contextmanager
-    def task_digest_move_lock(self) -> Iterator[bool]:
-        """Try to take the lock that lets one caller at a time move task digests; yield whether it took it. The lock
-        holds until the block ends. The default always takes it, for a store that one process uses."""
-        yield True
 
     #: The segment store of the job data directories.
     job_directories: SegmentStore
@@ -1475,8 +1340,7 @@ class MemoryDataStore(DataStore):
     (``held``, by owner, scenario, kind, name and split), and the next sequence, which items and uses share. Task directories go to the task file store that it
     is given. ``trajectories`` links the record items of each owner and link scope (``record_link_scope``) as
     they are created; a deleted item stays there as a link of later calls. ``deleted`` keeps the deleted items of
-    each owner by ID, each with its content and the time of its delete. ``task_moves`` lists the task digest moves in
-    the order made, and ``task_cursor`` is the cursor of ``move_task_digests``.
+    each owner by ID, each with its content and the time of its delete.
     """
 
     def __init__(
@@ -1496,8 +1360,6 @@ class MemoryDataStore(DataStore):
         self.losses: dict[tuple[str, str], RecordLoss] = {}
         self.stored_collections: dict[str, dict[str, TaskCollection]] = {}
         self.deleted: dict[str, dict[str, tuple[StoredItem, float]]] = {}
-        self.task_moves: list[TaskDigestMove] = []
-        self.task_cursor = 0
         self.next_sequence = 1
 
     def take_sequence(self) -> int:
@@ -1848,33 +1710,6 @@ class MemoryDataStore(DataStore):
             for key in sorted(key for key in self.uses if key[:2] == (owner, item_id)):
                 self.uses[key] = self.take_sequence()
         return item_snapshot(item, content=False)
-
-    def task_items_after(self, sequence: int, limit: int) -> tuple[StoredItem, ...]:
-        tasks = (
-            item_snapshot(item, content=False)
-            for items in self.items.values()
-            for item in items.values()
-            if item.metadata["kind"] == "task" and item.sequence > sequence
-        )
-        return tuple(sorted(tasks, key=lambda item: item.sequence))[:limit]
-
-    def move_task_digest(self, owner: str, item_id: str, older_digest: str, digest: str) -> bool:
-        move = TaskDigestMove(owner, item_id, older_digest, digest)
-        item = self.items.get(owner, {}).get(item_id)
-        if item is None or item.metadata["kind"] != "task" or item.digest != older_digest:
-            return False
-        self.items[owner][item_id] = replace(item, digest=digest)
-        self.task_moves.append(move)
-        return True
-
-    def task_digest_moves(self) -> tuple[TaskDigestMove, ...]:
-        return tuple(self.task_moves)
-
-    def task_digest_cursor(self) -> int:
-        return self.task_cursor
-
-    def advance_task_digest_cursor(self, sequence: int) -> None:
-        self.task_cursor = max(self.task_cursor, sequence)
 
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem:
         check_owner(owner)

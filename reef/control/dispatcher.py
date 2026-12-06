@@ -1004,13 +1004,12 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
 
     def set_samples_config(self, scenario: str, config: object) -> dict[str, Any]:
         """Store ``config`` as the scenario's ``samples_config`` and load the scenario again with it
-        (``ScenarioRegistry.set_samples_config``). Return the stored setting, under ``samples_config`` and its
-        older name ``record2sample_config``. Raise ``ValueError`` for a
-        config that is not an object of objects by component, or that the registry refuses."""
+        (``ScenarioRegistry.set_samples_config``). Return the stored setting under ``samples_config``. Raise
+        ``ValueError`` for a config that is not an object of objects by component, or that the registry refuses."""
         if not isinstance(config, Mapping):
             raise ValueError("samples_config must map component names to objects")
         current = self.registry.set_samples_config(scenario, config)
-        return {"samples_config": current.samples_config, "record2sample_config": current.samples_config}
+        return {"samples_config": current.samples_config}
 
     def check_recipe(self, scenario: str, recipe: object) -> None:
         """Check that ``scenario``, which need not exist, can mount ``recipe`` (``ScenarioRegistry.check_recipe``).
@@ -1046,8 +1045,7 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
         with (``Scenario.effective_serving_config``): those of the stored config, which control may have changed
         after this process loaded the scenario, or the deployment's when the runtime refuses the stored config, as
         a load does. ``served`` is what the scenario serves, by component (``ScenarioServing.served_mapping``).
-        ``samples_config`` (and its older name ``record2sample_config``) is the stored
-        ``ScenarioSettings.samples_config``. ``recipe`` is the stored ``ScenarioSettings.recipe``: the recipe that the
+        ``samples_config`` is the stored ``ScenarioSettings.samples_config``. ``recipe`` is the stored ``ScenarioSettings.recipe``: the recipe that the
         scenario mounts, or None for the deployment's. ``job_parameters`` are the parameters of a training job by the
         kind of its samples: the recipe's (``PipelineContext.job_parameters``) over the training component's own
         defaults (``TrainingComponent.job_defaults``), which is what a job of the kind trains with and what a
@@ -1077,8 +1075,6 @@ class Dispatcher(ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, Sce
                 "effective_serving_config": effective_serving,
                 "served": self.serving.served_mapping(current),
                 "samples_config": settings.samples_config,
-                # The older name of samples_config.
-                "record2sample_config": settings.samples_config,
                 "recipe": settings.recipe,
                 "job_parameters": {
                     kind: (

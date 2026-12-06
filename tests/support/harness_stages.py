@@ -11,7 +11,7 @@ from reef.train.jobs.traces import TraceJobData
 
 #: The ``pipeline`` section that evolves on recorded inference traffic alone, without reports.
 INFERENCE_STAGES = {
-    "record2sample": {"module": "reef.samples.traces:InferenceSamples"},
+    "samples": {"module": "reef.samples.traces:InferenceSamples"},
 }
 
 
@@ -23,7 +23,7 @@ def harness_stages(
     sizes = {"buffer_size": buffer_size, "job_samples": job_samples}
     stage_config = {key: value for key, value in sizes.items() if value is not None}
     if stage_config:
-        section["sample2job"] = {"config": stage_config}
+        section["jobs"] = {"config": stage_config}
     return PipelineSettings.from_setting(section, spec=HarnessEvolutionRecipe.pipeline_spec(), environ={})
 
 

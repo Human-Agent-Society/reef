@@ -147,7 +147,7 @@ def test_sao_recipe_reads_reef_side_config() -> None:
     recipe = load_recipe(
         SAORecipe,
         {
-            "pipeline": {"sample2job": {"config": {"job_samples": 2, "buffer_size": 16}}},
+            "pipeline": {"jobs": {"config": {"job_samples": 2, "buffer_size": 16}}},
         },
         {},
     )
@@ -187,11 +187,11 @@ def test_sao_recipe_refuses_batch_size_in_the_recipe_config(key: str) -> None:
 @pytest.mark.parametrize(
     ("pipeline", "message"),
     [
-        ({"sample2job": {"config": {"batch_size": 8}}}, "SAOJobData: unknown config fields: batch_size"),
-        ({"sample2job": {"config": {"buffer_size": 0}}}, "buffer_size must be None or a positive int"),
-        ({"sample2job": {"config": {"groups_per_step": 2}}}, "groups_per_step"),
-        ({"record2sample": {"config": {"batch_size": 2}}}, "SAOSamples: unknown config fields: batch_size"),
-        ({"record2sample": {"config": {"max_artifact_lag": -1}}}, "max_artifact_lag must be a non-negative int"),
+        ({"jobs": {"config": {"batch_size": 8}}}, "SAOJobData: unknown config fields: batch_size"),
+        ({"jobs": {"config": {"buffer_size": 0}}}, "buffer_size must be None or a positive int"),
+        ({"jobs": {"config": {"groups_per_step": 2}}}, "groups_per_step"),
+        ({"samples": {"config": {"batch_size": 2}}}, "SAOSamples: unknown config fields: batch_size"),
+        ({"samples": {"config": {"max_artifact_lag": -1}}}, "max_artifact_lag must be a non-negative int"),
     ],
 )
 def test_sao_recipe_refuses_a_bad_stage_config_when_the_pipeline_builds(
@@ -474,7 +474,7 @@ def test_an_activation_rule_that_activates_nothing_keeps_the_checkpoint_from_ser
     inference = StubInferenceRuntime()
     recipe = load_recipe(
         SAORecipe,
-        {"pipeline": {"sample2job": {"config": {"job_samples": 1}}}, "activation": {"module": "never"}},
+        {"pipeline": {"jobs": {"config": {"job_samples": 1}}}, "activation": {"module": "never"}},
         {},
     )
     dispatcher = _sao_dispatcher(tmp_path, recipe, live_objects(component, inference))

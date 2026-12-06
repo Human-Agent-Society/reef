@@ -23,7 +23,7 @@ database kept before the table are added by ``maintain`` (``CallTotals.fill_call
 
 ``SQLDataStore`` is the database of these operations (``SQLDataDatabase``), and gives each operation of ``DataStore``
 to the object of its module: ``reads``, ``writes``, ``deletes``, ``uses``, ``sets``, ``call_totals``, ``retention``,
-``compaction``, ``task_digests`` and ``job_directories``. The SQLite and PostgreSQL subclasses supply the
+``compaction`` and ``job_directories``. The SQLite and PostgreSQL subclasses supply the
 connections, the locks and the SQL of their dialect.
 """
 
@@ -66,7 +66,6 @@ from reef.storage.data.store import (
     RolloutCallTotals,
     ScenarioHold,
     StoredItem,
-    TaskDigestMove,
 )
 from reef.storage.data.task_collections import TaskCollection
 from reef.storage.data.tasks import TaskFileStore
@@ -87,7 +86,6 @@ from reef.storage.sql.data.schema import (
     use_id_prefix,
 )
 from reef.storage.sql.data.sets import ItemSets
-from reef.storage.sql.data.task_digests import TaskDigests
 from reef.storage.sql.data.uses import ItemUses
 from reef.storage.sql.data.writes import ItemWrites
 from reef.storage.sql.schema_upgrades import upgrade_schema
@@ -105,7 +103,7 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     database transaction on one connection), ``write_new_items`` (an insert that leaves an existing ID alone) and,
     where transactions run at once, ``lock_scenarios``. Each operation of ``DataStore`` is a method of one object of
     the store, which runs its SQL in the store's transactions: ``item_reads``, ``item_writes``, ``item_deletes``,
-    ``item_uses``, ``item_sets``, ``call_totals``, ``record_retention``, ``segment_compaction``, ``task_digests`` and
+    ``item_uses``, ``item_sets``, ``call_totals``, ``record_retention``, ``segment_compaction`` and
     ``job_directory_records``.
 
     Item changes and their scenario uses commit together. A job directory's first use commits before publication.
@@ -123,9 +121,7 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def __init__(
         self,
-        tables: tuple[
-            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
-        ],
+        tables: tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table],
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directories: SegmentStore | None = None,
@@ -141,7 +137,6 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         self.item_writes = ItemWrites(self, self.item_uses, self.item_sets, self.call_totals, self.item_deletes)
         self.record_retention = RecordRetention(self)
         self.segment_compaction = SegmentCompaction(self)
-        self.task_digests = TaskDigests(self)
 
     def write_job_directory_use(self, key: str, time: float) -> None:
         return self.job_directory_records.write_job_directory_use(key, time)
@@ -310,21 +305,6 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def record_loss(self, owner: str, scenario: str) -> RecordLoss:
         return self.record_retention.record_loss(owner, scenario)
 
-    def task_items_after(self, sequence: int, limit: int) -> tuple[StoredItem, ...]:
-        return self.task_digests.task_items_after(sequence, limit)
-
-    def move_task_digest(self, owner: str, item_id: str, older_digest: str, digest: str) -> bool:
-        return self.task_digests.move_task_digest(owner, item_id, older_digest, digest)
-
-    def task_digest_moves(self) -> tuple[TaskDigestMove, ...]:
-        return self.task_digests.task_digest_moves()
-
-    def task_digest_cursor(self) -> int:
-        return self.task_digests.task_digest_cursor()
-
-    def advance_task_digest_cursor(self, sequence: int) -> None:
-        return self.task_digests.advance_task_digest_cursor(sequence)
-
     def rollout_call_totals(
         self, owner: str, scenario: str, evaluation_id: str, rollouts: Sequence[tuple[int, int]] | None
     ) -> dict[tuple[int, int], RolloutCallTotals] | None:
@@ -421,7 +401,6 @@ class SQLiteDataStore(SQLDataStore):
                 self.connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
             )
             self.call_totals.start_call_total_fill(self.connection)
-            self.task_digests.start_task_digest_cursor(self.connection)
 
     @classmethod
     def from_config(
@@ -535,7 +514,6 @@ class PostgresDataStore(SQLDataStore):
                 connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
             )
             self.call_totals.start_call_total_fill(connection)
-            self.task_digests.start_task_digest_cursor(connection)
 
     @classmethod
     def from_config(
@@ -599,23 +577,12 @@ class PostgresDataStore(SQLDataStore):
 
     @contextmanager
     def pack_lock(self, owner: str) -> Iterator[bool]:
-        # A session lock: a pack runs several transactions and writes segments between them.
-        with self.session_lock(f"reef-data-pack:{self.schema}:{owner}") as locked:
-            yield locked
-
-    @contextmanager
-    def task_digest_move_lock(self) -> Iterator[bool]:
-        # One data service at a time moves task digests: each would read the same items after the cursor.
-        with self.session_lock(f"reef-data-task-digest-move:{self.schema}") as locked:
-            yield locked
-
-    @contextmanager
-    def session_lock(self, name: str) -> Iterator[bool]:
-        """Try to take the PostgreSQL advisory lock of ``name`` on a connection of its own; yield whether it took it.
-        The lock holds until the block ends."""
+        # A session lock on its own connection: a pack runs several transactions and writes segments between them.
         if self.engine is None:
             raise ReefError("the data store is closed")
-        key = int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big", signed=True)
+        key = int.from_bytes(
+            hashlib.sha256(f"reef-data-pack:{self.schema}:{owner}".encode()).digest()[:8], "big", signed=True
+        )
         with self.engine.connect() as connection:
             locked = bool(connection.scalar(select(func.pg_try_advisory_lock(key))))
             connection.commit()

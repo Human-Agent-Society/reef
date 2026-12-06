@@ -69,7 +69,7 @@ def threshold_pipeline(
     max_artifact_lag: int = 0,
 ) -> TrainingPipeline:
     """Every report by itself (or in ``grouping``'s groups), one sample each, batched by ``ThresholdJobData`` (or
-    ``sample2job``). ``samples`` replaces the ``ThresholdSamples`` class.
+    ``jobs``). ``samples`` replaces the ``ThresholdSamples`` class.
 
     ``job_samples`` is the job size of the default jobs class, and
     ``max_artifact_lag`` is the lag bound of the default stage.

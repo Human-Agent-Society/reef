@@ -40,7 +40,7 @@ def pipeline_stages(recipe_type: type[Recipe], section: dict) -> PipelineSetting
 def tttd_grid(groups_per_step: int, rollouts_per_group: int) -> PipelineSettings:
     return pipeline_stages(
         TTTDRecipe,
-        {"record2sample": {"config": {"groups_per_step": groups_per_step, "rollouts_per_group": rollouts_per_group}}},
+        {"samples": {"config": {"groups_per_step": groups_per_step, "rollouts_per_group": rollouts_per_group}}},
     )
 
 
@@ -49,13 +49,13 @@ def tttd_grid(groups_per_step: int, rollouts_per_group: int) -> PipelineSettings
 def test_a_pipeline_section_that_sets_max_staleness_is_refused_with_what_to_do(recipe_type) -> None:
     for key in ("max_staleness", "max-staleness"):
         with pytest.raises(PluginConfigError, match=r"max_staleness was removed.*Remove the key.*max_artifact_lag"):
-            pipeline_stages(recipe_type, {"record2sample": {"config": {key: 0}}})
+            pipeline_stages(recipe_type, {"samples": {"config": {key: 0}}})
 
 
 @pytest.mark.unit
 def test_sao_takes_its_lag_bound_in_its_own_settings() -> None:
     def stage(config: dict):
-        recipe = SAORecipe(pipeline_stages=pipeline_stages(SAORecipe, {"record2sample": {"config": config}}))
+        recipe = SAORecipe(pipeline_stages=pipeline_stages(SAORecipe, {"samples": {"config": config}}))
         return recipe_trainer(
             recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT
         ).pipeline.samples
@@ -114,7 +114,7 @@ def test_dotted_recipe_rejects_bad_references(reference: str, match: str) -> Non
         (Recipe(), "recipe", NoJobData, None, None),
         (
             OpenClawRLRecipe(
-                pipeline_stages=pipeline_stages(OpenClawRLRecipe, {"sample2job": {"config": {"buffer_size": 3}}}),
+                pipeline_stages=pipeline_stages(OpenClawRLRecipe, {"jobs": {"config": {"buffer_size": 3}}}),
             ),
             "openclawrl",
             OpenClawRLJobData,
@@ -123,7 +123,7 @@ def test_dotted_recipe_rejects_bad_references(reference: str, match: str) -> Non
         ),
         (
             SAORecipe(
-                pipeline_stages=pipeline_stages(SAORecipe, {"sample2job": {"config": {"buffer_size": 4}}}),
+                pipeline_stages=pipeline_stages(SAORecipe, {"jobs": {"config": {"buffer_size": 4}}}),
             ),
             "sao",
             SAOJobData,
@@ -170,8 +170,8 @@ def test_tttd_build_resolves_its_declared_objective_in_a_fresh_process() -> None
                 "from tests.support.records import memory_records\n"
                 "from reef.recipe.stages import PipelineSettings\n"
                 "from tests.support.runtime_stubs import STUB_ROOT, live_objects\n"
-                "grid = {'record2sample': {'config': {'groups_per_step': 1, 'rollouts_per_group': 3}},"
-                " 'sample2job': {'config': {'job_samples': 3}}}\n"
+                "grid = {'samples': {'config': {'groups_per_step': 1, 'rollouts_per_group': 3}},"
+                " 'jobs': {'config': {'job_samples': 3}}}\n"
                 "stages = PipelineSettings.from_setting(grid, spec=TTTDRecipe.pipeline_spec(), environ={})\n"
                 "from tests.support.trainers import recipe_trainer\n"
                 "recipe = TTTDRecipe(pipeline_stages=stages)\n"
@@ -246,7 +246,7 @@ def test_cookbook_recipes_reject_multi_turn_policy_samples(recipe, metadata) -> 
 
 
 def test_openclawrl_recipe_never_trains_on_reports() -> None:
-    # The judging lives inside the pipeline's record2sample stage: a report is consumed
+    # The judging lives inside the pipeline's samples stage: a report is consumed
     # held for retention only — terminal on sight, releasable, never a candidate.
     trainer = recipe_trainer(
         OpenClawRLRecipe(pipeline_stages=pipeline_stages(OpenClawRLRecipe, {})),
@@ -276,7 +276,7 @@ def test_recipe_factory_keeps_method_configuration_inside_recipe() -> None:
     recipe = build_recipe(
         "recipes.tttd.recipe:TTTDRecipe",
         {"REEF_TRAINER_URL": "http://trainer:8901", "REEF_TRAINER_TOKEN": "secret"},
-        config={"pipeline": {"record2sample": {"config": {"groups_per_step": 2, "rollouts_per_group": 3}}}},
+        config={"pipeline": {"samples": {"config": {"groups_per_step": 2, "rollouts_per_group": 3}}}},
     )
 
     assert isinstance(recipe, TTTDRecipe)
@@ -285,7 +285,7 @@ def test_recipe_factory_keeps_method_configuration_inside_recipe() -> None:
 
 
 def test_recipe_factory_refuses_a_stage_setting_in_the_recipe_config() -> None:
-    # The step grid is the record2sample stage's config, not the recipe's.
+    # The step grid is the samples stage's config, not the recipe's.
     with pytest.raises(RecipeConfigError, match="does not consume"):
         build_recipe(
             "recipes.tttd.recipe:TTTDRecipe",
@@ -326,7 +326,7 @@ def test_recipe_config_routes_sections_to_their_consumers() -> None:
     settings = recipe_config_from_mapping(
         {
             "implementation": "recipes.openclawrl.recipe:OpenClawRLRecipe",
-            "pipeline": {"sample2job": {"config": {"buffer_size": 4}}},
+            "pipeline": {"jobs": {"config": {"buffer_size": 4}}},
             "model": {"path": "/models/qwen"},
         }
     )
@@ -485,7 +485,7 @@ def test_opd_recipe_uses_configured_runtime() -> None:
         "recipes.opd.recipe:OPDRecipe",
         {},
         config={
-            "pipeline": {"sample2job": {"config": {"job_samples": 4, "buffer_size": 16}}},
+            "pipeline": {"jobs": {"config": {"job_samples": 4, "buffer_size": 16}}},
         },
     )
     assert isinstance(recipe, OPDRecipe)
