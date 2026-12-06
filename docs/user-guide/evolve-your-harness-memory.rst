@@ -119,7 +119,7 @@ The recipe class names the four classes. In its comments, a step is one job:
 .. code:: python
 
    # control: what a report holds. The method needs no report: it learns from the recorded model calls. When
-   # the clients report a score for each run, the recipe file names reef.samples.traces:TraceSamples in
+   # the clients report a score for each run, the recipe file names reef.samples.reports:ReportSamples in
    # pipeline.samples; a report then holds the score of the run that its references name.
    report = ScoredRolloutReport
    # samples: what the traffic becomes. RunSamples.make_samples makes one unscored trace sample of each model

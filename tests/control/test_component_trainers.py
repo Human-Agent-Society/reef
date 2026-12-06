@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from collections.abc import Hashable, Iterator, Mapping, Sequence
+from collections.abc import Hashable, Iterator, Mapping
 from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
@@ -74,9 +74,8 @@ from reef.recipe import CompositeRecipe, Recipe
 from reef.recipe.stages import PipelineSpec
 from reef.samples import GroupDecision, JudgedSamples, RecordJudging, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
+from reef.samples.reports import ReportSamples
 from reef.samples.service import SAMPLES_QUEUE
-from reef.samples.staleness import ServedArtifacts, lags_behind
-from reef.samples.traces import TraceSamples
 from reef.storage.scenario.commits import (
     SCENARIO_METADATA_KEY,
     CommitHistoryError,
@@ -940,9 +939,6 @@ class _RetiringRetriesSamples(JudgedSamples):
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
         return cls(_RetiringRetriesJudging(), JudgedAtOnce())
 
-    def is_stale(self, samples: Sequence[Sample], served: ServedArtifacts) -> bool:
-        return lags_behind(samples, served, MAX_ARTIFACT_LAG)
-
     def make_sample(self, record: AgentRecord, judgment: Judgment) -> Any:
         return policy_trajectory(
             source_agent_record_id=record.agent_record_id,
@@ -964,7 +960,9 @@ class RetiringRetriesJobData(ThresholdJobData):
 def computed_weights_recipe() -> CompositeRecipe:
     """The two trainer recipe whose weights trainer computes its own feedback: it trains the judged turns of
     ``_RetiringRetriesJudging``."""
-    stages = component_stages(_RetiringRetriesSamples, RetiringRetriesJobData, samples_config={})
+    stages = component_stages(
+        _RetiringRetriesSamples, RetiringRetriesJobData, samples_config={"max_artifact_lag": MAX_ARTIFACT_LAG}
+    )
     return two_trainer_recipe(weights=WeightsRecipe(pipeline_stages=stages))
 
 
@@ -1184,7 +1182,7 @@ def test_a_weights_step_marks_the_older_weights_samples_stale_and_the_harness_st
     traces, which never go stale. Once a weights step activates new weights, the samples worker marks the weights'
     sample of a row that the old weights answered stale, and the harness still trains that row."""
     weights = WeightsRecipe(pipeline_stages=component_stages(samples_config={}))
-    harness = harness_recipe(job_sized_stages(PipelineSpec(TraceSamples, TraceJobData)))
+    harness = harness_recipe(job_sized_stages(PipelineSpec(ReportSamples, TraceJobData)))
     recipe = two_trainer_recipe(weights=weights, harness=harness)
     dispatcher, _ = dispatchers.open(recipe=recipe, hold_local_cycles=True)
     scenario = loaded(dispatcher, 1, 2)
@@ -1268,18 +1266,17 @@ def test_a_stricter_staleness_rule_judges_the_stored_samples_again(dispatchers: 
 def test_a_new_pipeline_judges_the_stored_samples_once_under_the_same_config(
     dispatchers: _Dispatchers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A stage whose code changed under the same class and config, as after an upgrade, judges the stored samples
-    again: a reload builds a new pipeline, which judges once whatever the stored judgments say."""
+    """Staleness code that changed under the same class, config and bound, as after an upgrade, judges the stored
+    samples again: a reload builds a new pipeline, which judges once whatever the stored judgments say."""
     dispatcher, scenario = on_policy_weights(dispatchers, max_artifact_lag=1)
     _append_records(scenario, 1, 2)
     assert append_commit(scenario, WEIGHTS) == [("i1", "r1")]
     assert became_true(lambda: scenario.served_artifact_id() == scenario.serving_artifact_id())
     make_samples(scenario)
     row_two = stage_item_id("agent", f"{WEIGHTS}:r2:0")
-    stage_class = type(scenario.trainer_for(WEIGHTS).pipeline.samples)
     assert [stored.stale for stored in scenario.trainer_for(WEIGHTS).pipeline.store.read([row_two])] == [False]
 
-    monkeypatch.setattr(stage_class, "is_stale", lambda self, samples, served: True)
+    monkeypatch.setattr("reef.recipe.classic.lags_behind", lambda samples, served, max_artifact_lag: True)
     upgraded = dispatcher.registry.reload("agent")
     pipeline = upgraded.trainer_for(WEIGHTS).pipeline
     make_samples(upgraded)

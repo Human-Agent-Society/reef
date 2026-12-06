@@ -15,7 +15,7 @@ GEPA improves a text by reflection. One GEPA iteration:
    above the served tree's.
 
 .. figure:: ../assets/example-gepa-light.svg
-   :alt: The ideas of GEPA at the steps of the loop. The agent runs a task with the served tree and reports the run with its score. Control: the report is the default report type. Samples: TraceSamples makes one trace of the run and its score. Control: jobs.py makes one job of one minibatch. Training, in job N: GEPA.run reflects on the minibatch and accepts a child that beats its parent. Evaluation, in the same job N: evaluation.py runs the validation pass and keeps the child by the mean score. Control commits the tree when it is kept, and the agent pulls it. Training, in job N+1: archive_for_job updates the archive and its Pareto fronts with the validation scores of job N.
+   :alt: The ideas of GEPA at the steps of the loop. The agent runs a task with the served tree and reports the run with its score. Control: the report is the default report type. Samples: ReportSamples makes one trace of the run and its score. Control: jobs.py makes one job of one minibatch. Training, in job N: GEPA.run reflects on the minibatch and accepts a child that beats its parent. Evaluation, in the same job N: evaluation.py runs the validation pass and keeps the child by the mean score. Control commits the tree when it is kept, and the agent pulls it. Training, in job N+1: archive_for_job updates the archive and its Pareto fronts with the validation scores of job N.
 
 How GEPA fits the loop
 ----------------------
@@ -31,7 +31,7 @@ algorithm of job N+1 reads the validation scores of job N:
    report = ScoredRolloutReport.from_dict(body)               # the report
 
    # samples service, for each stored report
-   trace = TraceSamples.make_sample(context)                  # the samples
+   trace = ReportSamples.make_sample(context)                 # the samples
 
    # control, when minibatch_size traces wait
    data = MinibatchJobData.make_job_data(traces, data_id)     # the job: one minibatch
@@ -52,7 +52,7 @@ classes, and writes the other three:
    report = ScoredRolloutReport
    # samples: one reported run becomes one trace with its score: one example of a minibatch. The feedback text
    # that reflection reads about the example is made later, in the job (feedback.py says why).
-   samples = TraceSamples
+   samples = ReportSamples
    # samples, the data of one job: one minibatch. MinibatchJobData starts a job when minibatch_size runs wait,
    # and the job holds exactly those runs.
    jobs = MinibatchJobData
@@ -77,9 +77,10 @@ without a score (400). The report's ``references`` name the model calls of the r
 The samples
 -----------
 
-After control stores a report, the samples service makes one trace of it with ``TraceSamples``
-(`traces.py <../../reef/samples/traces.py>`__), a class that Reef has. A trace is the calls that the report
-references, as Reef served them, with the reported score. In the job, GEPA reads each trace as a ``Trace``
+After control stores a report, the samples service makes one trace of it with ``ReportSamples``
+(`reports.py <../../reef/samples/reports.py>`__), the same class that a weight recipe starts from. A trace is the
+calls that the report references, as Reef served them, with the reported score and the task that the report names. A
+trace never goes stale: a harness recipe trains no weights, so the samples service judges none of its samples. In the job, GEPA reads each trace as a ``Trace``
 (``workspace.traces()``, `workspace.py <../../reef/train/harness_backend/workspace.py>`__):
 
 - ``task`` is the last user prompt of the run, and ``reply`` the final assistant text.

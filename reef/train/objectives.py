@@ -68,6 +68,11 @@ class WeightAlgorithm:
     supports_multiple_epochs: bool = False
     #: The rows that one optimizer step keeps together: ``"sample"`` or ``"comparison_set"``.
     rollout_unit: Literal["sample", "comparison_set"] = "sample"
+    #: How many artifacts the data of a job may lag behind the served one: a non-negative int, or None for data of
+    #: any age. 0 trains only the data of the served artifact: an on-policy loss. The samples service marks the
+    #: samples past the bound stale (``reef.samples.staleness.lags_behind``), and no job trains them. A recipe file
+    #: sets another bound as ``recipe.algorithm.max-artifact-lag``.
+    max_artifact_lag: ClassVar[int | None] = 0
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
@@ -145,6 +150,16 @@ def declared_classes(algorithm: AlgorithmDeclaration) -> dict[str, type[WeightAl
             raise TypeError(f"a recipe names one algorithm for each backend, and two for {declared.backend}")
         by_backend[declared.backend] = declared
     return by_backend
+
+
+def declared_max_artifact_lag(algorithm: AlgorithmDeclaration) -> int | None:
+    """The ``WeightAlgorithm.max_artifact_lag`` of the classes that a recipe's ``algorithm`` names, and the default of
+    ``WeightAlgorithm`` for no algorithm and for a name. ``TypeError``: ``declared_classes`` refuses ``algorithm``, or
+    two classes of it declare different bounds."""
+    bounds = {declared.max_artifact_lag for declared in declared_classes(algorithm).values()}
+    if len(bounds) > 1:
+        raise TypeError("a recipe's algorithm classes declare one max_artifact_lag for every backend")
+    return bounds.pop() if bounds else WeightAlgorithm.max_artifact_lag
 
 
 def job_objective(algorithm: AlgorithmDeclaration, algorithm_backend: str | None) -> str | None:

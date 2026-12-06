@@ -38,8 +38,7 @@ from recipes.tttd.recipe import TTTDRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
-from reef.core.config import config_option
-from reef.core.plugins import NoSettings, PluginSettings
+from reef.core.plugins import NoSettings
 from reef.core.reports import Report, TeacherContextReport
 from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import SupportsReceipt
@@ -55,8 +54,7 @@ from reef.samples import (
 )
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.distill import DistillSamples
-from reef.samples.staleness import ServedArtifacts, lags_behind
-from reef.samples.traces import TraceSamples
+from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train import PipelineContext
@@ -325,7 +323,7 @@ SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, jobs=SlotJobData)
 ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, jobs=SlotJobData)
 DISTILL_STAGES = PipelineSpec(samples=DistillSamples, jobs=DistillJobData)
 #: The harness-evolution pipeline of reported traces.
-TRACE_STAGES = PipelineSpec(samples=TraceSamples, jobs=TraceJobData)
+TRACE_STAGES = PipelineSpec(samples=ReportSamples, jobs=TraceJobData)
 
 
 @dataclass(frozen=True)
@@ -372,28 +370,17 @@ class ToyJudging(RecordJudging):
         raise AssertionError("the immediate worker judges without the coroutine")
 
 
-@dataclass(frozen=True)
-class ToySettings(PluginSettings):
-    """The config of ``ToySamples``: ``max_artifact_lag``, a non-negative int, the artifacts that a sample may lag
-    behind the served one."""
-
-    max_artifact_lag: int = config_option(0, help="The artifacts that a sample may lag behind the served one.")
-
-
 class ToySamples(JudgedSamples):
     """Judges the records of ``ToyJudging`` at the next poll, as one-token stub samples; a judgment that is not good
-    cannot train. A sample goes stale when it lags more than ``max_artifact_lag`` artifacts behind."""
+    cannot train. The pipeline's bound (``max_artifact_lag`` of the stream's samples config) judges its samples."""
 
-    def __init__(self, max_artifact_lag: int = 0) -> None:
+    def __init__(self) -> None:
         super().__init__(ToyJudging(), ImmediateWorker())
-        self.max_artifact_lag = max_artifact_lag
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
-        return cls(ToySettings.parse(config, plugin_class=cls).max_artifact_lag)
-
-    def is_stale(self, samples: Sequence[Sample], served: ServedArtifacts) -> bool:
-        return lags_behind(samples, served, self.max_artifact_lag)
+        NoSettings.parse(config, plugin_class=cls)
+        return cls()
 
     def make_sample(self, record: AgentRecord, judgment: SupportsReceipt) -> TrajectorySample | None:
         if not isinstance(judgment, ToyJudgment) or not judgment.good:

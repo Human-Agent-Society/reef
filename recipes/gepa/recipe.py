@@ -24,7 +24,7 @@ from reef.core.reports import ScoredRolloutReport
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.stages import PipelineSettings
-from reef.samples.traces import TraceSamples
+from reef.samples import ReportSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.jobs.traces import TraceJobData, TraceJobDataSettings
 
@@ -51,7 +51,7 @@ class GEPARecipe(HarnessEvolutionRecipe):
     report = ScoredRolloutReport
     # samples: one reported run becomes one trace with its score: one example of a minibatch. The feedback text
     # that reflection reads about the example is made later, in the job (feedback.py says why).
-    samples = TraceSamples
+    samples = ReportSamples
     # samples, the data of one job: one minibatch. MinibatchJobData starts a job when minibatch_size runs wait,
     # and the job holds exactly those runs.
     jobs = MinibatchJobData

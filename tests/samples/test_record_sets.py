@@ -151,20 +151,21 @@ def test_served_artifacts_have_no_equal_neighbors_and_a_non_negative_commit_numb
             ServedArtifacts(("a1",), commit_number=commit_number)  # type: ignore[arg-type]
 
 
-def test_the_default_stage_is_on_policy() -> None:
-    stage = EachInference()
+def test_the_bound_zero_trains_only_the_data_of_the_served_artifact() -> None:
+    stale = partial(lags_behind, max_artifact_lag=0)
     old, new, unnamed = trajectory("old", "a1"), trajectory("new", "a2"), trajectory("unnamed")
-    assert not stage.is_stale((old, unnamed), ServedArtifacts())
+    assert not stale((old, unnamed), ServedArtifacts())
     served = ServedArtifacts(("a1", "a2"))
-    assert stage.is_stale((old,), served) and not stage.is_stale((new,), served)
-    assert stage.is_stale((new, old), served), "one stale sample makes the group stale"
-    assert stage.is_stale((unnamed,), served), "a sample without a producing artifact is stale"
-    assert not stage.is_stale((TaskSample(Path("task")),), served), "a task rolls out with the weights it trains"
+    assert stale((old,), served) and not stale((new,), served)
+    assert stale((new, old), served), "one stale sample makes the group stale"
+    assert stale((unnamed,), served), "a sample without a producing artifact is stale"
+    assert not stale((TaskSample(Path("task")),), served), "a task rolls out with the weights it trains"
+    assert not stale((old.with_metadata(policy_sampled=False),), served), "no model sampled a fixed target"
     # An artifact served beside the active selection answers requests now, so its data is not behind.
-    assert not stage.is_stale((old,), ServedArtifacts(("a1", "a2"), frozenset({"a1"})))
+    assert not stale((old,), ServedArtifacts(("a1", "a2"), frozenset({"a1"})))
     # An artifact that serves again is the newest, and its data is fresh.
     again = ServedArtifacts(("a1", "a2", "a1"))
-    assert not stage.is_stale((old,), again) and stage.is_stale((new,), again)
+    assert not stale((old,), again) and stale((new,), again)
 
 
 def test_a_stage_takes_no_staleness_key() -> None:

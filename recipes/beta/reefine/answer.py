@@ -984,7 +984,7 @@ def failures_text(traces: Sequence[Trace]) -> str:
     """The job's traces as a prompt reads them: one object per trace with the request as served (the trace's last
     captured exchange; the task of a run, whose trace has no trajectory), the trace's score and its feedback
     verbatim (``null`` where there is none)."""
-    # What a step reads of one run is the samples service's concern, and ``TraceSamples`` makes that choice: the
+    # What a step reads of one run is the samples service's concern, and ``ReportSamples`` makes that choice: the
     # request as served, the reported score and the feedback. This function only writes the three as prompt
     # text. It stays in the method because a run that the backend rolled out comes from no samples stage.
     views = []

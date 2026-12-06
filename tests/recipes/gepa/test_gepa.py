@@ -55,7 +55,7 @@ from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
 from reef.recipe import RecipeConfigError, load_recipe
 from reef.samples.context import PipelineContext
-from reef.samples.traces import TraceSamples
+from reef.samples.reports import ReportSamples
 from reef.testing.pipeline import OfflinePipeline
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.state import HarnessState
@@ -581,7 +581,7 @@ def recipe_config(tmp_path: Path, *, method: dict[str, Any] | None = None, **eva
 
 def test_the_recipe_class_names_one_class_for_each_service(tmp_path: Path) -> None:
     declared = (GEPARecipe.report, GEPARecipe.samples, GEPARecipe.jobs, GEPARecipe.algorithm, GEPARecipe.evaluation)
-    assert declared == (ScoredRolloutReport, TraceSamples, MinibatchJobData, GEPA, ValidationMeanPolicy)
+    assert declared == (ScoredRolloutReport, ReportSamples, MinibatchJobData, GEPA, ValidationMeanPolicy)
     built = load_recipe(GEPARecipe, recipe_config(tmp_path), {})
     assert isinstance(built, GEPARecipe) and built.name == "gepa"
     # A deployment that sets no statistic keeps a candidate by its mean score, not by the section's default, wins.

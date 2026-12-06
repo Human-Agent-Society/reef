@@ -25,7 +25,7 @@ from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.http import InferenceProxyRuntime
 from reef.recipe import Recipe, RecipeConfigError, load_recipe_config
 from reef.recipe.config import recipe_config_from_mapping
-from reef.recipe.loading import build_recipe
+from reef.recipe.loading import build_recipe, load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
@@ -50,22 +50,38 @@ def tttd_grid(groups_per_step: int, rollouts_per_group: int) -> PipelineSettings
 @pytest.mark.parametrize("recipe_type", [OpenClawRLRecipe, SAORecipe, TTTDRecipe])
 def test_a_pipeline_section_that_sets_max_staleness_is_refused_with_what_to_do(recipe_type) -> None:
     for key in ("max_staleness", "max-staleness"):
-        with pytest.raises(PluginConfigError, match=r"max_staleness was removed.*Remove the key.*max_artifact_lag"):
+        with pytest.raises(
+            PluginConfigError, match=r"max_staleness was removed.*Remove the key.*recipe\.algorithm\.max-artifact-lag"
+        ):
             pipeline_stages(recipe_type, {"samples": {"config": {key: 0}}})
 
 
 @pytest.mark.unit
-def test_sao_takes_its_lag_bound_in_its_own_settings() -> None:
-    def stage(config: dict):
-        recipe = SAORecipe(pipeline_stages=pipeline_stages(SAORecipe, {"samples": {"config": config}}))
+def test_sao_takes_its_lag_bound_from_its_algorithm() -> None:
+    def config(algorithm: dict, samples: dict) -> dict:
+        pipeline = {"samples": {"config": samples}, "jobs": {"config": {"job_samples": 1}}}
+        return {"pipeline": pipeline, **({"algorithm": algorithm} if algorithm else {})}
+
+    def bound(algorithm: dict, samples: dict) -> int | None:
+        recipe = load_recipe(SAORecipe, config(algorithm, samples), {})
         return recipe_trainer(
             recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT
-        ).pipeline.samples
+        ).pipeline.recipe.max_artifact_lag
 
-    assert stage({}).settings.max_artifact_lag == 0
-    assert stage({"max_artifact_lag": 18}).settings.max_artifact_lag == 18
-    with pytest.raises(PluginConfigError, match="max_artifact_lag must be a non-negative int"):
-        stage({"max_artifact_lag": -1})
+    assert bound({}, {}) == 0, "SaoAlgorithm.max_artifact_lag"
+    assert bound({"max-artifact-lag": 18}, {}) == 18
+    # The older key in the samples config still gives the bound, and the samples class never sees it.
+    assert bound({}, {"max-artifact-lag": 18}) == 18
+    for algorithm, samples in (({"max-artifact-lag": -1}, {}), ({}, {"max_artifact_lag": -1})):
+        with pytest.raises(RecipeConfigError, match="max-artifact-lag must be a non-negative int"):
+            load_recipe(SAORecipe, config(algorithm, samples), {})
+
+
+@pytest.mark.unit
+def test_control_keeps_the_lag_bound_out_of_the_jobs() -> None:
+    recipe = load_recipe(SAORecipe, {"algorithm": {"max-artifact-lag": 4, "lambda-alpha": "1.5"}}, {})
+    parameters = recipe.parameters_by_kind("slime")
+    assert parameters["trajectory"]["algorithm_options"] == {"lambda-alpha": "1.5"}
 
 
 def test_recipe_class_resolver_has_no_method_short_names() -> None:

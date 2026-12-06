@@ -59,16 +59,15 @@ class SFTSamples(ReportSamples):
     calls, for example an imported dataset example. The training component renders the sample with the model's chat
     template; a sample longer than ``max_tokens`` does not train (``extra.reef.max_tokens``).
 
-    Each valid report trains by itself and owns its inference records. A sample never goes stale (``goes_stale``):
-    staleness concerns tokens that an older model version sampled, and an SFT target is fixed text, not sampled
-    tokens.
+    Each valid report trains by itself and owns its inference records. A sample never goes stale
+    (``TrajectorySample.policy_sampled`` is false): staleness concerns tokens that an older model version sampled,
+    and an SFT target is fixed text, not sampled tokens.
 
     Values: the fields of ``ReportSamples``; ``settings`` is an ``SFTSettings``. ``target`` and ``max_tokens`` are
     the values of ``settings``.
     Purpose: ``SFTRecipe.samples`` names it.
     """
 
-    goes_stale = False
     settings_type = SFTSettings
     settings: SFTSettings
     # Each report owns its inference records.
@@ -120,7 +119,8 @@ class SFTSamples(ReportSamples):
                 group_id=sample.group_id,
                 source_agent_record_ids=sample.source_agent_record_ids,
             )
-        return self.limited(sample)
+        # The target is fixed text, not tokens that a model sampled: the sample never goes stale.
+        return self.limited(sample).with_metadata(policy_sampled=False)
 
 
 __all__ = ["SFT_TARGETS", "SFTSamples", "SFTSettings"]

@@ -6,7 +6,8 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.stages import PipelineSettings
 from reef.samples.context import PipelineContext
-from reef.samples.traces import InferenceSamples, TraceSamples
+from reef.samples.reports import ReportSamples
+from reef.samples.traces import InferenceSamples
 from reef.train.jobs.traces import TraceJobData
 
 #: The ``pipeline`` section that evolves on recorded inference traffic alone, without reports.
@@ -33,7 +34,7 @@ def reports_pipeline(
     """Harness traces from reported scores: the default stages, built directly."""
     return TrainingPipeline(
         context,
-        samples=TraceSamples(context),
+        samples=ReportSamples(context),
         jobs=TraceJobData(context, buffer_size, job_samples),
     )
 

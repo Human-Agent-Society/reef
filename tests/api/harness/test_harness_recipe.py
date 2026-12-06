@@ -96,7 +96,7 @@ from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.loading import load_recipe
 from reef.recipe.registry import recipe_class_for
 from reef.samples.context import PipelineContext
-from reef.samples.traces import TraceSamples
+from reef.samples.reports import ReportSamples
 from reef.storage.data.store import NewItem
 from reef.storage.scenario.samples import StoredSample
 from reef.storage.sql.coordination.store import memory_coordination
@@ -361,7 +361,7 @@ def test_a_recipe_class_names_one_class_for_each_service(tmp_path: Path) -> None
     # control and samples: the report, the samples and the jobs of every harness recipe.
     assert built.report_type is ScoredRolloutReport
     stages = built.stages()
-    assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (TraceSamples, TraceJobData)
+    assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (ReportSamples, TraceJobData)
     # training: the recipe's method, without evolution.method in the deployment.
     assert type(objects_of(live).method) is IdleMethod
     # evaluation: the recipe's policy class, with its own default over the section's and the deployment's setting.
@@ -641,7 +641,7 @@ def test_recipe_builds_the_stages_its_pipeline_section_names(tmp_path: Path) -> 
 
     reported = trainer_of(*from_config(settings(), runtime=proxy))
     stages = (reported.pipeline.samples, reported.pipeline.jobs)
-    assert [type(stage).__name__ for stage in stages] == ["TraceSamples", "TraceJobData"]
+    assert [type(stage).__name__ for stage in stages] == ["ReportSamples", "TraceJobData"]
     # A job takes one sample by default, and the default buffer holds the data of one job.
     assert (reported.job_samples, reported.pipeline.buffer_size) == (1, 1)
     sized = trainer_of(*from_config(settings(pipeline={"jobs": {"config": {"job_samples": 3}}}), runtime=proxy))

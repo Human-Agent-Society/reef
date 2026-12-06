@@ -4,11 +4,11 @@
 #     /workspace/Reef/recipes/sao/examples/ceobench/recipe.yaml --url http://127.0.0.1:28900
 recipe:
   implementation: recipes.sao.recipe:SAORecipe
-  samples:
-    max-artifact-lag: 64
   jobs:
     # The fewest samples of one job: one optimizer step of Slime's global batch, training.config.global_batch_size.
     job-samples: 8
   algorithm:
+    # How many artifacts a rollout can lag behind the served one and still train.
+    max-artifact-lag: 64
     length-adaptive-lambda: true
     lambda-alpha: "1.5"

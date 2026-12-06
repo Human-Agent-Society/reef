@@ -27,7 +27,7 @@ from reef.harness.adapters import get_adapter
 from reef.recipe.config_fields import config_field
 from reef.recipe.errors import RecipeConfigError
 from reef.recipe.harness import HarnessEvolutionRecipe
-from reef.samples.traces import TraceSamples
+from reef.samples import ReportSamples
 from reef.train.harness_backend import HarnessAlgorithm
 
 
@@ -59,11 +59,11 @@ class MetaHarnessRecipe(HarnessEvolutionRecipe):
     # control: what a report holds. The search needs no report. A deployment that also reports runs gives each
     # run's score.
     report = ScoredRolloutReport
-    # samples: what a reported run becomes. TraceSamples makes one trace of each report. The search does not read
+    # samples: what a reported run becomes. ReportSamples makes one trace of each report. The search does not read
     # traces: it reads the evaluation runs of the candidates from the history (excerpts.py). In manual mode each
     # job holds its training request and the runs that the request names, normally none. The request's text
     # reaches the proposer as its instruction.
-    samples = TraceSamples
+    samples = ReportSamples
     # training: MetaHarness.run makes the step's tree. One proposer model reads the population of the history,
     # branches from any candidate, and returns one complete tree. The job checks the tree and leaves it as the
     # candidate.

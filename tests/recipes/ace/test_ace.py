@@ -40,7 +40,7 @@ from reef.harness.tree import HarnessTree, validate_tree
 from reef.recipe import RecipeConfigError, load_recipe_config
 from reef.recipe.harness import HarnessEvolutionRecipe
 from reef.recipe.loading import build_recipe, load_recipe
-from reef.samples.traces import TraceSamples
+from reef.samples.reports import ReportSamples
 from reef.train.harness_backend import HarnessJob, Workspace
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 from reef.train.harness_backend.state import HarnessState
@@ -312,8 +312,8 @@ def test_the_recipe_class_names_one_class_for_each_service() -> None:
     # control and samples: one reported run is one trace, and one trace is one step.
     assert (ACERecipe.report, recipe.report_type) == (ScoredRolloutReport, ScoredRolloutReport)
     stages = recipe.stages()
-    assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (TraceSamples, TraceJobData)
-    assert (ACERecipe.samples, ACERecipe.jobs, recipe.training_mode) == (TraceSamples, TraceJobData, "auto")
+    assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (ReportSamples, TraceJobData)
+    assert (ACERecipe.samples, ACERecipe.jobs, recipe.training_mode) == (ReportSamples, TraceJobData, "auto")
     # training: the recipe's method, with the settings' defaults.
     component = configured_component(recipe)
     assert ACERecipe.algorithm is ACE and type(objects_of(component).method) is ACE

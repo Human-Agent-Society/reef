@@ -74,7 +74,7 @@ class ReefineMethod(HarnessAlgorithm):
 
     def run(self, job: HarnessJob) -> None:
         workspace, services = job.workspace, job.services
-        # Step 1: read the job. The head tree, one trace for each report of the job (samples: TraceSamples),
+        # Step 1: read the job. The head tree, one trace for each report of the job (samples: ReportSamples),
         # the person's request when the job has one (control: TraceJobData), and the adapter of the tree.
         head = workspace.tree()
         traces = workspace.traces()

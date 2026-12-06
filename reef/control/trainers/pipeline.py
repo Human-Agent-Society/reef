@@ -140,14 +140,22 @@ class TrainingPipeline:
     @classmethod
     def of(cls, stages: PipelineSettings, context: PipelineContext) -> TrainingPipeline:
         """The pipeline of one scenario for the recipe's ``stages``: each class from its config, the jobs class with
-        the samples class."""
+        the samples class, and the stages' staleness bound. A samples config that still holds the bound under its
+        older key gives the bound (``PipelineSettings.with_max_artifact_lag``)."""
+        stages = stages.with_max_artifact_lag(stages.max_artifact_lag)
         samples = Samples.referenced_class(stages.samples).from_config(
             stages.samples.config, context=context, environ=stages.environ
         )
         jobs = Jobs.referenced_class(stages.jobs).from_config(
             stages.jobs.config, context=context, samples=samples, environ=stages.environ
         )
-        return cls(context, samples=samples, jobs=jobs, staleness_rule=staleness_rule(stages.samples))
+        return cls(
+            context,
+            samples=samples,
+            jobs=jobs,
+            staleness_rule=staleness_rule(stages),
+            max_artifact_lag=stages.max_artifact_lag,
+        )
 
     def __init__(
         self,
@@ -156,15 +164,17 @@ class TrainingPipeline:
         samples: Samples | None = None,
         jobs: Jobs | None = None,
         staleness_rule: str | None = None,
+        max_artifact_lag: int | None = 0,
     ) -> None:
         self.context = context
         self.scenario = context.scenario
         #: The trainer's recipe: the samples class and the jobs class through the decision interface. It holds the
-        #: samples class's stage (``stage``).
+        #: samples class's stage (``stage``), and judges the samples against ``max_artifact_lag``.
         self.recipe = ClassicRecipe(
             NoSamples() if samples is None else samples,
             NoJobData(context) if jobs is None else jobs,
             context,
+            max_artifact_lag=max_artifact_lag,
         )
         #: The reads that the pipeline answers for its recipe.
         self.queries = PipelineQueries(self)

@@ -54,10 +54,11 @@ Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/reference/configu
 
 - `recipe.jobs.job-samples`: the rollouts of one job. Set it to Slime's `global-batch-size`
   (the paper uses 128, the smoke example 1).
-- `recipe.samples.max-artifact-lag`: how many artifacts a rollout can lag behind the served one and
-  still train ([`SAOSettings`](samples.py); 0 by default, 18 in the example).
-- `recipe.algorithm`: the options of [`slime/algorithm.py`](slime/algorithm.py), such as `length-adaptive-lambda` and
-  `lambda-alpha`. Each is the Slime flag `sao-<name>`.
+- `recipe.algorithm.max-artifact-lag`: how many artifacts a rollout can lag behind the served one and still train
+  (`SaoAlgorithm.max_artifact_lag` in [`slime/algorithm.py`](slime/algorithm.py); 0 by default, 18 in the example).
+  Reef also reads the older key `recipe.samples.max-artifact-lag`.
+- `recipe.algorithm`: the other options of [`slime/algorithm.py`](slime/algorithm.py), such as
+  `length-adaptive-lambda` and `lambda-alpha`. Each is the Slime flag `sao-<name>`.
 
 Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
 
@@ -83,7 +84,7 @@ The [settings reference](../../docs/reference/configuration-settings.rst) descri
 sao/
   __init__.py            exports the recipe and its stages
   recipe.py              SAORecipe: the four classes (the report, the samples, the algorithm, the evaluation) and the jobs class
-  samples.py             samples service: SAOSamples (one scored rollout, one sample) and SAOSettings
+  samples.py             samples service: SAOSamples (one scored rollout, one sample)
   jobs.py                control: SAOJobData, the jobs class (a job holds the samples as they come)
   slime/
     algorithm.py         training service: SaoAlgorithm (the critic beside the actor), SaoSchedule, the --sao-* flags

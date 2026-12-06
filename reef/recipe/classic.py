@@ -50,7 +50,7 @@ from reef.recipe.interface import (
 )
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.samples.staleness import ServedArtifacts
+from reef.samples.staleness import ServedArtifacts, lags_behind
 from reef.train.jobs import Jobs
 
 logger = logging.getLogger(__name__)
@@ -75,9 +75,10 @@ class ClassicRecipe(RecipeAlgorithm):
     """A recipe of the classes ``Samples`` and ``Jobs``, with an ``ActivationRule``, as a ``RecipeAlgorithm``.
 
     Values: ``samples`` and ``jobs`` are the recipe's stage classes, built for ``context``, and ``rule`` its
-    activation rule, or None for a recipe that control asks about no artifact. The recipe holds the samples class's
-    stage and the served artifacts that it last read; both are rebuilt from the events that control gives again
-    after a restart.
+    activation rule, or None for a recipe that control asks about no artifact. ``max_artifact_lag`` is how many
+    artifacts a sample may lag behind the served one, or None to judge no sample stale (``PipelineSettings``). The
+    recipe holds the samples class's stage and the served artifacts that it last read; both are rebuilt from the
+    events that control gives again after a restart.
 
     Operations (``handle``):
 
@@ -86,7 +87,8 @@ class ClassicRecipe(RecipeAlgorithm):
       ended once a commit consumed it (``RecordsConsumed``);
     - after each event, each unit that the stage made ready becomes ``MakeSamples``, each sample that it made from no
       set ``MakeNamedSample``, and the records that it ended ``SkipRecords``;
-    - new served artifacts make the recipe judge its untrained samples (``Samples.is_stale``): ``MarkStale``;
+    - new served artifacts make the recipe judge its untrained samples against ``max_artifact_lag``
+      (``lags_behind``): ``MarkStale``;
     - a free job slot, in ``auto`` mode, gives ``StartJob`` of the next automatic job (``automatic_entries``) when it
       holds at least ``sample_count`` samples; a training request gives ``StartJob`` of the samples that it names;
     - a made or evaluated artifact asks the rule: ``Activate`` or ``KeepInactive``.
@@ -95,9 +97,16 @@ class ClassicRecipe(RecipeAlgorithm):
     """
 
     def __init__(
-        self, samples: Samples, jobs: Jobs, context: PipelineContext, rule: ActivationRule | None = None
+        self,
+        samples: Samples,
+        jobs: Jobs,
+        context: PipelineContext,
+        rule: ActivationRule | None = None,
+        *,
+        max_artifact_lag: int | None = 0,
     ) -> None:
         self.samples = samples
+        self.max_artifact_lag = max_artifact_lag
         self.jobs = jobs
         self.rule = rule
         self.context = context
@@ -116,7 +125,7 @@ class ClassicRecipe(RecipeAlgorithm):
         jobs = Jobs.referenced_class(stages.jobs).from_config(
             stages.jobs.config, context=context, samples=samples, environ=stages.environ
         )
-        return cls(samples, jobs, context, recipe.activation_rule())
+        return cls(samples, jobs, context, recipe.activation_rule(), max_artifact_lag=stages.max_artifact_lag)
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         if isinstance(event, (ArtifactMade, ArtifactEvaluated)):
@@ -162,8 +171,9 @@ class ClassicRecipe(RecipeAlgorithm):
         self.stage.context_changed(context)
 
     def stale(self, samples: tuple[Sample, ...]) -> bool:
-        """Whether the stage finds ``samples`` stale against the served artifacts it last read."""
-        return self.samples.goes_stale and self.samples.is_stale(samples, self.served)
+        """Whether ``samples`` lag more than ``max_artifact_lag`` behind the served artifacts that the recipe last
+        read; never with no bound."""
+        return self.max_artifact_lag is not None and lags_behind(samples, self.served, self.max_artifact_lag)
 
     def made_samples(self) -> list[RecipeDecision]:
         """The decisions of what the stage made: each ready unit, each sample of no set, and the ended records."""
@@ -191,7 +201,7 @@ class ClassicRecipe(RecipeAlgorithm):
 
     def judge(self, control: ControlQueries) -> list[RecipeDecision]:
         """``MarkStale`` of each group of the recipe's own untrained samples that the stage finds stale."""
-        if not self.samples.goes_stale or not self.served.artifact_ids:
+        if self.max_artifact_lag is None or not self.served.artifact_ids:
             return []
         groups: dict[str, list[str]] = {}
         for summary in self.untrained(control):
