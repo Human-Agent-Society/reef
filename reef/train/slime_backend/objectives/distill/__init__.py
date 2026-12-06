@@ -13,8 +13,9 @@
   module forwards to, or whose steps it writes out for its own method.
 - ``teacher`` — the teacher's weights (the student's current ones, a
   slow-moving copy of them, or a separate checkpoint, switched in and out
-  through the actor's backups), the teacher of a worker process, and the
-  forward-only pass over every sample's teacher sequence.
+  through the actor's backups), the teacher of a worker process with the
+  copy that each checkpoint saves for the next job, and the forward-only
+  pass over every sample's teacher sequence.
 """
 
 from reef.train.slime_backend.objectives.distill.algorithm import (

@@ -49,9 +49,10 @@ training:
     checkpoint_dir: ${SDPO_RUN_DIR}/checkpoints
     checkpoint_retention:
       # A step saves the HF export and the Megatron checkpoint with its
-      # optimizer state (fp32 master weights and Adam moments), about 130 GB
-      # for Qwen3-8B; the cap keeps the newest one and room for the next.
-      max_storage: 300GB
+      # optimizer state (fp32 master weights and Adam moments) and the EMA
+      # teacher's float32 copy, about 170 GB for Qwen3-8B; the cap keeps the
+      # newest one and room for the next.
+      max_storage: 400GB
       max_storage_fraction: 0.80
       min_free_space_fraction: 0.10
       policy: latest

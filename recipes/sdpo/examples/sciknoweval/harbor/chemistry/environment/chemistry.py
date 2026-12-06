@@ -104,6 +104,9 @@ def sample(client: ReefClient, row: dict[str, Any]) -> tuple[str, str]:
             "top_p": 1.0,
             "max_tokens": MAX_RESPONSE_TOKENS,
             "chat_template_kwargs": {"enable_thinking": False},
+            # The recorded call keeps the sampled token IDs and their log-probabilities, which the sample trains.
+            "logprobs": True,
+            "return_token_ids": True,
         },
     )
     return response["choices"][0]["message"]["content"], receipt
