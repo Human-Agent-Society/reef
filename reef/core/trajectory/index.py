@@ -253,7 +253,8 @@ def trajectory_calls(path: Sequence[tuple[str, int]]) -> tuple[str, ...]:
 @dataclass
 class IndexedCall:
     """One call of a ``TrajectoryIndex``: its arrival order, parent, entry count, list hash and reply, whether a later
-    call continued it (a child with more entries), and whether a later call retried it (a child with as many)."""
+    call continued it (a child with more entries), whether a later call retried it (a child with as many), and the
+    first child that did either (``next_call``)."""
 
     sequence: int
     parent: str | None
@@ -263,6 +264,7 @@ class IndexedCall:
     reply_sha256: str | None
     continued: bool = False
     retried: bool = False
+    next_call: str | None = None
 
 
 @dataclass
@@ -310,6 +312,8 @@ class TrajectoryIndex:
                 self.calls[parent].continued = True
             else:
                 self.calls[parent].retried = True
+            if self.calls[parent].next_call is None:
+                self.calls[parent].next_call = record_id
         self.calls[record_id] = IndexedCall(
             self.next_sequence, parent, key.entry_count, key.list_sha256, key.reply_count, key.reply_sha256
         )
@@ -339,6 +343,12 @@ class TrajectoryIndex:
         """Whether a later call with more entries continues the call ``record_id``."""
         call = self.calls.get(record_id)
         return call is not None and call.continued
+
+    def next_call(self, record_id: str) -> str | None:
+        """The first later call that continued or retried the call ``record_id``; None when no call did yet, or for a
+        record without a message list."""
+        call = self.calls.get(record_id)
+        return None if call is None else call.next_call
 
     def is_end(self, record_id: str) -> bool:
         """Whether the added record ``record_id`` ends a trajectory now: no later call continued or retried it. A

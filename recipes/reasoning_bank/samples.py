@@ -12,32 +12,28 @@ each run in the job.
 
 from __future__ import annotations
 
+from reef.core.job_data import TrajectorySample
 from reef.core.trajectory.atif import make_trajectory
 from reef.evaluation.harness.tasks import prompt_of
-from reef.samples.base import SampleResult
-from reef.samples.sets import RecordSet, SingleRecordSet
 from reef.samples.traces import InferenceSamples
+from reef.samples.trajectories import TrajectorySet
 from reef.train.harness_backend.workspace import reply_of
 
 
 class RunSamples(InferenceSamples):
     """ReasoningBank's samples stage: one recorded model call that ends a run becomes one unscored trace sample.
 
-    Values: as ``InferenceSamples``: no config, and the samples never go stale.
-    Purpose: ``ReasoningBankRecipe.samples`` names it. ``make_samples`` returns the call's trace sample when the
+    Values: as ``InferenceSamples``: no config, and each call is its own run.
+    Purpose: ``ReasoningBankRecipe.samples`` names it. ``trajectory_sample`` returns the call's trace sample when the
     call has a user prompt (``prompt_of``) and ends with a final reply (``reply_of``): the trace of that sample has
     a task and a reply, which ``ReasoningBank.runs_of`` reads as a run. Every other call ends without a sample.
     """
 
-    def make_samples(self, record_set: RecordSet) -> SampleResult:
-        if not isinstance(record_set, SingleRecordSet):
-            raise TypeError(
-                f"{type(self).__name__} makes samples from single-record sets, not {type(record_set).__name__}"
-            )
-        sample = make_trajectory((record_set.record,))
+    def trajectory_sample(self, record_set: TrajectorySet) -> TrajectorySample | None:
+        sample = make_trajectory(record_set.calls[-1:])
         if prompt_of(sample) is None or not reply_of(sample):
-            return SampleResult.skipped()
-        return SampleResult.ready((sample,))
+            return None
+        return sample
 
 
 __all__ = ["RunSamples"]

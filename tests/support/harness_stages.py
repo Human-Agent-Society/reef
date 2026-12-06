@@ -45,6 +45,6 @@ def records_pipeline(
     """Harness traces from recorded inference traffic, unscored: the inference stages, built directly."""
     return TrainingPipeline(
         context,
-        samples=InferenceSamples(),
+        samples=InferenceSamples(context),
         jobs=TraceJobData(context, buffer_size, job_samples),
     )
