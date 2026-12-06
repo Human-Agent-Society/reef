@@ -380,6 +380,8 @@ class ReportStage(SampleStage):
     def __init__(self, samples: ReportSamples, context: PipelineContext) -> None:
         super().__init__(samples)
         self.scenario = context.scenario
+        #: The reader of the records that the trainer gives from its stores, with their links; None without stores.
+        self.records = context.records
         self.report_type = context.report_type
         self.admitted_report_type = context.admitted_report_type
         self.grouping = samples.grouping
@@ -405,7 +407,8 @@ class ReportStage(SampleStage):
             raise ReportValidationError("records must belong to the pipeline's scenario")
         if record.request_type is RequestType.INFERENCE:
             self.inferences[record.agent_record_id] = record
-            self.trajectories.add(record)
+            # The store linked the record when it wrote it; a record that the trainer does not give is linked by content.
+            self.trajectories.add(record, link=None if self.records is None else self.records.link_of(record))
             return
         if record.request_type is not RequestType.REPORT:
             return

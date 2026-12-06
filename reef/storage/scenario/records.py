@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from reef.core.errors import ReefError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType
+from reef.core.trajectory.index import RecordLink
 
 
 class RecordConflictError(ReefError):
@@ -152,6 +153,12 @@ class RecordStore(ABC):
         trajectory of one call.
         """
         return () if self.read_for_audit(scenario, agent_record_id) is None else (agent_record_id,)
+
+    def links(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, RecordLink]:
+        """The link that the store made for each record of ``agent_record_ids`` when it wrote it, by ID, with the
+        parent as a record ID of the scenario (``DataStore.record_links``). A store that keeps no links gives none,
+        and a reader then links the records by their content (``TrajectoryIndex.add``)."""
+        return {}
 
     def loss(self, scenario: str) -> RecordLoss:
         """The records that retention deleted, including after a restart; a store without retention returns zero."""

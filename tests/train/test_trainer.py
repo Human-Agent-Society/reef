@@ -842,3 +842,24 @@ def test_capacity_loss_skips_orphan_report_and_remains_visible_after_restart(tmp
         assert resumed.advance_job() is None
         assert resumed.pipeline_status()["evicted_record_count"] == 1
         assert records.read("math", "i3") is not None
+
+
+@pytest.mark.unit
+def test_a_trainer_links_the_calls_that_it_reads_by_the_links_of_their_store() -> None:
+    """The stage links each call that the trainer gives from its record store by the link that the store made when it
+    wrote the call: the trajectory that the content of the calls gives, without a hash of their messages."""
+    records = memory_records("math")
+    for record in (
+        conversation("call-1", 1),
+        conversation("call-2", 2),
+        conversation("retry-2", 2),
+        conversation("call-3", 3),
+        report("r1", "call-3", 1.0),
+    ):
+        records.append(record)
+    trainer = preparing_trainer(records)
+    make_samples(trainer)
+    stage = trainer.pipeline.stage
+    assert stage.trajectories.trajectory("call-3") == ("call-1", "retry-2", "call-3")
+    # A call that the index linked by its store's link has no list hash: the index hashed no messages.
+    assert {call.list_sha256 for call in stage.trajectories.calls.values()} == {""}
